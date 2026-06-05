@@ -1,15 +1,14 @@
 //! The `sendmmsg` module provides sendmmsg() API implementation
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+use libc::mmsghdr;
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 use {
     crate::msghdr::create_msghdr,
     itertools::izip,
-    libc::{iovec, mmsghdr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t},
-    std::{
-        mem::{self, MaybeUninit},
-        os::unix::io::AsRawFd,
-        ptr,
-    },
+    libc::{iovec, sockaddr_storage},
+    socket2::SockAddr,
+    std::{mem::MaybeUninit, os::unix::io::AsRawFd},
 };
 use {
     solana_transaction_error::TransportError,
@@ -20,6 +19,19 @@ use {
     },
     thiserror::Error,
 };
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+use {
+    std::os::unix::io::{AsFd, BorrowedFd},
+    std::time::Duration,
+};
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct mmsghdr {
+    pub msg_hdr: libc::msghdr,
+    pub msg_len: libc::ssize_t,
+}
 
 #[derive(Debug, Error)]
 pub enum SendPktsError {
@@ -68,7 +80,7 @@ fn check_fatal(err: io::Error) -> Result<(), SendPktsError> {
 
 /// See the linux implementation of [`batch_send`].
 // The type and lifetime constraints are overspecified to match 'linux' code.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")))]
 pub fn batch_send<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
@@ -87,7 +99,7 @@ where
     Ok(num_sent)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 fn mmsghdr_for_packet(
     packet: &[u8],
     dest: &SocketAddr,
@@ -95,58 +107,90 @@ fn mmsghdr_for_packet(
     addr: &mut MaybeUninit<sockaddr_storage>,
     hdr: &mut MaybeUninit<mmsghdr>,
 ) {
-    const SIZE_OF_SOCKADDR_IN: usize = mem::size_of::<sockaddr_in>();
-    const SIZE_OF_SOCKADDR_IN6: usize = mem::size_of::<sockaddr_in6>();
-    const SIZE_OF_SOCKADDR_STORAGE: usize = mem::size_of::<sockaddr_storage>();
-    const SOCKADDR_IN_PADDING: usize = SIZE_OF_SOCKADDR_STORAGE - SIZE_OF_SOCKADDR_IN;
-    const SOCKADDR_IN6_PADDING: usize = SIZE_OF_SOCKADDR_STORAGE - SIZE_OF_SOCKADDR_IN6;
-
     iov.write(iovec {
         iov_base: packet.as_ptr() as *mut libc::c_void,
         iov_len: packet.len(),
     });
-
-    let msg_namelen = match dest {
-        SocketAddr::V4(socket_addr_v4) => {
-            let ptr: *mut sockaddr_in = addr.as_mut_ptr() as *mut _;
-            unsafe {
-                ptr::write(
-                    ptr,
-                    *nix::sys::socket::SockaddrIn::from(*socket_addr_v4).as_ref(),
-                );
-                // Zero the remaining bytes after sockaddr_in
-                ptr::write_bytes(
-                    (ptr as *mut u8).add(SIZE_OF_SOCKADDR_IN),
-                    0,
-                    SOCKADDR_IN_PADDING,
-                );
-            }
-            SIZE_OF_SOCKADDR_IN as socklen_t
-        }
-        SocketAddr::V6(socket_addr_v6) => {
-            let ptr: *mut sockaddr_in6 = addr.as_mut_ptr() as *mut _;
-            unsafe {
-                ptr::write(
-                    ptr,
-                    *nix::sys::socket::SockaddrIn6::from(*socket_addr_v6).as_ref(),
-                );
-                // Zero the remaining bytes after sockaddr_in6
-                ptr::write_bytes(
-                    (ptr as *mut u8).add(SIZE_OF_SOCKADDR_IN6),
-                    0,
-                    SOCKADDR_IN6_PADDING,
-                );
-            }
-            SIZE_OF_SOCKADDR_IN6 as socklen_t
-        }
-    };
-
+    let dest: SockAddr = (*dest).into();
+    let msg_namelen = dest.len();
+    // SAFETY: SockAddr zeroes remainder of sockaddr_storage after sockaddr_in or sockaddr_in6
+    unsafe {
+        addr.write(*dest.as_storage().view_as());
+    }
     let msg_hdr = create_msghdr(addr, msg_namelen, iov);
-
     hdr.write(mmsghdr {
         msg_len: 0,
         msg_hdr,
     });
+}
+
+/// Send a single UDP datagram on BSD platforms, retrying in case of ENOBUFS.
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+fn single_sendmsg_retry(sock_fd: BorrowedFd, msg: &libc::msghdr) -> io::Result<(usize, i64)> {
+    // On BSD platforms such as FreeBSD and MacOS, sending on UDP sockets works
+    // rather differently than Linux. UDP sends (as opposed to receives) are
+    // always unbuffered and never block. As such they are always reported as
+    // ready for writing and after the send syscall returns, the datagram has
+    // either been written to a network driver buffer to be sent or it has been
+    // discarded, in which case ENOBUFS is returned.
+    // In cases where no transmit ring buffers are available in the outbound
+    // network, we retry after sleeping to allow time for the network card to
+    // send enqueued packets and for the network driver to reclaim transmit
+    // buffers.
+    // Given a 1.25kb packet including headers & gaps is 10k bits, transmission
+    // time at 1G is 0.01ms or 0.001ms at 10G, so a 1ms delay should allow
+    // roughly 100 (1,000) tx descriptors to free up at 1G (10G) speeds.
+    // The values below will retry the send up to four additional times after
+    // delays of approximately 1ms, 2ms, 4ms and 8ms.
+    const MAX_RETRIES: u8 = 4;
+    const MAX_DELAY_SHIFT: u8 = 3;
+    const INITIAL_DELAY_NS: u64 = 1_048_576;
+
+    let mut retries: u8 = 0;
+
+    loop {
+        // On FreeBSD, sendmmsg is implemented in libc and loops over sendmsg
+        // incurring syscall overhead on each packet and on MacOS, sendmmsg is
+        // not implemented at all, so we use sendmsg instead.
+        // SAFETY: msg was validly created by batch_send_max_iov()
+        let n = unsafe { libc::sendmsg(sock_fd.as_raw_fd(), msg, libc::MSG_DONTWAIT) };
+        if n >= 0 {
+            return Ok((n as usize, retries as i64));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error().is_none_or(|e| e != libc::ENOBUFS) {
+            // return immediately on any error other than ENOBUFS
+            return Err(error);
+        }
+        if retries >= MAX_RETRIES {
+            // give up after too many retries
+            return Err(error);
+        }
+        let shift = retries.clamp(0, MAX_DELAY_SHIFT);
+        let delay = Duration::from_nanos(INITIAL_DELAY_NS << shift);
+        retries += 1;
+        std::thread::sleep(delay);
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+fn sendmmsg_retry(
+    sock: &UdpSocket,
+    hdrs: &mut [mmsghdr],
+) -> Result</*num_sent:*/ usize, SendPktsError> {
+    let mut num_sent = 0;
+
+    for hdr in hdrs.iter_mut() {
+        match single_sendmsg_retry(sock.as_fd(), &hdr.msg_hdr) {
+            Ok((n, _retries)) => {
+                hdr.msg_len = n as isize;
+                num_sent += 1;
+            }
+            Err(err) => check_fatal(err)?,
+        }
+    }
+
+    Ok(num_sent)
 }
 
 #[cfg(target_os = "linux")]
@@ -178,10 +222,13 @@ fn sendmmsg_retry(
     Ok(num_sent)
 }
 
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+const MAX_IOV: usize = libc::IOV_MAX as usize;
+
 #[cfg(target_os = "linux")]
 const MAX_IOV: usize = libc::UIO_MAXIOV as usize;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 fn batch_send_max_iov<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
@@ -230,7 +277,7 @@ where
 /// send failed for a reason that makes the socket permanently unusable.
 // Need &'a to ensure that raw packet pointers obtained in mmsghdr_for_packet
 // stay valid.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 pub fn batch_send<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
