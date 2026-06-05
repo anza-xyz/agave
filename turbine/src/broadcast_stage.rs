@@ -421,7 +421,15 @@ pub fn broadcast_shreds(
             num_packets += batch_len;
             let mut send_mmsg_time = Measure::start("send_mmsg");
             match batch_send(s, packets) {
-                Ok(num_sent) => transmit_stats.dropped_packets_udp += batch_len - num_sent,
+                Ok(res) => {
+                    transmit_stats.dropped_packets_udp += batch_len - res.num_sent();
+                    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                    {
+                        transmit_stats.bsd_retries += res.bsd_retries();
+                        transmit_stats.bsd_max_retried =
+                            std::cmp::max(transmit_stats.bsd_max_retried, res.bsd_max_retried());
+                    }
+                }
                 Err(SendPktsError::IoError(ioerr)) => result = Err(Error::Io(ioerr)),
             }
             send_mmsg_time.stop();
