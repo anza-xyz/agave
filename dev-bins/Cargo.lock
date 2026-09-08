@@ -63,6 +63,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "agave-block-production-scheduler"
+version = "5.0.0-alpha.1"
+
+[[package]]
 name = "agave-bls-cert-verify"
 version = "5.0.0-alpha.1"
 dependencies = [
@@ -6312,6 +6316,7 @@ name = "solana-core"
 version = "5.0.0-alpha.1"
 dependencies = [
  "agave-banking-stage-ingress-types",
+ "agave-block-production-scheduler",
  "agave-bls-cert-verify",
  "agave-bls-sigverify",
  "agave-event-system",
