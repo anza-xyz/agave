@@ -75,6 +75,7 @@ version = "5.0.0-alpha.1"
 dependencies = [
  "agave-scheduler-bindings",
  "agave-scheduler-handshake",
+ "agave-scheduling-utils",
  "rts-alloc",
  "shaq",
  "solana-clock",
