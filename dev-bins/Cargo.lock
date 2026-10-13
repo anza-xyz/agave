@@ -184,7 +184,7 @@ dependencies = [
  "agave-event-system-derive",
  "getrandom 0.4.3",
  "libc",
- "nix 0.31.4",
+ "nix 0.31.3",
  "shaq",
  "thiserror 2.0.21",
  "wincode",
@@ -444,7 +444,7 @@ checksum = "f33728ce84847c70d8d3b765ccb4ac1080692c15ada2c49305b1442e047825a3"
 dependencies = [
  "agave-scheduler-bindings",
  "libc",
- "nix 0.31.4",
+ "nix 0.31.3",
  "rts-alloc",
  "shaq",
  "thiserror 2.0.21",
@@ -4085,9 +4085,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
+version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if 1.0.5",
@@ -7195,6 +7195,8 @@ dependencies = [
  "agave-transaction-view",
  "agave-votor-messages",
  "agave-worker-pool",
+ "ahash 0.8.12",
+ "anyhow",
  "bitflags 2.13.2",
  "bytes",
  "bzip2",
@@ -7204,6 +7206,7 @@ dependencies = [
  "dashmap",
  "eager",
  "futures 0.3.34",
+ "indexmap",
  "itertools 0.15.0",
  "lazy-lru",
  "log",
@@ -10793,9 +10796,9 @@ dependencies = [
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.21"
+version = "0.8.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
 
 [[package]]
 name = "yoke"
