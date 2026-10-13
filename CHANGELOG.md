@@ -40,6 +40,10 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Added the optional `showBlockMarkers` parameter to the `getBlock` config (default: `false`).
+  When `true`, the response includes a `blockMarkers` array containing block headers, block footers,
+  parent updates, and genesis certificates present in the block.
+
 ### Validator
 
 #### Breaking
