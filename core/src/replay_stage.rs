@@ -75,6 +75,7 @@ use {
 };
 
 mod dead_slots;
+pub mod events;
 #[cfg(test)]
 pub(crate) mod tests;
 mod update_parent;
