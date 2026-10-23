@@ -78,6 +78,7 @@ use {
 };
 
 mod dead_slots;
+pub mod events;
 mod finalized_chain;
 #[cfg(test)]
 pub(crate) mod tests;
