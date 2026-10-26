@@ -941,6 +941,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::default(),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1634,6 +1635,7 @@ fn test_abandon_invalidates() {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
