@@ -633,7 +633,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let missing_command = SetRootCommand {
         new_root: Block::new_unique(2),
     };
-    ReplayStage::process_set_root_command(missing_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        missing_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+        &mut Publisher::stub(),
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(2));
     assert!(transaction_status_receiver.is_empty());
@@ -641,7 +647,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let mismatched_command = SetRootCommand {
         new_root: Block::new_unique(1),
     };
-    ReplayStage::process_set_root_command(mismatched_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        mismatched_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+        &mut Publisher::stub(),
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(1));
     assert!(transaction_status_receiver.is_empty());
@@ -660,6 +672,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
         &context,
         &my_pubkey,
         &mut progress,
+        &mut Publisher::stub(),
     );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(votor_commitment_receiver.is_empty());
@@ -676,6 +689,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
         &context,
         &my_pubkey,
         &mut progress,
+        &mut Publisher::stub(),
     );
     assert_eq!(bank_forks.read().unwrap().root(), 1);
     assert!(blockstore.is_root(1));
@@ -1134,7 +1148,15 @@ fn test_clear_slots_clears_status_cache_for_removed_bank() {
     assert!(bank_forks.read().unwrap().get(1).is_none());
     assert!(bank1.get_signature_status(&transfer_signature).is_some());
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     assert!(bank1.get_signature_status(&transfer_signature).is_none());
 }
@@ -1174,6 +1196,7 @@ fn test_clear_slots_propagates_transaction_status_disconnect() {
                 &mut progress,
                 &mut Vec::new(),
                 Some((&transaction_status_sender, source, purge_input)),
+                &mut Publisher::stub()
             ),
             Err(ReplayStageError::PurgeTransactionHistory { slot: 1, .. })
         );
@@ -1249,6 +1272,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1266,6 +1290,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1381,6 +1406,7 @@ async fn test_bank_removal_corrects_processed_account_notifications() {
         &mut progress,
         &mut Vec::new(),
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(pending_switch.is_none());
@@ -1490,6 +1516,7 @@ fn test_update_parent_restart() {
         &receiver,
         Some(&entry_notification_sender),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1758,6 +1785,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1797,6 +1825,7 @@ fn test_update_parent_keeps_hard() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1941,6 +1970,7 @@ fn test_spurious_update_parent_boundary(replayed_shreds: u64, should_be_hard: bo
         &mut Vec::new(),
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(!blockstore.is_dead(slot));
@@ -2023,6 +2053,7 @@ fn test_soft_dead_restarts() {
             &mut Vec::new(),
             None,
             Some(&transaction_status_sender),
+            &mut Publisher::stub()
         )
         .unwrap()
     );
@@ -2064,6 +2095,7 @@ fn test_full_soft_dead_hardens() {
         &mut Vec::new(),
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -2371,7 +2403,15 @@ fn test_clear_slots_purges_program_cache_for_removed_banks() {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
     }
 
-    ReplayStage::clear_slots([1, 2, 3], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1, 2, 3],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     for (program_id, _) in deployments {
         assert_cache_contents(&bank0, &program_id, &[]);
@@ -2399,7 +2439,15 @@ fn test_clear_slots_purges_descendant_program_cache() {
     ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     for slot in [1, 2, 3] {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
@@ -2456,6 +2504,7 @@ fn test_switch_bank_purges_equivocated_program_cache() {
         &mut progress,
         &mut Vec::new(),
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 

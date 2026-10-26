@@ -603,6 +603,7 @@ impl ReplayStage {
                     &update_parent_receiver,
                     entry_notification_sender.as_ref(),
                     transaction_status_sender.as_ref(),
+                    &mut slot_event_publisher,
                 ) {
                     error!("ReplayStage is stopping because: {err}");
                     break;
@@ -678,6 +679,7 @@ impl ReplayStage {
                     &mut async_verification_freelist,
                     entry_notification_sender.as_ref(),
                     transaction_status_sender.as_ref(),
+                    &mut slot_event_publisher,
                 ) {
                     Ok(restarted) => restarted,
                     Err(err) => {
@@ -711,6 +713,7 @@ impl ReplayStage {
                         &mut progress,
                         &mut async_verification_freelist,
                         transaction_status_sender.as_ref(),
+                        &mut slot_event_publisher,
                     )
                 {
                     error!("ReplayStage is stopping because: {err}");
@@ -860,6 +863,7 @@ impl ReplayStage {
         progress: &mut ProgressMap,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         transaction_status_sender: Option<&TransactionStatusSender>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<(), ReplayStageError> {
         let root = bank_forks.read().unwrap().root();
 
@@ -989,6 +993,7 @@ impl ReplayStage {
                     TransactionHistoryPurgeInput::SwitchBank,
                 )
             }),
+            slot_event_publisher,
         )?;
 
         // Banks are clear, move shreds in blockstore
@@ -1026,6 +1031,7 @@ impl ReplayStage {
             TransactionHistoryPurgeSource,
             TransactionHistoryPurgeInput,
         )>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<(), ReplayStageError> {
         let (slots_to_purge, banks_to_clear) =
             bank_forks.read().unwrap().slots_to_clear(slots_to_clear);
@@ -1070,6 +1076,8 @@ impl ReplayStage {
                 w_bank_forks.dump_slots(bank_slots_to_clear.iter(), false);
             (root_bank, slot_bank_ids_to_purge, removed_banks)
         };
+
+        Self::publish_removed_banks(slot_event_publisher, &removed_banks);
 
         // Mark these banks removed so that any ongoing RPC scans fail.
         // These have to be atomically marked together in the same batch, in order
@@ -1644,6 +1652,7 @@ impl ReplayStage {
                             bank_forks,
                             progress,
                             async_verification_freelist,
+                            slot_event_publisher,
                         )?;
                         continue;
                     }
@@ -2055,6 +2064,16 @@ impl ReplayStage {
         }
     }
 
+    fn publish_removed_banks(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
+        removed_banks: &[BankWithScheduler],
+    ) {
+        for bank in removed_banks {
+            let _ = slot_event_publisher
+                .publish(&SlotEvent::removed(bank.slot(), bank.bank_id().into()));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_bank_forks_commands(
         bank_forks_controller_receiver: &BankForksCommandReceiver,
@@ -2067,7 +2086,13 @@ impl ReplayStage {
         slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<(), TryRecvError> {
         if let Some(command) = bank_forks_controller_receiver.take_set_root_command() {
-            Self::process_set_root_command(command, context, my_pubkey, progress);
+            Self::process_set_root_command(
+                command,
+                context,
+                my_pubkey,
+                progress,
+                slot_event_publisher,
+            );
         }
         Self::process_finalized_blocks(
             bank_forks_controller_receiver.take_finalized_blocks(),
@@ -2095,6 +2120,7 @@ impl ReplayStage {
         context: &ProcessBankForksContext,
         my_pubkey: &Pubkey,
         progress: &mut ProgressMap,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) {
         let bank_id = {
             let bank_forks = context.bank_forks.read().unwrap();
@@ -2126,6 +2152,7 @@ impl ReplayStage {
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
             my_pubkey,
+            |removed_banks| Self::publish_removed_banks(slot_event_publisher, removed_banks),
             |bank_forks| progress.handle_new_root(bank_forks),
         );
 
@@ -2207,6 +2234,7 @@ impl ReplayStage {
                     progress,
                     async_verification_freelist,
                     None,
+                    slot_event_publisher,
                 ) else {
                     unreachable!("clearing a bank without a transaction-history purge cannot fail")
                 };
