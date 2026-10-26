@@ -4,6 +4,12 @@ use {
         block_creation_loop::ReplayHighestFrozen,
         consensus::progress_map::{ForkProgress, ProgressMap},
         cost_update_service::CostUpdate,
+        replay_stage::events::SlotEvent,
+    },
+    agave_event_system::{
+        EventSystem, StreamConfig,
+        event_metadata::{cached_thread_and_process_id, monotonic_timestamp_ns},
+        publisher::Publisher,
     },
     agave_jemalloc::jemalloc::Arena,
     agave_votor::{
@@ -438,6 +444,7 @@ impl ReplayStage {
         config: ReplayStageConfig,
         senders: ReplaySenders,
         receivers: ReplayReceivers,
+        event_system: &EventSystem,
     ) -> Result<Self, String> {
         let ReplayStageConfig {
             vote_account,
@@ -481,6 +488,17 @@ impl ReplayStage {
 
         trace!("replay stage");
 
+        let slot_event_factory = event_system
+            .create_stream::<SlotEvent>(
+                events::SLOT_EVENT_STREAM,
+                StreamConfig {
+                    capacity: 1024,
+                    publisher_slots: 1,
+                    subscriber_slots: 8,
+                },
+            )
+            .map_err(|err| format!("Failed to create replay slot-event stream: {err}"))?;
+
         // Start the replay stage loop
         let mut my_pubkey = cluster_info.id();
 
@@ -494,6 +512,9 @@ impl ReplayStage {
         let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
 
         let run_replay = move || {
+            let mut slot_event_publisher = slot_event_factory
+                .try_create_publisher()
+                .expect("fresh replay stream has one publisher slot");
             if let Some(arena) = replay_arena {
                 arena
                     .bind_current_thread_permanently()
@@ -566,6 +587,7 @@ impl ReplayStage {
                         &mut finalized_chain,
                         &mut last_finalized_chain_update,
                         &mut async_verification_freelist,
+                        &mut slot_event_publisher,
                     ),
                     Err(TryRecvError::Disconnected)
                 ) {
@@ -600,6 +622,7 @@ impl ReplayStage {
                         my_pubkey: &my_pubkey,
                         finalized_chain: &finalized_chain,
                     },
+                    &mut slot_event_publisher,
                     &mut progress,
                     &mut replay_timing,
                 ) {
@@ -720,6 +743,7 @@ impl ReplayStage {
                                     &process_bank_forks_context,
                                     &mut progress,
                                     &mut async_verification_freelist,
+                                    &mut slot_event_publisher,
                                 );
                             }
                         },
@@ -2027,6 +2051,7 @@ impl ReplayStage {
         finalized_chain: &mut FinalizedChain,
         last_finalized_chain_update: &mut Instant,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<(), TryRecvError> {
         if let Some(command) = bank_forks_controller_receiver.take_set_root_command() {
             Self::process_set_root_command(command, context, my_pubkey, progress);
@@ -2047,6 +2072,7 @@ impl ReplayStage {
                 context,
                 progress,
                 async_verification_freelist,
+                slot_event_publisher,
             );
         }
     }
@@ -2108,6 +2134,7 @@ impl ReplayStage {
         context: &ProcessBankForksContext,
         progress: &mut ProgressMap,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) {
         match command {
             BankForksCommand::InsertBank {
@@ -2140,6 +2167,18 @@ impl ReplayStage {
                         None
                     }
                 };
+
+                if let Some(bank) = bank.as_ref() {
+                    let (tid, pid) = cached_thread_and_process_id();
+                    let _ = slot_event_publisher.publish(&SlotEvent::Begin {
+                        pid,
+                        tid,
+                        timestamp_ns: monotonic_timestamp_ns(),
+                        slot: bank.slot(),
+                        parent: bank.parent_slot(),
+                        bank_id: bank.bank_id().into(),
+                    });
+                }
 
                 response_sender.send(bank).unwrap_or_else(|_| {
                     warn!("bank forks controller insert-bank response receiver dropped")
@@ -2231,6 +2270,7 @@ impl ReplayStage {
 
     fn generate_new_bank_forks(
         ctx: NewBankForksContext<'_>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         progress: &mut ProgressMap,
         replay_timing: &mut ReplayLoopTiming,
     ) -> Result<(), ReplayStageError> {
@@ -2373,7 +2413,17 @@ impl ReplayStage {
                     }
                     progress.insert(slot, fork_progress);
                 }
+                let (tid, pid) = cached_thread_and_process_id();
+                let event = SlotEvent::Begin {
+                    pid,
+                    tid,
+                    timestamp_ns: monotonic_timestamp_ns(),
+                    slot,
+                    parent: bank.parent_slot(),
+                    bank_id: bank.bank_id().into(),
+                };
                 forks.insert(bank);
+                let _ = slot_event_publisher.publish(&event);
             }
         }
         generate_new_bank_forks_write_lock.stop();

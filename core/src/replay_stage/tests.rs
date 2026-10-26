@@ -1552,6 +1552,7 @@ fn test_generate_new_bank_forks_requires_consecutive_parent_within_leader_window
             transaction_status_sender: None,
             my_pubkey: &Pubkey::new_unique(),
         },
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     )
@@ -1630,6 +1631,7 @@ fn test_headerless_update_parent(transaction_status_disconnected: bool) {
             my_pubkey: &my_pubkey,
             finalized_chain: &FinalizedChain::default(),
         },
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     );
@@ -2098,6 +2100,7 @@ fn test_generate_new_bank_forks_respects_parent_ready_and_finalization() {
                 &my_pubkey,
                 finalized_chain,
             ),
+            &mut Publisher::stub(),
             &mut progress,
             &mut ReplayLoopTiming::default(),
         )
@@ -2168,6 +2171,7 @@ fn test_replay_own_update_full() {
             my_pubkey: &my_pubkey,
             finalized_chain: &FinalizedChain::default(),
         },
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     )
@@ -2767,6 +2771,7 @@ fn test_process_finalized_blocks() {
             &my_pubkey,
             &finalized_chain,
         ),
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     )
