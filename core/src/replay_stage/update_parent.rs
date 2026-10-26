@@ -7,8 +7,10 @@ use {
             DeadSlotLogLevel, DeadSlotNotifications, mark_hard_dead_slot,
             mark_hard_dead_slot_notifications,
         },
+        events::SlotEvent,
     },
     crate::consensus::progress_map::{DeadSlotReason, ProgressMap},
+    agave_event_system::publisher::Publisher,
     agave_votor_messages::consensus_message::BlockId,
     solana_clock::Slot,
     solana_entry::block_component::VersionedUpdateParent,
@@ -119,6 +121,7 @@ fn try_restart_slot_from_update_parent(
     source: TransactionHistoryPurgeSource,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     if blockstore.is_dead(slot) {
         return Ok(false);
@@ -194,6 +197,7 @@ fn try_restart_slot_from_update_parent(
                 TransactionHistoryPurgeInput::ReplayStage,
             )
         }),
+        slot_event_publisher,
     )?;
     if let Some(cleared_bank_id) = cleared_bank_id {
         let update_parent = UpdateParentInfo::from_slot_meta(slot, &slot_meta)
@@ -228,6 +232,7 @@ pub(super) fn process_soft_dead_slots(
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     let soft_dead_slots = progress
         .iter()
@@ -269,6 +274,7 @@ pub(super) fn process_soft_dead_slots(
                 TransactionHistoryPurgeSource::SoftDeadSlot,
                 entry_notification_sender,
                 transaction_status_sender,
+                slot_event_publisher,
             )?;
             continue;
         }
@@ -316,6 +322,7 @@ pub(super) fn handle_update_parent_interrupts(
     update_parent_receiver: &UpdateParentReceiver,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<(), ReplayStageError> {
     while let Ok(signal) = update_parent_receiver.try_recv() {
         try_restart_slot_from_update_parent(
@@ -328,6 +335,7 @@ pub(super) fn handle_update_parent_interrupts(
             TransactionHistoryPurgeSource::UpdateParentSignal,
             entry_notification_sender,
             transaction_status_sender,
+            slot_event_publisher,
         )?;
     }
     Ok(())
@@ -344,6 +352,7 @@ pub(super) fn handle_abandoned_bank(
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     bank.clear_accounts_lt_hash_async_progress_is_at_end();
     // Handle UpdateParent marker during fast leader handover. The leader
@@ -414,6 +423,7 @@ pub(super) fn handle_abandoned_bank(
                     TransactionHistoryPurgeInput::ReplayStage,
                 )
             }),
+        slot_event_publisher,
     )?;
 
     notify_entry_update_parent(
