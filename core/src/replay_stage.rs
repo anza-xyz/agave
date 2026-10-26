@@ -643,6 +643,7 @@ impl ReplayStage {
                     &my_pubkey,
                     &mut replay_timing,
                     &footer_certs_sender,
+                    &mut slot_event_publisher,
                 ) {
                     Ok(outcome) => outcome,
                     Err(err) => {
@@ -1606,6 +1607,7 @@ impl ReplayStage {
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         replay_result_vec: &[ReplaySlotFromBlockstore],
         my_pubkey: &Pubkey,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<ActiveBanksOutcome, ReplayStageError> {
         let bank_forks = &process_active_banks_context.bank_forks;
 
@@ -1756,6 +1758,15 @@ impl ReplayStage {
                     continue;
                 }
 
+                let (tid, pid) = cached_thread_and_process_id();
+                let _ = slot_event_publisher.publish(&SlotEvent::ExecutionComplete {
+                    pid,
+                    tid,
+                    timestamp_ns: monotonic_timestamp_ns(),
+                    slot: bank_slot,
+                    bank_id: bank.bank_id().into(),
+                });
+
                 let r_replay_stats = completed_replay.replay_stats.read().unwrap();
                 let r_replay_progress = completed_replay.replay_progress.read().unwrap();
                 debug!(
@@ -1877,6 +1888,7 @@ impl ReplayStage {
         my_pubkey: &Pubkey,
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<ActiveBanksOutcome, ReplayStageError> {
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
@@ -1903,6 +1915,7 @@ impl ReplayStage {
             async_verification_freelist,
             &replay_result_vec,
             my_pubkey,
+            slot_event_publisher,
         )
     }
 
