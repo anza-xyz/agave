@@ -278,9 +278,13 @@ impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
     }
 }
 
-/// Callback for accessing bank state after each slot is confirmed while
-/// processing the blockstore
-pub type ProcessSlotCallback = Arc<dyn Fn(&Bank) + Sync + Send>;
+/// Callback for accessing bank state after each slot is replayed, frozen and
+/// verified while processing the blockstore, with the number of entries replayed
+pub type ProcessSlotCallback = Arc<dyn Fn(&Bank, u64) + Sync + Send>;
+
+/// Callback for each bank created while processing the blockstore, before any
+/// of its entries are replayed
+pub type NewBankCallback = Arc<dyn Fn(&Bank) + Sync + Send>;
 
 #[derive(Default, Clone)]
 pub struct ProcessOptions {
@@ -290,6 +294,7 @@ pub struct ProcessOptions {
     pub skip_inter_slot_verification: bool,
     pub halt_at_slot: Option<Slot>,
     pub slot_callback: Option<ProcessSlotCallback>,
+    pub new_bank_callback: Option<NewBankCallback>,
     pub new_hard_forks: Option<Vec<Slot>>,
     pub debug_keys: Option<Arc<HashSet<Pubkey>>>,
     pub limit_load_slot_count_from_snapshot: Option<usize>,
@@ -1817,6 +1822,9 @@ fn process_next_slots(
                     .unwrap(),
                 *next_slot,
             );
+            if let Some(new_bank_callback) = &opts.new_bank_callback {
+                new_bank_callback(&next_bank);
+            }
             set_alpenglow_ticks(&next_bank);
             trace!(
                 "New bank for slot {}, parent slot is {}",
@@ -2112,7 +2120,7 @@ pub fn process_single_slot(
     }
 
     if let Some(slot_callback) = &opts.slot_callback {
-        slot_callback(bank);
+        slot_callback(bank, progress.num_entries as u64);
     }
 
     if blockstore.is_primary_access() {
@@ -3536,6 +3544,327 @@ pub mod tests {
         // Should be able to fetch slot 0 because we specified halting at slot 0, even
         // if there is a greater root at slot 1.
         assert!(bank_forks.get(0).is_some());
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StartupReplayEvent {
+        Created {
+            slot: Slot,
+            parent: Slot,
+            bank_id: solana_runtime::bank::BankId,
+        },
+        Frozen {
+            slot: Slot,
+            bank_id: solana_runtime::bank::BankId,
+            entry_count: u64,
+            executed_transaction_count: u64,
+        },
+    }
+
+    // Records the startup replay callbacks a geyser host would turn into
+    // CreatedBank and block metadata notifications.
+    fn record_startup_replay_events(
+        opts: &mut ProcessOptions,
+    ) -> Arc<Mutex<Vec<StartupReplayEvent>>> {
+        let events = Arc::<Mutex<Vec<StartupReplayEvent>>>::default();
+        opts.new_bank_callback = Some(Arc::new({
+            let events = events.clone();
+            move |bank: &Bank| {
+                assert!(!bank.is_frozen());
+                events.lock().unwrap().push(StartupReplayEvent::Created {
+                    slot: bank.slot(),
+                    parent: bank.parent_slot(),
+                    bank_id: bank.bank_id(),
+                });
+            }
+        }));
+        opts.slot_callback = Some(Arc::new({
+            let events = events.clone();
+            move |bank: &Bank, entry_count: u64| {
+                assert!(bank.is_frozen());
+                events.lock().unwrap().push(StartupReplayEvent::Frozen {
+                    slot: bank.slot(),
+                    bank_id: bank.bank_id(),
+                    entry_count,
+                    executed_transaction_count: bank.executed_transaction_count(),
+                });
+            }
+        }));
+        events
+    }
+
+    fn startup_replay_slots(events: &[StartupReplayEvent], created: bool) -> Vec<Slot> {
+        let mut slots: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                StartupReplayEvent::Created { slot, .. } if created => Some(*slot),
+                StartupReplayEvent::Frozen { slot, .. } if !created => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        slots.sort_unstable();
+        slots
+    }
+
+    // Every frozen bank was announced as created first, under the same bank id,
+    // and its entry count is the number of entries stored for its slot.
+    fn assert_frozen_after_created(events: &[StartupReplayEvent], blockstore: &Blockstore) {
+        for (i, event) in events.iter().enumerate() {
+            let StartupReplayEvent::Frozen {
+                slot,
+                bank_id,
+                entry_count,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            assert!(
+                events[..i].iter().any(|created| matches!(
+                    created,
+                    StartupReplayEvent::Created { slot: s, bank_id: b, .. }
+                        if s == slot && b == bank_id
+                )),
+                "slot {slot} frozen before it was created: {events:?}"
+            );
+            assert_eq!(
+                *entry_count,
+                blockstore.get_slot_entries(*slot, 0).unwrap().len() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn test_startup_replay_bank_callbacks() {
+        agave_logger::setup();
+        /*
+          slot 0
+            |    \
+          slot 1  slot 4 (entry chain starts at the wrong hash: fails verification)
+          (txs)
+            |
+          slot 2 (zero transactions)
+        */
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let write_slot = |slot, parent, hash, transactions| {
+            fill_blockstore_slot_with_transactions(
+                &blockstore,
+                &genesis_config,
+                slot,
+                parent,
+                hash,
+                transactions,
+            )
+        };
+        let transfer = || {
+            system_transaction::transfer(
+                &mint_keypair,
+                &Pubkey::new_unique(),
+                1,
+                genesis_config.hash(),
+            )
+        };
+        write_slot(4, 0, Hash::new_unique(), vec![]);
+        let hash1 = write_slot(1, 0, hash0, vec![transfer(), transfer()]);
+        // Writing a slot replays the ones before it, so slot 2 comes last.
+        write_slot(2, 1, hash1, vec![]);
+
+        let mut opts = ProcessOptions {
+            run_verification: true,
+            ..ProcessOptions::default()
+        };
+        let events = record_startup_replay_events(&mut opts);
+
+        // Nothing drains the transaction status channel while the blockstore is
+        // processed, so transaction notifications lag the bank callbacks the way
+        // a slow TransactionStatusService would: the callbacks must not wait.
+        let (transaction_status_sender, _transaction_status_receiver) =
+            crossbeam_channel::unbounded();
+        let transaction_status_sender = TransactionStatusSender {
+            sender: transaction_status_sender,
+            dependency_tracker: None,
+        };
+
+        let exit = Arc::default();
+        let (bank_forks, _) = crate::bank_forks_utils::load_bank_forks_from_genesis(
+            &genesis_config,
+            &blockstore,
+            Vec::new(),
+            &opts,
+            Some(&transaction_status_sender),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        bank_forks.write().unwrap().install_scheduler_pool(
+            DefaultSchedulerPool::new_for_verification(
+                None,
+                None,
+                Some(transaction_status_sender.clone()),
+                None,
+            ),
+        );
+        let leader_schedule_cache =
+            LeaderScheduleCache::new_from_bank(&bank_forks.read().unwrap().root_bank());
+        process_blockstore_from_root(
+            &blockstore,
+            &bank_forks,
+            compute_shred_version(&genesis_config.hash(), None),
+            &leader_schedule_cache,
+            &opts,
+            Some(&transaction_status_sender),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            frozen_bank_slots(&bank_forks.read().unwrap()),
+            vec![0, 1, 2]
+        );
+
+        let events = events.lock().unwrap();
+        // Bank 0 is built from genesis, not replayed: never announced. Slot 4 was
+        // created but failed verification: never frozen.
+        assert_eq!(startup_replay_slots(&events, true), vec![1, 2, 4]);
+        assert_eq!(startup_replay_slots(&events, false), vec![1, 2]);
+        assert_frozen_after_created(&events, &blockstore);
+        let bank_forks = bank_forks.read().unwrap();
+        for event in events.iter() {
+            match event {
+                StartupReplayEvent::Created { slot, parent, .. } => {
+                    assert_eq!(*parent, if *slot == 2 { 1 } else { 0 });
+                }
+                StartupReplayEvent::Frozen {
+                    slot,
+                    bank_id,
+                    executed_transaction_count,
+                    ..
+                } => {
+                    assert_eq!(*bank_id, bank_forks[*slot].bank_id());
+                    assert_eq!(*executed_transaction_count, if *slot == 1 { 2 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_startup_replay_bank_callbacks_exclude_root() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let (ledger_path, mut last_hash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        for slot in 1..=4 {
+            last_hash = fill_blockstore_slot_with_transactions(
+                &blockstore,
+                &genesis_config,
+                slot,
+                slot - 1,
+                last_hash,
+                vec![],
+            );
+        }
+        blockstore.set_roots([2].iter()).unwrap();
+
+        // Start from a root at slot 2, the way a validator starts from a
+        // snapshot: slots 0 to 2 are not replayed and must not be announced.
+        let mut opts = ProcessOptions {
+            run_verification: true,
+            halt_at_slot: Some(2),
+            ..ProcessOptions::default()
+        };
+        let (bank_forks, leader_schedule_cache) =
+            test_process_blockstore(&genesis_config, &blockstore, &opts);
+        assert_eq!(bank_forks.read().unwrap().root(), 2);
+
+        opts.halt_at_slot = None;
+        let events = record_startup_replay_events(&mut opts);
+        process_blockstore_from_root(
+            &blockstore,
+            &bank_forks,
+            compute_shred_version(&genesis_config.hash(), None),
+            &leader_schedule_cache,
+            &opts,
+            None,
+            None,
+            None, // snapshot_controller
+        )
+        .unwrap();
+
+        let events = events.lock().unwrap();
+        assert_eq!(startup_replay_slots(&events, true), vec![3, 4]);
+        assert_eq!(startup_replay_slots(&events, false), vec![3, 4]);
+        assert_frozen_after_created(&events, &blockstore);
+    }
+
+    #[test]
+    fn test_startup_replay_bank_hash_mismatch_sends_no_metadata() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        // Two forks off slot 0: slot 1 fails its bank hash check, slot 4 does not.
+        for slot in [1, 4] {
+            fill_blockstore_slot_with_transactions(
+                &blockstore,
+                &genesis_config,
+                slot,
+                0,
+                hash0,
+                vec![],
+            );
+        }
+
+        let mut opts = ProcessOptions {
+            run_verification: true,
+            halt_at_slot: Some(0),
+            ..ProcessOptions::default()
+        };
+        let (bank_forks, _) = test_process_blockstore(&genesis_config, &blockstore, &opts);
+        let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+        let events = record_startup_replay_events(&mut opts);
+
+        for (slot, matches_footer) in [(1, false), (4, true)] {
+            let bank = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), slot);
+            set_alpenglow_ticks(&bank);
+            if !matches_footer {
+                // State the block's leader did not have: the hash differs from
+                // the one in the block footer.
+                bank.store_account(
+                    &Pubkey::new_unique(),
+                    &AccountSharedData::new(1, 0, &Pubkey::default()),
+                );
+            }
+            let bank = BankWithScheduler::new_without_scheduler(Arc::new(bank));
+            let result = process_single_slot(
+                &blockstore,
+                &bank,
+                compute_shred_version(&genesis_config.hash(), None),
+                &ReplayVerificationWorkerPool::new(NonZeroUsize::MIN),
+                &opts,
+                &mut ConfirmationProgress::new(bank0.last_blockhash()),
+                None,
+                None,
+                &mut ExecuteTimings::default(),
+            );
+            if matches_footer {
+                result.unwrap();
+            } else {
+                assert_matches!(
+                    result,
+                    Err(BlockstoreProcessorError::BankHashMismatch(1, ..))
+                );
+                assert!(events.lock().unwrap().is_empty());
+            }
+        }
+        assert_eq!(
+            startup_replay_slots(&events.lock().unwrap(), false),
+            vec![4]
+        );
     }
 
     #[test]
