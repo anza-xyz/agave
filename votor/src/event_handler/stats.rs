@@ -216,15 +216,21 @@ impl EventHandlerStats {
 
     pub fn incr_vote(&mut self, bls_op: &BLSOp) {
         match bls_op {
-            BLSOp::PushVote { vote, .. } => {
-                let vote_type = VoteType::from(&vote.vote);
+            BLSOp::PushVote { vote_message, .. } => {
+                let vote_type = VoteType::from(&vote_message.vote);
                 let entry = self.sent_votes.entry(vote_type).or_insert(0);
                 *entry = entry.saturating_add(1);
                 if vote_type == VoteType::Notarize {
-                    let entry = self.slot_tracking_map.entry(vote.vote.slot()).or_default();
+                    let entry = self
+                        .slot_tracking_map
+                        .entry(vote_message.vote.slot())
+                        .or_default();
                     entry.vote_notarize = Some(Instant::now());
                 } else if vote_type == VoteType::Skip {
-                    let entry = self.slot_tracking_map.entry(vote.vote.slot()).or_default();
+                    let entry = self
+                        .slot_tracking_map
+                        .entry(vote_message.vote.slot())
+                        .or_default();
                     entry.vote_skip = Some(Instant::now());
                 }
             }
