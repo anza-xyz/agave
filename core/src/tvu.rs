@@ -459,7 +459,6 @@ impl Tvu {
             vote_account: *vote_account,
             wait_to_vote_slot,
             vote_history,
-            vote_history_storage: vote_history_storage.clone(),
             generated_cert_types,
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
             blockstore: blockstore.clone(),
@@ -536,6 +535,7 @@ impl Tvu {
             votor_egress,
             leader_schedule_cache.clone(),
             highest_finalized,
+            vote_history_storage,
         );
 
         let cost_update_service = CostUpdateService::new(cost_update_receiver);

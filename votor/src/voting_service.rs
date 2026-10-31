@@ -1,14 +1,20 @@
 use {
+    crate::{
+        vote_history::{VoteHistory, VoteHistoryError},
+        vote_history_storage::{SavedVoteHistoryVersions, VoteHistoryStorage},
+        voting_service::stats::Stats,
+    },
     agave_votor_messages::{
         certificate::Certificate, consensus_message::VoteMessage,
         reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
     },
     agave_votor_transport::endpoint::EgressMessage,
     bytes::Bytes,
-    crossbeam_channel::{Receiver, RecvTimeoutError},
+    crossbeam_channel::{Receiver, RecvTimeoutError, Sender},
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
+    solana_measure::measure_us,
     solana_pubkey::Pubkey,
     solana_runtime::{
         slot_params::slot_time_feature_gates,
@@ -26,6 +32,8 @@ use {
     },
     tokio::sync::mpsc::{self, error::TrySendError},
 };
+
+mod stats;
 
 /// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
@@ -83,6 +91,7 @@ impl VotingService {
         egress: mpsc::Sender<EgressMessage>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        vote_history_storage: Arc<dyn VoteHistoryStorage>,
     ) -> Self {
         let ctx = VotingServiceContext::new(
             exit,
@@ -91,6 +100,7 @@ impl VotingService {
             egress.clone(),
             leader_schedule_cache,
             highest_finalized,
+            vote_history_storage,
         );
         let handler = Builder::new()
             .name("solVotorVoteSvc".to_string())
@@ -213,10 +223,24 @@ impl RewardVoteCopies {
 
 #[derive(Debug)]
 pub enum BLSOp {
-    PushVote { vote: Arc<VoteMessage> },
-    PushCertificates { certificates: Vec<Arc<Certificate>> },
-    RefreshVotes { votes: Vec<Arc<VoteMessage>> },
-    RefreshCertificates { certificates: Vec<Arc<Certificate>> },
+    LoadVoteHistory {
+        pubkey: Pubkey,
+        reply_sender: Sender<Result<Box<VoteHistory>, VoteHistoryError>>,
+    },
+    PushVote {
+        vote: Arc<VoteMessage>,
+        saved_vote_history: Box<SavedVoteHistoryVersions>,
+    },
+    PushCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
+    RefreshVotes {
+        votes: Vec<Arc<VoteMessage>>,
+        saved_vote_history: Box<SavedVoteHistoryVersions>,
+    },
+    RefreshCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
 }
 
 #[derive(Debug)]
@@ -348,8 +372,10 @@ struct VotingServiceContext {
     egress: mpsc::Sender<EgressMessage>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
     highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    vote_history_storage: Arc<dyn VoteHistoryStorage>,
     standstill_queue: StandstillRefreshQueue,
     reward_vote_copies: RewardVoteCopies,
+    stats: Stats,
 }
 
 impl VotingServiceContext {
@@ -360,6 +386,7 @@ impl VotingServiceContext {
         egress: mpsc::Sender<EgressMessage>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        vote_history_storage: Arc<dyn VoteHistoryStorage>,
     ) -> Self {
         Self {
             exit,
@@ -370,6 +397,8 @@ impl VotingServiceContext {
             egress,
             leader_schedule_cache,
             highest_finalized,
+            vote_history_storage,
+            stats: Stats::default(),
         }
     }
 
@@ -394,7 +423,14 @@ impl VotingServiceContext {
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => continue,
             };
-            self.handle_bls_op(bls_op);
+            if let Err(e) = self.handle_bls_op(bls_op) {
+                error!(
+                    "storing vote history failed with {e}. Consider using `--wait-to-vote-slot` \
+                     when restarting.",
+                );
+                self.exit.store(true, Ordering::Relaxed);
+            }
+            self.stats.maybe_report();
         }
         self.exit.store(true, Ordering::Relaxed);
         info!("AlpenglowVotingService has stopped");
@@ -444,9 +480,22 @@ impl VotingServiceContext {
         self.standstill_queue.reset_refresh_timer();
     }
 
-    fn handle_bls_op(&mut self, bls_op: BLSOp) {
+    fn handle_bls_op(&mut self, bls_op: BLSOp) -> Result<(), VoteHistoryError> {
         match bls_op {
-            BLSOp::PushVote { vote } => {
+            BLSOp::LoadVoteHistory {
+                pubkey,
+                reply_sender,
+            } => {
+                let _ = reply_sender.send(
+                    VoteHistory::restore(self.vote_history_storage.as_ref(), &pubkey).map(Box::new),
+                );
+            }
+            BLSOp::PushVote {
+                vote,
+                saved_vote_history,
+            } => {
+                let (_, store_us) =
+                    measure_us!(self.vote_history_storage.store(&saved_vote_history)?);
                 let vote_kind = vote.vote;
                 let msg = VersionedWireConsensusMessage::new_from_vote(
                     Arc::unwrap_or_clone(vote),
@@ -460,6 +509,7 @@ impl VotingServiceContext {
                         &self.leader_schedule_cache,
                     );
                 }
+                self.stats.vote_history_store_us.add_sample(store_us);
             }
             BLSOp::PushCertificates { certificates } => {
                 for certificate in certificates {
@@ -470,7 +520,12 @@ impl VotingServiceContext {
                     broadcast_consensus_message(&self.egress, &msg);
                 }
             }
-            BLSOp::RefreshVotes { votes } => {
+            BLSOp::RefreshVotes {
+                votes,
+                saved_vote_history,
+            } => {
+                let (_, store_us) =
+                    measure_us!(self.vote_history_storage.store(&saved_vote_history)?);
                 for vote in votes {
                     let msg = VersionedWireConsensusMessage::new_from_vote(
                         Arc::unwrap_or_clone(vote),
@@ -478,6 +533,7 @@ impl VotingServiceContext {
                     );
                     self.standstill_queue.insert(msg);
                 }
+                self.stats.vote_history_store_us.add_sample(store_us);
             }
             BLSOp::RefreshCertificates { certificates } => {
                 for certificate in certificates {
@@ -489,6 +545,7 @@ impl VotingServiceContext {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -530,7 +587,11 @@ fn send_to_egress(egress: &mpsc::Sender<EgressMessage>, message: EgressMessage) 
 mod tests {
     use {
         super::*,
-        crate::peer_list_updater::PeerListService,
+        crate::{
+            peer_list_updater::PeerListService,
+            vote_history::VoteHistory,
+            vote_history_storage::{NullVoteHistoryStorage, SavedVoteHistory},
+        },
         agave_votor_messages::{
             certificate::{Certificate, CertificateType},
             consensus_message::{Block, ConsensusMessage, VoteMessage},
@@ -977,6 +1038,7 @@ mod tests {
                 egress,
                 leader_schedule_cache,
                 Arc::new(RwLock::new(None)),
+                Arc::new(NullVoteHistoryStorage::default()),
             ),
             peer_list_service,
             validator_keypairs,
@@ -984,7 +1046,13 @@ mod tests {
         )
     }
 
-    #[test_case(BLSOp::PushVote { vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)) }, None)]
+    #[test_case(BLSOp::PushVote {
+        vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)),
+        saved_vote_history: Box::new(SavedVoteHistory::new(
+            &VoteHistory::new(Pubkey::default(), 0),
+            &solana_signer::null_signer::NullSigner::new(&Pubkey::default()),
+        ).unwrap().into()),
+    }, None)]
     #[test_case(BLSOp::PushCertificates {
         certificates: vec![Arc::new(Certificate {
         cert_type: CertificateType::Skip(5),
@@ -998,13 +1066,17 @@ mod tests {
     })))]
     #[test_case(BLSOp::RefreshVotes {
         votes: vec![Arc::new(test_vote(Vote::new_skip_vote(6), 1, 0))],
+        saved_vote_history: Box::new(SavedVoteHistory::new(
+            &VoteHistory::new(Pubkey::default(), 0),
+            &solana_signer::null_signer::NullSigner::new(&Pubkey::default()),
+        ).unwrap().into()),
     }, None)]
     fn test_send_message(bls_op: BLSOp, expected_message: Option<ConsensusMessage>) {
         agave_logger::setup();
 
         let expected_message = expected_message.unwrap_or_else(|| match &bls_op {
-            BLSOp::PushVote { vote } => ConsensusMessage::Vote((**vote).clone()),
-            BLSOp::RefreshVotes { votes } => ConsensusMessage::Vote((*votes[0]).clone()),
+            BLSOp::PushVote { vote, .. } => ConsensusMessage::Vote((**vote).clone()),
+            BLSOp::RefreshVotes { votes, .. } => ConsensusMessage::Vote((*votes[0]).clone()),
             _ => panic!("expected message is required for certificate operations"),
         });
 
