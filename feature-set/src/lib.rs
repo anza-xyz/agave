@@ -86,6 +86,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_90m: bool,
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
+    pub block_rewards_live_commission_collector: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -198,6 +199,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             raise_block_limit_200ms_100m: is_active(&raise_block_limit_200ms_100m::ID),
             increase_tx_v1_account_lock_limit_128: is_active(
                 &increase_tx_v1_account_lock_limit_128::ID,
+            ),
+            block_rewards_live_commission_collector: is_active(
+                &block_rewards_live_commission_collector::ID,
             ),
         }
     }
@@ -1712,6 +1716,10 @@ pub mod increase_tx_v1_account_lock_limit_128 {
     solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
 }
 
+pub mod block_rewards_live_commission_collector {
+    solana_pubkey::declare_id!("7SwSxYjg5CVHJWUfgMNg8kunYCzCVajCZMGq9uEoqDQc");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2881,6 +2889,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             increase_tx_v1_account_lock_limit_128::id(),
             "SIMD-0743: Increase transaction v1 account lock limit to 128",
+        ),
+        (
+            block_rewards_live_commission_collector::id(),
+            "SIMD-700: Block rewards use live commission collector",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

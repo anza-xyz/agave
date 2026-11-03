@@ -154,7 +154,10 @@ impl Bank {
         // `Bank::current_epoch_stakes()`.
         let feature_snapshot = self.feature_set.snapshot();
         let (collector_id, commission_bps) = {
-            let vote_account = self
+            // Use cached version of vote account for commission. This account
+            // must exist in the cache because it was part of the VAT when
+            // the epoch stakes entry was created, so `expect()` is safe.
+            let commission_vote_account = self
                 .epoch_stakes
                 .get(&self.epoch)
                 .and_then(|stakes| {
@@ -164,17 +167,41 @@ impl Bank {
                         .get(&self.leader.vote_address)
                 })
                 .expect("The vote account for the leader must exist");
-            (
+
+            // For pre-v4 vote states, defaults to the max of 10_000 bps
+            let commission_bps = commission_vote_account
+                .vote_state_view()
+                .block_revenue_commission();
+
+            let collector_id = {
+                let stakes = self.stakes_cache.stakes();
+                let vote_account = if feature_snapshot.block_rewards_live_commission_collector {
+                    // This version of the vote account may be closed before its
+                    // leader slots, so we can't `expect()`.
+                    let Some(vote_account) = stakes.vote_accounts().get(&self.leader.vote_address)
+                    else {
+                        report_deposit_error(
+                            self.slot(),
+                            &self.leader.vote_address,
+                            deposit,
+                            DepositFeeError::InvalidVoteAccount,
+                        );
+                        return deposit;
+                    };
+                    vote_account
+                } else {
+                    commission_vote_account
+                };
                 // Protection in case the leader is on a vote state without a
                 // collector id, which can happen if a dormant pre-v4 vote state
                 // accrues stake.
                 vote_account
                     .vote_state_view()
                     .block_revenue_collector()
-                    .unwrap_or(&self.leader.id),
-                // For pre-v4 vote states, defaults to the max of 10_000 bps
-                vote_account.vote_state_view().block_revenue_commission(),
-            )
+                    .cloned()
+                    .unwrap_or(self.leader.id)
+            };
+            (collector_id, commission_bps)
         };
 
         let (validator_fee, delegator_fee) = if feature_snapshot.block_revenue_sharing {
@@ -196,8 +223,8 @@ impl Bank {
         };
 
         let validator_fee_to_burn =
-            self.try_deposit_and_report(collector_id, validator_fee, || {
-                self.deposit_fees(collector_id, validator_fee)
+            self.try_deposit_and_report(&collector_id, validator_fee, || {
+                self.deposit_fees(&collector_id, validator_fee)
             });
 
         let delegator_fee_to_burn =
@@ -345,6 +372,7 @@ pub mod tests {
         solana_signer::Signer,
         solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions},
         std::sync::{Arc, RwLock},
+        test_case::test_case,
     };
 
     #[test]
@@ -364,6 +392,7 @@ pub mod tests {
             NonDefault,
             VoteAccount,
             Incinerator,
+            DeletedVoteAccount,
         }
 
         struct TestCase {
@@ -383,6 +412,7 @@ pub mod tests {
             TestCase::new(Scenario::NonDefault),
             TestCase::new(Scenario::VoteAccount),
             TestCase::new(Scenario::Incinerator),
+            TestCase::new(Scenario::DeletedVoteAccount),
         ] {
             let initial_balance = 1000;
             let mut genesis =
@@ -403,7 +433,7 @@ pub mod tests {
                         | Scenario::RentPayingAccount
                         | Scenario::NonDefault => Pubkey::new_unique(),
                         Scenario::Incinerator => incinerator::id(),
-                        Scenario::VoteAccount => *address,
+                        Scenario::VoteAccount | Scenario::DeletedVoteAccount => *address,
                     };
                     vote_state.block_revenue_collector = collector_id;
                     maybe_collector_id = Some(collector_id);
@@ -445,6 +475,12 @@ pub mod tests {
                         AccountSharedData::empty(min_rent_exempt_balance, &system_program::id());
                     bank.store_account(&collector_id, &account);
                 }
+                Scenario::DeletedVoteAccount => {
+                    bank.store_account(
+                        &collector_id,
+                        &AccountSharedData::new_with_data(0, vec![], &solana_sdk_ids::vote::id()),
+                    );
+                }
             }
 
             let initial_burn = burn;
@@ -453,7 +489,9 @@ pub mod tests {
             let new_collector_balance = bank.get_balance(&collector_id);
 
             match test_case.scenario {
-                Scenario::InvalidOwner | Scenario::RentPayingAccount => {
+                Scenario::InvalidOwner
+                | Scenario::RentPayingAccount
+                | Scenario::DeletedVoteAccount => {
                     assert_eq!(initial_collector_balance, new_collector_balance);
                     assert_eq!(initial_burn + deposit, burn);
                     let locked_rewards = bank.rewards.read().unwrap();
@@ -755,6 +793,71 @@ pub mod tests {
                     "fee should be burned when the rent transition is invalid"
                 );
             }
+        }
+    }
+
+    #[test_case(true; "enabled")]
+    #[test_case(false; "disabled")]
+    fn test_deposit_fees_uses_live_collector(enabled: bool) {
+        let mut genesis = create_genesis_config_with_leader(0, &pubkey::new_rand(), 1000);
+        let rent = Rent::default();
+        genesis.genesis_config.rent = rent.clone();
+
+        let rent_exempt_minimum = rent.minimum_balance(0);
+        assert!(rent_exempt_minimum > 1);
+
+        let mut maybe_collector_id = None;
+        let mut maybe_vote_address = None;
+        for (pubkey, account) in genesis.genesis_config.accounts.iter_mut() {
+            if account.owner == solana_sdk_ids::vote::id() {
+                let mut vote_state =
+                    VoteStateV4::deserialize(account.data(), &Pubkey::default()).unwrap();
+                let collector_id = Pubkey::new_unique();
+                vote_state.block_revenue_collector = collector_id;
+                maybe_collector_id = Some(collector_id);
+                maybe_vote_address = Some(*pubkey);
+                let versioned = VoteStateVersions::V4(Box::new(vote_state));
+                account.set_state(&versioned).unwrap();
+            }
+        }
+
+        let mut bank = Bank::new_for_tests(&genesis.genesis_config);
+        let mut feature_set = FeatureSet::all_enabled();
+        if !enabled {
+            feature_set
+                .deactivate(&agave_feature_set::block_rewards_live_commission_collector::id());
+        }
+        bank.feature_set = Arc::new(feature_set);
+
+        let collector_id = maybe_collector_id.unwrap_or(*bank.leader_id());
+        let vote_address = maybe_vote_address.unwrap();
+
+        let burned = bank.deposit_or_burn_fee(rent_exempt_minimum);
+        assert_eq!(burned, 0);
+        assert_eq!(bank.get_balance(&collector_id), rent_exempt_minimum);
+
+        // Change the collector, it gets used right away
+        let mut vote_account = bank.get_account(&vote_address).unwrap();
+        let mut vote_state =
+            VoteStateV4::deserialize(vote_account.data(), &Pubkey::default()).unwrap();
+        let new_collector_id = Pubkey::new_unique();
+        vote_state.block_revenue_collector = new_collector_id;
+        // Also set the commission to 0 to make sure the previous cached
+        // commission of 100% is used
+        vote_state.block_revenue_commission_bps = 0;
+        vote_account
+            .set_state(&VoteStateVersions::V4(Box::new(vote_state)))
+            .unwrap();
+        bank.store_account(&vote_address, &vote_account);
+
+        let burned = bank.deposit_or_burn_fee(rent_exempt_minimum);
+        assert_eq!(burned, 0);
+        if enabled {
+            assert_eq!(bank.get_balance(&new_collector_id), rent_exempt_minimum);
+            assert_eq!(bank.get_balance(&collector_id), rent_exempt_minimum);
+        } else {
+            assert_eq!(bank.get_balance(&new_collector_id), 0);
+            assert_eq!(bank.get_balance(&collector_id), rent_exempt_minimum * 2);
         }
     }
 
