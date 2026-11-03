@@ -85,6 +85,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_80m: bool,
     pub raise_block_limit_200ms_90m: bool,
     pub raise_block_limit_200ms_100m: bool,
+    pub disable_sol_alloc_free_again: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -193,6 +194,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             raise_block_limit_200ms_80m: is_active(&raise_block_limit_200ms_80m::ID),
             raise_block_limit_200ms_90m: is_active(&raise_block_limit_200ms_90m::ID),
             raise_block_limit_200ms_100m: is_active(&raise_block_limit_200ms_100m::ID),
+            disable_sol_alloc_free_again: is_active(
+                &disable_sol_alloc_free_again::ID,
+            ),
         }
     }
 }
@@ -352,6 +356,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
+            disable_sol_alloc_free_again: snapshot.disable_sol_alloc_free_again,
         }
     }
 
@@ -422,6 +427,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program,
             invoke_signed_v2,
+            disable_sol_alloc_free_again,
         }
     }
 }
@@ -1702,6 +1708,10 @@ pub mod raise_block_limit_200ms_100m {
     solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
 }
 
+pub mod disable_sol_alloc_free_again {
+    solana_pubkey::declare_id!("TodoFeatureKeyForSimdSix1111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2867,6 +2877,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             raise_block_limit_200ms_100m::id(),
             "SIMD-0698: Raise the 200ms block limit to 100M CUs",
+        ),
+        (
+            disable_sol_alloc_free_again::id(),
+            "SIMD-0706: Disable the sol_alloc_free_ syscall again",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

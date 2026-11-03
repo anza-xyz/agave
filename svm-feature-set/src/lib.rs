@@ -48,6 +48,7 @@ pub struct SVMFeatureSet {
     pub loader_v3_allow_prefunded_programdata: bool,
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
+    pub disable_sol_alloc_free_again: bool,
 }
 
 impl SVMFeatureSet {
@@ -100,6 +101,7 @@ impl SVMFeatureSet {
             loader_v3_allow_prefunded_programdata: true,
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
+            disable_sol_alloc_free_again: true,
         }
     }
 }
