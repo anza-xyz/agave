@@ -12,7 +12,7 @@ use {
     },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_accounts_db::{accounts_db::AccountsDb, storable_accounts::StorableAccounts},
-    solana_lattice_hash::lt_hash::LtHash,
+    solana_lattice_hash::{batch, lt_hash::LtHash},
     solana_pubkey::Pubkey,
     std::{
         array,
@@ -149,8 +149,10 @@ impl Bank {
         // A closure that does the loading and spawning for one chunk, so code is
         // shared whether using the thread_pool_for_loading_accounts or not.
         let bank_accounts = &self.rc.accounts;
+        // Rounding up to the lane count helps to match short states to SIMD batches.
+        let load_step = round_to_batch_lanes_count(OFF_CHAIN_CHUNK_LEN);
         let load_then_spawn = |start: usize| {
-            let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
+            let end = (start + load_step).min(accounts.len());
             let updates = (start..end).map(|index| {
                 let address = accounts.pubkey(index);
                 let prev_account = bank_accounts
@@ -164,7 +166,7 @@ impl Bank {
             self.accounts_lt_hash_async_progress.send_chunked(
                 &accounts_lt_hash_manager().thread_pool,
                 updates,
-                OFF_CHAIN_CHUNK_LEN,
+                [load_step, OFF_CHAIN_CHUNK_LEN],
             );
         };
 
@@ -174,12 +176,12 @@ impl Bank {
             thread_pool_for_loading_accounts.install(|| {
                 (0..accounts.len())
                     .into_par_iter()
-                    .step_by(OFF_CHAIN_CHUNK_LEN)
+                    .step_by(load_step)
                     .for_each(load_then_spawn);
             });
         } else {
             (0..accounts.len())
-                .step_by(OFF_CHAIN_CHUNK_LEN)
+                .step_by(load_step)
                 .for_each(load_then_spawn);
         }
     }
@@ -331,8 +333,8 @@ impl AccountsLtHashAsyncProgress {
         self.num_states_pending.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Spawns `updates` for asynchronous hashing, as jobs of `chunk_len` account states
-    /// that share a mix direction.
+    /// Spawns `updates` for asynchronous hashing, as jobs of account states sharing
+    /// a mix direction and chunked according to `chunk_lens`.
     ///
     /// Returns without waiting for the hashing. `updates` must hold each account at
     /// most once and be counted as pending twice, once per state.
@@ -344,14 +346,11 @@ impl AccountsLtHashAsyncProgress {
         self: &Arc<Self>,
         thread_pool: &WorkerPool<AccountsLtHashChunk>,
         updates: impl IntoIterator<Item = AccountsLtHashUpdate>,
-        chunk_len: usize,
+        chunk_lens: ChunkLens,
     ) {
         let mut num_updates = 0;
         let mut num_skipped_states = 0;
-        let mut chunks = [
-            (Vec::new(), MixDirection::Out),
-            (Vec::new(), MixDirection::In),
-        ];
+        let mut splitter = ChunkSplitter::new(chunk_lens);
         for update in updates {
             num_updates += 1;
             let AccountsLtHashUpdate {
@@ -359,26 +358,24 @@ impl AccountsLtHashAsyncProgress {
                 prev_account,
                 curr_account,
             } = update;
-            for ((chunk, mix), account) in chunks.iter_mut().zip([prev_account, curr_account]) {
+            for (mix, account) in [
+                (MixDirection::Out, prev_account),
+                (MixDirection::In, curr_account),
+            ] {
                 let Some(account) = account else {
                     num_skipped_states += 1;
                     continue;
                 };
-                if chunk.is_empty() {
-                    chunk.reserve_exact(chunk_len);
-                }
-                chunk.push(AccountState { address, account });
-                if chunk.len() == chunk_len {
-                    Arc::clone(self).send_chunk(thread_pool, *mix, mem::take(chunk));
+                let state = AccountState { address, account };
+                if let Some(states) = splitter.push(mix, state) {
+                    Arc::clone(self).send_chunk(thread_pool, mix, states);
                 }
             }
         }
         self.num_updates_total
             .fetch_add(num_updates, Ordering::Relaxed);
-        for (chunk, mix) in chunks {
-            if !chunk.is_empty() {
-                Arc::clone(self).send_chunk(thread_pool, mix, chunk);
-            }
+        for (states, mix) in splitter.finish() {
+            Arc::clone(self).send_chunk(thread_pool, mix, states);
         }
         if num_skipped_states > 0 {
             self.num_states_pending
@@ -422,18 +419,6 @@ impl AccountsLtHashAsyncProgress {
         self.num_updates_total.load(Ordering::Relaxed)
     }
 
-    /// Processes `state` and mixes the result into or out of `accum_lt_hash`.
-    ///
-    /// Note: Since an LtHash is large, `accum_lt_hash` is passed as an in-out parameter.
-    /// This it to avoid Rust compiler bug that fails to perform return value optimization.
-    fn process(accum_lt_hash: &mut LtHash, state: &AccountState, mix: MixDirection) {
-        let lt_hash = AccountsDb::lt_hash_account(&state.account, &state.address);
-        match mix {
-            MixDirection::In => accum_lt_hash.mix_in(&lt_hash.0),
-            MixDirection::Out => accum_lt_hash.mix_out(&lt_hash.0),
-        }
-    }
-
     /// Signals to the accounts lt hash manager that this bank has reached the end
     /// of its slot and needs all of its account updates as soon as possible.
     ///
@@ -460,6 +445,54 @@ impl AccountsLtHashAsyncProgress {
     }
 }
 
+/// Number of states per chunk, as `[short, long]`.
+type ChunkLens = [usize; 2];
+
+/// Splits states into jobs of one mix direction, keeping short states apart from long ones.
+struct ChunkSplitter {
+    chunk_lens: ChunkLens,
+    /// The states collected so far, by `[is_long][mix as usize]`.
+    chunks: [[Vec<AccountState>; 2]; 2],
+}
+
+impl ChunkSplitter {
+    fn new(chunk_lens: ChunkLens) -> Self {
+        Self {
+            chunk_lens,
+            chunks: Default::default(),
+        }
+    }
+
+    /// Returns a job once the states of the same kind reach their chunk length.
+    #[must_use]
+    fn push(&mut self, mix: MixDirection, state: AccountState) -> Option<Vec<AccountState>> {
+        let kind_index = usize::from(is_long(&state.account));
+        let chunk_len = self.chunk_lens[kind_index];
+        let chunk = &mut self.chunks[kind_index][mix as usize];
+        if chunk.is_empty() {
+            chunk.reserve_exact(chunk_len);
+        }
+        chunk.push(state);
+        (chunk.len() == chunk_len).then(|| mem::take(chunk))
+    }
+
+    /// Returns the partly filled jobs.
+    fn finish(self) -> impl Iterator<Item = (Vec<AccountState>, MixDirection)> {
+        use MixDirection::{In, Out};
+        self.chunks
+            .into_iter()
+            .flatten()
+            // Each pair of chunks is in `MixDirection` discriminant order.
+            .zip([In, Out, In, Out])
+            .filter(|(chunk, _)| !chunk.is_empty())
+    }
+}
+
+/// Returns whether the account's hash input exceeds one lane of the batched hasher.
+fn is_long(account: &AccountSharedData) -> bool {
+    AccountsDb::lt_hash_input_len(account) > batch::CHUNK_LEN
+}
+
 /// Returns how many states to put in each chunk, given the states to send in both mix
 /// directions.
 fn chunk_len(num_states: usize) -> usize {
@@ -469,6 +502,11 @@ fn chunk_len(num_states: usize) -> usize {
     num_states
         .div_ceil(NUM_ACCOUNTS_HASHER_THREADS.get() * CHUNKS_PER_THREAD)
         .max(1)
+}
+
+/// Rounds a chunk length up to a multiple of the batch lane count.
+fn round_to_batch_lanes_count(len: usize) -> usize {
+    len.next_multiple_of(batch::num_lanes())
 }
 
 /// Returns the global accounts lt hash manager.
@@ -641,11 +679,20 @@ impl BanksUpdates {
     fn send_all(&mut self, thread_pool: &WorkerPool<AccountsLtHashChunk>) {
         for mut bank in self.banks.drain(..) {
             let num_updates = bank.dedup_map.len();
+            let long_states_count: usize = bank
+                .dedup_map
+                .values()
+                .map(AccountsLtHashUpdate::long_states_count)
+                .sum();
+            // Missing states count as short, since each update accounts for two states.
+            let short_states_count = 2 * num_updates - long_states_count;
             bank.async_progress.send_chunked(
                 thread_pool,
                 bank.dedup_map.drain().map(|(_, update)| update),
-                // Each update holds up to two states, one per mix direction.
-                chunk_len(2 * num_updates),
+                [
+                    round_to_batch_lanes_count(chunk_len(short_states_count)),
+                    chunk_len(long_states_count),
+                ],
             );
             // Subtract two states per duplicate: `enqueue_for_dedup()` counted them, but
             // duplicates were never included in jobs.
@@ -687,6 +734,15 @@ impl AccountsLtHashUpdate {
             prev_account,
             curr_account,
         }
+    }
+
+    /// Returns the number of states with a long hash input.
+    fn long_states_count(&self) -> usize {
+        [&self.prev_account, &self.curr_account]
+            .into_iter()
+            .flatten()
+            .filter(|&account| is_long(account))
+            .count()
     }
 }
 
@@ -839,11 +895,16 @@ struct AccountsLtHashChunk {
 }
 
 impl AccountsLtHashChunk {
-    /// Hashes the states into the accumulator of the worker with `worker_id`.
-    fn hash(&self, worker_id: usize) {
+    /// Hashes the states through `hasher` into the accumulator of worker `worker_id`.
+    fn hash(&self, worker_id: usize, hasher: &mut batch::Accumulator) {
         let mut accumulator = self.async_progress.accumulators[worker_id].lock().unwrap();
-        for state in &self.states {
-            AccountsLtHashAsyncProgress::process(&mut accumulator, state, self.mix);
+        for AccountState { address, account } in &self.states {
+            AccountsDb::add_account_to_lt_hash(hasher, account, address);
+        }
+        let lt_hash = hasher.take_lt_hash();
+        match self.mix {
+            MixDirection::In => accumulator.mix_in(&lt_hash),
+            MixDirection::Out => accumulator.mix_out(&lt_hash),
         }
     }
 }
@@ -872,7 +933,8 @@ fn new_accounts_hasher_thread_pool() -> WorkerPool<AccountsLtHashChunk> {
         ..WorkerPoolConfig::new("solAcctsHashr", *NUM_ACCOUNTS_HASHER_THREADS)
     };
     WorkerPool::spawn(config, |worker_id| {
-        move |chunk: AccountsLtHashChunk| chunk.hash(worker_id)
+        let mut hasher = batch::Accumulator::new();
+        move |chunk: AccountsLtHashChunk| chunk.hash(worker_id, &mut hasher)
     })
     .expect("new accounts hasher worker pool")
 }
@@ -1476,6 +1538,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_chunk_splitter() {
+        const SHORT_LEN: usize = 100;
+        const HEAVY_LEN: usize = 2000;
+        let state = |data_len| AccountState {
+            address: Pubkey::new_unique(),
+            account: AccountSharedData::new_with_data(1, vec![0; data_len], &Pubkey::default()),
+        };
+        let mut splitter = ChunkSplitter::new([2, 3]);
+        let pushes = [
+            (MixDirection::In, SHORT_LEN, None),
+            (MixDirection::Out, HEAVY_LEN, None),
+            (MixDirection::In, SHORT_LEN, Some(2)),
+            (MixDirection::Out, HEAVY_LEN, None),
+            (MixDirection::Out, HEAVY_LEN, Some(3)),
+            (MixDirection::Out, SHORT_LEN, None),
+        ];
+        for (mix, data_len, expected_job_len) in pushes {
+            let job = splitter.push(mix, state(data_len));
+            assert_eq!(job.map(|job| job.len()), expected_job_len);
+        }
+        let rest: Vec<_> = splitter
+            .finish()
+            .map(|(states, mix)| (matches!(mix, MixDirection::In), states.len()))
+            .collect();
+        assert_eq!(rest, [(false, 1)]);
+    }
+
     /// A transaction writes the leader's accounts, then freeze deposits fees into
     /// them. The same accounts thus take the queued and the spawned path.
     #[test_case(Features::None; "no features")]
@@ -1557,7 +1647,7 @@ mod tests {
                 async_progress.send_chunked(
                     &accounts_lt_hash_manager().thread_pool,
                     updates,
-                    OFF_CHAIN_CHUNK_LEN,
+                    [batch::num_lanes(), OFF_CHAIN_CHUNK_LEN],
                 );
             } else {
                 async_progress.enqueue_for_dedup(updates.len(), updates);
