@@ -6,8 +6,8 @@ use {
     solana_program_runtime::{
         invoke_context::BuiltinFunctionRegisterer,
         program_cache::{
-            entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment,
-            tx_batch::ProgramCacheForTxBatch,
+            env::ProgramRuntimeEnvironment,
+            tx_batch::{ProgramCacheForTxBatch, TxBatchCacheEntry},
         },
         solana_sbpf::program::BuiltinFunctionDefinition,
     },
@@ -16,7 +16,7 @@ use {
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable},
     solana_svm_callback::AccountLoadCallback,
     solana_svm_timings::ExecuteTimings,
-    std::{collections::HashSet, sync::Arc},
+    std::collections::HashSet,
 };
 
 struct SvmBuiltinPrototype {
@@ -108,7 +108,7 @@ pub fn new_program_cache_with_builtins(slot: u64) -> ProgramCacheForTxBatch {
     for builtin in SVM_BUILTINS {
         cache.replenish(
             builtin.program_id,
-            Arc::new(ProgramCacheEntry::new_builtin(builtin.register_fn)),
+            TxBatchCacheEntry::new_builtin(builtin.register_fn),
         );
     }
 
@@ -144,7 +144,7 @@ pub fn fill_program_cache_from_accounts(
                 slot,
                 &mut ExecuteTimings::default(),
             ) {
-                program_cache.replenish(acc.0, loaded_program);
+                program_cache.replenish(acc.0, TxBatchCacheEntry::from(loaded_program.as_ref()));
             }
         }
     }
