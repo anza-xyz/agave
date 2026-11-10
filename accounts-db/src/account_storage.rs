@@ -1,12 +1,20 @@
 //! Manage the map of slot -> append vec
 
 use {
-    crate::{account_storage_entry::AccountStorageEntry, accounts_db::AccountsFileId},
+    crate::{
+        account_info::{AccountInfo, Offset, StorageLocation},
+        account_storage_entry::AccountStorageEntry,
+        accounts_db::{AccountsFileId, LoadedAccount},
+        accounts_index::account_map_entry::LockedSlotListItem,
+    },
     dashmap::DashMap,
+    log::trace,
     rand::seq::SliceRandom,
     rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator},
+    solana_account::AccountSharedData,
     solana_clock::Slot,
     solana_nohash_hasher::IntMap,
+    solana_pubkey::Pubkey,
     std::{
         ops::{Index, Range},
         sync::{
@@ -20,6 +28,54 @@ pub(crate) mod meta_entry_read;
 pub mod stored_account_info;
 
 pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>>;
+
+#[derive(Debug)]
+pub struct LoadedAccountAccessor {
+    // StoredAccountInfo can't be held directly here due to its lifetime dependency on
+    // AccountStorageEntry
+    storage_entry: Arc<AccountStorageEntry>,
+    offset: Offset,
+}
+
+impl LoadedAccountAccessor {
+    pub(crate) fn get_account_shared_data_if(
+        &mut self,
+        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
+    ) -> Option<AccountSharedData> {
+        // The storage was taken from the storage map under the index entry's lock, and holding it
+        // keeps it readable even after it is removed from the map.
+        self.storage_entry
+            .accounts
+            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
+                load_filter
+                    .as_ref()
+                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
+            })
+            .expect("a held storage is readable")
+    }
+
+    pub(crate) fn get_loaded_account<T>(
+        &mut self,
+        mut callback: impl for<'local> FnMut(LoadedAccount<'local>) -> T,
+    ) -> T {
+        // The storage was taken from the storage map under the index entry's lock, and holding it
+        // keeps it readable even after it is removed from the map.
+        self.storage_entry
+            .accounts
+            .get_stored_account_callback(self.offset, |account| {
+                callback(LoadedAccount::Stored(account))
+            })
+            .inspect_err(|err| {
+                trace!(
+                    "get_loaded_account() failed! storage slot: {}, id: {}, offset: {}, err: {err}",
+                    self.storage_entry.slot(),
+                    self.storage_entry.id(),
+                    self.offset,
+                );
+            })
+            .expect("a held storage is readable")
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct AccountStorage {
@@ -70,6 +126,26 @@ impl AccountStorage {
                     .and_then(|entry| (entry.id() == store_id).then(|| Arc::clone(entry)))
             })
             .or_else(lookup_in_map)
+    }
+
+    /// Returns the accessor for the account `slot_list_item` points to
+    pub(crate) fn get_account_accessor(
+        &self,
+        slot_list_item: LockedSlotListItem<'_, AccountInfo>,
+    ) -> LoadedAccountAccessor {
+        match slot_list_item.info().storage_location() {
+            StorageLocation::AccountsFile(store_id, offset) => {
+                // `slot_list_item` borrows the index entry's lock, and storages are removed only after
+                // the index stops referring to them, so the storage is present
+                let storage_entry = self
+                    .get_account_storage_entry(slot_list_item.slot(), store_id)
+                    .expect("the storage of a locked index entry is present");
+                LoadedAccountAccessor {
+                    storage_entry,
+                    offset,
+                }
+            }
+        }
     }
 
     /// returns true if shrink in progress is NOT active

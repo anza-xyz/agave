@@ -49,7 +49,7 @@ use {
         accounts_index::{
             AccountSecondaryIndexes, AccountsIndex, IndexKey, ReclaimsSlotList,
             ReclaimsWithNewestSlot, ScanFilter, Startup, UpsertReclaim,
-            account_map_entry::LockedSlotListItem, in_mem_accounts_index::StartupStats,
+            in_mem_accounts_index::StartupStats,
         },
         accounts_scan::{ScanConfig, ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
@@ -532,54 +532,6 @@ pub enum PopulateReadCache {
     True,
     /// Do not populate the read cache with loaded accounts
     False,
-}
-
-#[derive(Debug)]
-pub struct LoadedAccountAccessor {
-    // StoredAccountInfo can't be held directly here due to its lifetime dependency on
-    // AccountStorageEntry
-    storage_entry: Arc<AccountStorageEntry>,
-    offset: Offset,
-}
-
-impl LoadedAccountAccessor {
-    fn get_account_shared_data_if(
-        &mut self,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<AccountSharedData> {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
-                load_filter
-                    .as_ref()
-                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
-            })
-            .expect("a held storage is readable")
-    }
-
-    fn get_loaded_account<T>(
-        &mut self,
-        mut callback: impl for<'local> FnMut(LoadedAccount<'local>) -> T,
-    ) -> T {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_stored_account_callback(self.offset, |account| {
-                callback(LoadedAccount::Stored(account))
-            })
-            .inspect_err(|err| {
-                trace!(
-                    "get_loaded_account() failed! storage slot: {}, id: {}, offset: {}, err: {err}",
-                    self.storage_entry.slot(),
-                    self.storage_entry.id(),
-                    self.offset,
-                );
-            })
-            .expect("a held storage is readable")
-    }
 }
 
 pub enum LoadedAccount<'a> {
@@ -2454,7 +2406,7 @@ impl AccountsDb {
                     return;
                 }
 
-                let mut account_accessor = self.get_account_accessor(slot_list_item);
+                let mut account_accessor = self.storage.get_account_accessor(slot_list_item);
 
                 let account_slot = account_accessor.get_loaded_account(|loaded_account| {
                     (pubkey, loaded_account.take_account(), slot)
@@ -2701,7 +2653,7 @@ impl AccountsDb {
                 .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
                     (
                         slot_list_item.slot(),
-                        self.get_account_accessor(slot_list_item),
+                        self.storage.get_account_accessor(slot_list_item),
                     )
                 })?;
         self.load_account_stats
@@ -2747,27 +2699,6 @@ impl AccountsDb {
             }
             (false, stored)
         })
-    }
-
-    #[cfg_attr(test, qualifiers(pub(crate)))]
-    fn get_account_accessor(
-        &self,
-        slot_list_item: LockedSlotListItem<'_, AccountInfo>,
-    ) -> LoadedAccountAccessor {
-        match slot_list_item.info().storage_location() {
-            StorageLocation::AccountsFile(store_id, offset) => {
-                // `slot_list_item` borrows the index entry's lock, and storages are removed only after
-                // the index stops referring to them, so the storage is present
-                let storage_entry = self
-                    .storage
-                    .get_account_storage_entry(slot_list_item.slot(), store_id)
-                    .expect("the storage of a locked index entry is present");
-                LoadedAccountAccessor {
-                    storage_entry,
-                    offset,
-                }
-            }
-        }
     }
 
     #[cfg_attr(test, qualifiers(pub(crate)))]
@@ -3584,7 +3515,8 @@ impl AccountsDb {
                             .accounts_index
                             .get_with_and_then(&pubkey, ancestors, false, |slot_list_item| {
                                 (!slot_list_item.info().is_zero_lamport()).then(|| {
-                                    self.get_account_accessor(slot_list_item)
+                                    self.storage
+                                        .get_account_accessor(slot_list_item)
                                         .get_loaded_account(|loaded_account| {
                                             Self::lt_hash_account(&loaded_account, &pubkey)
                                         })
@@ -3609,7 +3541,8 @@ impl AccountsDb {
                 // mix out whatever older version the index walk produced (if any)
                 self.accounts_index
                     .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
-                        self.get_account_accessor(slot_list_item)
+                        self.storage
+                            .get_account_accessor(slot_list_item)
                             .get_loaded_account(|loaded_account| {
                                 cache_lt_hash
                                     .mix_out(&Self::lt_hash_account(&loaded_account, pubkey).0);
@@ -3645,7 +3578,8 @@ impl AccountsDb {
             self.accounts_index
                 .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
                     (!slot_list_item.info().is_zero_lamport()).then(|| {
-                        self.get_account_accessor(slot_list_item)
+                        self.storage
+                            .get_account_accessor(slot_list_item)
                             .get_loaded_account(|loaded_account| loaded_account.lamports())
                     })
                 })
@@ -5149,7 +5083,7 @@ impl AccountsDb {
                             // the info in 'max' is the most recent, current info for this pubkey
                             return;
                         }
-                        let mut accessor = self.get_account_accessor(slot_list_item);
+                        let mut accessor = self.storage.get_account_accessor(slot_list_item);
                         accessor.get_loaded_account(|loaded_account| {
                             let data_len = loaded_account.data_len();
                             let lamports = loaded_account.lamports();

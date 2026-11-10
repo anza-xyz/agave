@@ -37,7 +37,7 @@ impl AccountsDb {
             .get_with_and_then(pubkey, &ancestors, false, |slot_list_item| {
                 // If a slot was found, ensure it was the requested slot
                 assert_eq!(slot_list_item.slot(), slot);
-                let mut accessor = self.get_account_accessor(slot_list_item);
+                let mut accessor = self.storage.get_account_accessor(slot_list_item);
                 accessor.get_account_shared_data_if(NO_LOAD_FILTER).unwrap()
             })
     }
