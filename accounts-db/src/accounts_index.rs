@@ -268,6 +268,28 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.get_bin(pubkey).get_internal_inner(pubkey, callback)
     }
 
+    /// Calls `f` under `pubkey`'s slot list lock if `slot` is its newest version
+    pub(crate) fn if_newest_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        slot: Slot,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.get_and_then(pubkey, |entry| {
+            let mut result = None;
+            if let Some(entry) = entry {
+                let slot_list = entry.slot_list_read_lock();
+                if self
+                    .latest_slot(None, &slot_list, None)
+                    .is_some_and(|newest| slot_list[newest].0 == slot)
+                {
+                    result = Some(f());
+                }
+            }
+            (false, result)
+        })
+    }
+
     /// Gets the index's entry for `pubkey`, with `ancestors`,
     /// and applies `callback` to it
     pub(crate) fn get_with_and_then<R>(

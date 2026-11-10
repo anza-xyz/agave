@@ -2667,38 +2667,15 @@ impl AccountsDb {
             && populate_read_cache == PopulateReadCache::True
             && !account.is_zero_lamport()
         {
-            self.store_in_read_cache_if_newest(pubkey, slot, account);
+            // Store only while `slot` is the newest version in the index, under the entry's lock;
+            // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
+            // and `purge_slots_for_snapshot_minimizer` rely on this.
+            self.accounts_index.if_newest_and_then(pubkey, slot, || {
+                self.read_only_accounts_cache
+                    .store(*pubkey, slot, account.clone())
+            });
         }
         maybe_account.map(|account| (account, slot))
-    }
-
-    /// Stores `account` in the read cache if `slot` is the newest version of `pubkey` in the
-    /// index. Returns whether it was stored.
-    fn store_in_read_cache_if_newest(
-        &self,
-        pubkey: &Pubkey,
-        slot: Slot,
-        account: &AccountSharedData,
-    ) -> bool {
-        // Store only while `slot` is the newest version in the index, under the entry's lock;
-        // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
-        // and `purge_slots_for_snapshot_minimizer` rely on this.
-        self.accounts_index.get_and_then(pubkey, |entry| {
-            let mut stored = false;
-            if let Some(entry) = entry {
-                let slot_list = entry.slot_list_read_lock();
-                if self
-                    .accounts_index
-                    .latest_slot(None, &slot_list, None)
-                    .is_some_and(|newest| slot_list[newest].0 == slot)
-                {
-                    self.read_only_accounts_cache
-                        .store(*pubkey, slot, account.clone());
-                    stored = true;
-                }
-            }
-            (false, stored)
-        })
     }
 
     #[cfg_attr(test, qualifiers(pub(crate)))]
@@ -4094,7 +4071,15 @@ impl AccountsDb {
             let pubkey = accounts.pubkey(index);
             let stored = accounts.data_len(index) >= MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH
                 && accounts.account(index, |account| {
-                    self.store_in_read_cache_if_newest(pubkey, slot, &account.take_account())
+                    self.accounts_index
+                        .if_newest_and_then(pubkey, slot, || {
+                            self.read_only_accounts_cache.store(
+                                *pubkey,
+                                slot,
+                                account.take_account(),
+                            )
+                        })
+                        .is_some()
                 });
             if !stored {
                 self.read_only_accounts_cache
