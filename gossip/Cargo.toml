@@ -81,6 +81,7 @@ thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 bs58 = { workspace = true, features = ["alloc"] }
 criterion = { workspace = true }
 num_cpus = { workspace = true }
