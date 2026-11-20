@@ -110,6 +110,7 @@ Release channels have their own copy of this changelog:
   could be deployed.
 * `solana program close` now returns an error when the account address isn't valid, instead of
   closing every buffer account that matches the authority
+* `agave-ledger-tool program run` now enforces the execution budget specified by `--limit`.
 
 ### solana-client
 
