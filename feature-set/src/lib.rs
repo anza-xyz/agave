@@ -86,7 +86,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_90m: bool,
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
-    pub disable_sol_alloc_free_again: bool,
+    pub disable_sol_alloc_free: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -200,9 +200,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             increase_tx_v1_account_lock_limit_128: is_active(
                 &increase_tx_v1_account_lock_limit_128::ID,
             ),
-            disable_sol_alloc_free_again: is_active(
-                &disable_sol_alloc_free_again::ID,
-            ),
+            disable_sol_alloc_free: is_active(&disable_sol_alloc_free::ID),
         }
     }
 }
@@ -362,7 +360,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
-            disable_sol_alloc_free_again: snapshot.disable_sol_alloc_free_again,
+            disable_sol_alloc_free: snapshot.disable_sol_alloc_free,
         }
     }
 
@@ -433,7 +431,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program,
             invoke_signed_v2,
-            disable_sol_alloc_free_again,
+            disable_sol_alloc_free,
         }
     }
 }
@@ -1718,8 +1716,8 @@ pub mod increase_tx_v1_account_lock_limit_128 {
     solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
 }
 
-pub mod disable_sol_alloc_free_again {
-    solana_pubkey::declare_id!("TodoFeatureKeyForSimdSix1111111111111111111");
+pub mod disable_sol_alloc_free {
+    solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
@@ -2893,8 +2891,8 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0743: Increase transaction v1 account lock limit to 128",
         ),
         (
-            disable_sol_alloc_free_again::id(),
-            "SIMD-0706: Disable the sol_alloc_free_ syscall again",
+            disable_sol_alloc_free::id(),
+            "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
