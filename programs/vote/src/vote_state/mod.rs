@@ -39,6 +39,9 @@ fn get_vote_state_handler_checked(
             if versioned.is_uninitialized() {
                 return Err(InstructionError::UninitializedAccount);
             }
+            if let VoteStateVersionsInline::V5(state) = versioned {
+                return VoteStateHandler::from_v5(state);
+            }
             let vote_state =
                 handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
             Ok(VoteStateHandler::new_v4(vote_state))
@@ -200,6 +203,27 @@ pub fn update_commission_bps<S: std::hash::BuildHasher>(
     vote_state.set_vote_account_state(vote_account)
 }
 
+/// Update one V5 commission schedule without discarding the other history.
+pub fn update_commission_v5<S: std::hash::BuildHasher>(
+    vote_account: &mut BorrowedInstructionAccount,
+    commission_bps: u16,
+    kind: CommissionKind,
+    signers: &HashSet<Pubkey, S>,
+    clock: &Clock,
+) -> Result<(), InstructionError> {
+    let mut state = VoteStateHandler::from_account_data(vote_account.get_data())?;
+    verify_authorized_signer(state.authorized_withdrawer(), signers)?;
+    let inflation = matches!(kind, CommissionKind::InflationRewards);
+    state.set_commission_effective_epoch(clock.leader_schedule_epoch.saturating_add(1), inflation);
+    match kind {
+        CommissionKind::InflationRewards => {
+            state.set_inflation_rewards_commission_bps(commission_bps)
+        }
+        CommissionKind::BlockRevenue => state.set_block_revenue_commission_bps(commission_bps),
+    }
+    state.set_vote_account_state(vote_account)
+}
+
 /// Validates the collector per SIMD-0232 and returns its pubkey.
 ///
 /// The designated commission collector must either be equal to the vote
@@ -310,12 +334,7 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
         // Can't use `get_vote_state_handler_checked`, since it will convert
         // the underlying vote state to v4.
         // SIMD-0123 requires an *initialized v4*.
-        let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-        if let VoteStateVersionsInline::V4(vote_state_v4) = versioned {
-            Ok(VoteStateHandler::new_v4(vote_state_v4))
-        } else {
-            Err(InstructionError::InvalidAccountData)
-        }
+        VoteStateHandler::from_account_data(vote_account.get_data())
     }?;
 
     // CPI to System: Transfer from sender to vote account.
@@ -474,6 +493,10 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
+    if vote_account.get_data().get(..4) == Some(&4u32.to_le_bytes()) {
+        VoteStateHandler::from_account_data(vote_account.get_data())?;
+        return Err(InstructionError::AccountAlreadyInitialized);
+    }
     VoteStateHandler::check_vote_account_length(&mut vote_account, target_version)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
@@ -527,6 +550,10 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
+    if vote_account.get_data().get(..4) == Some(&4u32.to_le_bytes()) {
+        VoteStateHandler::from_account_data(vote_account.get_data())?;
+        return Err(InstructionError::AccountAlreadyInitialized);
+    }
     VoteStateHandler::check_vote_account_length(vote_account, target_version)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
@@ -665,14 +692,13 @@ mod tests {
     fn test_vote_state_versions_inline_decodes_v5() {
         use solana_vote_interface::state::{
             VoteInitV2,
-            vote_state_v5::{Location, VOTE_STATE_V5_SIZE, VoteStateV5},
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         };
 
         let state = VoteStateV5::new(
             &VoteInitV2::default(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
-            Location::try_new(6_378_137, 0, 0).unwrap(),
             &Clock::default(),
         );
         let expected = VoteStateVersionsInline::V5(state.clone());
@@ -704,10 +730,8 @@ mod tests {
         assert!(VoteStateVersionsInline::deserialize(account).is_err());
 
         assert!(!expected.is_uninitialized());
-        assert_eq!(
-            VoteStateHandler::try_new_from_vote_state_versions(expected).err(),
-            Some(InstructionError::InvalidAccountData),
-        );
+        let handler = VoteStateHandler::try_new_from_vote_state_versions(expected).unwrap();
+        assert_eq!(handler.updated_v5(), Ok(Some(state)));
     }
 
     #[test]

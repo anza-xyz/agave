@@ -159,6 +159,19 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             vote_state::update_validator_identity(&mut me, target_version, node_pubkey, &signers)
         }
         VoteInstruction::UpdateCommission(commission) => {
+            if me.get_data().get(..4) == Some(&4u32.to_le_bytes()) {
+                let clock = invoke_context
+                    .environment_config
+                    .sysvar_cache()
+                    .get_clock()?;
+                return vote_state::update_commission_v5(
+                    &mut me,
+                    u16::from(commission).saturating_mul(100),
+                    solana_vote_interface::instruction::CommissionKind::InflationRewards,
+                    &signers,
+                    &clock,
+                );
+            }
             vote_state::update_commission(&mut me, target_version, commission, &signers)
         }
         VoteInstruction::RemovedVote
@@ -238,14 +251,36 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         VoteInstruction::UpdateCommissionBps {
             commission_bps,
             kind,
-        } => vote_state::update_commission_bps(
-            &mut me,
-            target_version,
-            commission_bps,
-            kind,
-            &signers,
-            invoke_context.get_feature_set().block_revenue_sharing,
-        ),
+        } => {
+            if matches!(
+                kind,
+                solana_vote_interface::instruction::CommissionKind::BlockRevenue
+            ) && !invoke_context.get_feature_set().block_revenue_sharing
+            {
+                return Err(InstructionError::InvalidInstructionData);
+            }
+            if me.get_data().get(..4) == Some(&4u32.to_le_bytes()) {
+                let clock = invoke_context
+                    .environment_config
+                    .sysvar_cache()
+                    .get_clock()?;
+                return vote_state::update_commission_v5(
+                    &mut me,
+                    commission_bps,
+                    kind,
+                    &signers,
+                    &clock,
+                );
+            }
+            vote_state::update_commission_bps(
+                &mut me,
+                target_version,
+                commission_bps,
+                kind,
+                &signers,
+                invoke_context.get_feature_set().block_revenue_sharing,
+            )
+        }
         VoteInstruction::UpdateCommissionCollector(kind) => {
             instruction_context.check_number_of_instruction_accounts(3)?;
 

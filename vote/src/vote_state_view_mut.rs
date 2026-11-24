@@ -210,17 +210,8 @@ mod tests {
 
     #[test]
     fn v5_increment_and_reset_pending_delegator_rewards() {
-        use solana_vote_interface::state::vote_state_v5::{Location, VOTE_STATE_V5_SIZE};
-        let mut state = VoteStateV5::from_vote_state_v4(
-            VoteStateV4 {
-                bls_pubkey_compressed: Some([1; 48]),
-                pending_delegator_rewards: 7,
-                ..Default::default()
-            },
-            Location::try_new(4051542, 618526, 4870645).unwrap(),
-            3,
-        )
-        .unwrap();
+        use solana_vote_interface::state::vote_state_v5::VOTE_STATE_V5_SIZE;
+        let mut state = crate::vote_state_v5::tests::state();
         state.pending_delegator_rewards = 7;
         let mut bytes = vec![0; VOTE_STATE_V5_SIZE];
         state.write_account_data(&mut bytes).unwrap();
@@ -245,17 +236,8 @@ mod tests {
 
     #[test]
     fn v5_pending_delegator_rewards_at_any_alignment() {
-        use solana_vote_interface::state::vote_state_v5::Location;
-        let state = VoteStateV5::from_vote_state_v4(
-            VoteStateV4 {
-                bls_pubkey_compressed: Some([1; 48]),
-                pending_delegator_rewards: 7,
-                ..Default::default()
-            },
-            Location::try_new(4051542, 618526, 4870645).unwrap(),
-            3,
-        )
-        .unwrap();
+        let mut state = crate::vote_state_v5::tests::state();
+        state.pending_delegator_rewards = 7;
         let mut storage = vec![0xff; VOTE_STATE_V5_SIZE + 8];
         for offset in 0..8 {
             let bytes = &mut storage[offset..offset + VOTE_STATE_V5_SIZE];

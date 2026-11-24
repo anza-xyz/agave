@@ -27,7 +27,7 @@ use {
             BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout,
             MAX_EPOCH_CREDITS_HISTORY, VoteInit, VoteInitV2, VoteState1_14_11, VoteStateV3,
             VoteStateV4,
-            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
+            vote_state_v5::{NullableSlot, VOTE_STATE_V5_SIZE, VoteStateV5},
         },
     },
     std::{
@@ -186,9 +186,97 @@ enum TargetVoteState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoteStateHandler {
     target_state: TargetVoteState,
+    // Preserve V5's bounded histories and reserved fields when operating through
+    // the common-field API. Serialization never writes the V4 projection.
+    v5: Option<solana_vote_interface::state::vote_state_v5::VoteStateV5>,
+    commission_effective_epoch: Option<(Epoch, bool)>,
 }
 
 impl VoteStateHandler {
+    pub fn from_account_data(data: &[u8]) -> Result<Self, InstructionError> {
+        Self::try_new_from_vote_state_versions(VoteStateVersionsInline::deserialize(data)?)
+    }
+
+    pub(super) fn from_v5(state: VoteStateV5) -> Result<Self, InstructionError> {
+        let mut handler = Self::new_v4(solana_vote::vote_state_v5::common_fields(&state)?);
+        handler.v5 = Some(state);
+        Ok(handler)
+    }
+
+    pub(crate) fn set_commission_effective_epoch(&mut self, epoch: Epoch, inflation: bool) {
+        self.commission_effective_epoch = Some((epoch, inflation));
+    }
+
+    pub(super) fn updated_v5(
+        &self,
+    ) -> Result<Option<solana_vote_interface::state::vote_state_v5::VoteStateV5>, InstructionError>
+    {
+        use solana_vote_interface::state::vote_state_v5::Commission;
+        let Some(mut state) = self.v5.clone() else {
+            return Ok(None);
+        };
+        let TargetVoteState::V4(common) = &self.target_state;
+        state.node_pubkey = common.node_pubkey;
+        state.authorized_withdrawer = common.authorized_withdrawer;
+        state.inflation_rewards_collector = common.inflation_rewards_collector;
+        state.block_revenue_collector = common.block_revenue_collector;
+        state.pending_delegator_rewards = common.pending_delegator_rewards;
+        state.bls_pubkey_compressed = common
+            .bls_pubkey_compressed
+            .ok_or(InstructionError::InvalidAccountData)?;
+        if common.last_timestamp != BlockTimestamp::default() || state.last_timestamp().is_some() {
+            state.set_last_timestamp(Some(common.last_timestamp.clone()));
+        }
+        state.latest_vote = common
+            .votes
+            .back()
+            .map(|vote| NullableSlot(vote.slot()).into())
+            .unwrap_or_default();
+        state.root_slot = common
+            .root_slot
+            .map(|slot| NullableSlot(slot).into())
+            .unwrap_or_default();
+        state.authorized_voters_mut()?.purge_before(Epoch::MAX);
+        for (&epoch, &voter) in common.authorized_voters.iter() {
+            state.authorized_voters_mut()?.update(epoch, voter)?;
+        }
+        for &(epoch, cumulative, previous) in &common.epoch_credits {
+            if (epoch, cumulative, previous) == (u64::MAX, u64::MAX, u64::MAX) {
+                continue;
+            }
+            let entries = state.accumulated_lamports_ref()?;
+            let last = entries.entries().iter().rev().find(|entry| {
+                !(entry.epoch == u64::MAX
+                    && entry.lamports == u64::MAX
+                    && entry.prev_lamports == u64::MAX)
+            });
+            if last.is_some_and(|entry| entry.epoch > epoch) {
+                continue;
+            }
+            let previous = last.map_or(0, |entry| entry.lamports);
+            if cumulative >= previous
+                && (cumulative > previous || last.is_none_or(|entry| entry.epoch != epoch))
+            {
+                state
+                    .accumulated_lamports_mut()?
+                    .update(epoch, cumulative.saturating_sub(previous))?;
+            }
+        }
+        if let Some((epoch, inflation)) = self.commission_effective_epoch {
+            if inflation {
+                state.inflation_rewards_commission_mut()?.update(
+                    epoch,
+                    Commission::new(common.inflation_rewards_commission_bps),
+                )?;
+            } else {
+                state
+                    .block_revenue_commission_mut()?
+                    .update(epoch, Commission::new(common.block_revenue_commission_bps))?;
+            }
+        }
+        Ok(Some(state))
+    }
+
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
@@ -403,6 +491,9 @@ impl VoteStateHandler {
         &self,
         vote_account: &mut BorrowedInstructionAccount,
     ) -> Result<(), InstructionError> {
+        if let Some(state) = self.updated_v5()? {
+            return Self::set_vote_account_state_v5(vote_account, &state);
+        }
         match &self.target_state {
             TargetVoteState::V4(v4) => {
                 // If the account is not large enough to store the vote state, then attempt a realloc to make it large enough.
@@ -427,7 +518,6 @@ impl VoteStateHandler {
     ///
     /// Growing needs rent exemption at the new size. Shrinking drops the tail of an older
     /// version, since the SDK accepts only v5 accounts of that exact size.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_vote_account_state_v5(
         vote_account: &mut BorrowedInstructionAccount,
         state: &VoteStateV5,
@@ -592,6 +682,8 @@ impl VoteStateHandler {
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self {
             target_state: TargetVoteState::V4(vote_state),
+            v5: None,
+            commission_effective_epoch: None,
         }
     }
 
@@ -604,8 +696,8 @@ impl VoteStateHandler {
     ) -> Result<Self, InstructionError> {
         match versions {
             VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
+            VoteStateVersionsInline::V5(state) => Self::from_v5(state),
             VoteStateVersionsInline::V3(_)
-            | VoteStateVersionsInline::V5(_)
             | VoteStateVersionsInline::V1_14_11(_)
             | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
         }
@@ -634,6 +726,9 @@ impl VoteStateHandler {
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if serialization fails.
     pub fn serialize_into(&self, data: &mut [u8]) -> Result<(), InstructionError> {
+        if let Some(state) = self.updated_v5()? {
+            return state.write_account_data(data);
+        }
         match &self.target_state {
             TargetVoteState::V4(v4) => {
                 let versioned = VoteStateVersionsRef::V4(v4);
@@ -648,6 +743,11 @@ impl VoteStateHandler {
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
     pub fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
+        if self.v5.is_some() {
+            let mut data = vec![0; len];
+            self.serialize_into(&mut data)?;
+            return Ok(data);
+        }
         let mut data = Vec::with_capacity(len);
         match &self.target_state {
             TargetVoteState::V4(v4) => {
@@ -749,14 +849,13 @@ mod tests {
     fn test_set_vote_account_state_v5_resizes_to_the_v5_size() {
         use solana_vote_interface::state::{
             VoteInitV2,
-            vote_state_v5::{Location, VOTE_STATE_V5_SIZE, VoteStateV5},
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         };
 
         let state = VoteStateV5::new(
             &VoteInitV2::default(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
-            Location::try_new(6_378_137, 0, 0).unwrap(),
             &Clock::default(),
         );
         let rent = Rent::default();
@@ -797,14 +896,13 @@ mod tests {
     fn test_vote_state_versions_ref_v5_is_a_full_account() {
         use solana_vote_interface::state::{
             VoteInitV2,
-            vote_state_v5::{Location, VOTE_STATE_V5_SIZE, VoteStateV5},
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         };
 
         let state = VoteStateV5::new(
             &VoteInitV2::default(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
-            Location::try_new(6_378_137, 0, 0).unwrap(),
             &Clock::default(),
         );
         let versioned = VoteStateVersionsRef::V5(&state);

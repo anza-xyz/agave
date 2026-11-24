@@ -20,7 +20,7 @@ use {
     solana_pubkey::Pubkey,
     solana_vote_interface::state::{
         BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout,
-        vote_state_v5::{CommissionScheduleRef, Location, VOTE_STATE_V5_DISCRIMINANT, VoteStateV5},
+        vote_state_v5::{CommissionScheduleRef, VOTE_STATE_V5_DISCRIMINANT, VoteStateV5},
     },
     std::sync::Arc,
 };
@@ -91,9 +91,8 @@ impl VoteStateView {
         }
     }
 
-    /// Location registered in a v5 account; older versions have none.
-    pub fn location(&self) -> Option<Location> {
-        self.v5().map(|state| state.location)
+    pub fn is_v5(&self) -> bool {
+        self.v5().is_some()
     }
 
     pub fn node_pubkey(&self) -> &Pubkey {
@@ -137,7 +136,10 @@ impl VoteStateView {
 
     pub fn inflation_rewards_commission(&self) -> u16 {
         if let Some(state) = self.v5() {
-            return latest_commission_bps(state.inflation_rewards_commission_ref(), 0);
+            return latest_commission_bps(
+                state.inflation_rewards_commission_ref().expect(VALIDATED),
+                0,
+            );
         }
         self.inflation_rewards_commission_view().commission_bps()
     }
@@ -148,7 +150,7 @@ impl VoteStateView {
         const NO_BLOCK_REVENUE_COMMISSION_BPS: u16 = 10_000;
         if let Some(state) = self.v5() {
             return latest_commission_bps(
-                state.block_revenue_commission_ref(),
+                state.block_revenue_commission_ref().expect(VALIDATED),
                 NO_BLOCK_REVENUE_COMMISSION_BPS,
             );
         }
@@ -219,7 +221,8 @@ impl VoteStateView {
         if let Some(state) = self.v5() {
             return state
                 .authorized_voters_ref()
-                .0
+                .expect(VALIDATED)
+                .entries()
                 .iter()
                 .rev()
                 .find(|voter| voter.epoch <= epoch)
@@ -230,7 +233,11 @@ impl VoteStateView {
 
     pub fn num_accumulated_lamports(&self) -> usize {
         if let Some(state) = self.v5() {
-            return state.accumulated_lamports_ref().0.len();
+            return state
+                .accumulated_lamports_ref()
+                .expect(VALIDATED)
+                .entries()
+                .len();
         }
         self.accumulated_lamports_view().len()
     }
@@ -239,7 +246,7 @@ impl VoteStateView {
     pub fn accumulated_lamports_iter(&self) -> impl Iterator<Item = &AccumulatedLamportsItem> + '_ {
         let v5_entries = self
             .v5()
-            .map(|state| state.accumulated_lamports_ref().0)
+            .map(|state| state.accumulated_lamports_ref().expect(VALIDATED).entries())
             .unwrap_or_default();
         let tower = self
             .v5()
@@ -255,7 +262,8 @@ impl VoteStateView {
         if let Some(state) = self.v5() {
             return state
                 .accumulated_lamports_ref()
-                .0
+                .expect(VALIDATED)
+                .entries()
                 .last()
                 .map(|entry| entry.lamports)
                 .unwrap_or(0);
@@ -344,10 +352,11 @@ impl VoteStateView {
 
 /// Returns the commission in effect, which is the latest change of a v5 schedule.
 ///
-/// The SDK validates 1 to 4 changes, so `default` is unreachable.
 fn latest_commission_bps(schedule: CommissionScheduleRef<'_>, default: u16) -> u16 {
-    debug_assert!(!schedule.bps.is_empty());
-    schedule.bps.last().map_or(default, |bps| bps.get())
+    schedule
+        .bps()
+        .last()
+        .map_or(default, |bps| bps.get_clamped())
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -377,6 +386,8 @@ impl From<VoteStateV5> for VoteStateView {
     }
 }
 
+const VALIDATED: &str = "V5 collections are validated by `VoteStateFrame::try_new`";
+
 #[derive(Debug, Clone)]
 enum VoteStateFrame {
     V1_14_11(VoteStateFrameV1_14_11),
@@ -400,10 +411,19 @@ impl VoteStateFrame {
             1 => Self::V1_14_11(VoteStateFrameV1_14_11::try_new(bytes)?),
             2 => Self::V3(VoteStateFrameV3::try_new(bytes)?),
             3 => Self::V4(VoteStateFrameV4::try_new(bytes)?),
-            VOTE_STATE_V5_DISCRIMINANT => Self::V5(Box::new(
-                VoteStateV5::from_account_data_unaligned(bytes)
-                    .map_err(|_| VoteStateViewError::InvalidVoteStateV5)?,
-            )),
+            VOTE_STATE_V5_DISCRIMINANT => {
+                let state = VoteStateV5::from_account_data_unaligned(bytes)
+                    .map_err(|_| VoteStateViewError::InvalidVoteStateV5)?;
+                // The collection accessors validate lengths on every call, so check them once here.
+                if state.inflation_rewards_commission_ref().is_err()
+                    || state.block_revenue_commission_ref().is_err()
+                    || state.authorized_voters_ref().is_err()
+                    || state.accumulated_lamports_ref().is_err()
+                {
+                    return Err(VoteStateViewError::InvalidVoteStateV5);
+                }
+                Self::V5(Box::new(state))
+            }
             _ => return Err(VoteStateViewError::UnsupportedVersion),
         })
     }
@@ -1019,7 +1039,7 @@ mod tests {
 
     #[test]
     fn test_v5_view_matches_v4_view_after_conversion() {
-        use solana_vote_interface::state::vote_state_v5::Location;
+        use solana_vote_interface::state::{VoteInitV2, vote_state_v5::NullableSlot};
 
         for credits_len in [0u64, 1, 3, 5, 8] {
             let mut v4 = new_test_vote_state_v4();
@@ -1029,12 +1049,37 @@ mod tests {
             v4.authorized_voters = AuthorizedVoters::new(3, Pubkey::new_unique());
             v4.authorized_voters.insert(7, Pubkey::new_unique());
             let v4_view = VoteStateView::from(v4.clone());
-            let v5 = VoteStateV5::from_vote_state_v4(
-                v4.clone(),
-                Location::try_new(4051542, 618526, 4870645).unwrap(),
-                20,
-            )
-            .unwrap();
+            let mut v5 = VoteStateV5::new(
+                &VoteInitV2 {
+                    node_pubkey: v4.node_pubkey,
+                    authorized_voter: v4.authorized_voters.get_authorized_voter(3).unwrap(),
+                    authorized_voter_bls_pubkey: v4.bls_pubkey_compressed.unwrap(),
+                    authorized_withdrawer: v4.authorized_withdrawer,
+                    inflation_rewards_commission_bps: v4.inflation_rewards_commission_bps,
+                    block_revenue_commission_bps: v4.block_revenue_commission_bps,
+                    ..VoteInitV2::default()
+                },
+                v4.inflation_rewards_collector,
+                v4.block_revenue_collector,
+                &Clock {
+                    epoch: 3,
+                    ..Clock::default()
+                },
+            );
+            v5.pending_delegator_rewards = v4.pending_delegator_rewards;
+            v5.authorized_voters_mut()
+                .unwrap()
+                .update(7, v4.authorized_voters.get_authorized_voter(7).unwrap())
+                .unwrap();
+            for &(epoch, lamports, prev_lamports) in &v4.epoch_credits {
+                v5.accumulated_lamports_mut()
+                    .unwrap()
+                    .update(epoch, lamports - prev_lamports)
+                    .unwrap();
+            }
+            v5.root_slot = NullableSlot(v4.root_slot.unwrap()).into();
+            v5.latest_vote = NullableSlot(v4.votes.back().unwrap().slot()).into();
+            v5.set_last_timestamp(Some(v4.last_timestamp.clone()));
             let v5_view = VoteStateView::from(v5);
 
             assert_eq!(v5_view.node_pubkey(), v4_view.node_pubkey());

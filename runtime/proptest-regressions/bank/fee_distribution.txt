@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c1fd3e746cdbd02d78ab794cc883602f078d9ac55da47bea4485b0345200b39b # shrinks to commission = 51255, total_fee = 17278765522036353354
+cc 32c26755cf47f9005b8c66d2dbbb035322ff54d5a332287c1afdacbf487d6514 # shrinks to commission = 53362, total_fee = 2748456104779542458

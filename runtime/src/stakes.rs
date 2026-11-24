@@ -247,6 +247,24 @@ impl<T: Clone> Stakes<T> {
         )
     }
 
+    pub fn clone_and_filter_for_vat_with_v5_minimum(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        minimum_v5_balance: u64,
+        block_revenue_sharing: bool,
+    ) -> Stakes<T> {
+        Self::new(
+            self.vote_accounts.clone_and_filter_for_vat_with_v5_minimum(
+                max_vote_accounts,
+                minimum_vote_account_balance,
+                minimum_v5_balance,
+                block_revenue_sharing,
+            ),
+            self.epoch,
+        )
+    }
+
     pub fn vote_accounts(&self) -> &VoteAccounts {
         &self.vote_accounts
     }
@@ -880,8 +898,8 @@ pub(crate) mod tests {
         solana_stake_history::StakeHistoryEntry,
         solana_stake_interface::{self as stake, state::StakeStateV2},
         solana_vote_interface::state::{
-            BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4, VoteStateVersions,
-            vote_state_v5::{Location, VOTE_STATE_V5_SIZE, VoteStateV5},
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInitV2, VoteStateV4, VoteStateVersions,
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         },
         solana_vote_program::vote_state,
         test_case::test_matrix,
@@ -1113,15 +1131,19 @@ pub(crate) mod tests {
             VoteStateVersions::V4(v4) => *v4,
             _ => unreachable!(),
         };
-        let v5 = VoteStateV5::from_vote_state_v4(
-            VoteStateV4 {
-                bls_pubkey_compressed: Some([1; BLS_PUBLIC_KEY_COMPRESSED_SIZE]),
-                ..v4
+        let v5 = VoteStateV5::new(
+            &VoteInitV2 {
+                node_pubkey: v4.node_pubkey,
+                authorized_voter_bls_pubkey: [1; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                ..VoteInitV2::default()
             },
-            Location::try_new(4051542, 618526, 4870645).unwrap(),
-            4,
-        )
-        .unwrap();
+            v4.inflation_rewards_collector,
+            v4.block_revenue_collector,
+            &solana_clock::Clock {
+                epoch: 4,
+                ..solana_clock::Clock::default()
+            },
+        );
         let mut data = vec![0; VOTE_STATE_V5_SIZE];
         v5.write_account_data(&mut data).unwrap();
         vote_account.set_data_from_slice(&data);
@@ -1136,10 +1158,8 @@ pub(crate) mod tests {
         assert_eq!(vote_accounts.get_delegated_stake(&vote_pubkey), 10);
         drop(stakes);
 
-        // A dirty reserved tail makes the account invalid, so it leaves the cache.
-        let mut dirty = data.clone();
-        dirty[VOTE_STATE_V5_SIZE - 1] = 1;
-        vote_account.set_data_from_slice(&dirty);
+        // A truncated account is invalid, so it leaves the cache.
+        vote_account.set_data_from_slice(&data[..VOTE_STATE_V5_SIZE - 1]);
         stakes_cache.check_and_store(&vote_pubkey, &vote_account, None, false, false);
         assert!(
             stakes_cache
