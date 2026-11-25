@@ -118,7 +118,6 @@ use {
         accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
-        accounts_index::IndexKey,
         accounts_scan::ScanResult,
         accounts_update_notifier_interface::AccountsUpdateNotifier,
         ancestors::Ancestors,
@@ -5313,21 +5312,6 @@ impl Bank {
         self.rc
             .accounts
             .load_by_program(&self.ancestors, self.bank_id, program_id)
-    }
-
-    pub fn get_filtered_indexed_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        index_key: &IndexKey,
-        filter: F,
-        byte_limit_for_scan: Option<usize>,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_index_key_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            index_key,
-            filter,
-            byte_limit_for_scan,
-        )
     }
 
     pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
