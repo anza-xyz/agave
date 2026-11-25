@@ -115,7 +115,7 @@ use {
             DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
         },
         account_storage_entry::AccountStorageEntry,
-        accounts::{AccountAddressFilter, Accounts},
+        accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
         accounts_index::IndexKey,
@@ -5394,21 +5394,6 @@ impl Bank {
             return Some((account, slot));
         }
         None
-    }
-
-    pub fn get_largest_accounts(
-        &self,
-        num: usize,
-        filter_by_address: &HashSet<Pubkey>,
-        filter: AccountAddressFilter,
-    ) -> ScanResult<Vec<(Pubkey, u64)>> {
-        self.rc.accounts.load_largest_accounts(
-            &self.ancestors,
-            self.bank_id,
-            num,
-            filter_by_address,
-            filter,
-        )
     }
 
     /// Return the accumulated executed transaction count
