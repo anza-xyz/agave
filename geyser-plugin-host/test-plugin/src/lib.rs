@@ -32,6 +32,10 @@ impl GeyserPlugin for TestPlugin {
     }
 }
 
+// The host test finds the library built for it by matching this id, which differs between builds.
+#[unsafe(no_mangle)]
+pub static AGAVE_GEYSER_TEST_PLUGIN_BUILD_ID: &str = env!("PLUGIN_BUILD_ID");
+
 // Match the constructor type used by load_plugin_from_config.
 #[unsafe(no_mangle)]
 pub fn _create_plugin() -> *mut dyn GeyserPlugin {

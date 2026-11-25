@@ -611,6 +611,7 @@ mod tests {
         let library_name = libloading::library_filename(PLUGIN_CRATE.replace('-', "_"));
         // Cargo 1.99 builds the library next to the test executable, and cargo 1.100 in
         // `build/<crate>/<hash>/out/`, beside the test's own unit directory.
+        let build_id = agave_geyser_plugin_host_test_plugin::AGAVE_GEYSER_TEST_PLUGIN_BUILD_ID;
         let exe = std::env::current_exe().unwrap();
         let library = exe
             .ancestors()
@@ -621,8 +622,13 @@ mod tests {
             .map(|unit| unit.path().join("out"))
             .chain([exe.parent().unwrap().into()])
             .map(|dir| dir.join(&library_name))
-            .filter(|path| path.is_file())
-            .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+            .find(|path| {
+                std::fs::read(path).is_ok_and(|bytes| {
+                    bytes
+                        .windows(build_id.len())
+                        .any(|id| id == build_id.as_bytes())
+                })
+            })
             .expect("missing test plugin");
 
         for relative in [false, true] {
