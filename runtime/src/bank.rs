@@ -5315,19 +5315,6 @@ impl Bank {
             .load_by_program(&self.ancestors, self.bank_id, program_id)
     }
 
-    pub fn get_filtered_program_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        program_id: &Pubkey,
-        filter: F,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_program_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            program_id,
-            filter,
-        )
-    }
-
     pub fn get_filtered_indexed_accounts<F: Fn(&AccountSharedData) -> bool>(
         &self,
         index_key: &IndexKey,
