@@ -389,13 +389,7 @@ fn get_gossip_address(matches: &ArgMatches, entrypoint_addrs: &[SocketAddr]) -> 
     let bind_address = parse_bind_address(matches, entrypoint_addrs);
     SocketAddr::new(
         bind_address,
-        value_t!(matches, "gossip_port", u16).unwrap_or_else(|_| {
-            solana_net_utils::find_available_port_in_range(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                (0, 1),
-            )
-            .expect("unable to find an available gossip port")
-        }),
+        value_t!(matches, "gossip_port", u16).unwrap_or(0),
     )
 }
 
