@@ -113,7 +113,7 @@ solana-client = { path = "../client", features = ["dev-context-only-utils"] }
 solana-faucet = { path = "../faucet", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-fee-calculator = { workspace = true }
 solana-fee-structure = { workspace = true }
-solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
+solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-nonce = { workspace = true, features = ["wincode"] }
 solana-nonce-account = { workspace = true, features = ["wincode"] }
 solana-presigner = { workspace = true }
