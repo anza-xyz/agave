@@ -220,10 +220,7 @@ pub fn execute(
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
-    let gossip_port = value_t!(matches, "gossip_port", u16).or_else(|_| {
-        solana_net_utils::find_available_port_in_range(bind_ip_addr, (0, 1))
-            .map_err(|err| format!("unable to find an available gossip port: {err}"))
-    })?;
+    let gossip_port = value_t!(matches, "gossip_port", u16).unwrap_or(0);
 
     let public_tpu_addr = matches
         .value_of("public_tpu_addr")
