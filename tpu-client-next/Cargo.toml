@@ -56,7 +56,7 @@ crossbeam-channel = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
 solana-commitment-config = { workspace = true }
-solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
+solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true }
 solana-signer = { workspace = true }
 solana-streamer = { path = "../streamer", features = ["agave-unstable-api", "dev-context-only-utils"] }
