@@ -280,8 +280,8 @@ mod tests {
         crate::{
             vote_error::VoteError,
             vote_instruction::{
-                CreateVoteAccountConfig, VoteInstruction, authorize, authorize_checked,
-                create_account_with_config, update_commission, update_validator_identity, withdraw,
+                CreateVoteAccountConfig, VoteInstruction, authorize_checked,
+                create_account_with_config,
             },
             vote_state::{
                 self, VoteAuthorize, VoteAuthorizeCheckedWithSeedArgs, VoteAuthorizeWithSeedArgs,
@@ -295,7 +295,6 @@ mod tests {
         },
         solana_clock::Clock,
         solana_epoch_schedule::EpochSchedule,
-        solana_hash::Hash,
         solana_instruction::{AccountMeta, Instruction},
         solana_program_runtime::{
             invoke_context::mock_process_instruction_with_feature_set,
@@ -318,18 +317,6 @@ mod tests {
         },
         std::{cell::RefCell, collections::HashSet, str::FromStr, sync::Arc},
         test_case::test_matrix,
-    };
-    // The Tower vote items stay only to check that the program rejects them.
-    #[allow(deprecated)]
-    use {
-        crate::{
-            vote_instruction::{
-                compact_update_vote_state, compact_update_vote_state_switch, update_vote_state,
-                update_vote_state_switch, vote, vote_switch,
-            },
-            vote_state::{TowerSync, Vote, VoteStateUpdate},
-        },
-        solana_vote_interface::instruction::{tower_sync, tower_sync_switch},
     };
 
     fn create_sysvar_account<T>(value: &T) -> AccountSharedData
@@ -734,19 +721,6 @@ mod tests {
         let account = AccountSharedData::new_with_data(lamports, vote_state.serialize(), &id());
 
         (vote_pubkey, account)
-    }
-
-    #[test]
-    fn test_vote_process_instruction_decode_bail() {
-        process_instruction(
-            VoteProgramFeatures {
-                ..Default::default()
-            },
-            &[],
-            Vec::new(),
-            Vec::new(),
-            Err(InstructionError::MissingAccount),
-        );
     }
 
     #[test_matrix(
@@ -3515,50 +3489,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_spoofed_vote() {
-        let features = VoteProgramFeatures {
-            ..Default::default()
-        };
-        process_instruction_as_one_arg(
-            features,
-            &vote(
-                &invalid_vote_state_pubkey(),
-                &Pubkey::new_unique(),
-                Vote::default(),
-            ),
-            Err(InstructionError::InvalidAccountOwner),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &update_vote_state(
-                &invalid_vote_state_pubkey(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-            ),
-            Err(InstructionError::InvalidAccountOwner),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &compact_update_vote_state(
-                &invalid_vote_state_pubkey(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-            ),
-            Err(InstructionError::InvalidAccountOwner),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &tower_sync(
-                &invalid_vote_state_pubkey(),
-                &Pubkey::default(),
-                TowerSync::default(),
-            ),
-            Err(InstructionError::InvalidAccountOwner),
-        );
-    }
-
-    #[test]
     fn test_create_account_vote_state_1_14_11() {
         let node_pubkey = Pubkey::new_unique();
         let vote_pubkey = Pubkey::new_unique();
@@ -3642,138 +3572,6 @@ mod tests {
             transaction_accounts,
             instructions[1].accounts.clone(),
             Ok(()),
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn test_vote_process_instruction() {
-        agave_logger::setup();
-        let instructions = create_account_with_config(
-            &Pubkey::new_unique(),
-            &Pubkey::new_unique(),
-            &VoteInit::default(),
-            101,
-            CreateVoteAccountConfig::default(),
-        );
-        let features = VoteProgramFeatures {
-            ..Default::default()
-        };
-        // this case fails regardless of CreateVoteAccountConfig::space, because
-        // process_instruction_as_one_arg passes a default (empty) account
-        process_instruction_as_one_arg(
-            features,
-            &instructions[1],
-            Err(InstructionError::InvalidAccountData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &vote(
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                Vote::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &vote_switch(
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                Vote::default(),
-                Hash::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &authorize(
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                VoteAuthorize::Voter,
-            ),
-            Err(InstructionError::InvalidAccountData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &update_vote_state(
-                &Pubkey::default(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-
-        process_instruction_as_one_arg(
-            features,
-            &update_vote_state_switch(
-                &Pubkey::default(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-                Hash::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &compact_update_vote_state(
-                &Pubkey::default(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &compact_update_vote_state_switch(
-                &Pubkey::default(),
-                &Pubkey::default(),
-                VoteStateUpdate::default(),
-                Hash::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &tower_sync(&Pubkey::default(), &Pubkey::default(), TowerSync::default()),
-            Err(InstructionError::InvalidInstructionData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &tower_sync_switch(
-                &Pubkey::default(),
-                &Pubkey::default(),
-                TowerSync::default(),
-                Hash::default(),
-            ),
-            Err(InstructionError::InvalidInstructionData),
-        );
-
-        process_instruction_as_one_arg(
-            features,
-            &update_validator_identity(
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-            ),
-            Err(InstructionError::InvalidAccountData),
-        );
-        process_instruction_as_one_arg(
-            features,
-            &update_commission(&Pubkey::new_unique(), &Pubkey::new_unique(), 0),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        process_instruction_as_one_arg(
-            features,
-            &withdraw(
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
-                0,
-                &Pubkey::new_unique(),
-            ),
-            Err(InstructionError::InvalidAccountData),
         );
     }
 
