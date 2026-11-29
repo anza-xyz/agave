@@ -17,10 +17,11 @@ use {
     solana_slot_hashes::SlotHashes,
     solana_svm_feature_set::SVMFeatureSet,
     solana_sysvar_id::SysvarId,
+    solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
         id,
         vote_processor::{DEFAULT_COMPUTE_UNITS, Entrypoint},
-        vote_state::{VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
     },
     std::{cell::RefCell, collections::HashSet, str::FromStr, sync::Arc},
 };
@@ -212,4 +213,38 @@ pub fn create_default_rent_account() -> AccountSharedData {
 
 pub fn create_default_clock_account() -> AccountSharedData {
     create_sysvar_account(&Clock::default())
+}
+
+pub fn create_test_account_with_authorized() -> (Pubkey, Pubkey, Pubkey, AccountSharedData) {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let authorized_voter = solana_pubkey::new_rand();
+    let authorized_withdrawer = solana_pubkey::new_rand();
+    let account =
+        create_test_account_with_provided_authorized(&authorized_voter, &authorized_withdrawer);
+
+    (
+        vote_pubkey,
+        authorized_voter,
+        authorized_withdrawer,
+        account,
+    )
+}
+
+pub fn create_test_account_with_provided_authorized(
+    authorized_voter: &Pubkey,
+    authorized_withdrawer: &Pubkey,
+) -> AccountSharedData {
+    let node_pubkey = solana_pubkey::new_rand();
+
+    vote_state::create_v4_account_with_authorized(
+        &node_pubkey,
+        authorized_voter,
+        [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+        authorized_withdrawer,
+        0,
+        authorized_withdrawer,
+        0,
+        &node_pubkey,
+        100,
+    )
 }
