@@ -3,14 +3,12 @@ use {
     solana_pubkey::Pubkey, std::sync::RwLock,
 };
 
-/// Bundles the caches consulted on the gossip signature-verification path:
-/// `verifying_keys` and `simd0376_verifying_keys` memoise decompressed Ed25519
-/// points per pubkey for the strict and the SIMD-0376 rules respectively, and
+/// Bundles the two caches consulted on the gossip signature-verification path:
+/// `verifying_keys` memoises decompressed Ed25519 points per pubkey, and
 /// `verified_values` short-circuits sigverify entirely for CrdsValue hashes that
 /// were already verified.
 pub(crate) struct SigVerifyCache {
-    pub(crate) verifying_keys: VerifyingKeyCache<ed25519_dalek::VerifyingKey>,
-    pub(crate) simd0376_verifying_keys: VerifyingKeyCache<solana_ed25519::ed_sigs::VerificationKey>,
+    pub(crate) verifying_keys: VerifyingKeyCache,
     pub(crate) verified_values: VerifiedCrdsCache,
 }
 
@@ -18,7 +16,6 @@ impl SigVerifyCache {
     pub(crate) fn new() -> Self {
         Self {
             verifying_keys: VerifyingKeyCache::new(),
-            simd0376_verifying_keys: VerifyingKeyCache::new(),
             verified_values: VerifiedCrdsCache::new(),
         }
     }
@@ -59,23 +56,23 @@ impl VerifiedCrdsCache {
 /// decompression on the gossip receive path. Sized to the CRDS unique-pubkey
 /// capacity. Insert only after the signature verifies, so the cache can't be
 /// seeded with arbitrary pubkeys to evict useful entries.
-pub(crate) struct VerifyingKeyCache<K> {
-    cache: RwLock<LruCache<Pubkey, K>>,
+pub(crate) struct VerifyingKeyCache {
+    cache: RwLock<LruCache<Pubkey, solana_ed25519::ed_sigs::VerificationKey>>,
 }
 
-impl<K: Copy> VerifyingKeyCache<K> {
+impl VerifyingKeyCache {
     pub(crate) fn new() -> Self {
         Self {
             cache: RwLock::new(LruCache::new(CRDS_UNIQUE_PUBKEY_CAPACITY)),
         }
     }
 
-    pub(crate) fn get(&self, pubkey: &Pubkey) -> Option<K> {
+    pub(crate) fn get(&self, pubkey: &Pubkey) -> Option<solana_ed25519::ed_sigs::VerificationKey> {
         self.cache.read().unwrap().get(pubkey).copied()
     }
 
     /// Insert only after a signature against `vk` has verified.
-    pub(crate) fn insert(&self, pubkey: Pubkey, vk: K) {
+    pub(crate) fn insert(&self, pubkey: Pubkey, vk: solana_ed25519::ed_sigs::VerificationKey) {
         self.cache.write().unwrap().put(pubkey, vk);
     }
 }

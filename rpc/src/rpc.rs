@@ -5,12 +5,8 @@ use solana_runtime::installed_scheduler_pool::{
 };
 use {
     crate::{
-        filter::filter_allows,
-        max_slots::MaxSlots,
-        optimistically_confirmed_bank_tracker::OptimisticallyConfirmedBank,
-        parsed_token_accounts::*,
-        rpc_cache::{LargestAccountsCache, RankMapCache},
-        rpc_health::*,
+        max_slots::MaxSlots, optimistically_confirmed_bank_tracker::OptimisticallyConfirmedBank,
+        parsed_token_accounts::*, rpc_cache::RankMapCache, rpc_health::*,
     },
     agave_snapshots::{paths as snapshot_paths, snapshot_config::SnapshotConfig},
     agave_transaction_view::{
@@ -32,11 +28,7 @@ use {
         parse_account_data::SplTokenAdditionalDataV2,
         parse_token::{UiTokenAmount, is_known_spl_token_id, token_amount_to_ui_amount_v3},
     },
-    solana_accounts_db::{
-        accounts::AccountAddressFilter,
-        accounts_index::{AccountIndex, AccountSecondaryIndexes, IndexKey},
-        accounts_scan::ScanResult,
-    },
+    solana_accounts_db::accounts_index::AccountSecondaryIndexes,
     solana_clock::{Epoch, Slot, UnixTimestamp},
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
     solana_entry::entry::Entry,
@@ -55,19 +47,17 @@ use {
     solana_metrics::inc_new_counter_info,
     solana_net_utils::Protocol,
     solana_perf::{packet::PACKET_DATA_SIZE, sigverify::verify_transaction_view_signatures},
-    solana_program_pack::Pack,
-    solana_pubkey::{PUBKEY_BYTES, Pubkey},
+    solana_pubkey::Pubkey,
     solana_rpc_client_api::{
         config::*,
         custom_error::RpcCustomError,
-        filter::{Memcmp, RpcFilterType},
+        filter::RpcFilterType,
         request::{
             DELINQUENT_VALIDATOR_SLOT_DISTANCE, MAX_GET_CONFIRMED_BLOCKS_RANGE,
             MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT, MAX_GET_INFLATION_REWARD_ADDRESSES,
             MAX_GET_PROGRAM_ACCOUNT_FILTERS, MAX_GET_SIGNATURE_STATUSES_QUERY_ITEMS,
             MAX_GET_SLOT_LEADERS, MAX_MULTIPLE_ACCOUNTS,
-            MAX_RPC_VOTE_ACCOUNT_INFO_EPOCH_CREDITS_HISTORY, NUM_LARGEST_ACCOUNTS,
-            TokenAccountsFilter,
+            MAX_RPC_VOTE_ACCOUNT_INFO_EPOCH_CREDITS_HISTORY,
         },
         response::{Response as RpcResponse, *},
     },
@@ -76,7 +66,6 @@ use {
         bank_forks::BankForks,
         commitment::{BlockCommitmentArray, BlockCommitmentCache},
         epoch_stakes::{BLSPubkeyStakeEntry, VersionedEpochStakes},
-        non_circulating_supply::{NonCirculatingSupply, calculate_non_circulating_supply},
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
     },
@@ -87,7 +76,6 @@ use {
     solana_storage_bigtable::Error as StorageError,
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction::sanitized::MessageHash,
-    solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
     solana_transaction_error::TransactionError,
     solana_transaction_status::{
         BlockEncodingOptions, ConfirmedBlock, ConfirmedTransactionStatusWithSignature,
@@ -97,10 +85,6 @@ use {
     },
     solana_validator_exit::Exit,
     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
-    spl_generic_token::{
-        token::{SPL_TOKEN_ACCOUNT_MINT_OFFSET, SPL_TOKEN_ACCOUNT_OWNER_OFFSET},
-        token_2022::{self, ACCOUNTTYPE_ACCOUNT},
-    },
     spl_token_2022_interface::{
         extension::{
             BaseStateWithExtensions, StateWithExtensions,
@@ -109,8 +93,8 @@ use {
         state::{Account as TokenAccount, Mint},
     },
     std::{
-        cmp::{Reverse, max, min},
-        collections::{BinaryHeap, HashMap, HashSet},
+        cmp::{max, min},
+        collections::{HashMap, HashSet},
         convert::TryFrom,
         net::SocketAddr,
         num::NonZeroUsize,
@@ -141,8 +125,6 @@ mod transaction {
 }
 
 pub mod account_resolver;
-
-type RpcCustomResult<T> = std::result::Result<T, RpcCustomError>;
 
 pub const MAX_REQUEST_BODY_SIZE: usize = 50 * (1 << 10); // 50kB
 pub const PERFORMANCE_SAMPLES_LIMIT: usize = 720;
@@ -287,11 +269,11 @@ pub struct JsonRpcRequestProcessor {
     transaction_sender: Sender<TransactionInfo>,
     bigtable_ledger_storage: Option<solana_storage_bigtable::LedgerStorage>,
     optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-    largest_accounts_cache: Arc<RwLock<LargestAccountsCache>>,
     rank_map_cache: Arc<RankMapCache>,
     max_slots: Arc<MaxSlots>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
     max_complete_transaction_status_slot: Arc<AtomicU64>,
+    max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     runtime: Arc<Runtime>,
 }
@@ -329,57 +311,6 @@ impl JsonRpcRequestProcessor {
             return Err(RpcCustomError::TransactionHistoryNotAvailable.into());
         }
         Ok(())
-    }
-
-    async fn calculate_non_circulating_supply(
-        &self,
-        bank: &Arc<Bank>,
-    ) -> ScanResult<NonCirculatingSupply> {
-        let bank = Arc::clone(bank);
-        self.runtime
-            .spawn_blocking(move || calculate_non_circulating_supply(&bank))
-            .await
-            .expect("Failed to spawn blocking task")
-    }
-
-    pub async fn get_filtered_indexed_accounts(
-        &self,
-        bank: &Arc<Bank>,
-        index_key: &IndexKey,
-        program_id: &Pubkey,
-        filters: Vec<RpcFilterType>,
-        sort_results: bool,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        let bank = Arc::clone(bank);
-        let index_key = index_key.to_owned();
-        let program_id = program_id.to_owned();
-        let byte_limit_for_scans = self.config.scan_results_limit_bytes;
-        let mut accounts = self
-            .runtime
-            .spawn_blocking(move || {
-                bank.get_filtered_indexed_accounts(
-                    &index_key,
-                    |account| {
-                        // The program-id account index checks for Account owner on inclusion.
-                        // However, due to the current AccountsDb implementation, an account may
-                        // remain in storage as a zero-lamport AccountSharedData::Default() after
-                        // being wiped and reinitialized in later updates. We include the redundant
-                        // filters here to avoid returning these accounts.
-                        account.owner().eq(&program_id)
-                            && filters
-                                .iter()
-                                .all(|filter_type| filter_allows(filter_type, account))
-                    },
-                    byte_limit_for_scans,
-                )
-            })
-            .await
-            .expect("Failed to spawn blocking task")?;
-        if sort_results {
-            // Avoid copying pubkeys (using Ord::cmp(a, b) silences clippy::unnecessary_sort_by).
-            accounts.sort_unstable_by(|(addr_a, _), (addr_b, _)| Ord::cmp(addr_a, addr_b));
-        }
-        Ok(accounts)
     }
 
     #[allow(deprecated)]
@@ -452,11 +383,11 @@ impl JsonRpcRequestProcessor {
         genesis_hash: Hash,
         bigtable_ledger_storage: Option<solana_storage_bigtable::LedgerStorage>,
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-        largest_accounts_cache: Arc<RwLock<LargestAccountsCache>>,
         rank_map_cache: Arc<RankMapCache>,
         max_slots: Arc<MaxSlots>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         max_complete_transaction_status_slot: Arc<AtomicU64>,
+        max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         runtime: Arc<Runtime>,
     ) -> (Self, Receiver<TransactionInfo>) {
@@ -475,11 +406,11 @@ impl JsonRpcRequestProcessor {
                 transaction_sender,
                 bigtable_ledger_storage,
                 optimistically_confirmed_bank,
-                largest_accounts_cache,
                 rank_map_cache,
                 max_slots,
                 leader_schedule_cache,
                 max_complete_transaction_status_slot,
+                max_complete_and_rooted_transaction_status_slot,
                 prioritization_fee_cache,
                 runtime,
             },
@@ -560,11 +491,11 @@ impl JsonRpcRequestProcessor {
             transaction_sender,
             bigtable_ledger_storage: None,
             optimistically_confirmed_bank,
-            largest_accounts_cache: Arc::new(RwLock::new(LargestAccountsCache::new(30))),
             rank_map_cache: Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
             max_slots: Arc::new(MaxSlots::default()),
             leader_schedule_cache,
             max_complete_transaction_status_slot: Arc::new(AtomicU64::default()),
+            max_complete_and_rooted_transaction_status_slot: Arc::new(AtomicU64::default()),
             prioritization_fee_cache: Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
         }
@@ -637,76 +568,6 @@ impl JsonRpcRequestProcessor {
     ) -> u64 {
         self.bank(commitment)
             .get_minimum_balance_for_rent_exemption(data_len)
-    }
-
-    pub async fn get_program_accounts(
-        &self,
-        program_id: Pubkey,
-        config: Option<RpcAccountInfoConfig>,
-        mut filters: Vec<RpcFilterType>,
-        with_context: bool,
-        sort_results: bool,
-    ) -> Result<OptionalContext<Vec<RpcKeyedAccount>>> {
-        let RpcAccountInfoConfig {
-            encoding,
-            data_slice: data_slice_config,
-            commitment,
-            min_context_slot,
-        } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
-        let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
-        optimize_filters(&mut filters);
-        let keyed_accounts = {
-            if let Some(owner) = get_spl_token_owner_filter(&program_id, &filters)? {
-                self.get_filtered_spl_token_accounts_by_owner(
-                    Arc::clone(&bank),
-                    program_id,
-                    owner,
-                    filters,
-                    sort_results,
-                )
-                .await?
-            } else if let Some(mint) = get_spl_token_mint_filter(&program_id, &filters)? {
-                self.get_filtered_spl_token_accounts_by_mint(
-                    Arc::clone(&bank),
-                    program_id,
-                    mint,
-                    filters,
-                    sort_results,
-                )
-                .await?
-            } else {
-                self.get_filtered_program_accounts(
-                    Arc::clone(&bank),
-                    program_id,
-                    filters,
-                    sort_results,
-                )
-                .await?
-            }
-        };
-        let accounts = if is_known_spl_token_id(&program_id)
-            && encoding == UiAccountEncoding::JsonParsed
-        {
-            get_parsed_token_accounts(Arc::clone(&bank), keyed_accounts.into_iter()).collect()
-        } else {
-            keyed_accounts
-                .into_iter()
-                .map(|(pubkey, account)| {
-                    Ok(RpcKeyedAccount {
-                        pubkey: pubkey.to_string(),
-                        account: encode_account(&account, &pubkey, encoding, data_slice_config)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        Ok(match with_context {
-            true => OptionalContext::Context(new_response(&bank, accounts)),
-            false => OptionalContext::NoContext(accounts),
-        })
     }
 
     fn is_stake_reward(reward_type: RewardType) -> bool {
@@ -1169,114 +1030,6 @@ impl JsonRpcRequestProcessor {
         Ok(bank.transaction_count())
     }
 
-    fn get_cached_largest_accounts(
-        &self,
-        filter: &Option<RpcLargestAccountsFilter>,
-    ) -> Option<(u64, Vec<RpcAccountBalance>)> {
-        let largest_accounts_cache = self.largest_accounts_cache.read().unwrap();
-        largest_accounts_cache.get_largest_accounts(filter)
-    }
-
-    fn set_cached_largest_accounts(
-        &self,
-        filter: &Option<RpcLargestAccountsFilter>,
-        slot: u64,
-        accounts: &[RpcAccountBalance],
-    ) {
-        let mut largest_accounts_cache = self.largest_accounts_cache.write().unwrap();
-        largest_accounts_cache.set_largest_accounts(filter, slot, accounts)
-    }
-
-    #[allow(clippy::result_large_err)]
-    async fn get_largest_accounts(
-        &self,
-        config: Option<RpcLargestAccountsConfig>,
-    ) -> RpcCustomResult<RpcResponse<Vec<RpcAccountBalance>>> {
-        let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
-
-        if let Some((slot, accounts)) = self.get_cached_largest_accounts(&config.filter) {
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: accounts,
-            })
-        } else {
-            let (addresses, address_filter) = if let Some(filter) = config.clone().filter {
-                let non_circulating_supply = self
-                    .calculate_non_circulating_supply(&bank)
-                    .await
-                    .map_err(|e| RpcCustomError::ScanError {
-                        message: e.to_string(),
-                    })?;
-                let addresses = non_circulating_supply.accounts.into_iter().collect();
-                let address_filter = match filter {
-                    RpcLargestAccountsFilter::Circulating => AccountAddressFilter::Exclude,
-                    RpcLargestAccountsFilter::NonCirculating => AccountAddressFilter::Include,
-                };
-                (addresses, address_filter)
-            } else {
-                (HashSet::new(), AccountAddressFilter::Exclude)
-            };
-            let accounts = self
-                .runtime
-                .spawn_blocking({
-                    let bank = Arc::clone(&bank);
-                    move || {
-                        bank.get_largest_accounts(NUM_LARGEST_ACCOUNTS, &addresses, address_filter)
-                    }
-                })
-                .await
-                .expect("Failed to spawn blocking task")
-                .map_err(|e| RpcCustomError::ScanError {
-                    message: e.to_string(),
-                })?
-                .into_iter()
-                .map(|(address, lamports)| RpcAccountBalance {
-                    address: address.to_string(),
-                    lamports,
-                })
-                .collect::<Vec<RpcAccountBalance>>();
-
-            self.set_cached_largest_accounts(&config.filter, bank.slot(), &accounts);
-            Ok(new_response(&bank, accounts))
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
-    async fn get_supply(
-        &self,
-        config: Option<RpcSupplyConfig>,
-    ) -> RpcCustomResult<RpcResponse<RpcSupply>> {
-        let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
-        let non_circulating_supply =
-            self.calculate_non_circulating_supply(&bank)
-                .await
-                .map_err(|e| RpcCustomError::ScanError {
-                    message: e.to_string(),
-                })?;
-        let total_supply = bank.capitalization();
-        let non_circulating_accounts = if config.exclude_non_circulating_accounts_list {
-            vec![]
-        } else {
-            non_circulating_supply
-                .accounts
-                .iter()
-                .map(|pubkey| pubkey.to_string())
-                .collect()
-        };
-
-        Ok(new_response(
-            &bank,
-            RpcSupply {
-                total: total_supply,
-                circulating: total_supply - non_circulating_supply.lamports,
-                non_circulating: non_circulating_supply.lamports,
-                non_circulating_accounts,
-            },
-        ))
-    }
-
     fn get_vote_accounts(
         &self,
         config: Option<RpcGetVoteAccountsConfig>,
@@ -1290,9 +1043,6 @@ impl JsonRpcRequestProcessor {
         };
 
         let bank = self.bank(config.commitment);
-        let commission_rate_in_basis_points = bank
-            .feature_set
-            .is_active(&agave_feature_set::commission_rate_in_basis_points::id());
         let vote_accounts = bank.vote_accounts();
         let epoch_vote_accounts = bank
             .epoch_vote_accounts(bank.get_epoch_and_slot_index(bank.slot()).0)
@@ -1314,32 +1064,24 @@ impl JsonRpcRequestProcessor {
 
                 let vote_state_view = account.vote_state_view();
                 let last_vote = vote_state_view.last_voted_slot().unwrap_or(0);
-                let num_epoch_credits = vote_state_view.num_epoch_credits();
+                let num_epoch_credits = vote_state_view.num_accumulated_lamports();
                 let epoch_credits = vote_state_view
-                    .epoch_credits_iter()
+                    .accumulated_lamports_iter()
                     .skip(
                         num_epoch_credits
                             .saturating_sub(MAX_RPC_VOTE_ACCOUNT_INFO_EPOCH_CREDITS_HISTORY),
                     )
                     .map(Into::into)
                     .collect();
+                let commission_bps = vote_state_view.inflation_rewards_commission();
 
                 Some(RpcVoteAccountInfo {
                     vote_pubkey: vote_pubkey.to_string(),
                     node_pubkey: vote_state_view.node_pubkey().to_string(),
                     activated_stake: *activated_stake,
-                    commission: if commission_rate_in_basis_points {
-                        // Derive percent from native bps, clamping to u8::MAX.
-                        let bps = vote_state_view.inflation_rewards_commission();
-                        bps.div_ceil(100).min(u8::MAX as u16) as u8
-                    } else {
-                        vote_state_view.commission()
-                    },
-                    inflation_rewards_commission_bps: Some(if commission_rate_in_basis_points {
-                        vote_state_view.inflation_rewards_commission()
-                    } else {
-                        vote_state_view.commission() as u16 * 100
-                    }),
+                    // Derive percent from native bps, clamping to u8::MAX.
+                    commission: commission_bps.div_ceil(100).min(u8::MAX as u16) as u8,
+                    inflation_rewards_commission_bps: Some(commission_bps),
                     root_slot: vote_state_view.root_slot().unwrap_or(0),
                     epoch_credits,
                     epoch_vote_account: epoch_vote_accounts.contains_key(vote_pubkey),
@@ -1425,16 +1167,23 @@ impl JsonRpcRequestProcessor {
         Ok(())
     }
 
-    fn check_blockstore_writes_complete(&self, slot: Slot) -> Result<()> {
-        if slot
-            > self
-                .max_complete_transaction_status_slot
-                .load(Ordering::SeqCst)
-        {
+    fn check_blockstore_writes_complete(slot: Slot, max_complete_slot: &AtomicU64) -> Result<()> {
+        if slot > max_complete_slot.load(Ordering::SeqCst) {
             Err(RpcCustomError::BlockStatusNotAvailableYet { slot }.into())
         } else {
             Ok(())
         }
+    }
+
+    fn highest_complete_transaction_history_root(&self) -> Slot {
+        self.block_commitment_cache
+            .read()
+            .unwrap()
+            .highest_super_majority_root()
+            .min(
+                self.max_complete_and_rooted_transaction_status_slot
+                    .load(Ordering::SeqCst),
+            )
     }
 
     #[allow(clippy::result_large_err)]
@@ -1469,7 +1218,10 @@ impl JsonRpcRequestProcessor {
                 .unwrap()
                 .highest_super_majority_root()
         {
-            self.check_blockstore_writes_complete(slot)?;
+            Self::check_blockstore_writes_complete(
+                slot,
+                &self.max_complete_and_rooted_transaction_status_slot,
+            )?;
             let result = self
                 .runtime
                 .spawn_blocking({
@@ -1515,7 +1267,18 @@ impl JsonRpcRequestProcessor {
             // Check if block is confirmed
             let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
             if confirmed_bank.status_cache_ancestors().contains(&slot) {
-                self.check_blockstore_writes_complete(slot)?;
+                let max_complete_slot = if self
+                    .bank_forks
+                    .read()
+                    .unwrap()
+                    .migration_status()
+                    .is_alpenglow_enabled()
+                {
+                    &self.max_complete_and_rooted_transaction_status_slot
+                } else {
+                    &self.max_complete_transaction_status_slot
+                };
+                Self::check_blockstore_writes_complete(slot, max_complete_slot)?;
                 let result = self
                     .runtime
                     .spawn_blocking({
@@ -1740,6 +1503,8 @@ impl JsonRpcRequestProcessor {
     }
 
     pub async fn get_block_time(&self, slot: Slot) -> Result<Option<UnixTimestamp>> {
+        self.check_if_transaction_history_enabled()?;
+
         if slot == 0 {
             return Ok(Some(self.genesis_creation_time()));
         }
@@ -1750,6 +1515,10 @@ impl JsonRpcRequestProcessor {
                 .unwrap()
                 .highest_super_majority_root()
         {
+            Self::check_blockstore_writes_complete(
+                slot,
+                &self.max_complete_and_rooted_transaction_status_slot,
+            )?;
             let result = self.blockstore.get_rooted_block_time(slot);
             self.check_blockstore_root(&result, slot)?;
             if result.is_err()
@@ -1765,7 +1534,7 @@ impl JsonRpcRequestProcessor {
             Ok(result.ok())
         } else {
             let r_bank_forks = self.bank_forks.read().unwrap();
-            if let Some(bank) = r_bank_forks.get(slot) {
+            if let Some(bank) = r_bank_forks.get(slot).filter(|bank| bank.is_frozen()) {
                 Ok(Some(bank.clock().unix_timestamp))
             } else {
                 Err(RpcCustomError::BlockNotAvailable { slot }.into())
@@ -1814,32 +1583,42 @@ impl JsonRpcRequestProcessor {
             self.check_if_transaction_history_enabled()?;
         }
 
+        let commitment = config
+            .commitment
+            .unwrap_or_else(CommitmentConfig::processed);
+        let highest_complete_transaction_history_root =
+            self.highest_complete_transaction_history_root();
+        let gate_transaction_history = search_transaction_history && commitment.is_finalized();
+        if gate_transaction_history
+            && highest_complete_transaction_history_root
+                < config.min_context_slot.unwrap_or_default()
+        {
+            return Err(RpcCustomError::MinContextSlotNotReached {
+                context_slot: highest_complete_transaction_history_root,
+            }
+            .into());
+        }
+
         // Default to processed to preserve this method's historical behavior
         // for callers that do not pass a commitment.
         let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment: Some(
-                config
-                    .commitment
-                    .unwrap_or_else(CommitmentConfig::processed),
-            ),
+            commitment: Some(commitment),
             min_context_slot: config.min_context_slot,
         })?;
         let mut statuses: Vec<Option<TransactionStatus>> = vec![];
 
         for signature in signatures {
             let status = if let Some(status) = self.get_transaction_status(signature, &bank) {
-                Some(status)
+                (!gate_transaction_history
+                    || status.slot <= highest_complete_transaction_history_root)
+                    .then_some(status)
             } else if search_transaction_history {
                 if let Some(status) = self
                     .blockstore
                     .get_rooted_transaction_status(signature)
                     .map_err(|_| Error::internal_error())?
                     .filter(|(slot, _status_meta)| {
-                        slot <= &self
-                            .block_commitment_cache
-                            .read()
-                            .unwrap()
-                            .highest_super_majority_root()
+                        *slot <= highest_complete_transaction_history_root
                     })
                     .map(|(slot, status_meta)| {
                         let err = status_meta.status.clone().err();
@@ -1857,8 +1636,8 @@ impl JsonRpcRequestProcessor {
                     bigtable_ledger_storage
                         .get_signature_status(&signature)
                         .await
-                        .map(Some)
-                        .unwrap_or(None)
+                        .ok()
+                        .filter(|status| status.slot <= highest_complete_transaction_history_root)
                 } else {
                     None
                 }
@@ -1867,7 +1646,15 @@ impl JsonRpcRequestProcessor {
             };
             statuses.push(status);
         }
-        Ok(new_response(&bank, statuses))
+        let context_slot = if gate_transaction_history {
+            highest_complete_transaction_history_root
+        } else {
+            bank.slot()
+        };
+        Ok(RpcResponse {
+            context: RpcResponseContext::new(context_slot),
+            value: statuses,
+        })
     }
 
     fn get_transaction_status(
@@ -1927,6 +1714,8 @@ impl JsonRpcRequestProcessor {
         check_is_at_least_confirmed(commitment)?;
 
         let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+        let highest_complete_transaction_history_root =
+            self.highest_complete_transaction_history_root();
         // Fail fast, before consulting the blockstore or bigtable, when this
         // node's view at the requested commitment is behind the caller's
         // minimum. Mirrors getSignaturesForAddress.
@@ -1934,10 +1723,7 @@ impl JsonRpcRequestProcessor {
         let context_slot = if commitment.is_confirmed() {
             confirmed_bank.slot()
         } else {
-            self.block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
+            highest_complete_transaction_history_root
         };
         if context_slot < min_context_slot {
             return Err(RpcCustomError::MinContextSlotNotReached { context_slot }.into());
@@ -1963,30 +1749,34 @@ impl JsonRpcRequestProcessor {
                 |confirmed_tx_with_meta: ConfirmedTransactionWithStatusMeta| -> Result<EncodedConfirmedTransactionWithStatusMeta> {
                     Ok(confirmed_tx_with_meta.encode(encoding, max_supported_transaction_version).map_err(RpcCustomError::from)?)
                 };
+        let is_in_confirmed_bank = |slot| {
+            commitment.is_confirmed()
+                && confirmed_bank
+                    .get_signature_status_slot(&signature)
+                    .is_some_and(|(signature_slot, _)| signature_slot == slot)
+        };
+        // Confirmed history above the complete root must use the current bank's block time.
+        let refresh_block_time = |transaction: &mut ConfirmedTransactionWithStatusMeta| {
+            if transaction.block_time.is_none()
+                || transaction.slot > highest_complete_transaction_history_root
+            {
+                let r_bank_forks = self.bank_forks.read().unwrap();
+                transaction.block_time = r_bank_forks
+                    .get(transaction.slot)
+                    .map(|bank| bank.clock().unix_timestamp);
+            }
+        };
 
         match confirmed_transaction.unwrap_or(None) {
             Some(mut confirmed_transaction) => {
-                if commitment.is_confirmed()
-                    && confirmed_bank // should be redundant
-                        .status_cache_ancestors()
-                        .contains(&confirmed_transaction.slot)
-                {
-                    if confirmed_transaction.block_time.is_none() {
-                        let r_bank_forks = self.bank_forks.read().unwrap();
-                        confirmed_transaction.block_time = r_bank_forks
-                            .get(confirmed_transaction.slot)
-                            .map(|bank| bank.clock().unix_timestamp);
-                    }
+                // The confirmed-bank notification waits for this signature's TSS batch, which is
+                // ordered after any purge for the recreated bank.
+                if is_in_confirmed_bank(confirmed_transaction.slot) {
+                    refresh_block_time(&mut confirmed_transaction);
                     return Ok(Some(encode_transaction(confirmed_transaction)?));
                 }
 
-                if confirmed_transaction.slot
-                    <= self
-                        .block_commitment_cache
-                        .read()
-                        .unwrap()
-                        .highest_super_majority_root()
-                {
+                if confirmed_transaction.slot <= highest_complete_transaction_history_root {
                     return Ok(Some(encode_transaction(confirmed_transaction)?));
                 }
             }
@@ -1996,6 +1786,15 @@ impl JsonRpcRequestProcessor {
                         .get_confirmed_transaction(&signature)
                         .await
                         .unwrap_or(None)
+                        .and_then(|mut transaction| {
+                            let is_current = is_in_confirmed_bank(transaction.slot);
+                            if is_current {
+                                refresh_block_time(&mut transaction);
+                            }
+                            (transaction.slot <= highest_complete_transaction_history_root
+                                || is_current)
+                                .then_some(transaction)
+                        })
                         .map(encode_transaction)
                         .transpose();
                 }
@@ -2023,18 +1822,36 @@ impl JsonRpcRequestProcessor {
             .read()
             .unwrap()
             .highest_super_majority_root();
-        let highest_slot = if commitment.is_confirmed() {
-            let confirmed_bank = self.get_bank_with_config(config)?;
-            confirmed_bank.slot()
+        let highest_complete_transaction_history_root = highest_super_majority_root.min(
+            self.max_complete_and_rooted_transaction_status_slot
+                .load(Ordering::SeqCst),
+        );
+        let confirmed_bank = if commitment.is_confirmed() {
+            Some(self.get_bank_with_config(config)?)
         } else {
             let min_context_slot = config.min_context_slot.unwrap_or_default();
-            if highest_super_majority_root < min_context_slot {
+            if highest_complete_transaction_history_root < min_context_slot {
                 return Err(RpcCustomError::MinContextSlotNotReached {
-                    context_slot: highest_super_majority_root,
+                    context_slot: highest_complete_transaction_history_root,
                 }
                 .into());
             }
-            highest_super_majority_root
+            None
+        };
+        let highest_slot = confirmed_bank
+            .as_ref()
+            .map_or(highest_complete_transaction_history_root, |bank| {
+                bank.slot()
+            });
+        // Above the complete transaction-history root, only expose signatures from the current
+        // confirmed bank. Its notification is dependency-gated on the corresponding TSS batch.
+        let is_visible = |slot: Slot, signature: &Signature| {
+            slot <= highest_slot
+                && (slot <= highest_complete_transaction_history_root
+                    || confirmed_bank.as_ref().is_some_and(|bank| {
+                        bank.get_signature_status_slot(signature)
+                            .is_some_and(|(signature_slot, _)| signature_slot == slot)
+                    }))
         };
 
         let SignatureInfosForAddress {
@@ -2043,7 +1860,14 @@ impl JsonRpcRequestProcessor {
             found_until,
         } = self
             .blockstore
-            .get_confirmed_signatures_for_address2(address, highest_slot, before, until, limit)
+            .get_confirmed_signatures_for_address2_with_filter(
+                address,
+                highest_slot,
+                before,
+                until,
+                limit,
+                &is_visible,
+            )
             .map_err(|err| Error::invalid_params(format!("{err}")))?;
 
         let map_results = |results: Vec<ConfirmedTransactionStatusWithSignature>| {
@@ -2055,24 +1879,45 @@ impl JsonRpcRequestProcessor {
                         item.confirmation_status = Some(TransactionConfirmationStatus::Finalized);
                     } else {
                         item.confirmation_status = Some(TransactionConfirmationStatus::Confirmed);
-                        if item.block_time.is_none() {
-                            let r_bank_forks = self.bank_forks.read().unwrap();
-                            item.block_time = r_bank_forks
-                                .get(item.slot)
-                                .map(|bank| bank.clock().unix_timestamp);
-                        }
+                    }
+                    if item.slot > highest_complete_transaction_history_root {
+                        let r_bank_forks = self.bank_forks.read().unwrap();
+                        item.block_time = r_bank_forks
+                            .get(item.slot)
+                            .map(|bank| bank.clock().unix_timestamp);
                     }
                     item
                 })
                 .collect()
         };
 
-        if results.len() < limit || (until.is_some() && !found_until) {
+        if (results.len() < limit && until.is_none()) || (until.is_some() && !found_until) {
             if let Some(bigtable_ledger_storage) = &self.bigtable_ledger_storage {
                 let mut bigtable_before = before;
                 if !results.is_empty() {
                     limit -= results.len();
                     bigtable_before = results.last().map(|x| x.signature);
+                }
+
+                if limit == 0 {
+                    // Blockstore filled the page, but BigTable must still validate an `until`
+                    // cursor that was not found locally.
+                    if let Some(until) = until.as_ref() {
+                        match bigtable_ledger_storage.get_signature_status(until).await {
+                            Ok(_) => {}
+                            Err(StorageError::SignatureNotFound(not_found_signature)) => {
+                                return Err(RpcCustomError::FilterTransactionNotFound {
+                                    signature: not_found_signature.to_string(),
+                                }
+                                .into());
+                            }
+                            Err(err) => {
+                                warn!("Failed to query Bigtable: {err:?}");
+                                return Err(RpcCustomError::LongTermStorageUnreachable.into());
+                            }
+                        }
+                    }
+                    return Ok(map_results(results));
                 }
 
                 // If the oldest address-signature found in Blockstore has not yet been
@@ -2094,26 +1939,35 @@ impl JsonRpcRequestProcessor {
                     }
                 }
 
+                let mut results_set: HashSet<_> =
+                    results.iter().map(|result| result.signature).collect();
+                // BigTable applies its limit before RPC filters results. If the upload race
+                // above reset the cursor, the response may contain every Blockstore result
+                // plus the original `before` signature, so overfetch enough to discard them.
+                let bigtable_limit = limit + results_set.len() + usize::from(before.is_some());
                 let bigtable_results = bigtable_ledger_storage
-                    .get_confirmed_signatures_for_address(
+                    .get_confirmed_signatures_for_address_with_highest_slot(
                         &address,
                         bigtable_before.as_ref(),
                         until.as_ref(),
-                        limit,
+                        highest_complete_transaction_history_root,
+                        bigtable_limit,
                     )
                     .await;
                 match bigtable_results {
                     Ok(bigtable_results) => {
-                        let results_set: HashSet<_> =
-                            results.iter().map(|result| result.signature).collect();
                         for (bigtable_result, _) in bigtable_results {
-                            // In the upload race condition, latest address-signatures in
-                            // long-term storage may include original `before` signature...
+                            // During an upload race, long-term storage may contain the original
+                            // `before` signature or earlier Blockstore signatures.
                             if before != Some(bigtable_result.signature)
-                                    // ...or earlier Blockstore signatures
-                                    && !results_set.contains(&bigtable_result.signature)
+                                && results_set.insert(bigtable_result.signature)
+                                && is_visible(bigtable_result.slot, &bigtable_result.signature)
                             {
                                 results.push(bigtable_result);
+                                limit -= 1;
+                                if limit == 0 {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2234,340 +2088,6 @@ impl JsonRpcRequestProcessor {
         Ok(new_response(&bank, supply))
     }
 
-    pub async fn get_token_largest_accounts(
-        &self,
-        mint: Pubkey,
-        commitment: Option<CommitmentConfig>,
-    ) -> Result<RpcResponse<Vec<RpcTokenAccountBalance>>> {
-        let bank = self.bank(commitment);
-        let (mint_owner, data) = get_mint_owner_and_additional_data(&bank, &mint)?;
-        if !is_known_spl_token_id(&mint_owner) {
-            return Err(Error::invalid_params(
-                "Invalid param: not a Token mint".to_string(),
-            ));
-        }
-
-        let mut token_balances =
-            BinaryHeap::<Reverse<(u64, Pubkey)>>::with_capacity(NUM_LARGEST_ACCOUNTS);
-        for (address, account) in self
-            .get_filtered_spl_token_accounts_by_mint(
-                Arc::clone(&bank),
-                mint_owner,
-                mint,
-                vec![],
-                // Don't sort here: the heap below handles sorting
-                false,
-            )
-            .await?
-        {
-            let amount = StateWithExtensions::<TokenAccount>::unpack(account.data())
-                .map(|account| account.base.amount)
-                .unwrap_or(0);
-
-            let new_entry = (amount, address);
-            if token_balances.len() >= NUM_LARGEST_ACCOUNTS {
-                let Reverse(entry) = token_balances
-                    .peek()
-                    .expect("BinaryHeap::peek should succeed when len > 0");
-                if *entry >= new_entry {
-                    continue;
-                }
-                token_balances.pop();
-            }
-            token_balances.push(Reverse(new_entry));
-        }
-
-        let token_balances = token_balances
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse((amount, address))| {
-                Ok(RpcTokenAccountBalance {
-                    address: address.to_string(),
-                    amount: token_amount_to_ui_amount_v3(amount, &data),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(new_response(&bank, token_balances))
-    }
-
-    pub async fn get_token_accounts_by_owner(
-        &self,
-        owner: Pubkey,
-        token_account_filter: TokenAccountsFilter,
-        config: Option<RpcAccountInfoConfig>,
-        sort_results: bool,
-    ) -> Result<RpcResponse<Vec<RpcKeyedAccount>>> {
-        let RpcAccountInfoConfig {
-            encoding,
-            data_slice: data_slice_config,
-            commitment,
-            min_context_slot,
-        } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
-        let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
-        let (token_program_id, mint) = get_token_program_id_and_mint(&bank, token_account_filter)?;
-
-        let mut filters = vec![];
-        if let Some(mint) = mint {
-            // Optional filter on Mint address
-            filters.push(RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                0,
-                mint.to_bytes().into(),
-            )));
-        }
-
-        let keyed_accounts = self
-            .get_filtered_spl_token_accounts_by_owner(
-                Arc::clone(&bank),
-                token_program_id,
-                owner,
-                filters,
-                sort_results,
-            )
-            .await?;
-        let accounts = if encoding == UiAccountEncoding::JsonParsed {
-            get_parsed_token_accounts(bank.clone(), keyed_accounts.into_iter()).collect()
-        } else {
-            keyed_accounts
-                .into_iter()
-                .map(|(pubkey, account)| {
-                    Ok(RpcKeyedAccount {
-                        pubkey: pubkey.to_string(),
-                        account: encode_account(&account, &pubkey, encoding, data_slice_config)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        Ok(new_response(&bank, accounts))
-    }
-
-    pub async fn get_token_accounts_by_delegate(
-        &self,
-        delegate: Pubkey,
-        token_account_filter: TokenAccountsFilter,
-        config: Option<RpcAccountInfoConfig>,
-        sort_results: bool,
-    ) -> Result<RpcResponse<Vec<RpcKeyedAccount>>> {
-        let RpcAccountInfoConfig {
-            encoding,
-            data_slice: data_slice_config,
-            commitment,
-            min_context_slot,
-        } = config.unwrap_or_default();
-        let bank = self.get_bank_with_config(RpcContextConfig {
-            commitment,
-            min_context_slot,
-        })?;
-        let encoding = encoding.unwrap_or(UiAccountEncoding::Binary);
-        let (token_program_id, mint) = get_token_program_id_and_mint(&bank, token_account_filter)?;
-
-        let mut filters = vec![
-            // Filter on Delegate is_some()
-            RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                72,
-                wincode::serialize(&1u32).unwrap(),
-            )),
-            // Filter on Delegate address
-            RpcFilterType::Memcmp(Memcmp::new_raw_bytes(76, delegate.to_bytes().into())),
-        ];
-        // Optional filter on Mint address, uses mint account index for scan
-        let keyed_accounts = if let Some(mint) = mint {
-            self.get_filtered_spl_token_accounts_by_mint(
-                Arc::clone(&bank),
-                token_program_id,
-                mint,
-                filters,
-                sort_results,
-            )
-            .await?
-        } else {
-            // Filter on Token Account state
-            filters.push(RpcFilterType::TokenAccountState);
-            self.get_filtered_program_accounts(
-                Arc::clone(&bank),
-                token_program_id,
-                filters,
-                sort_results,
-            )
-            .await?
-        };
-        let accounts = if encoding == UiAccountEncoding::JsonParsed {
-            get_parsed_token_accounts(bank.clone(), keyed_accounts.into_iter()).collect()
-        } else {
-            keyed_accounts
-                .into_iter()
-                .map(|(pubkey, account)| {
-                    Ok(RpcKeyedAccount {
-                        pubkey: pubkey.to_string(),
-                        account: encode_account(&account, &pubkey, encoding, data_slice_config)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        Ok(new_response(&bank, accounts))
-    }
-
-    /// Use a set of filters to get an iterator of keyed program accounts from a bank
-    #[allow(clippy::result_large_err)]
-    async fn get_filtered_program_accounts(
-        &self,
-        bank: Arc<Bank>,
-        program_id: Pubkey,
-        mut filters: Vec<RpcFilterType>,
-        sort_results: bool,
-    ) -> RpcCustomResult<Vec<(Pubkey, AccountSharedData)>> {
-        optimize_filters(&mut filters);
-        if self
-            .config
-            .account_indexes
-            .contains(&AccountIndex::ProgramId)
-        {
-            if !self.config.account_indexes.include_key(&program_id) {
-                return Err(RpcCustomError::KeyExcludedFromSecondaryIndex {
-                    index_key: program_id.to_string(),
-                });
-            }
-            self.get_filtered_indexed_accounts(
-                &bank,
-                &IndexKey::ProgramId(program_id),
-                &program_id,
-                filters,
-                sort_results,
-            )
-            .await
-            .map_err(|e| RpcCustomError::ScanError {
-                message: e.to_string(),
-            })
-        } else {
-            // this path does not need to provide a mb limit because we only want to support secondary indexes
-            let mut accounts = self
-                .runtime
-                .spawn_blocking(move || {
-                    bank.get_filtered_program_accounts(
-                        &program_id,
-                        |account: &AccountSharedData| {
-                            filters
-                                .iter()
-                                .all(|filter_type| filter_allows(filter_type, account))
-                        },
-                    )
-                    .map_err(|e| RpcCustomError::ScanError {
-                        message: e.to_string(),
-                    })
-                })
-                .await
-                .expect("Failed to spawn blocking task")?;
-            if sort_results {
-                // Avoid copying pubkeys (using Ord::cmp(a, b) silences clippy::unnecessary_sort_by).
-                accounts.sort_unstable_by(|(addr_a, _), (addr_b, _)| Ord::cmp(addr_a, addr_b));
-            }
-            Ok(accounts)
-        }
-    }
-
-    /// Get an iterator of spl-token accounts by owner address
-    #[allow(clippy::result_large_err)]
-    async fn get_filtered_spl_token_accounts_by_owner(
-        &self,
-        bank: Arc<Bank>,
-        program_id: Pubkey,
-        owner_key: Pubkey,
-        mut filters: Vec<RpcFilterType>,
-        sort_results: bool,
-    ) -> RpcCustomResult<Vec<(Pubkey, AccountSharedData)>> {
-        // The by-owner accounts index checks for Token Account state and Owner address on
-        // inclusion. However, due to the current AccountsDb implementation, an account may remain
-        // in storage as a zero-lamport AccountSharedData::Default() after being wiped and reinitialized in
-        // later updates. We include the redundant filters here to avoid returning these accounts.
-        //
-        // Filter on Token Account state
-        filters.push(RpcFilterType::TokenAccountState);
-        // Filter on Owner address
-        filters.push(RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-            SPL_TOKEN_ACCOUNT_OWNER_OFFSET,
-            owner_key.to_bytes().into(),
-        )));
-
-        if self
-            .config
-            .account_indexes
-            .contains(&AccountIndex::SplTokenOwner)
-        {
-            if !self.config.account_indexes.include_key(&owner_key) {
-                return Err(RpcCustomError::KeyExcludedFromSecondaryIndex {
-                    index_key: owner_key.to_string(),
-                });
-            }
-            self.get_filtered_indexed_accounts(
-                &bank,
-                &IndexKey::SplTokenOwner(owner_key),
-                &program_id,
-                filters,
-                sort_results,
-            )
-            .await
-            .map_err(|e| RpcCustomError::ScanError {
-                message: e.to_string(),
-            })
-        } else {
-            self.get_filtered_program_accounts(bank, program_id, filters, sort_results)
-                .await
-        }
-    }
-
-    /// Get an iterator of spl-token accounts by mint address
-    #[allow(clippy::result_large_err)]
-    async fn get_filtered_spl_token_accounts_by_mint(
-        &self,
-        bank: Arc<Bank>,
-        program_id: Pubkey,
-        mint_key: Pubkey,
-        mut filters: Vec<RpcFilterType>,
-        sort_results: bool,
-    ) -> RpcCustomResult<Vec<(Pubkey, AccountSharedData)>> {
-        // The by-mint accounts index checks for Token Account state and Mint address on inclusion.
-        // However, due to the current AccountsDb implementation, an account may remain in storage
-        // as be zero-lamport AccountSharedData::Default() after being wiped and reinitialized in later
-        // updates. We include the redundant filters here to avoid returning these accounts.
-        //
-        // Filter on Token Account state
-        filters.push(RpcFilterType::TokenAccountState);
-        // Filter on Mint address
-        filters.push(RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-            SPL_TOKEN_ACCOUNT_MINT_OFFSET,
-            mint_key.to_bytes().into(),
-        )));
-        if self
-            .config
-            .account_indexes
-            .contains(&AccountIndex::SplTokenMint)
-        {
-            if !self.config.account_indexes.include_key(&mint_key) {
-                return Err(RpcCustomError::KeyExcludedFromSecondaryIndex {
-                    index_key: mint_key.to_string(),
-                });
-            }
-            self.get_filtered_indexed_accounts(
-                &bank,
-                &IndexKey::SplTokenMint(mint_key),
-                &program_id,
-                filters,
-                sort_results,
-            )
-            .await
-            .map_err(|e| RpcCustomError::ScanError {
-                message: e.to_string(),
-            })
-        } else {
-            self.get_filtered_program_accounts(bank, program_id, filters, sort_results)
-                .await
-        }
-    }
-
     fn get_latest_blockhash(&self, config: RpcContextConfig) -> Result<RpcResponse<RpcBlockhash>> {
         let bank = self.get_bank_with_config(config)?;
         let blockhash = bank.last_blockhash();
@@ -2666,21 +2186,6 @@ fn verify_signature(input: &str) -> Result<Signature> {
         .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
 }
 
-fn verify_token_account_filter(
-    token_account_filter: RpcTokenAccountsFilter,
-) -> Result<TokenAccountsFilter> {
-    match token_account_filter {
-        RpcTokenAccountsFilter::Mint(mint_str) => {
-            let mint = verify_pubkey(&mint_str)?;
-            Ok(TokenAccountsFilter::Mint(mint))
-        }
-        RpcTokenAccountsFilter::ProgramId(program_id_str) => {
-            let program_id = verify_pubkey(&program_id_str)?;
-            Ok(TokenAccountsFilter::ProgramId(program_id))
-        }
-    }
-}
-
 fn verify_and_parse_signatures_for_address_params(
     address: String,
     before: Option<String>,
@@ -2776,136 +2281,6 @@ fn encode_account<T: ReadableAccount>(
         Ok(encode_ui_account(
             pubkey, account, encoding, None, data_slice,
         ))
-    }
-}
-
-/// Analyze custom filters to determine if the result will be a subset of spl-token accounts by
-/// owner.
-/// NOTE: `optimize_filters()` should almost always be called before using this method because of
-/// the requirement that `Memcmp::raw_bytes_as_ref().is_some()`.
-fn get_spl_token_owner_filter(
-    program_id: &Pubkey,
-    filters: &[RpcFilterType],
-) -> Result<Option<Pubkey>> {
-    if !is_known_spl_token_id(program_id) {
-        return Ok(None);
-    }
-    let mut data_size_filter: Option<u64> = None;
-    let mut memcmp_filter: Option<&[u8]> = None;
-    let mut owner_key: Option<Pubkey> = None;
-    let mut token_account_state_filter = false;
-    let account_packed_len = TokenAccount::get_packed_len();
-    for filter in filters {
-        match filter {
-            RpcFilterType::DataSize(size) => data_size_filter = Some(*size),
-            RpcFilterType::Memcmp(memcmp) => {
-                let offset = memcmp.offset();
-                if let Some(bytes) = memcmp.raw_bytes_as_ref() {
-                    if offset == account_packed_len && *program_id == token_2022::id() {
-                        memcmp_filter = Some(bytes);
-                    } else if offset == SPL_TOKEN_ACCOUNT_OWNER_OFFSET {
-                        if bytes.len() == PUBKEY_BYTES {
-                            owner_key = Pubkey::try_from(bytes).ok();
-                        } else {
-                            return Err(Error::invalid_params(format!(
-                                "Incorrect byte length {} for SPL token owner filter, expected {}",
-                                bytes.len(),
-                                PUBKEY_BYTES
-                            )));
-                        }
-                    }
-                }
-            }
-            RpcFilterType::TokenAccountState => token_account_state_filter = true,
-        }
-    }
-    if data_size_filter == Some(account_packed_len as u64)
-        || memcmp_filter == Some(&[ACCOUNTTYPE_ACCOUNT])
-        || token_account_state_filter
-    {
-        Ok(owner_key)
-    } else {
-        debug!("spl_token program filters do not match by-owner index requisites");
-        Ok(None)
-    }
-}
-
-/// Analyze custom filters to determine if the result will be a subset of spl-token accounts by
-/// mint.
-/// NOTE: `optimize_filters()` should almost always be called before using this method because of
-/// the requirement that `Memcmp::raw_bytes_as_ref().is_some()`.
-fn get_spl_token_mint_filter(
-    program_id: &Pubkey,
-    filters: &[RpcFilterType],
-) -> Result<Option<Pubkey>> {
-    if !is_known_spl_token_id(program_id) {
-        return Ok(None);
-    }
-    let mut data_size_filter: Option<u64> = None;
-    let mut memcmp_filter: Option<&[u8]> = None;
-    let mut mint: Option<Pubkey> = None;
-    let mut token_account_state_filter = false;
-    let account_packed_len = TokenAccount::get_packed_len();
-    for filter in filters {
-        match filter {
-            RpcFilterType::DataSize(size) => data_size_filter = Some(*size),
-            RpcFilterType::Memcmp(memcmp) => {
-                let offset = memcmp.offset();
-                if let Some(bytes) = memcmp.raw_bytes_as_ref() {
-                    if offset == account_packed_len && *program_id == token_2022::id() {
-                        memcmp_filter = Some(bytes);
-                    } else if offset == SPL_TOKEN_ACCOUNT_MINT_OFFSET {
-                        if bytes.len() == PUBKEY_BYTES {
-                            mint = Pubkey::try_from(bytes).ok();
-                        } else {
-                            return Err(Error::invalid_params(format!(
-                                "Incorrect byte length {} for SPL token mint filter, expected {}",
-                                bytes.len(),
-                                PUBKEY_BYTES
-                            )));
-                        }
-                    }
-                }
-            }
-            RpcFilterType::TokenAccountState => token_account_state_filter = true,
-        }
-    }
-    if data_size_filter == Some(account_packed_len as u64)
-        || memcmp_filter == Some(&[ACCOUNTTYPE_ACCOUNT])
-        || token_account_state_filter
-    {
-        Ok(mint)
-    } else {
-        debug!("spl_token program filters do not match by-mint index requisites");
-        Ok(None)
-    }
-}
-
-/// Analyze a passed Pubkey that may be a Token program id or Mint address to determine the program
-/// id and optional Mint
-fn get_token_program_id_and_mint(
-    bank: &Bank,
-    token_account_filter: TokenAccountsFilter,
-) -> Result<(Pubkey, Option<Pubkey>)> {
-    match token_account_filter {
-        TokenAccountsFilter::Mint(mint) => {
-            let (mint_owner, _) = get_mint_owner_and_additional_data(bank, &mint)?;
-            if !is_known_spl_token_id(&mint_owner) {
-                return Err(Error::invalid_params(
-                    "Invalid param: not a Token mint".to_string(),
-                ));
-            }
-            Ok((mint_owner, Some(mint)))
-        }
-        TokenAccountsFilter::ProgramId(program_id) => {
-            if is_known_spl_token_id(&program_id) {
-                Ok((program_id, None))
-            } else {
-                Err(Error::invalid_params(
-                    "Invalid param: unrecognized Token program id".to_string(),
-                ))
-            }
-        }
     }
 }
 
@@ -3568,166 +2943,6 @@ pub mod rpc_accounts {
             debug!("get_token_supply rpc request received: {mint_str:?}");
             let mint = verify_pubkey(&mint_str)?;
             meta.get_token_supply(&mint, commitment)
-        }
-    }
-}
-
-// RPC interface that depends on AccountsDB and requires accounts scan
-// Expected to be provided by API nodes for now, but collected for easy separation and removal in
-// the future.
-pub mod rpc_accounts_scan {
-    use super::*;
-    #[rpc]
-    pub trait AccountsScan {
-        type Metadata;
-
-        #[rpc(meta, name = "getProgramAccounts")]
-        fn get_program_accounts(
-            &self,
-            meta: Self::Metadata,
-            program_id_str: String,
-            config: Option<RpcProgramAccountsConfig>,
-        ) -> BoxFuture<Result<OptionalContext<Vec<RpcKeyedAccount>>>>;
-
-        #[rpc(meta, name = "getLargestAccounts")]
-        fn get_largest_accounts(
-            &self,
-            meta: Self::Metadata,
-            config: Option<RpcLargestAccountsConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcAccountBalance>>>>;
-
-        #[rpc(meta, name = "getSupply")]
-        fn get_supply(
-            &self,
-            meta: Self::Metadata,
-            config: Option<RpcSupplyConfig>,
-        ) -> BoxFuture<Result<RpcResponse<RpcSupply>>>;
-
-        // SPL Token-specific RPC endpoints
-        // See https://github.com/solana-labs/solana-program-library/releases/tag/token-v2.0.0 for
-        // program details
-
-        #[rpc(meta, name = "getTokenLargestAccounts")]
-        fn get_token_largest_accounts(
-            &self,
-            meta: Self::Metadata,
-            mint_str: String,
-            commitment: Option<CommitmentConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcTokenAccountBalance>>>>;
-
-        #[rpc(meta, name = "getTokenAccountsByOwner")]
-        fn get_token_accounts_by_owner(
-            &self,
-            meta: Self::Metadata,
-            owner_str: String,
-            token_account_filter: RpcTokenAccountsFilter,
-            config: Option<RpcAccountInfoConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcKeyedAccount>>>>;
-
-        #[rpc(meta, name = "getTokenAccountsByDelegate")]
-        fn get_token_accounts_by_delegate(
-            &self,
-            meta: Self::Metadata,
-            delegate_str: String,
-            token_account_filter: RpcTokenAccountsFilter,
-            config: Option<RpcAccountInfoConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcKeyedAccount>>>>;
-    }
-
-    pub struct AccountsScanImpl;
-    impl AccountsScan for AccountsScanImpl {
-        type Metadata = JsonRpcRequestProcessor;
-
-        fn get_program_accounts(
-            &self,
-            meta: Self::Metadata,
-            program_id_str: String,
-            config: Option<RpcProgramAccountsConfig>,
-        ) -> BoxFuture<Result<OptionalContext<Vec<RpcKeyedAccount>>>> {
-            debug!("get_program_accounts rpc request received: {program_id_str:?}");
-            async move {
-                let program_id = verify_pubkey(&program_id_str)?;
-                let (config, filters, with_context, sort_results) = if let Some(config) = config {
-                    (
-                        Some(config.account_config),
-                        config.filters.unwrap_or_default(),
-                        config.with_context.unwrap_or_default(),
-                        config.sort_results.unwrap_or(true),
-                    )
-                } else {
-                    (None, vec![], false, true)
-                };
-                verify_filters(&filters)?;
-                meta.get_program_accounts(program_id, config, filters, with_context, sort_results)
-                    .await
-            }
-            .boxed()
-        }
-
-        fn get_largest_accounts(
-            &self,
-            meta: Self::Metadata,
-            config: Option<RpcLargestAccountsConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcAccountBalance>>>> {
-            debug!("get_largest_accounts rpc request received");
-            async move { Ok(meta.get_largest_accounts(config).await?) }.boxed()
-        }
-
-        fn get_supply(
-            &self,
-            meta: Self::Metadata,
-            config: Option<RpcSupplyConfig>,
-        ) -> BoxFuture<Result<RpcResponse<RpcSupply>>> {
-            debug!("get_supply rpc request received");
-            async move { Ok(meta.get_supply(config).await?) }.boxed()
-        }
-
-        fn get_token_largest_accounts(
-            &self,
-            meta: Self::Metadata,
-            mint_str: String,
-            commitment: Option<CommitmentConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcTokenAccountBalance>>>> {
-            debug!("get_token_largest_accounts rpc request received: {mint_str:?}");
-            async move {
-                let mint = verify_pubkey(&mint_str)?;
-                meta.get_token_largest_accounts(mint, commitment).await
-            }
-            .boxed()
-        }
-
-        fn get_token_accounts_by_owner(
-            &self,
-            meta: Self::Metadata,
-            owner_str: String,
-            token_account_filter: RpcTokenAccountsFilter,
-            config: Option<RpcAccountInfoConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcKeyedAccount>>>> {
-            debug!("get_token_accounts_by_owner rpc request received: {owner_str:?}");
-            async move {
-                let owner = verify_pubkey(&owner_str)?;
-                let token_account_filter = verify_token_account_filter(token_account_filter)?;
-                meta.get_token_accounts_by_owner(owner, token_account_filter, config, true)
-                    .await
-            }
-            .boxed()
-        }
-
-        fn get_token_accounts_by_delegate(
-            &self,
-            meta: Self::Metadata,
-            delegate_str: String,
-            token_account_filter: RpcTokenAccountsFilter,
-            config: Option<RpcAccountInfoConfig>,
-        ) -> BoxFuture<Result<RpcResponse<Vec<RpcKeyedAccount>>>> {
-            debug!("get_token_accounts_by_delegate rpc request received: {delegate_str:?}");
-            async move {
-                let delegate = verify_pubkey(&delegate_str)?;
-                let token_account_filter = verify_token_account_filter(token_account_filter)?;
-                meta.get_token_accounts_by_delegate(delegate, token_account_filter, config, true)
-                    .await
-            }
-            .boxed()
         }
     }
 }
@@ -4710,7 +3925,6 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
     let sanitized_runtime_tx = RuntimeTransaction::<SanitizedTransactionView<D>>::try_new(
         transaction,
         MessageHash::Compute,
-        None,
     )
     .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))?;
     RuntimeTransaction::<ResolvedTransactionView<D>>::try_new(
@@ -4783,12 +3997,14 @@ pub fn populate_blockstore_for_tests(
         crate::transaction_status_service::TransactionStatusService::new(
             transaction_status_receiver,
             max_complete_transaction_status_slot,
-            true,
-            None,
+            Arc::new(AtomicU64::default()),
             blockstore,
-            false,
-            None,
+            crate::transaction_status_service::TransactionStatusServiceConfig {
+                enable_rpc_transaction_history: true,
+                ..crate::transaction_status_service::TransactionStatusServiceConfig::default_for_tests()
+            },
             tss_exit.clone(),
+            None,
         );
 
     let transaction_status_sender =
@@ -4801,7 +4017,6 @@ pub fn populate_blockstore_for_tests(
         None,
         Some(transaction_status_sender),
         None,
-        None,
     );
 
     let context = SchedulingContext::new(bank.clone());
@@ -4812,15 +4027,13 @@ pub fn populate_blockstore_for_tests(
     // that they are matched properly by get_rooted_block
     solana_ledger::blockstore_processor::process_entries_for_tests(&bank, entries).unwrap();
 
-    transaction_status_service.quiesce_and_join_for_tests(tss_exit);
+    transaction_status_service.join().unwrap();
 }
 
 #[cfg(test)]
 pub mod tests {
     use {
-        super::{
-            rpc_accounts::*, rpc_accounts_scan::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *,
-        },
+        super::{rpc_accounts::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *},
         crate::{
             optimistically_confirmed_bank_tracker::{
                 BankNotification, OptimisticallyConfirmedBankTracker,
@@ -4831,7 +4044,7 @@ pub mod tests {
         jsonrpc_core::{ErrorCode, MetaIoHandler, Output, Response, Value, futures},
         jsonrpc_core_client::transports::local,
         serde::de::DeserializeOwned,
-        solana_account::{Account, state_traits::StateMutWincode as _},
+        solana_account::{Account, WritableAccount, state_traits::StateMutWincode as _},
         solana_accounts_db::accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
@@ -4855,21 +4068,22 @@ pub mod tests {
             v0::{self, MessageAddressTableLookup},
             v1,
         },
-        solana_nonce::{self as nonce, state::DurableNonce},
         solana_program_option::COption,
+        solana_program_pack::Pack,
         solana_program_runtime::{
-            invoke_context::InvokeContext, program_cache_entry::ProgramCacheEntry,
+            invoke_context::InvokeContext, program_cache::entry::ProgramCacheEntry,
             solana_sbpf::declare_builtin_function,
         },
         solana_rpc_client_api::{
             custom_error::{
                 JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE,
+                JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET,
                 JSON_RPC_SERVER_ERROR_LEADER_SCHEDULE_IDENTITY_NOT_FOUND,
                 JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
                 JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE,
                 JSON_RPC_SERVER_ERROR_UNSUPPORTED_TRANSACTION_VERSION,
             },
-            filter::MemcmpEncodedBytes,
+            filter::{Memcmp, MemcmpEncodedBytes},
         },
         solana_runtime::{
             bank::{BankTestConfig, SlotLeader},
@@ -4877,7 +4091,6 @@ pub mod tests {
             genesis_utils::{
                 bootstrap_validator_stake_lamports, create_genesis_config_with_tower_leader,
             },
-            non_circulating_supply::non_circulating_accounts,
         },
         solana_sdk_ids::bpf_loader_upgradeable,
         solana_send_transaction_service::test_utils::create_client_for_tests,
@@ -4895,12 +4108,12 @@ pub mod tests {
         solana_transaction_error::TransactionError,
         solana_transaction_status::{
             EncodedConfirmedBlock, EncodedTransaction, EncodedTransactionWithStatusMeta,
-            RewardsAndNumPartitions, TransactionDetails,
+            RewardsAndNumPartitions, TransactionDetails, TransactionStatusMeta,
         },
         solana_vote_interface::state::VoteStateV4,
-        solana_vote_program::{
-            vote_instruction,
-            vote_state::{MAX_LOCKOUT_HISTORY, TowerSync, VoteInit, VoteStateVersions},
+        solana_vote_program::vote_state::{
+            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
+            handler::{VoteStateHandler, VoteStateVersionsInline},
         },
         spl_token_2022_interface::{
             extension::{
@@ -5082,6 +4295,7 @@ pub mod tests {
         bank_forks: Arc<RwLock<BankForks>>,
         max_slots: Arc<MaxSlots>,
         max_complete_transaction_status_slot: Arc<AtomicU64>,
+        max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
         block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
     }
 
@@ -5143,6 +4357,7 @@ pub mod tests {
             let max_slots = Arc::new(MaxSlots::default());
             // note that this means that slot 0 will always be considered complete
             let max_complete_transaction_status_slot = Arc::new(AtomicU64::new(0));
+            let max_complete_and_rooted_transaction_status_slot = Arc::new(AtomicU64::new(0));
             let optimistically_confirmed_bank =
                 OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
             // PrioritizationFeeCache is optional for JsonRpcRequestProcessor
@@ -5168,11 +4383,11 @@ pub mod tests {
                 Hash::default(),
                 None,
                 optimistically_confirmed_bank,
-                Arc::new(RwLock::new(LargestAccountsCache::new(30))),
                 Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
                 max_slots.clone(),
                 Arc::new(LeaderScheduleCache::new_from_bank(&bank)),
                 max_complete_transaction_status_slot.clone(),
+                max_complete_and_rooted_transaction_status_slot.clone(),
                 prioritization_fee_cache,
                 service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj),
             )
@@ -5182,7 +4397,6 @@ pub mod tests {
             io.extend_with(rpc_minimal::MinimalImpl.to_delegate());
             io.extend_with(rpc_bank::BankDataImpl.to_delegate());
             io.extend_with(rpc_accounts::AccountsDataImpl.to_delegate());
-            io.extend_with(rpc_accounts_scan::AccountsScanImpl.to_delegate());
             io.extend_with(rpc_full::FullImpl.to_delegate());
             Self {
                 io,
@@ -5194,6 +4408,7 @@ pub mod tests {
                 blockstore,
                 max_slots,
                 max_complete_transaction_status_slot,
+                max_complete_and_rooted_transaction_status_slot,
                 block_commitment_cache,
             }
         }
@@ -5302,12 +4517,11 @@ pub mod tests {
                     Arc::new(address_table_state.serialize_for_tests().unwrap());
                 let min_balance_lamports =
                     bank.get_minimum_balance_for_rent_exemption(address_table_data.len());
-                AccountSharedData::create_from_existing_shared_data(
+                AccountSharedData::new_with_shared_data(
                     min_balance_lamports,
                     address_table_data,
-                    address_lookup_table::program::id(),
+                    &address_lookup_table::program::id(),
                     false,
-                    0,
                 )
             };
             bank.store_account(&address_table_pubkey, &address_table_account);
@@ -5345,6 +4559,8 @@ pub mod tests {
                 Bank::new_from_parent(parent_bank.clone(), *parent_bank.leader(), max_root + 1);
             self.bank_forks.write().unwrap().insert(new_bank);
             self.max_complete_transaction_status_slot
+                .store(*max_root, Ordering::Relaxed);
+            self.max_complete_and_rooted_transaction_status_slot
                 .store(*max_root, Ordering::Relaxed);
 
             for root in roots.iter() {
@@ -5934,121 +5150,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_get_supply() {
-        let rpc = RpcHandler::start();
-        let request = create_test_request("getSupply", None);
-        let result = {
-            let mut result: RpcResponse<RpcSupply> =
-                parse_success_result(rpc.handle_request_sync(request));
-            result.value.non_circulating_accounts.sort();
-            result.value
-        };
-        let expected = {
-            let mut non_circulating_accounts: Vec<String> = non_circulating_accounts()
-                .iter()
-                .map(|pubkey| pubkey.to_string())
-                .collect();
-            non_circulating_accounts.sort();
-            let total_capitalization = rpc.working_bank().capitalization();
-            RpcSupply {
-                non_circulating: 0,
-                circulating: total_capitalization,
-                total: total_capitalization,
-                non_circulating_accounts,
-            }
-        };
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_get_supply_exclude_account_list() {
-        let rpc = RpcHandler::start();
-        let request = create_test_request(
-            "getSupply",
-            Some(json!([{"excludeNonCirculatingAccountsList": true}])),
-        );
-        let result: RpcResponse<RpcSupply> = parse_success_result(rpc.handle_request_sync(request));
-        let expected = {
-            let total_capitalization = rpc.working_bank().capitalization();
-            RpcSupply {
-                non_circulating: 0,
-                circulating: total_capitalization,
-                total: total_capitalization,
-                non_circulating_accounts: vec![],
-            }
-        };
-        assert_eq!(result.value, expected);
-    }
-
-    #[test]
-    fn test_get_largest_accounts() {
-        let rpc = RpcHandler::start();
-
-        // make a non-circulating account one of the largest accounts
-        let non_circulating_key = &non_circulating_accounts()[0];
-        let bank = rpc.working_bank();
-        bank.process_transaction(&system_transaction::transfer(
-            &rpc.mint_keypair,
-            non_circulating_key,
-            500_000,
-            bank.confirmed_last_blockhash(),
-        ))
-        .expect("process transaction");
-
-        let request = create_test_request("getLargestAccounts", None);
-        let largest_accounts_result: RpcResponse<Vec<RpcAccountBalance>> =
-            parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(largest_accounts_result.value.len(), 20);
-
-        // Get mint balance
-        let request = create_test_request(
-            "getBalance",
-            Some(json!([rpc.mint_keypair.pubkey().to_string()])),
-        );
-        let mint_balance_result: RpcResponse<u64> =
-            parse_success_result(rpc.handle_request_sync(request));
-        assert!(largest_accounts_result.value.contains(&RpcAccountBalance {
-            address: rpc.mint_keypair.pubkey().to_string(),
-            lamports: mint_balance_result.value,
-        }));
-
-        // Get non-circulating account balance
-        let request =
-            create_test_request("getBalance", Some(json!([non_circulating_key.to_string()])));
-        let non_circulating_balance_result: RpcResponse<u64> =
-            parse_success_result(rpc.handle_request_sync(request));
-        assert!(largest_accounts_result.value.contains(&RpcAccountBalance {
-            address: non_circulating_key.to_string(),
-            lamports: non_circulating_balance_result.value,
-        }));
-
-        // Test Circulating/NonCirculating Filter
-        let request = create_test_request(
-            "getLargestAccounts",
-            Some(json!([{"filter":"circulating"}])),
-        );
-        let largest_accounts_result: RpcResponse<Vec<RpcAccountBalance>> =
-            parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(largest_accounts_result.value.len(), 20);
-        assert!(!largest_accounts_result.value.contains(&RpcAccountBalance {
-            address: non_circulating_key.to_string(),
-            lamports: non_circulating_balance_result.value,
-        }));
-
-        let request = create_test_request(
-            "getLargestAccounts",
-            Some(json!([{"filter":"nonCirculating"}])),
-        );
-        let largest_accounts_result: RpcResponse<Vec<RpcAccountBalance>> =
-            parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(largest_accounts_result.value.len(), 1);
-        assert!(largest_accounts_result.value.contains(&RpcAccountBalance {
-            address: non_circulating_key.to_string(),
-            lamports: non_circulating_balance_result.value,
-        }));
-    }
-
-    #[test]
     fn test_rpc_get_minimum_balance_for_rent_exemption() {
         let rpc = RpcHandler::start();
         let data_len = 50;
@@ -6520,7 +5621,7 @@ pub mod tests {
                 "lamports": TEST_MINT_LAMPORTS,
                 "data": "",
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 0,
             },
         });
@@ -6529,13 +5630,7 @@ pub mod tests {
         let pubkey = Pubkey::new_unique();
         let address = pubkey.to_string();
         let data = vec![1, 2, 3, 4, 5];
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data.clone()),
-            Pubkey::default(),
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data.clone(), &Pubkey::default());
         bank.store_account(&pubkey, &account);
 
         let request = create_test_request(
@@ -6583,13 +5678,7 @@ pub mod tests {
     fn test_encode_account_does_not_throw_when_slice_larger_than_account() {
         let data = vec![42; 5];
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data),
-            pubkey,
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data, &pubkey);
         let result = encode_account(
             &account,
             &pubkey,
@@ -6606,13 +5695,7 @@ pub mod tests {
     fn test_encode_account_throws_when_data_too_large_to_base58_encode() {
         let data = vec![42; MAX_BASE58_BYTES + 1];
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data),
-            pubkey,
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data, &pubkey);
         let _ = encode_account(&account, &pubkey, UiAccountEncoding::Base58, None).unwrap();
     }
 
@@ -6621,13 +5704,7 @@ pub mod tests {
      {
         let data = vec![42; MAX_BASE58_BYTES + 1];
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data),
-            pubkey,
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data, &pubkey);
         let result = encode_account(
             &account,
             &pubkey,
@@ -6645,13 +5722,7 @@ pub mod tests {
      {
         let data = vec![42; MAX_BASE58_BYTES];
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data),
-            pubkey,
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data, &pubkey);
         let result = encode_account(
             &account,
             &pubkey,
@@ -6669,13 +5740,7 @@ pub mod tests {
      {
         let data = vec![42; MAX_BASE58_BYTES + 1];
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data),
-            pubkey,
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data, &pubkey);
         let result = encode_account(
             &account,
             &pubkey,
@@ -6697,13 +5762,7 @@ pub mod tests {
         let pubkey = Pubkey::new_unique();
         let address = pubkey.to_string();
         let data = vec![1, 2, 3, 4, 5];
-        let account = AccountSharedData::create_from_existing_shared_data(
-            42,
-            Arc::new(data.clone()),
-            Pubkey::default(),
-            false,
-            0,
-        );
+        let account = AccountSharedData::new_with_data(42, data.clone(), &Pubkey::default());
         bank.store_account(&pubkey, &account);
 
         // Test 3 accounts, one empty, one non-existent, and one with data
@@ -6722,7 +5781,7 @@ pub mod tests {
                 "lamports": TEST_MINT_LAMPORTS,
                 "data": ["", "base64"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 0,
             },
             null,
@@ -6731,7 +5790,7 @@ pub mod tests {
                 "lamports": 42,
                 "data": [BASE64_STANDARD.encode(&data), "base64"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 5,
             }
         ]);
@@ -6756,7 +5815,7 @@ pub mod tests {
                 "lamports": TEST_MINT_LAMPORTS,
                 "data": ["", "base58"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 0,
             },
             null,
@@ -6765,7 +5824,7 @@ pub mod tests {
                 "lamports": 42,
                 "data": [bs58::encode(&data).into_string(), "base58"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 5,
             }
         ]);
@@ -6789,7 +5848,7 @@ pub mod tests {
                 "lamports": TEST_MINT_LAMPORTS,
                 "data": ["", "base64"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 0,
             },
             null,
@@ -6798,7 +5857,7 @@ pub mod tests {
                 "lamports": 42,
                 "data": [BASE64_STANDARD.encode(&data[1..3]), "base64"],
                 "executable": false,
-                "rentEpoch": 0,
+                "rentEpoch": u64::MAX,
                 "space": 5,
             }
         ]);
@@ -6806,188 +5865,6 @@ pub mod tests {
             result.value, expected,
             "should use data slice if parsing fails"
         );
-    }
-
-    #[test]
-    fn test_rpc_get_program_accounts() {
-        let rpc = RpcHandler::start();
-        let bank = rpc.working_bank();
-
-        let new_program_id = Pubkey::new_unique();
-        let new_program_account_key = Pubkey::new_unique();
-        let new_program_account = AccountSharedData::new(42, 0, &new_program_id);
-        bank.store_account(&new_program_account_key, &new_program_account);
-
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([new_program_id.to_string()])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        let expected_value = vec![RpcKeyedAccount {
-            pubkey: new_program_account_key.to_string(),
-            account: encode_ui_account(
-                &new_program_account_key,
-                &new_program_account,
-                UiAccountEncoding::Binary,
-                None,
-                None,
-            ),
-        }];
-        assert_eq!(result, expected_value);
-
-        // Test returns context
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                new_program_id.to_string(),
-                {"withContext": true},
-            ])),
-        );
-        let result: RpcResponse<Vec<RpcKeyedAccount>> =
-            parse_success_result(rpc.handle_request_sync(request));
-        let expected = RpcResponse {
-            context: RpcResponseContext::new(0),
-            value: expected_value,
-        };
-        assert_eq!(result, expected);
-
-        // Set up nonce accounts to test filters
-        let nonce_accounts = (0..2)
-            .map(|_| {
-                let pubkey = Pubkey::new_unique();
-                let authority = Pubkey::new_unique();
-                let account = AccountSharedData::new_data(
-                    42,
-                    &nonce::versions::Versions::new(nonce::state::State::new_initialized(
-                        &authority,
-                        DurableNonce::default(),
-                        1000,
-                    )),
-                    &system_program::id(),
-                )
-                .unwrap();
-                bank.store_account(&pubkey, &account);
-                (pubkey, authority)
-            })
-            .collect::<Vec<_>>();
-        let nonce_account_pubkeys = nonce_accounts
-            .iter()
-            .map(|(pubkey, _)| pubkey.to_string())
-            .collect::<HashSet<_>>();
-        let returned_nonce_account_pubkeys = |accounts: &[RpcKeyedAccount]| {
-            accounts
-                .iter()
-                .filter(|account| nonce_account_pubkeys.contains(&account.pubkey))
-                .map(|account| account.pubkey.clone())
-                .collect::<HashSet<_>>()
-        };
-
-        // Other system-owned accounts may satisfy these filters. Omit account data from the
-        // response so large accounts can be returned, then assert on the nonce fixtures.
-        // Test memcmp filter; filter on Initialized state
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {"dataSlice": {"offset": 0, "length": 0}, "filters": [{
-                    "memcmp": {
-                        "offset": 4,
-                        "bytes": bs58::encode(vec![1, 0, 0, 0]).into_string(),
-                    },
-                }]},
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(
-            returned_nonce_account_pubkeys(&result),
-            nonce_account_pubkeys
-        );
-
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {"dataSlice": {"offset": 0, "length": 0}, "filters": [{
-                    "memcmp": {
-                        "offset": 4,
-                        "bytes": bs58::encode(vec![0, 0, 0, 0]).into_string(),
-                    },
-                }]},
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert!(returned_nonce_account_pubkeys(&result).is_empty());
-
-        // Test dataSize filter
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {
-                    "dataSlice": {"offset": 0, "length": 0},
-                    "filters": [{"dataSize": nonce::state::State::size()}],
-                },
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(
-            returned_nonce_account_pubkeys(&result),
-            nonce_account_pubkeys
-        );
-
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {
-                    "dataSlice": {"offset": 0, "length": 0},
-                    "filters": [{"dataSize": 1}],
-                },
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert!(returned_nonce_account_pubkeys(&result).is_empty());
-
-        // Test multiple filters
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {"dataSlice": {"offset": 0, "length": 0}, "filters": [{
-                    "memcmp": {
-                        "offset": 4,
-                        "bytes": bs58::encode(vec![1, 0, 0, 0]).into_string(),
-                    },
-                }, {
-                    "memcmp": {
-                        "offset": 8,
-                        "bytes": nonce_accounts[0].1.to_string(),
-                    },
-                }]}, // Filter on Initialized and Nonce authority
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert_eq!(
-            returned_nonce_account_pubkeys(&result),
-            HashSet::from([nonce_accounts[0].0.to_string()]),
-        );
-
-        let request = create_test_request(
-            "getProgramAccounts",
-            Some(json!([
-                system_program::id().to_string(),
-                {"dataSlice": {"offset": 0, "length": 0}, "filters": [{
-                    "memcmp": {
-                        "offset": 4,
-                        "bytes": bs58::encode(vec![1, 0, 0, 0]).into_string(),
-                    },
-                }, {
-                    "dataSize": 1,
-                }]}, // Filter on Initialized and non-matching data size
-            ])),
-        );
-        let result: Vec<RpcKeyedAccount> = parse_success_result(rpc.handle_request_sync(request));
-        assert!(returned_nonce_account_pubkeys(&result).is_empty());
     }
 
     #[test]
@@ -7357,12 +6234,10 @@ pub mod tests {
             },
             &mut mint_data,
         );
-        let account = AccountSharedData::create_from_existing_shared_data(
+        let account = AccountSharedData::new_with_data(
             mint_rent_exempt_amount,
-            Arc::new(mint_data.into()),
-            spl_token_interface::id(),
-            false,
-            0,
+            mint_data.into(),
+            &spl_token_interface::id(),
         );
         bank.store_account(&mint_pubkey, &account);
 
@@ -7385,12 +6260,10 @@ pub mod tests {
             },
             &mut token_account_data,
         );
-        let account = AccountSharedData::create_from_existing_shared_data(
+        let account = AccountSharedData::new_with_data(
             token_account_rent_exempt_amount,
-            Arc::new(token_account_data.into()),
-            spl_token_interface::id(),
-            false,
-            0,
+            token_account_data.into(),
+            &spl_token_interface::id(),
         );
         bank.store_account(&token_account_pubkey, &account);
 
@@ -7983,10 +6856,10 @@ pub mod tests {
             Hash::default(),
             None,
             optimistically_confirmed_bank,
-            Arc::new(RwLock::new(LargestAccountsCache::new(30))),
             Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
             Arc::new(MaxSlots::default()),
             Arc::new(LeaderScheduleCache::default()),
+            Arc::new(AtomicU64::default()),
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime.clone(),
@@ -8306,10 +7179,10 @@ pub mod tests {
             Hash::default(),
             None,
             optimistically_confirmed_bank,
-            Arc::new(RwLock::new(LargestAccountsCache::new(30))),
             Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
             Arc::new(MaxSlots::default()),
             Arc::new(LeaderScheduleCache::default()),
+            Arc::new(AtomicU64::default()),
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
@@ -8453,6 +7326,201 @@ pub mod tests {
             let result: Value = parse_success_result(rpc.handle_request_sync(request));
             assert!(!result.is_null());
         }
+    }
+
+    #[test]
+    fn test_max_complete_and_rooted_transaction_status_slot_gates_finalized_rpc() {
+        let slot = 1;
+        let rpc = RpcHandler::start();
+        let bank = rpc.advance_bank_to_confirmed_slot(slot);
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0];
+        let canonical_block_time = bank.clock().unix_timestamp;
+        let stale_block_time = canonical_block_time.saturating_add(1);
+        rpc.blockstore
+            .set_block_time(slot, stale_block_time)
+            .unwrap();
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = bank.clone();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_all_slots(slot, slot);
+        rpc.max_complete_transaction_status_slot
+            .store(slot, Ordering::SeqCst);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(slot - 1, Ordering::SeqCst);
+
+        let history_only_signature = Signature::from([42; 64]);
+        let address = rpc.mint_keypair.pubkey();
+        rpc.blockstore
+            .write_transaction_status(
+                slot,
+                history_only_signature,
+                std::iter::once((&address, true)),
+                TransactionStatusMeta::default(),
+                2,
+            )
+            .unwrap();
+
+        let get_transaction = |commitment| -> Value {
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                "getTransaction",
+                Some(json!([
+                    signature.to_string(),
+                    {"commitment": commitment},
+                ])),
+            )))
+        };
+        let get_signature_status =
+            |signature: Signature, commitment: &str, search_history: bool| -> Value {
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    "getSignatureStatuses",
+                    Some(json!([
+                        [signature.to_string()],
+                        {
+                            "commitment": commitment,
+                            "searchTransactionHistory": search_history,
+                        },
+                    ])),
+                )))
+            };
+        let get_signatures_for_address =
+            |commitment: &str, before: Option<Signature>| -> Vec<Value> {
+                let mut config = json!({"commitment": commitment});
+                if let Some(before) = before {
+                    config["before"] = json!(before.to_string());
+                }
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    "getSignaturesForAddress",
+                    Some(json!([address.to_string(), config])),
+                )))
+            };
+
+        assert!(get_transaction("finalized").is_null());
+        assert_eq!(
+            get_transaction("confirmed")["blockTime"],
+            canonical_block_time
+        );
+        let cache_status = get_signature_status(signature, "finalized", false);
+        assert_eq!(cache_status["context"]["slot"], slot);
+        assert!(!cache_status["value"][0].is_null());
+        let finalized_status = get_signature_status(signature, "finalized", true);
+        assert_eq!(finalized_status["context"]["slot"], slot - 1);
+        assert!(finalized_status["value"][0].is_null());
+        assert!(!get_signature_status(signature, "confirmed", true)["value"][0].is_null());
+        let confirmed_address_results = get_signatures_for_address("confirmed", None);
+        assert_eq!(confirmed_address_results.len(), 1);
+        assert_eq!(
+            confirmed_address_results[0]["signature"],
+            signature.to_string()
+        );
+        assert_eq!(
+            confirmed_address_results[0]["blockTime"],
+            canonical_block_time
+        );
+        let limited_confirmed_address_results: Vec<Value> =
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                "getSignaturesForAddress",
+                Some(json!([
+                    address.to_string(),
+                    {"commitment": "confirmed", "limit": 1},
+                ])),
+            )));
+        assert_eq!(limited_confirmed_address_results.len(), 1);
+        assert_eq!(
+            limited_confirmed_address_results[0]["signature"],
+            signature.to_string()
+        );
+        assert!(
+            get_signature_status(history_only_signature, "confirmed", true)["value"][0].is_null()
+        );
+
+        bank.clear_slot_signatures(slot);
+        assert!(get_transaction("confirmed").is_null());
+        assert!(get_signature_status(signature, "confirmed", true)["value"][0].is_null());
+
+        assert!(
+            get_signature_status(history_only_signature, "finalized", true)["value"][0].is_null()
+        );
+        assert!(get_signatures_for_address("finalized", None).is_empty());
+        assert!(get_signatures_for_address("finalized", Some(history_only_signature)).is_empty());
+        assert!(get_signatures_for_address("confirmed", None).is_empty());
+
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(slot, Ordering::SeqCst);
+
+        assert!(!get_transaction("finalized").is_null());
+        let finalized_status = get_signature_status(signature, "finalized", true);
+        assert_eq!(finalized_status["context"]["slot"], slot);
+        assert!(!finalized_status["value"][0].is_null());
+        assert!(
+            !get_signature_status(history_only_signature, "finalized", true)["value"][0].is_null()
+        );
+
+        let result = get_signatures_for_address("finalized", None);
+        assert!(result.iter().all(|result| result["slot"] == slot));
+        assert!(!result.is_empty());
+        assert!(!get_signatures_for_address("finalized", Some(history_only_signature)).is_empty());
+    }
+
+    #[test]
+    fn test_rooted_get_block_waits_for_transaction_history() {
+        let slot = 1;
+        let rpc = RpcHandler::start();
+        rpc.add_roots_to_blockstore(vec![slot]);
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_all_slots(slot, slot);
+        rpc.max_complete_transaction_status_slot
+            .store(slot, Ordering::SeqCst);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(slot - 1, Ordering::SeqCst);
+
+        let get_block = |commitment: &str| {
+            rpc.handle_request_sync(create_test_request(
+                "getBlock",
+                Some(json!([slot, {"commitment": commitment}])),
+            ))
+        };
+        for commitment in ["confirmed", "finalized"] {
+            assert_eq!(
+                parse_failure_response(get_block(commitment)).0,
+                JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET,
+            );
+        }
+    }
+
+    #[test]
+    fn test_confirmed_get_block_waits_for_transaction_history_under_alpenglow() {
+        let slot = 1;
+        let rpc = RpcHandler::start_tower();
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 1, 0, 0, Hash::default());
+        let bank = rpc.advance_bank_to_confirmed_slot(slot);
+        rpc.create_test_transactions_and_populate_blockstore();
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = bank;
+        rpc.max_complete_transaction_status_slot
+            .store(slot + 1, Ordering::SeqCst);
+        let migration_status = rpc.bank_forks.read().unwrap().migration_status();
+        assert!(!migration_status.is_alpenglow_enabled());
+
+        let get_block = || {
+            rpc.handle_request_sync(create_test_request(
+                "getBlock",
+                Some(json!([slot, {"commitment": "confirmed"}])),
+            ))
+        };
+        let expected: Value = parse_success_result(get_block());
+        assert!(!expected.is_null());
+
+        migration_status.enable_alpenglow_for_tests();
+        assert_eq!(
+            parse_failure_response(get_block()).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET,
+        );
+
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(slot, Ordering::SeqCst);
+        assert_eq!(parse_success_result::<Value>(get_block()), expected);
     }
 
     #[test]
@@ -8815,13 +7883,15 @@ pub mod tests {
 
     #[test]
     fn test_get_block_time() {
-        let rpc = RpcHandler::start();
+        let mut rpc = RpcHandler::start();
         rpc.add_roots_to_blockstore(vec![1, 2, 3, 4, 5, 6, 7]);
 
         rpc.block_commitment_cache
             .write()
             .unwrap()
             .set_highest_super_majority_root(7);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(6, Ordering::SeqCst);
 
         let request = create_test_request("getBlockTime", Some(json!([2u64])));
         let result: Option<UnixTimestamp> = parse_success_result(rpc.handle_request_sync(request));
@@ -8837,6 +7907,14 @@ pub mod tests {
         assert_eq!(result, expected);
 
         let request = create_test_request("getBlockTime", Some(json!([7u64])));
+        let response = parse_failure_response(rpc.handle_request_sync(request.clone()));
+        assert_eq!(
+            response.0,
+            JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET
+        );
+
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(7, Ordering::SeqCst);
         let result: Option<UnixTimestamp> = parse_success_result(rpc.handle_request_sync(request));
         let expected = Some(
             rpc.bank_forks
@@ -8849,11 +7927,29 @@ pub mod tests {
         );
         assert_eq!(result, expected);
 
+        let request = create_test_request("getBlockTime", Some(json!([8u64])));
+        let response = parse_failure_response(rpc.handle_request_sync(request.clone()));
+        assert_eq!(response.0, JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE);
+
+        let bank = rpc.bank_forks.read().unwrap().get(8).unwrap();
+        bank.freeze();
+        let result: Option<UnixTimestamp> = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(result, Some(bank.clock().unix_timestamp));
+
         let request = create_test_request("getBlockTime", Some(json!([12345u64])));
         let response = parse_failure_response(rpc.handle_request_sync(request));
         let expected = (
             JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE,
             String::from("Block not available for slot 12345"),
+        );
+        assert_eq!(response, expected);
+
+        rpc.meta.config.enable_rpc_transaction_history = false;
+        let request = create_test_request("getBlockTime", Some(json!([2u64])));
+        let response = parse_failure_response(rpc.handle_request_sync(request));
+        let expected = (
+            JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE,
+            String::from("Transaction history is not available from this node"),
         );
         assert_eq!(response, expected);
     }
@@ -8905,34 +8001,26 @@ pub mod tests {
             }
         }
 
+        let credits_per_slot = VOTE_CREDITS_MAXIMUM_PER_SLOT as u64;
         let mut advance_bank = || {
+            let vote_slot = bank.slot();
             bank.freeze();
-
-            // Votes
-            let instructions = [
-                vote_instruction::tower_sync(
-                    &leader_vote_keypair.pubkey(),
-                    &leader_vote_keypair.pubkey(),
-                    TowerSync::new_from_slot(bank.slot(), bank.hash()),
-                ),
-                vote_instruction::tower_sync(
-                    &alice_vote_keypair.pubkey(),
-                    &alice_vote_keypair.pubkey(),
-                    TowerSync::new_from_slot(bank.slot(), bank.hash()),
-                ),
-            ];
-
             bank = rpc.advance_bank_to_confirmed_slot(bank.slot() + 1);
-
-            let transaction = Transaction::new_signed_with_payer(
-                &instructions,
-                Some(&rpc.mint_keypair.pubkey()),
-                &[&rpc.mint_keypair, leader_vote_keypair, &alice_vote_keypair],
-                bank.last_blockhash(),
-            );
-
-            bank.process_transaction(&transaction)
-                .expect("process transaction");
+            for vote_pubkey in [leader_vote_keypair.pubkey(), alice_vote_keypair.pubkey()] {
+                let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
+                let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
+                    .expect("deserialize vote state");
+                let mut vote_state = VoteStateHandler::try_new_from_vote_state_versions(
+                    VoteStateVersionsInline::V4(vote_state),
+                )
+                .expect("create vote state handler");
+                vote_state.set_latest_vote_slot(vote_slot);
+                vote_state.increment_credits(bank.epoch(), credits_per_slot);
+                vote_state
+                    .serialize_into(vote_account.data_as_mut_slice())
+                    .expect("serialize vote state");
+                bank.store_account(&vote_pubkey, &vote_account);
+            }
         };
 
         // Advance bank to the next epoch
@@ -8963,12 +8051,8 @@ pub mod tests {
             .find(|x| x.vote_pubkey == leader_vote_keypair.pubkey().to_string())
             .unwrap();
         assert_ne!(leader_info.activated_stake, 0);
-        // Subtract one because the last vote always carries over to the next epoch
-        // Each slot earned maximum credits
-        let credits_per_slot =
-            solana_vote_program::vote_state::VOTE_CREDITS_MAXIMUM_PER_SLOT as u64;
-        let expected_credits =
-            (TEST_SLOTS_PER_EPOCH - MAX_LOCKOUT_HISTORY as u64 - 1) * credits_per_slot;
+        // Subtract one because the final vote lands in the next epoch.
+        let expected_credits = (TEST_SLOTS_PER_EPOCH - 1) * credits_per_slot;
         assert_eq!(
             leader_info.epoch_credits,
             vec![
@@ -9117,8 +8201,6 @@ pub mod tests {
             let owner = Pubkey::new_from_array([3; 32]);
             let delegate = Pubkey::new_from_array([4; 32]);
             let token_account_pubkey = solana_pubkey::new_rand();
-            let token_with_different_mint_pubkey = solana_pubkey::new_rand();
-            let new_mint = Pubkey::new_from_array([5; 32]);
             if program_id == spl_generic_token::token_2022::id() {
                 // Add the token account
                 let account_base = TokenAccount {
@@ -9189,31 +8271,6 @@ pub mod tests {
                     ..Account::default()
                 });
                 bank.store_account(&Pubkey::from_str(&mint.to_string()).unwrap(), &mint_account);
-
-                // Add another token account with the same owner, delegate, and mint
-                let other_token_account_pubkey = solana_pubkey::new_rand();
-                bank.store_account(&other_token_account_pubkey, &token_account);
-
-                // Add another token account with the same owner and delegate but different mint
-                let mut account_data = vec![0; TokenAccount::get_packed_len()];
-                let token_account = TokenAccount {
-                    mint: new_mint,
-                    owner,
-                    delegate: COption::Some(delegate),
-                    amount: 42,
-                    state: TokenAccountState::Initialized,
-                    is_native: COption::None,
-                    delegated_amount: 30,
-                    close_authority: COption::Some(owner),
-                };
-                TokenAccount::pack(token_account, &mut account_data).unwrap();
-                let token_account = AccountSharedData::from(Account {
-                    lamports: 111,
-                    data: account_data.to_vec(),
-                    owner: program_id,
-                    ..Account::default()
-                });
-                bank.store_account(&token_with_different_mint_pubkey, &token_account);
             } else {
                 // Add the token account
                 let mut account_data = vec![0; TokenAccount::get_packed_len()];
@@ -9253,31 +8310,6 @@ pub mod tests {
                     ..Account::default()
                 });
                 bank.store_account(&Pubkey::from_str(&mint.to_string()).unwrap(), &mint_account);
-
-                // Add another token account with the same owner, delegate, and mint
-                let other_token_account_pubkey = solana_pubkey::new_rand();
-                bank.store_account(&other_token_account_pubkey, &token_account);
-
-                // Add another token account with the same owner and delegate but different mint
-                let mut account_data = vec![0; TokenAccount::get_packed_len()];
-                let token_account = TokenAccount {
-                    mint: new_mint,
-                    owner,
-                    delegate: COption::Some(delegate),
-                    amount: 42,
-                    state: TokenAccountState::Initialized,
-                    is_native: COption::None,
-                    delegated_amount: 30,
-                    close_authority: COption::Some(owner),
-                };
-                TokenAccount::pack(token_account, &mut account_data).unwrap();
-                let token_account = AccountSharedData::from(Account {
-                    lamports: 111,
-                    data: account_data.to_vec(),
-                    owner: program_id,
-                    ..Account::default()
-                });
-                bank.store_account(&token_with_different_mint_pubkey, &token_account);
             }
 
             let req = format!(
@@ -9328,276 +8360,6 @@ pub mod tests {
             let result: Value = serde_json::from_str(&res.expect("actual response"))
                 .expect("actual response deserialization");
             assert!(result.get("error").is_some());
-
-            // Test getTokenAccountsByOwner with Token program id returns all accounts, regardless of Mint address
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByOwner",
-                    "params":["{owner}", {{"programId": "{program_id}"}}, {{"encoding":"base64"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(accounts.len(), 3);
-
-            // Test getTokenAccountsByOwner with jsonParsed encoding doesn't return accounts with invalid mints
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByOwner",
-                    "params":["{owner}", {{"programId": "{program_id}"}}, {{"encoding": "jsonParsed"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(accounts.len(), 2);
-
-            // Test getProgramAccounts with jsonParsed encoding returns mints, but doesn't return accounts with invalid mints
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getProgramAccounts",
-                    "params":["{program_id}", {{"encoding": "jsonParsed"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"].clone()).unwrap();
-            if program_id == spl_generic_token::token::id() {
-                // native mint is included for token-v3
-                assert_eq!(accounts.len(), 4);
-            } else {
-                assert_eq!(accounts.len(), 3);
-            }
-
-            // Test returns only mint accounts
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,"method":"getTokenAccountsByOwner",
-                    "params":["{owner}", {{"mint": "{mint}"}}, {{"encoding":"base64"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(accounts.len(), 2);
-
-            // Test non-existent Mint/program id
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByOwner",
-                    "params":["{}", {{"programId": "{}"}}]
-                }}"#,
-                owner,
-                solana_pubkey::new_rand(),
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            assert!(result.get("error").is_some());
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByOwner",
-                    "params":["{}", {{"mint": "{}"}}]
-                }}"#,
-                owner,
-                solana_pubkey::new_rand(),
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            assert!(result.get("error").is_some());
-
-            // Test non-existent Owner
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByOwner",
-                    "params":["{}", {{"programId": "{}"}}]
-                }}"#,
-                solana_pubkey::new_rand(),
-                program_id,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert!(accounts.is_empty());
-
-            // Test getTokenAccountsByDelegate with Token program id returns all accounts, regardless of Mint address
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByDelegate",
-                    "params":["{delegate}", {{"programId": "{program_id}"}}, {{"encoding":"base64"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(accounts.len(), 3);
-
-            // Test returns only mint accounts
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,"method":
-                    "getTokenAccountsByDelegate",
-                    "params":["{delegate}", {{"mint": "{mint}"}}, {{"encoding":"base64"}}]
-                }}"#,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(accounts.len(), 2);
-
-            // Test non-existent Mint/program id
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByDelegate",
-                    "params":["{}", {{"programId": "{}"}}]
-                }}"#,
-                delegate,
-                solana_pubkey::new_rand(),
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            assert!(result.get("error").is_some());
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByDelegate",
-                    "params":["{}", {{"mint": "{}"}}]
-                }}"#,
-                delegate,
-                solana_pubkey::new_rand(),
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            assert!(result.get("error").is_some());
-
-            // Test non-existent Delegate
-            let req = format!(
-                r#"{{
-                    "jsonrpc":"2.0",
-                    "id":1,
-                    "method":"getTokenAccountsByDelegate",
-                    "params":["{}", {{"programId": "{}"}}]
-                }}"#,
-                solana_pubkey::new_rand(),
-                program_id,
-            );
-            let res = io.handle_request_sync(&req, meta.clone());
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let accounts: Vec<RpcKeyedAccount> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert!(accounts.is_empty());
-
-            // Add new_mint, and another token account on new_mint with different balance
-            let mut mint_data = vec![0; Mint::get_packed_len()];
-            let mint_state = Mint {
-                mint_authority: COption::Some(owner),
-                supply: 500,
-                decimals: 2,
-                is_initialized: true,
-                freeze_authority: COption::Some(owner),
-            };
-            Mint::pack(mint_state, &mut mint_data).unwrap();
-            let mint_account = AccountSharedData::from(Account {
-                lamports: 111,
-                data: mint_data.to_vec(),
-                owner: program_id,
-                ..Account::default()
-            });
-            bank.store_account(
-                &Pubkey::from_str(&new_mint.to_string()).unwrap(),
-                &mint_account,
-            );
-            let mut account_data = vec![0; TokenAccount::get_packed_len()];
-            let token_account = TokenAccount {
-                mint: new_mint,
-                owner,
-                delegate: COption::Some(delegate),
-                amount: 10,
-                state: TokenAccountState::Initialized,
-                is_native: COption::None,
-                delegated_amount: 30,
-                close_authority: COption::Some(owner),
-            };
-            TokenAccount::pack(token_account, &mut account_data).unwrap();
-            let token_account = AccountSharedData::from(Account {
-                lamports: 111,
-                data: account_data.to_vec(),
-                owner: program_id,
-                ..Account::default()
-            });
-            let token_with_smaller_balance = solana_pubkey::new_rand();
-            bank.store_account(&token_with_smaller_balance, &token_account);
-
-            // Test largest token accounts
-            let req = format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"getTokenLargestAccounts","params":["{new_mint}"]}}"#,
-            );
-            let res = io.handle_request_sync(&req, meta);
-            let result: Value = serde_json::from_str(&res.expect("actual response"))
-                .expect("actual response deserialization");
-            let largest_accounts: Vec<RpcTokenAccountBalance> =
-                serde_json::from_value(result["result"]["value"].clone()).unwrap();
-            assert_eq!(
-                largest_accounts,
-                vec![
-                    RpcTokenAccountBalance {
-                        address: token_with_different_mint_pubkey.to_string(),
-                        amount: UiTokenAmount {
-                            ui_amount: Some(0.42),
-                            decimals: 2,
-                            amount: "42".to_string(),
-                            ui_amount_string: "0.42".to_string(),
-                        }
-                    },
-                    RpcTokenAccountBalance {
-                        address: token_with_smaller_balance.to_string(),
-                        amount: UiTokenAmount {
-                            ui_amount: Some(0.1),
-                            decimals: 2,
-                            amount: "10".to_string(),
-                            ui_amount_string: "0.1".to_string(),
-                        }
-                    }
-                ]
-            );
         }
     }
 
@@ -9874,239 +8636,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_get_spl_token_owner_filter() {
-        // Filtering on token-v3 length
-        let owner = Pubkey::new_unique();
-        assert_eq!(
-            get_spl_token_owner_filter(
-                &spl_token_interface::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            owner
-        );
-
-        // Filtering on token-2022 account type
-        assert_eq!(
-            get_spl_token_owner_filter(
-                &token_2022::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            owner
-        );
-
-        // Filtering on token account state
-        assert_eq!(
-            get_spl_token_owner_filter(
-                &token_2022::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::TokenAccountState,
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            owner
-        );
-
-        // Can't filter on account type for token-v3
-        assert!(
-            get_spl_token_owner_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Filtering on mint instead of owner
-        assert!(
-            get_spl_token_owner_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, owner.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Wrong program id
-        assert!(
-            get_spl_token_owner_filter(
-                &Pubkey::new_unique(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            get_spl_token_owner_filter(
-                &Pubkey::new_unique(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, owner.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Test invalid filters
-
-        // Filtering on invalid length pubkey
-        let owner = Pubkey::new_unique();
-        let mut first_half_bytes = owner.to_bytes().to_vec();
-        first_half_bytes.resize(16, 0);
-        assert!(
-            get_spl_token_owner_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, first_half_bytes)),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .is_err_and(|err| err.code == ErrorCode::InvalidParams
-                && err.message
-                    == "Incorrect byte length 16 for SPL token owner filter, expected 32")
-        );
-    }
-
-    #[test]
-    fn test_get_spl_token_mint_filter() {
-        // Filtering on token-v3 length
-        let mint = Pubkey::new_unique();
-        assert_eq!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            mint
-        );
-
-        // Filtering on token-2022 account type
-        assert_eq!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token_2022::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            mint
-        );
-
-        // Filtering on token account state
-        assert_eq!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::TokenAccountState,
-                ],
-            )
-            .unwrap()
-            .unwrap(),
-            mint
-        );
-
-        // Can't filter on account type for token-v3
-        assert!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Filtering on owner instead of mint
-        assert!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, mint.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Wrong program id
-        assert!(
-            get_spl_token_mint_filter(
-                &Pubkey::new_unique(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            get_spl_token_mint_filter(
-                &Pubkey::new_unique(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec())),
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(165, vec![ACCOUNTTYPE_ACCOUNT])),
-                ],
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Test invalid filters
-
-        // Filtering on invalid length pubkey
-        let owner = Pubkey::new_unique();
-        let mut first_half_bytes = owner.to_bytes().to_vec();
-        first_half_bytes.resize(16, 0);
-        assert!(
-            get_spl_token_mint_filter(
-                &spl_generic_token::token::id(),
-                &[
-                    RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, first_half_bytes)),
-                    RpcFilterType::DataSize(165)
-                ],
-            )
-            .is_err_and(|err| {
-                print!("{err:?}");
-                err.code == ErrorCode::InvalidParams
-                    && err.message
-                        == "Incorrect byte length 16 for SPL token mint filter, expected 32"
-            })
-        );
-    }
-
-    #[test]
     fn test_rpc_single_gossip() {
         let exit = Arc::new(AtomicBool::new(false));
         let validator_exit = create_validator_exit(exit.clone());
@@ -10165,11 +8694,11 @@ pub mod tests {
             Hash::default(),
             None,
             optimistically_confirmed_bank.clone(),
-            Arc::new(RwLock::new(LargestAccountsCache::new(30))),
             Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
             Arc::new(MaxSlots::default()),
             Arc::new(LeaderScheduleCache::default()),
             max_complete_transaction_status_slot,
+            Arc::new(AtomicU64::default()),
             prioritization_fee_cache_inner.clone(),
             service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj),
         );

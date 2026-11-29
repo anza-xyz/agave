@@ -1,11 +1,11 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     agave_snapshots::{
         SnapshotArchiveKind, SnapshotInterval, paths as snapshot_paths,
         snapshot_archive_info::SnapshotArchiveInfoGetter,
     },
     arc_swap::ArcSwap,
-    assert_matches::assert_matches,
     crossbeam_channel::{Receiver, bounded},
     itertools::Itertools,
     log::*,
@@ -29,10 +29,7 @@ use {
     solana_ledger::{
         blockstore::Blockstore,
         blockstore_options::{AccessType, BlockstoreOptions},
-        shred::{
-            DATA_SHREDS_PER_FEC_BLOCK,
-            filter::{TurbineMode, TurbineModeKind},
-        },
+        shred::filter::{TurbineMode, TurbineModeKind},
         use_snapshot_archives_at_startup::UseSnapshotArchivesAtStartup,
     },
     solana_local_cluster::{
@@ -61,6 +58,7 @@ use {
     solana_system_interface::program as system_program,
     solana_system_transaction as system_transaction,
     std::{
+        assert_matches,
         collections::{HashMap, HashSet},
         fs, iter,
         net::SocketAddr,
@@ -1452,7 +1450,7 @@ fn setup_transfer_scan_threads(
         .map(|k| {
             (
                 k.pubkey(),
-                AccountSharedData::new(1, 0, &system_program::id()),
+                AccountSharedData::empty(1, &system_program::id()),
             )
         })
         .collect();

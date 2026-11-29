@@ -1,10 +1,8 @@
 use {
+    agave_shred_wire_format::constants::{Nonce, SIZE_OF_NONCE},
     bytes::{BufMut, BytesMut},
     solana_clock::Slot,
-    solana_ledger::{
-        blockstore::Blockstore,
-        shred::{Nonce, SIZE_OF_NONCE},
-    },
+    solana_ledger::blockstore::Blockstore,
     solana_packet::PACKET_DATA_SIZE,
     solana_perf::packet::{BytesPacket, Meta},
     std::net::SocketAddr,
@@ -79,14 +77,14 @@ mod test {
         packet.meta_mut().flags |= PacketFlags::REPAIR;
 
         let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
-        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_some());
 
         let wrong_keypair = Keypair::new();
         let leader_slots: SlotPubkeys = [(slot, wrong_keypair.pubkey())].into_iter().collect();
-        assert!(!verify_shred_cpu(&packet, &leader_slots, &cache, None));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_none());
 
         let leader_slots: SlotPubkeys = HashMap::default();
-        assert!(!verify_shred_cpu(&packet, &leader_slots, &cache, None));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_none());
     }
 
     #[test]

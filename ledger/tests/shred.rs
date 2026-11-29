@@ -1,6 +1,6 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
-    crossbeam_channel::bounded,
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     solana_clock::Slot,
     solana_entry::entry::Entry,
     solana_epoch_schedule::{EpochSchedule, MINIMUM_SLOTS_PER_EPOCH},
@@ -10,8 +10,9 @@ use {
     solana_ledger::{
         genesis_utils::create_genesis_config,
         shred::{
-            DATA_SHREDS_PER_FEC_BLOCK, ProcessShredsStats, Shred, ShredData, Shredder,
-            filter::ShredRecoveryContext, max_entries_per_n_shred, verify_test_data_shred,
+            ProcessShredsStats, Shred, ShredData, Shredder,
+            filter::{ShredRecoveryContext, new_dummy_retransmit_sender},
+            max_entries_per_n_shred, verify_test_data_shred,
         },
     },
     solana_runtime::bank::Bank,
@@ -42,7 +43,7 @@ fn new_shred_recovery_context(shreds: &[Shred]) -> ShredRecoveryContext {
         SlotLeader::default(),
         warp_slot,
     ));
-    let (dummy_retransmit_sender, _) = bounded(0);
+    let dummy_retransmit_sender = new_dummy_retransmit_sender();
     ShredRecoveryContext::new(
         dummy_retransmit_sender,
         root_bank,

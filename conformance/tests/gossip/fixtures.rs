@@ -152,32 +152,6 @@ fn generate_gossip_fixtures() {
         );
     }
 
-    // Vote
-    {
-        let vote = make_vote_crds_data(0, &pk, 1_000_000);
-        let val = make_crds_value_bytes(&sig, &vote);
-        write_fixture(&dir, "vote_valid", &make_push_message_bytes(&pk, &[val]));
-    }
-
-    // CrdsData edge cases
-    {
-        let es = make_epoch_slots_crds_data(255, &pk, 1_000_000);
-        let val = make_crds_value_bytes(&sig, &es);
-        write_fixture(
-            &dir,
-            "epoch_slots_index_at_max",
-            &make_push_message_bytes(&pk, &[val]),
-        );
-    }
-    {
-        let ls = make_lowest_slot_crds_data(1, &pk, 42, 1_000_000);
-        let val = make_crds_value_bytes(&sig, &ls);
-        write_fixture(
-            &dir,
-            "lowest_slot_nonzero_index",
-            &make_push_message_bytes(&pk, &[val]),
-        );
-    }
     {
         let sh =
             make_snapshot_hashes_crds_data(&pk, 1_000_000_000_000_000, &[0xAA; 32], &[], 1_000_000);
@@ -196,26 +170,6 @@ fn generate_gossip_fixtures() {
             &dir,
             "snapshot_hashes_incremental_not_above_full",
             &make_pull_response_bytes(&pk, &[val]),
-        );
-    }
-
-    // DuplicateShred
-    {
-        let ds = make_duplicate_shred_crds_data(0, &pk, 1_000_000, 42, 0, 0, 3, 0, &[0xDE; 32]);
-        let val = make_crds_value_bytes(&sig, &ds);
-        write_fixture(
-            &dir,
-            "duplicate_shred_valid",
-            &make_push_message_bytes(&pk, &[val]),
-        );
-    }
-    {
-        let ds = make_duplicate_shred_crds_data(0, &pk, 1_000_000, 42, 99, 0xAB, 3, 0, &[0xDE; 32]);
-        let val = make_crds_value_bytes(&sig, &ds);
-        write_fixture(
-            &dir,
-            "duplicate_shred_deprecated_fields_zeroed",
-            &make_push_message_bytes(&pk, &[val]),
         );
     }
 

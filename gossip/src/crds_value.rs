@@ -3,13 +3,7 @@ use qualifier_attr::qualifiers;
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
-    crate::{
-        contact_info::ContactInfo,
-        crds_data::{CrdsData, EpochSlotsIndex, VoteIndex},
-        duplicate_shred::DuplicateShredIndex,
-        epoch_slots::EpochSlots,
-        sigverify_cache::SigVerifyCache,
-    },
+    crate::{contact_info::ContactInfo, crds_data::CrdsData, sigverify_cache::SigVerifyCache},
     rand::Rng,
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
@@ -30,7 +24,7 @@ use {
     feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "4ABukH5bS69APB3bu1hbMiGyeKPw21nzXAVzCRMtKPih",
+        abi_digest = "9UXaxWSXS3bfMbPFpX3suTzA86enEdesxBhrjNXenHuD",
         abi_serializer = ["wincode"],
         // `hash` is recomputed from [signature, data] on deserialize, so it can't
         // match an independently-sampled value; verify the wire round-trip only.
@@ -86,93 +80,62 @@ impl Signable for CrdsValue {
 /// These are labels for values in a record that is associated with `Pubkey`
 #[derive(PartialEq, Hash, Eq, Clone, Debug)]
 pub enum CrdsValueLabel {
-    Vote(VoteIndex, Pubkey),
-    LowestSlot(Pubkey),
-    EpochSlots(EpochSlotsIndex, Pubkey),
-    DuplicateShred(DuplicateShredIndex, Pubkey),
     SnapshotHashes(Pubkey),
     ContactInfo(Pubkey),
-    RestartLastVotedForkSlots(Pubkey),
-    RestartHeaviestFork(Pubkey),
 }
 
 impl CrdsValueLabel {
     pub fn pubkey(&self) -> Pubkey {
         match self {
-            CrdsValueLabel::Vote(_, p) => *p,
-            CrdsValueLabel::LowestSlot(p) => *p,
-            CrdsValueLabel::EpochSlots(_, p) => *p,
-            CrdsValueLabel::DuplicateShred(_, p) => *p,
             CrdsValueLabel::SnapshotHashes(p) => *p,
             CrdsValueLabel::ContactInfo(pubkey) => *pubkey,
-            CrdsValueLabel::RestartLastVotedForkSlots(p) => *p,
-            CrdsValueLabel::RestartHeaviestFork(p) => *p,
         }
     }
 }
 
 impl CrdsValue {
     /// Verify the signature, short-circuiting on a previously-verified value
-    /// hash and otherwise reusing a cached decompressed verifying key. The
-    /// caches are populated only after the signature verifies, so none can be
-    /// seeded with arbitrary entries to evict useful ones.
+    /// hash and otherwise reusing a cached decompressed verifying key. Both
+    /// caches are populated only after the signature verifies, so neither can
+    /// be seeded with arbitrary entries to evict useful ones.
     ///
-    /// `use_simd0376` selects the SIMD-0376 rules instead of `verify_strict`.
+    /// `use_simd0376` selects the SIMD-0376 rules instead of `verify_dalek`.
+    /// The verifying-key cache is shared by both rules: it holds decoded
+    /// points, which do not depend on the rules.
     pub(crate) fn verify_with_cache(&self, cache: &SigVerifyCache, use_simd0376: bool) -> bool {
         if cache.verified_values.contains(&self.hash) {
             return true;
         }
-        let verified = if use_simd0376 {
-            self.verify_simd0376_with_key_cache(cache)
-        } else {
-            self.verify_strict_with_key_cache(cache)
-        };
-        if verified {
-            cache.verified_values.insert(self.hash);
-        }
-        verified
-    }
-
-    fn verify_simd0376_with_key_cache(&self, cache: &SigVerifyCache) -> bool {
-        use solana_ed25519::ed_sigs::{Signature, VerificationKey};
-        let pubkey = self.pubkey();
-        let signable_data = self.signable_data();
-        let message = signable_data.borrow();
-        let signature = Signature::from_bytes(&self.signature.into());
-        match cache.simd0376_verifying_keys.get(&pubkey) {
-            Some(vk) => vk.verify_simd0376(&signature, message).is_ok(),
-            None => {
-                let Ok(vk) = VerificationKey::try_from(pubkey.to_bytes()) else {
-                    return false;
-                };
-                if vk.verify_simd0376(&signature, message).is_err() {
-                    return false;
-                }
-                cache.simd0376_verifying_keys.insert(pubkey, vk);
-                true
-            }
-        }
-    }
-
-    fn verify_strict_with_key_cache(&self, cache: &SigVerifyCache) -> bool {
         let pubkey = self.pubkey();
         let signable_data = self.signable_data();
         let message = signable_data.borrow();
         let sig_bytes: [u8; 64] = self.signature.into();
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        match cache.verifying_keys.get(&pubkey) {
-            Some(vk) => vk.verify_strict(message, &signature).is_ok(),
+        let signature = solana_ed25519::ed_sigs::Signature::from_bytes(&sig_bytes);
+        let verify = |vk: &solana_ed25519::ed_sigs::VerificationKey| {
+            if use_simd0376 {
+                vk.verify_simd0376(&signature, message).is_ok()
+            } else {
+                vk.verify_dalek(&signature, message).is_ok()
+            }
+        };
+        let verified = match cache.verifying_keys.get(&pubkey) {
+            Some(vk) => verify(&vk),
             None => {
-                let Ok(vk) = ed25519_dalek::VerifyingKey::try_from(pubkey.as_ref()) else {
+                let Ok(vk) = solana_ed25519::ed_sigs::VerificationKey::try_from(pubkey.as_ref())
+                else {
                     return false;
                 };
-                if vk.verify_strict(message, &signature).is_err() {
+                if !verify(&vk) {
                     return false;
                 }
                 cache.verifying_keys.insert(pubkey, vk);
                 true
             }
+        };
+        if verified {
+            cache.verified_values.insert(self.hash);
         }
+        verified
     }
 
     pub fn new(data: CrdsData, keypair: &Keypair) -> Self {
@@ -242,22 +205,20 @@ impl CrdsValue {
     pub fn label(&self) -> CrdsValueLabel {
         let pubkey = self.data.pubkey();
         match self.data {
-            CrdsData::Vote(ix, _) => CrdsValueLabel::Vote(ix, pubkey),
-            CrdsData::LowestSlot(_, _) => CrdsValueLabel::LowestSlot(pubkey),
-            CrdsData::EpochSlots(ix, _) => CrdsValueLabel::EpochSlots(ix, pubkey),
-            CrdsData::DuplicateShred(ix, _) => CrdsValueLabel::DuplicateShred(ix, pubkey),
             CrdsData::SnapshotHashes(_) => CrdsValueLabel::SnapshotHashes(pubkey),
             CrdsData::ContactInfo(_) => CrdsValueLabel::ContactInfo(pubkey),
-            CrdsData::RestartLastVotedForkSlots(_) => {
-                CrdsValueLabel::RestartLastVotedForkSlots(pubkey)
-            }
-            CrdsData::RestartHeaviestFork(_) => CrdsValueLabel::RestartHeaviestFork(pubkey),
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::LegacyContactInfo(_)
+            | CrdsData::Vote(_)
+            | CrdsData::LowestSlot(_)
+            | CrdsData::EpochSlots(_)
             | CrdsData::LegacySnapshotHashes(_)
             | CrdsData::AccountsHashes(_)
             | CrdsData::LegacyVersion(_)
             | CrdsData::Version(_)
+            | CrdsData::DuplicateShred(_)
+            | CrdsData::RestartLastVotedForkSlots(_)
+            | CrdsData::RestartHeaviestFork(_)
             | CrdsData::NodeInstance(_) => unreachable!("deprecated CrdsData variant"),
         }
     }
@@ -267,13 +228,6 @@ impl CrdsValue {
             return None;
         };
         Some(node)
-    }
-
-    pub(crate) fn epoch_slots(&self) -> Option<&EpochSlots> {
-        let CrdsData::EpochSlots(_, epoch_slots) = &self.data else {
-            return None;
-        };
-        Some(epoch_slots)
     }
 
     /// Returns the serialized size (in bytes) of the CrdsValue.
@@ -328,17 +282,8 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for CrdsValue {
 #[cfg(test)]
 mod test {
     use {
-        super::*,
-        crate::crds_data::{LowestSlot, Vote},
-        rand::SeedableRng as _,
-        rand_chacha::ChaChaRng,
-        solana_keypair::Keypair,
-        solana_perf::test_tx::new_test_vote_tx,
-        solana_signer::Signer,
-        solana_time_utils::timestamp,
-        solana_vote::vote_transaction::new_tower_sync_transaction,
-        solana_vote_interface::state::TowerSync,
-        solana_vote_program::vote_state::Lockout,
+        super::*, crate::crds_data::SnapshotHashes, rand::SeedableRng as _, rand_chacha::ChaChaRng,
+        solana_keypair::Keypair, solana_signer::Signer, solana_time_utils::timestamp,
         std::str::FromStr,
     };
 
@@ -423,7 +368,7 @@ mod test {
 
         // The SIMD-0376 rules accept it, on both a cold and a warm key cache.
         assert!(value.verify_with_cache(&cache, true));
-        assert!(cache.simd0376_verifying_keys.get(&value.pubkey()).is_some());
+        assert!(cache.verifying_keys.get(&value.pubkey()).is_some());
         assert!(cache.verified_values.contains(&value.hash));
         // Drop the verified-value cache, so the key cache is hit.
         let mut cache = cache;
@@ -440,50 +385,20 @@ mod test {
 
     #[test]
     fn test_keys_and_values() {
-        let mut rng = rand::rng();
         let v = CrdsValue::new_unsigned(CrdsData::from(ContactInfo::default()));
         assert_eq!(v.wallclock(), 0);
         let key = *v.contact_info().unwrap().pubkey();
         assert_eq!(v.label(), CrdsValueLabel::ContactInfo(key));
-
-        let v = Vote::new(Pubkey::default(), new_test_vote_tx(&mut rng), 0).unwrap();
-        let v = CrdsValue::new_unsigned(CrdsData::Vote(0, v));
-        assert_eq!(v.wallclock(), 0);
-        let key = match &v.data {
-            CrdsData::Vote(_, vote) => vote.from,
-            _ => panic!(),
-        };
-        assert_eq!(v.label(), CrdsValueLabel::Vote(0, key));
-
-        let v = CrdsValue::new_unsigned(CrdsData::LowestSlot(
-            0,
-            LowestSlot::new(Pubkey::default(), 0, 0),
-        ));
-        assert_eq!(v.wallclock(), 0);
-        let key = match &v.data {
-            CrdsData::LowestSlot(_, data) => data.from,
-            _ => panic!(),
-        };
-        assert_eq!(v.label(), CrdsValueLabel::LowestSlot(key));
     }
 
     #[test]
     fn test_signature() {
-        let mut rng = rand::rng();
         let keypair = Keypair::new();
         let wrong_keypair = Keypair::new();
         let mut v = CrdsValue::new_unsigned(CrdsData::from(ContactInfo::new_localhost(
             &keypair.pubkey(),
             timestamp(),
         )));
-        verify_signatures(&mut v, &keypair, &wrong_keypair);
-        let v = Vote::new(keypair.pubkey(), new_test_vote_tx(&mut rng), timestamp()).unwrap();
-        let mut v = CrdsValue::new_unsigned(CrdsData::Vote(0, v));
-        verify_signatures(&mut v, &keypair, &wrong_keypair);
-        v = CrdsValue::new_unsigned(CrdsData::LowestSlot(
-            0,
-            LowestSlot::new(keypair.pubkey(), 0, timestamp()),
-        ));
         verify_signatures(&mut v, &keypair, &wrong_keypair);
     }
 
@@ -534,71 +449,33 @@ mod test {
         let values: Vec<CrdsValue> = vec![
             {
                 let keypair = Keypair::new_from_array(rng.random());
-                let lockouts: [Lockout; 4] = [
-                    Lockout::new_with_confirmation_count(302_388_991, 11),
-                    Lockout::new_with_confirmation_count(302_388_995, 7),
-                    Lockout::new_with_confirmation_count(302_389_001, 3),
-                    Lockout::new_with_confirmation_count(302_389_005, 1),
-                ];
-                let tower_sync = TowerSync {
-                    lockouts: lockouts.into_iter().collect(),
-                    root: Some(302_388_989),
-                    hash: Hash::new_from_array(rng.random()),
-                    timestamp: Some(1_732_044_716_167),
-                    block_id: Hash::new_from_array(rng.random()),
+                let snapshot_hashes = SnapshotHashes {
+                    from: keypair.pubkey(),
+                    full: (302_388_000, Hash::new_from_array(rng.random())),
+                    incremental: vec![],
+                    wallclock: 1_732_045_236_371,
                 };
-                let vote = new_tower_sync_transaction(
-                    tower_sync,
-                    Hash::new_from_array(rng.random()), // blockhash
-                    &keypair,                           // node_keypair
-                    &Keypair::new_from_array(rng.random()), // vote_keypair
-                    &Keypair::new_from_array(rng.random()), // authorized_voter_keypair
-                    None,                               // switch_proof_hash
-                );
-                let vote = Vote::new(
-                    keypair.pubkey(),
-                    vote,
-                    1_732_045_236_371, // wallclock
-                )
-                .unwrap();
-                CrdsValue::new(CrdsData::Vote(5, vote), &keypair)
+                CrdsValue::new(CrdsData::SnapshotHashes(snapshot_hashes), &keypair)
             },
             {
                 let keypair = Keypair::new_from_array(rng.random());
-                let lockouts: [Lockout; 3] = [
-                    Lockout::new_with_confirmation_count(302_410_500, 9),
-                    Lockout::new_with_confirmation_count(302_410_505, 5),
-                    Lockout::new_with_confirmation_count(302_410_517, 1),
-                ];
-                let tower_sync = TowerSync {
-                    lockouts: lockouts.into_iter().collect(),
-                    root: Some(302_410_499),
-                    hash: Hash::new_from_array(rng.random()),
-                    timestamp: Some(1_732_053_615_237),
-                    block_id: Hash::new_from_array(rng.random()),
+                let snapshot_hashes = SnapshotHashes {
+                    from: keypair.pubkey(),
+                    full: (302_400_000, Hash::new_from_array(rng.random())),
+                    incremental: vec![
+                        (302_405_000, Hash::new_from_array(rng.random())),
+                        (302_410_000, Hash::new_from_array(rng.random())),
+                    ],
+                    wallclock: 1_732_053_639_350,
                 };
-                let vote = new_tower_sync_transaction(
-                    tower_sync,
-                    Hash::new_from_array(rng.random()), // blockhash
-                    &keypair,                           // node_keypair
-                    &Keypair::new_from_array(rng.random()), // vote_keypair
-                    &Keypair::new_from_array(rng.random()), // authorized_voter_keypair
-                    None,                               // switch_proof_hash
-                );
-                let vote = Vote::new(
-                    keypair.pubkey(),
-                    vote,
-                    1_732_053_639_350, // wallclock
-                )
-                .unwrap();
-                CrdsValue::new(CrdsData::Vote(5, vote), &keypair)
+                CrdsValue::new(CrdsData::SnapshotHashes(snapshot_hashes), &keypair)
             },
         ];
         let bytes = wincode::serialize(&values).unwrap();
         // Serialized bytes are fixed and should never change.
         assert_eq!(
             solana_sha256_hasher::hash(&bytes),
-            Hash::from_str("BTg284TRo5S5PpbA9YZaab5rKeoLNAj7arwadvG6XVLT").unwrap()
+            Hash::from_str("BVUEGqFaXe9coKD4ad56PPnFKGmaMXTrJe4976AqWyBE").unwrap()
         );
         // serialize -> deserialize should round trip.
         let wincode_values = wincode::deserialize::<Vec<CrdsValue>>(&bytes).unwrap();

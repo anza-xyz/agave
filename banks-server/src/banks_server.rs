@@ -20,10 +20,7 @@ use {
     solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
     solana_signature::Signature,
-    solana_transaction::{
-        sanitized::{MessageHash, SanitizedTransaction},
-        versioned::VersionedTransaction,
-    },
+    solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction},
     solana_transaction_error::TransactionError,
     std::{
         sync::{Arc, RwLock},
@@ -162,7 +159,6 @@ fn simulate_transaction(
     let sanitized_transaction = match RuntimeTransaction::try_create(
         transaction,
         MessageHash::Compute,
-        Some(false), // is_simple_vote_tx
         bank,
         bank.get_reserved_account_keys(),
     ) {
@@ -309,10 +305,9 @@ impl Banks for BanksServer {
         let message_data = transaction.message.serialize();
 
         let bank = self.bank(commitment);
-        let sanitized_transaction = match SanitizedTransaction::try_create(
+        let sanitized_transaction = match RuntimeTransaction::try_create(
             transaction,
             MessageHash::Compute,
-            Some(false), // is_simple_vote_tx
             bank.as_ref(),
             bank.get_reserved_account_keys(),
         ) {
