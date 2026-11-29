@@ -106,6 +106,7 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
@@ -182,7 +183,8 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn commission(&self) -> u8 {
         match &self.target_state {
             TargetVoteState::V4(v4) => {
@@ -555,7 +557,7 @@ impl VoteStateHandler {
         Ok(data)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn serialize(self) -> Vec<u8> {
         self.serialize_padded(VoteStateV4::size_of()).unwrap()
     }
