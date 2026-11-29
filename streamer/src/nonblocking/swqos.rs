@@ -1,34 +1,32 @@
 use {
     crate::{
         nonblocking::{
-            qos::{ConnectionContext, QosController},
+            qos::{ConnectionContext, QosController, has_sufficient_stake},
             quic::{
-                get_connection_stake, update_open_connections_stat, ClientConnectionTracker,
-                ConnectionHandlerError, ConnectionPeerType, ConnectionTable, ConnectionTableKey,
-                ConnectionTableType, CONNECTION_CLOSE_CODE_DISALLOWED,
-                CONNECTION_CLOSE_CODE_EXCEED_MAX_STREAM_COUNT, CONNECTION_CLOSE_REASON_DISALLOWED,
-                CONNECTION_CLOSE_REASON_EXCEED_MAX_STREAM_COUNT,
+                CONNECTION_CLOSE_CODE_DISALLOWED, CONNECTION_CLOSE_REASON_DISALLOWED,
+                ClientConnectionTracker, ConnectionHandlerError, ConnectionPeerType,
+                ConnectionTable, ConnectionTableKey, ConnectionTableType, get_connection_stake,
+                update_open_connections_stat,
             },
             stream_throttle::{
-                throttle_stream, ConnectionStreamCounter, StakedStreamLoadEMA,
-                STREAM_THROTTLING_INTERVAL_MS,
+                ConnectionStreamCounter, STREAM_THROTTLING_INTERVAL_MS, StreamLoadEMA,
+                throttle_stream,
             },
         },
         quic::{
-            StreamerStats, DEFAULT_MAX_QUIC_CONNECTIONS_PER_STAKED_PEER,
+            DEFAULT_MAX_QUIC_CONNECTIONS_PER_STAKED_PEER,
             DEFAULT_MAX_QUIC_CONNECTIONS_PER_UNSTAKED_PEER, DEFAULT_MAX_STAKED_CONNECTIONS,
-            DEFAULT_MAX_STREAMS_PER_MS, DEFAULT_MAX_UNSTAKED_CONNECTIONS,
+            DEFAULT_MAX_STREAMS_PER_MS, DEFAULT_MAX_UNSTAKED_CONNECTIONS, StreamerStats,
         },
         streamer::StakedNodes,
     },
-    percentage::Percentage,
     quinn::{Connection, VarInt},
     solana_time_utils as timing,
     std::{
         future::Future,
         sync::{
-            atomic::{AtomicU64, Ordering},
             Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
         },
     },
     tokio::sync::{Mutex, MutexGuard},
@@ -38,22 +36,22 @@ use {
 // Empirically found max number of concurrent streams
 // that seems to maximize TPS on GCE (higher values don't seem to
 // give significant improvement or seem to impact stability)
-pub const QUIC_MAX_UNSTAKED_CONCURRENT_STREAMS: usize = 128;
-pub const QUIC_MIN_STAKED_CONCURRENT_STREAMS: usize = 128;
+pub const QUIC_MAX_UNSTAKED_CONCURRENT_STREAMS: u32 = 128;
+pub const QUIC_MIN_STAKED_CONCURRENT_STREAMS: u32 = 128;
 
 // Set the maximum concurrent stream numbers to avoid excessive streams.
 // The value was lowered from 2048 to reduce contention of the limited
 // receive_window among the streams which is observed in CI bench-tests with
 // forwarded packets from staked nodes.
-pub const QUIC_MAX_STAKED_CONCURRENT_STREAMS: usize = 512;
+pub const QUIC_MAX_STAKED_CONCURRENT_STREAMS: u32 = 512;
 
-pub const QUIC_TOTAL_STAKED_CONCURRENT_STREAMS: usize = 100_000;
+pub const QUIC_TOTAL_STAKED_CONCURRENT_STREAMS: u32 = 100_000;
 
 /// RTT after which we start BDP scaling
-const REFERENCE_RTT_MS: u64 = 50;
+const REFERENCE_RTT_MS: u32 = 50;
 
 /// Above this RTT we stop scaling for BDP
-const MAX_RTT_MS: u64 = 350;
+const MAX_RTT_MS: u32 = 350;
 
 #[derive(Clone)]
 pub struct SwQosConfig {
@@ -89,7 +87,7 @@ impl SwQosConfig {
 
 pub struct SwQos {
     config: SwQosConfig,
-    staked_stream_load_ema: Arc<StakedStreamLoadEMA>,
+    stream_load_ema: Arc<StreamLoadEMA>,
     stats: Arc<StreamerStats>,
     staked_nodes: Arc<RwLock<StakedNodes>>,
     unstaked_connection_table: Arc<Mutex<ConnectionTable<ConnectionStreamCounter>>>,
@@ -127,7 +125,7 @@ impl SwQos {
     ) -> Self {
         Self {
             config: config.clone(),
-            staked_stream_load_ema: Arc::new(StakedStreamLoadEMA::new(
+            stream_load_ema: Arc::new(StreamLoadEMA::new(
                 stats.clone(),
                 config.max_unstaked_connections,
                 config.max_streams_per_ms,
@@ -147,10 +145,10 @@ impl SwQos {
 }
 
 fn compute_max_allowed_uni_streams_with_rtt(
-    rtt_millis: u64,
+    rtt_millis: u32,
     peer_type: ConnectionPeerType,
     total_stake: u64,
-) -> usize {
+) -> u32 {
     let streams = match peer_type {
         ConnectionPeerType::Staked(peer_stake) => {
             // No checked math for f64 type. So let's explicitly check for 0 here
@@ -165,7 +163,7 @@ fn compute_max_allowed_uni_streams_with_rtt(
                 let delta = (QUIC_TOTAL_STAKED_CONCURRENT_STREAMS
                     - QUIC_MIN_STAKED_CONCURRENT_STREAMS) as f64;
 
-                (((peer_stake as f64 / total_stake as f64) * delta) as usize
+                (((peer_stake as f64 / total_stake as f64) * delta) as u32
                     + QUIC_MIN_STAKED_CONCURRENT_STREAMS)
                     .clamp(
                         QUIC_MIN_STAKED_CONCURRENT_STREAMS,
@@ -177,7 +175,7 @@ fn compute_max_allowed_uni_streams_with_rtt(
     };
     // scale amount of streams based on RTT if RTT is larger than REFERENCE_RTT_MS
     // multiply first then divide to avoid rounding errors.
-    (streams * rtt_millis.clamp(REFERENCE_RTT_MS, MAX_RTT_MS) as usize) / REFERENCE_RTT_MS as usize
+    (streams.saturating_mul(rtt_millis.clamp(REFERENCE_RTT_MS, MAX_RTT_MS))) / REFERENCE_RTT_MS
 }
 
 impl SwQos {
@@ -195,16 +193,35 @@ impl SwQos {
         ),
         ConnectionHandlerError,
     > {
-        // get current RTT and limit it to MAX_RTT_MS
-        let rtt_millis = connection.rtt().as_millis() as u64;
-        if let Ok(max_uni_streams) = VarInt::from_u64(compute_max_allowed_uni_streams_with_rtt(
+        // get current RTT and limit it to MAX_RTT_MS right away
+        let rtt_millis = connection.rtt().as_millis().min(MAX_RTT_MS as u128) as u32;
+        let max_uni_streams = VarInt::from_u32(compute_max_allowed_uni_streams_with_rtt(
             rtt_millis,
             conn_context.peer_type(),
             conn_context.total_stake,
-        ) as u64)
-        {
-            let remote_addr = connection.remote_address();
+        ));
+        let remote_addr = conn_context.remote_address;
 
+        let max_connections_per_peer = match conn_context.peer_type() {
+            ConnectionPeerType::Unstaked => self.config.max_connections_per_unstaked_peer,
+            ConnectionPeerType::Staked(_) => self.config.max_connections_per_staked_peer,
+        };
+        if let Some((last_update, cancel_connection, stream_counter)) = connection_table_l
+            .try_add_connection(
+                ConnectionTableKey::new(remote_addr.ip(), conn_context.remote_pubkey),
+                remote_addr.port(),
+                client_connection_tracker,
+                Some(connection.clone()),
+                conn_context.peer_type(),
+                conn_context.last_update.clone(),
+                max_connections_per_peer,
+                || Arc::new(ConnectionStreamCounter::new()),
+            )
+        {
+            update_open_connections_stat(&self.stats, &connection_table_l);
+            drop(connection_table_l);
+
+            connection.set_max_concurrent_uni_streams(max_uni_streams);
             debug!(
                 "Peer type {:?}, total stake {}, max streams {} from peer {}",
                 conn_context.peer_type(),
@@ -212,44 +229,12 @@ impl SwQos {
                 max_uni_streams.into_inner(),
                 remote_addr,
             );
-
-            let max_connections_per_peer = match conn_context.peer_type() {
-                ConnectionPeerType::Unstaked => self.config.max_connections_per_unstaked_peer,
-                ConnectionPeerType::Staked(_) => self.config.max_connections_per_staked_peer,
-            };
-            if let Some((last_update, cancel_connection, stream_counter)) = connection_table_l
-                .try_add_connection(
-                    ConnectionTableKey::new(remote_addr.ip(), conn_context.remote_pubkey),
-                    remote_addr.port(),
-                    client_connection_tracker,
-                    Some(connection.clone()),
-                    conn_context.peer_type(),
-                    conn_context.last_update.clone(),
-                    max_connections_per_peer,
-                    || Arc::new(ConnectionStreamCounter::new()),
-                )
-            {
-                update_open_connections_stat(&self.stats, &connection_table_l);
-                drop(connection_table_l);
-
-                connection.set_max_concurrent_uni_streams(max_uni_streams);
-
-                Ok((last_update, cancel_connection, stream_counter))
-            } else {
-                self.stats
-                    .connection_add_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(ConnectionHandlerError::ConnectionAddError)
-            }
+            Ok((last_update, cancel_connection, stream_counter))
         } else {
-            connection.close(
-                CONNECTION_CLOSE_CODE_EXCEED_MAX_STREAM_COUNT.into(),
-                CONNECTION_CLOSE_REASON_EXCEED_MAX_STREAM_COUNT,
-            );
             self.stats
-                .connection_add_failed_invalid_stream_count
+                .connection_add_failed
                 .fetch_add(1, Ordering::Relaxed);
-            Err(ConnectionHandlerError::MaxStreamError)
+            Err(ConnectionHandlerError::ConnectionAddError)
         }
     }
 
@@ -260,10 +245,9 @@ impl SwQos {
         stats: Arc<StreamerStats>,
     ) {
         if unstaked_connection_table.total_size >= max_unstaked_connections {
-            const PRUNE_TABLE_TO_PERCENTAGE: u8 = 90;
-            let max_percentage_full = Percentage::from(PRUNE_TABLE_TO_PERCENTAGE);
-
-            let max_connections = max_percentage_full.apply_to(max_unstaked_connections);
+            // Prune the connection table down to 90% capacity
+            const PRUNE_TABLE_RATIO: f64 = 0.90;
+            let max_connections = (PRUNE_TABLE_RATIO * (max_unstaked_connections as f64)) as usize;
             let num_pruned = unstaked_connection_table.prune_oldest(max_connections);
             stats
                 .num_evictions_unstaked
@@ -306,7 +290,7 @@ impl SwQos {
     }
 
     fn max_streams_per_throttling_interval(&self, conn_context: &SwQosConnectionContext) -> u64 {
-        self.staked_stream_load_ema
+        self.stream_load_ema
             .available_load_capacity_in_throttling_duration(
                 conn_context.peer_type,
                 conn_context.total_stake,
@@ -316,13 +300,14 @@ impl SwQos {
 
 impl QosController<SwQosConnectionContext> for SwQos {
     fn build_connection_context(&self, connection: &Connection) -> SwQosConnectionContext {
+        let remote_address = connection.remote_address();
         get_connection_stake(connection, &self.staked_nodes).map_or(
             SwQosConnectionContext {
                 peer_type: ConnectionPeerType::Unstaked,
                 total_stake: 0,
                 remote_pubkey: None,
                 in_staked_table: false,
-                remote_address: connection.remote_address(),
+                remote_address,
                 stream_counter: None,
                 last_update: Arc::new(AtomicU64::new(timing::timestamp())),
             },
@@ -331,7 +316,7 @@ impl QosController<SwQosConnectionContext> for SwQos {
                 // interval during which we allow max (MAX_STREAMS_PER_MS * STREAM_THROTTLING_INTERVAL_MS) streams.
 
                 let peer_type = {
-                    let max_streams_per_ms = self.staked_stream_load_ema.max_streams_per_ms();
+                    let max_streams_per_ms = self.stream_load_ema.max_streams_per_ms();
                     let min_stake_ratio =
                         1_f64 / (max_streams_per_ms * STREAM_THROTTLING_INTERVAL_MS) as f64;
                     let stake_ratio = stake as f64 / total_stake as f64;
@@ -348,12 +333,16 @@ impl QosController<SwQosConnectionContext> for SwQos {
                     total_stake,
                     remote_pubkey: Some(pubkey),
                     in_staked_table: false,
-                    remote_address: connection.remote_address(),
+                    remote_address,
                     last_update: Arc::new(AtomicU64::new(timing::timestamp())),
                     stream_counter: None,
                 }
             },
         )
+    }
+
+    fn has_sufficient_stake(&self, context: &SwQosConnectionContext) -> bool {
+        has_sufficient_stake(context, &self.staked_nodes)
     }
 
     #[allow(clippy::manual_async_fn)]
@@ -458,8 +447,7 @@ impl QosController<SwQosConnectionContext> for SwQos {
     }
 
     fn on_stream_accepted(&self, conn_context: &SwQosConnectionContext) {
-        self.staked_stream_load_ema
-            .increment_load(conn_context.peer_type);
+        self.stream_load_ema.increment_load(conn_context.peer_type);
         conn_context
             .stream_counter
             .as_ref()
@@ -469,11 +457,11 @@ impl QosController<SwQosConnectionContext> for SwQos {
     }
 
     fn on_stream_error(&self, _conn_context: &SwQosConnectionContext) {
-        self.staked_stream_load_ema.update_ema_if_needed();
+        self.stream_load_ema.update_ema_if_needed();
     }
 
     fn on_stream_closed(&self, _conn_context: &SwQosConnectionContext) {
-        self.staked_stream_load_ema.update_ema_if_needed();
+        self.stream_load_ema.update_ema_if_needed();
     }
 
     #[allow(clippy::manual_async_fn)]
@@ -490,7 +478,7 @@ impl QosController<SwQosConnectionContext> for SwQos {
             };
 
             let stable_id = connection.stable_id();
-            let remote_addr = connection.remote_address();
+            let remote_addr = conn_context.remote_address;
 
             let removed_count = lock.remove_connection(
                 ConnectionTableKey::new(remote_addr.ip(), conn_context.remote_pubkey()),
@@ -541,7 +529,7 @@ impl QosController<SwQosConnectionContext> for SwQos {
 pub mod test {
     use super::*;
 
-    fn compute_max_allowed_uni_streams(peer_type: ConnectionPeerType, total_stake: u64) -> usize {
+    fn compute_max_allowed_uni_streams(peer_type: ConnectionPeerType, total_stake: u64) -> u32 {
         compute_max_allowed_uni_streams_with_rtt(REFERENCE_RTT_MS, peer_type, total_stake)
     }
 
@@ -563,7 +551,7 @@ pub mod test {
         );
         assert_eq!(
             compute_max_allowed_uni_streams(ConnectionPeerType::Staked(100), 10000),
-            ((delta / (100_f64)) as usize + QUIC_MIN_STAKED_CONCURRENT_STREAMS)
+            ((delta / (100_f64)) as u32 + QUIC_MIN_STAKED_CONCURRENT_STREAMS)
                 .min(QUIC_MAX_STAKED_CONCURRENT_STREAMS)
         );
         assert_eq!(

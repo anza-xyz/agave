@@ -1,12 +1,16 @@
 use {
-    crate::accounts_db::AccountsDb, solana_account::AccountSharedData, solana_clock::Slot,
-    solana_pubkey::Pubkey, solana_transaction::sanitized::SanitizedTransaction,
+    crate::{accounts_db::AccountsDb, bank_id::BankId},
+    solana_account::AccountSharedData,
+    solana_clock::Slot,
+    solana_pubkey::Pubkey,
+    solana_transaction::sanitized::SanitizedTransaction,
 };
 
 impl AccountsDb {
     pub fn notify_account_at_accounts_update(
         &self,
         slot: Slot,
+        bank_id: BankId,
         account: &AccountSharedData,
         txn: &Option<&SanitizedTransaction>,
         pubkey: &Pubkey,
@@ -15,6 +19,7 @@ impl AccountsDb {
         if let Some(accounts_update_notifier) = &self.accounts_update_notifier {
             accounts_update_notifier.notify_account_update(
                 slot,
+                bank_id,
                 account,
                 txn,
                 pubkey,
@@ -25,23 +30,23 @@ impl AccountsDb {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use {
         super::*,
         crate::{
-            accounts_db::{AccountsDbConfig, MarkObsoleteAccounts, ACCOUNTS_DB_CONFIG_FOR_TESTING},
+            accounts::Accounts,
             accounts_update_notifier_interface::{
                 AccountForGeyser, AccountsUpdateNotifier, AccountsUpdateNotifierInterface,
             },
+            ancestors::Ancestors,
             utils::create_account_shared_data,
         },
         dashmap::DashMap,
         solana_account::ReadableAccount as _,
         std::sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         },
-        test_case::test_case,
     };
 
     impl AccountsDb {
@@ -65,6 +70,7 @@ pub mod tests {
         fn notify_account_update(
             &self,
             slot: Slot,
+            _bank_id: BankId,
             account: &AccountSharedData,
             _txn: &Option<&SanitizedTransaction>,
             pubkey: &Pubkey,
@@ -96,18 +102,9 @@ pub mod tests {
         }
     }
 
-    #[test_case(MarkObsoleteAccounts::Enabled)]
-    #[test_case(MarkObsoleteAccounts::Disabled)]
-    fn test_notify_account_restore_from_snapshot(mark_obsolete_accounts: MarkObsoleteAccounts) {
-        let mut accounts_db = AccountsDb::new_with_config(
-            Vec::new(),
-            AccountsDbConfig {
-                mark_obsolete_accounts,
-                ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-            },
-            None,
-            Arc::default(),
-        );
+    #[test]
+    fn test_notify_account_restore_from_snapshot() {
+        let mut accounts_db = AccountsDb::default_for_tests();
         let key1 = Pubkey::new_unique();
         let key2 = Pubkey::new_unique();
         let account = AccountSharedData::new(1, 0, &Pubkey::default());
@@ -117,29 +114,35 @@ pub mod tests {
         // to correct slots. Cache flush can skip writes if accounts have already been written to
         // a newer slot
         let slot0 = 0;
-        let storage0 = accounts_db.create_and_insert_store(slot0, /*size*/ 4_096, "");
+        let storage0 = accounts_db.create_store(slot0, /*size*/ 4_096);
         storage0
             .accounts
-            .write_accounts(&(slot0, [(&key1, &account)].as_slice()), /*skip*/ 0);
+            .write_accounts(&(slot0, [(&key1, &account)].as_slice()))
+            .unwrap();
+        accounts_db.storage.insert(Arc::new(storage0));
 
         let slot1 = 1;
-        let storage1 = accounts_db.create_and_insert_store(slot1, /*size*/ 4_096, "");
+        let storage1 = accounts_db.create_store(slot1, /*size*/ 4_096);
         storage1
             .accounts
-            .write_accounts(&(slot1, [(&key1, &account)].as_slice()), /*skip*/ 0);
+            .write_accounts(&(slot1, [(&key1, &account)].as_slice()))
+            .unwrap();
+        accounts_db.storage.insert(Arc::new(storage1));
 
         // Account with key2 is updated in a single slot, should get notified once
         let slot2 = 2;
-        let storage2 = accounts_db.create_and_insert_store(slot2, /*size*/ 4_096, "");
+        let storage2 = accounts_db.create_store(slot2, /*size*/ 4_096);
         storage2
             .accounts
-            .write_accounts(&(slot2, [(&key2, &account)].as_slice()), /*skip*/ 0);
+            .write_accounts(&(slot2, [(&key2, &account)].as_slice()))
+            .unwrap();
+        accounts_db.storage.insert(Arc::new(storage2));
 
         // Do the notification
         let notifier = GeyserTestPlugin::default();
         let notifier = Arc::new(notifier);
         accounts_db.set_geyser_plugin_notifier(Some(notifier.clone()));
-        accounts_db.generate_index(None, false);
+        accounts_db.generate_index(None, false, &[]);
 
         // Ensure key1 was notified twice in different slots
         {
@@ -175,39 +178,58 @@ pub mod tests {
 
     #[test]
     fn test_notify_account_at_accounts_update() {
-        let mut accounts = AccountsDb::new_single_for_tests();
-
-        let notifier = GeyserTestPlugin::default();
-
-        let notifier = Arc::new(notifier);
-        accounts.set_geyser_plugin_notifier(Some(notifier.clone()));
+        let notifier = Arc::new(GeyserTestPlugin::default());
+        let mut accounts_db = AccountsDb::default_for_tests();
+        accounts_db.set_geyser_plugin_notifier(Some(notifier.clone()));
+        let accounts = Accounts::new(Arc::new(accounts_db));
 
         // Account with key1 is updated twice in two different slots -- should only get notified twice.
         // Account with key2 is updated slot0, should get notified once
         // Account with key3 is updated in slot1, should get notified once
         let key1 = solana_pubkey::new_rand();
         let account1_lamports1: u64 = 1;
-        let account1 =
-            AccountSharedData::new(account1_lamports1, 1, AccountSharedData::default().owner());
+        let account1 = AccountSharedData::new(account1_lamports1, 1, &Pubkey::default());
         let slot0 = 0;
-        accounts.store_for_tests((slot0, &[(&key1, &account1)][..]));
+        let bank_id0 = BankId::new(100);
+        let mut ancestors = Ancestors::from(vec![slot0]);
+        accounts.store_accounts(
+            (slot0, &[(&key1, &account1)][..]),
+            bank_id0,
+            None,
+            &ancestors,
+        );
 
         let key2 = solana_pubkey::new_rand();
         let account2_lamports: u64 = 200;
-        let account2 =
-            AccountSharedData::new(account2_lamports, 1, AccountSharedData::default().owner());
-        accounts.store_for_tests((slot0, &[(&key2, &account2)][..]));
+        let account2 = AccountSharedData::new(account2_lamports, 1, &Pubkey::default());
+        accounts.store_accounts(
+            (slot0, &[(&key2, &account2)][..]),
+            bank_id0,
+            None,
+            &ancestors,
+        );
 
         let account1_lamports2 = 2;
         let slot1 = 1;
+        let bank_id1 = BankId::new(101);
+        ancestors.insert(slot1);
         let account1 = AccountSharedData::new(account1_lamports2, 1, account1.owner());
-        accounts.store_for_tests((slot1, &[(&key1, &account1)][..]));
+        accounts.store_accounts(
+            (slot1, &[(&key1, &account1)][..]),
+            bank_id1,
+            None,
+            &ancestors,
+        );
 
         let key3 = solana_pubkey::new_rand();
         let account3_lamports: u64 = 300;
-        let account3 =
-            AccountSharedData::new(account3_lamports, 1, AccountSharedData::default().owner());
-        accounts.store_for_tests((slot1, &[(&key3, &account3)][..]));
+        let account3 = AccountSharedData::new(account3_lamports, 1, &Pubkey::default());
+        accounts.store_accounts(
+            (slot1, &[(&key3, &account3)][..]),
+            bank_id1,
+            None,
+            &ancestors,
+        );
 
         assert_eq!(notifier.accounts_notified.get(&key1).unwrap().len(), 2);
         assert_eq!(
@@ -247,10 +269,10 @@ pub mod tests {
     /// account's information.  The most important is the account's original owner.
     #[test]
     fn test_notify_closed_account() {
-        let mut accounts_db = AccountsDb::new_single_for_tests();
-        let notifier = GeyserTestPlugin::default();
-        let notifier = Arc::new(notifier);
+        let notifier = Arc::new(GeyserTestPlugin::default());
+        let mut accounts_db = AccountsDb::default_for_tests();
         accounts_db.set_geyser_plugin_notifier(Some(notifier.clone()));
+        let accounts = Accounts::new(Arc::new(accounts_db));
 
         let address = solana_pubkey::new_rand();
         let owner = solana_pubkey::new_rand();
@@ -259,8 +281,18 @@ pub mod tests {
 
         let slot_open = 6;
         let slot_close = slot_open + 1;
-        accounts_db.store_for_tests((slot_open, [(&address, &account_open)].as_slice()));
-        accounts_db.store_for_tests((slot_close, [(&address, &account_close)].as_slice()));
+        accounts.store_accounts(
+            (slot_open, [(&address, &account_open)].as_slice()),
+            BankId::new(106),
+            None,
+            &Ancestors::from(vec![slot_open]),
+        );
+        accounts.store_accounts(
+            (slot_close, [(&address, &account_close)].as_slice()),
+            BankId::new(107),
+            None,
+            &Ancestors::from(vec![slot_open, slot_close]),
+        );
 
         let notifications = notifier.accounts_notified.get(&address).unwrap().clone();
         assert_eq!(notifications.len(), 2);

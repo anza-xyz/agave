@@ -3,8 +3,7 @@ use {
     solana_genesis_config::GenesisConfig, solana_rent::Rent,
 };
 
-#[cfg_attr(feature = "frozen-abi", derive(solana_frozen_abi_macro::AbiExample))]
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RentCollector {
     pub epoch: Epoch,
     pub epoch_schedule: EpochSchedule,
@@ -44,11 +43,5 @@ impl RentCollector {
             epoch,
             ..self.clone()
         }
-    }
-
-    pub(crate) fn deprecate_rent_exemption_threshold(&mut self) {
-        self.rent.lamports_per_byte_year =
-            (self.rent.lamports_per_byte_year as f64 * self.rent.exemption_threshold) as u64;
-        self.rent.exemption_threshold = 1.0;
     }
 }

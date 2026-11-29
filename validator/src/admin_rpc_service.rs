@@ -1,34 +1,37 @@
 use {
+    agave_event_system::stream_policy::StreamPolicy,
+    agave_votor::{
+        event::VotorEvent, vote_history::VoteHistory, vote_history_storage::VoteHistoryStorage,
+    },
     crossbeam_channel::Sender,
     jsonrpc_core::{BoxFuture, ErrorCode, MetaIoHandler, Metadata, Result},
-    jsonrpc_core_client::{transports::ipc, RpcError},
+    jsonrpc_core_client::{RpcError, transports::ipc},
     jsonrpc_derive::rpc,
     jsonrpc_ipc_server::{
-        tokio::sync::oneshot::channel as oneshot_channel, RequestContext, ServerBuilder,
+        RequestContext, ServerBuilder, tokio::sync::oneshot::channel as oneshot_channel,
     },
     log::*,
-    serde::{de::Deserializer, Deserialize, Serialize},
-    solana_accounts_db::accounts_index::AccountIndex,
+    serde::{Deserialize, Serialize, de::Deserializer},
+    solana_clock::{Epoch, Slot},
     solana_core::{
         admin_rpc_post_init::AdminRpcRequestMetadataPostInit,
         banking_stage::{
-            transaction_scheduler::scheduler_controller::SchedulerConfig, BankingControlMsg,
-            BankingStage,
+            BankingControlMsg, BankingStage,
+            transaction_scheduler::scheduler_controller::SchedulerConfig,
         },
-        consensus::{tower_storage::TowerStorage, Tower},
+        consensus::tower_storage::TowerStorage,
         repair::repair_service,
         validator::{
             BlockProductionMethod, SchedulerPacing, TransactionStructure, ValidatorStartProgress,
+            should_require_vote_history_file,
         },
     },
     solana_geyser_plugin_manager::GeyserPluginManagerRequest,
     solana_gossip::contact_info::{ContactInfo, Protocol, SOCKET_ADDR_UNSPECIFIED},
-    solana_keypair::{read_keypair_file, Keypair},
-    solana_metrics::datapoint_warn,
+    solana_keypair::{Keypair, read_keypair_file},
+    solana_metrics::{datapoint_info, datapoint_warn},
     solana_pubkey::Pubkey,
-    solana_rpc::rpc::verify_pubkey,
-    solana_rpc_client_api::{config::RpcAccountIndex, custom_error::RpcCustomError},
-    solana_runtime::snapshot_controller::SnapshotController,
+    solana_runtime::{bank::VATHealthError, snapshot_controller::SnapshotController},
     solana_signer::Signer,
     solana_validator_exit::Exit,
     std::{
@@ -39,8 +42,8 @@ use {
         num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc, RwLock,
+            atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder},
         time::{Duration, Instant, SystemTime},
@@ -57,6 +60,7 @@ pub struct AdminRpcRequestMetadata {
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub tower_storage: Arc<dyn TowerStorage>,
+    pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
@@ -95,6 +99,7 @@ pub struct AdminRpcContactInfo {
     pub tvu: SocketAddr,
     pub serve_repair_quic: SocketAddr,
     pub tpu: SocketAddr,
+    pub tpu_quic: Option<SocketAddr>,
     pub tpu_forwards: SocketAddr,
     pub tpu_vote: SocketAddr,
     pub rpc: SocketAddr,
@@ -102,11 +107,24 @@ pub struct AdminRpcContactInfo {
     pub serve_repair: SocketAddr,
     pub last_updated_timestamp: u64,
     pub shred_version: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AdminRpcRepairWhitelist {
     pub whitelist: Vec<Pubkey>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AdminRpcValidatorAdmissionTicketStatus {
+    pub vote_account: Pubkey,
+    pub voting_enabled: bool,
+    pub current_epoch: Epoch,
+    pub in_current_epoch_vat: bool,
+    pub current_epoch_vote_account_stake: u64,
+    pub current_epoch_vote_accounts: usize,
+    pub next_epoch_vat_failure_reason: Option<VATHealthError>,
 }
 
 impl From<ContactInfo> for AdminRpcContactInfo {
@@ -126,12 +144,14 @@ impl From<ContactInfo> for AdminRpcContactInfo {
             tvu: unwrap_socket!(tvu, Protocol::UDP),
             serve_repair_quic: unwrap_socket!(serve_repair, Protocol::QUIC),
             tpu: unwrap_socket!(tpu, Protocol::UDP),
+            tpu_quic: node.tpu(Protocol::QUIC),
             tpu_forwards: unwrap_socket!(tpu_forwards, Protocol::UDP),
             tpu_vote: unwrap_socket!(tpu_vote, Protocol::UDP),
             rpc: unwrap_socket!(rpc),
             rpc_pubsub: unwrap_socket!(rpc_pubsub),
             serve_repair: unwrap_socket!(serve_repair, Protocol::UDP),
             shred_version: node.shred_version(),
+            version: Some(node.version().as_detailed_string()),
         }
     }
 }
@@ -142,6 +162,9 @@ impl Display for AdminRpcContactInfo {
         writeln!(f, "Gossip: {}", self.gossip)?;
         writeln!(f, "TVU: {}", self.tvu)?;
         writeln!(f, "TPU: {}", self.tpu)?;
+        if let Some(tpu_quic) = self.tpu_quic {
+            writeln!(f, "TPU QUIC: {tpu_quic}")?;
+        }
         writeln!(f, "TPU Forwards: {}", self.tpu_forwards)?;
         writeln!(f, "TPU Votes: {}", self.tpu_vote)?;
         writeln!(f, "RPC: {}", self.rpc)?;
@@ -156,7 +179,7 @@ impl solana_cli_output::QuietDisplay for AdminRpcContactInfo {}
 
 impl Display for AdminRpcRepairWhitelist {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f, "Repair whitelist: {:?}", &self.whitelist)
+        writeln!(f, "Repair whitelist: {:?}", self.whitelist)
     }
 }
 impl solana_cli_output::VerboseDisplay for AdminRpcRepairWhitelist {}
@@ -198,6 +221,9 @@ pub trait AdminRpc {
     #[rpc(name = "setLogFilter")]
     fn set_log_filter(&self, filter: String) -> Result<()>;
 
+    #[rpc(meta, name = "setEventFilter")]
+    fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()>;
+
     #[rpc(meta, name = "startTime")]
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime>;
 
@@ -209,7 +235,7 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "addAuthorizedVoterFromBytes")]
     fn add_authorized_voter_from_bytes(&self, meta: Self::Metadata, keypair: Vec<u8>)
-        -> Result<()>;
+    -> Result<()>;
 
     #[rpc(meta, name = "removeAllAuthorizedVoters")]
     fn remove_all_authorized_voters(&self, meta: Self::Metadata) -> Result<()>;
@@ -220,6 +246,7 @@ pub trait AdminRpc {
         meta: Self::Metadata,
         keypair_file: String,
         require_tower: bool,
+        require_vote_history: bool,
     ) -> Result<()>;
 
     #[rpc(meta, name = "setIdentityFromBytes")]
@@ -228,6 +255,7 @@ pub trait AdminRpc {
         meta: Self::Metadata,
         identity_keypair: Vec<u8>,
         require_tower: bool,
+        require_vote_history: bool,
     ) -> Result<()>;
 
     #[rpc(meta, name = "setStakedNodesOverrides")]
@@ -236,6 +264,9 @@ pub trait AdminRpc {
     #[rpc(meta, name = "contactInfo")]
     fn contact_info(&self, meta: Self::Metadata) -> Result<AdminRpcContactInfo>;
 
+    #[rpc(meta, name = "validatorAdmissionTicketStatus")]
+    fn vat_status(&self, meta: Self::Metadata) -> Result<AdminRpcValidatorAdmissionTicketStatus>;
+
     #[rpc(meta, name = "selectActiveInterface")]
     fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()>;
 
@@ -243,7 +274,7 @@ pub trait AdminRpc {
     fn repair_shred_from_peer(
         &self,
         meta: Self::Metadata,
-        pubkey: Option<Pubkey>,
+        pubkey: Pubkey,
         slot: u64,
         shred_index: u64,
     ) -> Result<()>;
@@ -253,13 +284,6 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "setRepairWhitelist")]
     fn set_repair_whitelist(&self, meta: Self::Metadata, whitelist: Vec<Pubkey>) -> Result<()>;
-
-    #[rpc(meta, name = "getSecondaryIndexKeySize")]
-    fn get_secondary_index_key_size(
-        &self,
-        meta: Self::Metadata,
-        pubkey_str: String,
-    ) -> Result<HashMap<RpcAccountIndex, usize>>;
 
     #[rpc(meta, name = "setPublicTpuAddress")]
     fn set_public_tpu_address(
@@ -291,6 +315,12 @@ pub trait AdminRpc {
         num_workers: NonZeroUsize,
         scheduler_pacing: SchedulerPacing,
     ) -> Result<()>;
+
+    #[rpc(meta, name = "isGeneratingSnapshots")]
+    fn is_generating_snapshots(&self, meta: Self::Metadata) -> Result<bool>;
+
+    #[rpc(meta, name = "blockstorePurge")]
+    fn blockstore_purge(&self, meta: Self::Metadata, maximum_purge_slot: Slot) -> Result<()>;
 }
 
 pub struct AdminRpcImpl;
@@ -340,8 +370,23 @@ impl AdminRpc for AdminRpcImpl {
                     thread::sleep(Duration::from_millis(100));
                 }
 
-                info!("validator exit requested");
+                info!("Validator exit requested");
                 meta.validator_exit.write().unwrap().exit();
+
+                // `post_init` holds references to state that is referenced by
+                // other validator threads. To enable graceful shutdown,
+                // `drop()` those additional references now.
+                let post_init = meta.post_init.write().unwrap().take();
+                // But `BankForks` must be handled specially. `BankForks` holds
+                // banks which hold an `Arc<Accounts>`. Depending on factors
+                // such as cluster state, AccountsDb may take a while to
+                // `drop()`. So, grab and hold a `BankForks` reference in this
+                // thread to ensure other validator threads do not hold the
+                // final reference and thus get stuck performing the `drop()`.
+                let _bank_forks = post_init
+                    .as_ref()
+                    .map(|post_init| post_init.bank_forks.clone());
+                drop(post_init);
 
                 if !meta.validator_exit_backpressure.is_empty() {
                     let service_names = meta.validator_exit_backpressure.keys();
@@ -367,17 +412,19 @@ impl AdminRpc for AdminRpcImpl {
                     info!("All services have completed");
                 }
 
-                // TODO: Debug why Exit doesn't always cause the validator to fully exit
-                // (rocksdb background processing or some other stuck thread perhaps?).
+                // The main thread should exit before `sleep()` elapses, and the
+                // main thread exiting causes termination of the entire process.
                 //
-                // If the process is still alive after five seconds, exit harder
+                // Exit after the `sleep()` just incase the process is still
+                // alive
+                const DEFAULT_EXIT_TIMEOUT_SECS: u64 = 5;
                 thread::sleep(Duration::from_secs(
                     env::var("SOLANA_VALIDATOR_EXIT_TIMEOUT")
                         .ok()
                         .and_then(|x| x.parse().ok())
-                        .unwrap_or(5),
+                        .unwrap_or(DEFAULT_EXIT_TIMEOUT_SECS),
                 ));
-                warn!("validator exit timeout");
+                error!("Validator exit timed out");
                 std::process::exit(0);
             })
             .unwrap();
@@ -515,6 +562,16 @@ impl AdminRpc for AdminRpcImpl {
         Ok(())
     }
 
+    fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()> {
+        let stream_policy = filter
+            .parse::<StreamPolicy>()
+            .map_err(|err| jsonrpc_core::Error::invalid_params(err.to_string()))?;
+        meta.with_post_init(|post_init| {
+            post_init.event_system.set_stream_policy(stream_policy);
+            Ok(())
+        })
+    }
+
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime> {
         debug!("start_time admin rpc request received");
         Ok(meta.start_time)
@@ -560,7 +617,8 @@ impl AdminRpc for AdminRpcImpl {
         &self,
         meta: Self::Metadata,
         keypair_file: String,
-        require_tower: bool,
+        _require_tower: bool,
+        require_vote_history: bool,
     ) -> Result<()> {
         debug!("set_identity request received");
 
@@ -570,14 +628,15 @@ impl AdminRpc for AdminRpcImpl {
             ))
         })?;
 
-        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_tower)
+        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_vote_history)
     }
 
     fn set_identity_from_bytes(
         &self,
         meta: Self::Metadata,
         identity_keypair: Vec<u8>,
-        require_tower: bool,
+        _require_tower: bool,
+        require_vote_history: bool,
     ) -> Result<()> {
         debug!("set_identity_from_bytes request received");
 
@@ -587,16 +646,13 @@ impl AdminRpc for AdminRpcImpl {
             ))
         })?;
 
-        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_tower)
+        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_vote_history)
     }
 
     fn set_staked_nodes_overrides(&self, meta: Self::Metadata, path: String) -> Result<()> {
         let loaded_config = load_staked_nodes_overrides(&path)
             .map_err(|err| {
-                error!(
-                    "Failed to load staked nodes overrides from {}: {}",
-                    &path, err
-                );
+                error!("Failed to load staked nodes overrides from {path}: {err}");
                 jsonrpc_core::error::Error::internal_error()
             })?
             .staked_map_id;
@@ -610,6 +666,38 @@ impl AdminRpc for AdminRpcImpl {
 
     fn contact_info(&self, meta: Self::Metadata) -> Result<AdminRpcContactInfo> {
         meta.with_post_init(|post_init| Ok(post_init.cluster_info.my_contact_info().into()))
+    }
+
+    fn vat_status(&self, meta: Self::Metadata) -> Result<AdminRpcValidatorAdmissionTicketStatus> {
+        debug!("vat_status request received");
+        meta.with_post_init(|post_init| {
+            let bank = post_init.bank_forks.read().unwrap().root_bank();
+            let current_epoch = bank.epoch();
+            let epoch_vote_accounts = bank
+                .epoch_vote_accounts(current_epoch)
+                .ok_or_else(jsonrpc_core::Error::internal_error)?;
+            let current_epoch_vote_account_stake = epoch_vote_accounts
+                .get(&post_init.vote_account)
+                .map(|(stake, _vote_account)| *stake)
+                .unwrap_or_default();
+            let in_current_epoch_vote_accounts =
+                epoch_vote_accounts.contains_key(&post_init.vote_account);
+
+            let next_epoch_vat_failure_reason = bank
+                .get_vat_health_for_next_epoch(&post_init.vote_account)
+                .err();
+
+            let voting_enabled = !meta.authorized_voter_keypairs.read().unwrap().is_empty();
+            Ok(AdminRpcValidatorAdmissionTicketStatus {
+                vote_account: post_init.vote_account,
+                voting_enabled,
+                current_epoch,
+                in_current_epoch_vat: in_current_epoch_vote_accounts,
+                current_epoch_vote_account_stake,
+                current_epoch_vote_accounts: epoch_vote_accounts.len(),
+                next_epoch_vat_failure_reason,
+            })
+        })
     }
 
     fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()> {
@@ -633,23 +721,28 @@ impl AdminRpc for AdminRpcImpl {
     fn repair_shred_from_peer(
         &self,
         meta: Self::Metadata,
-        pubkey: Option<Pubkey>,
+        pubkey: Pubkey,
         slot: u64,
         shred_index: u64,
     ) -> Result<()> {
         debug!("repair_shred_from_peer request received");
 
         meta.with_post_init(|post_init| {
-            repair_service::RepairService::request_repair_for_shred_from_peer(
+            let sent = repair_service::RepairService::request_repair_for_shred_from_peer(
                 post_init.cluster_info.clone(),
-                post_init.cluster_slots.clone(),
                 pubkey,
                 slot,
                 shred_index,
-                &post_init.repair_socket.clone(),
+                &post_init.repair_socket,
                 post_init.outstanding_repair_requests.clone(),
             );
-            Ok(())
+            if sent {
+                Ok(())
+            } else {
+                Err(jsonrpc_core::error::Error::invalid_params(format!(
+                    "No valid repair socket found for {pubkey}"
+                )))
+            }
         })
     }
 
@@ -676,58 +769,9 @@ impl AdminRpc for AdminRpcImpl {
             *post_init.repair_whitelist.write().unwrap() = whitelist;
             warn!(
                 "Repair whitelist set to {:?}",
-                &post_init.repair_whitelist.read().unwrap()
+                post_init.repair_whitelist.read().unwrap()
             );
             Ok(())
-        })
-    }
-
-    fn get_secondary_index_key_size(
-        &self,
-        meta: Self::Metadata,
-        pubkey_str: String,
-    ) -> Result<HashMap<RpcAccountIndex, usize>> {
-        debug!("get_secondary_index_key_size rpc request received: {pubkey_str:?}");
-        let index_key = verify_pubkey(&pubkey_str)?;
-        meta.with_post_init(|post_init| {
-            let bank = post_init.bank_forks.read().unwrap().root_bank();
-
-            // Take ref to enabled AccountSecondaryIndexes
-            let enabled_account_indexes = &bank.accounts().accounts_db.account_indexes;
-
-            // Exit if secondary indexes are not enabled
-            if enabled_account_indexes.is_empty() {
-                debug!("get_secondary_index_key_size: secondary index not enabled.");
-                return Ok(HashMap::new());
-            };
-
-            // Make sure the requested key is not explicitly excluded
-            if !enabled_account_indexes.include_key(&index_key) {
-                return Err(RpcCustomError::KeyExcludedFromSecondaryIndex {
-                    index_key: index_key.to_string(),
-                }
-                .into());
-            }
-
-            // Grab a ref to the AccountsDbfor this Bank
-            let accounts_index = &bank.accounts().accounts_db.accounts_index;
-
-            // Find the size of the key in every index where it exists
-            let found_sizes = enabled_account_indexes
-                .indexes
-                .iter()
-                .filter_map(|index| {
-                    accounts_index
-                        .get_index_key_size(index, &index_key)
-                        .map(|size| (rpc_account_index_from_account_index(index), size))
-                })
-                .collect::<HashMap<_, _>>();
-
-            // Note: Will return an empty HashMap if no keys are found.
-            if found_sizes.is_empty() {
-                debug!("get_secondary_index_key_size: key not found in the secondary index.");
-            }
-            Ok(found_sizes)
         })
     }
 
@@ -882,6 +926,29 @@ impl AdminRpc for AdminRpcImpl {
             Ok(())
         })
     }
+
+    fn is_generating_snapshots(&self, meta: Self::Metadata) -> Result<bool> {
+        if let Some(snapshot_controller) = meta.snapshot_controller() {
+            Ok(snapshot_controller.is_generating_snapshots())
+        } else {
+            Err(jsonrpc_core::error::Error::invalid_params(
+                "snapshot_controller unavailable",
+            ))
+        }
+    }
+
+    fn blockstore_purge(&self, meta: Self::Metadata, maximum_purge_slot: Slot) -> Result<()> {
+        meta.with_post_init(|post_init| {
+            post_init
+                .blockstore
+                .send_manual_purge_request(maximum_purge_slot)
+                .map_err(|err| jsonrpc_core::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("{err}"),
+                    data: None,
+                })
+        })
+    }
 }
 
 impl AdminRpcImpl {
@@ -907,41 +974,102 @@ impl AdminRpcImpl {
     fn set_identity_keypair(
         meta: AdminRpcRequestMetadata,
         identity_keypair: Keypair,
-        require_tower: bool,
+        require_vote_history: bool,
     ) -> Result<()> {
         meta.with_post_init(|post_init| {
-            if require_tower {
-                let _ = Tower::restore(meta.tower_storage.as_ref(), &identity_keypair.pubkey())
-                    .map_err(|err| {
-                        jsonrpc_core::error::Error::invalid_params(format!(
-                            "Unable to load tower file for identity {}: {}",
-                            identity_keypair.pubkey(),
-                            err
-                        ))
-                    })?;
-            }
-
-            for (key, notifier) in &*post_init.notifies.read().unwrap() {
-                if let Err(err) = notifier.update_key(&identity_keypair) {
-                    error!("Error updating network layer keypair: {err} on {key:?}");
+            let old_identity = post_init.cluster_info.id();
+            let new_identity = identity_keypair.pubkey();
+            if old_identity != new_identity {
+                let root_bank = post_init.bank_forks.read().unwrap().root_bank();
+                let epoch = root_bank.epoch();
+                let staked_nodes = root_bank.epoch_staked_nodes(epoch).ok_or_else(|| {
+                    error!("Missing epoch stakes for root bank epoch {epoch}");
+                    jsonrpc_core::Error::internal_error()
+                })?;
+                let is_staked =
+                    |identity| staked_nodes.get(identity).is_some_and(|stake| *stake > 0);
+                if is_staked(&old_identity) && is_staked(&new_identity) {
+                    return Err(jsonrpc_core::error::Error::invalid_params(format!(
+                        "Changing identity from staked node {old_identity} to staked node \
+                         {new_identity} is not supported"
+                    )));
                 }
             }
 
-            solana_metrics::set_host_id(identity_keypair.pubkey().to_string());
+            if require_vote_history {
+                let should_require_vote_history = {
+                    let bank_forks = post_init.bank_forks.read().unwrap();
+                    should_require_vote_history_file(
+                        &bank_forks.working_bank(),
+                        &post_init.vote_account,
+                        &identity_keypair.pubkey(),
+                    )
+                };
+                if should_require_vote_history {
+                    let _ = VoteHistory::restore(
+                        meta.vote_history_storage.as_ref(),
+                        &identity_keypair.pubkey(),
+                    )
+                    .map_err(|err| {
+                        jsonrpc_core::error::Error::invalid_params(format!(
+                            "Unable to load vote history file for identity {}: {}. The vote \
+                             account {} has prior Alpenglow votes. Ensure the vote history file \
+                             is present or (dangerous) use --do-not-require-vote-history if you \
+                             know what you're doing",
+                            identity_keypair.pubkey(),
+                            err,
+                            post_init.vote_account
+                        ))
+                    })?;
+                }
+            }
+
+            // Updaters block until the new key is in effect, so take a copy of the
+            // list instead of running them under the lock.
+            let notifiers = {
+                let notifies = post_init.notifies.read().unwrap();
+                notifies
+                    .into_iter()
+                    .map(|(key, notifier)| (key.clone(), Arc::clone(notifier)))
+                    .collect::<Vec<_>>()
+            };
+            // Bail out rather than switch identity on top of a network layer that
+            // may still be running under the old one. Updaters already run at this
+            // point keep the new key, so the operator must retry to converge.
+            for (key, notifier) in notifiers {
+                notifier.update_key(&identity_keypair).map_err(|err| {
+                    error!("Error updating network layer keypair: {err} on {key:?}");
+                    jsonrpc_core::error::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!("Failed to apply new identity to {key:?}: {err}"),
+                        data: None,
+                    }
+                })?;
+            }
+
+            solana_metrics::set_host_id(new_identity.to_string());
+            // Emit the datapoint after updating metrics to emit the new pubkey
+            datapoint_info!(
+                "validator-set_identity",
+                ("old_id", old_identity.to_string(), String),
+                ("new_id", new_identity.to_string(), String),
+                ("version", solana_version::version!(), String),
+            );
             post_init
                 .cluster_info
                 .set_keypair(Arc::new(identity_keypair));
-            warn!("Identity set to {}", post_init.cluster_info.id());
+            post_init
+                .votor_event_sender
+                .send(VotorEvent::SetIdentity)
+                .map_err(|err| jsonrpc_core::error::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!("Failed to send SetIdentity event: {err}").to_string(),
+                    data: None,
+                })?;
+
+            warn!("Identity set to {new_identity}");
             Ok(())
         })
-    }
-}
-
-fn rpc_account_index_from_account_index(account_index: &AccountIndex) -> RpcAccountIndex {
-    match account_index {
-        AccountIndex::ProgramId => RpcAccountIndex::ProgramId,
-        AccountIndex::SplTokenOwner => RpcAccountIndex::SplTokenOwner,
-        AccountIndex::SplTokenMint => RpcAccountIndex::SplTokenMint,
     }
 }
 
@@ -1072,11 +1200,12 @@ mod tests {
     use {
         super::*,
         agave_snapshots::snapshot_config::SnapshotConfig,
-        crossbeam_channel::unbounded,
+        agave_votor::event::VotorEventSender,
+        assert_matches::assert_matches,
+        crossbeam_channel::bounded,
         serde_json::Value,
-        solana_account::{Account, AccountSharedData},
         solana_accounts_db::{
-            accounts_db::{AccountsDbConfig, ACCOUNTS_DB_CONFIG_FOR_TESTING},
+            accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
             accounts_index::AccountSecondaryIndexes,
         },
         solana_core::{
@@ -1086,24 +1215,19 @@ mod tests {
         },
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
         solana_ledger::{
+            blockstore::Blockstore,
             create_new_tmp_ledger,
             genesis_utils::{
-                create_genesis_config, create_genesis_config_with_leader, GenesisConfigInfo,
+                GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
             },
+            get_tmp_ledger_path_auto_delete,
         },
-        solana_net_utils::{sockets::bind_to_localhost_unique, SocketAddrSpace},
-        solana_program_option::COption,
-        solana_program_pack::Pack,
-        solana_pubkey::Pubkey,
+        solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
         solana_rpc::rpc::create_validator_exit,
         solana_runtime::{
             bank::{Bank, BankTestConfig},
             bank_forks::BankForks,
-        },
-        solana_system_interface::program as system_program,
-        spl_generic_token::token,
-        spl_token_2022_interface::state::{
-            Account as TokenAccount, AccountState as TokenAccountState, Mint,
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
         std::{collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
         tokio::sync::mpsc,
@@ -1112,12 +1236,12 @@ mod tests {
     #[derive(Default)]
     struct TestConfig {
         account_indexes: AccountSecondaryIndexes,
+        votor_event_sender: Option<VotorEventSender>,
     }
 
     struct RpcHandler {
         io: MetaIoHandler<AdminRpcRequestMetadata>,
         meta: AdminRpcRequestMetadata,
-        bank_forks: Arc<RwLock<BankForks>>,
     }
 
     impl RpcHandler {
@@ -1145,16 +1269,23 @@ mod tests {
                 },
             });
 
-            let (snapshot_request_sender, _) = unbounded();
+            let (snapshot_request_sender, _) = bounded(1024);
             let snapshot_controller = Arc::new(SnapshotController::new(
                 snapshot_request_sender.clone(),
                 SnapshotConfig::default(),
                 bank_forks.read().unwrap().root(),
             ));
 
+            let ledger_path = get_tmp_ledger_path_auto_delete!();
+            let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+
             let vote_account = vote_keypair.pubkey();
             let start_progress = Arc::new(RwLock::new(ValidatorStartProgress::default()));
             let repair_whitelist = Arc::new(RwLock::new(HashSet::new()));
+            let votor_event_sender = config.votor_event_sender.unwrap_or_else(|| {
+                let (votor_event_sender, _) = bounded(1024);
+                votor_event_sender
+            });
             let meta = AdminRpcRequestMetadata {
                 rpc_addr: None,
                 start_time: SystemTime::now(),
@@ -1163,9 +1294,13 @@ mod tests {
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: Arc::new(RwLock::new(vec![vote_keypair])),
                 tower_storage: Arc::new(NullTowerStorage {}),
+                vote_history_storage: Arc::new(
+                    agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
+                ),
                 post_init: Arc::new(RwLock::new(Some(AdminRpcRequestMetadataPostInit {
+                    event_system: agave_event_system::EventSystem::stub(),
                     cluster_info,
-                    bank_forks: bank_forks.clone(),
+                    bank_forks,
                     vote_account,
                     repair_whitelist,
                     notifies: Arc::new(RwLock::new(KeyUpdaters::default())),
@@ -1173,12 +1308,11 @@ mod tests {
                     outstanding_repair_requests: Arc::<
                         RwLock<repair_service::OutstandingShredRepairs>,
                     >::default(),
-                    cluster_slots: Arc::new(
-                        solana_core::cluster_slots_service::cluster_slots::ClusterSlots::default_for_tests(),
-                    ),
                     node: None,
                     banking_control_sender: mpsc::channel(1).0,
                     snapshot_controller,
+                    blockstore,
+                    votor_event_sender,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 rpc_to_plugin_manager_sender: None,
@@ -1186,15 +1320,7 @@ mod tests {
             let mut io = MetaIoHandler::default();
             io.extend_with(AdminRpcImpl.to_delegate());
 
-            Self {
-                io,
-                meta,
-                bank_forks,
-            }
-        }
-
-        fn root_bank(&self) -> Arc<Bank> {
-            self.bank_forks.read().unwrap().root_bank()
+            Self { io, meta }
         }
     }
 
@@ -1207,321 +1333,19 @@ mod tests {
             ..
         } = create_genesis_config(1_000_000_000);
 
-        let bank = Bank::new_with_config_for_tests(&genesis_config, config);
+        let bank = Bank::new_with_paths_for_tests(&genesis_config, Some(config), vec![], None);
         (BankForks::new_rw_arc(bank), Arc::new(voting_keypair))
-    }
-
-    #[test]
-    fn test_secondary_index_key_sizes() {
-        for secondary_index_enabled in [true, false] {
-            let account_indexes = if secondary_index_enabled {
-                AccountSecondaryIndexes {
-                    keys: None,
-                    indexes: HashSet::from([
-                        AccountIndex::ProgramId,
-                        AccountIndex::SplTokenMint,
-                        AccountIndex::SplTokenOwner,
-                    ]),
-                }
-            } else {
-                AccountSecondaryIndexes::default()
-            };
-
-            // RPC & Bank Setup
-            let rpc = RpcHandler::start_with_config(TestConfig { account_indexes });
-
-            let bank = rpc.root_bank();
-            let RpcHandler { io, meta, .. } = rpc;
-
-            // Pubkeys
-            let token_account1_pubkey = Pubkey::new_unique();
-            let token_account2_pubkey = Pubkey::new_unique();
-            let token_account3_pubkey = Pubkey::new_unique();
-            let mint1_pubkey = Pubkey::new_unique();
-            let mint2_pubkey = Pubkey::new_unique();
-            let wallet1_pubkey = Pubkey::new_unique();
-            let wallet2_pubkey = Pubkey::new_unique();
-            let non_existent_pubkey = Pubkey::new_unique();
-            let delegate = Pubkey::new_unique();
-
-            let mut num_default_spl_token_program_accounts = 0;
-            let mut num_default_system_program_accounts = 0;
-
-            if !secondary_index_enabled {
-                // Test first with no accounts added & no secondary indexes enabled:
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{token_account1_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert!(sizes.is_empty());
-            } else {
-                // Count SPL Token Program Default Accounts
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{}"]}}"#,
-                    token::id(),
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                num_default_spl_token_program_accounts =
-                    *sizes.get(&RpcAccountIndex::ProgramId).unwrap();
-                // Count System Program Default Accounts
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{}"]}}"#,
-                    system_program::id(),
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                num_default_system_program_accounts =
-                    *sizes.get(&RpcAccountIndex::ProgramId).unwrap();
-            }
-
-            // Add 2 basic wallet accounts
-            let wallet1_account = AccountSharedData::from(Account {
-                lamports: 11111111,
-                owner: system_program::id(),
-                ..Account::default()
-            });
-            bank.store_account(&wallet1_pubkey, &wallet1_account);
-            let wallet2_account = AccountSharedData::from(Account {
-                lamports: 11111111,
-                owner: system_program::id(),
-                ..Account::default()
-            });
-            bank.store_account(&wallet2_pubkey, &wallet2_account);
-
-            // Add a token account
-            let mut account1_data = vec![0; TokenAccount::get_packed_len()];
-            let token_account1 = TokenAccount {
-                mint: mint1_pubkey,
-                owner: wallet1_pubkey,
-                delegate: COption::Some(delegate),
-                amount: 420,
-                state: TokenAccountState::Initialized,
-                is_native: COption::None,
-                delegated_amount: 30,
-                close_authority: COption::Some(wallet1_pubkey),
-            };
-            TokenAccount::pack(token_account1, &mut account1_data).unwrap();
-            let token_account1 = AccountSharedData::from(Account {
-                lamports: 111,
-                data: account1_data.to_vec(),
-                owner: token::id(),
-                ..Account::default()
-            });
-            bank.store_account(&token_account1_pubkey, &token_account1);
-
-            // Add the mint
-            let mut mint1_data = vec![0; Mint::get_packed_len()];
-            let mint1_state = Mint {
-                mint_authority: COption::Some(wallet1_pubkey),
-                supply: 500,
-                decimals: 2,
-                is_initialized: true,
-                freeze_authority: COption::Some(wallet1_pubkey),
-            };
-            Mint::pack(mint1_state, &mut mint1_data).unwrap();
-            let mint_account1 = AccountSharedData::from(Account {
-                lamports: 222,
-                data: mint1_data.to_vec(),
-                owner: token::id(),
-                ..Account::default()
-            });
-            bank.store_account(&mint1_pubkey, &mint_account1);
-
-            // Add another token account with the different owner, but same delegate, and mint
-            let mut account2_data = vec![0; TokenAccount::get_packed_len()];
-            let token_account2 = TokenAccount {
-                mint: mint1_pubkey,
-                owner: wallet2_pubkey,
-                delegate: COption::Some(delegate),
-                amount: 420,
-                state: TokenAccountState::Initialized,
-                is_native: COption::None,
-                delegated_amount: 30,
-                close_authority: COption::Some(wallet2_pubkey),
-            };
-            TokenAccount::pack(token_account2, &mut account2_data).unwrap();
-            let token_account2 = AccountSharedData::from(Account {
-                lamports: 333,
-                data: account2_data.to_vec(),
-                owner: token::id(),
-                ..Account::default()
-            });
-            bank.store_account(&token_account2_pubkey, &token_account2);
-
-            // Add another token account with the same owner and delegate but different mint
-            let mut account3_data = vec![0; TokenAccount::get_packed_len()];
-            let token_account3 = TokenAccount {
-                mint: mint2_pubkey,
-                owner: wallet2_pubkey,
-                delegate: COption::Some(delegate),
-                amount: 42,
-                state: TokenAccountState::Initialized,
-                is_native: COption::None,
-                delegated_amount: 30,
-                close_authority: COption::Some(wallet2_pubkey),
-            };
-            TokenAccount::pack(token_account3, &mut account3_data).unwrap();
-            let token_account3 = AccountSharedData::from(Account {
-                lamports: 444,
-                data: account3_data.to_vec(),
-                owner: token::id(),
-                ..Account::default()
-            });
-            bank.store_account(&token_account3_pubkey, &token_account3);
-
-            // Add the new mint
-            let mut mint2_data = vec![0; Mint::get_packed_len()];
-            let mint2_state = Mint {
-                mint_authority: COption::Some(wallet2_pubkey),
-                supply: 200,
-                decimals: 3,
-                is_initialized: true,
-                freeze_authority: COption::Some(wallet2_pubkey),
-            };
-            Mint::pack(mint2_state, &mut mint2_data).unwrap();
-            let mint_account2 = AccountSharedData::from(Account {
-                lamports: 555,
-                data: mint2_data.to_vec(),
-                owner: token::id(),
-                ..Account::default()
-            });
-            bank.store_account(&mint2_pubkey, &mint_account2);
-
-            // Accounts should now look like the following:
-            //
-            //                   -----system_program------
-            //                  /                         \
-            //                 /-(owns)                    \-(owns)
-            //                /                             \
-            //             wallet1                   ---wallet2---
-            //               /                      /             \
-            //              /-(SPL::owns)          /-(SPL::owns)   \-(SPL::owns)
-            //             /                      /                 \
-            //      token_account1         token_account2       token_account3
-            //            \                     /                   /
-            //             \-(SPL::mint)       /-(SPL::mint)       /-(SPL::mint)
-            //              \                 /                   /
-            //               --mint_account1--               mint_account2
-
-            if secondary_index_enabled {
-                // ----------- Test for a non-existent key -----------
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{non_existent_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert!(sizes.is_empty());
-                // --------------- Test Queries ---------------
-                // 1) Wallet1 - Owns 1 SPL Token
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{wallet1_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(*sizes.get(&RpcAccountIndex::SplTokenOwner).unwrap(), 1);
-                // 2) Wallet2 - Owns 2 SPL Tokens
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{wallet2_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(*sizes.get(&RpcAccountIndex::SplTokenOwner).unwrap(), 2);
-                // 3) Mint1 - Is in 2 SPL Accounts
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{mint1_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(*sizes.get(&RpcAccountIndex::SplTokenMint).unwrap(), 2);
-                // 4) Mint2 - Is in 1 SPL Account
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{mint2_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(*sizes.get(&RpcAccountIndex::SplTokenMint).unwrap(), 1);
-                // 5) SPL Token Program Owns 6 Accounts - 1 Default, 5 created above.
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{}"]}}"#,
-                    token::id(),
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(
-                    *sizes.get(&RpcAccountIndex::ProgramId).unwrap(),
-                    (num_default_spl_token_program_accounts + 5)
-                );
-                // 5) System Program Owns 4 Accounts + 2 Default, 2 created above.
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{}"]}}"#,
-                    system_program::id(),
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert_eq!(sizes.len(), 1);
-                assert_eq!(
-                    *sizes.get(&RpcAccountIndex::ProgramId).unwrap(),
-                    (num_default_system_program_accounts + 2)
-                );
-            } else {
-                // ------------ Secondary Indexes Disabled ------------
-                let req = format!(
-                    r#"{{"jsonrpc":"2.0","id":1,"method":"getSecondaryIndexKeySize","params":["{token_account2_pubkey}"]}}"#,
-                );
-                let res = io.handle_request_sync(&req, meta.clone());
-                let result: Value = serde_json::from_str(&res.expect("actual response"))
-                    .expect("actual response deserialization");
-                let sizes: HashMap<RpcAccountIndex, usize> =
-                    serde_json::from_value(result["result"].clone()).unwrap();
-                assert!(sizes.is_empty());
-            }
-        }
     }
 
     // This test checks that the rpc call to `set_identity` works a expected with
     // Bank but without validator.
     #[test]
     fn test_set_identity() {
-        let rpc = RpcHandler::start_with_config(TestConfig::default());
+        let (votor_event_sender, votor_event_receiver) = bounded(1024);
+        let rpc = RpcHandler::start_with_config(TestConfig {
+            account_indexes: AccountSecondaryIndexes::default(),
+            votor_event_sender: Some(votor_event_sender),
+        });
 
         let RpcHandler { io, meta, .. } = rpc;
 
@@ -1529,7 +1353,7 @@ mod tests {
         let validator_id_bytes = format!("{:?}", expected_validator_id.to_bytes());
 
         let set_id_request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false]}}"#,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
         );
         let response = io.handle_request_sync(&set_id_request, meta.clone());
         let actual_parsed_response: Value =
@@ -1558,12 +1382,97 @@ mod tests {
             actual_validator_id,
             expected_validator_id.pubkey().to_string()
         );
+        let event = votor_event_receiver
+            .recv()
+            .expect("Failed to receive SetIdentity event");
+        assert_matches!(event, VotorEvent::SetIdentity);
+    }
+
+    #[test]
+    fn test_set_identity_rejects_staked_to_staked_transition() {
+        let rpc = RpcHandler::_start();
+        let validators = [
+            ValidatorVoteKeypairs::new_rand(),
+            ValidatorVoteKeypairs::new_rand(),
+        ];
+        let old_identity = validators[0].node_keypair.pubkey();
+        let GenesisConfigInfo { genesis_config, .. } =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validators, vec![1, 1]);
+        let bank = Bank::new_for_tests(&genesis_config);
+        {
+            let mut post_init = rpc.meta.post_init.write().unwrap();
+            let post_init = post_init.as_mut().unwrap();
+            post_init
+                .cluster_info
+                .set_keypair(Arc::new(validators[0].node_keypair.insecure_clone()));
+            post_init.bank_forks = BankForks::new_rw_arc(bank);
+        }
+
+        assert_matches!(
+            AdminRpcImpl::set_identity_keypair(
+                rpc.meta.clone(),
+                validators[1].node_keypair.insecure_clone(),
+                false,
+            ),
+            Err(jsonrpc_core::Error {
+                code: ErrorCode::InvalidParams,
+                ..
+            })
+        );
+        assert_eq!(
+            rpc.meta
+                .post_init
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cluster_info
+                .id(),
+            old_identity
+        );
+    }
+
+    #[test]
+    fn test_vat_status() {
+        let rpc = RpcHandler::_start();
+        let RpcHandler { io, meta, .. } = rpc;
+        let post_init = meta.post_init.read().unwrap().clone().unwrap();
+        let bank = post_init.bank_forks.read().unwrap().root_bank();
+        let current_epoch = bank.epoch();
+        let epoch_vote_accounts = bank.epoch_vote_accounts(current_epoch).unwrap();
+        let expected_in_vat = epoch_vote_accounts.contains_key(&post_init.vote_account);
+        let expected_stake = epoch_vote_accounts
+            .get(&post_init.vote_account)
+            .map(|(stake, _vote_account)| *stake)
+            .unwrap_or_default();
+
+        let request =
+            r#"{"jsonrpc":"2.0","id":1,"method":"validatorAdmissionTicketStatus","params":[]}"#;
+        let response = io.handle_request_sync(request, meta.clone());
+        let result: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+        let status: AdminRpcValidatorAdmissionTicketStatus =
+            serde_json::from_value(result["result"].clone()).unwrap();
+
+        assert_eq!(status.vote_account, post_init.vote_account);
+        assert!(status.voting_enabled);
+        assert_eq!(status.current_epoch, current_epoch);
+        assert_eq!(status.in_current_epoch_vat, expected_in_vat);
+        assert_eq!(status.current_epoch_vote_account_stake, expected_stake);
+        assert_eq!(
+            status.current_epoch_vote_accounts,
+            epoch_vote_accounts.len()
+        );
     }
 
     struct TestValidatorWithAdminRpc {
         meta: AdminRpcRequestMetadata,
         io: MetaIoHandler<AdminRpcRequestMetadata>,
         validator_ledger_path: PathBuf,
+        /// Kept alive for the lifetime of the test: `set_identity` reaches into
+        /// live network services, which are gone once the validator is dropped.
+        /// `Option` only so `Drop` can call the consuming `close()`.
+        validator: Option<Validator>,
     }
 
     impl TestValidatorWithAdminRpc {
@@ -1599,12 +1508,15 @@ mod tests {
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: authorized_voter_keypairs.clone(),
                 tower_storage: Arc::new(NullTowerStorage {}),
+                vote_history_storage: Arc::new(
+                    agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
+                ),
                 post_init: post_init.clone(),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 rpc_to_plugin_manager_sender: None,
             };
 
-            let _validator = Validator::new(
+            let validator = Validator::new(
                 validator_node,
                 Arc::new(validator_keypair),
                 &validator_ledger_path,
@@ -1612,12 +1524,12 @@ mod tests {
                 authorized_voter_keypairs,
                 vec![leader_node.info],
                 &validator_config,
-                true, // should_check_duplicate_instance
                 None, // rpc_to_plugin_manager_receiver
                 start_progress.clone(),
                 SocketAddrSpace::Unspecified,
                 ValidatorTpuConfig::new_for_tests(),
                 post_init.clone(),
+                None,
             )
             .expect("assume successful validator start");
             assert_eq!(
@@ -1638,7 +1550,9 @@ mod tests {
                     KeyUpdaterType::TpuForwards,
                     KeyUpdaterType::TpuVote,
                     KeyUpdaterType::Forward,
-                    KeyUpdaterType::RpcService
+                    KeyUpdaterType::RpcService,
+                    KeyUpdaterType::Votor,
+                    KeyUpdaterType::VotorPeerListService,
                 ])
             );
             let mut io = MetaIoHandler::default();
@@ -1647,6 +1561,7 @@ mod tests {
                 meta,
                 io,
                 validator_ledger_path,
+                validator: Some(validator),
             }
         }
 
@@ -1657,6 +1572,10 @@ mod tests {
 
     impl Drop for TestValidatorWithAdminRpc {
         fn drop(&mut self) {
+            self.validator
+                .take()
+                .expect("validator is only taken here")
+                .close();
             remove_dir_all(self.validator_ledger_path.clone()).unwrap();
         }
     }
@@ -1677,6 +1596,9 @@ mod tests {
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
             tower_storage: Arc::new(NullTowerStorage {}),
+            vote_history_storage: Arc::new(
+                agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
+            ),
             post_init: post_init.clone(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
             rpc_to_plugin_manager_sender: None,
@@ -1694,7 +1616,7 @@ mod tests {
         let validator_id_bytes = format!("{:?}", expected_validator_id.to_bytes());
 
         let set_id_request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false]}}"#,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
         );
         let response = test_validator.handle_request(&set_id_request);
         let actual_parsed_response: Value =
@@ -1731,5 +1653,62 @@ mod tests {
             serde_json::from_str(&exit_response.expect("actual response"))
                 .expect("actual response deserialization");
         assert_eq!(actual_parsed_response, expected_parsed_response);
+    }
+
+    #[test]
+    fn test_is_generating_snapshots() {
+        // Test with snapshots enabled
+        let rpc = RpcHandler::start_with_config(TestConfig::default());
+        let RpcHandler { io, meta, .. } = rpc;
+
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"isGeneratingSnapshots","params":[]}"#;
+        let response = io.handle_request_sync(request, meta.clone());
+        let result: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+
+        // Should return a boolean result indicating if snapshots are being generated
+        assert!(result["result"].is_boolean());
+        // Verify that snapshots are being generated since the test setup includes a snapshot controller
+        assert!(result["result"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn test_is_generating_snapshots_no_controller() {
+        // Test with snapshots enabled
+        let rpc = RpcHandler::start_with_config(TestConfig::default());
+        let RpcHandler { io, .. } = rpc;
+
+        // Test with no post_init (snapshot_controller unavailable)
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"isGeneratingSnapshots","params":[]}"#;
+        let validator_exit = create_validator_exit(Arc::new(AtomicBool::new(false)));
+        let authorized_voter_keypairs = Arc::new(RwLock::new(vec![Arc::new(Keypair::new())]));
+        let start_progress = Arc::new(RwLock::new(ValidatorStartProgress::default()));
+
+        let meta_no_post_init = AdminRpcRequestMetadata {
+            rpc_addr: None,
+            start_time: SystemTime::now(),
+            start_progress,
+            validator_exit,
+            validator_exit_backpressure: HashMap::default(),
+            authorized_voter_keypairs,
+            tower_storage: Arc::new(NullTowerStorage {}),
+            vote_history_storage: Arc::new(
+                agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
+            ),
+            post_init: Arc::new(RwLock::new(None)),
+            staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            rpc_to_plugin_manager_sender: None,
+        };
+
+        let response = io.handle_request_sync(request, meta_no_post_init);
+        let result: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+
+        // Should return an error when snapshot_controller is unavailable
+        assert!(result["error"].is_object());
+        assert_eq!(
+            result["error"]["message"].as_str().unwrap(),
+            "snapshot_controller unavailable"
+        );
     }
 }

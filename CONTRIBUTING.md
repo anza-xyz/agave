@@ -57,10 +57,8 @@ Before pushing the code do not forget to run:
 ```bash
 $ ./ci/test-sanity.sh
 $ ./ci/test-checks.sh
-$ ./ci/test-dev-context-only-utils.sh
+$ ./ci/feature-check/test-feature.sh
 ```
-before pushing the code. This will save everyone the time in review. For
-simple patches it may be reasonable to skip the `test-dev-context-only-utils.sh`.
 
 Any changes that break consensus must be behind a feature gate and must have
 a merged SIMD.
@@ -73,7 +71,7 @@ are not present, then write them.
 
 All changes should be benchmarked and evidence posted to the PR.
 Microbenchmark results along with mainnet/testnet validator timings or profiles,
-bench-tps or other relevant integration benchmarks. Any code that adds complexity
+and relevant integration benchmarks. Any code that adds complexity
 should be justified by a comisurate improvement in speed.
 
 All changes should be reviewed by subject matter experts.
@@ -217,12 +215,6 @@ matches the logical flow in your PR description.
 Labels make it easier to manage and track PRs / issues.  Below some common labels
 that we use in Anza.  For the complete list of labels, please refer to the
 [label page](https://github.com/anza-xyz/agave/issues/labels):
-
-* "feature-gate": when you add a new feature gate or modify the behavior of
-an existing feature gate, please add the "feature-gate" label to your PR.
-New feature gates should also always have a corresponding tracking issue
-(go to "New Issue" -> "Feature Gate Tracker [Get Started](https://github.com/anza-xyz/agave/issues/new?template=2-feature-gate.yml)")
-and should be updated each time the feature is activated on a cluster.
 
 * "automerge": When a PR is labelled with "automerge", the PR will be
 automatically merged once CI passes.  In general, this label should only
@@ -389,12 +381,6 @@ confused with 3-letter acronyms.
 
 ## Design Proposals
 
-This Agave validator client's architecture is described by docs generated from markdown files in the `docs/src/`
-directory and viewable on the official [Agave Validator Client](https://docs.anza.xyz) documentation website.
-
-Current design proposals may be viewed on the docs site:
-
-1. [Accepted Proposals](https://docs.anza.xyz/proposals/accepted-design-proposals)
-2. [Implemented Proposals](https://docs.anza.xyz/implemented-proposals/implemented-proposals)
-
-New design proposals should follow this guide on [how to submit a design proposal](./docs/src/proposals.md#submit-a-design-proposal).
+Design proposals are now tracked as Solana Improvement Documents (SIMDs) in the
+[solana-foundation/solana-improvement-documents](https://github.com/solana-foundation/solana-improvement-documents)
+repository.

@@ -1,14 +1,15 @@
 use {
-    criterion::{criterion_group, criterion_main, Criterion, Throughput},
+    criterion::{Criterion, Throughput, criterion_group, criterion_main},
     itertools::iproduct,
-    solana_accounts_db::{accounts::Accounts, accounts_db::AccountsDb},
+    solana_accounts_db::{
+        account_locks::{DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits},
+        accounts::Accounts,
+        accounts_db::AccountsDb,
+    },
     solana_instruction::{AccountMeta, Instruction},
     solana_pubkey::Pubkey,
     solana_sdk_ids::system_program,
-    solana_transaction::{
-        sanitized::{SanitizedTransaction, MAX_TX_ACCOUNT_LOCKS},
-        Transaction,
-    },
+    solana_transaction::{Transaction, sanitized::SanitizedTransaction},
     std::{hint::black_box, sync::Arc},
 };
 
@@ -26,17 +27,23 @@ const LOCK_COUNTS: [usize; 2] = [2, 64];
 const TOTAL_TRANSACTIONS: usize = 1024;
 
 fn create_test_transactions(lock_count: usize, read_conflicts: bool) -> Vec<SanitizedTransaction> {
+    // The system program accounts for one readonly lock.
+    let instruction_account_count = lock_count
+        .checked_sub(1)
+        .expect("lock count must include the system program");
     // keys available to be shared between transactions, depending on mode
     // currently, we test batches with no conflicts and batches with reader/reader conflicts
     // in the future with SIMD83, we will also test reader/writer and writer/writer conflicts
-    let shared_pubkeys: Vec<_> = (0..lock_count).map(|_| Pubkey::new_unique()).collect();
+    let shared_pubkeys: Vec<_> = (0..instruction_account_count)
+        .map(|_| Pubkey::new_unique())
+        .collect();
     let mut transactions = vec![];
 
     for _ in 0..TOTAL_TRANSACTIONS {
         let mut account_metas = vec![];
 
         #[allow(clippy::needless_range_loop)]
-        for i in 0..lock_count {
+        for i in 0..instruction_account_count {
             // `lock_accounts()` distinguishes writable from readonly, so give transactions an even split
             // signer doesn't matter for locking but `sanitize()` expects to see at least one
             let account_meta = if i == 0 {
@@ -52,12 +59,12 @@ fn create_test_transactions(lock_count: usize, read_conflicts: bool) -> Vec<Sani
             account_metas.push(account_meta);
         }
 
-        let instruction = Instruction::new_with_bincode(system_program::id(), &(), account_metas);
+        let instruction = Instruction::new_with_bytes(system_program::id(), &[], account_metas);
         let transaction = Transaction::new_with_payer(&[instruction], None);
 
-        transactions.push(SanitizedTransaction::from_transaction_for_tests(
-            transaction,
-        ));
+        let transaction = SanitizedTransaction::from_transaction_for_tests(transaction);
+        assert_eq!(transaction.message().account_keys().len(), lock_count);
+        transactions.push(transaction);
     }
 
     transactions
@@ -66,24 +73,19 @@ fn create_test_transactions(lock_count: usize, read_conflicts: bool) -> Vec<Sani
 fn bench_entry_lock_accounts(c: &mut Criterion) {
     let mut group = c.benchmark_group("bench_lock_accounts");
 
-    for (batch_size, lock_count, read_conflicts, relax_intrabatch_account_locks) in
-        iproduct!(BATCH_SIZES, LOCK_COUNTS, [false, true], [false, true])
+    for (batch_size, lock_count, read_conflicts) in
+        iproduct!(BATCH_SIZES, LOCK_COUNTS, [false, true])
     {
         let name = format!(
-            "batch_size_{batch_size}_locks_count_{lock_count}{}{}",
+            "batch_size_{batch_size}_locks_count_{lock_count}{}",
             if read_conflicts {
                 "_read_conflicts"
             } else {
                 ""
             },
-            if relax_intrabatch_account_locks {
-                "_simd83"
-            } else {
-                "_old"
-            },
         );
 
-        let accounts_db = AccountsDb::new_single_for_tests();
+        let accounts_db = AccountsDb::default_for_tests();
         let accounts = Accounts::new(Arc::new(accounts_db));
 
         let transactions = create_test_transactions(lock_count, read_conflicts);
@@ -97,8 +99,11 @@ fn bench_entry_lock_accounts(c: &mut Criterion) {
                     let results = accounts.lock_accounts(
                         black_box(batch.iter()),
                         batch_results.clone(),
-                        MAX_TX_ACCOUNT_LOCKS,
-                        relax_intrabatch_account_locks,
+                        TransactionAccountLockLimits {
+                            legacy: DEFAULT_TX_ACCOUNT_LOCKS,
+                            v0: DEFAULT_TX_ACCOUNT_LOCKS,
+                            v1: DEFAULT_TX_ACCOUNT_LOCKS,
+                        },
                     );
                     accounts.unlock_accounts(batch.iter().zip(&results));
                 }

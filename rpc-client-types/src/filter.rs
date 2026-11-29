@@ -1,5 +1,5 @@
 use {
-    base64::{prelude::BASE64_STANDARD, Engine},
+    base64::{Engine, prelude::BASE64_STANDARD},
     serde::{Deserialize, Serialize},
     std::borrow::Cow,
     thiserror::Error,
@@ -212,8 +212,7 @@ impl Memcmp {
 mod tests {
     use {
         super::*,
-        const_format::formatcp,
-        serde_json::{json, Value},
+        serde_json::{Value, json},
     };
 
     #[test]
@@ -230,53 +229,67 @@ mod tests {
         let data = vec![1, 2, 3, 4, 5];
 
         // Exact match of data succeeds
-        assert!(Memcmp {
-            offset: 0,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![1, 2, 3, 4, 5]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            Memcmp {
+                offset: 0,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![1, 2, 3, 4, 5]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Partial match of data succeeds
-        assert!(Memcmp {
-            offset: 0,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![1, 2]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            Memcmp {
+                offset: 0,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![1, 2]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Offset partial match of data succeeds
-        assert!(Memcmp {
-            offset: 2,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![3, 4]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            Memcmp {
+                offset: 2,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![3, 4]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Incorrect partial match of data fails
-        assert!(!Memcmp {
-            offset: 0,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![2]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            !Memcmp {
+                offset: 0,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![2]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Bytes overrun data fails
-        assert!(!Memcmp {
-            offset: 2,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![3, 4, 5, 6]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            !Memcmp {
+                offset: 2,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![3, 4, 5, 6]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Offset outside data fails
-        assert!(!Memcmp {
-            offset: 6,
-            bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![5]).into_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            !Memcmp {
+                offset: 6,
+                bytes: MemcmpEncodedBytes::Base58(bs58::encode(vec![5]).into_string()),
+            }
+            .bytes_match(&data)
+        );
 
         // Invalid base-58 fails
-        assert!(!Memcmp {
-            offset: 0,
-            bytes: MemcmpEncodedBytes::Base58("III".to_string()),
-        }
-        .bytes_match(&data));
+        assert!(
+            !Memcmp {
+                offset: 0,
+                bytes: MemcmpEncodedBytes::Base58("III".to_string()),
+            }
+            .bytes_match(&data)
+        );
     }
 
     #[test]
@@ -314,21 +327,16 @@ mod tests {
     const BYTES: [u8; 4] = [0, 1, 2, 3];
     const OFFSET: usize = 42;
     const DEFAULT_ENCODING_FILTER: &str =
-        formatcp!(r#"{{"bytes":"{BASE58_STR}","offset":{OFFSET}}}"#);
-    const BINARY_FILTER: &str =
-        formatcp!(r#"{{"bytes":"{BASE58_STR}","offset":{OFFSET},"encoding":"binary"}}"#);
-    const BASE58_FILTER: &str =
-        formatcp!(r#"{{"bytes":"{BASE58_STR}","offset":{OFFSET},"encoding":"base58"}}"#);
-    const BASE64_FILTER: &str =
-        formatcp!(r#"{{"bytes":"{BASE64_STR}","offset":{OFFSET},"encoding":"base64"}}"#);
+        r#"{"bytes":"Bpf4ERpEvSFmCSTNh1PzTWTkALrKXvMXEdthxHuwCQcf","offset":42}"#;
+    const BINARY_FILTER: &str = r#"{"bytes":"Bpf4ERpEvSFmCSTNh1PzTWTkALrKXvMXEdthxHuwCQcf","offset":42,"encoding":"binary"}"#;
+    const BASE58_FILTER: &str = r#"{"bytes":"Bpf4ERpEvSFmCSTNh1PzTWTkALrKXvMXEdthxHuwCQcf","offset":42,"encoding":"base58"}"#;
+    const BASE64_FILTER: &str = r#"{"bytes":"oMoycDvJzrjQpCfukbO4VW/FLGLfnbqBEc9KUEVgj2g=","offset":42,"encoding":"base64"}"#;
     const MISMATCHED_BASE64_FILTER: &str =
-        formatcp!(r#"{{"bytes":[0, 1, 2, 3],"offset":{OFFSET},"encoding":"base64"}}"#);
-    const BYTES_FILTER: &str =
-        formatcp!(r#"{{"bytes":[0, 1, 2, 3],"offset":{OFFSET},"encoding":null}}"#);
+        r#"{"bytes":[0, 1, 2, 3],"offset":42,"encoding":"base64"}"#;
+    const BYTES_FILTER: &str = r#"{"bytes":[0, 1, 2, 3],"offset":42,"encoding":null}"#;
     const BYTES_FILTER_WITH_ENCODING: &str =
-        formatcp!(r#"{{"bytes":[0, 1, 2, 3],"offset":{OFFSET},"encoding":"bytes"}}"#);
-    const MISMATCHED_BYTES_FILTER_WITH_ENCODING: &str =
-        formatcp!(r#"{{"bytes":"{BASE58_STR}","offset":{OFFSET},"encoding":"bytes"}}"#);
+        r#"{"bytes":[0, 1, 2, 3],"offset":42,"encoding":"bytes"}"#;
+    const MISMATCHED_BYTES_FILTER_WITH_ENCODING: &str = r#"{"bytes":"Bpf4ERpEvSFmCSTNh1PzTWTkALrKXvMXEdthxHuwCQcf","offset":42,"encoding":"bytes"}"#;
 
     #[test]
     fn test_filter_deserialize() {

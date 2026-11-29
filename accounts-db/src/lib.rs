@@ -1,13 +1,4 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
-#![cfg_attr(feature = "frozen-abi", feature(min_specialization))]
+#![cfg(feature = "agave-unstable-api")]
 #![allow(clippy::arithmetic_side_effects)]
 
 pub mod account_info;
@@ -21,6 +12,7 @@ pub mod accounts_db;
 pub mod accounts_file;
 pub mod accounts_hash;
 pub mod accounts_index;
+pub mod accounts_scan;
 pub mod accounts_update_notifier_interface;
 mod active_stats;
 pub mod ancestors;
@@ -29,6 +21,7 @@ mod ancient_append_vecs;
 pub mod append_vec;
 #[cfg(not(feature = "dev-context-only-utils"))]
 mod append_vec;
+pub mod bank_id;
 pub mod blockhash_queue;
 pub mod contains;
 pub mod is_loadable;
@@ -40,19 +33,22 @@ pub mod pubkey_bins;
 pub mod read_only_accounts_cache;
 #[cfg(not(feature = "dev-context-only-utils"))]
 mod read_only_accounts_cache;
-mod rolling_bit_field;
-pub mod sorted_storages;
+mod split_file;
 pub mod stake_rewards;
 pub mod storable_accounts;
-pub mod tiered_storage;
 pub mod utils;
 pub mod waitable_condvar;
 
-pub use obsolete_accounts::{ObsoleteAccountItem, ObsoleteAccounts};
+pub use {
+    // These two append vec functions are temporarily required by
+    // the runtime crate for serialization/deserialization of
+    // ObsoleteAccounts, since its impl uses append vec file offsets.
+    append_vec::{
+        file_offset_from_logical as append_vec_file_offset_from_logical,
+        logical_offset_from_file as append_vec_logical_offset_from_file,
+    },
+    obsolete_accounts::{ObsoleteAccountItem, ObsoleteAccounts},
+};
 
 #[macro_use]
 extern crate solana_metrics;
-
-#[cfg_attr(feature = "frozen-abi", macro_use)]
-#[cfg(feature = "frozen-abi")]
-extern crate solana_frozen_abi_macro;

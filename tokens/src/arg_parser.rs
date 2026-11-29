@@ -4,7 +4,7 @@ use {
         StakeArgs, TransactionLogArgs,
     },
     clap::{
-        crate_description, crate_name, value_t, value_t_or_exit, App, Arg, ArgMatches, SubCommand,
+        App, Arg, ArgMatches, SubCommand, crate_description, crate_name, value_t, value_t_or_exit,
     },
     solana_clap_utils::{
         input_parsers::{pubkey_of_signer, value_of},
@@ -44,7 +44,7 @@ where
                 .global(true)
                 .validator(is_url_or_moniker)
                 .help(
-                    "URL for Solana's JSON RPC or moniker (or their first letter): [mainnet-beta, \
+                    "URL for Solana's JSON RPC or moniker (or their first letter): [mainnet, \
                      testnet, devnet, localhost]",
                 ),
         )

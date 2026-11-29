@@ -1,18 +1,10 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
-#![cfg_attr(feature = "frozen-abi", feature(min_specialization))]
+#![cfg(feature = "agave-unstable-api")]
 #![allow(clippy::arithmetic_side_effects)]
 
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::field_qualifiers;
 use {
+    agave_feature_set::bls_pubkey_management_in_vote_account,
     ahash::AHashMap,
     solana_pubkey::Pubkey,
     solana_sdk_ids::{
@@ -91,7 +83,7 @@ static BUILTIN_INSTRUCTION_COSTS: std::sync::LazyLock<AHashMap<Pubkey, BuiltinCo
 /// it MUST be moved from NON_MIGRATING_BUILTINS_COSTS to MIGRATING_BUILTINS_COSTS, then
 /// correctly furnishing `core_bpf_migration_feature`.
 ///
-#[allow(dead_code)]
+#[cfg(test)]
 const TOTAL_COUNT_BUILTINS: usize = 9;
 #[cfg(test)]
 static_assertions::const_assert_eq!(
@@ -99,17 +91,29 @@ static_assertions::const_assert_eq!(
     TOTAL_COUNT_BUILTINS
 );
 
-/// MIGRATING_BUILTINS_COSTS is empty as no builtins are presently being migrated.
-/// We leave it and the related scaffolding in place for future planned migrations.
-pub const MIGRATING_BUILTINS_COSTS: &[(Pubkey, BuiltinCost)] = &[];
+pub const MIGRATING_BUILTINS_COSTS: &[(Pubkey, BuiltinCost)] = &[
+    // The Vote program is NOT migrating to on-chain BPF.
+    // However, SIMD-0387 states that the Vote program will be removed from
+    // builtin program cost modeling, so we use the same mechanism to evict
+    // it from the list.
+    (
+        vote::id(),
+        BuiltinCost::Migrating(MigratingBuiltinCost {
+            core_bpf_migration_feature: bls_pubkey_management_in_vote_account::id(),
+            position: 0,
+        }),
+    ),
+];
 
 const NON_MIGRATING_BUILTINS_COSTS: &[(Pubkey, BuiltinCost)] = &[
-    (vote::id(), BuiltinCost::NotMigrating),
     (system_program::id(), BuiltinCost::NotMigrating),
     (compute_budget::id(), BuiltinCost::NotMigrating),
     (bpf_loader_upgradeable::id(), BuiltinCost::NotMigrating),
     (bpf_loader_deprecated::id(), BuiltinCost::NotMigrating),
     (bpf_loader::id(), BuiltinCost::NotMigrating),
+    // We're going to need a feature gate to "fake migrate" Loader V4 to BPF,
+    // whenever we deploy the program on-chain. The builtin shouldn't have been
+    // added here without a feature gate.
     (loader_v4::id(), BuiltinCost::NotMigrating),
     (secp256k1_program::id(), BuiltinCost::NotMigrating),
     (ed25519_program::id(), BuiltinCost::NotMigrating),
@@ -146,7 +150,6 @@ pub fn get_builtin_migration_feature_index(program_id: &Pubkey) -> BuiltinMigrat
 }
 
 /// const function validates `position` correctness at compile time.
-#[allow(dead_code)]
 const fn validate_position(migrating_builtins: &[(Pubkey, BuiltinCost)]) {
     let mut index = 0;
     while index < migrating_builtins.len() {
@@ -190,15 +193,19 @@ mod test {
     #[test]
     fn test_const_builtin_cost_arrays() {
         // sanity check to make sure built-ins are declared in the correct array
-        assert!(MIGRATING_BUILTINS_COSTS
-            .iter()
-            .enumerate()
-            .all(|(index, (_, c))| {
-                c.core_bpf_migration_feature().is_some() && c.position() == Some(index)
-            }));
-        assert!(NON_MIGRATING_BUILTINS_COSTS
-            .iter()
-            .all(|(_, c)| c.core_bpf_migration_feature().is_none()));
+        assert!(
+            MIGRATING_BUILTINS_COSTS
+                .iter()
+                .enumerate()
+                .all(|(index, (_, c))| {
+                    c.core_bpf_migration_feature().is_some() && c.position() == Some(index)
+                })
+        );
+        assert!(
+            NON_MIGRATING_BUILTINS_COSTS
+                .iter()
+                .all(|(_, c)| c.core_bpf_migration_feature().is_none())
+        );
     }
 
     #[test]

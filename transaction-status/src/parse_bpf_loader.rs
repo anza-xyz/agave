@@ -1,20 +1,19 @@
 use {
     crate::parse_instruction::{
-        check_num_accounts, ParsableProgram, ParseInstructionError, ParsedInstructionEnum,
+        ParsableProgram, ParseInstructionError, ParsedInstructionEnum, check_num_accounts,
     },
-    base64::{prelude::BASE64_STANDARD, Engine},
-    bincode::deserialize,
+    base64::{Engine, prelude::BASE64_STANDARD},
     serde_json::json,
     solana_loader_v2_interface::LoaderInstruction,
     solana_loader_v3_interface::instruction::UpgradeableLoaderInstruction,
-    solana_message::{compiled_instruction::CompiledInstruction, AccountKeys},
+    solana_message::{AccountKeys, compiled_instruction::CompiledInstruction},
 };
 
 pub fn parse_bpf_loader(
     instruction: &CompiledInstruction,
     account_keys: &AccountKeys,
 ) -> Result<ParsedInstructionEnum, ParseInstructionError> {
-    let bpf_loader_instruction: LoaderInstruction = deserialize(&instruction.data)
+    let bpf_loader_instruction: LoaderInstruction = wincode::deserialize(&instruction.data)
         .map_err(|_| ParseInstructionError::InstructionNotParsable(ParsableProgram::BpfLoader))?;
     if instruction.accounts.is_empty() || instruction.accounts[0] as usize >= account_keys.len() {
         return Err(ParseInstructionError::InstructionKeyMismatch(
@@ -50,7 +49,7 @@ pub fn parse_bpf_upgradeable_loader(
     account_keys: &AccountKeys,
 ) -> Result<ParsedInstructionEnum, ParseInstructionError> {
     let bpf_upgradeable_loader_instruction: UpgradeableLoaderInstruction =
-        deserialize(&instruction.data).map_err(|_| {
+        wincode::deserialize(&instruction.data).map_err(|_| {
             ParseInstructionError::InstructionNotParsable(ParsableProgram::BpfUpgradeableLoader)
         })?;
     match instruction.accounts.iter().max() {
@@ -187,39 +186,6 @@ pub fn parse_bpf_upgradeable_loader(
                 }),
             })
         }
-        UpgradeableLoaderInstruction::Migrate => {
-            check_num_bpf_upgradeable_loader_accounts(&instruction.accounts, 3)?;
-            Ok(ParsedInstructionEnum {
-                instruction_type: "migrate".to_string(),
-                info: json!({
-                    "programDataAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "programAccount": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "authority": account_keys[instruction.accounts[2] as usize].to_string(),
-                }),
-            })
-        }
-        UpgradeableLoaderInstruction::ExtendProgramChecked { additional_bytes } => {
-            check_num_bpf_upgradeable_loader_accounts(&instruction.accounts, 3)?;
-            Ok(ParsedInstructionEnum {
-                instruction_type: "extendProgramChecked".to_string(),
-                info: json!({
-                    "additionalBytes": additional_bytes,
-                    "programDataAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "programAccount": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "authority": account_keys[instruction.accounts[2] as usize].to_string(),
-                    "systemProgram": if instruction.accounts.len() > 3 {
-                        Some(account_keys[instruction.accounts[3] as usize].to_string())
-                    } else {
-                        None
-                    },
-                    "payerAccount": if instruction.accounts.len() > 4 {
-                        Some(account_keys[instruction.accounts[4] as usize].to_string())
-                    } else {
-                        None
-                    },
-                }),
-            })
-        }
     }
 }
 
@@ -274,17 +240,21 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&missing_account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&missing_account_keys, None)
+            )
+            .is_err()
+        );
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&account_keys, None)
+            )
+            .is_err()
+        );
 
         #[allow(deprecated)]
         let instruction = solana_loader_v2_interface::finalize(&account_pubkey, &program_id);
@@ -302,39 +272,47 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&missing_account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&missing_account_keys, None)
+            )
+            .is_err()
+        );
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&account_keys, None)
+            )
+            .is_err()
+        );
 
         let bad_compiled_instruction = CompiledInstruction {
             program_id_index: 3,
             accounts: vec![1, 2],
             data: vec![2, 0, 0, 0], // LoaderInstruction enum only has 2 variants
         };
-        assert!(parse_bpf_loader(
-            &bad_compiled_instruction,
-            &AccountKeys::new(&account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &bad_compiled_instruction,
+                &AccountKeys::new(&account_keys, None)
+            )
+            .is_err()
+        );
 
         let bad_compiled_instruction = CompiledInstruction {
             program_id_index: 3,
             accounts: vec![],
             data: vec![1, 0, 0, 0],
         };
-        assert!(parse_bpf_loader(
-            &bad_compiled_instruction,
-            &AccountKeys::new(&account_keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_loader(
+                &bad_compiled_instruction,
+                &AccountKeys::new(&account_keys, None)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -367,19 +345,20 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[1],
-            &AccountKeys::new(&message.account_keys[0..2], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[1],
+                &AccountKeys::new(&message.account_keys[0..2], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[1].accounts.pop();
         message.instructions[1].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[1],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[1], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -412,18 +391,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -471,18 +451,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[1],
-            &AccountKeys::new(&message.account_keys[0..7], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[1],
+                &AccountKeys::new(&message.account_keys[0..7], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[1].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[1],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[1], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -522,18 +503,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..6], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..6], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -562,19 +544,20 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -603,11 +586,13 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..2], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..2], None)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -640,19 +625,20 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
 
         let instruction = bpf_loader_upgradeable::set_upgrade_authority(
             &program_address,
@@ -675,18 +661,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -720,11 +707,13 @@ mod test {
             }
         );
 
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..2], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..2], None)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -751,18 +740,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -794,18 +784,19 @@ mod test {
                 }),
             }
         );
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&message.account_keys[0..1], None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(
+                &message.instructions[0],
+                &AccountKeys::new(&message.account_keys[0..1], None)
+            )
+            .is_err()
+        );
         let keys = message.account_keys.clone();
         message.instructions[0].accounts.pop();
         message.instructions[0].accounts.pop();
-        assert!(parse_bpf_upgradeable_loader(
-            &message.instructions[0],
-            &AccountKeys::new(&keys, None)
-        )
-        .is_err());
+        assert!(
+            parse_bpf_upgradeable_loader(&message.instructions[0], &AccountKeys::new(&keys, None))
+                .is_err()
+        );
     }
 }

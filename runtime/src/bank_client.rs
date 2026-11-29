@@ -1,6 +1,6 @@
 use {
     crate::bank::Bank,
-    crossbeam_channel::{unbounded, Receiver, Sender},
+    crossbeam_channel::{Receiver, Sender, unbounded},
     solana_account::Account,
     solana_client_traits::{AsyncClient, Client, SyncClient},
     solana_commitment_config::CommitmentConfig,
@@ -11,15 +11,15 @@ use {
     solana_message::{Message, SanitizedMessage},
     solana_pubkey::Pubkey,
     solana_signature::Signature,
-    solana_signer::{signers::Signers, Signer},
+    solana_signer::{Signer, signers::Signers},
     solana_system_interface::instruction as system_instruction,
-    solana_sysvar::SysvarSerialize,
-    solana_transaction::{versioned::VersionedTransaction, Transaction},
+    solana_sysvar_id::SysvarId,
+    solana_transaction::{Transaction, versioned::VersionedTransaction},
     solana_transaction_error::{TransportError, TransportResult as Result},
     std::{
         io,
         sync::Arc,
-        thread::{sleep, Builder},
+        thread::{Builder, sleep},
         time::{Duration, Instant},
     },
 };
@@ -27,7 +27,10 @@ mod transaction {
     pub use solana_transaction_error::TransactionResult as Result;
 }
 #[cfg(feature = "dev-context-only-utils")]
-use {crate::bank_forks::BankForks, solana_clock as clock, std::sync::RwLock};
+use {
+    crate::bank_forks::BankForks, solana_clock as clock, solana_leader_schedule::SlotLeader,
+    std::sync::RwLock,
+};
 
 pub struct BankClient {
     bank: Arc<Bank>,
@@ -188,10 +191,10 @@ impl SyncClient for BankClient {
         let now = Instant::now();
         loop {
             let response = self.bank.get_signature_status(signature);
-            if let Some(res) = response {
-                if res.is_ok() {
-                    break;
-                }
+            if let Some(res) = response
+                && res.is_ok()
+            {
+                break;
             }
             if now.elapsed().as_secs() > 15 {
                 return Err(TransportError::IoError(io::Error::other(format!(
@@ -271,7 +274,12 @@ impl BankClient {
         Self::new_shared(Arc::new(bank))
     }
 
-    pub fn set_sysvar_for_tests<T: SysvarSerialize>(&self, sysvar: &T) {
+    pub fn set_sysvar_for_tests<T>(&self, sysvar: &T)
+    where
+        T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>
+            + for<'de> wincode::SchemaRead<'de, solana_account::WincodeConfig, Dst = T>
+            + SysvarId,
+    {
         self.bank.set_sysvar_for_tests(sysvar);
     }
 
@@ -280,13 +288,10 @@ impl BankClient {
         &mut self,
         by: u64,
         bank_forks: &RwLock<BankForks>,
-        leader_id: &Pubkey,
+        leader: SlotLeader,
     ) -> Option<Arc<Bank>> {
-        let new_bank = Bank::new_from_parent(
-            self.bank.clone(),
-            leader_id,
-            self.bank.slot().checked_add(by)?,
-        );
+        let new_bank =
+            Bank::new_from_parent(self.bank.clone(), leader, self.bank.slot().checked_add(by)?);
         self.bank = bank_forks
             .write()
             .unwrap()

@@ -1,25 +1,46 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::field_qualifiers;
+// The rng traits come straight from `rand` when sampling for tests, and from the stable-abi re-export
+// when sampling for abi digests (which enables `stable-abi` without the `rand` dependency). Both
+// resolve to the same `rand` crate, so `sample_vote_account` is shared between the two.
+#[cfg(feature = "dev-context-only-utils")]
+use rand::{Rng, RngCore};
+#[cfg(all(feature = "stable-abi", not(feature = "dev-context-only-utils")))]
+use solana_frozen_abi::rand::{Rng, RngCore};
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample};
 use {
     crate::vote_state_view::VoteStateView,
-    serde::{
-        de::{MapAccess, Visitor},
-        ser::Serializer,
-        Deserialize, Serialize,
-    },
+    log::*,
+    serde::{Deserialize, Deserializer, Serialize, ser::Serializer},
     solana_account::{AccountSharedData, ReadableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
+    solana_transaction::SchemaWrite,
     std::{
         cmp::Ordering,
-        collections::{hash_map::Entry, HashMap},
-        fmt,
+        collections::{HashMap, hash_map::Entry},
         iter::FromIterator,
         mem,
         sync::{Arc, OnceLock},
     },
     thiserror::Error,
+    wincode::{
+        ReadError, ReadResult, SchemaRead, TypeMeta, WriteResult, config::Config, io::Reader,
+    },
+};
+#[cfg(any(feature = "dev-context-only-utils", feature = "stable-abi"))]
+use {
+    solana_account::state_traits::StateMutWincode as _,
+    solana_bls_signatures::Keypair as BLSKeypair,
+    solana_clock::Clock,
+    solana_keypair::Keypair,
+    solana_signer::Signer,
+    solana_vote_interface::state::{
+        BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, VoteInitV2, VoteStateV4, VoteStateVersions,
+    },
 };
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoteAccount(Arc<VoteAccountInner>);
 
@@ -31,7 +52,6 @@ pub enum Error {
     InvalidOwner(/*owner:*/ Pubkey),
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 #[derive(Debug)]
 struct VoteAccountInner {
     account: AccountSharedData,
@@ -39,13 +59,18 @@ struct VoteAccountInner {
 }
 
 pub type VoteAccountsHashMap = HashMap<Pubkey, (/*stake:*/ u64, VoteAccount)>;
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    field_qualifiers(vote_accounts(pub))
+)]
 pub struct VoteAccounts {
-    #[serde(deserialize_with = "deserialize_accounts_hash_map")]
     vote_accounts: Arc<VoteAccountsHashMap>,
     // Inner Arc is meant to implement copy-on-write semantics.
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
     #[serde(skip)]
+    #[wincode(skip)]
     staked_nodes: OnceLock<
         Arc<
             HashMap<
@@ -93,20 +118,28 @@ impl VoteAccount {
 
     #[cfg(feature = "dev-context-only-utils")]
     pub fn new_random() -> VoteAccount {
-        use {
-            rand::Rng as _,
-            solana_clock::Clock,
-            solana_vote_interface::state::{VoteInit, VoteStateV4, VoteStateVersions},
-        };
+        Self::sample_vote_account(&mut rand::rng())
+    }
 
-        let mut rng = rand::rng();
-        let vote_pubkey = Pubkey::new_unique();
+    /// Samples a valid, parseable vote account (owner = vote program, data = a well-formed
+    /// `VoteStateV4` with a real BLS keypair derived from `rng`) from `rng`. Shared by `new_random`
+    /// and the `StableAbi` sampler.
+    #[cfg(any(feature = "dev-context-only-utils", feature = "stable-abi"))]
+    fn sample_vote_account(rng: &mut (impl RngCore + ?Sized)) -> VoteAccount {
+        const BLS_KEYPAIR_DERIVE_SEED: &[u8; 9] = b"alpenglow";
 
-        let vote_init = VoteInit {
-            node_pubkey: Pubkey::new_unique(),
-            authorized_voter: Pubkey::new_unique(),
-            authorized_withdrawer: Pubkey::new_unique(),
-            commission: rng.random(),
+        let keypair = Keypair::new_from_array(rng.random());
+        let bls_keypair =
+            BLSKeypair::derive_from_signer(&keypair, BLS_KEYPAIR_DERIVE_SEED).unwrap();
+        let vote_init = VoteInitV2 {
+            node_pubkey: Pubkey::from(rng.random::<[u8; 32]>()),
+            authorized_voter: keypair.pubkey(),
+            authorized_voter_bls_pubkey: bls_keypair.public.to_bytes_compressed(),
+            // A valid proof of possession isn't required for the account to parse.
+            authorized_voter_bls_proof_of_possession: [0; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+            authorized_withdrawer: Pubkey::from(rng.random::<[u8; 32]>()),
+            inflation_rewards_commission_bps: rng.random_range(0..10_000),
+            block_revenue_commission_bps: rng.random_range(0..10_000),
         };
         let clock = Clock {
             slot: rng.random(),
@@ -115,14 +148,18 @@ impl VoteAccount {
             leader_schedule_epoch: rng.random(),
             unix_timestamp: rng.random(),
         };
-        let vote_state = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
+        let vote_state = VoteStateV4::new(
+            &vote_init,
+            &Pubkey::from(rng.random::<[u8; 32]>()),
+            &Pubkey::from(rng.random::<[u8; 32]>()),
+            &clock,
+        );
         let account = AccountSharedData::new_data(
             rng.random(), // lamports
-            &VoteStateVersions::new_v4(vote_state.clone()),
+            &VoteStateVersions::new_v4(vote_state),
             &solana_sdk_ids::vote::id(), // owner
         )
         .unwrap();
-
         VoteAccount::try_from(account).unwrap()
     }
 }
@@ -159,6 +196,88 @@ impl VoteAccounts {
             .clone()
     }
 
+    // This implements the filtering logic described in SIMD-357.
+    // 1. Filter out any vote accounts without BLS pubkey
+    // 2. Given minimum_vote_account_balance, filter out any vote account
+    //    without required balance
+    // 3. If we have more than max_vote_accounts vote accounts after above
+    //    filtering, sort by stake and truncate
+    // 4. If any vote account in the resulting list has the same stake as any
+    //    truncated vote account, just remove this vote account as well (A and
+    //    B have the same stake amount, it's unfair to keep A in and kick B out
+    //    just because of Pubkey difference, because that can be grinded)
+    // 5. If we end up with an empty list (can happen if everyone in the world
+    //    has the same stake, happens in tests, doesn't happen in real world),
+    //    log a warning
+    pub fn clone_and_filter_for_vat(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
+    ) -> VoteAccounts {
+        assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
+        let capacity = max_vote_accounts.min(self.vote_accounts.len());
+        let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
+        for (pubkey, (stake, vote_account)) in self.vote_accounts.iter() {
+            let vote_state_view = vote_account.vote_state_view();
+            let has_bls = vote_state_view.bls_pubkey_compressed().is_some();
+            let has_stake = *stake != 0u64;
+            // Pending delegator rewards are deducted at the start of the epoch,
+            // so this operation reflects the actual expected balance
+            let available_balance = if block_revenue_sharing {
+                vote_account
+                    .lamports()
+                    .saturating_sub(vote_state_view.pending_delegator_rewards())
+            } else {
+                vote_account.lamports()
+            };
+            let has_balance = available_balance >= minimum_vote_account_balance;
+
+            if !has_bls || !has_stake || !has_balance {
+                continue;
+            }
+            entries_to_sort.push((pubkey, vote_account, *stake));
+        }
+
+        let valid_len = entries_to_sort.len();
+        if entries_to_sort.len() > max_vote_accounts {
+            // Find the cutoff stake using partial sort (more efficient than full sort).
+            let (_, cutoff_entry, _) =
+                entries_to_sort.select_nth_unstable_by(max_vote_accounts, |a, b| b.2.cmp(&a.2));
+            let floor_stake = cutoff_entry.2;
+
+            // Per SIMD 357, we remove all vote accounts with stake smaller or equal to
+            // the first truncated one.
+            entries_to_sort.retain(|(_, _, stake)| *stake > floor_stake);
+        }
+
+        let mut top_entries: HashMap<Pubkey, (u64, VoteAccount)> =
+            HashMap::with_capacity(entries_to_sort.len());
+        top_entries.extend(
+            entries_to_sort
+                .into_iter()
+                .map(|(pubkey, vote_account, stake)| (*pubkey, (stake, vote_account.clone()))),
+        );
+        if top_entries.is_empty() {
+            if cfg!(test) {
+                info!("No valid vote accounts found");
+            } else {
+                error!("No valid vote accounts found");
+            }
+        }
+        info!(
+            "Out of {} vote accounts, {} are valid vote accounts after filtering, {} remain after \
+             truncation",
+            self.vote_accounts.len(),
+            valid_len,
+            top_entries.len()
+        );
+        VoteAccounts {
+            vote_accounts: Arc::new(top_entries),
+            staked_nodes: OnceLock::new(),
+        }
+    }
+
     pub fn get(&self, pubkey: &Pubkey) -> Option<&VoteAccount> {
         let (_stake, vote_account) = self.vote_accounts.get(pubkey)?;
         Some(vote_account)
@@ -177,16 +296,23 @@ impl VoteAccounts {
             .map(|(vote_pubkey, (_stake, vote_account))| (vote_pubkey, vote_account))
     }
 
+    /// Helper used if some other kind of iterator is needed directly on the
+    /// inner HashMap. In general, prefer using any other getter, such as
+    /// `iter()`, `delegated_starkes()`, `get()`, or `get_delegated_stake()`
+    pub fn inner(&self) -> &VoteAccountsHashMap {
+        &self.vote_accounts
+    }
+
     pub fn delegated_stakes(&self) -> impl Iterator<Item = (&Pubkey, u64)> {
         self.vote_accounts
             .iter()
             .map(|(vote_pubkey, (stake, _vote_account))| (vote_pubkey, *stake))
     }
 
-    pub fn find_max_by_delegated_stake(&self) -> Option<&VoteAccount> {
-        let key = |(_pubkey, (stake, _vote_account)): &(_, &(u64, _))| *stake;
-        let (_pubkey, (_stake, vote_account)) = self.vote_accounts.iter().max_by_key(key)?;
-        Some(vote_account)
+    pub fn find_max_by_delegated_stake(&self) -> Option<(&Pubkey, &VoteAccount)> {
+        let key = |(pubkey, (stake, _vote_account)): &(_, &(u64, _))| (*stake, *pubkey);
+        let (vote_address, (_stake, vote_account)) = self.vote_accounts.iter().max_by_key(key)?;
+        Some((vote_address, vote_account))
     }
 
     pub fn insert(
@@ -216,7 +342,8 @@ impl VoteAccounts {
                 Some(mem::replace(old_vote_account, new_vote_account))
             }
             Entry::Vacant(entry) => {
-                // This is a new vote account. We don't know the stake yet, so we need to compute it.
+                // This is a new vote account. Use the caller-provided stake for the initial
+                // cache entry.
                 let (stake, vote_account) = entry.insert((calculate_stake(), new_vote_account));
                 if let Some(staked_nodes) = self.staked_nodes.get_mut() {
                     Self::do_add_node_stake(staked_nodes, *stake, *vote_account.node_pubkey());
@@ -309,12 +436,62 @@ impl VoteAccounts {
     }
 }
 
+#[cfg(feature = "stable-abi")]
+impl solana_frozen_abi::stable_abi::StableAbi for VoteAccount {
+    fn random_with_context(rng: &mut (impl RngCore + ?Sized), _ctx: ()) -> Self {
+        Self::sample_vote_account(rng)
+    }
+}
+
+// `VoteAccount` serializes only its `account` (see the `Serialize` impl below). Mirror that for
+// wincode so the snapshot wire format matches bincode: `vote_state_view` is a parsed view of the
+// account data, rebuilt on read, and is intentionally not written.
+unsafe impl<C: wincode::config::Config> SchemaWrite<C> for VoteAccount {
+    type Src = Self;
+
+    const TYPE_META: TypeMeta =
+        <AccountSharedData as SchemaWrite<C>>::TYPE_META.keep_zero_copy(false);
+
+    fn size_of(src: &Self::Src) -> WriteResult<usize> {
+        <AccountSharedData as SchemaWrite<C>>::size_of(&src.0.account)
+    }
+
+    fn write(writer: impl wincode::io::Writer, src: &Self::Src) -> WriteResult<()> {
+        <AccountSharedData as SchemaWrite<C>>::write(writer, &src.0.account)
+    }
+}
+
 impl Serialize for VoteAccount {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         self.0.account.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for VoteAccount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let account = AccountSharedData::deserialize(deserializer)?;
+        VoteAccount::try_from(account).map_err(serde::de::Error::custom)
+    }
+}
+
+// Read-counterpart of the custom `SchemaWrite` above: read the inner `AccountSharedData` (the only
+// thing written) and rebuild the parsed `vote_state_view` via `try_from`, mirroring the `Deserialize`
+// impl. `VoteAccounts` then derives `SchemaRead` on top of this, just like the serde path.
+unsafe impl<'de, C: Config> SchemaRead<'de, C> for VoteAccount {
+    type Dst = Self;
+
+    fn read(reader: impl Reader<'de>, dst: &mut mem::MaybeUninit<Self::Dst>) -> ReadResult<()> {
+        let account = <AccountSharedData as SchemaRead<'de, C>>::get(reader)?;
+        let vote_account = VoteAccount::try_from(account)
+            .map_err(|_| ReadError::InvalidValue("invalid vote account"))?;
+        dst.write(vote_account);
+        Ok(())
     }
 }
 
@@ -404,142 +581,9 @@ impl FromIterator<(Pubkey, (/*stake:*/ u64, VoteAccount))> for VoteAccounts {
     }
 }
 
-// This custom deserializer is needed to ensure compatibility at snapshot loading with versions
-// before https://github.com/anza-xyz/agave/pull/2659 which would theoretically allow invalid vote
-// accounts in VoteAccounts.
-//
-// In the (near) future we should remove this custom deserializer and make it a hard error when we
-// find invalid vote accounts in snapshots.
-fn deserialize_accounts_hash_map<'de, D>(
-    deserializer: D,
-) -> Result<Arc<VoteAccountsHashMap>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct VoteAccountsVisitor;
-
-    impl<'de> Visitor<'de> for VoteAccountsVisitor {
-        type Value = Arc<VoteAccountsHashMap>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a map of vote accounts")
-        }
-
-        fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-        where
-            M: MapAccess<'de>,
-        {
-            let mut accounts = HashMap::new();
-
-            while let Some((pubkey, (stake, account))) =
-                access.next_entry::<Pubkey, (u64, AccountSharedData)>()?
-            {
-                match VoteAccount::try_from(account) {
-                    Ok(vote_account) => {
-                        accounts.insert(pubkey, (stake, vote_account));
-                    }
-                    Err(e) => {
-                        log::warn!("failed to deserialize vote account: {e}");
-                    }
-                }
-            }
-
-            Ok(Arc::new(accounts))
-        }
-    }
-
-    deserializer.deserialize_map(VoteAccountsVisitor)
-}
-
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        bincode::Options,
-        rand::Rng,
-        solana_account::WritableAccount,
-        solana_clock::Clock,
-        solana_pubkey::Pubkey,
-        solana_vote_interface::state::{VoteInit, VoteStateV4, VoteStateVersions},
-        std::iter::repeat_with,
-    };
-
-    fn new_rand_vote_account<R: Rng>(
-        rng: &mut R,
-        node_pubkey: Option<Pubkey>,
-    ) -> AccountSharedData {
-        let vote_pubkey = Pubkey::new_unique();
-        let vote_init = VoteInit {
-            node_pubkey: node_pubkey.unwrap_or_else(Pubkey::new_unique),
-            authorized_voter: Pubkey::new_unique(),
-            authorized_withdrawer: Pubkey::new_unique(),
-            commission: rng.random(),
-        };
-        let clock = Clock {
-            slot: rng.random(),
-            epoch_start_timestamp: rng.random(),
-            epoch: rng.random(),
-            leader_schedule_epoch: rng.random(),
-            unix_timestamp: rng.random(),
-        };
-        let vote_state = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
-        AccountSharedData::new_data(
-            rng.random(), // lamports
-            &VoteStateVersions::new_v4(vote_state.clone()),
-            &solana_sdk_ids::vote::id(), // owner
-        )
-        .unwrap()
-    }
-
-    fn new_rand_vote_accounts<R: Rng>(
-        rng: &mut R,
-        num_nodes: usize,
-    ) -> impl Iterator<Item = (Pubkey, (/*stake:*/ u64, VoteAccount))> + '_ {
-        let nodes: Vec<_> = repeat_with(Pubkey::new_unique).take(num_nodes).collect();
-        repeat_with(move || {
-            let node = nodes[rng.random_range(0..nodes.len())];
-            let account = new_rand_vote_account(rng, Some(node));
-            let stake = rng.random_range(0..997);
-            let vote_account = VoteAccount::try_from(account).unwrap();
-            (Pubkey::new_unique(), (stake, vote_account))
-        })
-    }
-
-    fn staked_nodes<'a, I>(vote_accounts: I) -> HashMap<Pubkey, u64>
-    where
-        I: IntoIterator<Item = &'a (Pubkey, (u64, VoteAccount))>,
-    {
-        let mut staked_nodes = HashMap::new();
-        for (_, (stake, vote_account)) in vote_accounts
-            .into_iter()
-            .filter(|(_, (stake, _))| *stake != 0)
-        {
-            staked_nodes
-                .entry(*vote_account.node_pubkey())
-                .and_modify(|s| *s += *stake)
-                .or_insert(*stake);
-        }
-        staked_nodes
-    }
-
-    #[test]
-    fn test_vote_account_try_from() {
-        let mut rng = rand::rng();
-        let account = new_rand_vote_account(&mut rng, None);
-        let lamports = account.lamports();
-        let vote_account = VoteAccount::try_from(account.clone()).unwrap();
-        assert_eq!(lamports, vote_account.lamports());
-        assert_eq!(&account, vote_account.account());
-    }
-
-    #[test]
-    #[should_panic(expected = "InvalidOwner")]
-    fn test_vote_account_try_from_invalid_owner() {
-        let mut rng = rand::rng();
-        let mut account = new_rand_vote_account(&mut rng, None);
-        account.set_owner(Pubkey::new_unique());
-        VoteAccount::try_from(account).unwrap();
-    }
+    use {super::*, solana_account::WritableAccount};
 
     #[test]
     #[should_panic(expected = "InvalidAccountData")]
@@ -547,286 +591,5 @@ mod tests {
         let mut account = AccountSharedData::default();
         account.set_owner(solana_sdk_ids::vote::id());
         VoteAccount::try_from(account).unwrap();
-    }
-
-    #[test]
-    fn test_vote_account_serialize() {
-        let mut rng = rand::rng();
-        let account = new_rand_vote_account(&mut rng, None);
-        let vote_account = VoteAccount::try_from(account.clone()).unwrap();
-        // Assert that VoteAccount has the same wire format as Account.
-        assert_eq!(
-            bincode::serialize(&account).unwrap(),
-            bincode::serialize(&vote_account).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_vote_accounts_serialize() {
-        let mut rng = rand::rng();
-        let vote_accounts_hash_map: VoteAccountsHashMap =
-            new_rand_vote_accounts(&mut rng, 64).take(1024).collect();
-        let vote_accounts = VoteAccounts::from(Arc::new(vote_accounts_hash_map.clone()));
-        assert!(vote_accounts.staked_nodes().len() > 32);
-        assert_eq!(
-            bincode::serialize(&vote_accounts).unwrap(),
-            bincode::serialize(&vote_accounts_hash_map).unwrap(),
-        );
-        assert_eq!(
-            bincode::options().serialize(&vote_accounts).unwrap(),
-            bincode::options()
-                .serialize(&vote_accounts_hash_map)
-                .unwrap(),
-        )
-    }
-
-    #[test]
-    fn test_vote_accounts_deserialize() {
-        let mut rng = rand::rng();
-        let vote_accounts_hash_map: VoteAccountsHashMap =
-            new_rand_vote_accounts(&mut rng, 64).take(1024).collect();
-        let data = bincode::serialize(&vote_accounts_hash_map).unwrap();
-        let vote_accounts: VoteAccounts = bincode::deserialize(&data).unwrap();
-        assert!(vote_accounts.staked_nodes().len() > 32);
-        assert_eq!(*vote_accounts.vote_accounts, vote_accounts_hash_map);
-        let data = bincode::options()
-            .serialize(&vote_accounts_hash_map)
-            .unwrap();
-        let vote_accounts: VoteAccounts = bincode::options().deserialize(&data).unwrap();
-        assert_eq!(*vote_accounts.vote_accounts, vote_accounts_hash_map);
-    }
-
-    #[test]
-    fn test_vote_accounts_deserialize_invalid_account() {
-        let mut rng = rand::rng();
-        // we'll populate the map with 1 valid and 2 invalid accounts, then ensure that we only get
-        // the valid one after deserialiation
-        let mut vote_accounts_hash_map = HashMap::<Pubkey, (u64, AccountSharedData)>::new();
-
-        let valid_account = new_rand_vote_account(&mut rng, None);
-        vote_accounts_hash_map.insert(Pubkey::new_unique(), (0xAA, valid_account.clone()));
-
-        // bad data
-        let invalid_account_data =
-            AccountSharedData::new_data(42, &vec![0xFF; 42], &solana_sdk_ids::vote::id()).unwrap();
-        vote_accounts_hash_map.insert(Pubkey::new_unique(), (0xBB, invalid_account_data));
-
-        // wrong owner
-        let invalid_account_key =
-            AccountSharedData::new_data(42, &valid_account.data().to_vec(), &Pubkey::new_unique())
-                .unwrap();
-        vote_accounts_hash_map.insert(Pubkey::new_unique(), (0xCC, invalid_account_key));
-
-        let data = bincode::serialize(&vote_accounts_hash_map).unwrap();
-        let options = bincode::options()
-            .with_fixint_encoding()
-            .allow_trailing_bytes();
-        let mut deserializer = bincode::de::Deserializer::from_slice(&data, options);
-        let vote_accounts = deserialize_accounts_hash_map(&mut deserializer).unwrap();
-
-        assert_eq!(vote_accounts.len(), 1);
-        let (stake, _account) = vote_accounts.values().next().unwrap();
-        assert_eq!(*stake, 0xAA);
-    }
-
-    #[test]
-    fn test_staked_nodes() {
-        let mut rng = rand::rng();
-        let mut accounts: Vec<_> = new_rand_vote_accounts(&mut rng, 64).take(1024).collect();
-        let mut vote_accounts = VoteAccounts::default();
-        // Add vote accounts.
-        for (k, (pubkey, (stake, vote_account))) in accounts.iter().enumerate() {
-            vote_accounts.insert(*pubkey, vote_account.clone(), || *stake);
-            if (k + 1) % 128 == 0 {
-                assert_eq!(
-                    staked_nodes(&accounts[..k + 1]),
-                    *vote_accounts.staked_nodes()
-                );
-            }
-        }
-        // Remove some of the vote accounts.
-        for k in 0..256 {
-            let index = rng.random_range(0..accounts.len());
-            let (pubkey, (_, _)) = accounts.swap_remove(index);
-            vote_accounts.remove(&pubkey);
-            if (k + 1) % 32 == 0 {
-                assert_eq!(staked_nodes(&accounts), *vote_accounts.staked_nodes());
-            }
-        }
-        // Modify the stakes for some of the accounts.
-        for k in 0..2048 {
-            let index = rng.random_range(0..accounts.len());
-            let (pubkey, (stake, _)) = &mut accounts[index];
-            let new_stake = rng.random_range(0..997);
-            if new_stake < *stake {
-                vote_accounts.sub_stake(pubkey, *stake - new_stake);
-            } else {
-                vote_accounts.add_stake(pubkey, new_stake - *stake);
-            }
-            *stake = new_stake;
-            if (k + 1) % 128 == 0 {
-                assert_eq!(staked_nodes(&accounts), *vote_accounts.staked_nodes());
-            }
-        }
-        // Remove everything.
-        while !accounts.is_empty() {
-            let index = rng.random_range(0..accounts.len());
-            let (pubkey, (_, _)) = accounts.swap_remove(index);
-            vote_accounts.remove(&pubkey);
-            if accounts.len() % 32 == 0 {
-                assert_eq!(staked_nodes(&accounts), *vote_accounts.staked_nodes());
-            }
-        }
-        assert!(vote_accounts.staked_nodes.get().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_staked_nodes_update() {
-        let mut vote_accounts = VoteAccounts::default();
-
-        let mut rng = rand::rng();
-        let pubkey = Pubkey::new_unique();
-        let node_pubkey = Pubkey::new_unique();
-        let account1 = new_rand_vote_account(&mut rng, Some(node_pubkey));
-        let vote_account1 = VoteAccount::try_from(account1).unwrap();
-
-        // first insert
-        let ret = vote_accounts.insert(pubkey, vote_account1.clone(), || 42);
-        assert_eq!(ret, None);
-        assert_eq!(vote_accounts.get_delegated_stake(&pubkey), 42);
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), Some(&42));
-
-        // update with unchanged state
-        let ret = vote_accounts.insert(pubkey, vote_account1.clone(), || {
-            panic!("should not be called")
-        });
-        assert_eq!(ret, Some(vote_account1.clone()));
-        assert_eq!(vote_accounts.get(&pubkey), Some(&vote_account1));
-        // stake is unchanged
-        assert_eq!(vote_accounts.get_delegated_stake(&pubkey), 42);
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), Some(&42));
-
-        // update with changed state, same node pubkey
-        let account2 = new_rand_vote_account(&mut rng, Some(node_pubkey));
-        let vote_account2 = VoteAccount::try_from(account2).unwrap();
-        let ret = vote_accounts.insert(pubkey, vote_account2.clone(), || {
-            panic!("should not be called")
-        });
-        assert_eq!(ret, Some(vote_account1.clone()));
-        assert_eq!(vote_accounts.get(&pubkey), Some(&vote_account2));
-        // stake is unchanged
-        assert_eq!(vote_accounts.get_delegated_stake(&pubkey), 42);
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), Some(&42));
-
-        // update with new node pubkey, stake must be moved
-        let new_node_pubkey = Pubkey::new_unique();
-        let account3 = new_rand_vote_account(&mut rng, Some(new_node_pubkey));
-        let vote_account3 = VoteAccount::try_from(account3).unwrap();
-        let ret = vote_accounts.insert(pubkey, vote_account3.clone(), || {
-            panic!("should not be called")
-        });
-        assert_eq!(ret, Some(vote_account2.clone()));
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), None);
-        assert_eq!(
-            vote_accounts.staked_nodes().get(&new_node_pubkey),
-            Some(&42)
-        );
-    }
-
-    #[test]
-    fn test_staked_nodes_zero_stake() {
-        let mut vote_accounts = VoteAccounts::default();
-
-        let mut rng = rand::rng();
-        let pubkey = Pubkey::new_unique();
-        let node_pubkey = Pubkey::new_unique();
-        let account1 = new_rand_vote_account(&mut rng, Some(node_pubkey));
-        let vote_account1 = VoteAccount::try_from(account1).unwrap();
-
-        // we call this here to initialize VoteAccounts::staked_nodes which is a OnceLock
-        assert!(vote_accounts.staked_nodes().is_empty());
-        let ret = vote_accounts.insert(pubkey, vote_account1.clone(), || 0);
-        assert_eq!(ret, None);
-        assert_eq!(vote_accounts.get_delegated_stake(&pubkey), 0);
-        // ensure that we didn't add a 0 stake entry to staked_nodes
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), None);
-
-        // update with new node pubkey, stake is 0 and should remain 0
-        let new_node_pubkey = Pubkey::new_unique();
-        let account2 = new_rand_vote_account(&mut rng, Some(new_node_pubkey));
-        let vote_account2 = VoteAccount::try_from(account2).unwrap();
-        let ret = vote_accounts.insert(pubkey, vote_account2.clone(), || {
-            panic!("should not be called")
-        });
-        assert_eq!(ret, Some(vote_account1));
-        assert_eq!(vote_accounts.get_delegated_stake(&pubkey), 0);
-        assert_eq!(vote_accounts.staked_nodes().get(&node_pubkey), None);
-        assert_eq!(vote_accounts.staked_nodes().get(&new_node_pubkey), None);
-    }
-
-    // Asserts that returned staked-nodes are copy-on-write references.
-    #[test]
-    fn test_staked_nodes_cow() {
-        let mut rng = rand::rng();
-        let mut accounts = new_rand_vote_accounts(&mut rng, 64);
-        // Add vote accounts.
-        let mut vote_accounts = VoteAccounts::default();
-        for (pubkey, (stake, vote_account)) in (&mut accounts).take(1024) {
-            vote_accounts.insert(pubkey, vote_account, || stake);
-        }
-        let staked_nodes = vote_accounts.staked_nodes();
-        let (pubkey, (more_stake, vote_account)) =
-            accounts.find(|(_, (stake, _))| *stake != 0).unwrap();
-        let node_pubkey = *vote_account.node_pubkey();
-        vote_accounts.insert(pubkey, vote_account, || more_stake);
-        assert_ne!(staked_nodes, vote_accounts.staked_nodes());
-        assert_eq!(
-            vote_accounts.staked_nodes()[&node_pubkey],
-            more_stake + staked_nodes.get(&node_pubkey).copied().unwrap_or_default()
-        );
-        for (pubkey, stake) in vote_accounts.staked_nodes().iter() {
-            if pubkey != &node_pubkey {
-                assert_eq!(*stake, staked_nodes[pubkey]);
-            } else {
-                assert_eq!(
-                    *stake,
-                    more_stake + staked_nodes.get(pubkey).copied().unwrap_or_default()
-                );
-            }
-        }
-    }
-
-    // Asserts that returned vote-accounts are copy-on-write references.
-    #[test]
-    fn test_vote_accounts_cow() {
-        let mut rng = rand::rng();
-        let mut accounts = new_rand_vote_accounts(&mut rng, 64);
-        // Add vote accounts.
-        let mut vote_accounts = VoteAccounts::default();
-        for (pubkey, (stake, vote_account)) in (&mut accounts).take(1024) {
-            vote_accounts.insert(pubkey, vote_account, || stake);
-        }
-        let vote_accounts_hashmap = Arc::<VoteAccountsHashMap>::from(&vote_accounts);
-        assert_eq!(vote_accounts_hashmap, vote_accounts.vote_accounts);
-        assert!(Arc::ptr_eq(
-            &vote_accounts_hashmap,
-            &vote_accounts.vote_accounts
-        ));
-        let (pubkey, (more_stake, vote_account)) =
-            accounts.find(|(_, (stake, _))| *stake != 0).unwrap();
-        vote_accounts.insert(pubkey, vote_account.clone(), || more_stake);
-        assert!(!Arc::ptr_eq(
-            &vote_accounts_hashmap,
-            &vote_accounts.vote_accounts
-        ));
-        assert_ne!(vote_accounts_hashmap, vote_accounts.vote_accounts);
-        let other = (more_stake, vote_account);
-        for (pk, value) in vote_accounts.vote_accounts.iter() {
-            if *pk != pubkey {
-                assert_eq!(value, &vote_accounts_hashmap[pk]);
-            } else {
-                assert_eq!(value, &other);
-            }
-        }
     }
 }

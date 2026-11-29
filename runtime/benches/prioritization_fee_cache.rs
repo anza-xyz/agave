@@ -1,22 +1,20 @@
-#![feature(test)]
-extern crate test;
-
 use {
-    rand::{rng, Rng},
+    criterion::{Criterion, criterion_group, criterion_main},
+    rand::{Rng, rng},
     solana_compute_budget_interface::ComputeBudgetInstruction,
+    solana_leader_schedule::SlotLeader,
     solana_message::Message,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
         bank_forks::BankForks,
-        genesis_utils::{create_genesis_config, GenesisConfigInfo},
+        genesis_utils::{GenesisConfigInfo, create_genesis_config},
         prioritization_fee_cache::*,
     },
     solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
     solana_system_interface::instruction as system_instruction,
-    solana_transaction::{sanitized::SanitizedTransaction, Transaction},
-    std::sync::Arc,
-    test::Bencher,
+    solana_transaction::{Transaction, sanitized::SanitizedTransaction},
+    std::{sync::Arc, time::Duration},
 };
 const TRANSFER_TRANSACTION_COMPUTE_UNIT: u32 = 200;
 
@@ -38,9 +36,7 @@ fn build_sanitized_transaction(
     RuntimeTransaction::from_transaction_for_tests(transaction)
 }
 
-#[bench]
-#[ignore]
-fn bench_process_transactions_single_slot(bencher: &mut Bencher) {
+fn bench_process_transactions_single_slot(c: &mut Criterion) {
     let prioritization_fee_cache = PrioritizationFeeCache::default();
 
     let bank = Arc::new(Bank::default_for_tests());
@@ -57,8 +53,10 @@ fn bench_process_transactions_single_slot(bencher: &mut Bencher) {
         })
         .collect();
 
-    bencher.iter(|| {
-        prioritization_fee_cache.update(&bank, transactions.iter());
+    c.bench_function("bench_process_transactions_single_slot", |b| {
+        b.iter(|| {
+            prioritization_fee_cache.update(&bank, transactions.iter());
+        })
     });
 }
 
@@ -91,9 +89,7 @@ fn process_transactions_multiple_slots(banks: &[Arc<Bank>], num_slots: usize, nu
     }
 }
 
-#[bench]
-#[ignore]
-fn bench_process_transactions_multiple_slots(bencher: &mut Bencher) {
+fn bench_process_transactions_multiple_slots(c: &mut Criterion) {
     const NUM_SLOTS: usize = 5;
     const NUM_THREADS: usize = 3;
 
@@ -101,12 +97,31 @@ fn bench_process_transactions_multiple_slots(bencher: &mut Bencher) {
     let bank0 = Bank::new_for_benches(&genesis_config);
     let bank_forks = BankForks::new_rw_arc(bank0);
     let bank = bank_forks.read().unwrap().working_bank();
-    let collector = solana_pubkey::new_rand();
+    let leader = SlotLeader::new_unique();
     let banks = (1..=NUM_SLOTS)
-        .map(|n| Arc::new(Bank::new_from_parent(bank.clone(), &collector, n as u64)))
+        .map(|n| Arc::new(Bank::new_from_parent(bank.clone(), leader, n as u64)))
         .collect::<Vec<_>>();
 
-    bencher.iter(|| {
-        process_transactions_multiple_slots(&banks, NUM_SLOTS, NUM_THREADS);
+    c.bench_function("bench_process_transactions_multiple_slots", |b| {
+        b.iter(|| {
+            process_transactions_multiple_slots(&banks, NUM_SLOTS, NUM_THREADS);
+        })
     });
 }
+
+criterion_group! {
+    name = benches;
+    // Cut total run time by trimming criterion's defaults, as in status_cache.rs.
+    config = Criterion::default()
+        // 3s default; the medians are flat from 100ms
+        .warm_up_time(Duration::from_millis(150))
+        // 5s default; the medians are flat from 0.5s, but a multi-slot
+        // iteration builds a rayon pool and 5000 transactions and takes
+        // ~14ms, so 0.5s is below criterion's floor for 10 samples
+        .measurement_time(Duration::from_secs(1))
+        // 100 default, 10 is criterion's minimum
+        .sample_size(10)
+        .without_plots();
+    targets = bench_process_transactions_single_slot, bench_process_transactions_multiple_slots
+}
+criterion_main!(benches);

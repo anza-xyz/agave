@@ -1,10 +1,9 @@
 use {
     agave_feature_set::FeatureSet,
-    digest::Digest,
     solana_precompile_error::PrecompileError,
     solana_secp256k1_program::{
-        eth_address_from_pubkey, SecpSignatureOffsets, HASHED_PUBKEY_SERIALIZED_SIZE,
-        SIGNATURE_OFFSETS_SERIALIZED_SIZE, SIGNATURE_SERIALIZED_SIZE,
+        HASHED_PUBKEY_SERIALIZED_SIZE, SIGNATURE_OFFSETS_SERIALIZED_SIZE,
+        SIGNATURE_SERIALIZED_SIZE, SecpSignatureOffsets, eth_address_from_pubkey,
     },
 };
 
@@ -48,7 +47,7 @@ pub fn verify(
             .saturating_add(1);
         let end = start.saturating_add(SIGNATURE_OFFSETS_SERIALIZED_SIZE);
 
-        let offsets: SecpSignatureOffsets = bincode::deserialize(&data[start..end])
+        let offsets: SecpSignatureOffsets = wincode::deserialize(&data[start..end])
             .map_err(|_| PrecompileError::InvalidSignature)?;
 
         // Parse out signature
@@ -87,10 +86,7 @@ pub fn verify(
             offsets.message_data_size as usize,
         )?;
 
-        let mut hasher = sha3::Keccak256::new();
-        hasher.update(message_slice);
-        let message_hash = hasher.finalize();
-
+        let message_hash: [u8; 32] = solana_keccak_hasher::hash(message_slice).to_bytes();
         let pubkey = libsecp256k1::recover(
             &libsecp256k1::Message::parse_slice(&message_hash).unwrap(),
             &signature,
@@ -131,10 +127,10 @@ pub mod tests {
     use {
         super::*,
         crate::test_verify_with_alignment,
-        rand0_7::{thread_rng, Rng},
+        rand::Rng,
         solana_keccak_hasher as keccak,
         solana_secp256k1_program::{
-            new_secp256k1_instruction_with_signature, sign_message, DATA_START,
+            DATA_START, new_secp256k1_instruction_with_signature, sign_message,
         },
     };
 
@@ -144,8 +140,7 @@ pub mod tests {
     ) -> Result<(), PrecompileError> {
         let mut instruction_data = vec![0u8; DATA_START];
         instruction_data[0] = num_signatures;
-        let writer = std::io::Cursor::new(&mut instruction_data[1..]);
-        bincode::serialize_into(writer, &offsets).unwrap();
+        wincode::serialize_into(&mut instruction_data[1..], offsets).unwrap();
         let feature_set = FeatureSet::all_enabled();
         test_verify_with_alignment(verify, &instruction_data, &[&[0u8; 100]], &feature_set)
     }
@@ -157,8 +152,7 @@ pub mod tests {
         let mut instruction_data = vec![0u8; DATA_START];
         let offsets = SecpSignatureOffsets::default();
         instruction_data[0] = 1;
-        let writer = std::io::Cursor::new(&mut instruction_data[1..]);
-        bincode::serialize_into(writer, &offsets).unwrap();
+        wincode::serialize_into(&mut instruction_data[1..], &offsets).unwrap();
         instruction_data.truncate(instruction_data.len() - 1);
         let feature_set = FeatureSet::all_enabled();
 
@@ -287,8 +281,7 @@ pub mod tests {
         let mut instruction_data = vec![0u8; DATA_START];
         let offsets = SecpSignatureOffsets::default();
         instruction_data[0] = 0;
-        let writer = std::io::Cursor::new(&mut instruction_data[1..]);
-        bincode::serialize_into(writer, &offsets).unwrap();
+        wincode::serialize_into(&mut instruction_data[1..], &offsets).unwrap();
         let feature_set = FeatureSet::all_enabled();
 
         assert_eq!(
@@ -302,11 +295,12 @@ pub mod tests {
         agave_logger::setup();
         let offsets = SecpSignatureOffsets::default();
         assert_eq!(
-            bincode::serialized_size(&offsets).unwrap() as usize,
+            wincode::serialized_size(&offsets).unwrap() as usize,
             SIGNATURE_OFFSETS_SERIALIZED_SIZE
         );
 
-        let secp_privkey = libsecp256k1::SecretKey::random(&mut thread_rng());
+        let secret_bytes: [u8; 32] = rand::random();
+        let secp_privkey = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
         let message_arr = b"hello";
         let secp_pubkey = libsecp256k1::PublicKey::from_secret_key(&secp_privkey);
         let eth_address =
@@ -320,23 +314,27 @@ pub mod tests {
             &eth_address,
         );
         let feature_set = FeatureSet::all_enabled();
-        assert!(test_verify_with_alignment(
-            verify,
-            &instruction.data,
-            &[&instruction.data],
-            &feature_set
-        )
-        .is_ok());
+        assert!(
+            test_verify_with_alignment(
+                verify,
+                &instruction.data,
+                &[&instruction.data],
+                &feature_set
+            )
+            .is_ok()
+        );
 
-        let index = thread_rng().gen_range(0, instruction.data.len());
+        let index = rand::rng().random_range(0..instruction.data.len());
         instruction.data[index] = instruction.data[index].wrapping_add(12);
-        assert!(test_verify_with_alignment(
-            verify,
-            &instruction.data,
-            &[&instruction.data],
-            &feature_set
-        )
-        .is_err());
+        assert!(
+            test_verify_with_alignment(
+                verify,
+                &instruction.data,
+                &[&instruction.data],
+                &feature_set
+            )
+            .is_err()
+        );
     }
 
     // Signatures are malleable.
@@ -344,7 +342,8 @@ pub mod tests {
     fn test_malleability() {
         agave_logger::setup();
 
-        let secret_key = libsecp256k1::SecretKey::random(&mut thread_rng());
+        let secret_bytes: [u8; 32] = rand::random();
+        let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
         let public_key = libsecp256k1::PublicKey::from_secret_key(&secret_key);
         let eth_address = eth_address_from_pubkey(&public_key.serialize()[1..].try_into().unwrap());
 
@@ -395,7 +394,7 @@ pub mod tests {
         let mut instruction_data: Vec<u8> = vec![2];
 
         for offsets in both_offsets {
-            let offsets = bincode::serialize(&offsets).unwrap();
+            let offsets = wincode::serialize(&offsets).unwrap();
             instruction_data.extend(offsets);
         }
 

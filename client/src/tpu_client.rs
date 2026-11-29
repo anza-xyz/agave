@@ -1,5 +1,8 @@
+pub use solana_tpu_client::{
+    nonblocking::tpu_client::TpuSenderError,
+    tpu_client::{DEFAULT_FANOUT_SLOTS, MAX_FANOUT_SLOTS, TpuClientConfig},
+};
 use {
-    crate::connection_cache::ConnectionCache,
     solana_connection_cache::connection_cache::{
         ConnectionCache as BackendConnectionCache, ConnectionManager, ConnectionPool,
         NewConnectionConfig,
@@ -9,16 +12,13 @@ use {
     solana_rpc_client::rpc_client::RpcClient,
     solana_signer::signers::Signers,
     solana_tpu_client::tpu_client::{Result, TpuClient as BackendTpuClient},
-    solana_transaction::Transaction,
+    solana_transaction::{Transaction, versioned::VersionedTransaction},
     solana_transaction_error::{TransactionError, TransportResult},
     solana_udp_client::{UdpConfig, UdpConnectionManager, UdpPool},
     std::sync::Arc,
 };
-pub use {
-    crate::nonblocking::tpu_client::TpuSenderError,
-    solana_tpu_client::tpu_client::{TpuClientConfig, DEFAULT_FANOUT_SLOTS, MAX_FANOUT_SLOTS},
-};
 
+#[deprecated(since = "4.4.0", note = "Connection cache is deprecated")]
 pub enum TpuClientWrapper {
     Quic(BackendTpuClient<QuicPool, QuicConnectionManager, QuicConfig>),
     Udp(BackendTpuClient<UdpPool, UdpConnectionManager, UdpConfig>),
@@ -55,14 +55,17 @@ where
     /// Serialize and send transaction to the current and upcoming leader TPUs according to fanout
     /// size
     /// Returns the last error if all sends fail
-    pub fn try_send_transaction(&self, transaction: &Transaction) -> TransportResult<()> {
+    pub fn try_send_transaction(&self, transaction: &VersionedTransaction) -> TransportResult<()> {
         self.tpu_client.try_send_transaction(transaction)
     }
 
     /// Serialize and send a batch of transactions to the current and upcoming leader TPUs according
     /// to fanout size
     /// Returns the last error if all sends fail
-    pub fn try_send_transaction_batch(&self, transactions: &[Transaction]) -> TransportResult<()> {
+    pub fn try_send_transaction_batch(
+        &self,
+        transactions: &[VersionedTransaction],
+    ) -> TransportResult<()> {
         self.tpu_client.try_send_transaction_batch(transactions)
     }
 
@@ -80,15 +83,18 @@ impl TpuClient<QuicPool, QuicConnectionManager, QuicConfig> {
         websocket_url: &str,
         config: TpuClientConfig,
     ) -> Result<Self> {
-        let connection_cache = match ConnectionCache::new("connection_cache_tpu_client") {
-            ConnectionCache::Quic(cache) => cache,
-            ConnectionCache::Udp(_) => {
-                return Err(TpuSenderError::Custom(String::from(
-                    "Invalid default connection cache",
-                )))
-            }
-        };
-        Self::new_with_connection_cache(rpc_client, websocket_url, config, connection_cache)
+        let connection_manager = QuicConnectionManager::new_with_connection_config(
+            QuicConfig::new().expect("QUIC client config must be constructible"),
+        );
+        Ok(Self {
+            tpu_client: BackendTpuClient::new(
+                "connection_cache_tpu_client",
+                rpc_client,
+                websocket_url,
+                config,
+                connection_manager,
+            )?,
+        })
     }
 }
 
@@ -114,12 +120,16 @@ where
             )?,
         })
     }
-
+    #[deprecated(
+        since = "4.3.0",
+        note = "prefer send_and_confirm_transactions_in_parallel_v3"
+    )]
     pub fn send_and_confirm_messages_with_spinner<T: Signers + ?Sized>(
         &self,
         messages: &[Message],
         signers: &T,
     ) -> Result<Vec<Option<TransactionError>>> {
+        #[allow(deprecated)]
         self.tpu_client
             .send_and_confirm_messages_with_spinner(messages, signers)
     }

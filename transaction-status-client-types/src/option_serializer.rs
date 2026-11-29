@@ -1,4 +1,4 @@
-use serde::{ser::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionSerializer<T> {
@@ -125,10 +125,10 @@ impl<T> OptionSerializer<T> {
     where
         P: FnOnce(&T) -> bool,
     {
-        if let OptionSerializer::Some(x) = self {
-            if predicate(&x) {
-                return OptionSerializer::Some(x);
-            }
+        if let OptionSerializer::Some(x) = self
+            && predicate(&x)
+        {
+            return OptionSerializer::Some(x);
         }
         OptionSerializer::None
     }

@@ -5,25 +5,33 @@ mod target_builtin;
 mod target_core_bpf;
 
 use {
-    crate::bank::{builtins::core_bpf_migration::target_bpf_v2::TargetBpfV2, Bank},
+    crate::bank::{Bank, builtins::core_bpf_migration::target_bpf_v2::TargetBpfV2},
     error::CoreBpfMigrationError,
     num_traits::{CheckedAdd, CheckedSub},
-    solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
+    solana_account::{
+        AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
+    },
     solana_builtins::core_bpf_migration::CoreBpfMigrationConfig,
     solana_compute_budget::compute_budget::ComputeBudget,
     solana_hash::Hash,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_program_runtime::{
         deploy::deploy_program,
         invoke_context::{EnvironmentConfig, InvokeContext},
-        loaded_programs::{LoadProgramMetrics, ProgramCacheForTxBatch},
+        loaded_programs::{
+            ProgramCacheForTxBatch, ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
+        },
+        program_metrics::LoadProgramMetrics,
         sysvar_cache::SysvarCache,
     },
     solana_pubkey::Pubkey,
     solana_sdk_ids::bpf_loader_upgradeable,
     solana_svm_callback::InvokeContextCallback,
-    solana_transaction_context::TransactionContext,
+    solana_transaction_context::{
+        DropOnBailOut,
+        transaction::{ComputeMeter, TransactionContext},
+    },
     source_buffer::SourceBuffer,
     std::{cmp::Ordering, sync::atomic::Ordering::Relaxed},
     target_builtin::TargetBuiltin,
@@ -78,15 +86,15 @@ impl Bank {
         let buffer_metadata_size = UpgradeableLoaderState::size_of_buffer_metadata();
         if let UpgradeableLoaderState::Buffer {
             authority_address: buffer_authority,
-        } = bincode::deserialize(&source.buffer_account.data()[..buffer_metadata_size])?
+        } = wincode::deserialize(&source.buffer_account.data()[..buffer_metadata_size])?
         {
-            if let Some(provided_authority) = upgrade_authority_address {
-                if upgrade_authority_address != buffer_authority {
-                    return Err(CoreBpfMigrationError::UpgradeAuthorityMismatch(
-                        provided_authority,
-                        buffer_authority,
-                    ));
-                }
+            if let Some(provided_authority) = upgrade_authority_address
+                && upgrade_authority_address != buffer_authority
+            {
+                return Err(CoreBpfMigrationError::UpgradeAuthorityMismatch(
+                    provided_authority,
+                    buffer_authority,
+                ));
             }
 
             let elf = &source.buffer_account.data()[buffer_metadata_size..];
@@ -131,15 +139,13 @@ impl Bank {
         program_id: &Pubkey,
         programdata: &[u8],
     ) -> Result<(), InstructionError> {
-        let data_len = programdata.len();
         let progradata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
         let elf = &programdata[progradata_metadata_size..];
         // Set up the two `LoadedProgramsForTxBatch` instances, as if
         // processing a new transaction batch.
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(self.slot);
-        let program_runtime_environments = self
-            .transaction_processor
-            .get_environments_for_epoch(self.epoch);
+        let program_runtime_environment =
+            self.create_program_runtime_environment(&self.feature_set);
 
         // Configure a dummy `InvokeContext` from the runtime's current
         // environment, as well as the two `ProgramCacheForTxBatch`
@@ -148,7 +154,7 @@ impl Bank {
             let compute_budget = self
                 .compute_budget()
                 .unwrap_or(ComputeBudget::new_with_defaults(
-                    /* simd_0268_active */ false, /* simd_0339_active */ false,
+                    /* simd_0268_active */ false,
                 ));
             let mut sysvar_cache = SysvarCache::default();
             sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| {
@@ -157,26 +163,32 @@ impl Bank {
                 }
             });
 
-            let mut dummy_transaction_context = TransactionContext::new(
+            let mut dummy_transaction_context = TransactionContext::new_with_feature_flags(
                 vec![],
                 self.rent_collector.rent.clone(),
                 compute_budget.max_instruction_stack_depth,
                 compute_budget.max_instruction_trace_length,
                 1,
+                ComputeMeter::new(compute_budget.compute_unit_limit),
+                DropOnBailOut::Disabled,
             );
 
             struct MockCallback {}
             impl InvokeContextCallback for MockCallback {}
             let feature_set = self.feature_set.runtime_features();
+            let program_runtime_environments = ProgramRuntimeEnvironments::new(
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+            );
             let mut dummy_invoke_context = InvokeContext::new(
                 &mut dummy_transaction_context,
                 &mut program_cache_for_tx_batch,
                 EnvironmentConfig::new(
                     Hash::default(),
                     0,
+                    false,
                     &MockCallback {},
                     &feature_set,
-                    &program_runtime_environments,
                     &program_runtime_environments,
                     &sysvar_cache,
                 ),
@@ -190,35 +202,21 @@ impl Bank {
                 dummy_invoke_context.get_log_collector(),
                 &mut load_program_metrics,
                 dummy_invoke_context.program_cache_for_tx_batch,
-                program_runtime_environments.program_runtime_v1.clone(),
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+                false, // disable_sbpf_v0_v1_v2_deployment // explicitly continue to allow them for core program migrations
                 program_id,
                 &bpf_loader_upgradeable::id(),
-                // The size of the program cache entry is the size of the program account
-                // + size of the program data account.
-                UpgradeableLoaderState::size_of_program().saturating_add(data_len),
                 elf,
                 self.slot,
             )?;
             load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
         }
 
-        // Update the program cache by merging with `programs_modified`, which
-        // should have been updated by the deploy function.
-        self.transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap()
-            .merge(
-                &self.transaction_processor.environments,
-                self.slot,
-                &program_cache_for_tx_batch.drain_modified_entries(),
-            );
-
         Ok(())
     }
 
     pub(crate) fn migrate_builtin_to_core_bpf(
-        &mut self,
+        &self,
         builtin_program_id: &Pubkey,
         config: &CoreBpfMigrationConfig,
         allow_prefunded: bool,
@@ -231,11 +229,11 @@ impl Bank {
             &config.migration_target,
             allow_prefunded,
         )?;
-        let source = if let Some(expected_hash) = config.verified_build_hash {
+        let source = if self.feature_set.snapshot().core_bpf_hash_validation {
             SourceBuffer::new_checked_with_verified_build_hash(
                 self,
                 &config.source_buffer_address,
-                expected_hash,
+                config.verified_build_hash,
             )?
         } else {
             SourceBuffer::new_checked(self, &config.source_buffer_address)?
@@ -294,12 +292,9 @@ impl Bank {
         );
         self.store_account(&source.buffer_address, &AccountSharedData::default());
 
-        // Remove the built-in program from the bank's list of built-ins.
+        // Remove the built-in program from the bank's fork-guarded builtin cache.
         self.transaction_processor
-            .builtin_program_ids
-            .write()
-            .unwrap()
-            .remove(&target.program_address);
+            .remove_builtin(&target.program_address);
 
         // Update the account data size delta.
         self.calculate_and_update_accounts_data_size_delta_off_chain(old_data_size, new_data_size);
@@ -316,21 +311,31 @@ impl Bank {
     ///     self.upgrade_core_bpf_program(
     ///        &core_bpf_program_address,
     ///        &source_buffer_address,
+    ///        verified_build_hash,
     ///        "test_upgrade_core_bpf_program",
     ///     );
     /// }
     /// ```
-    #[allow(dead_code)] // Only used when an upgrade is configured.
+    #[cfg_attr(not(test), expect(dead_code))] // Only used when an upgrade is configured.
     pub(crate) fn upgrade_core_bpf_program(
-        &mut self,
+        &self,
         core_bpf_program_address: &Pubkey,
         source_buffer_address: &Pubkey,
+        verified_build_hash: Hash,
         datapoint_name: &'static str,
     ) -> Result<(), CoreBpfMigrationError> {
         datapoint_info!(datapoint_name, ("slot", self.slot, i64));
 
         let target = TargetCoreBpf::new_checked(self, core_bpf_program_address)?;
-        let source = SourceBuffer::new_checked(self, source_buffer_address)?;
+        let source = if self.feature_set.snapshot().core_bpf_hash_validation {
+            SourceBuffer::new_checked_with_verified_build_hash(
+                self,
+                source_buffer_address,
+                verified_build_hash,
+            )?
+        } else {
+            SourceBuffer::new_checked(self, source_buffer_address)?
+        };
 
         // Attempt serialization first before modifying the bank.
         let new_target_program_data_account =
@@ -391,6 +396,7 @@ impl Bank {
     ///     self.upgrade_loader_v2_program_with_loader_v3_program(
     ///        &bpf_loader_v2_program_address,
     ///        &source_buffer_address,
+    ///        verified_build_hash,
     ///        true,
     ///        "test_upgrade_loader_v2_program_with_loader_v3_program",
     ///     );
@@ -398,11 +404,12 @@ impl Bank {
     /// ```
     /// The `source_buffer_address` must point to a Loader v3 buffer account
     /// (state equal to [`UpgradeableLoaderState::Buffer`]).
-    #[allow(dead_code)] // Only used when an upgrade is configured.
+    //#[cfg_attr(not(test), expect(dead_code))] // Only used when an upgrade is configured.
     pub(crate) fn upgrade_loader_v2_program_with_loader_v3_program(
-        &mut self,
+        &self,
         loader_v2_bpf_program_address: &Pubkey,
         source_buffer_address: &Pubkey,
+        verified_build_hash: Hash,
         allow_prefunded: bool,
         datapoint_name: &'static str,
     ) -> Result<(), CoreBpfMigrationError> {
@@ -410,7 +417,15 @@ impl Bank {
 
         let target =
             TargetBpfV2::new_checked(self, loader_v2_bpf_program_address, allow_prefunded)?;
-        let source = SourceBuffer::new_checked(self, source_buffer_address)?;
+        let source = if self.feature_set.snapshot().core_bpf_hash_validation {
+            SourceBuffer::new_checked_with_verified_build_hash(
+                self,
+                source_buffer_address,
+                verified_build_hash,
+            )?
+        } else {
+            SourceBuffer::new_checked(self, source_buffer_address)?
+        };
 
         // Attempt serialization first before modifying the bank.
         let new_target_program_account =
@@ -474,7 +489,7 @@ impl Bank {
     }
 
     fn update_captalization(
-        &mut self,
+        &self,
         lamports_to_burn: u64,
         lamports_to_fund: u64,
     ) -> Result<(), CoreBpfMigrationError> {
@@ -500,25 +515,20 @@ pub(crate) mod tests {
         super::*,
         crate::{
             bank::{
+                Bank, SlotLeader,
                 test_utils::goto_end_of_slot,
                 tests::{create_genesis_config, create_simple_test_bank},
-                Bank,
             },
-            runtime_config::RuntimeConfig,
-            snapshot_bank_utils::{bank_from_snapshot_archives, bank_to_full_snapshot_archive},
-            snapshot_utils::create_tmp_accounts_dir_for_tests,
+            bank_forks::BankForks,
         },
         agave_feature_set::FeatureSet,
-        agave_snapshots::snapshot_config::SnapshotConfig,
         assert_matches::assert_matches,
-        solana_account::{
-            state_traits::StateMut, AccountSharedData, ReadableAccount, WritableAccount,
-        },
-        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+        solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
         solana_builtins::{
+            BUILTINS,
             core_bpf_migration::{CoreBpfMigrationConfig, CoreBpfMigrationTargetType},
             prototype::{BuiltinPrototype, StatelessBuiltinPrototype},
-            BUILTINS,
+            test_only::{TEST_ELF_FILE, TEST_ELF_HASH},
         },
         solana_clock::Slot,
         solana_epoch_schedule::EpochSchedule,
@@ -528,22 +538,97 @@ pub(crate) mod tests {
         solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState},
         solana_message::Message,
         solana_native_token::LAMPORTS_PER_SOL,
-        solana_program_runtime::loaded_programs::{ProgramCacheEntry, ProgramCacheEntryType},
+        solana_program_runtime::{
+            program_cache_entry::{
+                ProgramCacheEntry, ProgramCacheEntryOwner, ProgramCacheEntryType,
+            },
+            solana_sbpf::{self, program::BuiltinFunctionDefinition, vm::ContextObject},
+        },
         solana_pubkey::Pubkey,
-        solana_sdk_ids::{bpf_loader, bpf_loader_upgradeable, native_loader, system_program},
+        solana_sdk_ids::{bpf_loader, bpf_loader_upgradeable, native_loader},
         solana_signer::Signer,
+        solana_svm::{
+            account_loader::AccountLoader, program_loader::filter_executable_program_accounts,
+        },
+        solana_svm_timings::ExecuteTimings,
         solana_transaction::Transaction,
-        std::{fs::File, io::Read, sync::Arc},
+        solana_transaction_error::TransactionError,
+        std::{
+            fs::File,
+            io::Read,
+            sync::{Arc, RwLock},
+        },
         test_case::test_case,
     };
 
+    struct NoopBuiltin;
+    impl<C: ContextObject> BuiltinFunctionDefinition<C> for NoopBuiltin {
+        type Error = Box<dyn std::error::Error>;
+        fn rust(
+            _: &mut C,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(0)
+        }
+
+        fn vm(
+            _: solana_sbpf::vm::EncryptedHostAddressToEbpfVm<C>,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) {
+        }
+        fn codegen(_: &mut solana_sbpf::program::JitCompiler<C>) {}
+    }
+
     fn test_elf() -> Vec<u8> {
         let mut elf = Vec::new();
-        File::open("../programs/bpf_loader/test_elfs/out/noop_aligned.so")
+        File::open(format!("../{TEST_ELF_FILE}"))
             .unwrap()
             .read_to_end(&mut elf)
             .unwrap();
         elf
+    }
+
+    struct CoreBpfFeatures {
+        migration_hash_validation: bool,
+    }
+
+    impl CoreBpfFeatures {
+        fn all_enabled() -> Self {
+            Self {
+                migration_hash_validation: true,
+            }
+        }
+    }
+
+    fn test_bank(features: CoreBpfFeatures) -> (Arc<Bank>, Arc<RwLock<BankForks>>) {
+        let CoreBpfFeatures {
+            migration_hash_validation,
+        } = features;
+        let mut bank = create_simple_test_bank(0);
+        let feature_id = agave_feature_set::core_bpf_hash_validation::id();
+        if migration_hash_validation {
+            bank.activate_feature(&feature_id);
+        } else {
+            bank.deactivate_feature(&feature_id);
+        }
+        assert_eq!(
+            bank.feature_set.snapshot().core_bpf_hash_validation,
+            migration_hash_validation,
+        );
+        bank.wrap_with_bank_forks_for_tests()
+    }
+
+    pub(crate) enum ExpectedCacheEntry {
+        DelayVisibility,
+        Loaded,
     }
 
     pub(crate) struct TestContext {
@@ -664,7 +749,6 @@ pub(crate) mod tests {
         //   its program data address.
         // * The source buffer account is cleared.
         // * The bank's builtin IDs do not contain the target program address.
-        // * The cache contains the target program, and the entry is updated.
         pub(crate) fn run_program_checks(&self, bank: &Bank, migration_or_upgrade_slot: Slot) {
             // Verify the source buffer account has been cleared.
             assert!(bank.get_account(&self.source_buffer_address).is_none());
@@ -699,7 +783,7 @@ pub(crate) mod tests {
             // The slot should be the slot it was migrated at.
             let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
             let program_data_account_state_metadata: UpgradeableLoaderState =
-                bincode::deserialize(&program_data_account.data()[..programdata_metadata_size])
+                wincode::deserialize(&program_data_account.data()[..programdata_metadata_size])
                     .unwrap();
             assert_eq!(
                 program_data_account_state_metadata,
@@ -715,45 +799,87 @@ pub(crate) mod tests {
 
             // The bank's builtins should not contain the target program
             // address.
-            assert!(!bank
-                .transaction_processor
-                .builtin_program_ids
-                .read()
-                .unwrap()
-                .contains(&self.target_program_address));
+            assert!(
+                !bank
+                    .transaction_processor
+                    .builtin_program_ids
+                    .read()
+                    .unwrap()
+                    .contains(&self.target_program_address)
+            );
+        }
 
-            // The cache should contain the target program.
-            let program_cache = bank
-                .transaction_processor
-                .global_program_cache
-                .read()
-                .unwrap();
-            let entries = program_cache.get_flattened_entries(true, true);
-            let target_entry = entries
-                .iter()
-                .find(|(program_id, _last_modification_slot, _entry)| {
-                    program_id == &self.target_program_address
-                })
-                .map(|(_program_id, _last_modification_slot, entry)| entry)
+        /// Verify the target program's program cache entry:
+        ///
+        /// * The entry is updated to the migration or upgrade slot.
+        /// * The entry is a loader v3 BPF program.
+        /// * The entry is of the kind the caller expects, carrying the bank's
+        ///   environment when it is compiled.
+        pub(crate) fn run_program_cache_checks(
+            &self,
+            bank: &Bank,
+            migration_or_upgrade_slot: Slot,
+            expected_entry: ExpectedCacheEntry,
+        ) {
+            let feature_set = bank.feature_set.runtime_features();
+            let account_loader = AccountLoader::new_with_loaded_accounts_capacity(
+                None, // account_overrides
+                bank,
+                &feature_set,
+                1,
+            );
+            let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(bank.slot());
+            let missing_programs = filter_executable_program_accounts(
+                &account_loader,
+                &program_cache_for_tx_batch,
+                std::iter::once(&self.target_program_address),
+            );
+            let mut execute_timings = ExecuteTimings::default();
+            bank.transaction_processor.replenish_program_cache(
+                &account_loader,
+                missing_programs,
+                &bank.transaction_processor.program_runtime_environment,
+                &mut program_cache_for_tx_batch,
+                &mut execute_timings,
+                false, // limit_to_load_programs
+                true,  // increment_usage_counter
+            );
+            let target_entry = program_cache_for_tx_batch
+                .find(&self.target_program_address)
                 .unwrap();
 
             // The target program entry should be updated.
-            assert_eq!(
-                target_entry.account_size,
-                program_account.data().len() + program_data_account.data().len()
-            );
             assert_eq!(target_entry.deployment_slot, migration_or_upgrade_slot);
-            assert_eq!(target_entry.effective_slot, migration_or_upgrade_slot + 1);
 
-            // The target program entry should be a BPF program.
-            assert_matches!(target_entry.program, ProgramCacheEntryType::Loaded(..));
+            // The target program entry should be a loader v3 BPF program.
+            assert_eq!(target_entry.account_owner, ProgramCacheEntryOwner::LoaderV3);
+
+            match expected_entry {
+                ExpectedCacheEntry::DelayVisibility => {
+                    assert_matches!(target_entry.program, ProgramCacheEntryType::DelayVisibility);
+                }
+                ExpectedCacheEntry::Loaded => {
+                    assert_matches!(target_entry.program, ProgramCacheEntryType::Loaded(..));
+
+                    // The target program entry should have the environment of
+                    // the new epoch.
+                    let env = target_entry.program.get_environment().unwrap();
+                    assert_eq!(env, &bank.transaction_processor.program_runtime_environment);
+                    assert_eq!(
+                        env,
+                        &bank
+                            .transaction_processor
+                            .program_runtime_environment_for_epoch(bank.epoch()),
+                    );
+                }
+            }
         }
     }
 
     #[test_case(Some(Pubkey::new_unique()); "with_upgrade_authority")]
     #[test_case(None; "without_upgrade_authority")]
     fn test_migrate_builtin(upgrade_authority_address: Option<Pubkey>) {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let builtin_id = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -768,11 +894,7 @@ pub(crate) mod tests {
             bank.add_builtin(
                 builtin_id,
                 builtin_name.as_str(),
-                ProgramCacheEntry::new_builtin(
-                    0,
-                    builtin_name.len(),
-                    |_invoke_context, _param0, _param1, _param2, _param3, _param4| {},
-                ),
+                ProgramCacheEntry::new_builtin(NoopBuiltin::register),
             );
             account
         };
@@ -801,7 +923,7 @@ pub(crate) mod tests {
             upgrade_authority_address,
             feature_id: Pubkey::new_unique(),
             migration_target: CoreBpfMigrationTargetType::Builtin,
-            verified_build_hash: None,
+            verified_build_hash: TEST_ELF_HASH,
             datapoint_name: "test_migrate_builtin",
         };
 
@@ -812,6 +934,11 @@ pub(crate) mod tests {
 
         // Run the post-migration program checks.
         test_context.run_program_checks(&bank, migration_slot);
+        test_context.run_program_cache_checks(
+            &bank,
+            migration_slot,
+            ExpectedCacheEntry::DelayVisibility,
+        );
 
         // Check the bank's capitalization.
         assert_eq!(
@@ -829,7 +956,7 @@ pub(crate) mod tests {
     #[test_case(Some(Pubkey::new_unique()); "with_upgrade_authority")]
     #[test_case(None; "without_upgrade_authority")]
     fn test_migrate_stateless_builtin(upgrade_authority_address: Option<Pubkey>) {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let builtin_id = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -856,16 +983,11 @@ pub(crate) mod tests {
         ) = test_context
             .calculate_post_migration_capitalization_and_accounts_data_size_delta_off_chain(&bank);
 
-        let expected_hash = {
-            let data = test_elf();
-            let end_offset = data.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-            solana_sha256_hasher::hash(&data[..end_offset])
-        };
         let core_bpf_migration_config = CoreBpfMigrationConfig {
             source_buffer_address,
             upgrade_authority_address,
             feature_id: Pubkey::new_unique(),
-            verified_build_hash: Some(expected_hash),
+            verified_build_hash: TEST_ELF_HASH,
             migration_target: CoreBpfMigrationTargetType::Stateless,
             datapoint_name: "test_migrate_stateless_builtin",
         };
@@ -877,6 +999,11 @@ pub(crate) mod tests {
 
         // Run the post-migration program checks.
         test_context.run_program_checks(&bank, migration_slot);
+        test_context.run_program_cache_checks(
+            &bank,
+            migration_slot,
+            ExpectedCacheEntry::DelayVisibility,
+        );
 
         // Check the bank's capitalization.
         assert_eq!(
@@ -893,7 +1020,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_migrate_fail_authority_mismatch() {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let builtin_id = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -908,11 +1035,7 @@ pub(crate) mod tests {
             bank.add_builtin(
                 builtin_id,
                 builtin_name.as_str(),
-                ProgramCacheEntry::new_builtin(
-                    0,
-                    builtin_name.len(),
-                    |_invoke_context, _param0, _param1, _param2, _param3, _param4| {},
-                ),
+                ProgramCacheEntry::new_builtin(NoopBuiltin::register),
             );
             account
         };
@@ -934,7 +1057,7 @@ pub(crate) mod tests {
             upgrade_authority_address: Some(Pubkey::new_unique()), // Mismatch.
             feature_id: Pubkey::new_unique(),
             migration_target: CoreBpfMigrationTargetType::Builtin,
-            verified_build_hash: None,
+            verified_build_hash: TEST_ELF_HASH,
             datapoint_name: "test_migrate_builtin",
         };
 
@@ -945,9 +1068,12 @@ pub(crate) mod tests {
         )
     }
 
-    #[test]
-    fn test_migrate_fail_verified_build_mismatch() {
-        let mut bank = create_simple_test_bank(0);
+    #[test_case(true; "hash_validation_active")]
+    #[test_case(false; "hash_validation_inactive")]
+    fn test_migrate_verified_build_mismatch(migration_hash_validation: bool) {
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures {
+            migration_hash_validation,
+        });
 
         let builtin_id = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -962,11 +1088,7 @@ pub(crate) mod tests {
             bank.add_builtin(
                 builtin_id,
                 builtin_name.as_str(),
-                ProgramCacheEntry::new_builtin(
-                    0,
-                    builtin_name.len(),
-                    |_invoke_context, _param0, _param1, _param2, _param3, _param4| {},
-                ),
+                ProgramCacheEntry::new_builtin(NoopBuiltin::register),
             );
             account
         };
@@ -988,20 +1110,25 @@ pub(crate) mod tests {
             upgrade_authority_address: None,
             feature_id: Pubkey::new_unique(),
             migration_target: CoreBpfMigrationTargetType::Builtin,
-            verified_build_hash: Some(Hash::default()),
+            verified_build_hash: Hash::default(),
             datapoint_name: "test_migrate_builtin",
         };
 
-        assert_matches!(
-            bank.migrate_builtin_to_core_bpf(&builtin_id, &core_bpf_migration_config, true)
-                .unwrap_err(),
-            CoreBpfMigrationError::BuildHashMismatch(_, _)
-        )
+        let result =
+            bank.migrate_builtin_to_core_bpf(&builtin_id, &core_bpf_migration_config, true);
+        if migration_hash_validation {
+            assert_matches!(
+                result.unwrap_err(),
+                CoreBpfMigrationError::BuildHashMismatch(_, _)
+            );
+        } else {
+            assert!(result.is_ok());
+        }
     }
 
     #[test]
     fn test_migrate_none_authority_with_some_buffer_authority() {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let builtin_id = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -1016,11 +1143,7 @@ pub(crate) mod tests {
             bank.add_builtin(
                 builtin_id,
                 builtin_name.as_str(),
-                ProgramCacheEntry::new_builtin(
-                    0,
-                    builtin_name.len(),
-                    |_invoke_context, _param0, _param1, _param2, _param3, _param4| {},
-                ),
+                ProgramCacheEntry::new_builtin(NoopBuiltin::register),
             );
             account
         };
@@ -1051,7 +1174,7 @@ pub(crate) mod tests {
             upgrade_authority_address: None, // None.
             feature_id: Pubkey::new_unique(),
             migration_target: CoreBpfMigrationTargetType::Builtin,
-            verified_build_hash: None,
+            verified_build_hash: TEST_ELF_HASH,
             datapoint_name: "test_migrate_builtin",
         };
 
@@ -1072,7 +1195,7 @@ pub(crate) mod tests {
     }
 
     fn set_up_test_core_bpf_program(
-        bank: &mut Bank,
+        bank: &Bank,
         program_address: &Pubkey,
         upgrade_authority_address: Option<Pubkey>,
     ) {
@@ -1080,17 +1203,14 @@ pub(crate) mod tests {
         // up the mock Core BPF program and ensure it exists as configured.
         let programdata_address = get_program_data_address(program_address);
         let program_account = {
-            let data = bincode::serialize(&UpgradeableLoaderState::Program {
+            let data = wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address,
             })
             .unwrap();
-            let space = data.len();
-            let lamports = bank.get_minimum_balance_for_rent_exemption(space);
-            let owner = &bpf_loader_upgradeable::id();
-
-            let mut account = AccountSharedData::new(lamports, space, owner);
+            let lamports = bank.get_minimum_balance_for_rent_exemption(data.len());
+            let mut account =
+                AccountSharedData::new_with_data(lamports, data, &bpf_loader_upgradeable::id());
             account.set_executable(true);
-            account.data_as_mut_slice().copy_from_slice(&data);
             bank.store_account_and_update_capitalization(program_address, &account);
             account
         };
@@ -1130,16 +1250,12 @@ pub(crate) mod tests {
     #[test_case(Some(Pubkey::new_unique()); "with_upgrade_authority")]
     #[test_case(None; "without_upgrade_authority")]
     fn test_upgrade_core_bpf_program(upgrade_authority_address: Option<Pubkey>) {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let core_bpf_program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
 
-        set_up_test_core_bpf_program(
-            &mut bank,
-            &core_bpf_program_address,
-            upgrade_authority_address,
-        );
+        set_up_test_core_bpf_program(&bank, &core_bpf_program_address, upgrade_authority_address);
 
         let test_context = TestContext::new(
             &bank,
@@ -1163,12 +1279,18 @@ pub(crate) mod tests {
         bank.upgrade_core_bpf_program(
             &core_bpf_program_address,
             &source_buffer_address,
+            TEST_ELF_HASH,
             "test_upgrade_core_bpf_program",
         )
         .unwrap();
 
         // Run the post-upgrade program checks.
         test_context.run_program_checks(&bank, upgrade_slot);
+        test_context.run_program_cache_checks(
+            &bank,
+            upgrade_slot,
+            ExpectedCacheEntry::DelayVisibility,
+        );
 
         // Check the bank's capitalization.
         assert_eq!(bank.capitalization(), expected_post_upgrade_capitalization);
@@ -1182,14 +1304,14 @@ pub(crate) mod tests {
 
     #[test]
     fn test_upgrade_fail_authority_mismatch() {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
 
         let upgrade_authority_address = Some(Pubkey::new_unique());
 
-        set_up_test_core_bpf_program(&mut bank, &program_address, upgrade_authority_address);
+        set_up_test_core_bpf_program(&bank, &program_address, upgrade_authority_address);
 
         let _test_context = TestContext::new(
             &bank,
@@ -1202,6 +1324,7 @@ pub(crate) mod tests {
             bank.upgrade_core_bpf_program(
                 &program_address,
                 &source_buffer_address,
+                TEST_ELF_HASH,
                 "test_upgrade_core_bpf_program"
             )
             .unwrap_err(),
@@ -1209,14 +1332,51 @@ pub(crate) mod tests {
         )
     }
 
-    #[test]
-    fn test_upgrade_none_authority_with_some_buffer_authority() {
-        let mut bank = create_simple_test_bank(0);
+    #[test_case(true; "hash_validation_active")]
+    #[test_case(false; "hash_validation_inactive")]
+    fn test_upgrade_verified_build_mismatch(migration_hash_validation: bool) {
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures {
+            migration_hash_validation,
+        });
 
         let program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
 
-        set_up_test_core_bpf_program(&mut bank, &program_address, None);
+        let upgrade_authority_address = Some(Pubkey::new_unique());
+
+        set_up_test_core_bpf_program(&bank, &program_address, upgrade_authority_address);
+
+        let _test_context = TestContext::new(
+            &bank,
+            &program_address,
+            &source_buffer_address,
+            upgrade_authority_address,
+        );
+
+        let result = bank.upgrade_core_bpf_program(
+            &program_address,
+            &source_buffer_address,
+            Hash::default(),
+            "test_upgrade_core_bpf_program",
+        );
+        if migration_hash_validation {
+            assert_matches!(
+                result.unwrap_err(),
+                CoreBpfMigrationError::BuildHashMismatch(_, _)
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn test_upgrade_none_authority_with_some_buffer_authority() {
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
+
+        let program_address = Pubkey::new_unique();
+        let source_buffer_address = Pubkey::new_unique();
+
+        set_up_test_core_bpf_program(&bank, &program_address, None);
 
         let _test_context = TestContext::new(
             &bank,
@@ -1228,6 +1388,7 @@ pub(crate) mod tests {
         bank.upgrade_core_bpf_program(
             &program_address,
             &source_buffer_address,
+            TEST_ELF_HASH,
             "test_upgrade_core_bpf_program",
         )
         .unwrap();
@@ -1259,7 +1420,7 @@ pub(crate) mod tests {
 
             let instruction = Instruction::new_with_bytes(*target_program_id, &[], Vec::new());
 
-            invoke_context.native_invoke(instruction, &[])
+            invoke_context.native_invoke_signed(instruction, &[])
         });
     }
 
@@ -1302,7 +1463,7 @@ pub(crate) mod tests {
         let bank = Bank::new_from_parent_with_bank_forks(
             &bank_forks,
             bank,
-            &Pubkey::default(),
+            SlotLeader::default(),
             first_slot_in_next_epoch,
         );
 
@@ -1325,20 +1486,55 @@ pub(crate) mod tests {
         let bank = Bank::new_from_parent_with_bank_forks(
             &bank_forks,
             bank,
-            &Pubkey::default(),
+            SlotLeader::default(),
             first_slot_in_next_epoch,
         );
 
         // Run the post-migration program checks.
         assert!(bank.feature_set.is_active(feature_id));
         test_context.run_program_checks(&bank, migration_slot);
+        test_context.run_program_cache_checks(
+            &bank,
+            migration_slot,
+            ExpectedCacheEntry::DelayVisibility,
+        );
+
+        // The migrated program is not effective until the next slot, so invoking
+        // it in the migration slot must fail (delayed visibility).
+        let meta = bank
+            .process_transaction_with_metadata(Transaction::new(
+                &vec![&mint_keypair],
+                Message::new(
+                    &[Instruction::new_with_bytes(*program_id, &[], Vec::new())],
+                    Some(&mint_keypair.pubkey()),
+                ),
+                bank.last_blockhash(),
+            ))
+            .unwrap();
+        assert_eq!(
+            meta.status,
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::UnsupportedProgramId
+            )),
+        );
+        // The loader only logs this for a `DelayVisibility` cache entry.
+        assert!(
+            meta.log_messages
+                .unwrap()
+                .contains(&"Program is not deployed".to_string())
+        );
 
         // Advance one slot so that the new BPF loader v3 program becomes
         // effective in the program cache.
         goto_end_of_slot(bank.clone());
         let next_slot = bank.slot() + 1;
-        let bank =
-            Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), next_slot);
+        let bank = Bank::new_from_parent_with_bank_forks(
+            &bank_forks,
+            bank,
+            SlotLeader::default(),
+            next_slot,
+        );
 
         // Successfully invoke the new BPF loader v3 program.
         bank.process_transaction(&Transaction::new(
@@ -1372,13 +1568,15 @@ pub(crate) mod tests {
         let bank = Bank::new_from_parent_with_bank_forks(
             &bank_forks,
             bank,
-            &Pubkey::default(),
+            SlotLeader::default(),
             first_slot_in_next_epoch,
         );
 
         // Run the post-migration program checks again.
+        // The entry should long be effective by now.
         assert!(bank.feature_set.is_active(feature_id));
         test_context.run_program_checks(&bank, migration_slot);
+        test_context.run_program_cache_checks(&bank, migration_slot, ExpectedCacheEntry::Loaded);
 
         // Again, successfully invoke the new BPF loader v3 program.
         bank.process_transaction(&Transaction::new(
@@ -1432,7 +1630,7 @@ pub(crate) mod tests {
         root_bank.add_builtin(
             cpi_program_id,
             cpi_program_name,
-            ProgramCacheEntry::new_builtin(0, cpi_program_name.len(), cpi_mockup::Entrypoint::vm),
+            ProgramCacheEntry::new_builtin(cpi_mockup::Entrypoint::register),
         );
 
         let (builtin_id, config) = prototype.deconstruct();
@@ -1483,7 +1681,7 @@ pub(crate) mod tests {
 
         // Add the feature to the bank's inactive feature set.
         let mut feature_set = FeatureSet::all_enabled();
-        feature_set.inactive_mut().insert(*feature_id);
+        feature_set.deactivate(feature_id);
         root_bank.feature_set = Arc::new(feature_set);
 
         // Initialize the source buffer account.
@@ -1512,16 +1710,18 @@ pub(crate) mod tests {
         // Advance the bank to cross the epoch boundary and activate the
         // feature.
         goto_end_of_slot(bank.clone());
-        let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), 33);
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 33);
 
         // Assert the feature _was_ activated but the program was not migrated.
         assert!(bank.feature_set.is_active(feature_id));
-        assert!(bank
-            .transaction_processor
-            .builtin_program_ids
-            .read()
-            .unwrap()
-            .contains(builtin_id));
+        assert!(
+            bank.transaction_processor
+                .builtin_program_ids
+                .read()
+                .unwrap()
+                .contains(builtin_id)
+        );
         assert_eq!(
             bank.get_account(builtin_id).unwrap().owner(),
             &native_loader::id()
@@ -1529,17 +1729,113 @@ pub(crate) mod tests {
 
         // Simulate crossing an epoch boundary again.
         goto_end_of_slot(bank.clone());
-        let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), 96);
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 96);
 
         // Again, assert the feature is still active and the program still was
         // not migrated.
         assert!(bank.feature_set.is_active(feature_id));
-        assert!(bank
-            .transaction_processor
-            .builtin_program_ids
-            .read()
-            .unwrap()
-            .contains(builtin_id));
+        assert!(
+            bank.transaction_processor
+                .builtin_program_ids
+                .read()
+                .unwrap()
+                .contains(builtin_id)
+        );
+        assert_eq!(
+            bank.get_account(builtin_id).unwrap().owner(),
+            &native_loader::id()
+        );
+    }
+
+    // This test lets us confirm that the program runtime environment of the
+    // "direct deploy" is in fact the environment of the new epoch.
+    //
+    // Try to migrate to an SBPFv0 program in the same epoch transition where
+    // such versions are disallowed.
+    #[test]
+    fn test_migrate_builtin_e2e_sbpf_v0_deployment() {
+        let (mut genesis_config, _mint_keypair) =
+            create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+        let slots_per_epoch = 32;
+        genesis_config.epoch_schedule =
+            EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
+        for feature_id in [
+            agave_feature_set::disable_sbpf_v0_execution::id(),
+            agave_feature_set::reenable_sbpf_v0_execution::id(),
+        ] {
+            genesis_config.accounts.remove(&feature_id).unwrap();
+        }
+        let mut root_bank = Bank::new_for_tests(&genesis_config);
+
+        let test_prototype = TestPrototype::Builtin(&BUILTINS[0]); // System program
+        let (builtin_id, config) = test_prototype.deconstruct();
+        let feature_id = &config.feature_id;
+        let source_buffer_address = &config.source_buffer_address;
+
+        let mut feature_set = FeatureSet::all_enabled();
+        feature_set.deactivate(feature_id);
+        feature_set.deactivate(&agave_feature_set::disable_sbpf_v0_execution::id());
+        feature_set.deactivate(&agave_feature_set::reenable_sbpf_v0_execution::id());
+        root_bank.feature_set = Arc::new(feature_set);
+
+        let _test_context = TestContext::new(
+            &root_bank,
+            builtin_id,
+            source_buffer_address,
+            config.upgrade_authority_address,
+        );
+
+        let (bank, bank_forks) = root_bank.wrap_with_bank_forks_for_tests();
+
+        // Submit the migration feature and `disable_sbpf_v0_execution`.
+        let features = [
+            *feature_id,
+            agave_feature_set::disable_sbpf_v0_execution::id(),
+        ];
+        for feature_id in &features {
+            bank.store_account_and_update_capitalization(
+                feature_id,
+                &feature::create_account(&Feature::default(), 42),
+            );
+        }
+
+        // Advance to the last slot of the epoch, observe the two environments.
+        goto_end_of_slot(bank.clone());
+        let bank = Bank::new_from_parent_with_bank_forks(
+            &bank_forks,
+            bank,
+            SlotLeader::default(),
+            slots_per_epoch - 1,
+        );
+        assert_ne!(
+            bank.transaction_processor
+                .program_runtime_environment_for_epoch(0),
+            bank.transaction_processor
+                .program_runtime_environment_for_epoch(1),
+        );
+
+        // Cross the boundary, trigger the migration.
+        goto_end_of_slot(bank.clone());
+        let bank = Bank::new_from_parent_with_bank_forks(
+            &bank_forks,
+            bank,
+            SlotLeader::default(),
+            slots_per_epoch,
+        );
+
+        // The migration was rejected, so everything about the builtin is still
+        // in tact.
+        for feature_id in &features {
+            assert!(bank.feature_set.is_active(feature_id));
+        }
+        assert!(
+            bank.transaction_processor
+                .builtin_program_ids
+                .read()
+                .unwrap()
+                .contains(builtin_id)
+        );
         assert_eq!(
             bank.get_account(builtin_id).unwrap().owner(),
             &native_loader::id()
@@ -1566,7 +1862,7 @@ pub(crate) mod tests {
 
         // Set up the feature set with the migration feature marked as active.
         let mut feature_set = FeatureSet::all_enabled();
-        feature_set.active_mut().insert(*feature_id, 0);
+        feature_set.activate(feature_id, 0);
         bank.feature_set = Arc::new(feature_set);
         bank.store_account_and_update_capitalization(
             feature_id,
@@ -1602,12 +1898,13 @@ pub(crate) mod tests {
 
         // Assert the feature is active and the bank still added the builtin.
         assert!(bank.feature_set.is_active(feature_id));
-        assert!(bank
-            .transaction_processor
-            .builtin_program_ids
-            .read()
-            .unwrap()
-            .contains(builtin_id));
+        assert!(
+            bank.transaction_processor
+                .builtin_program_ids
+                .read()
+                .unwrap()
+                .contains(builtin_id)
+        );
         assert_eq!(
             bank.get_account(builtin_id).unwrap().owner(),
             &native_loader::id()
@@ -1616,16 +1913,18 @@ pub(crate) mod tests {
         // Simulate crossing an epoch boundary for a new bank.
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         goto_end_of_slot(bank.clone());
-        let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), 33);
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 33);
 
         // Assert the feature is active but the builtin was not migrated.
         assert!(bank.feature_set.is_active(feature_id));
-        assert!(bank
-            .transaction_processor
-            .builtin_program_ids
-            .read()
-            .unwrap()
-            .contains(builtin_id));
+        assert!(
+            bank.transaction_processor
+                .builtin_program_ids
+                .read()
+                .unwrap()
+                .contains(builtin_id)
+        );
         assert_eq!(
             bank.get_account(builtin_id).unwrap().owner(),
             &native_loader::id()
@@ -1683,12 +1982,14 @@ pub(crate) mod tests {
         let check_builtin_is_bpf = |bank: &Bank| {
             // The bank's transaction processor should not contain the builtin
             // in its list of builtin program IDs.
-            assert!(!bank
-                .transaction_processor
-                .builtin_program_ids
-                .read()
-                .unwrap()
-                .contains(builtin_id));
+            assert!(
+                !bank
+                    .transaction_processor
+                    .builtin_program_ids
+                    .read()
+                    .unwrap()
+                    .contains(builtin_id)
+            );
             // The builtin should be owned by the upgradeable loader and have
             // the correct state.
             let fetched_builtin_program_account = bank.get_account(builtin_id).unwrap();
@@ -1696,11 +1997,10 @@ pub(crate) mod tests {
                 fetched_builtin_program_account.owner(),
                 &bpf_loader_upgradeable::id()
             );
+            let fetched_builtin_program_state: UpgradeableLoaderState =
+                fetched_builtin_program_account.state().unwrap();
             assert_eq!(
-                bincode::deserialize::<UpgradeableLoaderState>(
-                    fetched_builtin_program_account.data()
-                )
-                .unwrap(),
+                fetched_builtin_program_state,
                 UpgradeableLoaderState::Program {
                     programdata_address: builtin_program_data_address
                 }
@@ -1714,7 +2014,7 @@ pub(crate) mod tests {
                 &bpf_loader_upgradeable::id()
             );
             assert_eq!(
-                bincode::deserialize::<UpgradeableLoaderState>(
+                wincode::deserialize::<UpgradeableLoaderState>(
                     &fetched_builtin_program_data_account.data()[..program_data_metadata_size]
                 )
                 .unwrap(),
@@ -1736,7 +2036,7 @@ pub(crate) mod tests {
         // Now, add the feature ID as active, and run `finish_init` again to
         // make sure the feature is idempotent.
         let mut feature_set = FeatureSet::all_enabled();
-        feature_set.active_mut().insert(*feature_id, 0);
+        feature_set.activate(feature_id, 0);
         bank.feature_set = Arc::new(feature_set);
         bank.store_account_and_update_capitalization(
             feature_id,
@@ -1775,7 +2075,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_upgrade_loader_v2_program_with_loader_v3_program() {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let bpf_loader_v2_program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -1787,9 +2087,8 @@ pub(crate) mod tests {
                 let lamports = bank.get_minimum_balance_for_rent_exemption(space);
                 let owner = &bpf_loader::id();
 
-                let mut account = AccountSharedData::new(lamports, space, owner);
+                let mut account = AccountSharedData::new_with_data(lamports, elf.to_vec(), owner);
                 account.set_executable(true);
-                account.data_as_mut_slice().copy_from_slice(&elf);
                 bank.store_account_and_update_capitalization(
                     &bpf_loader_v2_program_address,
                     &account,
@@ -1825,6 +2124,7 @@ pub(crate) mod tests {
         bank.upgrade_loader_v2_program_with_loader_v3_program(
             &bpf_loader_v2_program_address,
             &source_buffer_address,
+            TEST_ELF_HASH,
             true,
             "test_upgrade_loader_v2_program_with_loader_v3_program",
         )
@@ -1832,6 +2132,11 @@ pub(crate) mod tests {
 
         // Run the post-upgrade program checks.
         test_context.run_program_checks(&bank, upgrade_slot);
+        test_context.run_program_cache_checks(
+            &bank,
+            upgrade_slot,
+            ExpectedCacheEntry::DelayVisibility,
+        );
 
         // Check the bank's capitalization.
         assert_eq!(bank.capitalization(), expected_post_upgrade_capitalization);
@@ -1852,7 +2157,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_upgrade_loader_v2_program_with_loader_v3_program_fail_invalid_buffer() {
-        let mut bank = create_simple_test_bank(0);
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures::all_enabled());
 
         let bpf_loader_v2_program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
@@ -1864,9 +2169,8 @@ pub(crate) mod tests {
                 let lamports = bank.get_minimum_balance_for_rent_exemption(space);
                 let owner = &bpf_loader::id();
 
-                let mut account = AccountSharedData::new(lamports, space, owner);
+                let mut account = AccountSharedData::new_with_data(lamports, elf.to_vec(), owner);
                 account.set_executable(true);
-                account.data_as_mut_slice().copy_from_slice(&elf);
                 bank.store_account_and_update_capitalization(
                     &bpf_loader_v2_program_address,
                     &account,
@@ -1906,6 +2210,7 @@ pub(crate) mod tests {
             bank.upgrade_loader_v2_program_with_loader_v3_program(
                 &bpf_loader_v2_program_address,
                 &source_buffer_address,
+                TEST_ELF_HASH,
                 true,
                 "test_upgrade_loader_v2_program_with_loader_v3_program",
             )
@@ -1914,428 +2219,55 @@ pub(crate) mod tests {
         )
     }
 
-    /// Mock BPF loader v2 program for testing.
-    fn mock_bpf_loader_v2_program(bank: &Bank) -> AccountSharedData {
-        let elf = [4u8; 200]; // Mock ELF to start.
-        let space = elf.len();
-        let lamports = bank.get_minimum_balance_for_rent_exemption(space);
-        let owner = &bpf_loader::id();
-
-        let mut account = AccountSharedData::new(lamports, space, owner);
-        account.set_executable(true);
-        account.data_as_mut_slice().copy_from_slice(&elf);
-
-        account
-    }
-
-    #[test]
-    fn test_replace_spl_token_with_p_token_e2e() {
-        let (mut genesis_config, mint_keypair) =
-            create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-        let slots_per_epoch = 32;
-        genesis_config.epoch_schedule =
-            EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
-
-        let mut root_bank = Bank::new_for_tests(&genesis_config);
-
-        let feature_id = agave_feature_set::replace_spl_token_with_p_token::id();
-        let program_id = agave_feature_set::replace_spl_token_with_p_token::SPL_TOKEN_PROGRAM_ID;
-        let source_buffer_address =
-            agave_feature_set::replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER;
-
-        // Set up a mock BPF loader v2 program.
-        {
-            let program_account = mock_bpf_loader_v2_program(&root_bank);
-            root_bank.store_account_and_update_capitalization(&program_id, &program_account);
-            assert_eq!(
-                &root_bank.get_account(&program_id).unwrap(),
-                &program_account
-            );
-        };
-
-        // Set up the CPI mockup to test CPI'ing to the migrated program.
-        let cpi_program_id = Pubkey::new_unique();
-        let cpi_program_name = "mock_cpi_program";
-        root_bank.add_builtin(
-            cpi_program_id,
-            cpi_program_name,
-            ProgramCacheEntry::new_builtin(0, cpi_program_name.len(), cpi_mockup::Entrypoint::vm),
-        );
-
-        // Add the feature to the bank's inactive feature set.
-        // Note this will add the feature ID if it doesn't exist.
-        let mut feature_set = FeatureSet::all_enabled();
-        feature_set.deactivate(&feature_id);
-        root_bank.feature_set = Arc::new(feature_set);
-
-        // Initialize the source buffer account.
-        let test_context = TestContext::new(&root_bank, &program_id, &source_buffer_address, None);
-
-        // Activate the feature and run the necessary checks.
-        activate_feature_and_run_checks(
-            root_bank,
-            &test_context,
-            &program_id,
-            &feature_id,
-            &source_buffer_address,
-            &mint_keypair,
-            slots_per_epoch,
-            &cpi_program_id,
-        );
-    }
-
-    // Simulate a failure to migrate the program.
-    // Here we want to see that the bank handles the failure gracefully and
-    // advances to the next epoch without issue.
-    #[test]
-    fn test_replace_spl_token_with_p_token_e2e_failure() {
-        let (genesis_config, _mint_keypair) = create_genesis_config(0);
-        let mut root_bank = Bank::new_for_tests(&genesis_config);
-
-        let feature_id = &agave_feature_set::replace_spl_token_with_p_token::id();
-        let program_id = &agave_feature_set::replace_spl_token_with_p_token::SPL_TOKEN_PROGRAM_ID;
-        let source_buffer_address =
-            &agave_feature_set::replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER;
-
-        // Set up a mock BPF loader v2 program.
-        {
-            let program_account = mock_bpf_loader_v2_program(&root_bank);
-            root_bank.store_account_and_update_capitalization(program_id, &program_account);
-            assert_eq!(
-                &root_bank.get_account(program_id).unwrap(),
-                &program_account
-            );
-        };
-
-        // Add the feature to the bank's inactive feature set.
-        let mut feature_set = FeatureSet::all_enabled();
-        feature_set.inactive_mut().insert(*feature_id);
-        root_bank.feature_set = Arc::new(feature_set);
-
-        // Initialize the source buffer account.
-        let _test_context = TestContext::new(&root_bank, program_id, source_buffer_address, None);
-
-        let (bank, bank_forks) = root_bank.wrap_with_bank_forks_for_tests();
-
-        // Intentionally nuke the source buffer account to force the migration
-        // to fail.
-        bank.store_account_and_update_capitalization(
-            source_buffer_address,
-            &AccountSharedData::default(),
-        );
-
-        // Activate the feature.
-        bank.store_account_and_update_capitalization(
-            feature_id,
-            &feature::create_account(&Feature::default(), 42),
-        );
-
-        // Advance the bank to cross the epoch boundary and activate the
-        // feature.
-        goto_end_of_slot(bank.clone());
-        let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), 33);
-
-        // Assert the feature _was_ activated but the program was not migrated.
-        assert!(bank.feature_set.is_active(feature_id));
-        assert_eq!(
-            bank.get_account(program_id).unwrap().owner(),
-            &bpf_loader::id()
-        );
-
-        // Simulate crossing an epoch boundary again.
-        goto_end_of_slot(bank.clone());
-        let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, &Pubkey::default(), 96);
-
-        // Again, assert the feature is still active and the program still was
-        // not migrated.
-        assert!(bank.feature_set.is_active(feature_id));
-        assert_eq!(
-            bank.get_account(program_id).unwrap().owner(),
-            &bpf_loader::id()
-        );
-    }
-
-    // Simulate creating a bank from a snapshot after p-token migration feature was
-    // activated and the migration was successful.
-    #[test]
-    fn test_startup_from_snapshot_after_replace_spl_token_with_p_token() {
-        let (genesis_config, _mint_keypair) = create_genesis_config(0);
-        let mut bank = Bank::new_for_tests(&genesis_config);
+    #[test_case(true; "hash_validation_active")]
+    #[test_case(false; "hash_validation_inactive")]
+    fn test_upgrade_loader_v2_program_with_loader_v3_program_verified_build_mismatch(
+        migration_hash_validation: bool,
+    ) {
+        let (bank, _bank_forks) = test_bank(CoreBpfFeatures {
+            migration_hash_validation,
+        });
 
         let bpf_loader_v2_program_address = Pubkey::new_unique();
         let source_buffer_address = Pubkey::new_unique();
 
         {
-            let program_account = {
-                let elf = [4u8; 200]; // Mock ELF to start.
-                let space = elf.len();
-                let lamports = bank.get_minimum_balance_for_rent_exemption(space);
-                let owner = &bpf_loader::id();
+            let elf = [4u8; 200]; // Mock ELF to start.
+            let space = elf.len();
+            let lamports = bank.get_minimum_balance_for_rent_exemption(space);
+            let mut account =
+                AccountSharedData::new_with_data(lamports, elf.to_vec(), &bpf_loader::id());
+            account.set_executable(true);
+            bank.store_account_and_update_capitalization(&bpf_loader_v2_program_address, &account);
+        }
 
-                let mut account = AccountSharedData::new(lamports, space, owner);
-                account.set_executable(true);
-                account.data_as_mut_slice().copy_from_slice(&elf);
-                bank.store_account_and_update_capitalization(
-                    &bpf_loader_v2_program_address,
-                    &account,
-                );
-                account
-            };
-
-            assert_eq!(
-                &bank.get_account(&bpf_loader_v2_program_address).unwrap(),
-                &program_account
-            );
-        };
-
-        let test_context = TestContext::new(
+        let _test_context = TestContext::new(
             &bank,
             &bpf_loader_v2_program_address,
             &source_buffer_address,
             None,
         );
-        let TestContext {
-            source_buffer_address,
-            ..
-        } = test_context;
 
-        // Perform the upgrade.
-        let upgrade_slot = bank.slot();
-        bank.upgrade_loader_v2_program_with_loader_v3_program(
+        let result = bank.upgrade_loader_v2_program_with_loader_v3_program(
             &bpf_loader_v2_program_address,
             &source_buffer_address,
+            Hash::default(),
             true,
             "test_upgrade_loader_v2_program_with_loader_v3_program",
-        )
-        .unwrap();
-
-        // Run the post-upgrade program checks.
-        test_context.run_program_checks(&bank, upgrade_slot);
-
-        bank.fill_bank_with_ticks_for_tests();
-        // Force flush the bank to create the account storage entry
-        bank.squash();
-        bank.force_flush_accounts_cache();
-
-        // Create a snapshot of the bank.
-        let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
-        let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
-        let snapshot_archives_dir = tempfile::TempDir::new().unwrap();
-        let snapshot_archive_format = SnapshotConfig::default().archive_format;
-
-        let full_snapshot_archive_info = bank_to_full_snapshot_archive(
-            bank_snapshots_dir.path(),
-            &bank,
-            None,
-            snapshot_archives_dir.path(),
-            snapshot_archives_dir.path(),
-            snapshot_archive_format,
-        )
-        .unwrap();
-
-        // Restore the bank from the snapshot and run checks.
-        let roundtrip_bank = bank_from_snapshot_archives(
-            &[accounts_dir],
-            bank_snapshots_dir.path(),
-            &full_snapshot_archive_info,
-            None,
-            &genesis_config,
-            &RuntimeConfig::default(),
-            None,
-            None,
-            false,
-            false,
-            false,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            None,
-            Arc::default(),
-        )
-        .unwrap();
-
-        // Load the migrated program to the cache and run checks.
-        let entry = roundtrip_bank
-            .load_program(&bpf_loader_v2_program_address, false, upgrade_slot)
-            .unwrap();
-
-        let mut program_cache = roundtrip_bank
-            .transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap();
-
-        program_cache.assign_program(
-            &roundtrip_bank.transaction_processor.environments,
-            bpf_loader_v2_program_address,
-            upgrade_slot,
-            entry,
         );
-        // Release the lock on the program cache.
-        drop(program_cache);
-
-        // Run the post-upgrade program checks on the restored bank.
-        test_context.run_program_checks(&roundtrip_bank, upgrade_slot);
-        assert_eq!(bank, roundtrip_bank);
-    }
-
-    #[test]
-    fn test_replace_spl_token_with_p_token_and_funded_program_data_account_e2e() {
-        let (mut genesis_config, mint_keypair) =
-            create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-        let slots_per_epoch = 32;
-        genesis_config.epoch_schedule =
-            EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
-
-        let mut root_bank = Bank::new_for_tests(&genesis_config);
-
-        let feature_id = agave_feature_set::replace_spl_token_with_p_token::id();
-        let program_id = agave_feature_set::replace_spl_token_with_p_token::SPL_TOKEN_PROGRAM_ID;
-        let source_buffer_address =
-            agave_feature_set::replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER;
-
-        // Set up a mock BPF loader v2 program.
-        {
-            let program_account = mock_bpf_loader_v2_program(&root_bank);
-            root_bank.store_account_and_update_capitalization(&program_id, &program_account);
-            assert_eq!(
-                &root_bank.get_account(&program_id).unwrap(),
-                &program_account
+        if migration_hash_validation {
+            assert_matches!(
+                result.unwrap_err(),
+                CoreBpfMigrationError::BuildHashMismatch(_, _)
             );
-        };
-
-        // Set up the CPI mockup to test CPI'ing to the migrated program.
-        let cpi_program_id = Pubkey::new_unique();
-        let cpi_program_name = "mock_cpi_program";
-        root_bank.add_builtin(
-            cpi_program_id,
-            cpi_program_name,
-            ProgramCacheEntry::new_builtin(0, cpi_program_name.len(), cpi_mockup::Entrypoint::vm),
-        );
-
-        // Add the feature to the bank's inactive feature set.
-        // Note this will add the feature ID if it doesn't exist.
-        let mut feature_set = FeatureSet::all_enabled();
-        feature_set.deactivate(&feature_id);
-        root_bank.feature_set = Arc::new(feature_set);
-
-        // Initialize the source buffer account.
-        let test_context = TestContext::new(&root_bank, &program_id, &source_buffer_address, None);
-
-        // Fund the program data account so it will appear as an existing account.
-        let program_data_account = AccountSharedData::new(1_000_000_000, 0, &system_program::ID);
-        root_bank.store_account_and_update_capitalization(
-            &get_program_data_address(&program_id),
-            &program_data_account,
-        );
-
-        // Activate the feature and run the necessary checks.
-        activate_feature_and_run_checks(
-            root_bank,
-            &test_context,
-            &program_id,
-            &feature_id,
-            &source_buffer_address,
-            &mint_keypair,
-            slots_per_epoch,
-            &cpi_program_id,
-        );
-    }
-
-    #[test]
-    fn test_replace_spl_token_with_p_token_and_existing_program_data_account_failure() {
-        let (mut genesis_config, _mint_keypair) =
-            create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-        let slots_per_epoch = 32;
-        genesis_config.epoch_schedule =
-            EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
-
-        let mut root_bank = Bank::new_for_tests(&genesis_config);
-
-        let feature_id = agave_feature_set::replace_spl_token_with_p_token::id();
-        let program_id = agave_feature_set::replace_spl_token_with_p_token::SPL_TOKEN_PROGRAM_ID;
-        let source_buffer_address =
-            agave_feature_set::replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER;
-
-        // Set up a mock BPF loader v2 program.
-        let program_account = mock_bpf_loader_v2_program(&root_bank);
-        root_bank.store_account_and_update_capitalization(&program_id, &program_account);
-        assert_eq!(
-            &root_bank.get_account(&program_id).unwrap(),
-            &program_account
-        );
-
-        // Set up the CPI mockup to test CPI'ing to the migrated program.
-        let cpi_program_id = Pubkey::new_unique();
-        let cpi_program_name = "mock_cpi_program";
-        root_bank.add_builtin(
-            cpi_program_id,
-            cpi_program_name,
-            ProgramCacheEntry::new_builtin(0, cpi_program_name.len(), cpi_mockup::Entrypoint::vm),
-        );
-
-        // Add the feature to the bank's inactive feature set.
-        // Note this will add the feature ID if it doesn't exist.
-        let mut feature_set = FeatureSet::all_enabled();
-        feature_set.deactivate(&feature_id);
-        root_bank.feature_set = Arc::new(feature_set);
-
-        // Initialize the source buffer account.
-        let _test_context = TestContext::new(&root_bank, &program_id, &source_buffer_address, None);
-
-        // Create the program data account to simulate existing account owned by
-        // the upgradeable loader.
-        let program_data_account =
-            AccountSharedData::new(1_000_000_000, 0, &bpf_loader_upgradeable::ID);
-        root_bank.store_account_and_update_capitalization(
-            &get_program_data_address(&program_id),
-            &program_data_account,
-        );
-
-        // Activate the feature and run the necessary checks.
-        let (bank, bank_forks) = root_bank.wrap_with_bank_forks_for_tests();
-
-        // Advance to the next epoch without activating the feature.
-        let mut first_slot_in_next_epoch = slots_per_epoch + 1;
-        let bank = Bank::new_from_parent_with_bank_forks(
-            &bank_forks,
-            bank,
-            &Pubkey::default(),
-            first_slot_in_next_epoch,
-        );
-
-        // Assert the feature was not activated and the program was not
-        // migrated.
-        assert!(!bank.feature_set.is_active(&feature_id));
-        assert!(bank.get_account(&source_buffer_address).is_some());
-
-        // Store the account to activate the feature.
-        bank.store_account_and_update_capitalization(
-            &feature_id,
-            &feature::create_account(&Feature::default(), 42),
-        );
-
-        // Advance the bank to cross the epoch boundary and activate the
-        // feature.
-        goto_end_of_slot(bank.clone());
-        first_slot_in_next_epoch += slots_per_epoch;
-        let _migration_slot = first_slot_in_next_epoch;
-        let bank = Bank::new_from_parent_with_bank_forks(
-            &bank_forks,
-            bank,
-            &Pubkey::default(),
-            first_slot_in_next_epoch,
-        );
-
-        // Check that the feature was activated.
-        assert!(bank.feature_set.is_active(&feature_id));
-        // The program should still be owned by the bpf loader v2.
-        let program_account = bank.get_account(&program_id).unwrap();
-        assert_eq!(program_account.owner(), &bpf_loader::id());
-        // The program data should have zero data and still have
-        // 1_000_000_000 lamports.
-        let program_data_account = bank
-            .get_account(&get_program_data_address(&program_id))
-            .unwrap();
-        assert_eq!(program_data_account.data().len(), 0);
-        assert_eq!(program_data_account.lamports(), 1_000_000_000);
+            assert_eq!(
+                bank.get_account(&bpf_loader_v2_program_address)
+                    .unwrap()
+                    .owner(),
+                &bpf_loader::id()
+            );
+        } else {
+            assert!(result.is_ok());
+        }
     }
 }

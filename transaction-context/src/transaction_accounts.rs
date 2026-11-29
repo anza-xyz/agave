@@ -2,12 +2,13 @@
 use qualifier_attr::qualifiers;
 use {
     crate::{
-        IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, MAX_ACCOUNT_DATA_LEN,
+        DropOnBailOut, IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION,
+        MAX_ACCOUNT_DATA_LEN,
         vm_addresses::{GUEST_ACCOUNT_PAYLOAD_BASE_ADDRESS, GUEST_REGION_SIZE},
         vm_slice::VmSlice,
     },
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     std::{
         cell::{Cell, UnsafeCell},
@@ -30,12 +31,14 @@ struct AccountSharedFields {
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 struct AccountPrivateFields {
     rent_epoch: u64,
     executable: bool,
     payload: Arc<Vec<u8>>,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl AccountPrivateFields {
     fn payload_len(&self) -> usize {
         self.payload.len()
@@ -43,11 +46,13 @@ impl AccountPrivateFields {
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionAccountView<'a> {
     abi_account: &'a AccountSharedFields,
     private_fields: &'a AccountPrivateFields,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl ReadableAccount for TransactionAccountView<'_> {
     fn lamports(&self) -> u64 {
         self.abi_account.lamports
@@ -70,6 +75,7 @@ impl ReadableAccount for TransactionAccountView<'_> {
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl PartialEq<AccountSharedData> for TransactionAccountView<'_> {
     fn eq(&self, other: &AccountSharedData) -> bool {
         other.lamports() == self.lamports()
@@ -81,22 +87,32 @@ impl PartialEq<AccountSharedData> for TransactionAccountView<'_> {
 }
 
 #[derive(Debug)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionAccountViewMut<'a> {
     abi_account: &'a mut AccountSharedFields,
     private_fields: &'a mut AccountPrivateFields,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl TransactionAccountViewMut<'_> {
     fn data_mut(&mut self) -> &mut Vec<u8> {
         Arc::make_mut(&mut self.private_fields.payload)
     }
 
+    pub(crate) fn raw_mut_data_slice(&mut self) -> *mut [u8] {
+        &raw mut self.data_mut()[..]
+    }
+
     pub(crate) fn resize(&mut self, new_len: usize, value: u8) {
-        self.data_mut().resize(new_len, value);
-        // SAFETY: We are synchronizing the lengths.
-        unsafe {
-            self.abi_account.payload.set_len(new_len as u64);
+        match self.private_fields.payload.get(..new_len) {
+            // If the buffer is shared and doesn't grow, copy only the retained
+            // prefix instead of cloning the whole buffer and truncating it.
+            Some(prefix) if self.is_shared() => {
+                self.private_fields.payload = Arc::new(prefix.to_vec());
+            }
+            _ => self.data_mut().resize(new_len, value),
         }
+        self.abi_account.payload.set_len(new_len as u64);
     }
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
@@ -106,10 +122,7 @@ impl TransactionAccountViewMut<'_> {
             // If the buffer is shared, the cheapest thing to do is to clone the
             // incoming slice and replace the buffer.
             self.private_fields.payload = Arc::new(new_data.to_vec());
-            // SAFETY: We are synchronizing the lengths.
-            unsafe {
-                self.abi_account.payload.set_len(new_data.len() as u64);
-            }
+            self.abi_account.payload.set_len(new_data.len() as u64);
             return;
         };
 
@@ -135,8 +148,6 @@ impl TransactionAccountViewMut<'_> {
         // We just reserved enough capacity. We set data::len to 0 to avoid
         // possible UB on panic (dropping uninitialized elements), do the copy,
         // finally set the new length once everything is initialized.
-        #[allow(clippy::uninit_vec)]
-        // this is a false positive, the lint doesn't currently special case set_len(0)
         unsafe {
             data.set_len(0);
             ptr::copy_nonoverlapping(new_data.as_ptr(), data.as_mut_ptr(), new_len);
@@ -147,12 +158,9 @@ impl TransactionAccountViewMut<'_> {
 
     pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
         self.data_mut().extend_from_slice(data);
-        // SAFETY: We are synchronizing the lengths.
-        unsafe {
-            self.abi_account
-                .payload
-                .set_len(self.private_fields.payload_len() as u64);
-        }
+        self.abi_account
+            .payload
+            .set_len(self.private_fields.payload_len() as u64);
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
@@ -166,12 +174,35 @@ impl TransactionAccountViewMut<'_> {
         }
     }
 
+    /// Encodes `state` over the start of the data, copying only the tail of a shared buffer.
+    #[cfg(feature = "wincode")]
+    pub(crate) fn set_state<T>(&mut self, state: &T) -> Result<(), InstructionError>
+    where
+        T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>,
+    {
+        let Some(data) = Arc::get_mut(&mut self.private_fields.payload) else {
+            let old_data = &self.private_fields.payload;
+            let mut data = Vec::with_capacity(old_data.len());
+            wincode::config::serialize_into(&mut data, state, solana_account::WINCODE_CONFIG)
+                .map_err(|_| InstructionError::GenericError)?;
+            let tail = old_data
+                .get(data.len()..)
+                .ok_or(InstructionError::AccountDataTooSmall)?;
+            data.extend_from_slice(tail);
+            self.private_fields.payload = Arc::new(data);
+            return Ok(());
+        };
+        wincode::config::serialize_into(data.as_mut_slice(), state, solana_account::WINCODE_CONFIG)
+            .map_err(|_| InstructionError::GenericError)
+    }
+
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn is_shared(&self) -> bool {
         Arc::strong_count(&self.private_fields.payload) > 1
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl ReadableAccount for TransactionAccountViewMut<'_> {
     fn lamports(&self) -> u64 {
         self.abi_account.lamports
@@ -194,6 +225,7 @@ impl ReadableAccount for TransactionAccountViewMut<'_> {
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl WritableAccount for TransactionAccountViewMut<'_> {
     fn set_lamports(&mut self, lamports: u64) {
         self.abi_account.lamports = lamports;
@@ -218,36 +250,32 @@ impl WritableAccount for TransactionAccountViewMut<'_> {
     fn set_rent_epoch(&mut self, epoch: u64) {
         self.private_fields.rent_epoch = epoch;
     }
-
-    fn create(
-        _lamports: u64,
-        _data: Vec<u8>,
-        _owner: Pubkey,
-        _executable: bool,
-        _rent_epoch: u64,
-    ) -> Self {
-        panic!("It is not possible to create a TransactionAccountMutView");
-    }
 }
 
 /// An account key and the matching account
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub type KeyedAccountSharedData = (Pubkey, AccountSharedData);
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub(crate) type DeconstructedTransactionAccounts =
     (Vec<KeyedAccountSharedData>, Box<[Cell<bool>]>, Cell<i64>);
 
 #[derive(Debug)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionAccounts {
-    shared_account_fields: UnsafeCell<Box<[AccountSharedFields]>>,
-    private_account_fields: UnsafeCell<Box<[AccountPrivateFields]>>,
+    shared_account_fields: Box<[UnsafeCell<AccountSharedFields>]>,
+    private_account_fields: Box<[UnsafeCell<AccountPrivateFields>]>,
     borrow_counters: Box<[BorrowCounter]>,
     touched_flags: Box<[Cell<bool>]>,
     resize_delta: Cell<i64>,
-    lamports_delta: Cell<i128>,
+    _drop_on_bail_out: DropOnBailOut,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl TransactionAccounts {
-    #[cfg(not(target_os = "solana"))]
-    pub(crate) fn new(accounts: Vec<KeyedAccountSharedData>) -> TransactionAccounts {
+    pub(crate) fn new_with_feature_flags(
+        accounts: Vec<KeyedAccountSharedData>,
+        drop_on_bail_out: DropOnBailOut,
+    ) -> TransactionAccounts {
         let touched_flags = vec![Cell::new(false); accounts.len()].into_boxed_slice();
         let borrow_counters = vec![BorrowCounter::default(); accounts.len()].into_boxed_slice();
         let (shared_accounts, private_fields) = accounts
@@ -255,7 +283,7 @@ impl TransactionAccounts {
             .enumerate()
             .map(|(idx, item)| {
                 (
-                    AccountSharedFields {
+                    UnsafeCell::new(AccountSharedFields {
                         key: item.0,
                         owner: *item.1.owner(),
                         lamports: item.1.lamports(),
@@ -264,45 +292,38 @@ impl TransactionAccounts {
                                 .saturating_add(GUEST_REGION_SIZE.saturating_mul(idx as u64)),
                             item.1.data().len() as u64,
                         ),
-                    },
-                    AccountPrivateFields {
+                    }),
+                    UnsafeCell::new(AccountPrivateFields {
                         rent_epoch: item.1.rent_epoch(),
                         executable: item.1.executable(),
                         payload: item.1.data_clone(),
-                    },
+                    }),
                 )
             })
-            .collect::<(Vec<AccountSharedFields>, Vec<AccountPrivateFields>)>();
+            .collect::<(
+                Vec<UnsafeCell<AccountSharedFields>>,
+                Vec<UnsafeCell<AccountPrivateFields>>,
+            )>();
 
         TransactionAccounts {
-            shared_account_fields: UnsafeCell::new(shared_accounts.into_boxed_slice()),
-            private_account_fields: UnsafeCell::new(private_fields.into_boxed_slice()),
+            shared_account_fields: shared_accounts.into_boxed_slice(),
+            private_account_fields: private_fields.into_boxed_slice(),
             borrow_counters,
             touched_flags,
             resize_delta: Cell::new(0),
-            lamports_delta: Cell::new(0),
+            _drop_on_bail_out: drop_on_bail_out,
         }
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn new(accounts: Vec<KeyedAccountSharedData>) -> TransactionAccounts {
+        TransactionAccounts::new_with_feature_flags(accounts, DropOnBailOut::Disabled)
     }
 
     pub(crate) fn len(&self) -> usize {
-        // RUST UPGRADE NOTE
-        //
-        // Rust 1.87.0 reports a `needless_borrow` warning
-        // Rust 1.88.0 reports a `dangerous_implicit_autorefs` warning if the
-        // recommendation given from Rust 1.87.0 is applied
-        //
-        // In order to facilitate upgrading to Rust >= 1.88.0, use the 1.88.0
-        // suggestion and ignore the warning given by 1.87.0. This comment and
-        // the `#[allow(clippy::needless_borrow)]` will be removed after the
-        // Rust version has advanced
-        #[allow(clippy::needless_borrow)]
-        // SAFETY: The borrow is local to this function and is only reading length.
-        unsafe {
-            (&(*self.shared_account_fields.get())).len()
-        }
+        self.shared_account_fields.len()
     }
 
-    #[cfg(not(target_os = "solana"))]
     pub fn touch(&self, index: IndexOfAccount) -> Result<(), InstructionError> {
         self.touched_flags
             .get(index as usize)
@@ -353,22 +374,23 @@ impl TransactionAccounts {
             .ok_or(InstructionError::MissingAccount)?;
         borrow_counter.try_borrow_mut()?;
 
-        // See previous RUST UPGRADE NOTE in this file
-        #[allow(clippy::needless_borrow)]
         // SAFETY: The borrow counter guarantees this is the only mutable borrow of this account.
         // The unwrap is safe because accounts.len() == borrow_counters.len(), so the missing
         // account error should have been returned above.
         let svm_account = unsafe {
-            (&mut (*self.shared_account_fields.get()))
-                .get_mut(index as usize)
+            &mut *self
+                .shared_account_fields
+                .get(index as usize)
                 .unwrap()
+                .get()
         };
-        // See previous RUST UPGRADE NOTE in this file
-        #[allow(clippy::needless_borrow)]
+
         let private_fields = unsafe {
-            (&mut (*self.private_account_fields.get()))
-                .get_mut(index as usize)
+            &mut *self
+                .private_account_fields
+                .get(index as usize)
                 .unwrap()
+                .get()
         };
 
         let account = TransactionAccountViewMut {
@@ -389,22 +411,23 @@ impl TransactionAccounts {
             .ok_or(InstructionError::MissingAccount)?;
         borrow_counter.try_borrow()?;
 
-        // See previous RUST UPGRADE NOTE in this file
-        #[allow(clippy::needless_borrow)]
         // SAFETY: The borrow counter guarantees there are no mutable borrow of this account.
         // The unwrap is safe because accounts.len() == borrow_counters.len(), so the missing
         // account error should have been returned above.
         let svm_account = unsafe {
-            (&(*self.shared_account_fields.get()))
+            &*self
+                .shared_account_fields
                 .get(index as usize)
                 .unwrap()
+                .get()
         };
-        // See previous RUST UPGRADE NOTE in this file
-        #[allow(clippy::needless_borrow)]
+
         let private_fields = unsafe {
-            (&(*self.private_account_fields.get()))
+            &*self
+                .private_account_fields
                 .get(index as usize)
                 .unwrap()
+                .get()
         };
 
         let account = TransactionAccountView {
@@ -418,31 +441,20 @@ impl TransactionAccounts {
         })
     }
 
-    pub(crate) fn add_lamports_delta(&self, balance: i128) -> Result<(), InstructionError> {
-        let delta = self.lamports_delta.get();
-        self.lamports_delta.set(
-            delta
-                .checked_add(balance)
-                .ok_or(InstructionError::ArithmeticOverflow)?,
-        );
-        Ok(())
-    }
-
-    pub(crate) fn get_lamports_delta(&self) -> i128 {
-        self.lamports_delta.get()
-    }
-
     fn deconstruct_into_keyed_account_shared_data(&mut self) -> Vec<KeyedAccountSharedData> {
-        self.shared_account_fields
-            .get_mut()
+        let shared_account_fields = std::mem::take(&mut self.shared_account_fields);
+        let private_account_fields = std::mem::take(&mut self.private_account_fields);
+        shared_account_fields
             .into_iter()
-            .zip(&mut *self.private_account_fields.get_mut())
-            .map(|(shared_fields, private_fields)| {
+            .zip(private_account_fields)
+            .map(|(shared_fields_cell, private_fields_cell)| {
+                let shared_fields = shared_fields_cell.into_inner();
+                let private_fields = private_fields_cell.into_inner();
                 (
                     shared_fields.key,
                     AccountSharedData::create_from_existing_shared_data(
                         shared_fields.lamports,
-                        private_fields.payload.clone(),
+                        private_fields.payload,
                         shared_fields.owner,
                         private_fields.executable,
                         private_fields.rent_epoch,
@@ -453,14 +465,17 @@ impl TransactionAccounts {
     }
 
     pub(crate) fn deconstruct_into_account_shared_data(&mut self) -> Vec<AccountSharedData> {
-        self.shared_account_fields
-            .get_mut()
+        let shared_account_fields = std::mem::take(&mut self.shared_account_fields);
+        let private_account_fields = std::mem::take(&mut self.private_account_fields);
+        shared_account_fields
             .into_iter()
-            .zip(&mut *self.private_account_fields.get_mut())
-            .map(|(shared_fields, private_fields)| {
+            .zip(private_account_fields)
+            .map(|(shared_fields_cell, private_fields_cell)| {
+                let shared_fields = shared_fields_cell.into_inner();
+                let private_fields = private_fields_cell.into_inner();
                 AccountSharedData::create_from_existing_shared_data(
                     shared_fields.lamports,
-                    private_fields.payload.clone(),
+                    private_fields.payload,
                     shared_fields.owner,
                     private_fields.executable,
                     private_fields.rent_epoch,
@@ -479,31 +494,31 @@ impl TransactionAccounts {
     }
 
     pub(crate) fn account_key(&self, index: IndexOfAccount) -> Option<&Pubkey> {
-        // See previous RUST UPGRADE NOTE in this file
-        #[allow(clippy::needless_borrow)]
         // SAFETY: We never modify an account key, so returning a reference to it is safe.
         unsafe {
-            (&(*self.shared_account_fields.get()))
+            self.shared_account_fields
                 .get(index as usize)
-                .map(|acc| &acc.key)
+                .map(|acc| &(*acc.get()).key)
         }
     }
 
     pub(crate) fn account_keys_iter(&self) -> impl Iterator<Item = &Pubkey> {
         // SAFETY: We never modify account keys, so returning an immutable reference to them is safe.
         unsafe {
-            (*self.shared_account_fields.get())
+            self.shared_account_fields
                 .iter()
-                .map(|item| &item.key)
+                .map(|item| &(*item.get()).key)
         }
     }
 }
 
 #[derive(Default, Debug, Clone)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 struct BorrowCounter {
     counter: Cell<i8>,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl BorrowCounter {
     #[inline]
     fn is_writing(&self) -> bool {
@@ -551,17 +566,20 @@ impl BorrowCounter {
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct AccountRef<'a> {
     account: TransactionAccountView<'a>,
     borrow_counter: &'a BorrowCounter,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl Drop for AccountRef<'_> {
     fn drop(&mut self) {
         self.borrow_counter.release_borrow();
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl<'a> Deref for AccountRef<'a> {
     type Target = TransactionAccountView<'a>;
     fn deref(&self) -> &Self::Target {
@@ -570,24 +588,24 @@ impl<'a> Deref for AccountRef<'a> {
 }
 
 #[derive(Debug)]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct AccountRefMut<'a> {
     account: TransactionAccountViewMut<'a>,
     borrow_counter: &'a BorrowCounter,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl Drop for AccountRefMut<'_> {
     fn drop(&mut self) {
-        // SAFETY: We are synchronizing the lengths.
-        unsafe {
-            self.account
-                .abi_account
-                .payload
-                .set_len(self.account.private_fields.payload_len() as u64);
-        }
+        self.account
+            .abi_account
+            .payload
+            .set_len(self.account.private_fields.payload_len() as u64);
         self.borrow_counter.release_borrow_mut();
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl<'a> Deref for AccountRefMut<'a> {
     type Target = TransactionAccountViewMut<'a>;
     fn deref(&self) -> &Self::Target {
@@ -595,29 +613,64 @@ impl<'a> Deref for AccountRefMut<'a> {
     }
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl DerefMut for AccountRefMut<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.account
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "sbf"), not(target_arch = "bpf")))]
 mod tests {
     use {
-        crate::transaction_accounts::TransactionAccounts, solana_account::AccountSharedData,
-        solana_instruction::error::InstructionError, solana_pubkey::Pubkey,
+        crate::transaction_accounts::TransactionAccounts,
+        solana_account::{AccountSharedData, ReadableAccount},
+        solana_instruction_error::InstructionError,
+        solana_pubkey::Pubkey,
+        std::sync::Arc,
+        test_case::test_case,
     };
+
+    #[test_case(true, 4; "shrink_shared")]
+    #[test_case(false, 4; "shrink_unshared")]
+    #[test_case(true, 0; "shrink_shared_to_empty")]
+    #[test_case(true, 200; "grow_shared")]
+    #[test_case(false, 200; "grow_unshared")]
+    #[test_case(true, 100; "same_length_shared")]
+    #[test_case(false, 100; "same_length_unshared")]
+    fn test_resize(shared: bool, new_len: usize) {
+        let data = (0..100).collect::<Vec<u8>>();
+        let account = AccountSharedData::new_with_data(1, data.clone(), &Pubkey::new_unique());
+        let original = shared.then(|| account.data_clone());
+        let tx_accounts = TransactionAccounts::new(vec![(Pubkey::new_unique(), account)]);
+        let mut expected = data.clone();
+        expected.resize(new_len, 0);
+
+        let mut acc = tx_accounts.try_borrow_mut(0).unwrap();
+        assert_eq!(acc.is_shared(), shared);
+        acc.resize(new_len, 0);
+        assert_eq!(acc.data(), expected);
+        assert_eq!(acc.account.abi_account.payload.len(), new_len as u64);
+        assert!(!acc.is_shared());
+        if let Some(original) = original {
+            assert!(!Arc::ptr_eq(&original, &acc.account.private_fields.payload));
+            if new_len <= data.len() {
+                assert_eq!(acc.account.private_fields.payload.capacity(), new_len);
+            }
+            assert_eq!(*original, data);
+        }
+    }
 
     #[test]
     fn test_missing_account() {
         let accounts = vec![
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
         ];
 
@@ -635,11 +688,11 @@ mod tests {
         let accounts = vec![
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
         ];
 
@@ -712,11 +765,11 @@ mod tests {
         let accounts = vec![
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(2, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::new_unique()),
             ),
         ];
 

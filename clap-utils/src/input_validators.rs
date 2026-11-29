@@ -1,14 +1,13 @@
 use {
     crate::{
         input_parsers::parse_cpu_ranges,
-        keypair::{parse_signer_source, SignerSourceKind, ASK_KEYWORD},
+        keypair::{ASK_KEYWORD, SignerSourceKind, parse_signer_source},
     },
     chrono::DateTime,
-    solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clock::{Epoch, Slot},
     solana_hash::Hash,
     solana_keypair::read_keypair_file,
-    solana_pubkey::{Pubkey, MAX_SEED_LEN},
+    solana_pubkey::{MAX_SEED_LEN, Pubkey},
     solana_signature::Signature,
     std::{fmt::Display, ops::RangeBounds, str::FromStr},
 };
@@ -91,16 +90,6 @@ where
         return Ok(());
     }
     read_keypair_file(string.as_ref())
-        .map(|_| ())
-        .map_err(|err| format!("{err}"))
-}
-
-// Return an error if a BLS keypair file cannot be parsed.
-pub fn is_bls_keypair<T>(string: T) -> Result<(), String>
-where
-    T: AsRef<str> + Display,
-{
-    BLSKeypair::read_json_file(string.as_ref())
         .map(|_| ())
         .map_err(|err| format!("{err}"))
 }
@@ -220,16 +209,7 @@ where
     }
 }
 
-pub fn normalize_to_url_if_moniker<T: AsRef<str>>(url_or_moniker: T) -> String {
-    match url_or_moniker.as_ref() {
-        "m" | "mainnet-beta" => "https://api.mainnet-beta.solana.com",
-        "t" | "testnet" => "https://api.testnet.solana.com",
-        "d" | "devnet" => "https://api.devnet.solana.com",
-        "l" | "localhost" => "http://localhost:8899",
-        url => url,
-    }
-    .to_string()
-}
+pub use solana_cli_config::normalize_to_url_if_moniker;
 
 pub fn is_epoch<T>(epoch: T) -> Result<(), String>
 where
@@ -280,6 +260,27 @@ where
             if v > 100 {
                 Err(format!(
                     "Percentage must be in range of 0 to 100, provided: {v}"
+                ))
+            } else {
+                Ok(())
+            }
+        })
+}
+
+pub fn is_valid_basis_points<T>(basis_points: T) -> Result<(), String>
+where
+    T: AsRef<str> + Display,
+{
+    basis_points
+        .as_ref()
+        .parse::<u16>()
+        .map_err(|e| {
+            format!("Unable to parse input basis points, provided: {basis_points}, err: {e}")
+        })
+        .and_then(|v| {
+            if v > 10000 {
+                Err(format!(
+                    "Basis points must be in range of 0 to 10000, provided: {v}"
                 ))
             } else {
                 Ok(())
@@ -462,16 +463,22 @@ where
 
 pub fn is_non_zero(value: impl AsRef<str>) -> Result<(), String> {
     let value = value.as_ref();
-    if value.eq("0") {
-        Err(String::from("cannot be zero"))
-    } else {
-        Ok(())
+
+    // Try parsing as f64 to catch "0.00" or "0e2"
+    if let Ok(float_val) = value.parse::<f64>() {
+        if float_val == 0.0 {
+            return Err(String::from("cannot be zero"));
+        }
+        return Ok(());
     }
+
+    // Other validators should catch parse errors.
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use {super::*, tempfile::NamedTempFile};
+    use super::*;
 
     #[test]
     fn test_is_derivation() {
@@ -487,19 +494,14 @@ mod tests {
     }
 
     #[test]
-    fn test_is_bls_keypair() {
-        // Non-existent file should error
-        assert!(is_bls_keypair("nonexistent_file.json").is_err());
-
-        // Invalid content should error
-        let invalid_file = NamedTempFile::new().unwrap();
-        std::fs::write(invalid_file.path(), "invalid content").unwrap();
-        assert!(is_bls_keypair(invalid_file.path().to_str().unwrap()).is_err());
-
-        // Valid BLS keypair file should succeed
-        let bls_keypair = BLSKeypair::new();
-        let valid_file = NamedTempFile::new().unwrap();
-        bls_keypair.write_json_file(valid_file.path()).unwrap();
-        assert!(is_bls_keypair(valid_file.path().to_str().unwrap()).is_ok());
+    fn test_is_valid_basis_points() {
+        assert!(is_valid_basis_points("0").is_ok());
+        assert!(is_valid_basis_points("100").is_ok());
+        assert!(is_valid_basis_points("5000").is_ok());
+        assert!(is_valid_basis_points("10000").is_ok());
+        assert!(is_valid_basis_points("10001").is_err());
+        assert!(is_valid_basis_points("65536").is_err());
+        assert!(is_valid_basis_points("-1").is_err());
+        assert!(is_valid_basis_points("abc").is_err());
     }
 }

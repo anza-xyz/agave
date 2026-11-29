@@ -1,18 +1,20 @@
 use {
     crate::{
-        cluster::{Cluster, ClusterValidatorInfo, QuicTpuClient, ValidatorInfo},
+        cluster::{Cluster, ClusterValidatorInfo, ValidatorInfo},
         cluster_tests,
-        integration_tests::{ValidatorKeys, DEFAULT_NODE_STAKE},
+        integration_tests::ValidatorKeys,
         validator_configs::*,
     },
-    agave_feature_set::FeatureSet,
-    agave_snapshots::{paths::BANK_SNAPSHOTS_DIR, snapshot_config::SnapshotConfig},
+    agave_feature_set::{FeatureSet, bls_pubkey_management_in_vote_account},
+    agave_snapshots::paths::BANK_SNAPSHOTS_DIR,
+    agave_votor::vote_history_storage::FileVoteHistoryStorage,
     itertools::izip,
     log::*,
-    solana_account::{Account, AccountSharedData, ReadableAccount},
-    solana_accounts_db::utils::create_accounts_run_and_snapshot_dirs,
-    solana_client::connection_cache::ConnectionCache,
-    solana_clock::{Slot, DEFAULT_DEV_SLOTS_PER_EPOCH, DEFAULT_TICKS_PER_SLOT},
+    solana_account::{
+        Account, AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _,
+    },
+    solana_accounts_db::utils::create_accounts_run_dir,
+    solana_clock::{DEFAULT_DEV_SLOTS_PER_EPOCH, DEFAULT_TICKS_PER_SLOT, Slot},
     solana_cluster_type::ClusterType,
     solana_commitment_config::CommitmentConfig,
     solana_core::{
@@ -20,6 +22,7 @@ use {
         validator::{Validator, ValidatorConfig, ValidatorStartProgress, ValidatorTpuConfig},
     },
     solana_epoch_schedule::EpochSchedule,
+    solana_fee_structure::FeeStructure,
     solana_genesis_config::GenesisConfig,
     solana_gossip::{
         contact_info::{ContactInfo, Protocol},
@@ -27,40 +30,47 @@ use {
         node::Node,
     },
     solana_keypair::Keypair,
-    solana_ledger::{create_new_tmp_ledger_with_size, shred::Shred},
+    solana_ledger::{
+        create_new_tmp_ledger,
+        shred::{Shred, filter::TurbineMode},
+    },
     solana_message::Message,
     solana_native_token::LAMPORTS_PER_SOL,
-    solana_net_utils::{sockets::bind_to_localhost_unique, SocketAddrSpace},
+    solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
     solana_poh_config::PohConfig,
     solana_program_binaries::core_bpf_programs,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_rpc_client::rpc_client::RpcClient,
-    solana_runtime::genesis_utils::{
-        create_genesis_config_with_vote_accounts_and_cluster_type, GenesisConfigInfo,
-        ValidatorVoteKeypairs,
+    solana_runtime::{
+        bank_forks::BankForks,
+        genesis_utils::{
+            GenesisConfigInfo, ValidatorVoteKeypairs,
+            create_genesis_config_with_vote_accounts_and_cluster_type,
+        },
     },
-    solana_signer::{signers::Signers, Signer},
+    solana_shred_version::compute_shred_version,
+    solana_signer::Signer,
     solana_stake_interface::{
         instruction as stake_instruction,
         state::{Authorized, Lockup, StakeStateV2},
     },
-    solana_streamer::streamer::StakedNodes,
     solana_system_transaction as system_transaction,
-    solana_tpu_client::tpu_client::{
-        TpuClient, TpuClientConfig, DEFAULT_TPU_CONNECTION_POOL_SIZE, DEFAULT_VOTE_USE_QUIC,
-    },
+    solana_tpu_client::tpu_client::DEFAULT_VOTE_USE_QUIC,
     solana_transaction::Transaction,
     solana_transaction_error::TransportError,
     solana_vote_program::{
         vote_instruction,
-        vote_state::{self, VoteInit, VoteStateV4},
+        vote_state::{
+            self, VoteAuthorize, VoteInit, VoteStateV4, VoterWithBLSArgs,
+            create_bls_pubkey_and_proof_of_possession,
+        },
     },
     std::{
         collections::HashMap,
         io::{Error, Result},
         iter,
-        net::{IpAddr, Ipv4Addr, SocketAddr},
+        net::{SocketAddr, UdpSocket},
         path::{Path, PathBuf},
         sync::{Arc, RwLock},
         time::Duration,
@@ -75,6 +85,9 @@ pub struct ClusterConfig {
     pub validator_configs: Vec<ValidatorConfig>,
     /// Number of nodes that are unstaked and not voting (a.k.a listening)
     pub num_listeners: u64,
+    /// Optional turbine mode shared by all listener nodes. When unset, listeners inherit the
+    /// bootstrap validator's turbine mode.
+    pub listener_turbine_mode: Option<TurbineMode>,
     /// List of tuples (pubkeys, in_genesis) of each node if specified. If
     /// `in_genesis` == true, the validator's vote and stake accounts
     //  will be inserted into the genesis block instead of warming up through
@@ -92,7 +105,6 @@ pub struct ClusterConfig {
     pub cluster_type: ClusterType,
     pub poh_config: PohConfig,
     pub additional_accounts: Vec<(Pubkey, AccountSharedData)>,
-    pub tpu_connection_pool_size: usize,
     pub vote_use_quic: bool,
 }
 
@@ -119,6 +131,7 @@ impl Default for ClusterConfig {
         ClusterConfig {
             validator_configs: vec![],
             num_listeners: 0,
+            listener_turbine_mode: None,
             validator_keys: None,
             node_stakes: vec![],
             mint_lamports: DEFAULT_MINT_LAMPORTS,
@@ -129,15 +142,9 @@ impl Default for ClusterConfig {
             poh_config: PohConfig::default(),
             skip_warmup_slots: false,
             additional_accounts: vec![],
-            tpu_connection_pool_size: DEFAULT_TPU_CONNECTION_POOL_SIZE,
             vote_use_quic: DEFAULT_VOTE_USE_QUIC,
         }
     }
-}
-
-struct QuicConnectionCacheConfig {
-    client_keypair: Keypair,
-    staked_nodes: Arc<RwLock<StakedNodes>>,
 }
 
 pub struct LocalCluster {
@@ -147,9 +154,6 @@ pub struct LocalCluster {
     pub entry_point_info: ContactInfo,
     pub validators: HashMap<Pubkey, ClusterValidatorInfo>,
     pub genesis_config: GenesisConfig,
-    pub connection_cache: Arc<ConnectionCache>,
-    quic_connection_cache_config: QuicConnectionCacheConfig,
-    tpu_connection_pool_size: usize,
     shred_version: u16,
 }
 
@@ -170,12 +174,11 @@ impl LocalCluster {
         config: &mut ValidatorConfig,
         ledger_path: &Path,
     ) {
-        config.account_paths = vec![
-            create_accounts_run_and_snapshot_dirs(ledger_path.join("accounts"))
-                .unwrap()
-                .0,
-        ];
+        config.account_paths = vec![create_accounts_run_dir(ledger_path.join("accounts")).unwrap()];
         config.tower_storage = Arc::new(FileTowerStorage::new(ledger_path.to_path_buf()));
+        config.accounts_db_config.bank_hash_details_dir = ledger_path.to_path_buf();
+        config.vote_history_storage =
+            Arc::new(FileVoteHistoryStorage::new(ledger_path.to_path_buf()));
 
         let snapshot_config = &mut config.snapshot_config;
         let dummy: PathBuf = DUMMY_SNAPSHOT_CONFIG_PATH_MARKER.into();
@@ -188,38 +191,12 @@ impl LocalCluster {
     }
 
     pub fn new(config: &mut ClusterConfig, socket_addr_space: SocketAddrSpace) -> Self {
+        config.poh_config.hashes_per_tick = None;
+        Self::init(config, socket_addr_space)
+    }
+
+    fn init(config: &mut ClusterConfig, socket_addr_space: SocketAddrSpace) -> Self {
         assert_eq!(config.validator_configs.len(), config.node_stakes.len());
-
-        let quic_connection_cache_config = {
-            let client_keypair = Keypair::new();
-            let stake = DEFAULT_NODE_STAKE;
-
-            for validator_config in config.validator_configs.iter_mut() {
-                let mut overrides = HashMap::new();
-                overrides.insert(client_keypair.pubkey(), stake);
-                validator_config.staked_nodes_overrides = Arc::new(RwLock::new(overrides));
-            }
-
-            let total_stake = config.node_stakes.iter().sum::<u64>();
-            let stakes = HashMap::from([
-                (client_keypair.pubkey(), stake),
-                (Pubkey::new_unique(), total_stake.saturating_sub(stake)),
-            ]);
-            let staked_nodes = Arc::new(RwLock::new(StakedNodes::new(
-                Arc::new(stakes),
-                HashMap::<Pubkey, u64>::default(), // overrides
-            )));
-
-            QuicConnectionCacheConfig {
-                client_keypair,
-                staked_nodes,
-            }
-        };
-
-        let connection_cache = create_connection_cache(
-            &quic_connection_cache_config,
-            config.tpu_connection_pool_size,
-        );
 
         let mut validator_keys = {
             if let Some(ref keys) = config.validator_keys {
@@ -260,12 +237,11 @@ impl LocalCluster {
                         stake
                     );
                     if *in_genesis {
+                        let node_keypair = node_keypair.insecure_clone();
+                        let vote_keypair = vote_keypair.insecure_clone();
+                        let stake_keypair = Keypair::new();
                         Some((
-                            ValidatorVoteKeypairs {
-                                node_keypair: node_keypair.insecure_clone(),
-                                vote_keypair: vote_keypair.insecure_clone(),
-                                stake_keypair: Keypair::new(),
-                            },
+                            ValidatorVoteKeypairs::new(node_keypair, vote_keypair, stake_keypair),
                             stake,
                         ))
                     } else {
@@ -288,6 +264,7 @@ impl LocalCluster {
 
         let feature_set = FeatureSet::all_enabled();
 
+        let stakes_in_genesis_for_funding = stakes_in_genesis.clone();
         let GenesisConfigInfo {
             mut genesis_config,
             mint_keypair,
@@ -297,9 +274,39 @@ impl LocalCluster {
             &keys_in_genesis,
             stakes_in_genesis,
             config.cluster_type,
-            &feature_set,
-            false,
+            feature_set,
         );
+
+        // In-genesis validators only receive the generic validator account funding from the
+        // genesis helpers. Top them up here so they have the same vote-fee budget as validators
+        // added later via `required_validator_funding()`.
+        let mut additional_validator_funding: u64 = 0;
+        for (validator_vote_keypairs, stake) in
+            keys_in_genesis.iter().zip(&stakes_in_genesis_for_funding)
+        {
+            let validator_pubkey = validator_vote_keypairs.node_keypair.pubkey();
+            let required_funding = Self::required_validator_funding(*stake);
+            let validator_account = genesis_config
+                .accounts
+                .get_mut(&validator_pubkey)
+                .expect("validator account must exist in genesis");
+            let funding_delta = required_funding.saturating_sub(validator_account.lamports);
+            validator_account.lamports = validator_account.lamports.saturating_add(funding_delta);
+            additional_validator_funding =
+                additional_validator_funding.saturating_add(funding_delta);
+        }
+        if additional_validator_funding > 0 {
+            let mint_account = genesis_config
+                .accounts
+                .get_mut(&mint_keypair.pubkey())
+                .expect("mint account must exist in genesis");
+            assert!(
+                mint_account.lamports >= additional_validator_funding,
+                "mint requires additional lamports to fund in-genesis validators"
+            );
+            mint_account.lamports -= additional_validator_funding;
+        }
+
         genesis_config.accounts.extend(
             config
                 .additional_accounts
@@ -315,10 +322,7 @@ impl LocalCluster {
         genesis_config.poh_config = config.poh_config.clone();
 
         let mut leader_config = safe_clone_config(&config.validator_configs[0]);
-        let (leader_ledger_path, _blockhash) = create_new_tmp_ledger_with_size!(
-            &genesis_config,
-            leader_config.max_genesis_archive_unpacked_size,
-        );
+        let (leader_ledger_path, _blockhash) = create_new_tmp_ledger!(&genesis_config);
 
         leader_config.rpc_addrs = Some((
             leader_node.info.rpc().unwrap(),
@@ -345,9 +349,6 @@ impl LocalCluster {
                 entry_point_info: leader_node.info.clone(),
                 validators: HashMap::new(),
                 genesis_config,
-                connection_cache,
-                quic_connection_cache_config,
-                tpu_connection_pool_size: config.tpu_connection_pool_size,
                 shred_version: leader_node.info.shred_version(),
             };
 
@@ -401,13 +402,13 @@ impl LocalCluster {
                 Arc::new(RwLock::new(vec![leader_vote_keypair.clone()])),
                 vec![],
                 &leader_config,
-                true, // should_check_duplicate_instance
                 None, // rpc_to_plugin_manager_receiver
                 Arc::new(RwLock::new(ValidatorStartProgress::default())),
                 socket_addr_space,
                 // to use the same QUIC ports due to SO_REUSEPORT.
                 ValidatorTpuConfig::new_for_tests(),
                 Arc::new(RwLock::new(None)),
+                None,
             )
             .expect("assume successful validator start");
 
@@ -432,9 +433,6 @@ impl LocalCluster {
                 entry_point_info: leader_contact_info.clone(),
                 validators,
                 genesis_config,
-                connection_cache,
-                quic_connection_cache_config,
-                tpu_connection_pool_size: config.tpu_connection_pool_size,
                 shred_version: leader_contact_info.shred_version(),
             };
 
@@ -458,6 +456,10 @@ impl LocalCluster {
 
         let mut listener_config = safe_clone_config(&config.validator_configs[0]);
         listener_config.voting_disabled = true;
+        listener_config.wait_for_supermajority = None;
+        if let Some(turbine_mode) = &config.listener_turbine_mode {
+            listener_config.turbine_mode = turbine_mode.clone();
+        }
         (0..config.num_listeners).for_each(|_| {
             cluster.add_validator_listener(
                 &listener_config,
@@ -470,7 +472,7 @@ impl LocalCluster {
 
         discover_peers(
             None,
-            &vec![cluster.entry_point_info.gossip().unwrap()],
+            &[cluster.entry_point_info.gossip().unwrap()],
             Some(config.node_stakes.len() + config.num_listeners as usize),
             Duration::from_secs(120),
             None,
@@ -502,7 +504,7 @@ impl LocalCluster {
 
     pub fn close_preserve_ledgers(&mut self) {
         self.exit();
-        for (_, node) in self.validators.iter_mut() {
+        for node in self.validators.values_mut() {
             if let Some(v) = node.validator.take() {
                 v.join();
             }
@@ -556,40 +558,39 @@ impl LocalCluster {
         should_setup_accounts: bool,
         socket_addr_space: SocketAddrSpace,
     ) -> Pubkey {
-        let client = self
-            .build_validator_tpu_quic_client(self.entry_point_info.pubkey())
-            .expect("tpu_client");
-
         // Must have enough tokens to fund vote account and set delegate
         let validator_keypair = validator_keys.node_keypair.clone();
         let voting_keypair = validator_keys.vote_keypair.clone();
         let validator_pubkey = validator_keypair.pubkey();
         let validator_node = Node::new_localhost_with_pubkey(&validator_pubkey);
         let contact_info = validator_node.info.clone();
-        let (ledger_path, _blockhash) = create_new_tmp_ledger_with_size!(
-            &self.genesis_config,
-            validator_config.max_genesis_archive_unpacked_size,
-        );
+        let (ledger_path, _blockhash) = create_new_tmp_ledger!(&self.genesis_config);
 
         // Give the validator some lamports to setup vote accounts
         if is_listener {
             // setup as a listener
             info!("listener {validator_pubkey} ",);
         } else if should_setup_accounts {
+            let rpc_client = self.build_entrypoint_rpc_client();
+            let tpu_addr = self.get_current_leader_tpu_socket_addr(&rpc_client);
+            let tpu_sender = cluster_tests::TpuSender::new();
             Self::transfer_with_client(
-                &client,
+                &tpu_sender,
+                tpu_addr,
+                &rpc_client,
                 &self.funding_keypair,
                 &validator_pubkey,
                 Self::required_validator_funding(stake),
             );
-            let validator_balance = client
-                .rpc_client()
+            let validator_balance = rpc_client
                 .get_balance_with_commitment(&validator_pubkey, CommitmentConfig::processed())
                 .expect("received response")
                 .value;
             info!("validator {validator_pubkey} balance {validator_balance}");
             Self::setup_vote_and_stake_accounts(
-                &client,
+                &tpu_sender,
+                tpu_addr,
+                &rpc_client,
                 &voting_keypair,
                 &validator_keypair,
                 stake,
@@ -611,12 +612,12 @@ impl LocalCluster {
             Arc::new(RwLock::new(vec![voting_keypair.clone()])),
             vec![self.entry_point_info.clone()],
             &config,
-            true, // should_check_duplicate_instance
             None, // rpc_to_plugin_manager_receiver
             Arc::new(RwLock::new(ValidatorStartProgress::default())),
             socket_addr_space,
             ValidatorTpuConfig::new_for_tests(),
             Arc::new(RwLock::new(None)),
+            None,
         )
         .expect("assume successful validator start");
 
@@ -676,12 +677,12 @@ impl LocalCluster {
                 Arc::new(RwLock::new(vec![leader_vote_keypair.clone()])),
                 vec![],
                 &leader_config,
-                true, // should_check_duplicate_instance
                 None, // rpc_to_plugin_manager_receiver
                 Arc::new(RwLock::new(ValidatorStartProgress::default())),
                 socket_addr_space,
                 ValidatorTpuConfig::new_for_tests(),
                 Arc::new(RwLock::new(None)),
+                None,
             )
             .unwrap_or_else(|e| panic!("Cluster leader failed to start: {e:?}"));
 
@@ -719,10 +720,7 @@ impl LocalCluster {
 
                 let validator_node = Node::new_localhost_with_pubkey(&validator_keypair.pubkey());
                 let contact_info = validator_node.info.clone();
-                let (ledger_path, _blockhash) = create_new_tmp_ledger_with_size!(
-                    &genesis_config,
-                    validator_config.max_genesis_archive_unpacked_size,
-                );
+                let (ledger_path, _blockhash) = create_new_tmp_ledger!(&genesis_config);
 
                 let mut config = validator_config;
                 config.rpc_addrs = Some((
@@ -739,12 +737,12 @@ impl LocalCluster {
                     Arc::new(RwLock::new(vec![voting_keypair.clone()])),
                     entry_points,
                     &config,
-                    true, // should_check_duplicate_instance
                     None, // rpc_to_plugin_manager_receiver
                     Arc::new(RwLock::new(ValidatorStartProgress::default())),
                     socket_addr_space,
                     ValidatorTpuConfig::new_for_tests(),
                     Arc::new(RwLock::new(None)),
+                    None,
                 )
                 .unwrap_or_else(|e| panic!("Validator {i} failed to start: {e:?}"));
 
@@ -788,11 +786,38 @@ impl LocalCluster {
         self.close_preserve_ledgers();
     }
 
+    /// Build an RPC client pointing to the entrypoint's RPC.
+    fn build_entrypoint_rpc_client(&self) -> RpcClient {
+        let rpc_url = format!("http://{}", self.entry_point_info.rpc().unwrap());
+        RpcClient::new(rpc_url)
+    }
+
+    /// Resolve the current leader's QUIC TPU using `rpc_client`
+    /// address, falling back to the entry point's own QUIC TPU address.
+    fn get_current_leader_tpu_socket_addr(&self, rpc_client: &RpcClient) -> SocketAddr {
+        let leader_pubkey = rpc_client.get_slot_leader().expect("get_slot_leader");
+        rpc_client
+            .get_cluster_nodes()
+            .expect("get_cluster_nodes")
+            .into_iter()
+            .find(|n| n.pubkey == leader_pubkey.to_string())
+            .and_then(|n| n.tpu_quic)
+            .or_else(|| self.entry_point_info.tpu(Protocol::QUIC))
+            .expect("leader has no QUIC TPU address")
+    }
+
     pub fn transfer(&self, source_keypair: &Keypair, dest_pubkey: &Pubkey, lamports: u64) {
-        let client = self
-            .build_validator_tpu_quic_client(self.entry_point_info.pubkey())
-            .expect("new tpu quic client");
-        Self::transfer_with_client(&client, source_keypair, dest_pubkey, lamports);
+        let rpc_client = self.build_entrypoint_rpc_client();
+        let tpu_addr = self.get_current_leader_tpu_socket_addr(&rpc_client);
+        let tpu_sender = cluster_tests::TpuSender::new();
+        Self::transfer_with_client(
+            &tpu_sender,
+            tpu_addr,
+            &rpc_client,
+            source_keypair,
+            dest_pubkey,
+            lamports,
+        );
     }
 
     fn discover_nodes(
@@ -826,12 +851,7 @@ impl LocalCluster {
     ) {
         let alive_node_contact_infos = self.discover_nodes(socket_addr_space, test_name);
         info!("{test_name} looking minimum root {min_root} on all nodes");
-        cluster_tests::check_min_slot_is_rooted(
-            min_root,
-            &alive_node_contact_infos,
-            &self.connection_cache,
-            test_name,
-        );
+        cluster_tests::check_min_slot_is_rooted(min_root, &alive_node_contact_infos, test_name);
         info!("{test_name} done waiting for roots");
     }
 
@@ -843,13 +863,59 @@ impl LocalCluster {
     ) {
         let alive_node_contact_infos = self.discover_nodes(socket_addr_space, test_name);
         info!("{test_name} looking for new roots on all nodes");
-        cluster_tests::check_for_new_roots(
-            num_new_roots,
+        cluster_tests::check_for_new_roots(num_new_roots, &alive_node_contact_infos, test_name);
+        info!("{test_name} done waiting for roots");
+    }
+
+    pub fn check_for_new_processed(
+        &self,
+        num_new_processed: usize,
+        test_name: &str,
+        socket_addr_space: SocketAddrSpace,
+    ) {
+        let alive_node_contact_infos = self.discover_nodes(socket_addr_space, test_name);
+        info!("{test_name} looking for new processed slots on all nodes");
+        cluster_tests::check_for_new_processed(
+            num_new_processed,
             &alive_node_contact_infos,
-            &self.connection_cache,
             test_name,
         );
-        info!("{test_name} done waiting for roots");
+        info!("{test_name} done waiting for processed slots");
+    }
+
+    pub fn check_for_new_notarized_votes(
+        &self,
+        num_new_notarized_votes: usize,
+        test_name: &str,
+        socket_addr_space: SocketAddrSpace,
+        vote_listener_socket: UdpSocket,
+        listener_keypair: Keypair,
+    ) {
+        let alive_node_contact_infos = self.discover_nodes(socket_addr_space, test_name);
+        let bank_forks = self.bank_forks();
+        info!("{test_name} looking for new notarized votes on all nodes");
+        cluster_tests::check_for_new_notarized_votes(
+            compute_shred_version(&self.genesis_config.hash(), None),
+            num_new_notarized_votes,
+            &alive_node_contact_infos,
+            test_name,
+            vote_listener_socket,
+            listener_keypair,
+            bank_forks,
+        );
+        info!("{test_name} done waiting for notarized votes");
+    }
+
+    pub fn bank_forks(&self) -> Arc<RwLock<BankForks>> {
+        self.validators
+            .values()
+            .find_map(|validator_info| {
+                validator_info
+                    .validator
+                    .as_ref()
+                    .map(|validator| Arc::clone(&validator.bank_forks))
+            })
+            .expect("cluster must contain a running validator")
     }
 
     pub fn check_no_new_roots(
@@ -874,37 +940,38 @@ impl LocalCluster {
         .unwrap();
         info!("{} discovered {} nodes", test_name, cluster_nodes.len());
         info!("{test_name} making sure no new roots on any nodes");
-        cluster_tests::check_no_new_roots(
-            num_slots_to_wait,
-            &alive_node_contact_infos,
-            &self.connection_cache,
-            test_name,
-        );
+        cluster_tests::check_no_new_roots(num_slots_to_wait, &alive_node_contact_infos, test_name);
         info!("{test_name} done waiting for roots");
     }
 
     /// Poll RPC to see if transaction was processed. Return an error if unable
-    /// determine if the transaction was processed before its blockhash expires.
-    /// Return Ok(Some(())) if the transaction was processed, Ok(None) if the
-    /// transaction was not processed.
-    pub fn poll_for_processed_transaction(
-        client: &QuicTpuClient,
+    /// to determine if the transaction was processed before its blockhash
+    /// expires or if the transaction execution result was an error. Return
+    /// Ok(Some(())) if the transaction was processed successfully. Return
+    /// Ok(None) if the transaction was not processed.
+    pub fn poll_for_successfully_processed_transaction(
+        rpc_client: &RpcClient,
         transaction: &Transaction,
     ) -> std::result::Result<Option<()>, TransportError> {
         loop {
             // Some local cluster tests create conditions where confirmation
             // is unable to be reached. So rather than checking for confirmation,
             // check for the transaction being processed.
-            let status = client.rpc_client().get_signature_status_with_commitment(
+            let status = rpc_client.get_signature_status_with_commitment(
                 &transaction.signatures[0],
                 CommitmentConfig::processed(),
             )?;
 
-            if status.is_some() {
-                return Ok(Some(()));
+            if let Some(tx_result) = status {
+                match tx_result {
+                    Ok(_) => return Ok(Some(())),
+                    Err(e) => {
+                        return Err(TransportError::TransactionError(e));
+                    }
+                }
             }
 
-            if !client.rpc_client().is_blockhash_valid(
+            if !rpc_client.is_blockhash_valid(
                 &transaction.message.recent_blockhash,
                 CommitmentConfig::processed(),
             )? {
@@ -915,46 +982,16 @@ impl LocalCluster {
         }
     }
 
-    /// Attempt to send and confirm tx "attempts" times
-    /// Wait for signature confirmation before returning
-    /// Return the transaction signature
-    pub fn send_transaction_with_retries<T: Signers + ?Sized>(
-        client: &QuicTpuClient,
-        keypairs: &T,
-        transaction: &mut Transaction,
-        attempts: usize,
-    ) -> std::result::Result<(), TransportError> {
-        // @gregcusack: send_wire_transaction() and try_send_transaction() both fail in
-        // a specific case when used in LocalCluster. They both invoke the nonblocking
-        // TPUClient and both fail when calling `transfer_with_client()` multiple times.
-        // I do not full understand WHY the nonblocking TPUClient fails in this specific
-        // case. But the method defined below does work although it has only been tested
-        // in LocalCluster integration tests
-        for attempt in 1..=attempts {
-            client.send_transaction_to_upcoming_leaders(transaction)?;
-            if Self::poll_for_processed_transaction(client, transaction)?.is_some() {
-                return Ok(());
-            }
-
-            let (blockhash, _) = client
-                .rpc_client()
-                .get_latest_blockhash_with_commitment(CommitmentConfig::processed())?;
-            transaction.sign(keypairs, blockhash);
-
-            warn!("Sending transaction with retries, attempt {attempt} failed");
-        }
-        Err(std::io::Error::other("failed to confirm transaction").into())
-    }
-
     fn transfer_with_client(
-        client: &QuicTpuClient,
+        tpu_sender: &cluster_tests::TpuSender,
+        tpu_addr: SocketAddr,
+        rpc_client: &RpcClient,
         source_keypair: &Keypair,
         dest_pubkey: &Pubkey,
         lamports: u64,
     ) {
         trace!("getting leader blockhash");
-        let (blockhash, _) = client
-            .rpc_client()
+        let (blockhash, _) = rpc_client
             .get_latest_blockhash_with_commitment(CommitmentConfig::processed())
             .unwrap();
         let mut tx = system_transaction::transfer(source_keypair, dest_pubkey, lamports, blockhash);
@@ -964,13 +1001,28 @@ impl LocalCluster {
             source_keypair.pubkey(),
             *dest_pubkey
         );
-
-        LocalCluster::send_transaction_with_retries(client, &[source_keypair], &mut tx, 10)
+        tpu_sender
+            .send_transaction_with_retries(tpu_addr, rpc_client, &[source_keypair], &mut tx, 10)
             .expect("client transfer should succeed");
     }
 
+    fn is_feature_active(rpc_client: &RpcClient, feature_id: &Pubkey) -> bool {
+        rpc_client
+            .get_account_with_commitment(feature_id, CommitmentConfig::processed())
+            .ok()
+            .and_then(|r| r.value)
+            .and_then(|account| solana_feature_gate_interface::from_account(&account))
+            .is_some_and(|feature| feature.activated_at.is_some())
+    }
+
+    fn is_bls_pubkey_feature_enabled(rpc_client: &RpcClient) -> bool {
+        Self::is_feature_active(rpc_client, &bls_pubkey_management_in_vote_account::id())
+    }
+
     fn setup_vote_and_stake_accounts(
-        client: &QuicTpuClient,
+        tpu_sender: &cluster_tests::TpuSender,
+        tpu_addr: SocketAddr,
+        rpc_client: &RpcClient,
         vote_account: &Keypair,
         from_account: &Arc<Keypair>,
         amount: u64,
@@ -984,14 +1036,13 @@ impl LocalCluster {
         let stake_account_pubkey = stake_account_keypair.pubkey();
 
         // Create the vote account if necessary
-        if client
-            .rpc_client()
+        if rpc_client
             .poll_get_balance_with_commitment(&vote_account_pubkey, CommitmentConfig::processed())
             .unwrap_or(0)
             == 0
         {
-            // 1) Create vote account
-            let instructions = vote_instruction::create_account_with_config(
+            // 1) Create vote account — always use V1 InitializeAccount
+            let mut instructions = vote_instruction::create_account_with_config(
                 &from_account.pubkey(),
                 &vote_account_pubkey,
                 &VoteInit {
@@ -1006,25 +1057,40 @@ impl LocalCluster {
                     ..vote_instruction::CreateVoteAccountConfig::default()
                 },
             );
+
+            // If BLS feature is active, append an authorize instruction to set the BLS key
+            if Self::is_bls_pubkey_feature_enabled(rpc_client) {
+                let (bls_pubkey, bls_proof_of_possession) =
+                    create_bls_pubkey_and_proof_of_possession(&vote_account_pubkey);
+                instructions.push(vote_instruction::authorize(
+                    &vote_account_pubkey,
+                    &vote_account_pubkey,
+                    &vote_account_pubkey,
+                    VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                        bls_pubkey,
+                        bls_proof_of_possession,
+                    }),
+                ));
+            }
             let message = Message::new(&instructions, Some(&from_account.pubkey()));
             let mut transaction = Transaction::new(
                 &[from_account.as_ref(), vote_account],
                 message,
-                client
-                    .rpc_client()
+                rpc_client
                     .get_latest_blockhash_with_commitment(CommitmentConfig::processed())
                     .unwrap()
                     .0,
             );
-            LocalCluster::send_transaction_with_retries(
-                client,
-                &[from_account, vote_account],
-                &mut transaction,
-                10,
-            )
-            .expect("should fund vote");
-            client
-                .rpc_client()
+            tpu_sender
+                .send_transaction_with_retries(
+                    tpu_addr,
+                    rpc_client,
+                    &[from_account, vote_account],
+                    &mut transaction,
+                    10,
+                )
+                .expect("should fund vote");
+            rpc_client
                 .wait_for_balance_with_commitment(
                     &vote_account_pubkey,
                     Some(amount),
@@ -1044,22 +1110,21 @@ impl LocalCluster {
             let mut transaction = Transaction::new(
                 &[from_account.as_ref(), &stake_account_keypair],
                 message,
-                client
-                    .rpc_client()
+                rpc_client
                     .get_latest_blockhash_with_commitment(CommitmentConfig::processed())
                     .unwrap()
                     .0,
             );
-
-            LocalCluster::send_transaction_with_retries(
-                client,
-                &[from_account.as_ref(), &stake_account_keypair],
-                &mut transaction,
-                5,
-            )
-            .expect("should delegate stake");
-            client
-                .rpc_client()
+            tpu_sender
+                .send_transaction_with_retries(
+                    tpu_addr,
+                    rpc_client,
+                    &[from_account.as_ref(), &stake_account_keypair],
+                    &mut transaction,
+                    5,
+                )
+                .expect("should delegate stake");
+            rpc_client
                 .wait_for_balance_with_commitment(
                     &stake_account_pubkey,
                     Some(amount),
@@ -1071,11 +1136,9 @@ impl LocalCluster {
         }
         info!("Checking for vote account registration of {node_pubkey}");
         match (
-            client
-                .rpc_client()
+            rpc_client
                 .get_account_with_commitment(&stake_account_pubkey, CommitmentConfig::processed()),
-            client
-                .rpc_client()
+            rpc_client
                 .get_account_with_commitment(&vote_account_pubkey, CommitmentConfig::processed()),
         ) {
             (Ok(stake_account), Ok(vote_account)) => {
@@ -1083,9 +1146,9 @@ impl LocalCluster {
                     (Some(stake_account), Some(vote_account)) => {
                         match (
                             stake_account
-                                .deserialize_data::<StakeStateV2>()
+                                .state()
                                 .ok()
-                                .and_then(|state| state.stake()),
+                                .and_then(|state: StakeStateV2| state.stake()),
                             VoteStateV4::deserialize(vote_account.data(), &vote_account_pubkey)
                                 .ok(),
                         ) {
@@ -1115,61 +1178,12 @@ impl LocalCluster {
         }
     }
 
-    pub fn create_dummy_load_only_snapshot_config() -> SnapshotConfig {
-        // DUMMY_SNAPSHOT_CONFIG_PATH_MARKER will be replaced with real value as part of cluster
-        // node lifecycle.
-        // There must be some place holder for now...
-        SnapshotConfig {
-            full_snapshot_archives_dir: DUMMY_SNAPSHOT_CONFIG_PATH_MARKER.into(),
-            bank_snapshots_dir: DUMMY_SNAPSHOT_CONFIG_PATH_MARKER.into(),
-            ..SnapshotConfig::new_load_only()
-        }
-    }
-
-    fn build_tpu_client(
-        &self,
-        rpc_client: Arc<RpcClient>,
-        rpc_pubsub_addr: SocketAddr,
-    ) -> Result<QuicTpuClient> {
-        let rpc_pubsub_url = format!("ws://{rpc_pubsub_addr}/");
-
-        let cache = match &*self.connection_cache {
-            ConnectionCache::Quic(cache) => cache,
-            ConnectionCache::Udp(_) => {
-                return Err(Error::other("Expected a Quic ConnectionCache. Got UDP"))
-            }
-        };
-
-        let tpu_client = TpuClient::new_with_connection_cache(
-            rpc_client,
-            rpc_pubsub_url.as_str(),
-            TpuClientConfig::default(),
-            cache.clone(),
-        )
-        .map_err(|err| Error::other(format!("TpuSenderError: {err}")))?;
-
-        Ok(tpu_client)
-    }
-
     fn required_validator_funding(stake: u64) -> u64 {
-        stake.saturating_mul(2).saturating_add(2)
+        stake
+            .saturating_mul(2)
+            .saturating_add(2) // 1 lamport for each new account
+            .saturating_add(10_000 * 2 * FeeStructure::default().lamports_per_signature) // vote txs are paid by the node identity and carry two signatures
     }
-}
-
-fn create_connection_cache(
-    config: &QuicConnectionCacheConfig,
-    tpu_connection_pool_size: usize,
-) -> Arc<ConnectionCache> {
-    Arc::new(ConnectionCache::new_with_client_options(
-        "connection_cache_local_cluster_quic_staked",
-        tpu_connection_pool_size,
-        Some(solana_net_utils::sockets::bind_to_localhost_unique().unwrap()),
-        Some((
-            &config.client_keypair,
-            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
-        )),
-        Some((&config.staked_nodes, &config.client_keypair.pubkey())),
-    ))
 }
 
 impl Cluster for LocalCluster {
@@ -1177,22 +1191,27 @@ impl Cluster for LocalCluster {
         self.validators.keys().cloned().collect()
     }
 
-    fn build_validator_tpu_quic_client(&self, pubkey: &Pubkey) -> Result<QuicTpuClient> {
-        let contact_info = self.get_contact_info(pubkey).unwrap();
-        let rpc_url: String = format!("http://{}", contact_info.rpc().unwrap());
-        let rpc_client = Arc::new(RpcClient::new(rpc_url));
-        self.build_tpu_client(rpc_client, contact_info.rpc_pubsub().unwrap())
+    fn build_rpc_client(&self, pubkey: &Pubkey) -> Result<Arc<RpcClient>> {
+        let contact_info = self
+            .get_contact_info(pubkey)
+            .ok_or_else(|| Error::other(format!("validator {pubkey} not found")))?;
+        let rpc_url = format!("http://{}", contact_info.rpc().unwrap());
+        Ok(Arc::new(RpcClient::new(rpc_url)))
     }
 
-    fn build_validator_tpu_quic_client_with_commitment(
+    fn build_rpc_client_with_commitment(
         &self,
         pubkey: &Pubkey,
         commitment_config: CommitmentConfig,
-    ) -> Result<QuicTpuClient> {
-        let contact_info = self.get_contact_info(pubkey).unwrap();
+    ) -> Result<Arc<RpcClient>> {
+        let contact_info = self
+            .get_contact_info(pubkey)
+            .ok_or_else(|| Error::other(format!("validator {pubkey} not found")))?;
         let rpc_url = format!("http://{}", contact_info.rpc().unwrap());
-        let rpc_client = Arc::new(RpcClient::new_with_commitment(rpc_url, commitment_config));
-        self.build_tpu_client(rpc_client, contact_info.rpc_pubsub().unwrap())
+        Ok(Arc::new(RpcClient::new_with_commitment(
+            rpc_url,
+            commitment_config,
+        )))
     }
 
     fn exit_node(&mut self, pubkey: &Pubkey) -> ClusterValidatorInfo {
@@ -1259,14 +1278,6 @@ impl Cluster for LocalCluster {
             socket_addr_space,
         );
         self.add_node(pubkey, cluster_validator_info);
-
-        // Recreate the connection cache as we are connecting to the nodes
-        // after restart. It can make connections faster without waiting for
-        // the existing connections to time out.
-        self.connection_cache = create_connection_cache(
-            &self.quic_connection_cache_config,
-            self.tpu_connection_pool_size,
-        );
     }
 
     fn add_node(&mut self, pubkey: &Pubkey, cluster_validator_info: ClusterValidatorInfo) {
@@ -1292,12 +1303,12 @@ impl Cluster for LocalCluster {
             Arc::new(RwLock::new(vec![validator_info.voting_keypair.clone()])),
             entry_point_infos,
             &safe_clone_config(&cluster_validator_info.config),
-            true, // should_check_duplicate_instance
             None, // rpc_to_plugin_manager_receiver
             Arc::new(RwLock::new(ValidatorStartProgress::default())),
             socket_addr_space,
             ValidatorTpuConfig::new_for_tests(),
             Arc::new(RwLock::new(None)),
+            None,
         )
         .expect("assume successful validator start");
         cluster_validator_info.validator = Some(restarted_node);

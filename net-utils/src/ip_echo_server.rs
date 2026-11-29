@@ -1,47 +1,86 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::{HEADER_LENGTH, IP_ECHO_SERVER_RESPONSE_LENGTH, bind_to_unspecified},
     log::*,
-    serde::{Deserialize, Serialize},
-    solana_serde::default_on_eof,
     std::{
+        collections::HashSet,
         io,
         net::{IpAddr, SocketAddr},
         num::NonZeroUsize,
+        sync::{Arc, Mutex},
         time::Duration,
     },
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         runtime::{self, Runtime},
-        time::timeout,
+        time::{Instant, timeout_at},
     },
+    wincode::{SchemaRead, SchemaWrite, adapter::DefaultOnEmptyRead},
 };
 
 pub type IpEchoServer = Runtime;
 
-// Enforce a minimum of two threads:
+// IP echo requests require little computation and come in fairly infrequently,
+// so default to two server workers to avoid overhead:
 // - One thread to monitor the TcpListener and spawn async tasks
 // - One thread to service the spawned tasks
-pub const MINIMUM_IP_ECHO_SERVER_THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-// IP echo requests require little computation and come in fairly infrequently,
-// so keep the number of server workers small to avoid overhead
-pub const DEFAULT_IP_ECHO_SERVER_THREADS: NonZeroUsize = MINIMUM_IP_ECHO_SERVER_THREADS;
+pub const DEFAULT_IP_ECHO_SERVER_THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 pub const MAX_PORT_COUNT_PER_MESSAGE: usize = 4;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+// Non-loopback peers are limited to one active connection each; loopback is exempt.
+const MAX_CONCURRENT_CONNECTIONS: usize = 2048;
 
-#[derive(Serialize, Deserialize, Default, Debug)]
+struct ConnectionCleanup {
+    active_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    ip: IpAddr,
+}
+
+impl ConnectionCleanup {
+    fn new(active_ips: Arc<Mutex<HashSet<IpAddr>>>, ip: IpAddr) -> Self {
+        Self { active_ips, ip }
+    }
+}
+
+impl Drop for ConnectionCleanup {
+    fn drop(&mut self) {
+        let mut active_ips = self.active_ips.lock().expect("active_ips lock poisoned");
+        release_active_ip(&mut active_ips, self.ip);
+    }
+}
+
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample, PartialEq),
+    frozen_abi(
+        abi_digest = "4WNVCd86MjzMaRMEjbWEUDJgMXvynPA1VVoGFS9Su1Qd",
+        abi_serializer = "wincode",
+        test_roundtrip = "eq_and_wire"
+    )
+)]
+#[derive(SchemaRead, SchemaWrite, Default, Debug)]
 pub(crate) struct IpEchoServerMessage {
     tcp_ports: [u16; MAX_PORT_COUNT_PER_MESSAGE], // Fixed size list of ports to avoid vec serde
     udp_ports: [u16; MAX_PORT_COUNT_PER_MESSAGE], // Fixed size list of ports to avoid vec serde
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    frozen_abi(
+        abi_digest = "W5tqLfJoZojQh6E9LfTwqGr5hu4g94QDEqi5UY78MYL",
+        abi_serializer = "wincode",
+        test_roundtrip = "eq_and_wire"
+    )
+)]
+#[derive(Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct IpEchoServerResponse {
     // Public IP address of request echoed back to the node.
     pub(crate) address: IpAddr,
     // Cluster shred-version of the node running the server.
-    #[serde(deserialize_with = "default_on_eof")]
+    #[wincode(with = "DefaultOnEmptyRead<Option<u16>>")]
     pub(crate) shred_version: Option<u16>,
 }
 
@@ -60,7 +99,7 @@ impl IpEchoServerMessage {
 pub(crate) fn ip_echo_server_request_length() -> usize {
     const REQUEST_TERMINUS_LENGTH: usize = 1;
     (HEADER_LENGTH + REQUEST_TERMINUS_LENGTH)
-        .wrapping_add(bincode::serialized_size(&IpEchoServerMessage::default()).unwrap() as usize)
+        .wrapping_add(wincode::serialized_size(&IpEchoServerMessage::default()).unwrap() as usize)
 }
 
 async fn process_connection(
@@ -69,12 +108,15 @@ async fn process_connection(
     shred_version: Option<u16>,
 ) -> io::Result<()> {
     info!("connection from {peer_addr:?}");
+    let deadline = Instant::now()
+        .checked_add(IO_TIMEOUT)
+        .ok_or_else(|| io::Error::other("failed to compute request deadline"))?;
 
     let mut data = vec![0u8; ip_echo_server_request_length()];
 
     let mut writer = {
         let (mut reader, writer) = socket.split();
-        let _ = timeout(IO_TIMEOUT, reader.read_exact(&mut data)).await??;
+        let _ = timeout_at(deadline, reader.read_exact(&mut data)).await??;
         writer
     };
 
@@ -85,8 +127,8 @@ async fn process_connection(
         // place of a JSON RPC URL:
         if request_header == "GET " || request_header == "POST" {
             // Send HTTP error response
-            timeout(
-                IO_TIMEOUT,
+            timeout_at(
+                deadline,
                 writer.write_all(b"HTTP/1.1 400 Bad Request\nContent-length: 0\n\n"),
             )
             .await??;
@@ -98,7 +140,7 @@ async fn process_connection(
     }
 
     let msg =
-        bincode::deserialize::<IpEchoServerMessage>(&data[HEADER_LENGTH..]).map_err(|err| {
+        wincode::deserialize::<IpEchoServerMessage>(&data[HEADER_LENGTH..]).map_err(|err| {
             io::Error::other(format!(
                 "Failed to deserialize IpEchoServerMessage: {err:?}"
             ))
@@ -130,8 +172,8 @@ async fn process_connection(
         if *tcp_port != 0 {
             debug!("Connecting to tcp/{tcp_port}");
 
-            let mut tcp_stream = timeout(
-                IO_TIMEOUT,
+            let mut tcp_stream = timeout_at(
+                deadline,
                 TcpStream::connect(&SocketAddr::new(peer_addr.ip(), *tcp_port)),
             )
             .await??;
@@ -147,24 +189,54 @@ async fn process_connection(
     // "\0\0\0\0" header is added to ensure a valid response will never
     // conflict with the first four bytes of a valid HTTP response.
     let mut bytes = vec![0u8; IP_ECHO_SERVER_RESPONSE_LENGTH];
-    bincode::serialize_into(&mut bytes[HEADER_LENGTH..], &response).unwrap();
+    wincode::serialize_into(&mut bytes[HEADER_LENGTH..], &response).unwrap();
     trace!("response: {bytes:?}");
-    writer.write_all(&bytes).await
+    timeout_at(deadline, writer.write_all(&bytes)).await?
+}
+
+fn release_active_ip(active_ips: &mut HashSet<IpAddr>, ip: IpAddr) {
+    let removed = active_ips.remove(&ip);
+    debug_assert!(removed, "cleanup for unknown IP {ip}");
 }
 
 async fn run_echo_server(tcp_listener: std::net::TcpListener, shred_version: Option<u16>) {
     info!("bound to {:?}", tcp_listener.local_addr().unwrap());
     let tcp_listener =
         TcpListener::from_std(tcp_listener).expect("Failed to convert std::TcpListener");
+    let active_ips = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
         let connection = tcp_listener.accept().await;
         match connection {
             Ok((socket, peer_addr)) => {
+                let tracked_ip = (!peer_addr.ip().is_loopback()).then_some(peer_addr.ip());
+                if let Some(ip) = tracked_ip {
+                    let mut active_ip_set = active_ips
+                        .lock()
+                        .expect("active_ips lock poisoned while admitting");
+                    if active_ip_set.len() >= MAX_CONCURRENT_CONNECTIONS {
+                        debug!(
+                            "dropping connection from {peer_addr:?}: max concurrent connections \
+                             ({MAX_CONCURRENT_CONNECTIONS}) reached",
+                        );
+                        continue;
+                    }
+                    if !active_ip_set.insert(ip) {
+                        debug!(
+                            "dropping connection from {peer_addr:?}: max concurrent connections \
+                             per IP (1) reached"
+                        );
+                        continue;
+                    }
+                }
+                let cleanup =
+                    tracked_ip.map(|ip| ConnectionCleanup::new(Arc::clone(&active_ips), ip));
                 runtime::Handle::current().spawn(async move {
+                    let cleanup = cleanup;
                     if let Err(err) = process_connection(socket, peer_addr, shred_version).await {
                         info!("session failed: {err:?}");
                     }
+                    drop(cleanup);
                 });
             }
             Err(err) => warn!("listener accept failed: {err:?}"),

@@ -1,52 +1,46 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
+#![cfg(feature = "agave-unstable-api")]
 //! The solana-program-test provides a BanksClient-based test framework SBF programs
 #![allow(clippy::arithmetic_side_effects)]
 
 // Export tokio for test clients
 pub use tokio;
 use {
-    agave_feature_set::{
-        increase_cpi_account_info_limit, raise_cpi_nesting_limit_to_8, FeatureSet, FEATURE_NAMES,
-    },
+    agave_feature_set::{FEATURE_NAMES, FeatureSet, raise_cpi_nesting_limit_to_8},
     async_trait::async_trait,
-    base64::{prelude::BASE64_STANDARD, Engine},
+    base64::{Engine, prelude::BASE64_STANDARD},
     chrono_humanize::{Accuracy, HumanTime, Tense},
     log::*,
     solana_account::{
-        create_account_shared_data_for_test, state_traits::StateMut, Account, AccountSharedData,
-        ReadableAccount,
+        Account, AccountSharedData, ReadableAccount, WINCODE_CONFIG, WincodeConfig,
+        state_traits::StateMutWincode as _,
     },
     solana_account_info::AccountInfo,
     solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+    solana_address::Address,
     solana_banks_client::start_client,
     solana_banks_server::banks_server::start_local_server,
-    solana_clock::{Epoch, Slot},
+    solana_clock::{Clock, Epoch, Slot},
     solana_cluster_type::ClusterType,
-    solana_compute_budget::compute_budget::ComputeBudget,
-    solana_fee_calculator::{FeeRateGovernor, DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE},
+    solana_compute_budget::compute_budget::{ComputeBudget, SVMTransactionExecutionCost},
+    solana_epoch_rewards::EpochRewards,
+    solana_epoch_schedule::EpochSchedule,
+    solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
     solana_genesis_config::GenesisConfig,
     solana_hash::Hash,
-    solana_instruction::{
-        error::{InstructionError, UNSUPPORTED_SYSVAR},
-        Instruction,
-    },
+    solana_instruction::Instruction,
+    solana_instruction_error::{InstructionError, UNSUPPORTED_SYSVAR},
     solana_keypair::Keypair,
     solana_native_token::LAMPORTS_PER_SOL,
     solana_poh_config::PohConfig,
     solana_program_binaries as programs,
-    solana_program_entrypoint::{deserialize, SUCCESS},
+    solana_program_entrypoint::{SUCCESS, deserialize},
     solana_program_error::{ProgramError, ProgramResult},
     solana_program_runtime::{
-        invoke_context::BuiltinFunctionWithContext, loaded_programs::ProgramCacheEntry,
-        serialization::serialize_parameters, stable_log,
+        invoke_context::BuiltinFunctionRegisterer,
+        program_cache_entry::ProgramCacheEntry,
+        serialization::{SerializationResult, serialize_parameters},
+        stable_log,
+        sysvar_cache::SysvarCache,
     },
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -54,13 +48,13 @@ use {
         bank::Bank,
         bank_forks::BankForks,
         commitment::BlockCommitmentCache,
-        genesis_utils::{create_genesis_config_with_leader_ex, GenesisConfigInfo},
+        genesis_utils::{GenesisConfigInfo, create_genesis_config_with_leader_ex},
         runtime_config::RuntimeConfig,
     },
+    solana_sdk_ids::sysvar,
     solana_signer::Signer,
     solana_svm_log_collector::ic_msg,
-    solana_svm_timings::ExecuteTimings,
-    solana_sysvar::SysvarSerialize,
+    solana_sysvar::last_restart_slot::LastRestartSlot,
     solana_sysvar_id::SysvarId,
     solana_vote_program::vote_state::{VoteStateV4, VoteStateVersions},
     std::{
@@ -73,13 +67,14 @@ use {
         path::{Path, PathBuf},
         ptr,
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc, RwLock,
+            atomic::{AtomicBool, Ordering},
         },
         time::{Duration, Instant},
     },
     thiserror::Error,
     tokio::task::JoinHandle,
+    wincode::{SchemaRead, SchemaWrite, Serialize},
 };
 // Export types so test clients can limit their solana crate dependencies
 pub use {
@@ -88,7 +83,9 @@ pub use {
     solana_program_runtime::invoke_context::InvokeContext,
     solana_sbpf::{
         error::EbpfError,
-        vm::{get_runtime_environment_key, EbpfVm},
+        memory_region::MemoryMapping,
+        program::BuiltinFunctionDefinition,
+        vm::{EbpfVm, EncryptedHostAddressToEbpfVm, get_runtime_environment_key},
     },
     solana_transaction_context::IndexOfAccount,
 };
@@ -141,17 +138,20 @@ pub fn invoke_builtin_function(
     // Copy indices_in_instruction into a HashSet to ensure there are no duplicates
     let deduplicated_indices: HashSet<IndexOfAccount> = instruction_account_indices.collect();
 
-    // Serialize entrypoint parameters with SBF ABI
-    let mask_out_rent_epoch_in_vm_serialization = invoke_context
+    let direct_account_pointers_in_program_input = invoke_context
         .get_feature_set()
-        .mask_out_rent_epoch_in_vm_serialization;
-    let (mut parameter_bytes, _regions, _account_lengths, _instruction_data_offset) =
-        serialize_parameters(
-            &instruction_context,
-            false, // There is no VM so stricter_abi_and_runtime_constraints can not be implemented here
-            false, // There is no VM so account_data_direct_mapping can not be implemented here
-            mask_out_rent_epoch_in_vm_serialization,
-        )?;
+        .direct_account_pointers_in_program_input;
+
+    // Serialize entrypoint parameters with SBF ABI
+    let SerializationResult {
+        mut parameter_bytes,
+        ..
+    } = serialize_parameters(
+        &instruction_context,
+        false, // There is no VM so virtual_address_space_adjustments can not be implemented here
+        false, // There is no VM so account_data_direct_mapping can not be implemented here
+        direct_account_pointers_in_program_input,
+    )?;
 
     // Deserialize data back into instruction params
     let (program_id, account_infos, input) =
@@ -190,21 +190,21 @@ pub fn invoke_builtin_function(
     // Commit AccountInfo changes back into KeyedAccounts
     for i in deduplicated_indices.into_iter() {
         let mut borrowed_account = instruction_context.try_borrow_instruction_account(i)?;
-        if borrowed_account.is_writable() {
-            if let Some(account_info) = account_info_map.get(borrowed_account.get_key()) {
-                if borrowed_account.get_lamports() != account_info.lamports() {
-                    borrowed_account.set_lamports(account_info.lamports())?;
-                }
+        if borrowed_account.is_writable()
+            && let Some(account_info) = account_info_map.get(borrowed_account.get_key())
+        {
+            if borrowed_account.get_lamports() != account_info.lamports() {
+                borrowed_account.set_lamports(account_info.lamports())?;
+            }
 
-                if borrowed_account
-                    .can_data_be_resized(account_info.data_len())
-                    .is_ok()
-                {
-                    borrowed_account.set_data_from_slice(&account_info.data.borrow())?;
-                }
-                if borrowed_account.get_owner() != account_info.owner {
-                    borrowed_account.set_owner(account_info.owner.as_ref())?;
-                }
+            if borrowed_account
+                .can_data_be_resized(account_info.data_len())
+                .is_ok()
+            {
+                borrowed_account.set_data_from_slice(&account_info.data.borrow())?;
+            }
+            if borrowed_account.get_owner() != account_info.owner {
+                borrowed_account.set_owner(account_info.owner.as_ref())?;
             }
         }
     }
@@ -216,27 +216,50 @@ pub fn invoke_builtin_function(
 /// use with `ProgramTest::add_program`
 #[macro_export]
 macro_rules! processor {
-    ($builtin_function:expr) => {
-        Some(|vm, _arg0, _arg1, _arg2, _arg3, _arg4| {
-            let vm = unsafe {
-                &mut *((vm as *mut u64).offset(-($crate::get_runtime_environment_key() as isize))
-                    as *mut $crate::EbpfVm<$crate::InvokeContext>)
-            };
-            vm.program_result =
-                $crate::invoke_builtin_function($builtin_function, vm.context_object_pointer)
-                    .map_err(|err| $crate::EbpfError::SyscallError(err))
-                    .into();
-        })
-    };
+    ($builtin_function:expr) => {{
+        struct Converter;
+        impl $crate::BuiltinFunctionDefinition<$crate::InvokeContext<'_, '_>> for Converter {
+            type Error = Box<dyn std::error::Error>;
+            fn rust(
+                _: &mut $crate::InvokeContext<'_, '_>,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: u64,
+            ) -> Result<u64, Box<dyn std::error::Error>> {
+                unreachable!()
+            }
+            fn vm(
+                mut vm: $crate::EncryptedHostAddressToEbpfVm<$crate::InvokeContext>,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: u64,
+            ) {
+                unsafe {
+                    vm.with_vm(|vm| {
+                        vm.program_result =
+                            $crate::invoke_builtin_function($builtin_function, vm.context())
+                                .map_err(|err| $crate::EbpfError::SyscallError(err))
+                                .into();
+                    });
+                }
+            }
+        };
+        Some(<Converter as $crate::BuiltinFunctionDefinition<_>>::register)
+    }};
 }
 
-fn get_sysvar<T: Default + SysvarSerialize + Sized + serde::de::DeserializeOwned + Clone>(
+fn get_sysvar<T: Clone>(
     sysvar: Result<Arc<T>, InstructionError>,
     var_addr: *mut u8,
+    sysvar_size: usize,
 ) -> u64 {
     let invoke_context = get_invoke_context();
     if invoke_context
-        .consume_checked(invoke_context.get_execution_cost().sysvar_base_cost + T::size_of() as u64)
+        .consume_checked(invoke_context.get_execution_cost().sysvar_base_cost + sysvar_size as u64)
         .is_err()
     {
         panic!("Exceeded compute budget");
@@ -251,7 +274,117 @@ fn get_sysvar<T: Default + SysvarSerialize + Sized + serde::de::DeserializeOwned
     }
 }
 
+/// Calls the native program-test stub for the legacy clock sysvar syscall.
+pub fn sol_get_clock_sysvar(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_clock_sysvar(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
+/// Calls the native program-test stub for the legacy epoch schedule sysvar syscall.
+pub fn sol_get_epoch_schedule_sysvar(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_epoch_schedule_sysvar(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
+/// Calls the native program-test stub for the legacy epoch rewards sysvar syscall.
+pub fn sol_get_epoch_rewards_sysvar(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_epoch_rewards_sysvar(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
+/// Calls the native program-test stub for the legacy fees sysvar syscall.
+pub fn sol_get_fees_sysvar(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_fees_sysvar(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
+/// Calls the native program-test stub for the legacy rent sysvar syscall.
+pub fn sol_get_rent_sysvar(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_rent_sysvar(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
+/// Calls the native program-test stub for the legacy last restart slot syscall.
+pub fn sol_get_last_restart_slot(var_addr: *mut u8) -> u64 {
+    <SyscallStubs as solana_sysvar::program_stubs::SyscallStubs>::sol_get_last_restart_slot(
+        &SyscallStubs {},
+        var_addr,
+    )
+}
+
 struct SyscallStubs {}
+
+impl SyscallStubs {
+    fn fetch_and_write_sysvar<T: Serialize<Src = T>>(
+        &self,
+        var_addr: *mut u8,
+        offset: u64,
+        length: u64,
+        fetch: impl FnOnce(&SysvarCache) -> Result<Arc<T>, InstructionError>,
+    ) -> u64 {
+        // Consume compute units for the syscall.
+        let invoke_context = get_invoke_context();
+        let SVMTransactionExecutionCost {
+            sysvar_base_cost,
+            cpi_bytes_per_unit,
+            mem_op_base_cost,
+            ..
+        } = *invoke_context.get_execution_cost();
+
+        let sysvar_id_cost = 32_u64.checked_div(cpi_bytes_per_unit).unwrap_or(0);
+        let sysvar_buf_cost = length.checked_div(cpi_bytes_per_unit).unwrap_or(0);
+
+        if invoke_context
+            .consume_checked(
+                sysvar_base_cost
+                    .saturating_add(sysvar_id_cost)
+                    .saturating_add(std::cmp::max(sysvar_buf_cost, mem_op_base_cost)),
+            )
+            .is_err()
+        {
+            panic!("Exceeded compute budget");
+        }
+
+        // Fetch the sysvar from the cache.
+        let Ok(sysvar) = fetch(get_invoke_context().environment_config.sysvar_cache()) else {
+            return UNSUPPORTED_SYSVAR;
+        };
+
+        // Check that the requested length is not greater than
+        // the actual serialized length of the sysvar data.
+        let Ok(expected_length) = wincode::serialized_size(sysvar.as_ref()) else {
+            return UNSUPPORTED_SYSVAR;
+        };
+
+        if offset.saturating_add(length) > expected_length {
+            return UNSUPPORTED_SYSVAR;
+        }
+
+        // Write only the requested slice [offset, offset + length).
+        if let Ok(serialized) = wincode::serialize(sysvar.as_ref()) {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    serialized[offset as usize..].as_ptr(),
+                    var_addr,
+                    length as usize,
+                )
+            };
+            SUCCESS
+        } else {
+            UNSUPPORTED_SYSVAR
+        }
+    }
+}
 impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
     fn sol_log(&self, message: &str) {
         let invoke_context = get_invoke_context();
@@ -266,11 +399,6 @@ impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
     ) -> ProgramResult {
         let invoke_context = get_invoke_context();
         let log_collector = invoke_context.get_log_collector();
-        let transaction_context = &invoke_context.transaction_context;
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        let caller = instruction_context.get_program_key().unwrap();
 
         stable_log::program_invoke(
             &log_collector,
@@ -278,35 +406,28 @@ impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
             invoke_context.get_stack_height(),
         );
 
-        let signers = signers_seeds
-            .iter()
-            .map(|seeds| Pubkey::create_program_address(seeds, caller).unwrap())
-            .collect::<Vec<_>>();
-
-        invoke_context
-            .prepare_next_instruction(instruction.clone(), &signers)
-            .unwrap();
-
-        // Copy caller's account_info modifications into invoke_context accounts
+        // Copy the caller's account_info modifications into the invoke context's
+        // accounts so the callee can see them. The set of accounts participating
+        // in the CPI is derived from the instruction's metas, mirroring what
+        // `native_invoke_signed` prepares internally.
         let transaction_context = &invoke_context.transaction_context;
         let instruction_context = transaction_context
             .get_current_instruction_context()
             .unwrap();
-        let next_instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let next_instruction_accounts = next_instruction_context.instruction_accounts();
-        let mut account_indices = Vec::with_capacity(next_instruction_accounts.len());
-        for instruction_account in next_instruction_accounts.iter() {
-            let account_key = transaction_context
-                .get_key_of_account_at_index(instruction_account.index_in_transaction)
+        let mut account_indices = Vec::with_capacity(instruction.accounts.len());
+        for account_meta in instruction.accounts.iter() {
+            let index_in_transaction = transaction_context
+                .find_index_of_account(&account_meta.pubkey)
+                .ok_or(InstructionError::MissingAccount)
                 .unwrap();
             let account_info_index = account_infos
                 .iter()
-                .position(|account_info| account_info.unsigned_key() == account_key)
+                .position(|account_info| account_info.unsigned_key() == &account_meta.pubkey)
                 .ok_or(InstructionError::MissingAccount)
                 .unwrap();
             let account_info = &account_infos[account_info_index];
             let index_in_caller = instruction_context
-                .get_index_of_account_in_instruction(instruction_account.index_in_transaction)
+                .get_index_of_account_in_instruction(index_in_transaction)
                 .unwrap();
             let mut borrowed_account = instruction_context
                 .try_borrow_instruction_account(index_in_caller)
@@ -333,15 +454,13 @@ impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
                     .set_owner(account_info.owner.as_ref())
                     .unwrap();
             }
-            if instruction_account.is_writable() {
-                account_indices
-                    .push((instruction_account.index_in_transaction, account_info_index));
+            if account_meta.is_writable {
+                account_indices.push((index_in_transaction, account_info_index));
             }
         }
 
-        let mut compute_units_consumed = 0;
         invoke_context
-            .process_instruction(&mut compute_units_consumed, &mut ExecuteTimings::default())
+            .native_invoke_signed(instruction.clone(), signers_seeds)
             .map_err(|err| ProgramError::try_from(err).unwrap_or_else(|err| panic!("{}", err)))?;
 
         // Copy invoke_context accounts modifications into caller's account_info
@@ -386,40 +505,68 @@ impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
 
     fn sol_get_clock_sysvar(&self, var_addr: *mut u8) -> u64 {
         get_sysvar(
-            get_invoke_context().get_sysvar_cache().get_clock(),
+            get_invoke_context()
+                .environment_config
+                .sysvar_cache()
+                .get_clock(),
             var_addr,
+            solana_clock::SIZE,
         )
     }
 
     fn sol_get_epoch_schedule_sysvar(&self, var_addr: *mut u8) -> u64 {
         get_sysvar(
-            get_invoke_context().get_sysvar_cache().get_epoch_schedule(),
+            get_invoke_context()
+                .environment_config
+                .sysvar_cache()
+                .get_epoch_schedule(),
             var_addr,
+            solana_epoch_schedule::SIZE,
         )
     }
 
     fn sol_get_epoch_rewards_sysvar(&self, var_addr: *mut u8) -> u64 {
         get_sysvar(
-            get_invoke_context().get_sysvar_cache().get_epoch_rewards(),
+            get_invoke_context()
+                .environment_config
+                .sysvar_cache()
+                .get_epoch_rewards(),
             var_addr,
+            solana_epoch_rewards::SIZE,
         )
     }
 
     #[allow(deprecated)]
     fn sol_get_fees_sysvar(&self, var_addr: *mut u8) -> u64 {
-        get_sysvar(get_invoke_context().get_sysvar_cache().get_fees(), var_addr)
+        get_sysvar(
+            get_invoke_context()
+                .environment_config
+                .sysvar_cache()
+                .get_fees(),
+            var_addr,
+            solana_sysvar::fees::SIZE,
+        )
     }
 
     fn sol_get_rent_sysvar(&self, var_addr: *mut u8) -> u64 {
-        get_sysvar(get_invoke_context().get_sysvar_cache().get_rent(), var_addr)
+        get_sysvar(
+            get_invoke_context()
+                .environment_config
+                .sysvar_cache()
+                .get_rent(),
+            var_addr,
+            solana_rent::SIZE,
+        )
     }
 
     fn sol_get_last_restart_slot(&self, var_addr: *mut u8) -> u64 {
         get_sysvar(
             get_invoke_context()
-                .get_sysvar_cache()
+                .environment_config
+                .sysvar_cache()
                 .get_last_restart_slot(),
             var_addr,
+            solana_sysvar::last_restart_slot::SIZE,
         )
     }
 
@@ -444,6 +591,85 @@ impl solana_sysvar::program_stubs::SyscallStubs for SyscallStubs {
         let invoke_context = get_invoke_context();
         invoke_context.get_stack_height().try_into().unwrap()
     }
+
+    fn sol_get_sysvar(
+        &self,
+        sysvar_id_addr: *const u8,
+        var_addr: *mut u8,
+        offset: u64,
+        length: u64,
+    ) -> u64 {
+        let sysvar_id = unsafe { &*(sysvar_id_addr as *const Pubkey) };
+
+        match *sysvar_id {
+            id if id == Clock::id() => self.fetch_and_write_sysvar::<Clock>(
+                var_addr,
+                offset,
+                length,
+                SysvarCache::get_clock,
+            ),
+            id if id == EpochRewards::id() => self.fetch_and_write_sysvar::<EpochRewards>(
+                var_addr,
+                offset,
+                length,
+                SysvarCache::get_epoch_rewards,
+            ),
+            id if id == EpochSchedule::id() => self.fetch_and_write_sysvar::<EpochSchedule>(
+                var_addr,
+                offset,
+                length,
+                SysvarCache::get_epoch_schedule,
+            ),
+            id if id == LastRestartSlot::id() => self.fetch_and_write_sysvar::<LastRestartSlot>(
+                var_addr,
+                offset,
+                length,
+                SysvarCache::get_last_restart_slot,
+            ),
+            id if id == Rent::id() => {
+                self.fetch_and_write_sysvar::<Rent>(var_addr, offset, length, SysvarCache::get_rent)
+            }
+            _ => UNSUPPORTED_SYSVAR,
+        }
+    }
+}
+
+#[allow(deprecated)]
+fn canonical_sysvar_data_len(sysvar_id: &Pubkey) -> Option<usize> {
+    match *sysvar_id {
+        sysvar::clock::ID => Some(solana_clock::SIZE),
+        sysvar::epoch_rewards::ID => Some(solana_epoch_rewards::SIZE),
+        sysvar::epoch_schedule::ID => Some(solana_epoch_schedule::SIZE),
+        sysvar::fees::ID => Some(solana_sysvar::fees::SIZE),
+        sysvar::last_restart_slot::ID => Some(solana_sysvar::last_restart_slot::SIZE),
+        sysvar::recent_blockhashes::ID => Some(solana_sysvar::recent_blockhashes::SIZE),
+        sysvar::rent::ID => Some(solana_rent::SIZE),
+        sysvar::rewards::ID => Some(solana_sysvar::rewards::SIZE),
+        sysvar::slot_hashes::ID => Some(solana_sysvar::slot_hashes::SIZE),
+        sysvar::slot_history::ID => Some(solana_sysvar::slot_history::SIZE),
+        sysvar::stake_history::ID => Some(solana_sysvar::stake_history::SIZE),
+        _ => None,
+    }
+}
+
+// Preserve the canonical account size for built-in sysvars, but never allocate less than the
+// current serialized value requires. Unknown sysvar IDs have no canonical size, so they use the
+// serialized size directly.
+fn required_sysvar_data_len(sysvar_id: &Pubkey, serialized_len: usize) -> usize {
+    canonical_sysvar_data_len(sysvar_id)
+        .unwrap_or(serialized_len)
+        .max(serialized_len)
+}
+
+fn create_sysvar_account<T>(sysvar: &T) -> Account
+where
+    T: SysvarId
+        + SchemaWrite<WincodeConfig, Src = T>
+        + for<'de> SchemaRead<'de, WincodeConfig, Dst = T>,
+{
+    let serialized_len = wincode::config::serialized_size(sysvar, WINCODE_CONFIG).unwrap() as usize;
+    let data_len = required_sysvar_data_len(&T::id(), serialized_len);
+    Account::new_data_with_space(1, sysvar, data_len, &sysvar::id()).unwrap()
 }
 
 pub fn find_file(filename: &str) -> Option<PathBuf> {
@@ -536,10 +762,10 @@ impl ProgramTest {
     pub fn new(
         program_name: &'static str,
         program_id: Pubkey,
-        builtin_function: Option<BuiltinFunctionWithContext>,
+        builtin: Option<BuiltinFunctionRegisterer>,
     ) -> Self {
         let mut me = Self::default();
-        me.add_program(program_name, program_id, builtin_function);
+        me.add_program(program_name, program_id, builtin);
         me
     }
 
@@ -619,9 +845,13 @@ impl ProgramTest {
         );
     }
 
-    pub fn add_sysvar_account<S: SysvarSerialize>(&mut self, address: Pubkey, sysvar: &S) {
-        let account = create_account_shared_data_for_test(sysvar);
-        self.add_account(address, account.into());
+    pub fn add_sysvar_account<S>(&mut self, address: Pubkey, sysvar: &S)
+    where
+        S: SysvarId
+            + SchemaWrite<WincodeConfig, Src = S>
+            + for<'de> SchemaRead<'de, WincodeConfig, Dst = S>,
+    {
+        self.add_account(address, create_sysvar_account(sysvar));
     }
 
     /// Add a BPF Upgradeable program to the test environment's genesis config.
@@ -645,8 +875,12 @@ impl ProgramTest {
             panic!("Program file data not available for {program_name} ({program_id})")
         });
         let elf = read_file(program_file);
-        let program_accounts =
-            programs::bpf_loader_upgradeable_program_accounts(program_id, &elf, &Rent::default());
+        let program_accounts = programs::bpf_loader_upgradeable_program_accounts(
+            program_id,
+            &elf,
+            &Pubkey::default(),
+            &Rent::default(),
+        );
         for (address, account) in program_accounts {
             self.add_genesis_account(address, account);
         }
@@ -663,7 +897,7 @@ impl ProgramTest {
         &mut self,
         program_name: &'static str,
         program_id: Pubkey,
-        builtin_function: Option<BuiltinFunctionWithContext>,
+        builtin_function: Option<BuiltinFunctionRegisterer>,
     ) {
         let add_bpf = |this: &mut ProgramTest, program_file: PathBuf| {
             let data = read_file(&program_file);
@@ -767,13 +1001,13 @@ impl ProgramTest {
         &mut self,
         program_name: &'static str,
         program_id: Pubkey,
-        builtin_function: BuiltinFunctionWithContext,
+        builtin: BuiltinFunctionRegisterer,
     ) {
         info!("\"{program_name}\" builtin program");
         self.builtin_programs.push((
             program_id,
             program_name,
-            ProgramCacheEntry::new_builtin(0, program_name.len(), builtin_function),
+            ProgramCacheEntry::new_builtin(builtin),
         ));
     }
 
@@ -857,9 +1091,6 @@ impl ProgramTest {
                         genesis_config
                             .accounts
                             .contains_key(&raise_cpi_nesting_limit_to_8::id()),
-                        genesis_config
-                            .accounts
-                            .contains_key(&increase_cpi_account_info_limit::id()),
                     )
                 }),
                 transaction_account_lock_limit: self.transaction_account_lock_limit,
@@ -903,17 +1134,21 @@ impl ProgramTest {
             bank.store_account(address, account);
         }
         bank.set_capitalization_for_tests(bank.calculate_capitalization_for_tests());
-        // Advance beyond slot 0 for a slightly more realistic test environment
-        let bank = {
-            let bank = Arc::new(bank);
-            bank.fill_bank_with_ticks_for_tests();
-            let bank = Bank::new_from_parent(bank.clone(), bank.leader_id(), bank.slot() + 1);
-            debug!("Bank slot: {}", bank.slot());
-            bank
-        };
-        let slot = bank.slot();
-        let last_blockhash = bank.last_blockhash();
+        // Advance beyond slot 0 for a slightly more realistic test environment.
+        // Create BankForks from the genesis bank first so fork_graph is set before creating
+        // the child bank (required for ProgramCache::extract in new_from_parent).
+        bank.fill_bank_with_ticks_for_tests();
         let bank_forks = BankForks::new_rw_arc(bank);
+        let bank0 = bank_forks.read().unwrap().root_bank();
+        let bank1 = Bank::new_from_parent(bank0.clone(), *bank0.leader(), bank0.slot() + 1);
+        let bank1 = {
+            let mut bf = bank_forks.write().unwrap();
+            bf.insert(bank1);
+            bf.working_bank()
+        };
+        debug!("Bank slot: {}", bank1.slot());
+        let slot = bank1.slot();
+        let last_blockhash = bank1.last_blockhash();
         let block_commitment_cache = Arc::new(RwLock::new(
             BlockCommitmentCache::new_for_tests_with_slots(slot, slot),
         ));
@@ -1097,6 +1332,15 @@ impl ProgramTestContext {
         &self.genesis_config
     }
 
+    pub fn is_active(&self, feature: &Address) -> bool {
+        self.bank_forks
+            .read()
+            .unwrap()
+            .root_bank()
+            .feature_set
+            .is_active(feature)
+    }
+
     /// Manually increment vote credits for the current epoch in the specified vote account to simulate validator voting activity
     pub fn increment_vote_account_credits(
         &mut self,
@@ -1171,7 +1415,12 @@ impl ProgramTestContext {
     /// that would be difficult to replicate on a new test cluster. Beware
     /// that it can be used to create states that would not be reachable
     /// under normal conditions!
-    pub fn set_sysvar<T: SysvarId + SysvarSerialize>(&self, sysvar: &T) {
+    pub fn set_sysvar<T>(&self, sysvar: &T)
+    where
+        T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>
+            + for<'de> wincode::SchemaRead<'de, solana_account::WincodeConfig, Dst = T>
+            + SysvarId,
+    {
         let bank_forks = self.bank_forks.read().unwrap();
         let bank = bank_forks.working_bank();
         bank.set_sysvar_for_tests(sysvar);
@@ -1179,8 +1428,8 @@ impl ProgramTestContext {
 
     /// Force the working bank ahead to a new slot
     pub fn warp_to_slot(&mut self, warp_slot: Slot) -> Result<(), ProgramTestError> {
-        let mut bank_forks = self.bank_forks.write().unwrap();
-        let bank = bank_forks.working_bank();
+        let bank = self.bank_forks.read().unwrap().working_bank();
+        let leader = *bank.leader();
 
         // Fill ticks until a new blockhash is recorded, otherwise retried transactions will have
         // the same signature
@@ -1200,27 +1449,23 @@ impl ProgramTestContext {
             bank.freeze();
             bank
         } else {
-            bank_forks
-                .insert(Bank::warp_from_parent(
-                    bank,
-                    &Pubkey::default(),
-                    pre_warp_slot,
-                ))
+            let warped = Bank::warp_from_parent(bank, leader, pre_warp_slot);
+            self.bank_forks
+                .write()
+                .unwrap()
+                .insert(warped)
                 .clone_without_scheduler()
         };
 
-        bank_forks.set_root(
+        self.bank_forks.write().unwrap().set_root(
             pre_warp_slot,
             None, // snapshots are disabled
             Some(pre_warp_slot),
         );
 
         // warp_bank is frozen so go forward to get unfrozen bank at warp_slot
-        bank_forks.insert(Bank::new_from_parent(
-            warp_bank,
-            &Pubkey::default(),
-            warp_slot,
-        ));
+        let bank_at_warp_slot = Bank::new_from_parent(warp_bank, leader, warp_slot);
+        self.bank_forks.write().unwrap().insert(bank_at_warp_slot);
 
         // Update block commitment cache, otherwise banks server will poll at
         // the wrong slot
@@ -1231,7 +1476,7 @@ impl ProgramTestContext {
         // bank.
         w_block_commitment_cache.set_all_slots(warp_slot, warp_slot);
 
-        let bank = bank_forks.working_bank();
+        let bank = self.bank_forks.read().unwrap().working_bank();
         self.last_blockhash = bank.last_blockhash();
         Ok(())
     }
@@ -1246,15 +1491,15 @@ impl ProgramTestContext {
 
     /// warp forward one more slot and force reward interval end
     pub fn warp_forward_force_reward_interval_end(&mut self) -> Result<(), ProgramTestError> {
-        let mut bank_forks = self.bank_forks.write().unwrap();
-        let bank = bank_forks.working_bank();
+        let bank = self.bank_forks.read().unwrap().working_bank();
+        let leader = *bank.leader();
 
         // Fill ticks until a new blockhash is recorded, otherwise retried transactions will have
         // the same signature
         bank.fill_bank_with_ticks_for_tests();
         let pre_warp_slot = bank.slot();
 
-        bank_forks.set_root(
+        self.bank_forks.write().unwrap().set_root(
             pre_warp_slot,
             None, // snapshot_controller
             Some(pre_warp_slot),
@@ -1262,10 +1507,10 @@ impl ProgramTestContext {
 
         // warp_bank is frozen so go forward to get unfrozen bank at warp_slot
         let warp_slot = pre_warp_slot + 1;
-        let mut warp_bank = Bank::new_from_parent(bank, &Pubkey::default(), warp_slot);
+        let mut warp_bank = Bank::new_from_parent(bank, leader, warp_slot);
 
         warp_bank.force_reward_interval_end_for_tests();
-        bank_forks.insert(warp_bank);
+        self.bank_forks.write().unwrap().insert(warp_bank);
 
         // Update block commitment cache, otherwise banks server will poll at
         // the wrong slot
@@ -1276,7 +1521,7 @@ impl ProgramTestContext {
         // bank.
         w_block_commitment_cache.set_all_slots(warp_slot, warp_slot);
 
-        let bank = bank_forks.working_bank();
+        let bank = self.bank_forks.read().unwrap().working_bank();
         self.last_blockhash = bank.last_blockhash();
         Ok(())
     }

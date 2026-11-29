@@ -20,7 +20,7 @@ pub(crate) const MIN_STAKE_FOR_GOSSIP: u64 = solana_native_token::LAMPORTS_PER_S
 /// Returns false if the CRDS value should be discarded.
 /// `direction` controls whether we are looking at
 /// incoming packet (via Push or PullResponse) or
-/// we are about to make a packet
+/// we are about to make a packet.
 #[inline]
 #[must_use]
 pub(crate) fn should_retain_crds_value(
@@ -41,23 +41,10 @@ pub(crate) fn should_retain_crds_value(
         CrdsData::ContactInfo(_) => true,
         // Unstaked nodes can still serve snapshots.
         CrdsData::SnapshotHashes(_) => true,
-        // Consensus related messages only allowed for staked nodes
-        CrdsData::DuplicateShred(_, _)
-        | CrdsData::LowestSlot(0, _)
-        | CrdsData::RestartHeaviestFork(_)
-        | CrdsData::RestartLastVotedForkSlots(_) => retain_if_staked(),
-        // Unstaked nodes can technically send EpochSlots, but we do not want them
-        // eating gossip bandwidth
-        CrdsData::EpochSlots(_, _) => match direction {
-            // always store if we have received them
-            // to avoid getting them again in PullResponses
-            Ingress => true,
-            // only forward if the origin is staked
-            EgressPush | EgressPullResponse => retain_if_staked(),
-        },
-        CrdsData::Vote(_, _) => match direction {
-            Ingress | EgressPush => true,
-            EgressPullResponse => retain_if_staked(),
+        CrdsData::DuplicateShred(_, _) | CrdsData::EpochSlots(_, _) | CrdsData::Vote(_, _) => false,
+        CrdsData::LowestSlot(0, _) => match direction {
+            Ingress => retain_if_staked(),
+            EgressPush | EgressPullResponse => false,
         },
         // Fully deprecated messages
         CrdsData::AccountsHashes(_) => false,
@@ -66,6 +53,12 @@ pub(crate) fn should_retain_crds_value(
         CrdsData::LegacyVersion(_) => false,
         CrdsData::LowestSlot(1.., _) => false,
         CrdsData::NodeInstance(_) => false,
+        CrdsData::RestartHeaviestFork(_) | CrdsData::RestartLastVotedForkSlots(_) => {
+            match direction {
+                Ingress => true,
+                EgressPush | EgressPullResponse => false,
+            }
+        }
         CrdsData::Version(_) => false,
     }
 }

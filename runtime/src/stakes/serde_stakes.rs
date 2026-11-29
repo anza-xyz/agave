@@ -1,19 +1,29 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
+#[cfg(any(test, feature = "stable-abi"))]
+use wincode::SchemaWrite;
+#[cfg(not(feature = "stable-abi"))]
+use wincode::{adapter::DiscardSeq, len::BincodeLen};
 use {
     super::{StakeAccount, Stakes},
     crate::stake_history::StakeHistory,
-    im::HashMap as ImHashMap,
-    serde::{ser::SerializeMap, Deserialize, Serialize, Serializer},
+    solana_account::AccountSharedData,
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
-    solana_stake_interface::state::Stake,
+    solana_stake_interface::state::{Delegation, Stake},
     solana_vote::vote_account::VoteAccounts,
     std::{collections::HashMap, sync::Arc},
+    wincode::SchemaRead,
+};
+#[cfg(feature = "stable-abi")]
+use {
+    solana_frozen_abi::stable_abi::StableAbi as _,
+    solana_frozen_abi_macro::{StableAbi, StableAbiSample},
 };
 
 /// Wrapper struct with custom serialization to support serializing
 /// `Stakes<StakeAccount>` as `Stakes<Stake>` without doing an intermediate
 /// clone of the stake data.
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, AbiEnumVisitor))]
 #[derive(Debug, Clone)]
 pub enum SerdeStakesToStakeFormat {
     Stake(Stakes<Stake>),
@@ -58,207 +68,92 @@ impl From<Stakes<StakeAccount>> for SerdeStakesToStakeFormat {
     }
 }
 
-impl Serialize for SerdeStakesToStakeFormat {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self {
-            Self::Stake(stakes) => stakes.serialize(serializer),
-            Self::Account(stakes) => serialize_stake_accounts_to_stake_format(stakes, serializer),
-        }
-    }
-}
-
-pub(crate) fn serialize_stake_accounts_to_delegation_format<S: Serializer>(
-    stakes: &Stakes<StakeAccount>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    SerdeStakeAccountsToDelegationFormat::from(stakes.clone()).serialize(serializer)
-}
-
-fn serialize_stake_accounts_to_stake_format<S: Serializer>(
-    stakes: &Stakes<StakeAccount>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    SerdeStakeAccountsToStakeFormat::from(stakes.clone()).serialize(serializer)
-}
-
-impl From<Stakes<StakeAccount>> for SerdeStakeAccountsToDelegationFormat {
-    fn from(stakes: Stakes<StakeAccount>) -> Self {
-        let Stakes {
-            vote_accounts,
-            stake_delegations,
-            unused,
-            epoch,
-            stake_history,
-        } = stakes;
-
-        Self {
-            vote_accounts,
-            stake_delegations: SerdeStakeAccountMapToDelegationFormat(stake_delegations),
-            unused,
-            epoch,
-            stake_history,
-        }
-    }
-}
-
-impl From<Stakes<StakeAccount>> for SerdeStakeAccountsToStakeFormat {
-    fn from(stakes: Stakes<StakeAccount>) -> Self {
-        let Stakes {
-            vote_accounts,
-            stake_delegations,
-            unused,
-            epoch,
-            stake_history,
-        } = stakes;
-
-        Self {
-            vote_accounts,
-            stake_delegations: SerdeStakeAccountMapToStakeFormat(stake_delegations),
-            unused,
-            epoch,
-            stake_history,
-        }
-    }
-}
-
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Serialize)]
-struct SerdeStakeAccountsToDelegationFormat {
-    vote_accounts: VoteAccounts,
-    stake_delegations: SerdeStakeAccountMapToDelegationFormat,
-    unused: u64,
-    epoch: Epoch,
-    stake_history: StakeHistory,
-}
-
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Serialize)]
-struct SerdeStakeAccountsToStakeFormat {
-    vote_accounts: VoteAccounts,
-    stake_delegations: SerdeStakeAccountMapToStakeFormat,
-    unused: u64,
-    epoch: Epoch,
-    stake_history: StakeHistory,
-}
-
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-struct SerdeStakeAccountMapToDelegationFormat(ImHashMap<Pubkey, StakeAccount>);
-impl Serialize for SerdeStakeAccountMapToDelegationFormat {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut s = serializer.serialize_map(Some(self.0.len()))?;
-        for (pubkey, stake_account) in self.0.iter() {
-            s.serialize_entry(pubkey, stake_account.delegation())?;
-        }
-        s.end()
-    }
-}
-
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-struct SerdeStakeAccountMapToStakeFormat(ImHashMap<Pubkey, StakeAccount>);
-impl Serialize for SerdeStakeAccountMapToStakeFormat {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut s = serializer.serialize_map(Some(self.0.len()))?;
-        for (pubkey, stake_account) in self.0.iter() {
-            s.serialize_entry(pubkey, stake_account.stake())?;
-        }
-        s.end()
-    }
-}
-
-/// Simplified, intermediate representation of [`Stakes<T>`]
+/// Wire format of [`Stakes<T>`] in the snapshot manifest, which startup no longer uses.
 ///
-/// Its bincode serializaiton format is identical as Stakes<T>, but allows faster
-/// deserialization without creating im::HashMap (such conversion is deferred until
-/// data is actually needed).
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct DeserializableStakes<T> {
-    pub vote_accounts: VoteAccounts,
-    pub stake_delegations: Vec<(Pubkey, T)>,
+/// Reads skip the vote accounts and stake delegations without parsing their elements. Stable-abi
+/// builds decode them, so the sample roundtrips and matches the populated serialize-side digest.
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
+)]
+#[derive(Clone, Debug, SchemaRead)]
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+pub(crate) struct DeserializableDelegationStakes {
+    // Sampled as `VoteAccounts` (as the serialize side does), with each `VoteAccount` reduced to
+    // its written `AccountSharedData`.
+    #[cfg_attr(
+        feature = "stable-abi",
+        stable_abi_sample(with = "stable_abi_sample_vote_accounts(rng)")
+    )]
+    #[cfg_attr(
+        not(feature = "stable-abi"),
+        wincode(with = "DiscardSeq<(Pubkey, (u64, AccountSharedData)), BincodeLen>")
+    )]
+    pub unused_vote_accounts: Vec<(Pubkey, (u64, AccountSharedData))>,
+    // Sampled as `StakeAccount`s (as the serialize side does) reduced to the written `Delegation`.
+    #[cfg_attr(
+        feature = "stable-abi",
+        stable_abi_sample(with = "stable_abi_sample_stake_delegations(rng)")
+    )]
+    #[cfg_attr(
+        not(feature = "stable-abi"),
+        wincode(with = "DiscardSeq<(Pubkey, Delegation), BincodeLen>")
+    )]
+    pub unused_stake_delegations: Vec<(Pubkey, Delegation)>,
     pub unused: u64,
     pub epoch: Epoch,
     pub stake_history: StakeHistory,
+}
+
+#[cfg(feature = "stable-abi")]
+fn stable_abi_sample_vote_accounts(
+    rng: &mut (impl solana_frozen_abi::rand::RngCore + ?Sized),
+) -> Vec<(Pubkey, (u64, AccountSharedData))> {
+    let vote_accounts = VoteAccounts::random(rng);
+    vote_accounts
+        .as_ref()
+        .iter()
+        .map(|(pubkey, (stake, account))| (*pubkey, (*stake, AccountSharedData::from(account))))
+        .collect()
+}
+
+#[cfg(feature = "stable-abi")]
+fn stable_abi_sample_stake_delegations(
+    rng: &mut (impl solana_frozen_abi::rand::RngCore + ?Sized),
+) -> Vec<(Pubkey, Delegation)> {
+    use solana_frozen_abi::stable_abi::{context::SequenceLenMax, sample_collection_sized};
+    let stake_accounts: Vec<(Pubkey, StakeAccount)> =
+        sample_collection_sized(rng, SequenceLenMax(1));
+    stake_accounts
+        .into_iter()
+        .map(|(pubkey, account)| (pubkey, *account.delegation()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::{stake_utils, stakes::StakesCache},
+        crate::{serde_snapshot::deserialize_wincode_from, stake_utils, stakes::StakesCache},
         rand::Rng,
-        serde::Deserialize,
         solana_rent::Rent,
-        solana_stake_interface::state::Delegation,
         solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
         solana_vote_program::vote_state,
     };
 
     #[test]
-    fn test_serde_stakes_to_stake_format() {
-        let mut stake_delegations = ImHashMap::new();
-        let vote_pubkey = Pubkey::new_unique();
-        let node_pubkey = Pubkey::new_unique();
-        stake_delegations.insert(
-            Pubkey::new_unique(),
-            StakeAccount::try_from(stake_utils::create_stake_account(
-                &Pubkey::new_unique(),
-                &vote_pubkey,
-                &vote_state::create_v4_account_with_authorized(
-                    &node_pubkey,
-                    &vote_pubkey,
-                    [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-                    &vote_pubkey,
-                    0,
-                    &vote_pubkey,
-                    0,
-                    &vote_pubkey,
-                    1_000_000_000,
-                ),
-                &Rent::default(),
-                1_000_000_000,
-            ))
-            .unwrap(),
-        );
-
-        let stake_account_stakes = Stakes {
-            vote_accounts: VoteAccounts::default(),
-            stake_delegations,
-            unused: 0,
-            epoch: 0,
-            stake_history: StakeHistory::default(),
-        };
-
-        let wrapped_stakes = SerdeStakesToStakeFormat::Account(stake_account_stakes.clone());
-        let serialized_stakes = bincode::serialize(&wrapped_stakes).unwrap();
-        let stake_stakes = Stakes::from_deserialized(
-            bincode::deserialize::<DeserializableStakes<Stake>>(&serialized_stakes).unwrap(),
-        );
-        let expected_stake_stakes = Stakes::<Stake>::from(stake_account_stakes);
-        assert_eq!(expected_stake_stakes, stake_stakes);
-    }
-
-    #[test]
-    fn test_serde_stakes_to_delegation_format() {
-        #[derive(Debug, Serialize)]
+    fn test_stakes_to_delegation_format() {
+        #[derive(Debug, SchemaWrite)]
         struct SerializableDummy {
             head: String,
-            #[serde(serialize_with = "serialize_stake_accounts_to_delegation_format")]
             stakes: Stakes<StakeAccount>,
             tail: String,
         }
 
-        #[derive(Debug, Deserialize)]
+        #[derive(Debug, SchemaRead)]
         struct DeserializableDummy {
             head: String,
-            stakes: DeserializableStakes<Delegation>,
+            stakes: DeserializableDelegationStakes,
             tail: String,
         }
 
@@ -281,13 +176,13 @@ mod tests {
                 commission_bps,
                 &vote_pubkey,
                 0,
-                &vote_pubkey,
+                &node_pubkey,
                 rng.random_range(0..1_000_000), // lamports
             );
-            stakes_cache.check_and_store(&vote_pubkey, &vote_account, None);
+            stakes_cache.check_and_store(&vote_pubkey, &vote_account, None, false, false);
             for _ in 0..rng.random_range(10usize..20) {
                 let stake_pubkey = solana_pubkey::new_rand();
-                let rent = Rent::with_slots_per_epoch(rng.random());
+                let rent = Rent::free();
                 let stake_account = stake_utils::create_stake_account(
                     &stake_pubkey, // authorized
                     &vote_pubkey,
@@ -295,7 +190,7 @@ mod tests {
                     &rent,
                     rng.random_range(0..1_000_000), // lamports
                 );
-                stakes_cache.check_and_store(&stake_pubkey, &stake_account, None);
+                stakes_cache.check_and_store(&stake_pubkey, &stake_account, None, false, false);
             }
         }
         let stakes: Stakes<StakeAccount> = stakes_cache.stakes().clone();
@@ -307,20 +202,22 @@ mod tests {
             tail: String::from("dummy-tail"),
         };
         assert!(dummy.stakes.vote_accounts().as_ref().len() >= 5);
-        let data = bincode::serialize(&dummy).unwrap();
-        let other: DeserializableDummy = bincode::deserialize(&data).unwrap();
+        let data = wincode::serialize(&dummy).unwrap();
+        let other: DeserializableDummy =
+            deserialize_wincode_from(std::io::Cursor::new(&data)).unwrap();
         assert_eq!(other.head, dummy.head);
         assert_eq!(other.tail, dummy.tail);
-
-        assert!(other.stakes.vote_accounts.as_ref().len() >= 5);
-        assert_eq!(other.stakes.vote_accounts, stakes.vote_accounts);
 
         assert_eq!(other.stakes.epoch, stakes.epoch);
         assert_eq!(other.stakes.stake_history, stakes.stake_history);
 
-        assert!(other.stakes.stake_delegations.len() >= 50);
-        // DeserializableStakes doesn't preserve same order of elements as Stakes, compare converted
-        let other_stakes = Stakes::from_deserialized(other.stakes);
-        assert_eq!(other_stakes, dummy.stakes.into());
+        assert_eq!(
+            other.stakes.unused_vote_accounts.is_empty(),
+            !cfg!(feature = "stable-abi")
+        );
+        assert_eq!(
+            other.stakes.unused_stake_delegations.is_empty(),
+            !cfg!(feature = "stable-abi")
+        );
     }
 }

@@ -1,20 +1,12 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
+#![cfg(feature = "agave-unstable-api")]
 #![allow(clippy::arithmetic_side_effects)]
 
 pub use {
     crate::extract_memos::extract_and_fmt_memos,
     solana_reward_info::RewardType,
     solana_transaction_status_client_types::{
-        option_serializer, ConfirmedTransactionStatusWithSignature, EncodeError,
-        EncodedConfirmedBlock, EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction,
+        ConfirmedTransactionStatusWithSignature, EncodeError, EncodedConfirmedBlock,
+        EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction,
         EncodedTransactionWithStatusMeta, InnerInstruction, InnerInstructions, Reward, Rewards,
         TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionDetails,
         TransactionStatus, TransactionStatusMeta, TransactionTokenBalance, UiAccountsList,
@@ -22,33 +14,37 @@ pub use {
         UiInstruction, UiLoadedAddresses, UiMessage, UiParsedInstruction, UiParsedMessage,
         UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiTransaction,
         UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
-        UiTransactionTokenBalance,
+        UiTransactionTokenBalance, option_serializer,
     },
 };
 use {
     crate::{
         option_serializer::OptionSerializer,
-        parse_accounts::{parse_legacy_message_accounts, parse_v0_message_accounts},
+        parse_accounts::{
+            parse_legacy_message_accounts, parse_v0_message_accounts, parse_v1_message_accounts,
+        },
         parse_instruction::parse,
     },
     agave_reserved_account_keys::ReservedAccountKeys,
-    base64::{prelude::BASE64_STANDARD, Engine},
+    base64::{Engine, prelude::BASE64_STANDARD},
     serde::{Deserialize, Serialize},
     solana_clock::{Slot, UnixTimestamp},
+    solana_entry::block_component::VersionedBlockMarker,
     solana_hash::Hash,
     solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT,
     solana_message::{
+        AccountKeys, Message, VersionedMessage,
         compiled_instruction::CompiledInstruction,
         v0::{self, LoadedAddresses, LoadedMessage},
-        AccountKeys, Message, VersionedMessage,
     },
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     solana_transaction::{
-        versioned::{TransactionVersion, VersionedTransaction},
         Transaction,
+        versioned::{TransactionVersion, VersionedTransaction},
     },
     solana_transaction_error::TransactionError,
+    solana_transaction_status_client_types::UiTransactionConfig,
     std::collections::HashSet,
     thiserror::Error,
 };
@@ -64,6 +60,10 @@ pub mod parse_system;
 pub mod parse_token;
 pub mod parse_vote;
 pub mod token_balances;
+
+fn serialize_versioned_transaction(transaction: &VersionedTransaction) -> Vec<u8> {
+    wincode::serialize(transaction).expect("serialize versioned transaction")
+}
 
 pub struct BlockEncodingOptions {
     pub transaction_details: TransactionDetails,
@@ -394,15 +394,17 @@ impl ConfirmedBlock {
 }
 
 // Confirmed block with type guarantees that transaction metadata is always
-// present, as well as a list of the entry data needed to cryptographically
-// verify the block. Used for uploading to BigTable.
-pub struct VersionedConfirmedBlockWithEntries {
+// present, as well as the entry data and block markers needed to
+// cryptographically verify the block. Used for uploading to BigTable.
+pub struct VersionedConfirmedBlockWithSplitComponents {
     pub block: VersionedConfirmedBlock,
     pub entries: Vec<EntrySummary>,
+    pub markers: Vec<VersionedBlockMarker>,
 }
 
 // Data needed to reconstruct an Entry, given an ordered list of transactions in
 // a block. Used for uploading to BigTable.
+#[derive(Clone, Copy)]
 pub struct EntrySummary {
     pub num_hashes: u64,
     pub hash: Hash,
@@ -570,6 +572,7 @@ impl VersionedTransactionWithStatusMeta {
                 );
                 parse_v0_message_accounts(&loaded_message)
             }
+            VersionedMessage::V1(message) => parse_v1_message_accounts(message),
         };
 
         Ok(EncodedTransactionWithStatusMeta {
@@ -638,14 +641,14 @@ impl EncodableWithMeta for VersionedTransaction {
     ) -> Self::Encoded {
         match encoding {
             UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(serialize_versioned_transaction(self)).into_string(),
             ),
             UiTransactionEncoding::Base58 => EncodedTransaction::Binary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(serialize_versioned_transaction(self)).into_string(),
                 TransactionBinaryEncoding::Base58,
             ),
             UiTransactionEncoding::Base64 => EncodedTransaction::Binary(
-                BASE64_STANDARD.encode(bincode::serialize(self).unwrap()),
+                BASE64_STANDARD.encode(serialize_versioned_transaction(self)),
                 TransactionBinaryEncoding::Base64,
             ),
             UiTransactionEncoding::Json => self.json_encode(),
@@ -658,6 +661,9 @@ impl EncodableWithMeta for VersionedTransaction {
                     VersionedMessage::V0(message) => {
                         message.encode_with_meta(UiTransactionEncoding::JsonParsed, meta)
                     }
+                    VersionedMessage::V1(message) => {
+                        message.encode(UiTransactionEncoding::JsonParsed)
+                    }
                 },
             }),
         }
@@ -668,6 +674,7 @@ impl EncodableWithMeta for VersionedTransaction {
             message: match &self.message {
                 VersionedMessage::Legacy(message) => message.encode(UiTransactionEncoding::Json),
                 VersionedMessage::V0(message) => message.json_encode(),
+                VersionedMessage::V1(message) => message.encode(UiTransactionEncoding::Json),
             },
         })
     }
@@ -678,14 +685,14 @@ impl Encodable for VersionedTransaction {
     fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
         match encoding {
             UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(serialize_versioned_transaction(self)).into_string(),
             ),
             UiTransactionEncoding::Base58 => EncodedTransaction::Binary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(serialize_versioned_transaction(self)).into_string(),
                 TransactionBinaryEncoding::Base58,
             ),
             UiTransactionEncoding::Base64 => EncodedTransaction::Binary(
-                BASE64_STANDARD.encode(bincode::serialize(self).unwrap()),
+                BASE64_STANDARD.encode(serialize_versioned_transaction(self)),
                 TransactionBinaryEncoding::Base64,
             ),
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
@@ -696,6 +703,9 @@ impl Encodable for VersionedTransaction {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
                         VersionedMessage::V0(message) => {
+                            message.encode(UiTransactionEncoding::JsonParsed)
+                        }
+                        VersionedMessage::V1(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
                     },
@@ -710,14 +720,14 @@ impl Encodable for Transaction {
     fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
         match encoding {
             UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(wincode::serialize(self).unwrap()).into_string(),
             ),
             UiTransactionEncoding::Base58 => EncodedTransaction::Binary(
-                bs58::encode(bincode::serialize(self).unwrap()).into_string(),
+                bs58::encode(wincode::serialize(self).unwrap()).into_string(),
                 TransactionBinaryEncoding::Base58,
             ),
             UiTransactionEncoding::Base64 => EncodedTransaction::Binary(
-                BASE64_STANDARD.encode(bincode::serialize(self).unwrap()),
+                BASE64_STANDARD.encode(wincode::serialize(self).unwrap()),
                 TransactionBinaryEncoding::Base64,
             ),
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
@@ -760,6 +770,7 @@ impl Encodable for Message {
                     })
                     .collect(),
                 address_table_lookups: None,
+                transaction_config: None,
             })
         } else {
             UiMessage::Raw(UiRawMessage {
@@ -774,6 +785,7 @@ impl Encodable for Message {
                     })
                     .collect(),
                 address_table_lookups: None,
+                transaction_config: None,
             })
         }
     }
@@ -802,6 +814,7 @@ impl Encodable for v0::Message {
                     })
                     .collect(),
                 address_table_lookups: None,
+                transaction_config: None,
             })
         } else {
             UiMessage::Raw(UiRawMessage {
@@ -816,6 +829,7 @@ impl Encodable for v0::Message {
                     })
                     .collect(),
                 address_table_lookups: None,
+                transaction_config: None,
             })
         }
     }
@@ -853,6 +867,7 @@ impl EncodableWithMeta for v0::Message {
                 address_table_lookups: Some(
                     self.address_table_lookups.iter().map(Into::into).collect(),
                 ),
+                transaction_config: None,
             })
         } else {
             self.json_encode()
@@ -873,7 +888,49 @@ impl EncodableWithMeta for v0::Message {
             address_table_lookups: Some(
                 self.address_table_lookups.iter().map(Into::into).collect(),
             ),
+            transaction_config: None,
         })
+    }
+}
+
+impl Encodable for solana_message::v1::Message {
+    type Encoded = UiMessage;
+    fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
+        if encoding == UiTransactionEncoding::JsonParsed {
+            let account_keys = AccountKeys::new(&self.account_keys, None);
+            UiMessage::Parsed(UiParsedMessage {
+                account_keys: parse_v1_message_accounts(self),
+                recent_blockhash: self.lifetime_specifier.to_string(),
+                instructions: self
+                    .instructions
+                    .iter()
+                    .map(|instruction| {
+                        parse_ui_instruction(
+                            instruction,
+                            &account_keys,
+                            Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
+                        )
+                    })
+                    .collect(),
+                address_table_lookups: None,
+                transaction_config: Some(UiTransactionConfig::from(&self.config)),
+            })
+        } else {
+            UiMessage::Raw(UiRawMessage {
+                header: self.header,
+                account_keys: self.account_keys.iter().map(ToString::to_string).collect(),
+                recent_blockhash: self.lifetime_specifier.to_string(),
+                instructions: self
+                    .instructions
+                    .iter()
+                    .map(|ix| {
+                        UiCompiledInstruction::from(ix, Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32))
+                    })
+                    .collect(),
+                address_table_lookups: None,
+                transaction_config: Some(UiTransactionConfig::from(&self.config)),
+            })
+        }
     }
 }
 
@@ -1024,5 +1081,41 @@ mod test {
         assert_eq!(encoded.slot, 42);
         assert_eq!(encoded.block_time, Some(1234567890));
         assert_eq!(encoded.transaction_index, Some(7));
+    }
+
+    #[test]
+    fn test_v1_binary_encoding_uses_wire_format() {
+        let message = solana_message::v1::Message::new(
+            solana_message::MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            solana_message::v1::TransactionConfig::empty(),
+            solana_hash::Hash::new_from_array([7; solana_hash::HASH_BYTES]),
+            vec![
+                solana_pubkey::Pubkey::new_unique(),
+                solana_pubkey::Pubkey::new_unique(),
+            ],
+            vec![],
+        );
+        let transaction = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::default()],
+            message: solana_message::VersionedMessage::V1(message),
+        };
+
+        let EncodedTransaction::Binary(encoded, TransactionBinaryEncoding::Base64) =
+            transaction.encode(UiTransactionEncoding::Base64)
+        else {
+            panic!("expected binary base64 output");
+        };
+        let bytes = BASE64_STANDARD.decode(&encoded).unwrap();
+
+        assert_eq!(bytes[0], solana_message::v1::V1_PREFIX);
+        assert_eq!(bytes, wincode::serialize(&transaction).unwrap());
+        assert_eq!(
+            EncodedTransaction::Binary(encoded, TransactionBinaryEncoding::Base64).decode(),
+            Some(transaction)
+        );
     }
 }

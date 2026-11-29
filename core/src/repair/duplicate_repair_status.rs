@@ -206,18 +206,15 @@ impl AncestorRequestStatus {
         response_slot_hashes: Vec<(Slot, Hash)>,
         blockstore: &Blockstore,
     ) -> Option<DuplicateAncestorDecision> {
-        if let Some(did_get_response) = self.sampled_validators.get_mut(from_addr) {
-            if *did_get_response {
-                // If we've already received a response from this validator, return.
-                return None;
-            }
-            // Mark we got a response from this validator already
-            *did_get_response = true;
-            self.num_responses += 1;
-        } else {
-            // If this is not a response from one of the sampled validators, return.
+        // If this is not a response from one of the sampled validators, return.
+        let did_get_response = self.sampled_validators.get_mut(from_addr)?;
+        if *did_get_response {
+            // If we've already received a response from this validator, return.
             return None;
         }
+        // Mark we got a response from this validator already
+        *did_get_response = true;
+        self.num_responses += 1;
 
         let validators_with_same_response = self
             .ancestor_request_responses
@@ -614,9 +611,11 @@ pub mod tests {
 
         // Try adding a response from an invalid peer, should not be registered
         let rand_addr = create_rand_socket_addr();
-        assert!(status
-            .add_response(&rand_addr, vec![(99, Hash::new_unique())], &blockstore)
-            .is_none());
+        assert!(
+            status
+                .add_response(&rand_addr, vec![(99, Hash::new_unique())], &blockstore)
+                .is_none()
+        );
         assert_eq!(status.num_responses, 0);
         assert!(status.ancestor_request_responses.is_empty());
     }
@@ -647,9 +646,11 @@ pub mod tests {
             } else {
                 incorrect_ancestors_response.clone()
             };
-            assert!(status
-                .add_response(responder_addr, response, &blockstore)
-                .is_none());
+            assert!(
+                status
+                    .add_response(responder_addr, response, &blockstore)
+                    .is_none()
+            );
             assert_eq!(status.num_responses, 1);
             assert_eq!(status.ancestor_request_responses.len(), 1);
             let correct_responses = status

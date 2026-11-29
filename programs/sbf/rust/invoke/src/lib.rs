@@ -16,7 +16,7 @@ use {
             MAX_CPI_ACCOUNT_INFOS, MAX_CPI_INSTRUCTION_ACCOUNTS, MAX_CPI_INSTRUCTION_DATA_LEN,
         },
     },
-    solana_program_entrypoint::{ProgramResult, MAX_PERMITTED_DATA_INCREASE},
+    solana_program_entrypoint::{MAX_PERMITTED_DATA_INCREASE, ProgramResult},
     solana_program_error::ProgramError,
     solana_pubkey::{Pubkey, PubkeyError},
     solana_sbf_rust_invoke_dep::*,
@@ -94,7 +94,7 @@ fn process_instruction<'a>(
                 let instruction = system_instruction::create_account(
                     accounts[FROM_INDEX].key,
                     accounts[DERIVED_KEY1_INDEX].key,
-                    42,
+                    CREATE_ACCOUNT_LAMPORTS,
                     MAX_PERMITTED_DATA_INCREASE as u64,
                     program_id,
                 );
@@ -106,11 +106,11 @@ fn process_instruction<'a>(
 
                 assert_eq!(
                     accounts[FROM_INDEX].lamports(),
-                    from_lamports.saturating_sub(42)
+                    from_lamports.saturating_sub(CREATE_ACCOUNT_LAMPORTS)
                 );
                 assert_eq!(
                     accounts[DERIVED_KEY1_INDEX].lamports(),
-                    to_lamports.saturating_add(42)
+                    to_lamports.saturating_add(CREATE_ACCOUNT_LAMPORTS)
                 );
                 assert_eq!(program_id, accounts[DERIVED_KEY1_INDEX].owner);
                 assert_eq!(
@@ -388,11 +388,11 @@ fn process_instruction<'a>(
 
                 assert_eq!(
                     accounts[FROM_INDEX].lamports(),
-                    from_lamports.saturating_sub(1)
+                    from_lamports.saturating_sub(CREATE_ACCOUNT_LAMPORTS)
                 );
                 assert_eq!(
                     accounts[DERIVED_KEY2_INDEX].lamports(),
-                    to_lamports.saturating_add(1)
+                    to_lamports.saturating_add(CREATE_ACCOUNT_LAMPORTS)
                 );
                 let data = accounts[DERIVED_KEY2_INDEX].try_borrow_mut_data()?;
                 assert_eq!(data[0], 0x0e);
@@ -561,7 +561,7 @@ fn process_instruction<'a>(
             let instruction = system_instruction::create_account(
                 accounts[FROM_INDEX].key,
                 accounts[DERIVED_KEY1_INDEX].key,
-                42,
+                CREATE_ACCOUNT_LAMPORTS,
                 MAX_PERMITTED_DATA_INCREASE as u64,
                 program_id,
             );
@@ -913,7 +913,7 @@ fn process_instruction<'a>(
                         // TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE_MOVING_DATA_POINTER
                         // is that we don't move the data pointer past the
                         // RcBox. This is needed to avoid the "Invalid account
-                        // info pointer" check when stricter_abi_and_runtime_constraints is enabled.
+                        // info pointer" check when syscall_parameter_address_restrictions is enabled.
                         // This also means we don't need to update the
                         // serialized len like we do in the other test.
                         value: RefCell::new(slice::from_raw_parts_mut(
@@ -1068,7 +1068,7 @@ fn process_instruction<'a>(
             let realloc_program_id = accounts[REALLOC_PROGRAM_INDEX].key;
             let realloc_program_owner = accounts[REALLOC_PROGRAM_INDEX].owner;
             let invoke_program_id = accounts[INVOKE_PROGRAM_INDEX].key;
-            let stricter_abi_and_runtime_constraints = instruction_data[1];
+            let virtual_address_space_adjustments = instruction_data[1];
             let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
             let prev_len = account.data_len();
             let expected = account.data.borrow()[..new_len].to_vec();
@@ -1088,10 +1088,10 @@ fn process_instruction<'a>(
             )
             .unwrap();
 
-            // deserialize_parameters_unaligned predates realloc support, and
+            // deserialize_parameters_for_abiv0 predates realloc support, and
             // hardcodes the account data length to the original length.
             if !bpf_loader_deprecated::check_id(realloc_program_owner)
-                && stricter_abi_and_runtime_constraints == 0
+                && virtual_address_space_adjustments == 0
             {
                 assert_eq!(&*account.data.borrow(), &expected);
                 assert_eq!(
@@ -1131,7 +1131,7 @@ fn process_instruction<'a>(
             };
 
             let mut expected = account.data.borrow().to_vec();
-            let stricter_abi_and_runtime_constraints = instruction_data[1];
+            let virtual_address_space_adjustments = instruction_data[1];
             let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
             expected.extend_from_slice(&instruction_data[10..]);
             let mut instruction_data =
@@ -1151,7 +1151,7 @@ fn process_instruction<'a>(
             .unwrap();
 
             assert_eq!(*account.data.borrow(), &prev_data[..new_len]);
-            if stricter_abi_and_runtime_constraints == 0 {
+            if virtual_address_space_adjustments == 0 {
                 assert_eq!(
                     unsafe {
                         slice::from_raw_parts(
@@ -1277,6 +1277,62 @@ fn process_instruction<'a>(
             )
             .unwrap();
         }
+        TEST_CPI_INVALID_LAMPORTS_RC => {
+            msg!("TEST_CPI_INVALID_LAMPORTS_RC");
+            const CALLEE_PROGRAM_INDEX: usize = 2;
+            let mut account = accounts[ARGUMENT_INDEX].clone();
+            account.lamports = unsafe {
+                let dst = accounts[0].data.borrow_mut().as_mut_ptr();
+                std::ptr::copy(
+                    std::mem::transmute::<Rc<RefCell<&mut u64>>, *const u8>(account.lamports),
+                    dst,
+                    32, // size_of::<RcBox>()
+                );
+                std::mem::transmute::<*mut u8, Rc<RefCell<&mut u64>>>(dst)
+            };
+            let callee_program_id = accounts[CALLEE_PROGRAM_INDEX].key;
+
+            invoke(
+                &create_instruction(
+                    *callee_program_id,
+                    &[
+                        (accounts[ARGUMENT_INDEX].key, true, false),
+                        (callee_program_id, false, false),
+                    ],
+                    vec![],
+                ),
+                &[account, accounts[1].clone(), accounts[2].clone()],
+            )
+            .unwrap();
+        }
+        TEST_CPI_INVALID_DATA_RC => {
+            msg!("TEST_CPI_INVALID_DATA_RC");
+            const CALLEE_PROGRAM_INDEX: usize = 2;
+            let mut account = accounts[ARGUMENT_INDEX].clone();
+            account.data = unsafe {
+                let dst = accounts[0].data.borrow_mut().as_mut_ptr();
+                std::ptr::copy(
+                    std::mem::transmute::<Rc<RefCell<&mut [u8]>>, *const u8>(account.data),
+                    dst,
+                    32, // size_of::<RcBox>()
+                );
+                std::mem::transmute::<*mut u8, Rc<RefCell<&mut [u8]>>>(dst)
+            };
+            let callee_program_id = accounts[CALLEE_PROGRAM_INDEX].key;
+
+            invoke(
+                &create_instruction(
+                    *callee_program_id,
+                    &[
+                        (accounts[ARGUMENT_INDEX].key, true, false),
+                        (callee_program_id, false, false),
+                    ],
+                    vec![],
+                ),
+                &[account, accounts[1].clone(), accounts[2].clone()],
+            )
+            .unwrap();
+        }
         TEST_READ_ACCOUNT => {
             msg!("TEST_READ_ACCOUNT");
             let account_index = instruction_data[1] as usize;
@@ -1310,25 +1366,14 @@ fn process_instruction<'a>(
                 usize::from_le_bytes(instruction_data[19..27].try_into().unwrap());
             let invoke_struction = &instruction_data[27..];
 
+            let account = &accounts[ARGUMENT_INDEX];
             let old_data = if clone_data {
-                let prev = accounts[ARGUMENT_INDEX].try_borrow_data().unwrap().as_ptr();
-
-                let data = accounts[ARGUMENT_INDEX].try_borrow_data().unwrap().to_vec();
-
-                let old = accounts[ARGUMENT_INDEX].data.replace(data.leak());
-
-                let post = accounts[ARGUMENT_INDEX].try_borrow_data().unwrap().as_ptr();
-
-                if std::ptr::eq(prev, post) {
-                    panic!("failed to clone the data");
-                }
-
+                let old = account.data.borrow().to_vec();
+                account.data.borrow_mut().copy_from_slice(&old);
                 Some(old)
             } else {
                 None
             };
-
-            let account = &accounts[ARGUMENT_INDEX];
 
             if resize != 0 {
                 account.resize(resize).unwrap();
@@ -1340,7 +1385,7 @@ fn process_instruction<'a>(
             }
 
             if !invoke_struction.is_empty() {
-                // Invoke another program. With stricter_abi_and_runtime_constraints, before CPI the callee will update the accounts (incl resizing)
+                // Invoke another program. With virtual_address_space_adjustments, before CPI the callee will update the accounts (incl resizing)
                 // so the pointer may change.
                 let invoked_program_id = accounts[INVOKED_PROGRAM_INDEX].key;
 
@@ -1360,10 +1405,11 @@ fn process_instruction<'a>(
             }
 
             if post_write_offset != 0 {
-                if let Some(old) = old_data {
-                    old[post_write_offset] ^= 0xe5;
+                // Ensure we still have access to the the account
+                if let Some(old_data) = old_data {
+                    account.data.borrow_mut()[post_write_offset] =
+                        old_data[post_write_offset] ^ 0xe5;
                 } else {
-                    // Ensure we still have access to the correct account
                     account.data.borrow_mut()[post_write_offset] ^= 0xe5;
                 }
             }
@@ -1394,11 +1440,11 @@ fn process_instruction<'a>(
             let stack = unsafe {
                 slice::from_raw_parts_mut(
                     MM_STACK_START as *mut u8,
-                    MAX_CALL_DEPTH * STACK_FRAME_SIZE * 2,
+                    MAX_CALL_DEPTH * STACK_FRAME_SIZE,
                 )
             };
 
-            #[cfg(not(target_feature = "dynamic-frames"))]
+            #[cfg(all(not(target_feature = "dynamic-frames"), not(feature = "sbpf-v3")))]
             // We don't know in which frame we are now, so we skip a few (10) frames at the start
             // which might have been used by the current call stack. We check that the memory for
             // the 10..MAX_CALL_DEPTH frames is zeroed. Then we write a sentinel value, and in the
@@ -1407,12 +1453,22 @@ fn process_instruction<'a>(
             // When we don't have dynamic stack frames, the stack grows from lower addresses
             // to higher addresses, so we compare accordingly.
             for i in 10..MAX_CALL_DEPTH {
-                let stack = &mut stack[i * STACK_FRAME_SIZE * 2..][..STACK_FRAME_SIZE];
+                let stack = &mut stack[i * STACK_FRAME_SIZE..(i + 1) * STACK_FRAME_SIZE];
                 assert!(stack == &ZEROS[..STACK_FRAME_SIZE], "stack not zeroed");
                 stack.fill(42);
             }
 
-            #[cfg(target_feature = "dynamic-frames")]
+            #[cfg(feature = "sbpf-v3")]
+            // In sbpfv3, we don't have stack gaps nor dynamic frames, so this code is similar
+            // to the one above, but we can't index from `i * STACK_FRAME_SIZE * 2`. Instead,
+            // we do `i * STACK_FRAME_SIZE`.
+            for i in 10..MAX_CALL_DEPTH {
+                let stack = &mut stack[i * STACK_FRAME_SIZE..(i + 1) * STACK_FRAME_SIZE];
+                assert!(stack == &ZEROS[..STACK_FRAME_SIZE], "stack not zeroed");
+                stack.fill(42);
+            }
+
+            #[cfg(all(target_feature = "dynamic-frames", feature = "sbpf-v3"))]
             // When we have dynamic frames, the stack grows from the higher addresses, so we
             // compare from zero until the beginning of a function frame.
             unsafe {
@@ -1433,116 +1489,6 @@ fn process_instruction<'a>(
                     instruction_data.to_vec(),
                 ),
                 accounts,
-            )
-            .unwrap();
-        }
-        TEST_ACCOUNT_INFO_IN_ACCOUNT => {
-            msg!("TEST_ACCOUNT_INFO_IN_ACCOUNT");
-
-            let account_offset = usize::from_le_bytes(instruction_data[1..9].try_into().unwrap());
-
-            let mut instruction_data = vec![TEST_WRITE_ACCOUNT, 1];
-            instruction_data.extend_from_slice(&1u64.to_le_bytes());
-            instruction_data.push(1);
-
-            let data = accounts[ARGUMENT_INDEX].data.borrow().as_ptr();
-            let len = accounts.len();
-
-            let account_info_in_account: &mut [AccountInfo] = unsafe {
-                std::slice::from_raw_parts_mut(data.add(account_offset) as *mut AccountInfo, len)
-            };
-
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    accounts.as_ptr(),
-                    account_info_in_account.as_mut_ptr(),
-                    len,
-                );
-            }
-
-            invoke(
-                &create_instruction(
-                    *program_id,
-                    &[
-                        (program_id, false, false),
-                        (accounts[1].key, true, false),
-                        (accounts[0].key, false, false),
-                    ],
-                    instruction_data.to_vec(),
-                ),
-                account_info_in_account,
-            )
-            .unwrap();
-        }
-        TEST_ACCOUNT_INFO_LAMPORTS_RC => {
-            msg!("TEST_ACCOUNT_INFO_LAMPORTS_RC_IN_ACCOUNT");
-
-            let mut account0 = accounts[0].clone();
-            let account1 = accounts[1].clone();
-            let account2 = accounts[2].clone();
-
-            account0.lamports = unsafe {
-                let dst = account1.data.borrow_mut().as_mut_ptr();
-                // 32 = size_of::<RcBox>()
-                std::ptr::copy(
-                    std::mem::transmute::<Rc<RefCell<&mut u64>>, *const u8>(account0.lamports),
-                    dst,
-                    32,
-                );
-                std::mem::transmute::<*mut u8, Rc<RefCell<&mut u64>>>(dst)
-            };
-
-            let mut instruction_data = vec![TEST_WRITE_ACCOUNT, 1];
-            instruction_data.extend_from_slice(&1u64.to_le_bytes());
-            instruction_data.push(1);
-
-            invoke(
-                &create_instruction(
-                    *program_id,
-                    &[
-                        (program_id, false, false),
-                        (accounts[1].key, true, false),
-                        (accounts[0].key, false, false),
-                    ],
-                    instruction_data.to_vec(),
-                ),
-                &[account0, account1, account2],
-            )
-            .unwrap();
-        }
-        TEST_ACCOUNT_INFO_DATA_RC => {
-            msg!("TEST_ACCOUNT_INFO_DATA_RC_IN_ACCOUNT");
-
-            let mut account0 = accounts[0].clone();
-            let account1 = accounts[1].clone();
-            let account2 = accounts[2].clone();
-
-            account0.data = unsafe {
-                let dst = account1.data.borrow_mut().as_mut_ptr();
-                // 32 = size_of::<RcBox>()
-                std::ptr::copy(
-                    std::mem::transmute::<Rc<RefCell<&mut [u8]>>, *const u8>(account0.data),
-                    dst,
-                    32,
-                );
-                std::mem::transmute::<*mut u8, Rc<RefCell<&mut [u8]>>>(dst)
-            };
-
-            let mut instruction_data = vec![TEST_WRITE_ACCOUNT, 1];
-            instruction_data.extend_from_slice(&1u64.to_le_bytes());
-            instruction_data.push(1);
-
-            invoke(
-                &create_instruction(
-                    *program_id,
-                    &[
-                        (program_id, false, false),
-                        (accounts[1].key, true, false),
-                        (accounts[0].key, false, false),
-                    ],
-                    instruction_data.to_vec(),
-                ),
-                &[account0, account1, account2],
             )
             .unwrap();
         }
@@ -1650,8 +1596,10 @@ struct RcBox<T> {
 
 #[allow(invalid_reference_casting)]
 unsafe fn overwrite_account_data(account: &AccountInfo, data: Rc<RefCell<&mut [u8]>>) {
-    std::ptr::write_volatile(
-        &account.data as *const _ as usize as *mut Rc<RefCell<&mut [u8]>>,
-        data,
-    );
+    unsafe {
+        std::ptr::write_volatile(
+            &account.data as *const _ as usize as *mut Rc<RefCell<&mut [u8]>>,
+            data,
+        );
+    }
 }

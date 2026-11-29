@@ -8,9 +8,12 @@ repository = { workspace = true }
 homepage = { workspace = true }
 license = { workspace = true }
 edition = { workspace = true }
+rust-version = { workspace = true }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+rustdoc-args = ["--cfg=docsrs"]
 
 [lib]
 name = "solana_genesis"
@@ -18,6 +21,7 @@ name = "solana_genesis"
 [[bin]]
 name = "solana-genesis"
 path = "src/main.rs"
+required-features = ["agave-unstable-api"]
 
 [features]
 default = ["agave-unstable-api"]
@@ -28,48 +32,52 @@ agave-feature-set = { workspace = true }
 agave-logger = { workspace = true }
 agave-snapshots = { workspace = true }
 base64 = { workspace = true }
-bincode = { workspace = true }
 clap = { workspace = true }
 itertools = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-solana-account = "=3.3.0"
+solana-account = { workspace = true }
 solana-bls-signatures = { workspace = true }
 solana-clap-utils = { workspace = true }
 solana-cli-config = { workspace = true }
-solana-clock = "=3.0.0"
-solana-cluster-type = "=3.0.0"
-solana-commitment-config = "=3.1.0"
+solana-clock = { workspace = true }
+solana-cluster-type = { workspace = true }
+solana-commitment-config = { workspace = true }
 solana-entry = { workspace = true }
-solana-epoch-schedule = "=3.0.0"
-solana-feature-gate-interface = "=3.0.0"
-solana-fee-calculator = "=3.0.0"
-solana-genesis-config = "=3.0.0"
+solana-epoch-schedule = { workspace = true }
+solana-feature-gate-interface = { workspace = true }
+solana-fee-calculator = { workspace = true }
+solana-genesis-config = { workspace = true }
 solana-genesis-utils = { workspace = true }
-solana-inflation = "=3.0.0"
-solana-keypair = "=3.1.0"
+solana-inflation = { workspace = true }
+solana-keypair = { workspace = true }
 solana-ledger = { workspace = true }
-solana-loader-v3-interface = "6.1.0"
-solana-native-token = "=3.0.0"
-solana-poh-config = "=3.0.0"
-solana-pubkey = { version = "=4.0.0", default-features = false }
-solana-rent = "=3.0.0"
+solana-loader-v3-interface = { workspace = true, features = ["wincode"] }
+solana-native-token = { workspace = true }
+solana-poh-config = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-rent = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
 solana-runtime = { workspace = true }
-solana-sdk-ids = "=3.1.0"
-solana-signer = "=3.0.0"
-solana-stake-interface = { version = "=2.0.2", features = ["borsh"] }
-solana-time-utils = "3.0.0"
+solana-sdk-ids = { workspace = true }
+solana-signer = { workspace = true }
+solana-stake-interface = { workspace = true, features = ["borsh"] }
+solana-time-utils = { workspace = true }
 solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
 tempfile = { workspace = true }
+wincode = { workspace = true }
 
 [dev-dependencies]
+bs58 = { workspace = true, features = ["std"] }
 solana-borsh = { workspace = true }
 solana-genesis = { path = ".", features = ["agave-unstable-api"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
-solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
-solana-vote = { workspace = true }
+solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-vote = { path = "../vote", features = ["agave-unstable-api"] }
 test-case = { workspace = true }
+
+[lints]
+workspace = true

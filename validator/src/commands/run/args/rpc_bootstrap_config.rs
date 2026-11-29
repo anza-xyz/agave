@@ -3,7 +3,7 @@ use {
         bootstrap::RpcBootstrapConfig,
         commands::{FromClapArgMatches, Result},
     },
-    clap::{value_t, Arg, ArgMatches},
+    clap::{Arg, ArgMatches, value_t},
     solana_genesis_utils::MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
     std::sync::LazyLock,
 };
@@ -104,7 +104,7 @@ mod tests {
     use {
         super::*,
         crate::commands::run::args::{
-            tests::verify_args_struct_by_command_run_with_identity_setup, RunArgs,
+            RunArgs, tests::verify_args_struct_by_command_run_with_identity_setup,
         },
         solana_pubkey::Pubkey,
         std::{
@@ -164,7 +164,7 @@ mod tests {
                     8000,
                 )],
                 rpc_bootstrap_config: RpcBootstrapConfig {
-                    check_vote_account: Some("https://api.mainnet-beta.solana.com".to_string()),
+                    check_vote_account: Some("https://api.mainnet.solana.com".to_string()),
                     ..RpcBootstrapConfig::default()
                 },
                 ..default_run_args.clone()
@@ -176,7 +176,7 @@ mod tests {
                     "--entrypoint",
                     "127.0.0.1:8000",
                     "--check-vote-account",
-                    "https://api.mainnet-beta.solana.com",
+                    "https://api.mainnet.solana.com",
                 ],
                 expected_args,
             );

@@ -1,22 +1,13 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
-// Activate some of the Rust 2024 lints to make the future migration easier.
-#![warn(if_let_rescope)]
-#![warn(keyword_idents_2024)]
-#![warn(rust_2024_incompatible_pat)]
-#![warn(tail_expr_drop_order)]
-#![warn(unsafe_attr_outside_unsafe)]
-#![warn(unsafe_op_in_unsafe_fn)]
+#![cfg(feature = "agave-unstable-api")]
 
 #[cfg(target_os = "linux")]
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod gre;
+#[cfg(target_os = "linux")]
+pub(crate) mod lpm;
+#[cfg(target_os = "linux")]
+pub(crate) mod neighbors;
 #[cfg(target_os = "linux")]
 pub mod netlink;
 #[cfg(target_os = "linux")]
@@ -34,33 +25,66 @@ pub mod tx_loop;
 #[cfg(target_os = "linux")]
 pub mod umem;
 
-#[cfg(target_os = "linux")]
-pub use program::load_xdp_program;
-use std::io;
+pub mod ecn_codepoint;
+
+pub mod transmitter;
 
 #[cfg(target_os = "linux")]
-pub fn set_cpu_affinity(cpus: impl IntoIterator<Item = usize>) -> Result<(), io::Error> {
-    unsafe {
-        let mut cpu_set = std::mem::zeroed();
+pub use program::{LoadXdpProgramError, load_xdp_program};
+use std::{io, net::Ipv4Addr, num::ParseIntError};
 
-        for cpu in cpus {
-            libc::CPU_SET(cpu, &mut cpu_set);
-        }
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum InterfaceIpError {
+    #[error("invalid bond master index for {interface}: {source}")]
+    InvalidBondMasterIndex {
+        interface: String,
+        source: ParseIntError,
+    },
+    #[error("failed to resolve bond master IPv4 for {interface} (index {index}): {source}")]
+    ResolveBondMasterIp {
+        interface: String,
+        index: u32,
+        source: io::Error,
+    },
+    #[error("failed to resolve IPv4 address of {interface}: {source}")]
+    ResolveInterfaceIp {
+        interface: String,
+        source: io::Error,
+    },
+}
 
-        let result = libc::sched_setaffinity(
-            0,
-            std::mem::size_of::<libc::cpu_set_t>(),
-            &cpu_set as *const libc::cpu_set_t,
-        );
-        if result != 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+/// Returns the IPv4 address of the specified network interface.
+///
+/// If the interface is part of a bonded interface, returns the master's IPv4 address.
+#[cfg(target_os = "linux")]
+pub fn interface_ipv4(interface: &str) -> Result<Ipv4Addr, InterfaceIpError> {
+    if let Some(ip) = crate::transmitter::read_bond_master_ip(interface)? {
+        Ok(ip)
+    } else {
+        crate::device::NetworkDevice::new(interface)
+            .and_then(|device| device.ipv4_addr())
+            .map_err(|source| InterfaceIpError::ResolveInterfaceIp {
+                interface: interface.to_string(),
+                source,
+            })
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn set_cpu_affinity(_cpus: impl IntoIterator<Item = usize>) -> Result<(), io::Error> {
+pub fn interface_ipv4(_interface: &str) -> Result<Ipv4Addr, InterfaceIpError> {
+    unimplemented!()
+}
+
+/// Returns the IPv4 address of the device associated with the default route.
+#[cfg(target_os = "linux")]
+pub fn default_device_ipv4() -> Result<Ipv4Addr, io::Error> {
+    crate::device::NetworkDevice::new_from_default_route()
+        .map_err(io::Error::other)?
+        .ipv4_addr()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn default_device_ipv4() -> Result<Ipv4Addr, io::Error> {
     unimplemented!()
 }

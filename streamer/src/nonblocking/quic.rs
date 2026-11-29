@@ -4,33 +4,30 @@ use {
             connection_rate_limiter::ConnectionRateLimiter,
             qos::{ConnectionContext, OpaqueStreamerCounter, QosController},
         },
-        quic::{configure_server, QuicServerError, QuicStreamerConfig, StreamerStats},
-        streamer::StakedNodes,
+        quic::{QuicServerError, QuicStreamerConfig, StreamerStats, configure_server},
+        streamer::{ChannelSend, StakedNodes},
     },
     bytes::{BufMut, Bytes, BytesMut},
-    crossbeam_channel::{Sender, TrySendError},
-    futures::{stream::FuturesUnordered, Future, StreamExt as _},
+    crossbeam_channel::TrySendError,
+    futures::{Future, StreamExt as _, stream::FuturesUnordered},
     indexmap::map::{Entry, IndexMap},
-    quinn::{Accept, Connecting, Connection, Endpoint, EndpointConfig, TokioRuntime},
-    rand::{rng, Rng},
+    quinn::{Accept, Connecting, Connection, Endpoint},
+    rand::{Rng, rng},
     smallvec::SmallVec,
     solana_keypair::Keypair,
-    solana_measure::measure::Measure,
-    solana_net_utils::token_bucket::TokenBucket,
-    solana_packet::{Meta, PACKET_DATA_SIZE},
-    solana_perf::packet::{BytesPacket, PacketBatch},
+    solana_net_utils::{quic_socket::QuicSocket, token_bucket::TokenBucket},
+    solana_perf::packet::{BytesPacket, Meta, PacketBatch},
     solana_pubkey::Pubkey,
-    solana_signature::Signature,
-    solana_tls_utils::get_pubkey_from_tls_certificate,
-    solana_transaction_metrics_tracker::signature_if_should_track_packet,
+    solana_tls_utils::get_remote_pubkey,
     std::{
         array, fmt,
         iter::repeat_with,
-        net::{IpAddr, SocketAddr, UdpSocket},
+        net::{IpAddr, SocketAddr},
+        ops::RangeInclusive,
         pin::Pin,
         sync::{
-            atomic::{AtomicU64, Ordering},
             Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
         },
         task::Poll,
         time::{Duration, Instant},
@@ -46,7 +43,7 @@ use {
         // introduce any other awaits while holding the RwLock.
         select,
         task::JoinHandle,
-        time::timeout,
+        time::{sleep, timeout},
     },
     tokio_util::{sync::CancellationToken, task::TaskTracker},
 };
@@ -60,10 +57,6 @@ const CONNECTION_CLOSE_REASON_DROPPED_ENTRY: &[u8] = b"dropped";
 
 pub(crate) const CONNECTION_CLOSE_CODE_DISALLOWED: u32 = 2;
 pub(crate) const CONNECTION_CLOSE_REASON_DISALLOWED: &[u8] = b"disallowed";
-
-pub(crate) const CONNECTION_CLOSE_CODE_EXCEED_MAX_STREAM_COUNT: u32 = 3;
-pub(crate) const CONNECTION_CLOSE_REASON_EXCEED_MAX_STREAM_COUNT: &[u8] =
-    b"exceed_max_stream_count";
 
 const CONNECTION_CLOSE_CODE_TOO_MANY: u32 = 4;
 const CONNECTION_CLOSE_REASON_TOO_MANY: &[u8] = b"too_many";
@@ -90,6 +83,22 @@ pub(crate) const MAX_RTT: Duration = Duration::from_millis(320);
 /// as this would break some BDP calculations and assign zero bandwidth
 pub(crate) const MIN_RTT: Duration = Duration::from_millis(2);
 
+/// How many RTTs worth of delay can we tolerate on stream reassembly
+/// before considering stream to be "too late". 1.5 RTT should be enough
+/// for any reasonable fragmentation to be resolved, so the only way
+/// a stream reassembly would be delayed more is when something
+/// extraordinary has occurred (congestion control or flow control blocking)
+const LATE_REASSEMBLY_THRESHOLD: f32 = 1.5;
+
+// With the previous 1232-byte transaction limit, transactions were empirically
+// observed to use at most 4 chunks.
+// With the new 4096-byte limit, a max-sized transaction normally spans 3 or 4
+// full datagrams. Use 8 to allow headroom for partially filled datagrams.
+// This also sets the point at which PacketAccumulator stops retaining zero-copy
+// datagram slices and coalesces the stream into one owned buffer, so raising it
+// raises the memory a single stream can pin. See `PacketAccumulator::push`.
+const MAX_EXPECTED_TRANSACTION_CHUNKS: usize = 8;
+
 // A struct to accumulate the bytes making up
 // a packet, along with their offsets, and the
 // packet metadata. We use this accumulator to avoid
@@ -98,9 +107,13 @@ pub(crate) const MIN_RTT: Duration = Duration::from_millis(2);
 #[derive(Clone)]
 struct PacketAccumulator {
     pub meta: Meta,
-    // the capacity here should match or exceed the capacity of the chunks
-    // array used by handle_connection()
-    pub chunks: SmallVec<[Bytes; 4]>,
+    // The capacity here should match or exceed the capacity of the chunks array used
+    // by handle_connection().
+    pub chunks: SmallVec<[Bytes; MAX_EXPECTED_TRANSACTION_CHUNKS]>,
+    // Set once a stream buffers more than MAX_EXPECTED_TRANSACTION_CHUNKS chunks: from
+    // then on incoming bytes are copied into this single owned buffer rather than
+    // retained as datagram slices. See `PacketAccumulator::push`.
+    coalesced: Option<BytesMut>,
     pub start_time: Instant,
 }
 
@@ -109,7 +122,33 @@ impl PacketAccumulator {
         Self {
             meta,
             chunks: SmallVec::default(),
+            coalesced: None,
             start_time: Instant::now(),
+        }
+    }
+
+    // Coalesce before the SmallVec spills to the heap, releasing retained datagram
+    // slices. For streams that complete successfully, this moves the allocation and
+    // copy earlier: completion reuses this buffer without another allocation or copy.
+    // Allocate to the stream cap so subsequent chunks need no reallocation;
+    // handle_chunks enforces that cap. The frozen buffer keeps that cap-sized
+    // allocation for the packet's lifetime rather than shrinking to the final stream
+    // length, which is acceptable for streams already past the expected chunk count.
+    // Allocating the full cap up front is acceptable because handle_connection reads one
+    // stream per connection at a time, so a peer can hold at most one such buffer per
+    // connection. Revisit this if streams are ever read concurrently or the cap grows
+    // well beyond a few KiB.
+    fn push(&mut self, chunk: Bytes, max_size: usize) {
+        if self.coalesced.is_none() && self.chunks.len() >= MAX_EXPECTED_TRANSACTION_CHUNKS {
+            let mut buf = BytesMut::with_capacity(max_size);
+            for chunk in self.chunks.drain(..) {
+                buf.put_slice(&chunk);
+            }
+            self.coalesced = Some(buf);
+        }
+        match &mut self.coalesced {
+            Some(buf) => buf.put_slice(&chunk),
+            None => self.chunks.push(chunk),
         }
     }
 }
@@ -134,14 +173,16 @@ pub struct SpawnNonBlockingServerResult {
 }
 
 /// Spawn a streamer instance in the current tokio runtime.
+///
+/// Accepts any packet sink implementing [`ChannelSend`].
 pub(crate) fn spawn_server<Q, C>(
     name: &'static str,
     stats: Arc<StreamerStats>,
-    sockets: impl IntoIterator<Item = UdpSocket>,
+    sockets: impl IntoIterator<Item = QuicSocket>,
     keypair: &Keypair,
-    packet_sender: Sender<PacketBatch>,
+    packet_sender: impl ChannelSend<PacketBatch>,
     quic_server_params: QuicStreamerConfig,
-    qos: Arc<Q>,
+    qos: Q,
     cancel: CancellationToken,
 ) -> Result<SpawnNonBlockingServerResult, QuicServerError>
 where
@@ -150,39 +191,27 @@ where
 {
     let sockets: Vec<_> = sockets.into_iter().collect();
     info!("Start {name} quic server on {sockets:?}");
-    let (config, _) = configure_server(keypair)?;
+    let config = configure_server(keypair, &quic_server_params)?;
 
     let endpoints = sockets
         .into_iter()
         .map(|sock| {
-            Endpoint::new(
-                EndpointConfig::default(),
-                Some(config.clone()),
-                sock,
-                Arc::new(TokioRuntime),
-            )
-            .map_err(QuicServerError::EndpointFailed)
+            sock.into_endpoint(Some(config.clone()))
+                .map_err(QuicServerError::EndpointFailed)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
     let max_concurrent_connections = qos.max_concurrent_connections();
     let handle = tokio::spawn({
-        let endpoints = endpoints.clone();
-        let stats = stats.clone();
-        async move {
-            let tasks = run_server(
-                name,
-                endpoints.clone(),
-                packet_sender,
-                stats.clone(),
-                quic_server_params,
-                cancel,
-                qos,
-            )
-            .await;
-            tasks.close();
-            tasks.wait().await;
-        }
+        run_server(
+            name,
+            endpoints.clone(),
+            packet_sender,
+            stats.clone(),
+            quic_server_params,
+            cancel,
+            qos,
+        )
     });
 
     Ok(SpawnNonBlockingServerResult {
@@ -242,23 +271,24 @@ impl ClientConnectionTracker {
 async fn run_server<Q, C>(
     name: &'static str,
     endpoints: Vec<Endpoint>,
-    packet_batch_sender: Sender<PacketBatch>,
+    packet_batch_sender: impl ChannelSend<PacketBatch>,
     stats: Arc<StreamerStats>,
     quic_server_params: QuicStreamerConfig,
     cancel: CancellationToken,
-    qos: Arc<Q>,
-) -> TaskTracker
+    qos: Q,
+) -> ()
 where
     Q: QosController<C> + Send + Sync + 'static,
     C: ConnectionContext + Send + Sync + 'static,
 {
     let quic_server_params = Arc::new(quic_server_params);
+    let num_shards = (quic_server_params.num_threads.get() * 2).next_power_of_two();
     let rate_limiter = Arc::new(ConnectionRateLimiter::new(
         quic_server_params.max_connections_per_ipaddr_per_min,
         // allow for 10x burst to make sure we can accommodate legitimate
         // bursts from container environments running multiple pods on same IP
         quic_server_params.max_connections_per_ipaddr_per_min * 10,
-        quic_server_params.num_threads.get() * 2,
+        num_shards,
     ));
     let overall_connection_rate_limiter = Arc::new(TokenBucket::new(
         MAX_CONNECTION_BURST,
@@ -283,7 +313,9 @@ where
             })
         })
         .collect::<FuturesUnordered<_>>();
-
+    let mut qos = qos;
+    qos.spawn_background_tasks();
+    let qos = Arc::new(qos);
     let tasks = TaskTracker::new();
     loop {
         let timeout_connection = select! {
@@ -313,6 +345,16 @@ where
         }
 
         if let Ok(Some(incoming)) = timeout_connection {
+            // our connection/handshake abuse mitigation policy is one of shed
+            // fast and bound resource consumption. attempting to be "smarter"
+            // before a peer has asserted control over their ip address by
+            // completing the retry challenge creates a scenario whereby peers
+            // can attack one another via ip spoofing. employ the following
+            // * limit duration of in-flight connection attempts with a timeout
+            // * protect against connection attempt bursts with a global rate-limiter
+            // * rate-limit abusive peers by (control-asserted) ip
+            // * cap total connections per-peer/ip
+
             stats
                 .total_incoming_connection_attempts
                 .fetch_add(1, Ordering::Relaxed);
@@ -383,18 +425,8 @@ where
             debug!("accept(): Timed out waiting for connection");
         }
     }
-    tasks
-}
-
-pub fn get_remote_pubkey(connection: &Connection) -> Option<Pubkey> {
-    // Use the client cert only if it is self signed and the chain length is 1.
-    connection
-        .peer_identity()?
-        .downcast::<Vec<rustls::pki_types::CertificateDer>>()
-        .ok()
-        .filter(|certs| certs.len() == 1)?
-        .first()
-        .and_then(get_pubkey_from_tls_certificate)
+    tasks.close();
+    tasks.wait().await;
 }
 
 pub fn get_connection_stake(
@@ -403,18 +435,30 @@ pub fn get_connection_stake(
 ) -> Option<(Pubkey, u64, u64)> {
     let pubkey = get_remote_pubkey(connection)?;
     debug!("Peer public key is {pubkey:?}");
+    let (stake, total_stake) = get_pubkey_stake(&pubkey, staked_nodes)?;
+    Some((pubkey, stake, total_stake))
+}
+
+pub(crate) fn get_pubkey_stake(
+    pubkey: &Pubkey,
+    staked_nodes: &RwLock<StakedNodes>,
+) -> Option<(u64, u64)> {
     let staked_nodes = staked_nodes.read().unwrap();
     Some((
-        pubkey,
-        staked_nodes.get_node_stake(&pubkey)?,
+        staked_nodes.get_node_stake(pubkey)?,
         staked_nodes.total_stake(),
     ))
+}
+
+fn stake_revalidation_interval(range: &RangeInclusive<Duration>) -> Duration {
+    Duration::from_millis(
+        rng().random_range(range.start().as_millis() as u64..=range.end().as_millis() as u64),
+    )
 }
 
 #[derive(Debug)]
 pub(crate) enum ConnectionHandlerError {
     ConnectionAddError,
-    MaxStreamError,
 }
 
 pub(crate) fn update_open_connections_stat<S: OpaqueStreamerCounter>(
@@ -444,7 +488,7 @@ async fn setup_connection<Q, C>(
     rate_limiter: Arc<ConnectionRateLimiter>,
     overall_connection_rate_limiter: Arc<TokenBucket>,
     client_connection_tracker: ClientConnectionTracker,
-    packet_sender: Sender<PacketBatch>,
+    packet_sender: impl ChannelSend<PacketBatch>,
     stats: Arc<StreamerStats>,
     server_params: Arc<QuicStreamerConfig>,
     qos: Arc<Q>,
@@ -508,7 +552,7 @@ async fn setup_connection<Q, C>(
                         from,
                         new_connection,
                         stats,
-                        server_params.wait_for_chunk_timeout,
+                        server_params.clone(),
                         conn_context.clone(),
                         qos,
                         cancel_connection,
@@ -564,41 +608,12 @@ fn handle_connection_error(e: quinn::ConnectionError, stats: &StreamerStats, fro
     }
 }
 
-fn track_streamer_fetch_packet_performance(
-    packet_perf_measure: &[([u8; 64], Instant)],
-    stats: &StreamerStats,
-) {
-    if packet_perf_measure.is_empty() {
-        return;
-    }
-    let mut measure = Measure::start("track_perf");
-    let mut process_sampled_packets_us_hist = stats.process_sampled_packets_us_hist.lock().unwrap();
-
-    let now = Instant::now();
-    for (signature, start_time) in packet_perf_measure {
-        let duration = now.duration_since(*start_time);
-        debug!(
-            "QUIC streamer fetch stage took {duration:?} for transaction {:?}",
-            Signature::from(*signature)
-        );
-        process_sampled_packets_us_hist
-            .increment(duration.as_micros() as u64)
-            .unwrap();
-    }
-
-    drop(process_sampled_packets_us_hist);
-    measure.stop();
-    stats
-        .perf_track_overhead_us
-        .fetch_add(measure.as_us(), Ordering::Relaxed);
-}
-
 async fn handle_connection<Q, C>(
-    packet_sender: Sender<PacketBatch>,
+    packet_sender: impl ChannelSend<PacketBatch>,
     remote_address: SocketAddr,
     connection: Connection,
     stats: Arc<StreamerStats>,
-    wait_for_chunk_timeout: Duration,
+    server_params: Arc<QuicStreamerConfig>,
     context: C,
     qos: Arc<Q>,
     cancel: CancellationToken,
@@ -615,6 +630,14 @@ async fn handle_connection<Q, C>(
     );
     stats.total_connections.fetch_add(1, Ordering::Relaxed);
 
+    // cache the RTT to avoid grabbing lock for every stream.
+    // we only use that for some stats here, so if it gets stale during connection lifetime
+    // it is not the end of the world.
+    let rtt = connection.rtt();
+    let stake_revalidation_timer = sleep(stake_revalidation_interval(
+        &server_params.stake_revalidation_interval,
+    ));
+    tokio::pin!(stake_revalidation_timer);
     'conn: loop {
         // Wait for new streams. If the peer is disconnected we get a cancellation signal and stop
         // the connection task.
@@ -627,6 +650,17 @@ async fn handle_connection<Q, C>(
                 }
             },
             _ = cancel.cancelled() => break,
+            _ = &mut stake_revalidation_timer, if peer_type.is_staked() => {
+                if !qos.has_sufficient_stake(&context) {
+                    debug!("Closing connection from {remote_address}: peer stake dropped");
+                    break;
+                }
+                stake_revalidation_timer.as_mut().reset(
+                    tokio::time::Instant::now()
+                        + stake_revalidation_interval(&server_params.stake_revalidation_interval),
+                );
+                continue;
+            },
         };
 
         qos.on_new_stream(&context).await;
@@ -642,15 +676,10 @@ async fn handle_connection<Q, C>(
         }
 
         let mut accum = PacketAccumulator::new(meta);
-        // Virtually all small transactions will fit in 1 chunk. Larger transactions will fit in 1
-        // or 2 chunks if the first chunk starts towards the end of a datagram. A small number of
-        // transaction will have other protocol frames inserted in the middle. Empirically it's been
-        // observed that 4 is the maximum number of chunks txs get split into.
-        //
-        // Bytes values are small, so overall the array takes only 128 bytes, and the "cost" of
+        // Bytes values are small, so overall the array takes 256 bytes, and the "cost" of
         // overallocating a few bytes is negligible compared to the cost of having to do multiple
         // read_chunks() calls.
-        let mut chunks: [Bytes; 4] = array::from_fn(|_| Bytes::new());
+        let mut chunks: [Bytes; MAX_EXPECTED_TRANSACTION_CHUNKS] = array::from_fn(|_| Bytes::new());
 
         loop {
             // Read the next chunks, waiting up to `wait_for_chunk_timeout`. If we don't get chunks
@@ -658,7 +687,7 @@ async fn handle_connection<Q, C>(
             // packet loss or the peer stops sending for whatever reason.
             let n_chunks = match tokio::select! {
                 chunk = tokio::time::timeout(
-                    wait_for_chunk_timeout,
+                    server_params.wait_for_chunk_timeout,
                     stream.read_chunks(&mut chunks)) => chunk,
 
                 // If the peer gets disconnected stop the task right away.
@@ -685,12 +714,15 @@ async fn handle_connection<Q, C>(
             };
 
             match handle_chunks(
-                // Bytes::clone() is a cheap atomic inc
-                chunks.iter().take(n_chunks).cloned(),
+                // Move the chunks out, so the read buffer does not keep their datagrams pinned until
+                // the slot is overwritten or the stream ends.
+                chunks.iter_mut().take(n_chunks).map(std::mem::take),
                 &mut accum,
+                rtt,
                 &packet_sender,
                 &stats,
                 peer_type,
+                server_params.max_stream_data_bytes,
             ) {
                 // The stream is finished, break out of the loop and close the stream.
                 Ok(StreamState::Finished) => {
@@ -743,22 +775,23 @@ enum StreamState {
 fn handle_chunks(
     chunks: impl ExactSizeIterator<Item = Bytes>,
     accum: &mut PacketAccumulator,
-    packet_sender: &Sender<PacketBatch>,
+    rtt: Duration,
+    packet_sender: &impl ChannelSend<PacketBatch>,
     stats: &StreamerStats,
     peer_type: ConnectionPeerType,
+    max_stream_data_bytes: u32,
 ) -> Result<StreamState, ()> {
     let n_chunks = chunks.len();
     for chunk in chunks {
         accum.meta.size += chunk.len();
-        if accum.meta.size > PACKET_DATA_SIZE {
-            // The stream window size is set to PACKET_DATA_SIZE, so one individual chunk can
-            // never exceed this size. A peer can send two chunks that together exceed the size
-            // tho, in which case we report the error.
+        if accum.meta.size > max_stream_data_bytes as usize {
+            // A peer can send multiple chunks that together exceed the
+            // configured maximum data bytes receivable over one stream; reject the stream in that case.
             stats.invalid_stream_size.fetch_add(1, Ordering::Relaxed);
             debug!("invalid stream size {}", accum.meta.size);
             return Err(());
         }
-        accum.chunks.push(chunk);
+        accum.push(chunk, max_stream_data_bytes as usize);
         if peer_type.is_staked() {
             stats
                 .total_staked_chunks_received
@@ -773,6 +806,20 @@ fn handle_chunks(
     // n_chunks == 0 marks the end of a stream
     if n_chunks != 0 {
         return Ok(StreamState::Receiving);
+    }
+
+    // A coalesced stream buffered more than MAX_EXPECTED_TRANSACTION_CHUNKS chunks, so it
+    // qualifies even though they have been folded into a single owned buffer.
+    if accum.coalesced.is_some() || accum.chunks.len() >= MAX_EXPECTED_TRANSACTION_CHUNKS {
+        stats
+            .total_packets_at_or_above_chunk_capacity
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // If the stream switched to coalescing mode, its single owned buffer is the whole
+    // packet; fold it back so the single-chunk (no extra copy) path below handles it.
+    if let Some(buf) = accum.coalesced.take() {
+        accum.chunks.push(buf.freeze());
     }
 
     if accum.chunks.is_empty() {
@@ -792,7 +839,7 @@ fn handle_chunks(
     // 14% of them come in multiple chunks. In that case, we copy
     // them into one `Bytes` buffer. We make a copy once, with
     // intention to not do it again.
-    let mut packet = if accum.chunks.len() == 1 {
+    let packet = if accum.chunks.len() == 1 {
         BytesPacket::new(
             accum.chunks.pop().expect("expected one chunk"),
             accum.meta.clone(),
@@ -806,12 +853,15 @@ fn handle_chunks(
     };
 
     let packet_size = packet.meta().size;
-
-    let mut packet_perf_measure = None;
-    if let Some(signature) = signature_if_should_track_packet(&packet).ok().flatten() {
-        packet_perf_measure = Some((*signature, accum.start_time));
-        // we set the PERF_TRACK_PACKET on
-        packet.meta_mut().set_track_performance(true);
+    let total_latency = accum.start_time.elapsed();
+    if total_latency > rtt.mul_f32(LATE_REASSEMBLY_THRESHOLD) {
+        debug!("Stream reassembly delayed {}", total_latency.as_millis());
+        stats
+            .reassembly_delayed_streams
+            .fetch_add(1, Ordering::Relaxed);
+        stats
+            .reassembly_delayed_streams_cumulative_delay_us
+            .fetch_add(total_latency.as_micros() as usize, Ordering::Relaxed);
     }
     let packet_batch = PacketBatch::Single(packet);
 
@@ -833,10 +883,6 @@ fn handle_chunks(
         }
         trace!("packet batch send error {err:?}");
     } else {
-        if let Some(ppm) = &packet_perf_measure {
-            track_streamer_fetch_packet_performance(core::array::from_ref(ppm), stats);
-        }
-
         stats
             .total_bytes_sent_to_consumer
             .fetch_add(packet_size, Ordering::Relaxed);
@@ -1091,6 +1137,27 @@ impl<S: OpaqueStreamerCounter> ConnectionTable<S> {
             0
         }
     }
+
+    /// Removes all connections associated with `key`.
+    ///
+    /// Returns the number of removed connections.
+    pub(crate) fn remove_connections_by_key(&mut self, key: ConnectionTableKey) -> usize {
+        self.table
+            .swap_remove(&key)
+            .map(|connections| {
+                let num_removed = connections.len();
+                debug_assert!(
+                    self.total_size >= num_removed,
+                    "connection table size underflow while removing by key; total_size={}, \
+                     removed={}",
+                    self.total_size,
+                    num_removed
+                );
+                self.total_size = self.total_size.saturating_sub(num_removed);
+                num_removed
+            })
+            .unwrap_or_default()
+    }
 }
 
 struct EndpointAccept<'a> {
@@ -1118,17 +1185,21 @@ pub mod test {
         super::*,
         crate::nonblocking::{
             qos::NullStreamerCounter,
+            stream_throttle::{MAX_UNSTAKED_TPS, streams_per_throttling_interval},
             swqos::SwQosConfig,
             testing_utilities::{
-                check_multiple_streams, get_client_config, make_client_endpoint, setup_quic_server,
-                spawn_stake_weighted_qos_server, SpawnTestServerResult,
+                SpawnTestServerResult, check_multiple_streams, create_quic_server_sockets,
+                get_client_config, make_client_endpoint, setup_quic_server,
+                spawn_stake_weighted_qos_server,
             },
         },
         assert_matches::assert_matches,
-        crossbeam_channel::{unbounded, Receiver},
-        quinn::{ApplicationClose, ConnectionError},
+        crossbeam_channel::{Receiver, bounded},
+        quinn::{ApplicationClose, ConnectionError, EndpointConfig, TokioRuntime},
         solana_keypair::Keypair,
+        solana_message::v1::MAX_TRANSACTION_SIZE,
         solana_net_utils::sockets::bind_to_localhost_unique,
+        solana_packet::PACKET_DATA_SIZE,
         solana_signer::Signer,
         std::collections::HashMap,
         tokio::time::sleep,
@@ -1161,24 +1232,34 @@ pub mod test {
     pub async fn check_block_multiple_connections(server_address: SocketAddr) {
         let conn1 = make_client_endpoint(&server_address, None).await;
         let conn2 = make_client_endpoint(&server_address, None).await;
-        let mut s1 = conn1.open_uni().await.unwrap();
-        let s2 = conn2.open_uni().await;
-        if let Ok(mut s2) = s2 {
-            s1.write_all(&[0u8]).await.unwrap();
-            s1.finish().unwrap();
-            // Send enough data to create more than 1 chunks.
-            // The first will try to open the connection (which should fail).
-            // The following chunks will enable the detection of connection failure.
-            let data = vec![1u8; PACKET_DATA_SIZE * 2];
-            s2.write_all(&data)
-                .await
-                .expect_err("shouldn't be able to open 2 connections");
-        } else {
-            // It has been noticed if there is already connection open against the server, this open_uni can fail
-            // with ApplicationClosed(ApplicationClose) error due to CONNECTION_CLOSE_CODE_TOO_MANY before writing to
-            // the stream -- expect it.
-            assert_matches!(s2, Err(quinn::ConnectionError::ApplicationClosed(_)));
+
+        async fn open_and_write(conn: &Connection) -> Result<(), ConnectionError> {
+            for _ in 0..3 {
+                let mut stream = conn.open_uni().await?;
+                stream
+                    .write_all(&[0u8; PACKET_DATA_SIZE])
+                    .await
+                    .map_err(|err| match err {
+                        quinn::WriteError::ConnectionLost(err) => err,
+                        err => panic!("unexpected write error on an admitted connection: {err:?}"),
+                    })?;
+                stream.finish().unwrap();
+            }
+            Ok(())
         }
+
+        let (res1, res2) = tokio::join!(open_and_write(&conn1), open_and_write(&conn2));
+        let rejected = match (res1, res2) {
+            (Ok(()), Err(err)) | (Err(err), Ok(())) => err,
+            other => {
+                panic!("expected exactly one of the two connections to be admitted, got {other:?}")
+            }
+        };
+        assert_matches!(
+            rejected,
+            ConnectionError::ApplicationClosed(_),
+            "rejected connection should be closed due to exceeding the per-peer connection limit"
+        );
     }
 
     pub async fn check_multiple_writes(
@@ -1263,7 +1344,7 @@ pub mod test {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_exit_on_cancel() {
         let SpawnTestServerResult {
             join_handle,
@@ -1283,7 +1364,7 @@ pub mod test {
         drop(receiver);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_timeout() {
         agave_logger::setup();
         let SpawnTestServerResult {
@@ -1303,7 +1384,7 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_stream_timeout() {
         agave_logger::setup();
         let SpawnTestServerResult {
@@ -1343,7 +1424,7 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_block_multiple_connections() {
         agave_logger::setup();
         let SpawnTestServerResult {
@@ -1363,7 +1444,7 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_multiple_connections_on_single_client_endpoint() {
         agave_logger::setup();
 
@@ -1449,7 +1530,7 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_multiple_writes() {
         agave_logger::setup();
         let SpawnTestServerResult {
@@ -1468,7 +1549,7 @@ pub mod test {
         join_handle.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_staked_connection_removal() {
         agave_logger::setup();
 
@@ -1503,7 +1584,86 @@ pub mod test {
         assert_eq!(stats.connection_remove_failed.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_quic_server_evicts_destaked_connection() {
+        agave_logger::setup();
+
+        let client_keypair = Keypair::new();
+        let initial_stake = 100_000;
+        let set_stake = |staked_nodes: &RwLock<StakedNodes>, stake: u64| {
+            *staked_nodes.write().unwrap() = StakedNodes::new(
+                Arc::new(HashMap::from([(client_keypair.pubkey(), stake)])),
+                HashMap::default(),
+            );
+        };
+        let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
+        set_stake(&staked_nodes, initial_stake);
+
+        let sockets = create_quic_server_sockets();
+        let server_address = sockets[0].local_addr().unwrap();
+        let (sender, receiver) = bounded(1024);
+        let cancel = CancellationToken::new();
+        let SpawnNonBlockingServerResult {
+            endpoints: _,
+            stats,
+            thread,
+            max_concurrent_connections: _,
+        } = spawn_stake_weighted_qos_server(
+            "quic_streamer_test",
+            sockets,
+            &Keypair::new(),
+            sender,
+            staked_nodes.clone(),
+            QuicStreamerConfig {
+                stake_revalidation_interval: Duration::from_millis(50)..=Duration::from_millis(100),
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        let connection = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        // Send one packet to make sure the connection is fully established.
+        let mut stream = connection.open_uni().await.unwrap();
+        stream.write_all(&[0u8]).await.unwrap();
+        stream.finish().unwrap();
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("packet from the staked client should be received");
+        assert_eq!(
+            stats
+                .connection_added_from_staked_peer
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // A reduction down to half of the stake cached at handshake is tolerated.
+        set_stake(&staked_nodes, initial_stake / 2);
+        assert!(
+            timeout(Duration::from_millis(500), connection.closed())
+                .await
+                .is_err(),
+            "connection should survive a reduction to half of the cached stake"
+        );
+
+        // A reduction below half of the cached stake evicts the connection.
+        set_stake(&staked_nodes, initial_stake / 2 - 1);
+        let reason = timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("connection should be closed after the stake dropped");
+        assert_matches!(
+            reason,
+            ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. })
+                if error_code == CONNECTION_CLOSE_CODE_DROPPED_ENTRY.into()
+        );
+        assert_eq!(stats.connection_removed.load(Ordering::Relaxed), 1);
+
+        cancel.cancel();
+        thread.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_zero_staked_connection_removal() {
         // In this test, the client has a pubkey, but is not in stake table.
         agave_logger::setup();
@@ -1539,7 +1699,7 @@ pub mod test {
         assert_eq!(stats.connection_remove_failed.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_unstaked_connection_removal() {
         agave_logger::setup();
         let SpawnTestServerResult {
@@ -1567,11 +1727,11 @@ pub mod test {
         assert_eq!(stats.connection_remove_failed.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_unstaked_node_connect_failure() {
         agave_logger::setup();
         let s = bind_to_localhost_unique().expect("should bind");
-        let (sender, _) = unbounded();
+        let (sender, _) = bounded(1024);
         let keypair = Keypair::new();
         let server_address = s.local_addr().unwrap();
         let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
@@ -1583,7 +1743,7 @@ pub mod test {
             max_concurrent_connections: _,
         } = spawn_stake_weighted_qos_server(
             "quic_streamer_test",
-            [s],
+            [s.into()],
             &keypair,
             sender,
             staked_nodes,
@@ -1603,11 +1763,11 @@ pub mod test {
         t.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_quic_server_multiple_streams() {
         agave_logger::setup();
         let s = bind_to_localhost_unique().expect("should bind");
-        let (sender, receiver) = unbounded();
+        let (sender, receiver) = bounded(1024);
         let keypair = Keypair::new();
         let server_address = s.local_addr().unwrap();
         let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
@@ -1619,7 +1779,7 @@ pub mod test {
             max_concurrent_connections: _,
         } = spawn_stake_weighted_qos_server(
             "quic_streamer_test",
-            [s],
+            [s.into()],
             &keypair,
             sender,
             staked_nodes,
@@ -1744,6 +1904,55 @@ pub mod test {
     }
 
     #[test]
+    fn test_remove_connections_by_key() {
+        agave_logger::setup();
+        let cancel = CancellationToken::new();
+        let mut table = ConnectionTable::new(ConnectionTableType::Unstaked, cancel);
+        let pubkey1 = Pubkey::new_unique();
+        let pubkey2 = Pubkey::new_unique();
+        let max_connections_per_peer = 10;
+        let stats = Arc::new(StreamerStats::default());
+
+        (0..2).for_each(|i| {
+            table
+                .try_add_connection(
+                    ConnectionTableKey::Pubkey(pubkey1),
+                    0,
+                    ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
+                    None,
+                    ConnectionPeerType::Unstaked,
+                    Arc::new(AtomicU64::new(i)),
+                    max_connections_per_peer,
+                    || Arc::new(NullStreamerCounter {}),
+                )
+                .unwrap();
+        });
+        table
+            .try_add_connection(
+                ConnectionTableKey::Pubkey(pubkey2),
+                0,
+                ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
+                None,
+                ConnectionPeerType::Unstaked,
+                Arc::new(AtomicU64::new(2)),
+                max_connections_per_peer,
+                || Arc::new(NullStreamerCounter {}),
+            )
+            .unwrap();
+
+        assert_eq!(table.total_size, 3);
+        let removed = table.remove_connections_by_key(ConnectionTableKey::Pubkey(pubkey1));
+        assert_eq!(removed, 2);
+        assert_eq!(table.total_size, 1);
+        assert_eq!(table.table.len(), 1);
+        assert!(
+            table
+                .table
+                .contains_key(&ConnectionTableKey::Pubkey(pubkey2))
+        );
+    }
+
+    #[test]
     fn test_prune_table_with_non_unique_pubkeys() {
         agave_logger::setup();
         let cancel = CancellationToken::new();
@@ -1770,34 +1979,38 @@ pub mod test {
 
         // We should NOT be able to add more entries than max_connections_per_peer, since we are
         // using the same peer pubkey.
-        assert!(table
-            .try_add_connection(
-                ConnectionTableKey::Pubkey(pubkey),
-                0,
-                ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
-                None,
-                ConnectionPeerType::Unstaked,
-                Arc::new(AtomicU64::new(10)),
-                max_connections_per_peer,
-                || Arc::new(NullStreamerCounter {})
-            )
-            .is_none());
+        assert!(
+            table
+                .try_add_connection(
+                    ConnectionTableKey::Pubkey(pubkey),
+                    0,
+                    ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
+                    None,
+                    ConnectionPeerType::Unstaked,
+                    Arc::new(AtomicU64::new(10)),
+                    max_connections_per_peer,
+                    || Arc::new(NullStreamerCounter {})
+                )
+                .is_none()
+        );
 
         // We should be able to add an entry from another peer pubkey
         let num_entries = max_connections_per_peer + 1;
         let pubkey2 = Pubkey::new_unique();
-        assert!(table
-            .try_add_connection(
-                ConnectionTableKey::Pubkey(pubkey2),
-                0,
-                ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
-                None,
-                ConnectionPeerType::Unstaked,
-                Arc::new(AtomicU64::new(10)),
-                max_connections_per_peer,
-                || Arc::new(NullStreamerCounter {})
-            )
-            .is_some());
+        assert!(
+            table
+                .try_add_connection(
+                    ConnectionTableKey::Pubkey(pubkey2),
+                    0,
+                    ClientConnectionTracker::new(stats.clone(), 1000).unwrap(),
+                    None,
+                    ConnectionPeerType::Unstaked,
+                    Arc::new(AtomicU64::new(10)),
+                    max_connections_per_peer,
+                    || Arc::new(NullStreamerCounter {})
+                )
+                .is_some()
+        );
 
         assert_eq!(table.total_size, num_entries);
 
@@ -1927,7 +2140,7 @@ pub mod test {
         assert_eq!(stats.open_connections.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_throttling_check_no_packet_drop() {
         agave_logger::setup_with_default_filter();
 
@@ -1945,8 +2158,9 @@ pub mod test {
 
         let client_connection = make_client_endpoint(&server_address, None).await;
 
-        // unstaked connection can handle up to 100tps, so we should send in ~1s.
-        let expected_num_txs = 100;
+        // Send twice the maximum unstaked quota per throttling window so the
+        // excess streams are throttled. All must still be delivered.
+        let expected_num_txs = 2 * streams_per_throttling_interval(MAX_UNSTAKED_TPS) as usize;
         let start_time = tokio::time::Instant::now();
         for i in 0..expected_num_txs {
             let mut send_stream = client_connection.open_uni().await.unwrap();
@@ -1991,7 +2205,254 @@ pub mod test {
         assert_eq!(stats.open_connections.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[test]
+    fn test_packets_at_or_above_chunk_capacity_metric() {
+        let (sender, receiver) = bounded(1);
+        let stats = StreamerStats::default();
+        let mut accum = PacketAccumulator::new(Meta::default());
+        let chunks = (0..MAX_EXPECTED_TRANSACTION_CHUNKS)
+            .map(|byte| Bytes::from(vec![byte as u8]))
+            .collect::<Vec<_>>();
+
+        let state = handle_chunks(
+            chunks.into_iter(),
+            &mut accum,
+            Duration::from_millis(50),
+            &sender,
+            &stats,
+            ConnectionPeerType::Unstaked,
+            MAX_TRANSACTION_SIZE as u32,
+        )
+        .unwrap();
+        assert!(matches!(state, StreamState::Receiving));
+        assert_eq!(
+            stats
+                .total_packets_at_or_above_chunk_capacity
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        let state = handle_chunks(
+            std::iter::empty(),
+            &mut accum,
+            Duration::from_millis(50),
+            &sender,
+            &stats,
+            ConnectionPeerType::Unstaked,
+            MAX_TRANSACTION_SIZE as u32,
+        )
+        .unwrap();
+        assert!(matches!(state, StreamState::Finished));
+        assert_eq!(
+            stats
+                .total_packets_at_or_above_chunk_capacity
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn test_packet_accumulator_coalesces_and_releases_datagram_pins() {
+        // `origin` represents shared datagram memory retained by chunk slices.
+        let total_chunks = MAX_EXPECTED_TRANSACTION_CHUNKS + 1;
+        let origin = Bytes::from((0..total_chunks as u8).collect::<Vec<u8>>());
+        let mut accum = PacketAccumulator::new(Meta::default());
+
+        // Retain slices inline up to the expected chunk count.
+        for i in 0..MAX_EXPECTED_TRANSACTION_CHUNKS {
+            accum.meta.size += 1;
+            accum.push(origin.slice(i..i + 1), origin.len());
+        }
+        assert_eq!(accum.chunks.len(), MAX_EXPECTED_TRANSACTION_CHUNKS);
+        assert!(!accum.chunks.spilled());
+        assert!(accum.coalesced.is_none());
+
+        // The next chunk triggers coalescing before `chunks` spills to the heap.
+        let last = MAX_EXPECTED_TRANSACTION_CHUNKS;
+        accum.meta.size += 1;
+        accum.push(origin.slice(last..last + 1), origin.len());
+        assert!(accum.chunks.is_empty());
+        assert!(!accum.chunks.spilled());
+        let buf = accum.coalesced.take().expect("should have coalesced");
+        assert_eq!(&buf[..], &origin[..]);
+        // Prove the buffer is a distinct allocation, not an alias to the `origin`.
+        assert!(buf.freeze().try_into_mut().is_ok());
+    }
+
+    // Drive `handle_chunks` over a grid of stream sizes, chunk counts and batch sizes and
+    // check the invariants that hold across the single-chunk, multi-chunk and coalesced
+    // paths alike. Each stream is cut into exactly `n_chunks` near-equal chunks and handed
+    // over `batch_size` at a time, the way read_chunks() delivers them. Everything is
+    // deterministic.
+    #[test]
+    fn test_handle_chunks_stream_sizes_and_chunk_counts() {
+        const CAP: usize = MAX_TRANSACTION_SIZE;
+        const STREAM_SIZES: [usize; 13] = [
+            0,
+            1,
+            128,
+            193,
+            254,
+            511,
+            786,
+            965,
+            1024,
+            1224,
+            CAP - 1,
+            CAP,
+            CAP + 10,
+        ];
+        const CHUNK_COUNTS: [usize; 8] = [
+            1,
+            4,
+            MAX_EXPECTED_TRANSACTION_CHUNKS - 1,
+            MAX_EXPECTED_TRANSACTION_CHUNKS,
+            MAX_EXPECTED_TRANSACTION_CHUNKS + 1,
+            16,
+            64,
+            128,
+        ];
+        // Chunks per read_chunks() call. 1 is the paced sender that coalescing targets, 3
+        // and 4 are the datagrams a full-size transaction spans, 8 fills the read array.
+        // Together with 5 they also place the chunk that triggers coalescing at every
+        // position within a batch: alone, first, last and in the middle with both inline
+        // pushes before it and copies after it in the same call.
+        const BATCH_SIZES: [usize; 5] = [1, 3, 4, 5, MAX_EXPECTED_TRANSACTION_CHUNKS];
+
+        for &total in &STREAM_SIZES {
+            // A stream cannot be cut into more non-empty chunks than it has bytes, and the
+            // empty stream is delivered as zero chunks exactly once.
+            for &n_chunks in CHUNK_COUNTS.iter().filter(|&&n| n <= total.max(1)) {
+                for &batch_size in &BATCH_SIZES {
+                    check_stream(total, n_chunks, batch_size);
+                }
+            }
+        }
+    }
+
+    // Feed one stream of `total` bytes to `handle_chunks` as `n_chunks` near-equal chunks
+    // (zero chunks when `total` is 0), `batch_size` chunks per call, checking the invariants
+    // after every batch and the outcome at EOF.
+    fn check_stream(total: usize, n_chunks: usize, batch_size: usize) {
+        let shape = format!("total={total} n_chunks={n_chunks} batch_size={batch_size}");
+        let max_stream_data_bytes = MAX_TRANSACTION_SIZE as u32;
+        let cap = max_stream_data_bytes as usize;
+        let rtt = Duration::from_millis(50);
+        let (sender, receiver) = bounded(1);
+        let stats = StreamerStats::default();
+        let mut accum = PacketAccumulator::new(Meta::default());
+
+        // One shared buffer stands in for datagram memory; chunks are slices of it.
+        let payload = Bytes::from((0..total).map(|i| i as u8).collect::<Vec<_>>());
+        let n_chunks = if total == 0 { 0 } else { n_chunks };
+        let mut chunks = Vec::with_capacity(n_chunks);
+        let mut offset = 0;
+        for i in 0..n_chunks {
+            // Spread the remainder over the leading chunks so every chunk is non-empty.
+            let len = total / n_chunks + usize::from(i < total % n_chunks);
+            chunks.push(payload.slice(offset..offset + len));
+            offset += len;
+        }
+        assert_eq!(offset, total, "{shape}");
+
+        let mut delivered_bytes = 0;
+        let mut delivered_chunks = 0;
+        let mut remaining = chunks.as_slice();
+        while !remaining.is_empty() {
+            let batch_len = batch_size.min(remaining.len());
+            let (batch, rest) = remaining.split_at(batch_len);
+            remaining = rest;
+            let batch_bytes: usize = batch.iter().map(Bytes::len).sum();
+
+            let result = handle_chunks(
+                batch.iter().cloned(),
+                &mut accum,
+                rtt,
+                &sender,
+                &stats,
+                ConnectionPeerType::Unstaked,
+                max_stream_data_bytes,
+            );
+
+            // Buffered chunks are bounded and never spill, whatever the shape.
+            assert!(
+                accum.chunks.len() <= MAX_EXPECTED_TRANSACTION_CHUNKS,
+                "{shape}"
+            );
+            assert!(!accum.chunks.spilled(), "{shape}");
+
+            if delivered_bytes + batch_bytes > cap {
+                assert!(
+                    result.is_err(),
+                    "{shape}: stream over the cap must be rejected"
+                );
+                assert_eq!(
+                    stats.invalid_stream_size.load(Ordering::Relaxed),
+                    1,
+                    "{shape}"
+                );
+                assert!(
+                    receiver.try_recv().is_err(),
+                    "{shape}: rejected stream must not emit a packet"
+                );
+                return;
+            }
+            assert!(matches!(result, Ok(StreamState::Receiving)), "{shape}");
+            delivered_bytes += batch_bytes;
+            delivered_chunks += batch_len;
+
+            // Coalescing starts exactly when the expected chunk count is exceeded, and
+            // the coalesced buffer is allocated once at the cap and never regrown.
+            let coalesced = delivered_chunks > MAX_EXPECTED_TRANSACTION_CHUNKS;
+            assert_eq!(accum.coalesced.is_some(), coalesced, "{shape}");
+            if let Some(buf) = &accum.coalesced {
+                assert!(accum.chunks.is_empty(), "{shape}");
+                assert_eq!(buf.len(), delivered_bytes, "{shape}");
+                assert_eq!(buf.capacity(), cap, "{shape}");
+            }
+        }
+
+        let result = handle_chunks(
+            std::iter::empty(), // EOF
+            &mut accum,
+            rtt,
+            &sender,
+            &stats,
+            ConnectionPeerType::Unstaked,
+            max_stream_data_bytes,
+        );
+        if total == 0 {
+            assert!(result.is_err(), "{shape}: empty stream must be rejected");
+            assert_eq!(
+                stats.total_packet_batches_none.load(Ordering::Relaxed),
+                1,
+                "{shape}"
+            );
+            assert!(receiver.try_recv().is_err(), "{shape}");
+            return;
+        }
+        assert!(matches!(result, Ok(StreamState::Finished)), "{shape}");
+        let PacketBatch::Single(packet) = receiver.try_recv().expect("a packet should be sent")
+        else {
+            panic!("{shape}: expected a single-packet batch");
+        };
+        assert_eq!(packet.meta().size, total, "{shape}");
+        assert_eq!(
+            packet.data(..).expect("packet data"),
+            &payload[..],
+            "{shape}"
+        );
+        assert_eq!(
+            stats
+                .total_packets_at_or_above_chunk_capacity
+                .load(Ordering::Relaxed),
+            usize::from(chunks.len() >= MAX_EXPECTED_TRANSACTION_CHUNKS),
+            "{shape}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_client_connection_close_invalid_stream() {
         let SpawnTestServerResult {
             join_handle,
@@ -2020,6 +2481,42 @@ pub mod test {
             _ => panic!("unexpected close"),
         }
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 1);
+        cancel.cancel();
+        join_handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_connection_accepts_packet_up_to_configured_max_stream_data_bytes() {
+        let max_stream_data_bytes = MAX_TRANSACTION_SIZE as u32;
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            None,
+            QuicStreamerConfig {
+                stream_receive_window_size: max_stream_data_bytes,
+                max_stream_data_bytes,
+                ..QuicStreamerConfig::default_for_tests()
+            },
+            SwQosConfig::default(),
+        );
+
+        let client_connection = make_client_endpoint(&server_address, None).await;
+        let mut send_stream = client_connection.open_uni().await.unwrap();
+
+        let num_bytes = max_stream_data_bytes - 1;
+        send_stream
+            .write_all(&vec![42; num_bytes as usize])
+            .await
+            .unwrap();
+        send_stream.finish().unwrap();
+
+        check_received_packets(receiver, 1, num_bytes as usize).await;
+        assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
+
         cancel.cancel();
         join_handle.await.unwrap();
     }

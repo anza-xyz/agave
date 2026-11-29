@@ -9,7 +9,7 @@ if [[ -z $CI_BRANCH ]]; then
   CHANNEL=unknown
 fi
 
-eval "$(ci/channel-info.sh)"
+CHANNEL="${CHANNEL:-$(cargo xtask channel-info --json | jq -r '.CHANNEL')}"
 
 TAG=
 if [[ -n "$CI_TAG" ]]; then
@@ -28,18 +28,6 @@ source scripts/generate-target-triple.sh
 
 TARGET="$BUILD_TARGET_TRIPLE"
 
-if [[ $TARGET == *windows* ]]; then
-  (
-    set -x
-    git --version
-    git config core.symlinks true
-    find . -type l -delete
-    git reset --hard
-    # patched crossbeam doesn't build on windows
-    sed -i 's/^crossbeam-epoch/#crossbeam-epoch/' Cargo.toml
-  )
-fi
-
 RELEASE_BASENAME="${RELEASE_BASENAME:=solana-release}"
 TARBALL_BASENAME="${TARBALL_BASENAME:="$RELEASE_BASENAME"}"
 
@@ -49,20 +37,9 @@ scripts/create-release-tarball.sh --build-dir "$RELEASE_BASENAME" \
                                   --target "$TARGET" \
                                   --tarball-basename "$TARBALL_BASENAME"
 
-# Maybe tarballs are platform agnostic, only publish them from the Linux build
-MAYBE_TARBALLS=
-if [[ $TARGET == *linux* ]]; then
-  (
-    set -x
-    platform-tools-sdk/sbf/scripts/package.sh
-    [[ -f sbf-sdk.tar.bz2 ]]
-  )
-  MAYBE_TARBALLS="sbf-sdk.tar.bz2"
-fi
-
 source ci/upload-ci-artifact.sh
 
-for file in "${TARBALL_BASENAME}"-$TARGET.tar.bz2 "${TARBALL_BASENAME}"-$TARGET.yml agave-install-init-"$TARGET"* $MAYBE_TARBALLS; do
+for file in "${TARBALL_BASENAME}"-$TARGET.tar.bz2 "${TARBALL_BASENAME}"-$TARGET.yml agave-install-init-"$TARGET"*; do
   if [[ -n $DO_NOT_PUBLISH_TAR ]]; then
     upload-ci-artifact "$file"
     echo "Skipped $file due to DO_NOT_PUBLISH_TAR"

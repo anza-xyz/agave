@@ -1,16 +1,20 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 #[allow(deprecated)]
 use solana_sysvar::recent_blockhashes;
 use {
-    serde::{Deserialize, Serialize},
     solana_clock::MAX_RECENT_BLOCKHASHES,
     solana_fee_calculator::FeeCalculator,
     solana_hash::Hash,
+    solana_nonce::state::DurableNonce,
     solana_time_utils::timestamp,
     std::collections::HashMap,
+    wincode::{SchemaRead, SchemaWrite},
 };
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[repr(C)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Debug, PartialEq, Eq, Clone, SchemaRead, SchemaWrite)]
 pub struct HashInfo {
     fee_calculator: FeeCalculator,
     hash_index: u64,
@@ -25,11 +29,15 @@ impl HashInfo {
 
 /// Low memory overhead, so can be cloned for every checkpoint
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample),
-    frozen_abi(digest = "DZVVXt4saSgH1CWGrzBcX2sq5yswCuRqGx1Y1ZehtWT6")
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    frozen_abi(
+        abi_digest = "5ojmBDhhu9AjKUc1LSHhZfXF6KeicvZpKP6XdLNaFAdy",
+        abi_serializer = "wincode",
+        test_roundtrip = "eq_and_wire"
+    )
 )]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct BlockhashQueue {
     /// index of last hash to be registered
     last_hash_index: u64,
@@ -37,10 +45,15 @@ pub struct BlockhashQueue {
     /// last hash to be registered
     last_hash: Option<Hash>,
 
-    hashes: HashMap<Hash, HashInfo, ahash::RandomState>,
+    hashes: HashMap<Hash, HashInfo, solana_hash::HashHasherBuilder>,
 
     /// hashes older than `max_age` will be dropped from the queue
     max_age: usize,
+
+    /// durable nonce value for the last hash
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
+    #[wincode(skip)]
+    durable_nonce: Option<DurableNonce>,
 }
 
 impl Default for BlockhashQueue {
@@ -56,11 +69,22 @@ impl BlockhashQueue {
             last_hash_index: 0,
             last_hash: None,
             max_age,
+            durable_nonce: None,
         }
     }
 
     pub fn last_hash(&self) -> Hash {
         self.last_hash.expect("no hash has been set")
+    }
+
+    pub fn next_durable_nonce(&self) -> DurableNonce {
+        self.durable_nonce.expect("no hash has been set")
+    }
+
+    pub fn refresh_durable_nonce(&mut self) {
+        self.durable_nonce = self
+            .last_hash
+            .map(|hash| DurableNonce::from_blockhash(&hash));
     }
 
     pub fn get_lamports_per_signature(&self, hash: &Hash) -> Option<u64> {
@@ -99,6 +123,7 @@ impl BlockhashQueue {
         );
 
         self.last_hash = Some(*hash);
+        self.refresh_durable_nonce();
     }
 
     fn is_hash_index_valid(last_hash_index: u64, max_age: usize, hash_index: u64) -> bool {
@@ -107,12 +132,7 @@ impl BlockhashQueue {
 
     pub fn register_hash(&mut self, hash: &Hash, lamports_per_signature: u64) {
         self.last_hash_index += 1;
-        if self.hashes.len() >= self.max_age {
-            self.hashes.retain(|_, info| {
-                Self::is_hash_index_valid(self.last_hash_index, self.max_age, info.hash_index)
-            });
-        }
-
+        self.purge();
         self.hashes.insert(
             *hash,
             HashInfo {
@@ -123,6 +143,21 @@ impl BlockhashQueue {
         );
 
         self.last_hash = Some(*hash);
+        self.refresh_durable_nonce();
+    }
+
+    fn purge(&mut self) {
+        if self.hashes.len() >= self.max_age {
+            self.hashes.retain(|_, info| {
+                Self::is_hash_index_valid(self.last_hash_index, self.max_age, info.hash_index)
+            });
+        }
+    }
+
+    pub fn set_max_age(&mut self, max_age: usize) {
+        assert!(max_age > 0, "max blockhash age must be >0");
+        self.max_age = max_age;
+        self.purge();
     }
 
     #[deprecated(
@@ -145,14 +180,12 @@ impl BlockhashQueue {
         self.max_age
     }
 }
+
 #[cfg(test)]
 mod tests {
     #[allow(deprecated)]
     use solana_sysvar::recent_blockhashes::IterItem;
-    use {
-        super::*, bincode::serialize, solana_clock::MAX_RECENT_BLOCKHASHES,
-        solana_sha256_hasher::hash,
-    };
+    use {super::*, solana_clock::MAX_RECENT_BLOCKHASHES, solana_sha256_hasher::hash, std::iter};
 
     #[test]
     fn test_register_hash() {
@@ -166,12 +199,31 @@ mod tests {
     }
 
     #[test]
+    fn test_next_durable_nonce() {
+        let mut hash_queue = BlockhashQueue::new(100);
+
+        let hash0 = Hash::new_unique();
+        hash_queue.genesis_hash(&hash0, 0);
+        assert_eq!(
+            hash_queue.next_durable_nonce(),
+            DurableNonce::from_blockhash(&hash0)
+        );
+
+        let hash1 = Hash::new_unique();
+        hash_queue.register_hash(&hash1, 0);
+        assert_eq!(
+            hash_queue.next_durable_nonce(),
+            DurableNonce::from_blockhash(&hash1)
+        );
+    }
+
+    #[test]
     fn test_reject_old_last_hash() {
         let max_age = 100;
         let mut hash_queue = BlockhashQueue::new(max_age);
-        let last_hash = hash(&serialize(&0).unwrap());
+        let last_hash = hash(&wincode::serialize(&0).unwrap());
         for i in 0..102 {
-            let last_hash = hash(&serialize(&i).unwrap());
+            let last_hash = hash(&wincode::serialize(&i).unwrap());
             hash_queue.register_hash(&last_hash, 0);
         }
         // Assert we're no longer able to use the oldest hash.
@@ -179,7 +231,7 @@ mod tests {
         assert!(!hash_queue.is_hash_valid_for_age(&last_hash, 0));
 
         // Assert we are not able to use the oldest remaining hash.
-        let last_valid_hash = hash(&serialize(&1).unwrap());
+        let last_valid_hash = hash(&wincode::serialize(&1).unwrap());
         assert!(hash_queue.is_hash_valid_for_age(&last_valid_hash, max_age));
         assert!(!hash_queue.is_hash_valid_for_age(&last_valid_hash, 0));
     }
@@ -202,7 +254,7 @@ mod tests {
         // Sanity-check an empty BlockhashQueue
         assert_eq!(recent_blockhashes.count(), 0);
         for i in 0..MAX_RECENT_BLOCKHASHES {
-            let hash = hash(&serialize(&i).unwrap());
+            let hash = hash(&wincode::serialize(&i).unwrap());
             blockhash_queue.register_hash(&hash, 0);
         }
         #[allow(deprecated)]
@@ -321,8 +373,41 @@ mod tests {
             hash_queue.get_hash_info_if_valid(most_recent_hash, 0),
             Some(hash_queue.hashes.get(most_recent_hash).unwrap())
         );
-        assert!(hash_queue
-            .get_hash_info_if_valid(&hash_list[MAX_AGE - 1], 0)
-            .is_none());
+        assert!(
+            hash_queue
+                .get_hash_info_if_valid(&hash_list[MAX_AGE - 1], 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_change_max_age() {
+        // Setup and fill the hash queue.
+        let max_age = 10;
+        let mut hash_queue = BlockhashQueue::new(max_age);
+        let hashes: Vec<Hash> = iter::repeat_n(Hash::new_unique(), max_age).collect();
+        for hash in &hashes {
+            hash_queue.register_hash(hash, 0);
+        }
+        assert!(hash_queue.is_hash_valid_for_age(hashes.first().unwrap(), max_age));
+        assert_eq!(hash_queue.last_hash_index, max_age as u64);
+
+        // Double max age and fill the queue.
+        hash_queue.set_max_age(max_age * 2);
+        for hash in iter::repeat_n(Hash::new_unique(), max_age) {
+            hash_queue.register_hash(&hash, 0);
+        }
+        assert!(hash_queue.is_hash_valid_for_age(hashes.first().unwrap(), max_age));
+        assert_eq!(hash_queue.last_hash_index, (max_age * 2) as u64);
+
+        // Bump the first hash out of range and verify it is no longer valid.
+        hash_queue.register_hash(&Hash::new_unique(), 0);
+        assert!(!hash_queue.is_hash_valid_for_age(hashes.first().unwrap(), max_age));
+
+        // Reduce max age and verify old entries are invalid.
+        hash_queue.set_max_age(max_age + 1);
+        for hash in &hashes {
+            assert!(!hash_queue.is_hash_valid_for_age(hash, max_age));
+        }
     }
 }

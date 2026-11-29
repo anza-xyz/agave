@@ -11,12 +11,11 @@ EOF
 	exit 1
 fi
 
-# shellcheck source=ci/rust-version.sh
-source "$here"/../rust-version.sh nightly
+export RUSTFLAGS="-D warnings"
 
-partition="${1:-1/1}"
-
-cargo +"$rust_nightly" hack --manifest-path "$here/../../dev-bins/Cargo.toml" check \
+cargo hack clippy \
+	--manifest-path "$here/../../dev-bins/Cargo.toml" \
+	--features agave-unstable-api \
+	--ignore-unknown-features \
 	--each-feature \
-	--exclude-all-features \
-	--partition "$partition"
+	--all-targets \

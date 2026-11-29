@@ -3,7 +3,7 @@ use {
         send_transaction_service_stats::{
             SendTransactionServiceStats, SendTransactionServiceStatsReport,
         },
-        transaction_client::TransactionClient,
+        transaction_client::TpuSender,
     },
     crossbeam_channel::{Receiver, RecvTimeoutError},
     itertools::Itertools,
@@ -21,10 +21,10 @@ use {
         net::SocketAddr,
         num::Saturating,
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc, Mutex, RwLock,
+            atomic::{AtomicBool, Ordering},
         },
-        thread::{self, sleep, Builder, JoinHandle},
+        thread::{self, Builder, JoinHandle, sleep},
         time::{Duration, Instant},
     },
 };
@@ -157,10 +157,10 @@ impl Default for Config {
 pub const MAX_RETRY_SLEEP_MS: u64 = 1000;
 
 impl SendTransactionService {
-    pub fn new<Client: TransactionClient + Clone + std::marker::Send + 'static>(
-        bank_forks: &Arc<RwLock<BankForks>>,
+    pub fn new(
+        bank_forks: Arc<RwLock<BankForks>>,
         receiver: Receiver<TransactionInfo>,
-        client: Client,
+        tpu_sender: TpuSender,
         config: Config,
         exit: Arc<AtomicBool>,
     ) -> Self {
@@ -170,7 +170,7 @@ impl SendTransactionService {
 
         let receive_txn_thread = Self::receive_txn_thread(
             receiver,
-            client.clone(),
+            tpu_sender.clone(),
             retry_transactions.clone(),
             config.clone(),
             stats_report.clone(),
@@ -178,8 +178,8 @@ impl SendTransactionService {
         );
 
         let retry_thread = Self::retry_thread(
-            bank_forks.clone(),
-            client,
+            bank_forks,
+            tpu_sender,
             retry_transactions,
             config,
             stats_report,
@@ -193,9 +193,9 @@ impl SendTransactionService {
     }
 
     /// Thread responsible for receiving transactions from RPC clients.
-    fn receive_txn_thread<Client: TransactionClient + std::marker::Send + 'static>(
+    fn receive_txn_thread(
         receiver: Receiver<TransactionInfo>,
-        client: Client,
+        tpu_sender: TpuSender,
         retry_transactions: Arc<Mutex<HashMap<Signature, TransactionInfo>>>,
         Config {
             batch_send_rate_ms,
@@ -214,100 +214,102 @@ impl SendTransactionService {
         debug!("Starting send-transaction-service::receive_txn_thread");
         Builder::new()
             .name("solStxReceive".to_string())
-            .spawn(move || loop {
-                let stats = &stats_report.stats;
-                let recv_result = receiver.recv_timeout(Duration::from_millis(batch_send_rate_ms));
-                if exit.load(Ordering::Relaxed) {
-                    break;
-                }
-                match recv_result {
-                    Err(RecvTimeoutError::Disconnected) => {
-                        info!("Terminating send-transaction-service.");
-                        exit.store(true, Ordering::Relaxed);
+            .spawn(move || {
+                loop {
+                    let stats = &stats_report.stats;
+                    let recv_result =
+                        receiver.recv_timeout(Duration::from_millis(batch_send_rate_ms));
+                    if exit.load(Ordering::Relaxed) {
                         break;
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Ok(transaction_info) => {
-                        stats.received_transactions.fetch_add(1, Ordering::Relaxed);
-                        let entry = transactions.entry(transaction_info.signature);
-                        let mut new_transaction = false;
-                        if let Entry::Vacant(_) = entry {
-                            if !retry_transactions
-                                .lock()
-                                .unwrap()
-                                .contains_key(&transaction_info.signature)
+                    match recv_result {
+                        Err(RecvTimeoutError::Disconnected) => {
+                            info!("Terminating send-transaction-service.");
+                            exit.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Ok(transaction_info) => {
+                            stats.received_transactions.fetch_add(1, Ordering::Relaxed);
+                            let entry = transactions.entry(transaction_info.signature);
+                            let mut new_transaction = false;
+                            if let Entry::Vacant(_) = entry
+                                && !retry_transactions
+                                    .lock()
+                                    .unwrap()
+                                    .contains_key(&transaction_info.signature)
                             {
                                 entry.or_insert(transaction_info);
                                 new_transaction = true;
                             }
-                        }
-                        if !new_transaction {
-                            stats
-                                .received_duplicate_transactions
-                                .fetch_add(1, Ordering::Relaxed);
+                            if !new_transaction {
+                                stats
+                                    .received_duplicate_transactions
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
-                }
 
-                if (!transactions.is_empty()
-                    && last_batch_sent.elapsed().as_millis() as u64 >= batch_send_rate_ms)
-                    || transactions.len() >= batch_size
-                {
-                    stats
-                        .sent_transactions
-                        .fetch_add(transactions.len() as u64, Ordering::Relaxed);
-                    let wire_transactions = transactions
-                        .values()
-                        .map(|transaction_info| transaction_info.wire_transaction.clone())
-                        .collect::<Vec<Vec<u8>>>();
-                    client.send_transactions_in_batch(wire_transactions, stats);
-                    let last_sent_time = Instant::now();
+                    if (!transactions.is_empty()
+                        && last_batch_sent.elapsed().as_millis() as u64 >= batch_send_rate_ms)
+                        || transactions.len() >= batch_size
                     {
-                        // take a lock of retry_transactions and move the batch to the retry set.
-                        let mut retry_transactions = retry_transactions.lock().unwrap();
-                        let mut transactions_to_retry: usize = 0;
-                        let mut transactions_added_to_retry = Saturating::<usize>(0);
-                        for (signature, mut transaction_info) in transactions.drain() {
-                            // drop transactions with 0 max retries
-                            let max_retries = transaction_info
-                                .get_max_retries(default_max_retries, service_max_retries);
-                            if max_retries == Some(0) {
-                                continue;
-                            }
-                            transactions_to_retry += 1;
+                        stats
+                            .sent_transactions
+                            .fetch_add(transactions.len() as u64, Ordering::Relaxed);
+                        let wire_transactions = transactions
+                            .values()
+                            .map(|transaction_info| transaction_info.wire_transaction.clone())
+                            .collect();
+                        tpu_sender.send_transactions_in_batch(wire_transactions, stats);
+                        let last_sent_time = Instant::now();
+                        {
+                            // take a lock of retry_transactions and move the batch to the retry set.
+                            let mut retry_transactions = retry_transactions.lock().unwrap();
+                            let mut transactions_to_retry: usize = 0;
+                            let mut transactions_added_to_retry = Saturating::<usize>(0);
+                            for (signature, mut transaction_info) in transactions.drain() {
+                                // drop transactions with 0 max retries
+                                let max_retries = transaction_info
+                                    .get_max_retries(default_max_retries, service_max_retries);
+                                if max_retries == Some(0) {
+                                    continue;
+                                }
+                                transactions_to_retry += 1;
 
-                            let retry_len = retry_transactions.len();
-                            let entry = retry_transactions.entry(signature);
-                            if let Entry::Vacant(_) = entry {
-                                if retry_len >= retry_pool_max_size {
-                                    break;
-                                } else {
-                                    transaction_info.last_sent_time = Some(last_sent_time);
-                                    transactions_added_to_retry += 1;
-                                    entry.or_insert(transaction_info);
+                                let retry_len = retry_transactions.len();
+                                let entry = retry_transactions.entry(signature);
+                                if let Entry::Vacant(_) = entry {
+                                    if retry_len >= retry_pool_max_size {
+                                        break;
+                                    } else {
+                                        transaction_info.last_sent_time = Some(last_sent_time);
+                                        transactions_added_to_retry += 1;
+                                        entry.or_insert(transaction_info);
+                                    }
                                 }
                             }
+                            let Saturating(retry_queue_overflow) =
+                                Saturating(transactions_to_retry) - transactions_added_to_retry;
+                            stats
+                                .retry_queue_overflow
+                                .fetch_add(retry_queue_overflow as u64, Ordering::Relaxed);
+                            stats
+                                .retry_queue_size
+                                .store(retry_transactions.len() as u64, Ordering::Relaxed);
                         }
-                        let Saturating(retry_queue_overflow) =
-                            Saturating(transactions_to_retry) - transactions_added_to_retry;
-                        stats
-                            .retry_queue_overflow
-                            .fetch_add(retry_queue_overflow as u64, Ordering::Relaxed);
-                        stats
-                            .retry_queue_size
-                            .store(retry_transactions.len() as u64, Ordering::Relaxed);
+                        last_batch_sent = Instant::now();
                     }
-                    last_batch_sent = Instant::now();
+                    stats_report.report();
                 }
-                stats_report.report();
             })
             .unwrap()
     }
 
     /// Thread responsible for retrying transactions
-    fn retry_thread<Client: TransactionClient + std::marker::Send + 'static>(
+    fn retry_thread(
         bank_forks: Arc<RwLock<BankForks>>,
-        client: Client,
+        tpu_sender: TpuSender,
         retry_transactions: Arc<Mutex<HashMap<Signature, TransactionInfo>>>,
         config: Config,
         stats_report: Arc<SendTransactionServiceStatsReport>,
@@ -319,55 +321,57 @@ impl SendTransactionService {
         let mut retry_interval_ms = retry_interval_ms_default;
         Builder::new()
             .name("solStxRetry".to_string())
-            .spawn(move || loop {
-                sleep(Duration::from_millis(retry_interval_ms));
-                if exit.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut transactions = retry_transactions.lock().unwrap();
-                if transactions.is_empty() {
-                    retry_interval_ms = retry_interval_ms_default;
-                } else {
-                    let stats = &stats_report.stats;
-                    stats
-                        .retry_queue_size
-                        .store(transactions.len() as u64, Ordering::Relaxed);
+            .spawn(move || {
+                loop {
+                    sleep(Duration::from_millis(retry_interval_ms));
+                    if exit.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut transactions = retry_transactions.lock().unwrap();
+                    if transactions.is_empty() {
+                        retry_interval_ms = retry_interval_ms_default;
+                    } else {
+                        let stats = &stats_report.stats;
+                        stats
+                            .retry_queue_size
+                            .store(transactions.len() as u64, Ordering::Relaxed);
 
-                    let BankPair {
-                        root_bank,
-                        working_bank,
-                    } = sharable_banks.load();
-                    let result = Self::process_transactions(
-                        &working_bank,
-                        &root_bank,
-                        &mut transactions,
-                        &client,
-                        &config,
-                        stats,
-                    );
-                    stats_report.report();
+                        let BankPair {
+                            root_bank,
+                            working_bank,
+                        } = sharable_banks.load();
+                        let result = Self::process_transactions(
+                            &working_bank,
+                            &root_bank,
+                            &mut transactions,
+                            &tpu_sender,
+                            &config,
+                            stats,
+                        );
+                        stats_report.report();
 
-                    // Adjust retry interval taking into account the time since the last send.
-                    retry_interval_ms = retry_interval_ms_default
-                        .checked_sub(
-                            result
-                                .last_sent_time
-                                .and_then(|last| Instant::now().checked_duration_since(last))
-                                .and_then(|interval| interval.as_millis().try_into().ok())
-                                .unwrap_or(0),
-                        )
-                        .unwrap_or(retry_interval_ms_default);
+                        // Adjust retry interval taking into account the time since the last send.
+                        retry_interval_ms = retry_interval_ms_default
+                            .checked_sub(
+                                result
+                                    .last_sent_time
+                                    .and_then(|last| Instant::now().checked_duration_since(last))
+                                    .and_then(|interval| interval.as_millis().try_into().ok())
+                                    .unwrap_or(0),
+                            )
+                            .unwrap_or(retry_interval_ms_default);
+                    }
                 }
             })
             .unwrap()
     }
 
     /// Retry transactions sent before.
-    fn process_transactions<Client: TransactionClient + std::marker::Send + 'static>(
+    fn process_transactions(
         working_bank: &Bank,
         root_bank: &Bank,
         transactions: &mut HashMap<Signature, TransactionInfo>,
-        client: &Client,
+        tpu_sender: &TpuSender,
         &Config {
             retry_rate_ms,
             service_max_retries,
@@ -388,7 +392,7 @@ impl SendTransactionService {
                 stats.nonced_transactions.fetch_add(1, Ordering::Relaxed);
             }
             if root_bank
-                .get_committed_transaction_status_and_slot(
+                .get_transaction_status_and_slot_from_status_cache(
                     &transaction_info.message_hash,
                     &transaction_info.blockhash,
                 )
@@ -399,7 +403,7 @@ impl SendTransactionService {
                 stats.rooted_transactions.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            let signature_status = working_bank.get_committed_transaction_status_and_slot(
+            let signature_status = working_bank.get_transaction_status_and_slot_from_status_cache(
                 &transaction_info.message_hash,
                 &transaction_info.blockhash,
             );
@@ -430,15 +434,12 @@ impl SendTransactionService {
             let max_retries =
                 transaction_info.get_max_retries(default_max_retries, service_max_retries);
 
-            if let Some(max_retries) = max_retries {
-                if transaction_info.retries >= max_retries {
-                    info!("Dropping transaction due to max retries: {signature}");
-                    result.max_retries_elapsed += 1;
-                    stats
-                        .transactions_exceeding_max_retries
-                        .fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
+            if let Some(max_retries) = max_retries
+                && transaction_info.retries >= max_retries
+            {
+                info!("Dropping transaction due to max retries: {signature}");
+                result.max_retries_elapsed += 1;
+                return false;
             }
 
             match signature_status {
@@ -464,10 +465,10 @@ impl SendTransactionService {
 
                         let max_retries = transaction_info
                             .get_max_retries(default_max_retries, service_max_retries);
-                        if let Some(max_retries) = max_retries {
-                            if transaction_info.retries >= max_retries {
-                                exceeded_retries_transactions.push(*signature);
-                            }
+                        if let Some(max_retries) = max_retries
+                            && transaction_info.retries >= max_retries
+                        {
+                            exceeded_retries_transactions.push(*signature);
                         }
                     } else if let Some(last) = transaction_info.last_sent_time {
                         result.last_sent_time = Some(
@@ -505,7 +506,7 @@ impl SendTransactionService {
             let iter = wire_transactions.chunks(batch_size);
             for chunk in &iter {
                 let chunk = chunk.collect();
-                client.send_transactions_in_batch(chunk, stats);
+                tpu_sender.send_transactions_in_batch(chunk, stats);
             }
         }
 
@@ -531,15 +532,12 @@ impl SendTransactionService {
 mod test {
     use {
         super::*,
-        crate::{
-            test_utils::{CreateClient, Stoppable},
-            transaction_client::TpuClientNextClient,
-        },
-        crossbeam_channel::{bounded, unbounded},
-        solana_account::AccountSharedData,
+        crate::test_utils::create_client_for_tests,
+        crossbeam_channel::bounded,
+        solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_genesis_config::create_genesis_config,
         solana_nonce::{self as nonce, state::DurableNonce},
-        solana_pubkey::Pubkey,
+        solana_runtime::bank::SlotLeader,
         solana_signer::Signer,
         solana_system_interface::program as system_program,
         solana_system_transaction as system_transaction,
@@ -553,19 +551,15 @@ mod test {
     async fn service_exit() {
         let bank = Bank::default_for_tests();
         let bank_forks = BankForks::new_rw_arc(bank);
-        let (sender, receiver) = unbounded();
+        let (sender, receiver) = bounded(1024);
 
-        let client = TpuClientNextClient::create_client(
-            Some(Handle::current()),
-            "127.0.0.1:0".parse().unwrap(),
-            None,
-            1,
-        );
+        let (tpu_sender, client) =
+            create_client_for_tests(Handle::current(), "127.0.0.1:0".parse().unwrap(), None, 1);
 
         let send_transaction_service = SendTransactionService::new(
-            &bank_forks,
+            bank_forks,
             receiver,
-            client.clone(),
+            tpu_sender.clone(),
             Config {
                 retry_rate_ms: 1000,
                 ..Config::default()
@@ -575,7 +569,7 @@ mod test {
 
         drop(sender);
         send_transaction_service.join().unwrap();
-        client.stop();
+        client.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -597,16 +591,12 @@ mod test {
         };
 
         let exit = Arc::new(AtomicBool::new(false));
-        let client = TpuClientNextClient::create_client(
-            Some(Handle::current()),
-            "127.0.0.1:0".parse().unwrap(),
-            None,
-            1,
-        );
+        let (tpu_sender, client) =
+            create_client_for_tests(Handle::current(), "127.0.0.1:0".parse().unwrap(), None, 1);
         let _send_transaction_service = SendTransactionService::new(
-            &bank_forks,
+            bank_forks,
             receiver,
-            client.clone(),
+            tpu_sender.clone(),
             Config {
                 retry_rate_ms: 1000,
                 ..Config::default()
@@ -616,9 +606,12 @@ mod test {
 
         sender.send(dummy_tx_info()).unwrap();
 
+        let runtime_handle = Handle::current();
         thread::spawn(move || {
             exit.store(true, Ordering::Relaxed);
-            client.stop();
+            runtime_handle.spawn(async move {
+                let _ = client.shutdown().await;
+            });
         });
 
         let mut option = Ok(());
@@ -640,7 +633,7 @@ mod test {
 
         let root_bank = Bank::new_from_parent(
             bank_forks.read().unwrap().working_bank(),
-            &Pubkey::default(),
+            SlotLeader::default(),
             1,
         );
         let root_bank = bank_forks
@@ -661,14 +654,11 @@ mod test {
             (transaction, signature)
         };
 
+        let working_child = Bank::new_from_parent(root_bank.clone(), SlotLeader::default(), 2);
         let working_bank = bank_forks
             .write()
             .unwrap()
-            .insert(Bank::new_from_parent(
-                root_bank.clone(),
-                &Pubkey::default(),
-                2,
-            ))
+            .insert(working_child)
             .clone_without_scheduler();
 
         let (non_rooted_transaction, non_rooted_signature) = {
@@ -713,8 +703,8 @@ mod test {
             ),
         );
 
-        let client = TpuClientNextClient::create_client(
-            Some(Handle::current()),
+        let (tpu_sender, client) = create_client_for_tests(
+            Handle::current(),
             "127.0.0.1:0".parse().unwrap(),
             config.tpu_peers.clone(),
             leader_forward_count,
@@ -723,7 +713,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -754,7 +744,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -785,7 +775,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -816,7 +806,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -849,7 +839,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -894,7 +884,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -907,7 +897,13 @@ mod test {
                 ..ProcessTransactionsResult::default()
             }
         );
-        client.stop();
+        assert_eq!(
+            stats
+                .transactions_exceeding_max_retries
+                .load(Ordering::Relaxed),
+            result.max_retries_elapsed,
+        );
+        client.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -922,7 +918,7 @@ mod test {
 
         let root_bank = Bank::new_from_parent(
             bank_forks.read().unwrap().working_bank(),
-            &Pubkey::default(),
+            SlotLeader::default(),
             1,
         );
         let root_bank = bank_forks
@@ -952,14 +948,11 @@ mod test {
             AccountSharedData::new_data(43, &nonce_state, &system_program::id()).unwrap();
         root_bank.store_account(&nonce_address, &nonce_account);
 
+        let working_child = Bank::new_from_parent(root_bank.clone(), SlotLeader::default(), 2);
         let working_bank = bank_forks
             .write()
             .unwrap()
-            .insert(Bank::new_from_parent(
-                root_bank.clone(),
-                &Pubkey::default(),
-                2,
-            ))
+            .insert(working_child)
             .clone_without_scheduler();
 
         let (non_rooted_transaction, non_rooted_signature) = {
@@ -1002,8 +995,8 @@ mod test {
             ),
         );
         let stats = SendTransactionServiceStats::default();
-        let client = TpuClientNextClient::create_client(
-            Some(Handle::current()),
+        let (tpu_sender, client) = create_client_for_tests(
+            Handle::current(),
             "127.0.0.1:0".parse().unwrap(),
             config.tpu_peers.clone(),
             leader_forward_count,
@@ -1012,7 +1005,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1042,7 +1035,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1074,7 +1067,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1104,7 +1097,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1135,7 +1128,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1166,7 +1159,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1199,7 +1192,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1227,7 +1220,7 @@ mod test {
             &working_bank,
             &root_bank,
             &mut transactions,
-            &client,
+            &tpu_sender,
             &config,
             &stats,
         );
@@ -1239,6 +1232,6 @@ mod test {
                 ..ProcessTransactionsResult::default()
             }
         );
-        client.stop();
+        client.shutdown().await.unwrap();
     }
 }

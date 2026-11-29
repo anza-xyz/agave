@@ -1,13 +1,4 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
-#![cfg_attr(feature = "frozen-abi", feature(min_specialization))]
+#![cfg(feature = "agave-unstable-api")]
 #![deny(clippy::arithmetic_side_effects)]
 #![deny(clippy::indexing_slicing)]
 
@@ -17,8 +8,12 @@ pub mod deploy;
 pub mod execution_budget;
 pub mod invoke_context;
 pub mod loaded_programs;
+pub mod loading_task;
 pub mod mem_pool;
 pub mod memory;
+pub mod memory_context;
+pub mod program_cache_entry;
+pub mod program_metrics;
 pub mod serialization;
 pub mod stable_log;
 pub mod sysvar_cache;
@@ -30,8 +25,11 @@ pub mod __private {
         crate::vm::{MEMORY_POOL, calculate_heap_cost, create_vm},
         solana_account::ReadableAccount,
         solana_hash::Hash,
-        solana_instruction::error::InstructionError,
+        solana_instruction_error::InstructionError,
         solana_rent::Rent,
-        solana_transaction_context::TransactionContext,
+        solana_transaction_context::{
+            DropOnBailOut,
+            transaction::{ComputeMeter, TransactionContext},
+        },
     };
 }

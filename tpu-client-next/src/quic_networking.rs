@@ -1,11 +1,12 @@
 //! Utility code to handle quic networking.
 
 use {
-    crate::connection_workers_scheduler::BindTarget,
+    crate::{WireTransaction, connection_workers_scheduler::BindTarget},
     quinn::{
-        crypto::rustls::QuicClientConfig, default_runtime, ClientConfig, Connection, Endpoint,
-        EndpointConfig, IdleTimeout, TransportConfig,
+        ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, TransportConfig,
+        congestion::CubicConfig, crypto::rustls::QuicClientConfig, default_runtime,
     },
+    rustls::KeyLogFile,
     solana_streamer::nonblocking::quic::ALPN_TPU_PROTOCOL_ID,
     solana_tls_utils::tls_client_config_builder,
     std::{sync::Arc, time::Duration},
@@ -26,7 +27,16 @@ pub const QUIC_MAX_TIMEOUT: Duration = Duration::from_secs(10);
 /// connection timeout.
 pub const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(1);
 
-pub(crate) fn create_client_config(client_certificate: &QuicClientCertificate) -> ClientConfig {
+/// Default QUIC approach is arguably overly conservative for short-lived, latency-sensitive flows.
+/// Modern CDNs routinely use much larger initial congestion windows to avoid slow start dominating
+/// transfer time. Allow bursting 128 transactions at connection start (subject to flow control
+/// restrictions).
+pub(crate) const INITIAL_CONGESTION_WINDOW: u64 = 128 * solana_packet::PACKET_DATA_SIZE as u64;
+
+pub(crate) fn create_client_config(
+    client_certificate: &QuicClientCertificate,
+    initial_congestion_window: Option<u64>,
+) -> ClientConfig {
     let mut crypto = tls_client_config_builder()
         .with_client_auth_cert(
             vec![client_certificate.certificate.clone()],
@@ -35,6 +45,7 @@ pub(crate) fn create_client_config(client_certificate: &QuicClientCertificate) -
         .expect("Failed to set QUIC client certificates");
     crypto.enable_early_data = true;
     crypto.alpn_protocols = vec![ALPN_TPU_PROTOCOL_ID.to_vec()];
+    crypto.key_log = Arc::new(KeyLogFile::new());
 
     let transport_config = {
         let mut res = TransportConfig::default();
@@ -42,6 +53,10 @@ pub(crate) fn create_client_config(client_certificate: &QuicClientCertificate) -
         let timeout = IdleTimeout::try_from(QUIC_MAX_TIMEOUT).unwrap();
         res.max_idle_timeout(Some(timeout));
         res.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
+        res.datagram_receive_buffer_size(None);
+        // We do not expect server to send anything to us
+        res.max_concurrent_uni_streams(0u32.into());
+        res.max_concurrent_bidi_streams(0u32.into());
         // Disable Quic send fairness.
         // When set to false, streams are still scheduled based on priority,
         // but once a chunk of a stream has been written out, quinn tries to complete
@@ -49,6 +64,11 @@ pub(crate) fn create_client_config(client_certificate: &QuicClientCertificate) -
         // with the same priority.
         // See https://github.com/quinn-rs/quinn/pull/2002.
         res.send_fairness(false);
+
+        let cwnd = initial_congestion_window.unwrap_or(INITIAL_CONGESTION_WINDOW);
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(cwnd);
+        res.congestion_controller_factory(Arc::new(cubic));
 
         res
     };
@@ -81,10 +101,13 @@ pub(crate) fn create_client_endpoint(
 
 pub(crate) async fn send_data_over_stream(
     connection: &Connection,
-    data: &[u8],
+    transaction: WireTransaction,
 ) -> Result<(), QuicError> {
     let mut send_stream = connection.open_uni().await?;
-    send_stream.write_all(data).await.map_err(QuicError::from)?;
+    send_stream
+        .write_chunk(transaction)
+        .await
+        .map_err(QuicError::from)?;
 
     // Stream will be finished when dropped. Finishing here explicitly is a noop.
     Ok(())

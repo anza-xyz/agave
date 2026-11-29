@@ -35,7 +35,7 @@ impl UniformU64Sampler {
     /// https://github.com/rust-random/rand/blob/937320cbfeebd4352a23086d9c6e68f067f74644/src/distributions/uniform.rs#L458-L504
     #[allow(clippy::arithmetic_side_effects)]
     pub fn new_like_instance_sample(range_end: NonZero<u64>) -> Self {
-        let ints_to_reject = (u64::MAX - range_end.get() + 1) % range_end.get();
+        let ints_to_reject = (u64::MAX - range_end.get() + 1) % range_end;
         let zone = u64::MAX - ints_to_reject;
         Self { range_end, zone }
     }
@@ -102,7 +102,7 @@ mod tests {
         super::*,
         rand::SeedableRng as _,
         rand_chacha::ChaChaRng,
-        sha2::{Digest, Sha256},
+        solana_sha256_hasher::Hasher,
         std::{array, ops::Range},
         test_case::test_case,
     };
@@ -117,7 +117,9 @@ mod tests {
         let values: [u64; 10] = array::from_fn(|_| sampler_compat.sample(&mut rng_compat));
         assert_eq!(
             values,
-            [280405, 7507, 84194, 272634, 52124, 190984, 8676, 230277, 223574, 126007]
+            [
+                280405, 7507, 84194, 272634, 52124, 190984, 8676, 230277, 223574, 126007
+            ]
         );
     }
 
@@ -131,12 +133,12 @@ mod tests {
         let sampler_compat =
             UniformU64Sampler::new_like_instance_sample(NonZero::new(range_end).unwrap());
 
-        let mut hash = Sha256::new();
+        let mut hash = Hasher::default();
         (0..600_000).for_each(|_| {
             let compat = sampler_compat.sample(&mut rng_compat);
-            hash.update(compat.to_le_bytes());
+            hash.hash(&compat.to_le_bytes());
         });
-        assert_eq!(bs58::encode(hash.finalize()).into_string(), expected_hash);
+        assert_eq!(hash.result().to_string(), expected_hash);
     }
 
     #[test]
@@ -147,7 +149,9 @@ mod tests {
         let values: [u64; 10] = array::from_fn(|_| sampler_compat.sample(&mut rng_compat));
         assert_eq!(
             values,
-            [272634, 52124, 8676, 230277, 223574, 137788, 212533, 213080, 187008, 209168]
+            [
+                272634, 52124, 8676, 230277, 223574, 137788, 212533, 213080, 187008, 209168
+            ]
         );
     }
 
@@ -160,12 +164,12 @@ mod tests {
         let sampler_compat =
             UniformU64Sampler::new_like_trait_sample(NonZero::new(range_end).unwrap());
 
-        let mut hash = Sha256::new();
+        let mut hash = Hasher::default();
         (0..1_000).for_each(|_| {
             let compat = sampler_compat.sample(&mut rng_compat);
-            hash.update(compat.to_le_bytes());
+            hash.hash(&compat.to_le_bytes());
         });
-        assert_eq!(bs58::encode(hash.finalize()).into_string(), expected_hash);
+        assert_eq!(hash.result().to_string(), expected_hash);
     }
 
     #[test_case(0..100, &[95, 2, 28, 92, 17, 78, 72, 72, 21, 65])]
@@ -203,12 +207,12 @@ mod tests {
     fn test_random_range_reproducibility(range: Range<u64>, expected_hash: &str) {
         let mut rng_compat = ChaChaRng::from_seed(CHACHA_SEED);
 
-        let mut hash = Sha256::new();
+        let mut hash = Hasher::default();
         (0..10_000).for_each(|_| {
             let compat = random_u64_range(&mut rng_compat, range.clone());
-            hash.update(compat.to_le_bytes());
+            hash.hash(&compat.to_le_bytes());
         });
-        assert_eq!(bs58::encode(hash.finalize()).into_string(), expected_hash);
+        assert_eq!(hash.result().to_string(), expected_hash);
     }
 
     #[test]

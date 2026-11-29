@@ -1,12 +1,4 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
+#![cfg(feature = "agave-unstable-api")]
 //! Transaction scheduling code.
 //!
 //! This crate implements 3 solana-runtime traits [`InstalledScheduler`], [`UninstalledScheduler`]
@@ -22,72 +14,64 @@
 //! regarding to pooling and the actual use.
 
 use {
-    agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
-    assert_matches::assert_matches,
-    crossbeam_channel::{
-        self, never, select_biased, Receiver, RecvError, RecvTimeoutError, SendError, Sender,
+    agave_jemalloc::{
+        arena_for_worker,
+        group::ArenaGroup,
+        jemalloc::{Arena, DisableThreadTcacheOnDrop, Jemalloc},
     },
-    dashmap::DashMap,
-    derive_where::derive_where,
-    dyn_clone::{clone_trait_object, DynClone},
+    agave_wake_channel::{
+        Sender as WakeSender, SharedEventReceiver as WakeReceiver, TryRecvError, WakeEvent,
+    },
+    assert_matches::assert_matches,
+    crossbeam_channel::{self, RecvError, RecvTimeoutError, SendError, Sender},
+    crossbeam_queue::SegQueue,
+    crossbeam_utils::CachePadded,
+    dashmap::{DashMap, mapref::entry::Entry},
     log::*,
     scopeguard::defer,
-    solana_clock::{Epoch, Slot},
-    solana_cost_model::cost_model::CostModel,
-    solana_ledger::blockstore_processor::{
-        execute_batch, TransactionBatchWithIndexes, TransactionStatusSender,
-    },
-    solana_metrics::datapoint_info,
-    solana_poh::transaction_recorder::{RecordTransactionsSummary, TransactionRecorder},
+    solana_clock::Slot,
+    solana_cost_model::transaction_cost::TrackedCost,
     solana_pubkey::Pubkey,
     solana_runtime::{
+        bank::Bank,
         installed_scheduler_pool::{
-            initialized_result_with_timings, InstalledScheduler, InstalledSchedulerBox,
-            InstalledSchedulerPool, ResultWithTimings, ScheduleResult, SchedulerAborted,
-            SchedulerId, SchedulingContext, TimeoutListener, UninstalledScheduler,
-            UninstalledSchedulerBox,
+            InstalledScheduler, InstalledSchedulerBox, InstalledSchedulerPool, ResultWithTimings,
+            ScheduleResult, SchedulerAborted, SchedulerId, SchedulingContext, TimeoutListener,
+            UninstalledScheduler, UninstalledSchedulerBox, initialized_result_with_timings,
         },
         prioritization_fee_cache::PrioritizationFeeCache,
-        vote_sender_types::ReplayVoteSender,
+        transaction_execution::{
+            TransactionBatchWithIndexes, TransactionStatusSender, check_block_cost_limits,
+            execute_batch,
+        },
+        vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-    solana_svm::transaction_processing_result::ProcessedTransaction,
+    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_svm_timings::ExecuteTimings,
-    solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     solana_unified_scheduler_logic::{
-        BlockSize, Capability, OrderedTaskId,
-        SchedulingMode::{self, BlockProduction, BlockVerification},
-        SchedulingStateMachine, Task, UsageQueue,
+        BlockSize, Capability, OrderedTaskId, SchedulingStateMachine, Task, UsageQueue,
     },
     static_assertions::const_assert_eq,
     std::{
         fmt::Debug,
         marker::PhantomData,
         mem,
-        ops::DerefMut,
         sync::{
-            atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-            Arc, Mutex, MutexGuard, OnceLock, Weak,
+            Arc, Mutex, OnceLock, Weak,
+            atomic::{AtomicU64, Ordering::Relaxed},
         },
-        thread::{self, sleep, JoinHandle},
+        thread::{self, JoinHandle, sleep},
         time::{Duration, Instant},
     },
-    trait_set::trait_set,
-    unwrap_none::UnwrapNone,
-    vec_extract_if_polyfill::MakeExtractIf,
 };
-
-// For now, cap bandwidth use to just half of 1 Gbps link, which should be pretty conservative
-// assumption these days...
-const MAX_BLOCK_SIZE_THRESHOLD: BlockSize = 20 * 1024 * 1024;
-
-// This const is intentionally aligned with central scheduler's corresponding const called
-// TOTAL_BUFFERED_PACKETS.
-const MAX_UNIQUE_ACTIVE_TASK_COUNT: usize = 100_000;
 
 mod sleepless_testing;
 use crate::sleepless_testing::BuilderTracked;
+
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 // dead_code is false positive; these tuple fields are used via Debug.
 #[allow(dead_code)]
@@ -99,7 +83,7 @@ enum CheckPoint<'a> {
     TaskHandled(OrderedTaskId),
     TaskAccumulated(OrderedTaskId, &'a Result<()>),
     SessionEnding,
-    SessionFinished(Option<Slot>),
+    SessionFinished(Slot),
     SchedulerThreadAborted,
     IdleSchedulerCleaned(usize),
     IdlingSchedulerTrashed,
@@ -112,31 +96,6 @@ enum CheckPoint<'a> {
 
 type CountOrDefault = Option<usize>;
 type AtomicSchedulerId = AtomicU64;
-
-#[derive(Debug)]
-pub enum SupportedSchedulingMode {
-    Either(SchedulingMode),
-    Both,
-}
-
-impl SupportedSchedulingMode {
-    fn is_supported(&self, requested_mode: SchedulingMode) -> bool {
-        match (self, requested_mode) {
-            (Self::Both, _requested) => true,
-            (Self::Either(supported), ref requested) => supported == requested,
-        }
-    }
-
-    #[cfg(feature = "dev-context-only-utils")]
-    pub fn with_verification() -> Self {
-        Self::Either(BlockVerification)
-    }
-
-    #[cfg(feature = "dev-context-only-utils")]
-    fn with_production() -> Self {
-        Self::Either(BlockProduction)
-    }
-}
 
 /// A pool of idling schedulers (usually [`PooledScheduler`]), ready to be taken by bank.
 ///
@@ -154,14 +113,12 @@ impl SupportedSchedulingMode {
 /// explanation of this rather complex dyn trait/type hierarchy.
 #[derive(Debug)]
 pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
-    supported_scheduling_mode: SupportedSchedulingMode,
     scheduler_inners: Mutex<Vec<(S::Inner, Instant)>>,
-    block_production_scheduler_inner: Mutex<BlockProductionSchedulerInner<S, TH>>,
     trashed_scheduler_inners: Mutex<Vec<S::Inner>>,
     timeout_listeners: Mutex<Vec<(TimeoutListener, Instant)>>,
     common_handler_context: CommonHandlerContext,
     block_verification_handler_count: CountOrDefault,
-    banking_stage_handler_context: Mutex<Option<BankingStageHandlerContext>>,
+    handler_thread_arenas: Option<Arc<ArenaGroup>>,
     // weak_self could be elided by changing InstalledScheduler::take_scheduler()'s receiver to
     // Arc<Self> from &Self, because SchedulerPool is used as in the form of Arc<SchedulerPool>
     // almost always. But, this would cause wasted and noisy Arc::clone()'s at every call sites.
@@ -180,82 +137,6 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     _phantom: PhantomData<TH>,
 }
 
-/// A small tri-state [`Option`]-like private helper type to codify the existence of
-/// block-production scheduler as a singleton.
-///
-/// Block-production scheduler should carry its buffered (= not-yet-processed) tasks over sessions
-/// (= banks) and `banking_packet_receiver` shouldn't be consumed by multiple schedulers at once.
-/// So, it's managed differently from block-verification schedulers.
-#[derive(Default, Debug)]
-enum BlockProductionSchedulerInner<S: SpawnableScheduler<TH>, TH: TaskHandler> {
-    #[default]
-    NotSpawned,
-    Pooled(S::Inner),
-    Taken(SchedulerId),
-}
-
-impl<S: SpawnableScheduler<TH>, TH: TaskHandler> BlockProductionSchedulerInner<S, TH> {
-    fn can_put(&self, returned: &S::Inner) -> bool {
-        match self {
-            Self::NotSpawned => false,
-            Self::Pooled(inner) => {
-                // the given `returned` inner must be a block-verification scheduler if there's
-                // already a pooled block-production scheduler inner here. So, return `false` after
-                // sanity check to detect double `put` intention with following `assert_ne!()`.
-                assert_ne!(inner.id(), returned.id());
-                false
-            }
-            Self::Taken(id) => *id == returned.id(),
-        }
-    }
-
-    fn put_spawned(&mut self, inner: S::Inner) {
-        assert_matches!(mem::replace(self, Self::Pooled(inner)), Self::NotSpawned);
-    }
-
-    fn trash_taken(&mut self) {
-        assert_matches!(mem::replace(self, Self::NotSpawned), Self::Taken(_));
-    }
-
-    fn take_and_trash_pooled(&mut self) -> S::Inner {
-        let inner = self.take_pooled();
-        self.trash_taken();
-        inner
-    }
-
-    fn put_returned(&mut self, inner: S::Inner) {
-        let new = inner.id();
-        assert_matches!(mem::replace(self, Self::Pooled(inner)), Self::Taken(old) if old == new);
-    }
-
-    fn peek_pooled(&self) -> Option<&S::Inner> {
-        match self {
-            Self::NotSpawned | Self::Taken(_) => None,
-            Self::Pooled(inner) => Some(inner),
-        }
-    }
-
-    fn is_not_spawned(&self) -> bool {
-        match self {
-            Self::NotSpawned => true,
-            Self::Pooled(_) | Self::Taken(_) => false,
-        }
-    }
-
-    fn take_pooled(&mut self) -> S::Inner {
-        let id = {
-            let Self::Pooled(inner) = &self else {
-                panic!("cannot take: {self:?}")
-            };
-            inner.id()
-        };
-        let Self::Pooled(inner) = mem::replace(self, Self::Taken(id)) else {
-            unreachable!();
-        };
-        inner
-    }
-}
-
 #[derive(derive_more::Debug, Clone)]
 pub struct HandlerContext {
     thread_count: usize,
@@ -263,41 +144,20 @@ pub struct HandlerContext {
     transaction_status_sender: Option<TransactionStatusSender>,
     replay_vote_sender: Option<ReplayVoteSender>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
-    banking_packet_receiver: BankingPacketReceiver,
-    #[debug("{banking_packet_handler:p}")]
-    banking_packet_handler: Box<dyn BankingPacketHandler>,
-    banking_stage_helper: Option<Arc<BankingStageHelper>>,
-    transaction_recorder: Option<TransactionRecorder>,
 }
 
 impl HandlerContext {
-    fn usage_queue_loader_for_newly_spawned(&self) -> UsageQueueLoader {
-        match self.banking_stage_helper.clone() {
-            None => UsageQueueLoader::OwnedBySelf {
-                usage_queue_loader_inner: UsageQueueLoaderInner::new(Capability::FifoQueueing),
-            },
-            Some(helper) => UsageQueueLoader::SharedWithBankingStage {
-                banking_stage_helper: helper,
-            },
+    fn usage_queue_loader_for_newly_spawned(&self, eviction_threshold: usize) -> UsageQueueLoader {
+        UsageQueueLoader::OwnedBySelf {
+            usage_queue_loader_inner: UsageQueueLoaderInner::new(
+                Capability::FifoQueueing,
+                eviction_threshold,
+            ),
         }
-    }
-
-    fn banking_stage_helper(&self) -> &BankingStageHelper {
-        self.banking_stage_helper.as_ref().unwrap()
     }
 
     fn clone_for_scheduler_thread(&self) -> Self {
-        let mut context = self.clone();
-        if self.banking_stage_helper.is_some() {
-            context.disable_banking_packet_handler();
-        }
-        context
-    }
-
-    fn disable_banking_packet_handler(&mut self) {
-        self.banking_packet_receiver = never();
-        self.banking_packet_handler =
-            Box::new(|_, _| unreachable!("paired with never() receiver, this cannot be called"));
+        self.clone()
     }
 }
 
@@ -310,14 +170,7 @@ struct CommonHandlerContext {
 }
 
 impl CommonHandlerContext {
-    fn into_handler_context(
-        self,
-        thread_count: usize,
-        banking_packet_receiver: BankingPacketReceiver,
-        banking_packet_handler: Box<dyn BankingPacketHandler>,
-        banking_stage_helper: Option<Arc<BankingStageHelper>>,
-        transaction_recorder: Option<TransactionRecorder>,
-    ) -> HandlerContext {
+    fn into_handler_context(self, thread_count: usize) -> HandlerContext {
         let Self {
             log_messages_bytes_limit,
             transaction_status_sender,
@@ -331,141 +184,7 @@ impl CommonHandlerContext {
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
-            banking_packet_receiver,
-            banking_packet_handler,
-            banking_stage_helper,
-            transaction_recorder,
         }
-    }
-}
-
-#[derive(derive_more::Debug)]
-struct BankingStageHandlerContext {
-    banking_thread_count: CountOrDefault,
-    banking_packet_receiver: BankingPacketReceiver,
-    #[debug("{banking_packet_handler:p}")]
-    banking_packet_handler: Box<dyn BankingPacketHandler>,
-    transaction_recorder: TransactionRecorder,
-    banking_stage_monitor: Box<dyn BankingStageMonitor>,
-}
-
-trait_set! {
-    pub trait BankingPacketHandler =
-        DynClone + FnMut(&BankingStageHelper, BankingPacketBatch) + Send + 'static;
-}
-// Make this `Clone`-able so that it can easily propagated to all the handler threads.
-clone_trait_object!(BankingPacketHandler);
-
-/// A helper struct for the banking stage integration, primarily used for task creation.
-///
-/// This block-production struct is expected to be shared across the scheduler thread and its
-/// handler threads because all of them needs to handle task creation unlike block verification.
-///
-/// Particularly, usage_queue_loader is desired to be shared across handlers so that task creation
-/// can be processed in the multi-threaded way. For more details, see
-/// solana_core::banking_stage::unified_scheduler module doc.
-#[derive(Debug)]
-pub struct BankingStageHelper {
-    usage_queue_loader: UsageQueueLoaderInner,
-    // Supplemental identification for tasks of identical priority, allotted according to FIFO of
-    // batch granularity, resulting in the total order over the set of available tasks,
-    // collectively.
-    next_task_id: AtomicUsize,
-    new_task_sender: Sender<NewTaskPayload>,
-}
-
-// AtomicUsize's fetch_add entails the wrapping semantics. So, address such an overflowing, under
-// the constraint of not compromising performance at all (i.e. no limit check on hot path and no
-// d-cache pressure): use a hard-coded unconditional number.
-// Note that this concern is of theoretical matter. As such, we introduce rather a naive limit with
-// great safety margin, considering relatively frequent check interval (a single session, usually a
-// slot). Regardless the aforementioned interval precondition, it's exceedingly hard to conceive
-// task id is allotted more than half of usize. That's because we'd still need to be running for
-// almost 300 years continuously to index BANKING_STAGE_MAX_TASK_ID txs at the rate of
-// 1_000_000_000/secs ingestion.
-// For the completeness of discussion, the existence of this check will alleviate the concern of
-// being part of more elaborated attacks with combination of unforeseen vulnerability like internal
-// amplification of banking packets.
-const BANKING_STAGE_MAX_TASK_ID: usize = usize::MAX / 2;
-
-impl BankingStageHelper {
-    fn new(new_task_sender: Sender<NewTaskPayload>) -> Self {
-        Self {
-            usage_queue_loader: UsageQueueLoaderInner::new(Capability::PriorityQueueing),
-            next_task_id: AtomicUsize::default(),
-            new_task_sender,
-        }
-    }
-
-    /// Generate batched task ids for the given number of tasks
-    ///
-    /// We assign task ids for the entire batch at once in the hope of alleviating cache-line
-    /// bouncing on self.next_task_id, slightly compromising strict FIFO semantics. In other words,
-    /// batched sequencing is slightly skewed from the strict FIFO adherence, which would be
-    /// sequencing at the observation of given task at the very instance of handling it in some
-    /// kind of loop iterations.
-    pub fn generate_task_ids(&self, count: usize) -> usize {
-        self.next_task_id.fetch_add(count, Relaxed)
-    }
-
-    fn is_task_id_overgrown(&self) -> bool {
-        self.next_task_id.load(Relaxed) > BANKING_STAGE_MAX_TASK_ID
-    }
-
-    #[cfg(test)]
-    fn set_next_task_id(&self, next_task_id: usize) {
-        self.next_task_id.store(next_task_id, Relaxed);
-    }
-
-    pub fn create_new_task(
-        &self,
-        transaction: RuntimeTransaction<SanitizedTransaction>,
-        task_id: OrderedTaskId,
-        consumed_block_size: BlockSize,
-        sanitized_epoch: Epoch,
-        alt_invalidation_slot: Slot,
-    ) -> Task {
-        SchedulingStateMachine::create_block_production_task(
-            transaction,
-            task_id,
-            consumed_block_size,
-            sanitized_epoch,
-            alt_invalidation_slot,
-            &mut |pubkey| self.usage_queue_loader.load(pubkey),
-        )
-    }
-
-    fn recreate_task(&self, executed_task: Box<ExecutedTask>) -> Task {
-        let new_task_id = self.regenerated_task_id(executed_task.task.task_id());
-        let consumed_block_size = executed_task.consumed_block_size();
-        let sanitized_epoch = executed_task.sanitized_epoch();
-        let alt_invalidation_slot = executed_task.alt_invalidation_slot();
-        let transaction = executed_task.into_transaction();
-        self.create_new_task(
-            transaction,
-            new_task_id,
-            consumed_block_size,
-            sanitized_epoch,
-            alt_invalidation_slot,
-        )
-    }
-
-    pub fn send_new_task(&self, task: Task) {
-        self.new_task_sender
-            .send(NewTaskPayload::Payload(task))
-            .unwrap();
-    }
-
-    pub fn new_task_id(task_id: usize, priority: u64) -> OrderedTaskId {
-        // Use wrapping_sub to avoid a clippy::arithmetic_side_effects false positive...
-        // Actually won't ever wrap, thanks to MAX.
-        let reversed_priority = u64::MAX.wrapping_sub(priority) as OrderedTaskId;
-        (reversed_priority << const { OrderedTaskId::BITS / 2 }) | (task_id as OrderedTaskId)
-    }
-
-    fn regenerated_task_id(&self, executed_task_id: OrderedTaskId) -> OrderedTaskId {
-        const REVERSED_PRIORITY_MASK: OrderedTaskId = 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
-        (executed_task_id & REVERSED_PRIORITY_MASK) | (self.generate_task_ids(1) as OrderedTaskId)
     }
 }
 
@@ -473,6 +192,8 @@ pub type DefaultSchedulerPool =
     SchedulerPool<PooledScheduler<DefaultTaskHandler>, DefaultTaskHandler>;
 
 const DEFAULT_POOL_CLEANER_INTERVAL: Duration = Duration::from_secs(10);
+const ARENA_DIRTY_BYTES_PURGE_THRESHOLD: usize = 10 * 1024 * 1024 * 1024;
+const ARENA_STATS_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_POOLING_DURATION: Duration = Duration::from_secs(180);
 const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(12);
 // Rough estimate of max UsageQueueLoader size in bytes:
@@ -497,20 +218,20 @@ where
     TH: TaskHandler,
 {
     pub fn new(
-        supported_scheduling_mode: SupportedSchedulingMode,
         block_verification_handler_count: CountOrDefault,
         log_messages_bytes_limit: Option<usize>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: Option<ReplayVoteSender>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
+        handler_thread_arenas: Option<Arc<ArenaGroup>>,
     ) -> Arc<Self> {
         Self::do_new(
-            supported_scheduling_mode,
             block_verification_handler_count,
             log_messages_bytes_limit,
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
+            handler_thread_arenas,
             DEFAULT_POOL_CLEANER_INTERVAL,
             DEFAULT_MAX_POOLING_DURATION,
             DEFAULT_MAX_USAGE_QUEUE_COUNT,
@@ -527,55 +248,43 @@ where
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     ) -> Arc<Self> {
         Self::new(
-            SupportedSchedulingMode::with_verification(),
             block_verification_handler_count,
             log_messages_bytes_limit,
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
-        )
-    }
-
-    #[cfg(feature = "dev-context-only-utils")]
-    pub fn new_for_production(
-        block_verification_handler_count: CountOrDefault,
-        log_messages_bytes_limit: Option<usize>,
-        transaction_status_sender: Option<TransactionStatusSender>,
-        replay_vote_sender: Option<ReplayVoteSender>,
-        prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
-    ) -> Arc<Self> {
-        Self::new(
-            SupportedSchedulingMode::with_production(),
-            block_verification_handler_count,
-            log_messages_bytes_limit,
-            transaction_status_sender,
-            replay_vote_sender,
-            prioritization_fee_cache,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn do_new(
-        supported_scheduling_mode: SupportedSchedulingMode,
         block_verification_handler_count: CountOrDefault,
         log_messages_bytes_limit: Option<usize>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: Option<ReplayVoteSender>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
+        handler_thread_arenas: Option<Arc<ArenaGroup>>,
         pool_cleaner_interval: Duration,
         max_pooling_duration: Duration,
         max_usage_queue_count: usize,
         timeout_duration: Duration,
     ) -> Arc<Self> {
+        let cleaner_interval = handler_thread_arenas
+            .as_ref()
+            .map_or(pool_cleaner_interval, |_| {
+                pool_cleaner_interval.min(ARENA_STATS_INTERVAL)
+            });
         let (scheduler_pool_sender, scheduler_pool_receiver) = crossbeam_channel::bounded(1);
 
-        let mut exiting = false;
         let cleaner_main_loop = move || {
             info!("cleaner_main_loop: started...");
 
             let weak_scheduler_pool: Weak<Self> = scheduler_pool_receiver.recv().unwrap();
+            let mut last_cleanup = Instant::now();
+            let mut last_arena_stats_report = Instant::now();
             loop {
-                match scheduler_pool_receiver.recv_timeout(pool_cleaner_interval) {
+                match scheduler_pool_receiver.recv_timeout(cleaner_interval) {
                     Ok(_) => unreachable!(),
                     Err(RecvTimeoutError::Disconnected | RecvTimeoutError::Timeout) => (),
                 }
@@ -588,6 +297,58 @@ where
 
                 let now = Instant::now();
 
+                if now.duration_since(last_arena_stats_report) >= ARENA_STATS_INTERVAL {
+                    if let Some(arenas) = &scheduler_pool.handler_thread_arenas {
+                        if let Err(error) = Jemalloc::advance_epoch() {
+                            warn!("failed to advance jemalloc epoch: {error}");
+                        } else {
+                            for arena_index in 0..arenas.len() {
+                                let arena = arenas[arena_index];
+                                let stats = match arena.stats() {
+                                    Ok(stats) => stats,
+                                    Err(error) => {
+                                        warn!(
+                                            "failed to read jemalloc arena stats; arena_id: {}; \
+                                             error: {error}",
+                                            arena.id()
+                                        );
+                                        continue;
+                                    }
+                                };
+
+                                arena.report_stats("replay-arena-stats", &stats);
+
+                                if stats.dirty > ARENA_DIRTY_BYTES_PURGE_THRESHOLD {
+                                    match arena.purge() {
+                                        Ok(()) => error!(
+                                            "purged jemalloc arena after dirty memory exceeded \
+                                             threshold; arena_id: {}; dirty_bytes: {}; \
+                                             threshold_bytes: {}",
+                                            arena.id(),
+                                            stats.dirty,
+                                            ARENA_DIRTY_BYTES_PURGE_THRESHOLD
+                                        ),
+                                        Err(error) => error!(
+                                            "failed to purge jemalloc arena after dirty memory \
+                                             exceeded threshold; arena_id: {}; dirty_bytes: {}; \
+                                             threshold_bytes: {}; error: {error}",
+                                            arena.id(),
+                                            stats.dirty,
+                                            ARENA_DIRTY_BYTES_PURGE_THRESHOLD
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    last_arena_stats_report = now;
+                }
+
+                if now.duration_since(last_cleanup) < pool_cleaner_interval {
+                    continue;
+                }
+                last_cleanup = now;
+
                 let idle_inner_count = {
                     // Pre-allocate rather large capacity to avoid reallocation inside the lock.
                     let mut idle_inners = Vec::with_capacity(128);
@@ -595,87 +356,17 @@ where
                     let Ok(mut scheduler_inners) = scheduler_pool.scheduler_inners.lock() else {
                         break;
                     };
-                    // Use the still-unstable Vec::extract_if() even on stable rust toolchain by
-                    // using a polyfill and allowing unstable_name_collisions, because it's
-                    // simplest to code and fastest to run (= O(n); single linear pass and no
-                    // reallocation).
-                    //
                     // Note that this critical section could block the latency-sensitive replay
                     // code-path via ::take_scheduler().
-                    idle_inners.extend(MakeExtractIf::extract_if(
-                        scheduler_inners.deref_mut(),
-                        |(_inner, pooled_at)| now.duration_since(*pooled_at) > max_pooling_duration,
-                    ));
+                    idle_inners.extend(scheduler_inners.extract_if(.., |(_inner, pooled_at)| {
+                        now.duration_since(*pooled_at) > max_pooling_duration
+                    }));
                     drop(scheduler_inners);
 
                     let idle_inner_count = idle_inners.len();
                     drop(idle_inners);
                     idle_inner_count
                 };
-
-                let banking_stage_status = scheduler_pool.banking_stage_status();
-                if !exiting && matches!(banking_stage_status, Some(BankingStageStatus::Exited)) {
-                    exiting = true;
-                    scheduler_pool.unregister_banking_stage();
-                }
-
-                if matches!(banking_stage_status, Some(BankingStageStatus::Inactive)) {
-                    let Ok(mut inner) = scheduler_pool.block_production_scheduler_inner.lock()
-                    else {
-                        break;
-                    };
-
-                    if let Some(pooled) = inner.peek_pooled() {
-                        if pooled.is_overgrown() {
-                            // This code path will be touched sometimes when a given inactive
-                            // idling scheduler becomes overgrown due to buffering, which
-                            // previously passed the overgrown check at the last scheduler
-                            // returning.
-                            //
-                            // At the same time, this code path addresses a theoretically-possible
-                            // attack vector of unbounded mem consumption, which is very unlikely
-                            // to mount a successful one as explained below:
-                            //
-                            // To make that happen, banking stage would need to be tricked into
-                            // returning BankingStageStatus::Active to start buffering on idling,
-                            // which also indicates imminent leader slots to the replay stage.
-                            // Contrary to that, the replay stage needs to be tricked into NOT
-                            // taking that idling-yet-buffering bp scheduler out of SchedulerPool
-                            // at all for the tpu bank at the upcoming leader slots, for quite
-                            // extended duration of time. In this way, it's possible to bypass the
-                            // overgrown check on scheduler returning altogether, resulting in no
-                            // discarding of buffered tasks at all.
-                            //
-                            // This code-path mitigates that possibility. That's because it's not
-                            // possible to see BankingStageStatus::Active at the every iteration of
-                            // cleaner_main_loop, unless the attacker controls near 100% stake.
-
-                            // The following steps are tightly in sync with the normal bp
-                            // spawning out of abundance of caution.
-                            let pooled = inner.take_and_trash_pooled();
-                            info!("idling BP scheduler ({}) is overgrown", pooled.id());
-                            scheduler_pool.spawn_block_production_scheduler(&mut inner);
-
-                            let Ok(mut trashed_inners) =
-                                scheduler_pool.trashed_scheduler_inners.lock()
-                            else {
-                                break;
-                            };
-                            trashed_inners.push(pooled);
-                            sleepless_testing::at(CheckPoint::IdlingSchedulerTrashed);
-                            drop(inner);
-                        } else {
-                            pooled.discard_buffer();
-                            // Prevent replay stage's OpenSubchannel from winning the race by
-                            // holding the inner lock for the duration of discard message sending
-                            // just above.  The message (internally SubchanneledPayload::Reset)
-                            // must be sent only during gaps of subchannels of the new task
-                            // channel.
-                            sleepless_testing::at(CheckPoint::DiscardRequested);
-                            drop(inner);
-                        }
-                    }
-                }
 
                 let trashed_inner_count = {
                     let Ok(mut trashed_inners) = scheduler_pool.trashed_scheduler_inners.lock()
@@ -695,8 +386,8 @@ where
                     let Ok(mut timeout_listeners) = scheduler_pool.timeout_listeners.lock() else {
                         break;
                     };
-                    expired_listeners.extend(MakeExtractIf::extract_if(
-                        timeout_listeners.deref_mut(),
+                    expired_listeners.extend(timeout_listeners.extract_if(
+                        ..,
                         |(_callback, registered_at)| {
                             now.duration_since(*registered_at) > timeout_duration
                         },
@@ -733,9 +424,7 @@ where
             .unwrap();
 
         let scheduler_pool = Arc::new_cyclic(|weak_self| Self {
-            supported_scheduling_mode,
             scheduler_inners: Mutex::default(),
-            block_production_scheduler_inner: Mutex::default(),
             trashed_scheduler_inners: Mutex::default(),
             timeout_listeners: Mutex::default(),
             common_handler_context: CommonHandlerContext {
@@ -745,7 +434,7 @@ where
                 prioritization_fee_cache,
             },
             block_verification_handler_count,
-            banking_stage_handler_context: Mutex::default(),
+            handler_thread_arenas,
             weak_self: weak_self.clone(),
             next_scheduler_id: AtomicSchedulerId::default(),
             max_usage_queue_count,
@@ -777,37 +466,11 @@ where
     fn return_scheduler(&self, scheduler: S::Inner) {
         // Refer to the comment in is_aborted() as to the exact definition of the concept of
         // _trashed_ and the interaction among different parts of unified scheduler.
-        let mut block_production_scheduler_inner =
-            self.block_production_scheduler_inner.lock().unwrap();
-        let is_block_production_scheduler = block_production_scheduler_inner.can_put(&scheduler);
-        let is_block_production_disabled = matches!(
-            self.banking_stage_status(),
-            Some(BankingStageStatus::Disabled)
-        );
-        let should_trash = if is_block_production_scheduler && is_block_production_disabled {
-            info!("Forcibly trashing scheduler due to disabled block production mode");
-            true
-        } else {
-            scheduler.is_trashed()
-        };
+        let should_trash = scheduler.is_trashed();
 
         if should_trash {
             // Note that the following steps are tightly in sync with the bp
             // spawning in cleaner_main_loop.
-
-            // Maintain the runtime invariant established in register_banking_stage() about
-            // the availability of pooled block production scheduler by re-spawning one.
-            if is_block_production_scheduler {
-                block_production_scheduler_inner.trash_taken();
-                if !is_block_production_disabled {
-                    // To prevent block-production scheduler from being taken in
-                    // do_take_resumed_scheduler() by different thread at this very moment, the
-                    // preceding `.trash_taken()` and following `.put_spawned()` must be done
-                    // atomically. That's why we pass around MutexGuard into
-                    // spawn_block_production_scheduler().
-                    self.spawn_block_production_scheduler(&mut block_production_scheduler_inner);
-                }
-            }
 
             // Delay drop()-ing this trashed returned scheduler inner by stashing it in
             // self.trashed_scheduler_inners, which is periodically drained by the `solScCleaner`
@@ -818,15 +481,12 @@ where
                 .expect("not poisoned")
                 .push(scheduler);
             sleepless_testing::at(CheckPoint::ReturningSchedulerTrashed);
-        } else if is_block_production_scheduler {
-            block_production_scheduler_inner.put_returned(scheduler);
         } else {
             self.scheduler_inners
                 .lock()
                 .expect("not poisoned")
                 .push((scheduler, Instant::now()));
         }
-        drop(block_production_scheduler_inner);
     }
 
     #[cfg(test)]
@@ -840,45 +500,15 @@ where
         context: SchedulingContext,
         result_with_timings: ResultWithTimings,
     ) -> Option<S> {
-        if !self.supported_scheduling_mode.is_supported(context.mode()) {
-            return None;
-        }
-
         assert_matches!(result_with_timings, (Ok(_), _));
 
-        match context.mode() {
-            BlockVerification => {
-                // pop is intentional for filo, expecting relatively warmed-up scheduler due to
-                // having been returned recently
-                if let Some((inner, _pooled_at)) =
-                    self.scheduler_inners.lock().expect("not poisoned").pop()
-                {
-                    Some(S::from_inner(inner, context, result_with_timings))
-                } else {
-                    Some(S::spawn(self.self_arc(), context, result_with_timings))
-                }
-            }
-            BlockProduction => {
-                // Grab this lock early so that following banking_stage_status() (i.e. the
-                // is_unified AtomicBool load) is synchronized well.
-                let mut block_production_scheduler_inner = self
-                    .block_production_scheduler_inner
-                    .lock()
-                    .expect("not poisoned");
-
-                if matches!(
-                    self.banking_stage_status()
-                        .expect("register_banking_stage() isn't called yet"),
-                    BankingStageStatus::Disabled
-                ) {
-                    return None;
-                }
-
-                // There must be a pooled block-production scheduler at this point because prior
-                // register_banking_stage() invocation should have spawned such one.
-                let inner = block_production_scheduler_inner.take_pooled();
-                Some(S::from_inner(inner, context, result_with_timings))
-            }
+        // pop is intentional for filo, expecting relatively warmed-up scheduler due to
+        // having been returned recently
+        if let Some((inner, _pooled_at)) = self.scheduler_inners.lock().expect("not poisoned").pop()
+        {
+            Some(S::from_inner(inner, context, result_with_timings))
+        } else {
+            Some(S::spawn(self.self_arc(), context, result_with_timings))
         }
     }
 
@@ -887,133 +517,14 @@ where
         self.scheduler_inners.lock().expect("not poisoned").len()
     }
 
-    pub fn block_production_supported(&self) -> bool {
-        self.supported_scheduling_mode.is_supported(BlockProduction)
-    }
+    fn create_handler_context(&self) -> HandlerContext {
+        let thread_count = self.block_verification_handler_count;
 
-    pub fn register_banking_stage(
-        &self,
-        banking_thread_count: CountOrDefault,
-        banking_packet_receiver: BankingPacketReceiver,
-        banking_packet_handler: Box<dyn BankingPacketHandler>,
-        transaction_recorder: TransactionRecorder,
-        banking_stage_monitor: Box<dyn BankingStageMonitor>,
-    ) {
-        *self.banking_stage_handler_context.lock().unwrap() = Some(BankingStageHandlerContext {
-            banking_thread_count,
-            banking_packet_receiver,
-            banking_packet_handler,
-            transaction_recorder,
-            banking_stage_monitor,
-        });
-        // Immediately start a block production scheduler, so that the scheduler can start
-        // buffering tasks, which are preprocessed as much as possible.
-        assert!(self.toggle_block_production_mode(true));
-    }
-
-    fn unregister_banking_stage(&self) {
-        let handler_context = &mut self.banking_stage_handler_context.lock().unwrap();
-        let handler_context = handler_context.as_mut().unwrap();
-        // Replace with dummy ones to unblock validator shutdown.
-        // Note that replacing banking_stage_handler_context with None altogether will create a
-        // very short window of race condition due to untimely spawning of block production
-        // scheduler.
-        handler_context.banking_packet_receiver = never();
-        handler_context.banking_packet_handler =
-            Box::new(|_, _| unreachable!("paired with never() receiver, this cannot be called"));
-        handler_context.banking_stage_monitor = Box::new(ExitedBankingMonitor);
-    }
-
-    fn banking_stage_status(&self) -> Option<BankingStageStatus> {
-        self.banking_stage_handler_context
-            .lock()
-            .unwrap()
-            .as_mut()
-            .map(|context| context.banking_stage_monitor.status())
-    }
-
-    fn toggle_banking_packet_receiver(&self, enable: bool) {
-        let mut context = self.banking_stage_handler_context.lock().unwrap();
-        let context = context.as_mut().unwrap();
-        context
-            .banking_stage_monitor
-            .toggle_banking_packet_receiver(enable);
-    }
-
-    fn create_handler_context(
-        &self,
-        mode: SchedulingMode,
-        new_task_sender: &Sender<NewTaskPayload>,
-    ) -> HandlerContext {
-        let (
-            thread_count,
-            banking_packet_receiver,
-            banking_packet_handler,
-            banking_stage_helper,
-            transaction_recorder,
-        ): (
-            _,
-            _,
-            Box<dyn BankingPacketHandler>, /* to aid type inference */
-            _,
-            _,
-        ) = match mode {
-            BlockVerification => {
-                (
-                    self.block_verification_handler_count,
-                    // Return various type-specific no-op values.
-                    never(),
-                    Box::new(|_, _| {
-                        unreachable!("paired with never() receiver, this cannot be called")
-                    }),
-                    None,
-                    None,
-                )
-            }
-            BlockProduction => {
-                let handler_context = self.banking_stage_handler_context.lock().unwrap();
-                let handler_context = handler_context.as_ref().unwrap();
-
-                (
-                    handler_context.banking_thread_count,
-                    handler_context.banking_packet_receiver.clone(),
-                    handler_context.banking_packet_handler.clone(),
-                    Some(Arc::new(BankingStageHelper::new(new_task_sender.clone()))),
-                    Some(handler_context.transaction_recorder.clone()),
-                )
-            }
-        };
         let thread_count = thread_count.unwrap_or(Self::default_handler_count());
         assert!(thread_count >= 1);
-        self.common_handler_context.clone().into_handler_context(
-            thread_count,
-            banking_packet_receiver,
-            banking_packet_handler,
-            banking_stage_helper,
-            transaction_recorder,
-        )
-    }
-
-    fn spawn_block_production_scheduler(
-        &self,
-        block_production_scheduler_inner: &mut MutexGuard<'_, BlockProductionSchedulerInner<S, TH>>,
-    ) {
-        let scheduler = S::spawn(
-            self.self_arc(),
-            SchedulingContext::for_preallocation(),
-            initialized_result_with_timings(),
-        );
-        let ((result, _timings), inner) = scheduler.into_inner();
-        assert_matches!(result, Ok(_));
-        block_production_scheduler_inner.put_spawned(inner);
-    }
-
-    #[cfg(test)]
-    fn set_next_task_id_for_block_production(&self, next_task_id: usize) {
-        (*self.block_production_scheduler_inner.lock().unwrap())
-            .peek_pooled()
-            .unwrap()
-            .set_next_task_id_for_block_production(next_task_id);
+        self.common_handler_context
+            .clone()
+            .into_handler_context(thread_count)
     }
 
     pub fn default_handler_count() -> usize {
@@ -1079,7 +590,6 @@ where
 
         // Then, drop all schedulers in the pool.
         mem::take(&mut *self.scheduler_inners.lock().unwrap());
-        mem::take(&mut *self.block_production_scheduler_inner.lock().unwrap());
         mem::take(&mut *self.trashed_scheduler_inners.lock().unwrap());
 
         // At this point, all circular references of this pool has been cut. And there should be
@@ -1110,45 +620,15 @@ where
 
         info!("SchedulerPool::uninstalled_from_bank_forks(): ...finished");
     }
-
-    fn toggle_block_production_mode(&self, enable: bool) -> bool {
-        if !self.block_production_supported() {
-            info!("toggle_block_production_mode: unsupported: enable: {enable}");
-            // block production isn't supported to begin with.
-            return !enable;
-        }
-
-        // Grab this lock early so that following toggle_banking_packet_receiver() (i.e. the
-        // is_unified AtomicBool store) is synchronized well.
-        let mut block_production_scheduler_inner =
-            self.block_production_scheduler_inner.lock().unwrap();
-        if enable {
-            if block_production_scheduler_inner.is_not_spawned() {
-                self.spawn_block_production_scheduler(&mut block_production_scheduler_inner);
-            }
-        } else if block_production_scheduler_inner.peek_pooled().is_some() {
-            let scheduler = block_production_scheduler_inner.take_and_trash_pooled();
-            self.trashed_scheduler_inners
-                .lock()
-                .expect("not poisoned")
-                .push(scheduler);
-        }
-        self.toggle_banking_packet_receiver(enable);
-        drop(block_production_scheduler_inner);
-
-        info!("toggle_block_production_mode: succeeded: enable: {enable}");
-        true
-    }
 }
 
 pub trait TaskHandler: Send + Sync + Debug + Sized + 'static {
     fn handle(
-        result: &mut Result<()>,
         timings: &mut ExecuteTimings,
         scheduling_context: &SchedulingContext,
         task: &Task,
         handler_context: &HandlerContext,
-    );
+    ) -> Result<TrackedCost>;
 }
 
 #[derive(Debug)]
@@ -1156,186 +636,54 @@ pub struct DefaultTaskHandler;
 
 impl TaskHandler for DefaultTaskHandler {
     fn handle(
-        result: &mut Result<()>,
         timings: &mut ExecuteTimings,
         scheduling_context: &SchedulingContext,
         task: &Task,
         handler_context: &HandlerContext,
-    ) {
-        let bank = scheduling_context.bank().unwrap();
+    ) -> Result<TrackedCost> {
+        let bank = scheduling_context.bank();
         let transaction = task.transaction();
         let task_id = task.task_id();
 
-        let batch = match scheduling_context.mode() {
-            BlockVerification => {
-                // scheduler must properly prevent conflicting tx executions. thus, task handler isn't
-                // responsible for locking.
-                bank.prepare_unlocked_batch_from_single_tx(transaction)
-            }
-            BlockProduction => {
-                if let Err(error) = bank.resanitize_transaction_minimally(
-                    transaction,
-                    task.sanitized_epoch(),
-                    task.alt_invalidation_slot(),
-                ) {
-                    *result = Err(error);
-                    return;
-                }
+        let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
 
-                // Due to the probable presence of an independent banking thread (like the jito
-                // thread), we are forced to lock the addresses unlike block verification. The
-                // scheduling thread isn't appropriate for these kinds of work; so, instead do that
-                // by one of handler threads.
-                //
-                // Assuming the banking thread isn't tightly integrated and thus it's rather opaque
-                // to the unified scheduler, there's no proper way to be race-free other than
-                // actually locking the accounts.
-                //
-                // That means there's also no proper signalling mechanism among them after
-                // unlocking as well. So, we resort to spin lock here with mercy of slight
-                // humbleness (100us sleep per retry).
-                //
-                // Note that this is quite coarse/suboptimal solution to the above problem.
-                // Ideally, this should be handled more gracefully. As for the worst case analysis,
-                // this will indeed create a rather noisy lock contention. However, this is already
-                // the case as well for the other block producing method (CentralScheduler). So,
-                // this could be justified here, hopefully...
-                let mut batch;
-                let started = Instant::now();
-                loop {
-                    batch = bank.prepare_locked_batch_from_single_tx(transaction);
-                    let lock_result = &batch.lock_results()[0];
-                    if let Ok(()) = lock_result {
-                        break;
-                    }
-                    assert_matches!(lock_result, Err(TransactionError::AccountInUse));
-                    if started.elapsed() > Duration::from_millis(400) {
-                        *result = Err(TransactionError::CommitCancelled);
-                        return;
-                    }
-                    sleep(Duration::from_micros(100));
-                }
-                batch
-            }
-        };
-        let transaction_indexes = match scheduling_context.mode() {
-            BlockVerification => {
-                // Block verification's task_id should always be within usize.
-                vec![task_id.try_into().unwrap()]
-            }
-            BlockProduction => {
-                // Create a placeholder vec, which will be populated later if
-                // transaction_status_sender is Some(_).
-                // transaction_status_sender is usually None for staked nodes because it's only
-                // used for RPC-related additional data recording. However, a staked node could
-                // also be running with rpc functionalities during development. So, we need to
-                // correctly support the use case for produced blocks as well, like verified blocks
-                // via the replaying stage.
-                // Refer `record_token_balances` in `execute_batch()` as this treatment is mirrored
-                // from it.
-                // This is code path is directly corresponds to the pre_commit_callback in
-                // execute_batch().
-                vec![]
-            }
-        };
+        let transaction_indexes = vec![task_id.try_into().unwrap()];
         let batch_with_indexes = TransactionBatchWithIndexes {
             batch,
             transaction_indexes,
         };
 
-        let pre_commit_callback = match scheduling_context.mode() {
-            BlockVerification => None,
-            BlockProduction => Some(|processing_result: &'_ Result<ProcessedTransaction>| {
-                let Ok(processed_transaction) = processing_result else {
-                    return Err(processing_result.as_ref().unwrap_err().clone());
-                };
-
-                // Now it's the procrastinated time of _optimistic_ provisioning of block cost at the
-                // basis of actual executed units!
-                // Block cost limits aren't provisioned upfront in block-producing unified
-                // scheduler at all to avoid locking cost_tracker twice (for post-execution
-                // adjustment) per transaction in almost all task handling. The only exception is
-                // the unfortunate ones at the end of slot due to poh or cost limits. For the poh
-                // case only, we have to suffer from twice locking, but it's very transitory,
-                // considering unified scheduler immediately transitions to buffering, waiting for
-                // next fresh bank.
-                // In other words, unified scheduler doesn't try to populate the almost-filled bank
-                // with next-higher-paying transactions. This behavior isn't perfect for profit
-                // maximization; priority adherence is preferred here.
-                let cost = CostModel::calculate_cost_for_executed_transaction(
-                    transaction,
-                    processed_transaction.executed_units(),
-                    processed_transaction.loaded_accounts_data_size(),
-                    &bank.feature_set,
-                );
-                // Note that we're about to partially commit side effects to bank in _pre commit_
-                // callback. Extra care must be taken in the case of poh failure just below;
-                bank.write_cost_tracker().unwrap().try_add(&cost)?;
-
-                let RecordTransactionsSummary {
-                    result,
-                    starting_transaction_index,
-                    ..
-                } = handler_context
-                    .transaction_recorder
-                    .as_ref()
-                    .unwrap()
-                    .record_transactions(
-                        bank.bank_id(),
-                        vec![transaction.to_versioned_transaction()],
-                    );
-                match result {
-                    Ok(()) => Ok(starting_transaction_index),
-                    Err(_) => {
-                        // Poh failed; need to revert the committed cost state change.
-                        bank.write_cost_tracker().unwrap().remove(&cost);
-                        Err(TransactionError::CommitCancelled)
-                    }
-                }
-            }),
-        };
-
-        *result = execute_batch(
+        let result = execute_batch(
             &batch_with_indexes,
             bank,
             handler_context.transaction_status_sender.as_ref(),
             handler_context.replay_vote_sender.as_ref(),
+            ReplayVoteSendType::Executed {
+                replay_bank_id: bank.bank_id(),
+                replay_slot: bank.slot(),
+            },
             timings,
             handler_context.log_messages_bytes_limit,
             handler_context.prioritization_fee_cache.as_deref(),
-            pre_commit_callback,
-        );
+        )
+        .map(|tx_costs| tx_costs[0].tracked_cost());
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
+        result
     }
 }
 
 struct ExecutedTask {
     task: Task,
-    result_with_timings: ResultWithTimings,
+    result: Result<TrackedCost>,
 }
 
-impl ExecutedTask {
-    fn new_boxed(task: Task) -> Box<Self> {
-        Box::new(Self {
-            task,
-            result_with_timings: initialized_result_with_timings(),
-        })
-    }
+/// Each handler accumulates its timings here, and the scheduler thread merges them at the end
+/// of each session.
+type HandlerTimings = Arc<[CachePadded<Mutex<ExecuteTimings>>]>;
 
+impl ExecutedTask {
     fn consumed_block_size(&self) -> BlockSize {
         self.task.consumed_block_size()
-    }
-
-    fn sanitized_epoch(&self) -> Epoch {
-        self.task.sanitized_epoch()
-    }
-
-    fn alt_invalidation_slot(&self) -> Slot {
-        self.task.alt_invalidation_slot()
-    }
-
-    fn into_transaction(self) -> RuntimeTransaction<SanitizedTransaction> {
-        self.task.into_transaction()
     }
 }
 
@@ -1384,16 +732,22 @@ mod chained_channel {
     // hide variants by putting this inside newtype
     enum ChainedChannelPrivate<P, C> {
         Payload(P),
-        ContextAndChannels(C, Receiver<ChainedChannel<P, C>>, Receiver<P>),
+        ContextAndChannels(C, WakeReceiver<ChainedChannel<P, C>>, WakeReceiver<P>),
     }
 
     pub(super) struct ChainedChannel<P, C>(ChainedChannelPrivate<P, C>);
 
+    #[derive(Debug)]
+    pub(super) enum Received<P, A = P> {
+        Primary(P),
+        Auxiliary(A),
+    }
+
     impl<P, C> ChainedChannel<P, C> {
         fn chain_to_new_channel(
             context: C,
-            receiver: Receiver<Self>,
-            aux_receiver: Receiver<P>,
+            receiver: WakeReceiver<Self>,
+            aux_receiver: WakeReceiver<P>,
         ) -> Self {
             Self(ChainedChannelPrivate::ContextAndChannels(
                 context,
@@ -1404,12 +758,12 @@ mod chained_channel {
     }
 
     pub(super) struct ChainedChannelSender<P, C> {
-        sender: Sender<ChainedChannel<P, C>>,
-        aux_sender: Sender<P>,
+        sender: WakeSender<ChainedChannel<P, C>>,
+        aux_sender: WakeSender<P>,
     }
 
     impl<P, C: Clone> ChainedChannelSender<P, C> {
-        fn new(sender: Sender<ChainedChannel<P, C>>, aux_sender: Sender<P>) -> Self {
+        fn new(sender: WakeSender<ChainedChannel<P, C>>, aux_sender: WakeSender<P>) -> Self {
             Self { sender, aux_sender }
         }
 
@@ -1425,13 +779,21 @@ mod chained_channel {
             self.aux_sender.send(payload)
         }
 
+        /// Sends one handoff per handler; `count` must match the number of receiving handlers.
+        /// The auxiliary queue must be drained before switching because primary-channel handoffs
+        /// take priority over auxiliary payloads.
         pub(super) fn send_chained_channel(
             &mut self,
             context: &C,
             count: usize,
         ) -> std::result::Result<(), SendError<ChainedChannel<P, C>>> {
-            let (chained_sender, chained_receiver) = crossbeam_channel::unbounded();
-            let (chained_aux_sender, chained_aux_receiver) = crossbeam_channel::unbounded();
+            // Handlers switch generations independently. Sharing an event with the old pair
+            // could wake a handler that has already switched and cannot drain the old pair.
+            let event = Arc::new(WakeEvent::default());
+            let (chained_sender, chained_receiver) =
+                agave_wake_channel::unbounded_with_wake_event(event.clone());
+            let (chained_aux_sender, chained_aux_receiver) =
+                agave_wake_channel::unbounded_with_wake_event(event);
             for _ in 0..count {
                 self.sender.send(ChainedChannel::chain_to_new_channel(
                     context.clone(),
@@ -1445,24 +807,21 @@ mod chained_channel {
         }
     }
 
-    // P doesn't need to be `: Clone`, yet rustc derive can't handle it.
-    // see https://github.com/rust-lang/rust/issues/26925
-    #[derive_where(Clone)]
     pub(super) struct ChainedChannelReceiver<P, C: Clone> {
-        receiver: Receiver<ChainedChannel<P, C>>,
-        aux_receiver: Receiver<P>,
+        receiver: WakeReceiver<ChainedChannel<P, C>>,
+        aux_receiver: Option<WakeReceiver<P>>,
         context: C,
     }
 
     impl<P, C: Clone> ChainedChannelReceiver<P, C> {
         fn new(
-            receiver: Receiver<ChainedChannel<P, C>>,
-            aux_receiver: Receiver<P>,
+            receiver: WakeReceiver<ChainedChannel<P, C>>,
+            aux_receiver: WakeReceiver<P>,
             initial_context: C,
         ) -> Self {
             Self {
                 receiver,
-                aux_receiver,
+                aux_receiver: Some(aux_receiver),
                 context: initial_context,
             }
         }
@@ -1471,27 +830,57 @@ mod chained_channel {
             &self.context
         }
 
-        pub(super) fn for_select(&self) -> &Receiver<ChainedChannel<P, C>> {
-            &self.receiver
-        }
-
-        pub(super) fn aux_for_select(&self) -> &Receiver<P> {
-            &self.aux_receiver
-        }
-
-        pub(super) fn never_receive_from_aux(&mut self) {
-            self.aux_receiver = never();
-        }
-
-        pub(super) fn after_select(&mut self, message: ChainedChannel<P, C>) -> Option<P> {
-            match message.0 {
-                ChainedChannelPrivate::Payload(payload) => Some(payload),
-                ChainedChannelPrivate::ContextAndChannels(context, channel, idle_channel) => {
-                    self.context = context;
-                    self.receiver = channel;
-                    self.aux_receiver = idle_channel;
-                    None
+        fn try_recv_message(
+            receiver: &WakeReceiver<ChainedChannel<P, C>>,
+            aux_receiver: &mut Option<WakeReceiver<P>>,
+        ) -> std::result::Result<Received<ChainedChannel<P, C>, P>, TryRecvError> {
+            match receiver.try_recv() {
+                Ok(message) => return Ok(Received::Primary(message)),
+                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+                Err(TryRecvError::Empty) => {}
+            }
+            if let Some(receiver) = aux_receiver.as_ref() {
+                match receiver.try_recv() {
+                    Ok(payload) => return Ok(Received::Auxiliary(payload)),
+                    // During switching, the auxiliary sender can disappear before this
+                    // handler observes its context message. Keep waiting on the primary.
+                    Err(TryRecvError::Disconnected) => *aux_receiver = None,
+                    Err(TryRecvError::Empty) => {}
                 }
+            }
+            Err(TryRecvError::Empty)
+        }
+
+        /// Polls the primary channel before the auxiliary, including context switches and disconnects.
+        pub(super) fn recv(&mut self) -> std::result::Result<Received<P>, RecvError> {
+            loop {
+                let message = self
+                    .receiver
+                    .wake_event()
+                    .recv_with(|| Self::try_recv_message(&self.receiver, &mut self.aux_receiver))?;
+                match message {
+                    Received::Primary(ChainedChannel(ChainedChannelPrivate::Payload(payload))) => {
+                        return Ok(Received::Primary(payload));
+                    }
+                    Received::Primary(ChainedChannel(
+                        ChainedChannelPrivate::ContextAndChannels(context, receiver, aux_receiver),
+                    )) => {
+                        self.context = context;
+                        self.receiver = receiver;
+                        self.aux_receiver = Some(aux_receiver);
+                    }
+                    Received::Auxiliary(payload) => return Ok(Received::Auxiliary(payload)),
+                }
+            }
+        }
+    }
+
+    impl<P, C: Clone> Clone for ChainedChannelReceiver<P, C> {
+        fn clone(&self) -> Self {
+            Self {
+                receiver: self.receiver.clone(),
+                aux_receiver: self.aux_receiver.clone(),
+                context: self.context.clone(),
             }
         }
     }
@@ -1499,12 +888,115 @@ mod chained_channel {
     pub(super) fn unbounded<P, C: Clone>(
         initial_context: C,
     ) -> (ChainedChannelSender<P, C>, ChainedChannelReceiver<P, C>) {
-        let (sender, receiver) = crossbeam_channel::unbounded();
-        let (aux_sender, aux_receiver) = crossbeam_channel::unbounded();
+        let event = Arc::new(WakeEvent::default());
+        let (sender, receiver) = agave_wake_channel::unbounded_with_wake_event(event.clone());
+        let (aux_sender, aux_receiver) = agave_wake_channel::unbounded_with_wake_event(event);
         (
             ChainedChannelSender::new(sender, aux_sender),
             ChainedChannelReceiver::new(receiver, aux_receiver, initial_context),
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_priority_and_disconnect() {
+            let (sender, mut receiver) = unbounded::<usize, _>(0);
+            sender.send_aux_payload(1).unwrap();
+            sender.send_payload(2).unwrap();
+            assert_matches!(receiver.recv(), Ok(Received::Primary(2)));
+            assert_matches!(receiver.recv(), Ok(Received::Auxiliary(1)));
+
+            sender.send_aux_payload(3).unwrap();
+            drop(sender);
+            // A primary disconnect takes precedence over auxiliary work.
+            assert_matches!(receiver.recv(), Err(RecvError));
+        }
+
+        #[test]
+        fn test_aux_disconnect_keeps_primary_alive() {
+            let (sender, mut receiver) = unbounded::<usize, _>(0);
+            let ChainedChannelSender { sender, aux_sender } = sender;
+            drop(aux_sender);
+            // Poll before publishing primary work, so the auxiliary disconnect must be observed.
+            assert!(matches!(
+                ChainedChannelReceiver::try_recv_message(
+                    &receiver.receiver,
+                    &mut receiver.aux_receiver,
+                ),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(receiver.aux_receiver.is_none());
+            sender
+                .send(ChainedChannel(ChainedChannelPrivate::Payload(7)))
+                .unwrap();
+            assert_matches!(receiver.recv(), Ok(Received::Primary(7)));
+            drop(sender);
+            assert_matches!(receiver.recv(), Err(RecvError));
+        }
+
+        #[test]
+        fn test_staggered_context_switch() {
+            const TIMEOUT: Duration = Duration::from_secs(10);
+
+            let (mut sender, mut first) = unbounded::<usize, _>(0);
+            let mut second = first.clone();
+            let (progress_sender, progress_receiver) = crossbeam_channel::unbounded();
+            let (resume_sender, resume_receiver) = crossbeam_channel::bounded(1);
+            let first_thread = thread::spawn({
+                let progress_sender = progress_sender.clone();
+                move || {
+                    assert_matches!(first.recv(), Ok(Received::Primary(7)));
+                    assert_eq!(*first.context(), 1);
+                    assert!(Arc::ptr_eq(
+                        first.receiver.wake_event(),
+                        first.aux_receiver.as_ref().unwrap().wake_event(),
+                    ));
+                    progress_sender
+                        .send(first.receiver.wake_event().clone())
+                        .unwrap();
+                    // Leave auxiliary work for the handler still on the old generation.
+                    resume_receiver.recv_timeout(TIMEOUT).unwrap();
+                    assert_matches!(first.recv(), Err(RecvError));
+                }
+            });
+
+            sender.send_chained_channel(&1, 2).unwrap();
+            sender.send_payload(7).unwrap();
+            let new_event = progress_receiver.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(*second.context(), 0);
+            assert!(!Arc::ptr_eq(&new_event, second.receiver.wake_event()));
+
+            // The second receiver is still on the old generation when auxiliary work arrives.
+            sender.send_aux_payload(8).unwrap();
+            let second_thread = thread::spawn(move || {
+                assert_matches!(second.recv(), Ok(Received::Auxiliary(8)));
+                assert_eq!(*second.context(), 1);
+                assert!(Arc::ptr_eq(
+                    second.receiver.wake_event(),
+                    second.aux_receiver.as_ref().unwrap().wake_event(),
+                ));
+                progress_sender
+                    .send(second.receiver.wake_event().clone())
+                    .unwrap();
+                assert_matches!(second.recv(), Err(RecvError));
+            });
+            let event = progress_receiver.recv_timeout(TIMEOUT).unwrap();
+            assert!(Arc::ptr_eq(&event, &new_event));
+
+            resume_sender.send(()).unwrap();
+            drop(sender);
+            let start = Instant::now();
+            for worker in [first_thread, second_thread] {
+                while !worker.is_finished() {
+                    assert!(start.elapsed() < TIMEOUT, "handler did not finish");
+                    thread::yield_now();
+                }
+                worker.join().unwrap();
+            }
+        }
     }
 }
 
@@ -1514,29 +1006,59 @@ mod chained_channel {
 /// with automatic population on initial entry misses, fulfilling the Pubkey-UsageQueue 1-to-1
 /// mapping responsibility as documented by `UsageQueue`.
 ///
-/// Currently, the simplest implementation. This grows memory usage in unbounded way. Overgrown
-/// instance destruction is managed via `solScCleaner`. This struct is here to be put outside
+/// Insertions above the eviction threshold try to evict up to 10 queues. Overgrown instance
+/// destruction is managed via `solScCleaner`. This struct is here to be put outside
 /// `solana-unified-scheduler-logic` for the crate's original intent (separation of concerns from
-/// the pure-logic-only crate). Some practical and mundane pruning will be implemented in this type.
+/// the pure-logic-only crate).
 #[derive(Debug)]
 struct UsageQueueLoaderInner {
     capability: Capability,
     usage_queues: DashMap<Pubkey, UsageQueue>,
+    eviction_candidates: SegQueue<Pubkey>,
+    eviction_threshold: usize,
 }
 
 impl UsageQueueLoaderInner {
-    fn new(capability: Capability) -> Self {
+    fn new(capability: Capability, eviction_threshold: usize) -> Self {
         Self {
             capability,
             usage_queues: DashMap::default(),
+            eviction_candidates: SegQueue::new(),
+            eviction_threshold,
         }
     }
 
     fn load(&self, address: Pubkey) -> UsageQueue {
-        self.usage_queues
-            .entry(address)
-            .or_insert_with(|| UsageQueue::new(&self.capability))
-            .clone()
+        let queue = match self.usage_queues.entry(address) {
+            Entry::Occupied(entry) => return entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let queue = UsageQueue::new(&self.capability);
+                self.eviction_candidates.push(address);
+                entry.insert(queue.clone());
+                queue
+            }
+        };
+
+        // Try to evict up to 10 queues if the number of queues exceeds the eviction threshold. This
+        // is best effort - we don't want to loop indefinitely, as many eviction candidates may be
+        // shared and not evictable, and we don't want to slow down load() too much.
+        for _ in 0..10 {
+            if self.eviction_candidates.len() <= self.eviction_threshold {
+                break;
+            }
+            let Some(address) = self.eviction_candidates.pop() else {
+                break;
+            };
+            if self
+                .usage_queues
+                .remove_if(&address, |_, queue| !queue.is_shared())
+                .is_none()
+            {
+                self.eviction_candidates.push(address);
+            }
+        }
+
+        queue
     }
 
     fn count(&self) -> usize {
@@ -1553,13 +1075,6 @@ enum UsageQueueLoader {
     OwnedBySelf {
         usage_queue_loader_inner: UsageQueueLoaderInner,
     },
-    // As documented at BankingStageHelper and solana_core::banking_stage::unified_scheduler,
-    // UsageQueueLoaderInner is placed behind BankingStageHelper for block production performance.
-    // Barely expose that to the cleaner thread by holding its Arc here as well; used by block
-    // production.
-    SharedWithBankingStage {
-        banking_stage_helper: Arc<BankingStageHelper>,
-    },
 }
 
 impl UsageQueueLoader {
@@ -1568,9 +1083,6 @@ impl UsageQueueLoader {
             Self::OwnedBySelf {
                 usage_queue_loader_inner,
             } => usage_queue_loader_inner,
-            Self::SharedWithBankingStage {
-                banking_stage_helper,
-            } => &banking_stage_helper.usage_queue_loader,
         }
     }
 
@@ -1587,33 +1099,10 @@ impl UsageQueueLoader {
             Self::OwnedBySelf {
                 usage_queue_loader_inner: _,
             } => false,
-            Self::SharedWithBankingStage {
-                banking_stage_helper,
-            } => banking_stage_helper.is_task_id_overgrown(),
         }
     }
-
-    #[cfg(test)]
-    fn set_next_task_id_for_block_production(&self, next_task_id: usize) {
-        let Self::SharedWithBankingStage {
-            banking_stage_helper,
-        } = self
-        else {
-            panic!()
-        };
-        banking_stage_helper.set_next_task_id(next_task_id);
-    }
 }
 
-// (this is slow needing atomic mem reads. However, this can be turned into a lot faster
-// optimizer-friendly version as shown in this crossbeam pr:
-// https://github.com/crossbeam-rs/crossbeam/pull/1047)
-fn disconnected<T>() -> Receiver<T> {
-    // drop the sender residing at .0, returning an always-disconnected receiver.
-    crossbeam_channel::unbounded().1
-}
-
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// The concrete scheduler instance along with 1 scheduler and N handler threads.
 ///
 /// This implements the dyn-compatible [`InstalledScheduler`] trait to be interacted by
@@ -1655,31 +1144,6 @@ fn disconnected<T>() -> Receiver<T> {
 /// reasons like [`UsageQueueLoader`] being overgrown or many idling schedulers in the pool, in
 /// addition to the obvious reason of aborted scheduler.
 ///
-/// ### Life cycle and ownership movement across crates of a particular scheduler
-///
-/// ```mermaid
-/// stateDiagram-v2
-///     [*] --> Active: Spawned (New bank by solReplayStage)
-///     state solana-runtime {
-///         state if_usable <<choice>>
-///         Active --> if_usable: Returned (Bank-freezing by solReplayStage)
-///         Active --> if_usable: Dropped (BankForks-pruning by solReplayStage)
-///         Aborted --> if_usable: Dropped (BankForks-pruning by solReplayStage)
-///         if_usable --> Pooled: IF !overgrown && !aborted
-///         Active --> Aborted: Errored on TX execution
-///         Aborted --> Stale: !Dropped after TIMEOUT_DURATION since taken
-///         Active --> Stale: No new TX after TIMEOUT_DURATION since taken
-///         Stale --> if_usable: Returned (Timeout-triggered by solScCleaner)
-///         Pooled --> Active: Taken (New bank by solReplayStage)
-///     }
-///     state solana-unified-scheduler-pool {
-///         Pooled --> Idle: !Taken after POOLING_DURATION
-///         if_usable --> Trashed: IF overgrown || aborted
-///         Idle --> Retired
-///         Trashed --> Retired
-///     }
-///     Retired --> [*]: Terminated (by solScCleaner)
-/// ```
 #[derive(Debug)]
 pub struct PooledScheduler<TH: TaskHandler> {
     inner: PooledSchedulerInner<Self, TH>,
@@ -1769,22 +1233,59 @@ where
 struct ThreadManager<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     scheduler_id: SchedulerId,
     pool: Arc<SchedulerPool<S, TH>>,
-    new_task_sender: Sender<NewTaskPayload>,
-    new_task_receiver: Option<Receiver<NewTaskPayload>>,
-    session_result_sender: Sender<ResultWithTimings>,
-    session_result_receiver: Receiver<ResultWithTimings>,
+    new_task_sender: WakeSender<NewTaskPayload>,
+    new_task_receiver: Option<WakeReceiver<NewTaskPayload>>,
+    session_result_sender: WakeSender<ResultWithTimings>,
+    session_result_receiver: agave_wake_channel::Receiver<ResultWithTimings>,
     session_result_with_timings: Option<ResultWithTimings>,
     scheduler_thread: Option<JoinHandle<()>>,
     handler_threads: Vec<JoinHandle<()>>,
 }
 
 struct HandlerPanicked;
-type HandlerResult = std::result::Result<Box<ExecutedTask>, HandlerPanicked>;
+type HandlerResult = std::result::Result<ExecutedTask, HandlerPanicked>;
+
+enum SchedulerInput {
+    FinishedBlocked(HandlerResult),
+    Unblocked,
+    NewTask(NewTaskPayload),
+    FinishedIdle(HandlerResult),
+}
+
+/// Polls in priority order: blocked-task completions, locally unblocked tasks, new tasks,
+/// then idle-task completions.
+/// All three receivers must share the same event, consumed only by the scheduler thread.
+fn recv_scheduler_input(
+    finished_blocked: &WakeReceiver<HandlerResult>,
+    has_unblocked_task: bool,
+    new_tasks: &WakeReceiver<NewTaskPayload>,
+    finished_idle: &WakeReceiver<HandlerResult>,
+) -> std::result::Result<SchedulerInput, RecvError> {
+    new_tasks.wake_event().recv_with(|| {
+        match finished_blocked.try_recv() {
+            Ok(result) => return Ok(SchedulerInput::FinishedBlocked(result)),
+            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+            Err(TryRecvError::Empty) => {}
+        }
+        // Only this thread mutates the state machine, so this condition cannot change while
+        // waiting and needs no independent wakeup.
+        if has_unblocked_task {
+            return Ok(SchedulerInput::Unblocked);
+        }
+        match new_tasks.try_recv() {
+            Ok(task) => return Ok(SchedulerInput::NewTask(task)),
+            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+            Err(TryRecvError::Empty) => {}
+        }
+        finished_idle.try_recv().map(SchedulerInput::FinishedIdle)
+    })
+}
 
 impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     fn new(pool: Arc<SchedulerPool<S, TH>>) -> Self {
-        let (new_task_sender, new_task_receiver) = crossbeam_channel::unbounded();
-        let (session_result_sender, session_result_receiver) = crossbeam_channel::unbounded();
+        let (new_task_sender, new_task_receiver) =
+            agave_wake_channel::unbounded_with_wake_event(Arc::new(WakeEvent::default()));
+        let (session_result_sender, session_result_receiver) = agave_wake_channel::unbounded();
 
         Self {
             scheduler_id: pool.new_scheduler_id(),
@@ -1801,241 +1302,107 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
 
     fn execute_task_with_handler(
         scheduling_context: &SchedulingContext,
-        executed_task: &mut Box<ExecutedTask>,
+        task: Task,
         handler_context: &HandlerContext,
-    ) {
+        handler_timings: &Mutex<ExecuteTimings>,
+    ) -> ExecutedTask {
         debug!("handling task at {:?}", thread::current());
-        TH::handle(
-            &mut executed_task.result_with_timings.0,
-            &mut executed_task.result_with_timings.1,
-            scheduling_context,
-            &executed_task.task,
-            handler_context,
-        );
+        let mut timings = ExecuteTimings::default();
+        let result = TH::handle(&mut timings, scheduling_context, &task, handler_context);
+        handler_timings.lock().unwrap().accumulate(&timings);
+        ExecutedTask { task, result }
     }
 
-    fn max_running_task_count(mode: SchedulingMode, thread_count: usize) -> Option<usize> {
-        match mode {
-            BlockVerification => {
-                // Unlike block production, there is no agony for block verification with regards
-                // to max_running_task_count. Its responsibility is to execute all transactions by
-                // _the pre-determined order_ and no reprioritization or interruption whatsoever.
-                // So, just specify no limit and buffer everything as much as possible at the
-                // runnable task channel.
-                None
-            }
-            BlockProduction => {
-                // Unlike block verification, it's desired for block production to be safely
-                // interrupted as soon as possible after session is ending. Thus, don't take
-                // unbounded number of non-conflicting tasks out of SchedulingStateMachine, which
-                // all needs to be descheduled before finishing session.
-                //
-                // That said, max_running_task_count shouldn't naively be matched to
-                // thread_count (i.e. the number of handler threads). Actually, it should account
-                // for some extra queue depth to avoid depletions at the runnable task channel.
-                // Otherwise, handler thread could be busy-looping at best or stalled on syscall at
-                // worst for the next runnable task to be scheduled by the scheduler thread even
-                // though there are actually more runnable tasks at hand in fact. That would
-                // significantly hurt concurrency, and eventually throughput. While throughput
-                // isn't the primary design target (= low latency) of unified scheduler, this
-                // warrants some compromise here. Note that increasing the buffering at crossbeam
-                // channels hampers timing sensitivity of task reprioritization on higher-paying
-                // transaction arrival at the middle of slot, which is selling point of unified
-                // scheduler to recite. This is because there is no efficient way to selectively
-                // remove messages from them. Put differently, sent tasks aren't interruptible.
-                //
-                // So, all in all, we need to strike some nuanced balance here. Currently, this has
-                // not rigidly been tested yet; but capping to 2x of handler thread should be
-                // enough, because unified scheduler is latency optimized... This means each thread
-                // has extra pseudo task queue entry.
-                const MAX_RUNNING_TASK_COUNT_FACTOR: usize = 2;
-
-                Some(
-                    thread_count
-                        .checked_mul(MAX_RUNNING_TASK_COUNT_FACTOR)
-                        .unwrap(),
-                )
-            }
+    fn take_handler_timings(handler_timings: &HandlerTimings, timings: &mut ExecuteTimings) {
+        for handler_timings in handler_timings.iter() {
+            timings.accumulate(&mem::take(&mut *handler_timings.lock().unwrap()));
         }
     }
 
-    fn max_unique_active_task_count(mode: SchedulingMode) -> Option<usize> {
-        match mode {
-            BlockVerification => {
-                // We can't silently drop block verification tasks by imposing some arbitrary limit
-                // here; otherwise same transactions could be allowed in the same block!
-                // The block size (i.e. shred count) limit is already enforced before unified
-                // scheduler.
-                None
-            }
-            BlockProduction => {
-                // Unlike BlockVerification, we need to cap the maximum number of tasks at hand at
-                // any given moment, in order to avoid unbounded memory consumption, which is
-                // remotely controllable. Also, drop duplicate tasks to make better use of the now
-                // constrained space.
-                // Note that this deduplication isn't perfect because it searches duplicates only
-                // among the _current_ active task set, allowing false negatives (i.e. failure of
-                // duplicate detection) in the already handled tasks. However, it's effective
-                // enough, given that significant buffering just before the first leader slot.
-                // This naive impl is chosen; otherwise proper eviction would rather be hard here,
-                // considering the existence of transaction retires (same tx but with different
-                // task id).
-                Some(MAX_UNIQUE_ACTIVE_TASK_COUNT)
-            }
-        }
+    fn max_running_task_count() -> Option<usize> {
+        // Unlike block production, there is no agony for block verification with regards
+        // to max_running_task_count. Its responsibility is to execute all transactions by
+        // _the pre-determined order_ and no reprioritization or interruption whatsoever.
+        // So, just specify no limit and buffer everything as much as possible at the
+        // runnable task channel.
+        None
     }
 
-    fn can_receive_unblocked_task(
-        session_ending: bool,
-        mode: SchedulingMode,
-        state_machine: &SchedulingStateMachine,
-    ) -> bool {
-        match mode {
-            BlockVerification => {
-                // Always take as much as possible out of SchedulingStateMachine to avoid crossbeam
-                // channel internal message buffering depletion with much relaxed condition than
-                // block production.
-                state_machine.has_unblocked_task()
-            }
-            BlockProduction => {
-                // Much like max_running_task_count() reasonings, stop taking runnable and
-                // unblocked tasks out of SchedulingStateMachine as soon as session is ending.
-                !session_ending && state_machine.has_runnable_task()
-            }
-        }
+    fn max_unique_active_task_count() -> Option<usize> {
+        // We can't silently drop block verification tasks by imposing some arbitrary limit
+        // here; otherwise same transactions could be allowed in the same block!
+        // The block size (i.e. shred count) limit is already enforced before unified
+        // scheduler.
+        None
     }
 
-    fn can_finish_session(
-        session_ending: bool,
-        mode: SchedulingMode,
-        state_machine: &SchedulingStateMachine,
-    ) -> bool {
-        match mode {
-            BlockVerification => {
-                // It's needed to wait to execute all active tasks without any short-circuiting,
-                // even if the session has been signalled for ending; otherwise verification
-                // outcome could differ.
-                session_ending && state_machine.has_no_active_task()
-            }
-            BlockProduction => {
-                // No need to wait to execute all active tasks unlike block verification. Just wind
-                // down all tasks which has already been passed down to handler threads.
-                session_ending && state_machine.has_no_running_task()
-            }
+    fn can_receive_unblocked_task(state_machine: &SchedulingStateMachine) -> bool {
+        // Always take as much as possible out of SchedulingStateMachine to avoid crossbeam
+        // channel internal message buffering depletion with much relaxed condition than
+        // block production.
+        state_machine.has_unblocked_task()
+    }
+
+    fn can_finish_session(session_ending: bool, state_machine: &SchedulingStateMachine) -> bool {
+        // It's needed to wait to execute all active tasks without any short-circuiting,
+        // even if the session has been signalled for ending; otherwise verification
+        // outcome could differ.
+        session_ending && state_machine.has_no_active_task()
+    }
+
+    /// Dispatches the tasks unblocked by `executed_task` before checking its cost, so the check
+    /// overlaps with their execution.
+    fn dispatch_unblocked_then_check_block_cost_limits(
+        state_machine: &mut SchedulingStateMachine,
+        runnable_task_sender: &chained_channel::ChainedChannelSender<Task, SchedulingContext>,
+        executed_task: &ExecutedTask,
+        bank: &Bank,
+    ) -> Result<()> {
+        let tracked_cost = executed_task.result.clone()?;
+        while let Some(task) = state_machine.schedule_next_unblocked_task() {
+            runnable_task_sender.send_payload(task).unwrap();
         }
+        check_block_cost_limits(
+            &mut bank.write_cost_tracker().unwrap(),
+            executed_task.task.transaction(),
+            tracked_cost,
+        )
     }
 
     /// Returns `true` if the caller should abort.
     #[must_use]
-    fn abort_or_accumulate_result_with_timings(
-        mode: SchedulingMode,
-        (result, timings): &mut ResultWithTimings,
-        executed_task: Box<ExecutedTask>,
-        state_machine: &mut SchedulingStateMachine,
-        block_size_estimate: &mut usize,
-        session_ending: &mut bool,
-        handler_context: &HandlerContext,
+    fn abort_or_accumulate_result(
+        result: &mut Result<()>,
+        executed_task: ExecutedTask,
+        task_result: Result<()>,
     ) -> bool {
         sleepless_testing::at(CheckPoint::TaskAccumulated(
             executed_task.task.task_id(),
-            &executed_task.result_with_timings.0,
+            &task_result,
         ));
-        timings.accumulate(&executed_task.result_with_timings.1);
 
-        match mode {
-            BlockVerification => match executed_task.result_with_timings.0 {
-                Ok(()) => {
-                    // The most normal case
-                    // This is only for block production.
-                    assert_eq!(executed_task.consumed_block_size(), 0);
+        match task_result {
+            Ok(()) => {
+                // The most normal case
+                // This is only for block production.
+                assert_eq!(executed_task.consumed_block_size(), 0);
 
-                    false
-                }
-                // This should never be observed because the scheduler thread makes all running
-                // tasks are conflict-free
-                Err(TransactionError::AccountInUse)
-                // These should have been validated by blockstore by now
-                | Err(TransactionError::AccountLoadedTwice)
-                | Err(TransactionError::TooManyAccountLocks)
-                // Block verification should never see this:
-                | Err(TransactionError::CommitCancelled) => {
-                    unreachable!()
-                }
-                Err(error) => {
-                    error!("error is detected while accumulating....: {error:?}");
-                    *result = Err(error);
-                    true
-                }
-            },
-            BlockProduction => {
-                match executed_task.result_with_timings.0 {
-                    Ok(()) => {
-                        // The most normal case
-                        *block_size_estimate = block_size_estimate
-                            .checked_add(executed_task.consumed_block_size())
-                            .unwrap();
-
-                        // Avoid too large blocks in byte wise, which could destabilize the
-                        // cluster.
-                        //
-                        // While this check is very light-weight, it isn't rigid nor deterministic.
-                        // That's why it's called an estimate-based _threshold_, not _limit_ to
-                        // indicate these implications. This lenient behavior is acceptable.
-                        if *block_size_estimate > MAX_BLOCK_SIZE_THRESHOLD {
-                            sleepless_testing::at(CheckPoint::SessionEnding);
-                            *session_ending = true;
-                        }
-                    }
-                    Err(TransactionError::CommitCancelled)
-                    | Err(TransactionError::WouldExceedMaxBlockCostLimit)
-                    | Err(TransactionError::WouldExceedMaxVoteCostLimit)
-                    | Err(TransactionError::WouldExceedMaxAccountCostLimit)
-                    | Err(TransactionError::WouldExceedAccountDataBlockLimit) => {
-                        // Treat these errors as indication of block full signal while retrying the
-                        // task at the same time.
-                        Self::rebuffer_task_for_next_session(
-                            executed_task,
-                            state_machine,
-                            session_ending,
-                            handler_context,
-                        );
-                    }
-                    // This should never be observed because the scheduler thread makes all running
-                    // tasks are conflict-free; Furthermore, block producing scheduler should be
-                    // prepared for the probable presence of an independent banking thread (like
-                    // the jito thread). This is addressed by the TaskHandler::handle().
-                    Err(TransactionError::AccountInUse)
-                    // These should have been validated by banking_packet_handler by now
-                    | Err(TransactionError::AccountLoadedTwice)
-                    | Err(TransactionError::TooManyAccountLocks) => {
-                        unreachable!();
-                    }
-                    Err(ref error) => {
-                        // The other errors; just discard tasks. These are permanently
-                        // not-committable worthless tasks.
-                        debug!("error is detected while accumulating....: {error:?}");
-                    }
-                };
-                // Don't abort at all in block production unlike block verification
                 false
             }
+            // This should never be observed because the scheduler thread makes all running
+            // tasks are conflict-free
+            Err(TransactionError::AccountInUse)
+            // These should have been validated by blockstore by now
+            | Err(TransactionError::AccountLoadedTwice)
+            | Err(TransactionError::TooManyAccountLocks) => {
+                unreachable!()
+            }
+            Err(error) => {
+                error!("error is detected while accumulating....: {error:?}");
+                *result = Err(error);
+                true
+            }
         }
-    }
-
-    fn rebuffer_task_for_next_session(
-        executed_task: Box<ExecutedTask>,
-        state_machine: &mut SchedulingStateMachine,
-        session_ending: &mut bool,
-        handler_context: &HandlerContext,
-    ) {
-        let task = handler_context
-            .banking_stage_helper()
-            .recreate_task(executed_task);
-        state_machine.buffer_task(task);
-
-        // Now, new session is desired, start session_ending.
-        sleepless_testing::at(CheckPoint::SessionEnding);
-        *session_ending = true;
     }
 
     fn take_session_result_with_timings(&mut self) -> ResultWithTimings {
@@ -2043,9 +1410,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     }
 
     fn put_session_result_with_timings(&mut self, result_with_timings: ResultWithTimings) {
-        self.session_result_with_timings
-            .replace(result_with_timings)
-            .unwrap_none();
+        assert!(
+            self.session_result_with_timings
+                .replace(result_with_timings)
+                .is_none()
+        );
     }
 
     // This method must take same set of session-related arguments as start_session() to avoid
@@ -2058,16 +1427,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         mut result_with_timings: ResultWithTimings,
         handler_context: HandlerContext,
     ) {
-        let scheduling_mode = context.mode();
         let mut current_slot = context.slot();
-        let mut block_size_estimate = 0;
-        let (mut is_finished, mut session_ending) = match scheduling_mode {
-            BlockVerification => (false, false),
-            BlockProduction => {
-                assert!(context.is_preallocated());
-                (true, true)
-            }
-        };
+        let (mut is_finished, mut session_ending) = (false, false);
 
         // Firstly, setup bi-directional messaging between the scheduler and handlers to pass
         // around tasks, by creating 2 channels (one for to-be-handled tasks from the scheduler to
@@ -2145,16 +1506,29 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         // another blocking new task is arriving to finalize the tentatively extended
         // prioritization further. Consequently, this also contributes to alleviate the known
         // heuristic's caveat for the first task of linearized runs, which is described above.
+        let mut session_bank = context.bank().clone();
+        let handler_timings: HandlerTimings = (0..handler_context.thread_count)
+            .map(|_| CachePadded::default())
+            .collect();
         let (mut runnable_task_sender, runnable_task_receiver) =
             chained_channel::unbounded::<Task, SchedulingContext>(context);
         // Create two handler-to-scheduler channels to prioritize the finishing of blocked tasks,
         // because it is more likely that a blocked task will have more blocked tasks behind it,
         // which should be scheduled while minimizing the delay to clear buffered linearized runs
         // as fast as possible.
+        let scheduler_wake_event = self
+            .new_task_receiver
+            .as_ref()
+            .expect("no 2nd start_threads()")
+            .wake_event();
         let (finished_blocked_task_sender, finished_blocked_task_receiver) =
-            crossbeam_channel::unbounded::<HandlerResult>();
+            agave_wake_channel::unbounded_with_wake_event::<HandlerResult>(
+                scheduler_wake_event.clone(),
+            );
         let (finished_idle_task_sender, finished_idle_task_receiver) =
-            crossbeam_channel::unbounded::<HandlerResult>();
+            agave_wake_channel::unbounded_with_wake_event::<HandlerResult>(
+                scheduler_wake_event.clone(),
+            );
 
         assert_matches!(self.session_result_with_timings, None);
 
@@ -2167,6 +1541,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         // 6. the scheduler thread post-processes the executed task.
         let scheduler_main_loop = {
             let handler_context = handler_context.clone_for_scheduler_thread();
+            let handler_timings = handler_timings.clone();
             let session_result_sender = self.session_result_sender.clone();
             // Taking new_task_receiver here is important to ensure there's a single receiver. In
             // this way, the replay stage will get .send() failures reliably, after this scheduler
@@ -2215,19 +1590,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             // like syscalls, VDSO, and even memory (de)allocation should be avoided at all costs
             // by design or by means of offloading at the last resort.
             move || {
-                let (do_now, dont_now) = (&disconnected::<()>(), &never::<()>());
-                let dummy_receiver = |trigger| {
-                    if trigger {
-                        do_now
-                    } else {
-                        dont_now
-                    }
-                };
-
                 let mut state_machine = unsafe {
                     SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling(
-                        Self::max_running_task_count(scheduling_mode, handler_context.thread_count),
-                        Self::max_unique_active_task_count(scheduling_mode),
+                        Self::max_running_task_count(),
+                        Self::max_unique_active_task_count(),
                     )
                 };
 
@@ -2235,148 +1601,94 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // externally-provided mutable state for each session in this way:
                 //
                 // 1. Initial result_with_timing is propagated implicitly by the moved variable.
-                // 2. Subsequent result_with_timings are propagated explicitly from
-                //    the new_task_receiver.recv() invocation located at the end of loop.
+                // 2. Subsequent result_with_timings arrive in OpenSubchannel messages
+                //    received while waiting for the next session at the end of the loop.
                 'nonaborted_main_loop: loop {
                     while !is_finished {
-                        // ALL recv selectors are eager-evaluated ALWAYS by current crossbeam impl,
-                        // which isn't great and is inconsistent with `if`s in the Rust's match
-                        // arm. So, eagerly binding the result to a variable unconditionally here
-                        // makes no perf. difference...
-                        let dummy_unblocked_task_receiver =
-                            dummy_receiver(Self::can_receive_unblocked_task(
-                                session_ending,
-                                scheduling_mode,
-                                &state_machine,
-                            ));
-
-                        // There's something special called dummy_unblocked_task_receiver here.
-                        // This odd pattern was needed to react to newly unblocked tasks from
-                        // _not-crossbeam-channel_ event sources, precisely at the specified
-                        // precedence among other selectors, while delegating the control flow to
-                        // select_biased!.
-                        //
-                        // In this way, hot looping is avoided and overall control flow is much
-                        // consistent. Note that unified scheduler will go
-                        // into busy looping to seek lowest latency eventually. However, not now,
-                        // to measure _actual_ cpu usage easily with the select approach.
-                        select_biased! {
-                            recv(finished_blocked_task_receiver) -> receiver_result => {
-                                let handler_result = receiver_result.expect("alive handler");
+                        match recv_scheduler_input(
+                            &finished_blocked_task_receiver,
+                            Self::can_receive_unblocked_task(&state_machine),
+                            &new_task_receiver,
+                            &finished_idle_task_receiver,
+                        )
+                        .expect("alive scheduler inputs")
+                        {
+                            SchedulerInput::FinishedBlocked(handler_result)
+                            | SchedulerInput::FinishedIdle(handler_result) => {
                                 let Ok(executed_task) = handler_result else {
                                     break 'nonaborted_main_loop;
                                 };
                                 state_machine.deschedule_task(&executed_task.task);
+                                let task_result =
+                                    Self::dispatch_unblocked_then_check_block_cost_limits(
+                                        &mut state_machine,
+                                        &runnable_task_sender,
+                                        &executed_task,
+                                        &session_bank,
+                                    );
 
-                                if Self::abort_or_accumulate_result_with_timings(
-                                    scheduling_mode,
-                                    &mut result_with_timings,
+                                if Self::abort_or_accumulate_result(
+                                    &mut result_with_timings.0,
                                     executed_task,
-                                    &mut state_machine,
-                                    &mut block_size_estimate,
-                                    &mut session_ending,
-                                    &handler_context,
+                                    task_result,
                                 ) {
                                     break 'nonaborted_main_loop;
                                 }
-                            },
-                            recv(dummy_unblocked_task_receiver) -> dummy => {
-                                assert_matches!(dummy, Err(RecvError));
-
+                            }
+                            SchedulerInput::Unblocked => {
                                 let task = state_machine
                                     .schedule_next_unblocked_task()
                                     .expect("unblocked task");
                                 runnable_task_sender.send_payload(task).unwrap();
-                            },
-                            recv(new_task_receiver) -> message => {
-                                assert!(scheduling_mode == BlockProduction || !session_ending);
+                            }
+                            SchedulerInput::NewTask(message) => {
+                                assert!(!session_ending);
 
                                 match message {
-                                    Ok(NewTaskPayload::Payload(task)) => {
+                                    NewTaskPayload::Payload(task) => {
                                         let task_id = task.task_id();
                                         sleepless_testing::at(CheckPoint::NewTask(task_id));
 
-                                        if let Some(task) = state_machine.schedule_or_buffer_task(task, session_ending) {
+                                        if let Some(task) = state_machine
+                                            .schedule_or_buffer_task(task, session_ending)
+                                        {
                                             runnable_task_sender.send_aux_payload(task).unwrap();
                                         } else {
-                                            sleepless_testing::at(CheckPoint::BufferedOrDroppedTask(task_id));
+                                            sleepless_testing::at(
+                                                CheckPoint::BufferedOrDroppedTask(task_id),
+                                            );
                                         }
                                     }
-                                    Ok(NewTaskPayload::CloseSubchannel) => {
+                                    NewTaskPayload::CloseSubchannel => {
                                         sleepless_testing::at(CheckPoint::SessionEnding);
                                         session_ending = true;
                                     }
-                                    Ok(
-                                        NewTaskPayload::OpenSubchannel(_)
-                                        | NewTaskPayload::UnpauseOpenedSubchannel
-                                        | NewTaskPayload::Reset
-                                    )
-                                    | Err(RecvError) => unreachable!(),
-                                    Ok(NewTaskPayload::Disconnect) => {
+                                    NewTaskPayload::OpenSubchannel(_)
+                                    | NewTaskPayload::UnpauseOpenedSubchannel
+                                    | NewTaskPayload::Reset => unreachable!(),
+                                    NewTaskPayload::Disconnect => {
                                         // Mostly likely is that this scheduler is dropped for pruned blocks of
                                         // abandoned forks...
                                         // This short-circuiting is tested with test_scheduler_drop_short_circuiting.
                                         break 'nonaborted_main_loop;
                                     }
                                 }
-                            },
-                            recv(finished_idle_task_receiver) -> receiver_result => {
-                                let handler_result = receiver_result.expect("alive handler");
-                                let Ok(executed_task) = handler_result else {
-                                    break 'nonaborted_main_loop;
-                                };
-                                state_machine.deschedule_task(&executed_task.task);
-
-                                if Self::abort_or_accumulate_result_with_timings(
-                                    scheduling_mode,
-                                    &mut result_with_timings,
-                                    executed_task,
-                                    &mut state_machine,
-                                    &mut block_size_estimate,
-                                    &mut session_ending,
-                                    &handler_context,
-                                ) {
-                                    break 'nonaborted_main_loop;
-                                }
-                            },
+                            }
                         };
 
-                        is_finished = Self::can_finish_session(
-                            session_ending,
-                            scheduling_mode,
-                            &state_machine,
-                        );
+                        is_finished = Self::can_finish_session(session_ending, &state_machine);
                     }
                     assert!(mem::replace(&mut is_finished, false));
 
                     sleepless_testing::at(CheckPoint::SessionFinished(current_slot));
                     // Finalize the current session after asserting it's explicitly requested so.
+                    Self::take_handler_timings(&handler_timings, &mut result_with_timings.1);
                     // Send result first because this is blocking the replay code-path.
                     session_result_sender
                         .send(result_with_timings)
                         .expect("always outlived receiver");
 
-                    if matches!(scheduling_mode, BlockProduction) {
-                        datapoint_info!(
-                            "unified_scheduler-bp_session_stats",
-                            ("slot", current_slot.unwrap_or_default(), i64),
-                            ("block_size_estimate", block_size_estimate, i64),
-                            ("total_task_count", state_machine.total_task_count(), i64),
-                            (
-                                "peak_active_task_count",
-                                state_machine.peak_active_task_count(),
-                                i64
-                            ),
-                            (
-                                "dropped_task_count",
-                                state_machine.dropped_task_count(),
-                                i64
-                            ),
-                        );
-                    }
-                    if matches!(scheduling_mode, BlockVerification) {
-                        state_machine.reinitialize();
-                    }
+                    state_machine.reinitialize();
                     assert!(mem::replace(&mut session_ending, false));
 
                     // This variable is hoisted from OpenSubchannel match arm to pass the rustc
@@ -2386,10 +1698,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     // session_result_sender just above
                     let mut new_result_with_timings = None;
 
-                    let mut discard_on_reset = false;
+                    let discard_on_reset = false;
+                    #[allow(clippy::never_loop)]
                     loop {
                         if discard_on_reset {
-                            discard_on_reset = false;
                             // Gracefully clear all buffered tasks to discard all outstanding stale
                             // tasks; we're not aborting scheduler here. So, `state_machine` needs
                             // to be reusable after this.
@@ -2401,53 +1713,44 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                             sleepless_testing::at(CheckPoint::Discarded(count));
                         }
                         // Prepare for the new session.
-                        match new_task_receiver.recv() {
-                            Ok(NewTaskPayload::Payload(task)) => {
-                                sleepless_testing::at(CheckPoint::NewBufferedOrDroppedTask(
-                                    task.task_id(),
-                                ));
-                                assert_matches!(scheduling_mode, BlockProduction);
-                                state_machine.buffer_task(task);
+                        // The scheduler is the sole consumer of its event. With no active tasks
+                        // left, only session control is relevant until the next session opens.
+                        match new_task_receiver
+                            .wake_event()
+                            .recv_with(|| new_task_receiver.try_recv())
+                        {
+                            Ok(NewTaskPayload::Payload(_task)) => {
+                                unreachable!("cannot receive new task before session start");
                             }
                             Ok(NewTaskPayload::OpenSubchannel(context_and_result_with_timings)) => {
                                 let new_context = context_and_result_with_timings.0;
-                                new_result_with_timings
-                                    .replace(context_and_result_with_timings.1)
-                                    .unwrap_none();
+                                assert!(
+                                    new_result_with_timings
+                                        .replace(context_and_result_with_timings.1)
+                                        .is_none()
+                                );
                                 // We just received subsequent (= not initial) session and about to
                                 // enter into the preceding `while(!is_finished) {...}` loop again.
                                 // Before that, propagate new SchedulingContext to handler threads
-                                assert_eq!(scheduling_mode, new_context.mode());
-                                assert!(!new_context.is_preallocated());
                                 current_slot = new_context.slot();
-                                block_size_estimate = 0;
+                                session_bank = new_context.bank().clone();
                                 runnable_task_sender
                                     .send_chained_channel(
                                         &new_context,
                                         handler_context.thread_count,
                                     )
                                     .unwrap();
-                                // As for block production, poh isn't guaranteed to be updated to
-                                // the new BankWithScheduler. So, only break from this loop for
-                                // block verification.
-                                if matches!(scheduling_mode, BlockVerification) {
-                                    break;
-                                }
-                            }
-                            Ok(NewTaskPayload::UnpauseOpenedSubchannel) => {
-                                assert_matches!(scheduling_mode, BlockProduction);
-                                // poh update is guaranteed now; time to crunch on tasks!
+
                                 break;
                             }
+                            Ok(NewTaskPayload::UnpauseOpenedSubchannel) => {
+                                unreachable!("unpause without open is prohibited");
+                            }
                             Ok(NewTaskPayload::CloseSubchannel) => {
-                                assert_matches!(scheduling_mode, BlockProduction);
-                                // This match arm can be hit if context.is_preallocated()
-                                // or abort is hinted from task results, before explicit
-                                // session ending is sent from the poh or the replay thread.
+                                unreachable!("close without open is prohibited");
                             }
                             Ok(NewTaskPayload::Reset) => {
-                                assert_matches!(scheduling_mode, BlockProduction);
-                                discard_on_reset = true;
+                                unreachable!("reset without open is prohibited");
                             }
                             Ok(NewTaskPayload::Disconnect) => {
                                 // This unusual condition must be triggered by ThreadManager::drop().
@@ -2470,6 +1773,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // last result_with_timings into the channel without exception. Usually,
                 // result_with_timings will contain the Err variant at this point, indicating the
                 // occurrence of transaction error.
+                Self::take_handler_timings(&handler_timings, &mut result_with_timings.1);
                 session_result_sender
                     .send(result_with_timings)
                     .expect("always outlived receiver");
@@ -2484,8 +1788,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             }
         };
 
-        let handler_main_loop = || {
-            let mut handler_context = handler_context.clone();
+        let handler_main_loop = |thread_index: usize, assigned_arena: Option<Arena>| {
+            let handler_context = handler_context.clone();
+            let handler_timings = handler_timings.clone();
             let mut runnable_task_receiver = runnable_task_receiver.clone();
             let finished_blocked_task_sender = finished_blocked_task_sender.clone();
             let finished_idle_task_sender = finished_idle_task_sender.clone();
@@ -2495,49 +1800,41 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             //
             // 1. Initial context is propagated implicitly by the moved runnable_task_receiver,
             //    which is clone()-d just above for this particular thread.
-            // 2. Subsequent contexts are propagated explicitly inside `.after_select()` as part of
-            //    `select_biased!`, which are sent from `.send_chained_channel()` in the scheduler
+            // 2. Subsequent contexts are propagated explicitly inside `.recv()`,
+            //    sent from `.send_chained_channel()` in the scheduler
             //    thread for all-but-initial sessions.
             move || {
-                loop {
-                    let (task, sender) = select_biased! {
-                        recv(runnable_task_receiver.for_select()) -> message => {
-                            let Ok(message) = message else {
-                                break;
-                            };
-                            if let Some(task) = runnable_task_receiver.after_select(message) {
-                                (task, &finished_blocked_task_sender)
-                            } else {
-                                continue;
-                            }
-                        },
-                        recv(runnable_task_receiver.aux_for_select()) -> task => {
-                            if let Ok(task) = task {
-                                (task, &finished_idle_task_sender)
-                            } else {
-                                runnable_task_receiver.never_receive_from_aux();
-                                continue;
-                            }
-                        },
-                        // See solana_core::banking_stage::unified_scheduler module doc as to
-                        // justification of this additional kind of work at the lowest precedence
-                        // of select!
-                        recv(handler_context.banking_packet_receiver) -> banking_packet => {
-                            let HandlerContext {banking_packet_handler, banking_stage_helper, ..} = &mut handler_context;
-                            let banking_stage_helper = banking_stage_helper.as_ref().unwrap();
+                let _disable_tcache_on_exit = if let Some(arena) = assigned_arena {
+                    if let Err(error) = arena.bind_current_thread_permanently() {
+                        let current_thread = thread::current();
+                        error!(
+                            "failed to bind unified scheduler handler thread to jemalloc arena; \
+                             thread_index: {thread_index}; arena_id: {}; thread: \
+                             {current_thread:?}; error: {error}",
+                            arena.id()
+                        );
+                        let _ = finished_idle_task_sender.send(Err(HandlerPanicked));
+                        panic!(
+                            "failed to bind unified scheduler handler thread {thread_index} to \
+                             jemalloc arena {}: {error}",
+                            arena.id()
+                        );
+                    }
 
-                            let Ok(banking_packet) = banking_packet else {
-                                info!("disconnected banking_packet_receiver");
-                                // Don't break here; handler threads are expected to outlive its
-                                // associated scheduler thread always. So, disable banking packet
-                                // handler then continue to be cleaned up properly later, much like
-                                // block verification handler thread.
-                                handler_context.disable_banking_packet_handler();
-                                continue;
-                            };
-                            banking_packet_handler(banking_stage_helper, banking_packet);
-                            continue;
-                        },
+                    Some(DisableThreadTcacheOnDrop::new(arena))
+                } else {
+                    None
+                };
+
+                loop {
+                    let (task, sender) = match runnable_task_receiver.recv() {
+                        Ok(chained_channel::Received::Primary(task)) => {
+                            (task, &finished_blocked_task_sender)
+                        }
+                        Ok(chained_channel::Received::Auxiliary(task)) => {
+                            (task, &finished_idle_task_sender)
+                        }
+                        Err(RecvError) => break,
                     };
                     defer! {
                         if !thread::panicking() {
@@ -2556,13 +1853,13 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                             warn!("failed to notify a panic from {current_thread:?}");
                         }
                     }
-                    let mut task = ExecutedTask::new_boxed(task);
-                    Self::execute_task_with_handler(
+                    let executed_task = Self::execute_task_with_handler(
                         runnable_task_receiver.context(),
-                        &mut task,
+                        task,
                         &handler_context,
+                        &handler_timings[thread_index],
                     );
-                    if sender.send(Ok(task)).is_err() {
+                    if sender.send(Ok(executed_task)).is_err() {
                         warn!("handler_thread: scheduler thread aborted...");
                         break;
                     }
@@ -2570,10 +1867,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             }
         };
 
-        let mode_char = match scheduling_mode {
-            BlockVerification => 'V',
-            BlockProduction => 'P',
-        };
+        let mode_char = 'V';
 
         self.scheduler_thread = Some(
             thread::Builder::new()
@@ -2582,12 +1876,15 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 .unwrap(),
         );
 
+        let handler_thread_arenas = self.pool.handler_thread_arenas.as_ref();
         self.handler_threads = (0..handler_context.thread_count)
             .map({
                 |thx| {
+                    let assigned_arena =
+                        handler_thread_arenas.map(|arenas| arena_for_worker(arenas, thx));
                     thread::Builder::new()
                         .name(format!("solScHandle{mode_char}{thx:02}"))
-                        .spawn_tracked(handler_main_loop())
+                        .spawn_tracked(handler_main_loop(thx, assigned_arena))
                         .unwrap()
                 }
             })
@@ -2669,10 +1966,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     fn do_end_session(&mut self, nonblocking: bool) {
         if self.are_threads_joined() {
             assert!(self.session_result_with_timings.is_some());
-            debug!("end_session(): skipping; already joined the aborted threads..");
+            debug!("end_session(): skipping; already joined the aborted threads...");
             return;
         } else if self.session_result_with_timings.is_some() {
-            debug!("end_session(): skipping; already result resides within thread manager..");
+            debug!("end_session(): skipping; already result resides within thread manager...");
             return;
         }
         debug!(
@@ -2757,9 +2054,6 @@ pub trait SchedulerInner {
     fn is_trashed(&self) -> bool;
     fn is_overgrown(&self) -> bool;
     fn discard_buffer(&self);
-
-    #[cfg(test)]
-    fn set_next_task_id_for_block_production(&self, next_task_id: usize);
 }
 
 pub trait SpawnableScheduler<TH: TaskHandler>: InstalledScheduler {
@@ -2811,37 +2105,18 @@ impl<TH: TaskHandler> SpawnableScheduler<TH> for PooledScheduler<TH> {
         result_with_timings: ResultWithTimings,
     ) -> Self {
         let mut thread_manager = ThreadManager::new(pool.clone());
-        let handler_context =
-            pool.create_handler_context(context.mode(), &thread_manager.new_task_sender);
-        let usage_queue_loader = handler_context.usage_queue_loader_for_newly_spawned();
+        let handler_context = pool.create_handler_context();
+        let eviction_threshold = pool
+            .max_usage_queue_count
+            .saturating_sub(pool.max_usage_queue_count / 10);
+        let usage_queue_loader =
+            handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold);
         thread_manager.start_threads(context.clone(), result_with_timings, handler_context);
         let inner = Self::Inner {
             thread_manager,
             usage_queue_loader,
         };
         Self { inner, context }
-    }
-}
-
-#[derive(Debug)]
-pub enum BankingStageStatus {
-    Active,
-    Inactive,
-    Disabled,
-    Exited,
-}
-
-pub trait BankingStageMonitor: Send + Debug {
-    fn status(&mut self) -> BankingStageStatus;
-    fn toggle_banking_packet_receiver(&mut self, _enable: bool) {}
-}
-
-#[derive(Debug)]
-struct ExitedBankingMonitor;
-
-impl BankingStageMonitor for ExitedBankingMonitor {
-    fn status(&mut self) -> BankingStageStatus {
-        BankingStageStatus::Exited
     }
 }
 
@@ -2856,7 +2131,7 @@ impl<TH: TaskHandler> InstalledScheduler for PooledScheduler<TH> {
 
     fn schedule_execution(
         &self,
-        transaction: RuntimeTransaction<SanitizedTransaction>,
+        transaction: ReplayTransaction,
         task_id: OrderedTaskId,
     ) -> ScheduleResult {
         let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |pubkey| {
@@ -2880,19 +2155,7 @@ impl<TH: TaskHandler> InstalledScheduler for PooledScheduler<TH> {
     }
 
     fn pause_for_recent_blockhash(&mut self) {
-        // This fn is called from poh thread for block production, while poh lock is held. So, we
-        // can't wait for session ending here to avoid deadlock with handler threads, which also
-        // try to lock the poh to commit transactions. Actually, just nonblocking signaling is
-        // enough for block production unlike block verification.
-        //
-        // That's because the unified scheduler is the ultimate consumer of session ending signal
-        // in block production, while a certain external system (= the replay stage) is the
-        // ultimate consumer of session ending signal in block verification. In the later case, the
-        // semantics of session ending should be defined from the external system's perspective;
-        // i.e. the completion of all scheduled task inside the unified scheduler. So, it can't be
-        // nonblocking there.
-        let nonblocking = matches!(self.context().mode(), BlockProduction);
-        self.inner.thread_manager.do_end_session(nonblocking);
+        self.inner.thread_manager.do_end_session(false);
     }
 
     fn unpause_after_taken(&self) {
@@ -2921,12 +2184,6 @@ where
     fn discard_buffer(&self) {
         self.thread_manager.discard_buffered_tasks();
     }
-
-    #[cfg(test)]
-    fn set_next_task_id_for_block_production(&self, next_task_id: usize) {
-        self.usage_queue_loader
-            .set_next_task_id_for_block_production(next_task_id);
-    }
 }
 
 impl<S, TH> UninstalledScheduler for PooledSchedulerInner<S, TH>
@@ -2944,34 +2201,33 @@ mod tests {
     use {
         super::*,
         crate::sleepless_testing,
+        agave_jemalloc::jemalloc::{Decay, Jemalloc},
         assert_matches::assert_matches,
-        solana_clock::{Slot, MAX_PROCESSING_AGE},
+        solana_clock::Slot,
+        solana_cost_model::cost_tracker::CostTrackerLimits,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_ledger::blockstore_processor::{TransactionStatusBatch, TransactionStatusMessage},
-        solana_poh::record_channels::record_channels,
         solana_pubkey::Pubkey,
         solana_runtime::{
-            bank::Bank,
+            bank::{Bank, SlotLeader},
             bank_forks::BankForks,
-            genesis_utils::{create_genesis_config, GenesisConfigInfo},
+            genesis_utils::{
+                GenesisConfigInfo, bootstrap_validator_stake_lamports, create_genesis_config,
+                create_genesis_config_with_leader,
+            },
             installed_scheduler_pool::{
                 BankWithScheduler, InstalledSchedulerPoolArc, SchedulingContext,
             },
         },
         solana_svm_timings::ExecuteTimingType,
         solana_system_transaction as system_transaction,
-        solana_transaction::sanitized::SanitizedTransaction,
         solana_transaction_error::TransactionError,
-        solana_unified_scheduler_logic::{
-            MAX_ALT_INVALIDATION_SLOT, MAX_SANITIZED_EPOCH, NO_CONSUMED_BLOCK_SIZE,
-        },
         std::{
             num::Saturating,
             sync::{Arc, RwLock},
             thread::JoinHandle,
         },
-        test_case::test_matrix,
+        test_case::test_case,
     };
 
     impl<S, TH> SchedulerPool<S, TH>
@@ -2991,12 +2247,12 @@ mod tests {
             timeout_duration: Duration,
         ) -> Arc<Self> {
             Self::do_new(
-                SupportedSchedulingMode::with_verification(),
                 block_verification_handler_count,
                 log_messages_bytes_limit,
                 transaction_status_sender,
                 replay_vote_sender,
                 prioritization_fee_cache,
+                None,
                 pool_cleaner_interval,
                 max_pooling_duration,
                 max_usage_queue_count,
@@ -3014,12 +2270,12 @@ mod tests {
             prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         ) -> InstalledSchedulerPoolArc {
             Self::new(
-                SupportedSchedulingMode::with_verification(),
                 block_verification_handler_count,
                 log_messages_bytes_limit,
                 transaction_status_sender,
                 replay_vote_sender,
                 prioritization_fee_cache,
+                None,
             )
         }
     }
@@ -3027,12 +2283,9 @@ mod tests {
     #[derive(Debug)]
     enum TestCheckPoint {
         BeforeNewTask,
-        AfterNewBufferedTask,
         AfterBufferedTask,
         AfterTaskHandled,
-        AfterTaskAccumulated,
         AfterSessionEnding,
-        AfterSessionFinished,
         AfterSchedulerThreadAborted,
         BeforeIdleSchedulerCleaned,
         AfterIdleSchedulerCleaned,
@@ -3042,9 +2295,6 @@ mod tests {
         AfterTimeoutListenerTriggered,
         BeforeThreadManagerDrop,
         BeforeEndSession,
-        AfterSession,
-        AfterDiscarded,
-        BeforeDiscardRequested,
     }
 
     #[test]
@@ -3062,12 +2312,181 @@ mod tests {
     }
 
     #[test]
+    fn test_scheduler_input_priority() {
+        let event = Arc::new(WakeEvent::default());
+        let (blocked_sender, blocked_receiver) =
+            agave_wake_channel::unbounded_with_wake_event(event.clone());
+        let (task_sender, task_receiver) =
+            agave_wake_channel::unbounded_with_wake_event(event.clone());
+        let (idle_sender, idle_receiver) = agave_wake_channel::unbounded_with_wake_event(event);
+        let recv = |has_unblocked| {
+            recv_scheduler_input(
+                &blocked_receiver,
+                has_unblocked,
+                &task_receiver,
+                &idle_receiver,
+            )
+        };
+
+        idle_sender.send(Err(HandlerPanicked)).unwrap();
+        task_sender.send(NewTaskPayload::CloseSubchannel).unwrap();
+        blocked_sender.send(Err(HandlerPanicked)).unwrap();
+        assert!(matches!(
+            recv(true),
+            Ok(SchedulerInput::FinishedBlocked(Err(_)))
+        ));
+        assert!(matches!(recv(true), Ok(SchedulerInput::Unblocked)));
+        assert!(matches!(
+            recv(false),
+            Ok(SchedulerInput::NewTask(NewTaskPayload::CloseSubchannel))
+        ));
+        assert!(matches!(
+            recv(false),
+            Ok(SchedulerInput::FinishedIdle(Err(_)))
+        ));
+
+        drop(blocked_sender);
+        assert!(matches!(recv(true), Err(RecvError)));
+    }
+
+    #[test]
+    fn test_handler_thread_tcache_drop_guard_avoids_purge_on_thread_exit() {
+        let arenas = ArenaGroup::new(1, 16 * 1024 * 1024, 64 * 1024 * 1024).unwrap();
+        let arena = arenas[0];
+
+        let stats_before_thread_exit = std::thread::spawn(move || {
+            arena.bind_current_thread_permanently().unwrap();
+            let _disable_tcache_on_exit = DisableThreadTcacheOnDrop::new(arena);
+
+            const DIRTY_BYTES: usize = 8 * 1024 * 1024;
+            let allocation = vec![0u8; DIRTY_BYTES];
+            assert_eq!(allocation.len(), DIRTY_BYTES);
+            drop(allocation);
+
+            Jemalloc::advance_epoch().unwrap();
+            let stats = arena.stats().unwrap();
+            assert_eq!(stats.dirty_decay, Decay::Never);
+            assert_eq!(stats.muzzy_decay, Decay::Never);
+            assert!(
+                stats.dirty_pages > 0,
+                "test requires dirty pages before handler thread exit"
+            );
+
+            stats
+        })
+        .join()
+        .unwrap();
+
+        Jemalloc::advance_epoch().unwrap();
+        let stats_after_thread_exit = arena.stats().unwrap();
+
+        assert_eq!(
+            stats_after_thread_exit.dirty_purges,
+            stats_before_thread_exit.dirty_purges
+        );
+        assert_eq!(
+            stats_after_thread_exit.muzzy_purges,
+            stats_before_thread_exit.muzzy_purges
+        );
+    }
+
+    #[test_case(1, [0, 0]; "single_arena_shared")]
+    #[test_case(2, [1, 1]; "two_arenas")]
+    #[test_case(3, [1, 2]; "three_arenas")]
+    fn test_handler_threads_use_assigned_arenas(arena_count: usize, handler_arenas: [usize; 2]) {
+        const SECOND_ARENA_SHIFT: u32 = 32;
+        const TASK_SEQUENCE_SHIFT: u32 = 64;
+
+        #[derive(Debug)]
+        enum ArenaCheckPoint {
+            Started,
+            Released,
+        }
+
+        #[derive(Debug)]
+        struct ArenaCheckingHandler;
+
+        impl TaskHandler for ArenaCheckingHandler {
+            fn handle(
+                _timings: &mut ExecuteTimings,
+                _scheduling_context: &SchedulingContext,
+                task: &Task,
+                _handler_context: &HandlerContext,
+            ) -> Result<TrackedCost> {
+                let task_id = task.task_id();
+                sleepless_testing::at((ArenaCheckPoint::Started, task_id));
+                sleepless_testing::at((ArenaCheckPoint::Released, task_id));
+
+                let current_thread = thread::current();
+                let expected_arena_id = match current_thread.name() {
+                    Some("solScHandleV00") => task_id & u128::from(u32::MAX),
+                    Some("solScHandleV01") => {
+                        (task_id >> SECOND_ARENA_SHIFT) & u128::from(u32::MAX)
+                    }
+                    name => panic!("unexpected handler thread name: {name:?}"),
+                };
+                assert_eq!(
+                    u128::from(Jemalloc::current_thread_arena().unwrap().as_raw()),
+                    expected_arena_id
+                );
+                Ok(TrackedCost::default())
+            }
+        }
+
+        let arenas = ArenaGroup::new(arena_count, 16 * 1024 * 1024, 64 * 1024 * 1024).unwrap();
+        // Encode both arena IDs so either handler can verify its assigned arena from any task.
+        let encoded_arena_ids = u128::from(arenas[handler_arenas[0]].id().as_raw())
+            | (u128::from(arenas[handler_arenas[1]].id().as_raw()) << SECOND_ARENA_SHIFT);
+        let task_ids = [
+            encoded_arena_ids,
+            encoded_arena_ids | (1 << TASK_SEQUENCE_SHIFT),
+        ];
+        // Hold the first task until the second starts, forcing both handler threads to run.
+        let _progress = sleepless_testing::setup(&[
+            &(ArenaCheckPoint::Started, task_ids[0]),
+            &(ArenaCheckPoint::Started, task_ids[1]),
+            &(ArenaCheckPoint::Released, task_ids[0]),
+            &(ArenaCheckPoint::Released, task_ids[1]),
+        ]);
+        let pool = SchedulerPool::<PooledScheduler<ArenaCheckingHandler>, _>::new(
+            Some(2),
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::new(arenas)),
+        );
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let scheduler = pool
+            .take_scheduler(SchedulingContext::new(bank.clone()))
+            .unwrap();
+        let bank = BankWithScheduler::new(bank, Some(scheduler));
+        let transactions = task_ids.map(|task_id| {
+            (
+                ReplayTransaction::from(system_transaction::transfer(
+                    &Keypair::new(),
+                    &Pubkey::new_unique(),
+                    1,
+                    genesis_config.hash(),
+                )),
+                task_id,
+            )
+        });
+
+        bank.schedule_transaction_executions(transactions.into_iter())
+            .unwrap();
+        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
+    }
+
+    #[test]
     fn test_scheduler_spawn() {
         agave_logger::setup();
 
         let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
-        let context = SchedulingContext::for_verification(bank);
+        let context = SchedulingContext::new(bank);
         let scheduler = pool.take_scheduler(context).unwrap();
 
         let debug = format!("{scheduler:#?}");
@@ -3075,6 +2494,25 @@ mod tests {
     }
 
     const SHORTENED_POOL_CLEANER_INTERVAL: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn test_usage_queue_loader_eviction_budget() {
+        let loader = UsageQueueLoaderInner::new(Capability::FifoQueueing, 90);
+        // Keep all 100 queues in use so eviction cannot reach the 90-queue target.
+        let queues = (0..100)
+            .map(|_| loader.load(Pubkey::new_unique()))
+            .collect::<Vec<_>>();
+        assert_eq!(loader.count(), 100);
+        drop(queues);
+
+        // Adding one queue makes 101. The ten-attempt budget leaves 91 cached.
+        loader.load(Pubkey::new_unique());
+        assert_eq!(loader.count(), 91);
+
+        // Another insertion can finish evicting down to the target of 90.
+        loader.load(Pubkey::new_unique());
+        assert_eq!(loader.count(), 90);
+    }
 
     #[test]
     fn test_scheduler_drop_idle() {
@@ -3109,7 +2547,7 @@ mod tests {
         );
         let pool = pool_raw.clone();
         let bank = Arc::new(Bank::default_for_tests());
-        let context1 = SchedulingContext::for_verification(bank);
+        let context1 = SchedulingContext::new(bank);
         let context2 = context1.clone();
 
         let old_scheduler = pool.do_take_scheduler(context1);
@@ -3170,7 +2608,7 @@ mod tests {
         );
         let pool = pool_raw.clone();
         let bank = Arc::new(Bank::default_for_tests());
-        let context1 = SchedulingContext::for_verification(bank);
+        let context1 = SchedulingContext::new(bank);
         let context2 = context1.clone();
 
         let small_scheduler = pool.do_take_scheduler(context1);
@@ -3182,12 +2620,15 @@ mod tests {
                 .load(Pubkey::new_unique());
         }
         let big_scheduler = pool.do_take_scheduler(context2);
-        for _ in 0..REDUCED_MAX_USAGE_QUEUE_COUNT + 1 {
-            big_scheduler
-                .inner
-                .usage_queue_loader
-                .load(Pubkey::new_unique());
-        }
+        let big_queues = (0..REDUCED_MAX_USAGE_QUEUE_COUNT + 1)
+            .map(|_| {
+                big_scheduler
+                    .inner
+                    .usage_queue_loader
+                    .load(Pubkey::new_unique())
+            })
+            .collect::<Vec<_>>();
+        drop(big_queues);
 
         assert_eq!(pool_raw.scheduler_inners.lock().unwrap().len(), 0);
         assert_eq!(pool_raw.trashed_scheduler_inners.lock().unwrap().len(), 0);
@@ -3245,7 +2686,7 @@ mod tests {
         );
         let pool = pool_raw.clone();
         let bank = Arc::new(Bank::default_for_tests());
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.take_scheduler(context).unwrap();
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         pool.register_timeout_listener(bank.create_timeout_listener());
@@ -3268,13 +2709,12 @@ mod tests {
     fn test_scheduler_active_after_stale() {
         agave_logger::setup();
 
+        // The cleaner may expire a listener on its first pass, so a zero count is optional.
         let _progress = sleepless_testing::setup(&[
             &TestCheckPoint::BeforeTimeoutListenerTriggered,
-            &CheckPoint::TimeoutListenerTriggered(0),
             &CheckPoint::TimeoutListenerTriggered(1),
             &TestCheckPoint::AfterTimeoutListenerTriggered,
             &TestCheckPoint::BeforeTimeoutListenerTriggered,
-            &CheckPoint::TimeoutListenerTriggered(0),
             &CheckPoint::TimeoutListenerTriggered(1),
             &TestCheckPoint::AfterTimeoutListenerTriggered,
         ]);
@@ -3296,13 +2736,13 @@ mod tests {
         struct ExecuteTimingCounter;
         impl TaskHandler for ExecuteTimingCounter {
             fn handle(
-                _result: &mut Result<()>,
                 timings: &mut ExecuteTimings,
                 _scheduling_context: &SchedulingContext,
                 _task: &Task,
                 _handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 timings.metrics[ExecuteTimingType::CheckUs] += 123;
+                Ok(TrackedCost::default())
             }
         }
         let pool = pool_raw.clone();
@@ -3315,31 +2755,29 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
 
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         let scheduler = pool.take_scheduler(context).unwrap();
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         pool.register_timeout_listener(bank.create_timeout_listener());
 
-        let tx_before_stale =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
+        let tx_before_stale = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
         bank.schedule_transaction_executions([(tx_before_stale, 0)].into_iter())
             .unwrap();
         sleepless_testing::at(TestCheckPoint::BeforeTimeoutListenerTriggered);
 
         sleepless_testing::at(TestCheckPoint::AfterTimeoutListenerTriggered);
-        let tx_after_stale =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
+        let tx_after_stale = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
         bank.schedule_transaction_executions([(tx_after_stale, 1)].into_iter())
             .unwrap();
 
@@ -3382,7 +2820,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
 
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         let scheduler = pool.take_scheduler(context).unwrap();
         let bank = BankWithScheduler::new(bank, Some(scheduler));
@@ -3433,32 +2871,30 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
 
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         let scheduler = pool.take_scheduler(context).unwrap();
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         pool.register_timeout_listener(bank.create_timeout_listener());
 
-        let tx_before_stale =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
+        let tx_before_stale = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
         bank.schedule_transaction_executions([(tx_before_stale, 0)].into_iter())
             .unwrap();
         sleepless_testing::at(TestCheckPoint::BeforeTimeoutListenerTriggered);
         sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
 
         sleepless_testing::at(TestCheckPoint::AfterTimeoutListenerTriggered);
-        let tx_after_stale =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
+        let tx_after_stale = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
         let result = bank.schedule_transaction_executions([(tx_after_stale, 1)].into_iter());
         assert_matches!(result, Err(TransactionError::AccountNotFound));
 
@@ -3476,14 +2912,74 @@ mod tests {
     struct FaultyHandler;
     impl TaskHandler for FaultyHandler {
         fn handle(
-            result: &mut Result<()>,
             _timings: &mut ExecuteTimings,
             _scheduling_context: &SchedulingContext,
             _task: &Task,
             _handler_context: &HandlerContext,
-        ) {
-            *result = Err(TransactionError::AccountNotFound);
+        ) -> Result<TrackedCost> {
+            Err(TransactionError::AccountNotFound)
         }
+    }
+
+    #[test]
+    fn test_scheduler_aborts_on_commit_cancelled() {
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::SchedulerThreadAborted,
+            &TestCheckPoint::AfterSchedulerThreadAborted,
+        ]);
+
+        #[derive(Debug)]
+        struct CommitCancelledHandler;
+        impl TaskHandler for CommitCancelledHandler {
+            fn handle(
+                _timings: &mut ExecuteTimings,
+                _scheduling_context: &SchedulingContext,
+                task: &Task,
+                _handler_context: &HandlerContext,
+            ) -> Result<TrackedCost> {
+                assert_eq!(task.task_id(), 0);
+                Err(TransactionError::CommitCancelled)
+            }
+        }
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let pool =
+            SchedulerPool::<PooledScheduler<CommitCancelledHandler>, _>::new_for_verification(
+                None, None, None, None, None,
+            );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let cancelled_transaction = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
+        let bank = BankWithScheduler::new(bank, Some(Box::new(scheduler)));
+        bank.schedule_transaction_executions([(cancelled_transaction, 0)].into_iter())
+            .unwrap();
+
+        sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
+
+        let transaction_after_abort = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
+        assert_matches!(
+            bank.schedule_transaction_executions([(transaction_after_abort, 1)].into_iter()),
+            Err(TransactionError::CommitCancelled)
+        );
+        assert_matches!(
+            bank.wait_for_completed_scheduler(),
+            Some((Err(TransactionError::CommitCancelled), _))
+        );
     }
 
     fn do_test_scheduler_drop_abort(abort_case: AbortCase) {
@@ -3503,7 +2999,7 @@ mod tests {
             ..
         } = create_genesis_config(10_000);
 
-        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        let tx = ReplayTransaction::from(system_transaction::transfer(
             &mint_keypair,
             &solana_pubkey::new_rand(),
             2,
@@ -3515,7 +3011,7 @@ mod tests {
         let pool = SchedulerPool::<PooledScheduler<FaultyHandler>, _>::new_for_verification(
             None, None, None, None, None,
         );
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
         scheduler.schedule_execution(tx, 0).unwrap();
 
@@ -3581,13 +3077,13 @@ mod tests {
         struct CountingHandler;
         impl TaskHandler for CountingHandler {
             fn handle(
-                _result: &mut Result<()>,
                 _timings: &mut ExecuteTimings,
                 _scheduling_context: &SchedulingContext,
                 _task: &Task,
                 _handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 *TASK_COUNT.lock().unwrap() += 1;
+                Ok(TrackedCost::default())
             }
         }
 
@@ -3602,7 +3098,7 @@ mod tests {
         let pool = SchedulerPool::<PooledScheduler<CountingHandler>, _>::new_for_verification(
             None, None, None, None, None,
         );
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
 
         // This test is racy.
@@ -3613,7 +3109,7 @@ mod tests {
         const MAX_TASK_COUNT: OrderedTaskId = 100;
 
         for i in 0..MAX_TASK_COUNT {
-            let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            let tx = ReplayTransaction::from(system_transaction::transfer(
                 &mint_keypair,
                 &solana_pubkey::new_rand(),
                 2,
@@ -3636,7 +3132,7 @@ mod tests {
 
         let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
-        let context = &SchedulingContext::for_verification(bank);
+        let context = &SchedulingContext::new(bank);
 
         let scheduler1 = pool.do_take_scheduler(context.clone());
         let scheduler_id1 = scheduler1.id();
@@ -3663,7 +3159,7 @@ mod tests {
 
         let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
-        let context = &SchedulingContext::for_verification(bank);
+        let context = &SchedulingContext::new(bank);
         let mut scheduler = pool.do_take_scheduler(context.clone());
 
         // should never panic.
@@ -3683,8 +3179,8 @@ mod tests {
         let new_bank = &Arc::new(Bank::default_for_tests());
         assert!(!Arc::ptr_eq(old_bank, new_bank));
 
-        let old_context = &SchedulingContext::for_verification(old_bank.clone());
-        let new_context = &SchedulingContext::for_verification(new_bank.clone());
+        let old_context = &SchedulingContext::new(old_bank.clone());
+        let new_context = &SchedulingContext::new(new_bank.clone());
 
         let scheduler = pool.do_take_scheduler(old_context.clone());
         let scheduler_id = scheduler.id();
@@ -3692,7 +3188,7 @@ mod tests {
 
         let scheduler = pool.take_scheduler(new_context.clone()).unwrap();
         assert_eq!(scheduler_id, scheduler.id());
-        assert!(Arc::ptr_eq(scheduler.context().bank().unwrap(), new_bank));
+        assert!(Arc::ptr_eq(scheduler.context().bank(), new_bank));
     }
 
     #[test]
@@ -3710,27 +3206,34 @@ mod tests {
     fn test_scheduler_install_into_bank() {
         agave_logger::setup();
 
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
-        let child_bank = Bank::new_from_parent(bank, &Pubkey::default(), 1);
-
         let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
 
-        let bank = Bank::default_for_tests();
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
         let bank_forks = BankForks::new_rw_arc(bank);
-        let mut bank_forks = bank_forks.write().unwrap();
+        let bank = bank_forks.read().unwrap().root_bank();
 
         // existing banks in bank_forks shouldn't process transactions anymore in general, so
         // shouldn't be touched
-        assert!(!bank_forks
-            .working_bank_with_scheduler()
-            .has_installed_scheduler());
-        bank_forks.install_scheduler_pool(pool);
-        assert!(!bank_forks
-            .working_bank_with_scheduler()
-            .has_installed_scheduler());
+        {
+            let mut bank_forks_w = bank_forks.write().unwrap();
+            assert!(
+                !bank_forks_w
+                    .working_bank_with_scheduler()
+                    .has_installed_scheduler()
+            );
+            bank_forks_w.install_scheduler_pool(pool);
+            assert!(
+                !bank_forks_w
+                    .working_bank_with_scheduler()
+                    .has_installed_scheduler()
+            );
+        }
 
-        let mut child_bank = bank_forks.insert(child_bank);
+        // child_bank inserted after pool so it gets a scheduler
+        Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank, SlotLeader::default(), 1);
+        let mut bank_forks = bank_forks.write().unwrap();
+        let mut child_bank = bank_forks.get_with_scheduler(1).unwrap();
         assert!(child_bank.has_installed_scheduler());
         bank_forks.remove(child_bank.slot());
         child_bank.drop_scheduler();
@@ -3754,7 +3257,7 @@ mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(10_000);
-        let tx0 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        let tx0 = ReplayTransaction::from(system_transaction::transfer(
             &mint_keypair,
             &solana_pubkey::new_rand(),
             2,
@@ -3763,7 +3266,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         assert_eq!(bank.transaction_count(), 0);
         let scheduler = pool.take_scheduler(context).unwrap();
@@ -3771,6 +3274,101 @@ mod tests {
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
         assert_eq!(bank.transaction_count(), 1);
+    }
+
+    fn do_test_scheduler_cost_limits(
+        limits: CostTrackerLimits,
+        tx_count: usize,
+        bank_count: usize,
+    ) -> Vec<(Arc<Bank>, SchedulerId, Result<()>)> {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+
+        (0..bank_count)
+            .map(|_| {
+                let bank = Bank::new_for_tests(&genesis_config);
+                let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+                bank.write_cost_tracker().unwrap().set_limits(limits);
+                let scheduler = pool
+                    .take_scheduler(SchedulingContext::new(bank.clone()))
+                    .unwrap();
+                let scheduler_id = scheduler.id();
+
+                for task_id in 0..tx_count {
+                    let tx = ReplayTransaction::from(system_transaction::transfer(
+                        &mint_keypair,
+                        &solana_pubkey::new_rand(),
+                        2,
+                        genesis_config.hash(),
+                    ));
+                    scheduler
+                        .schedule_execution(tx, task_id as OrderedTaskId)
+                        .unwrap();
+                }
+                let (result, _timings) = BankWithScheduler::new(bank.clone(), Some(scheduler))
+                    .wait_for_completed_scheduler()
+                    .unwrap();
+                (bank, scheduler_id, result)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_scheduler_tracks_costs_per_bank() {
+        let results = do_test_scheduler_cost_limits(
+            CostTrackerLimits::new(u64::MAX, u64::MAX, u64::MAX),
+            1,
+            2,
+        );
+
+        // The second bank reuses the pooled scheduler, so it covers the subsequent session path.
+        assert_eq!(results[0].1, results[1].1);
+        for (bank, _scheduler_id, result) in results {
+            assert_matches!(result, Ok(()));
+            let cost_tracker = bank.read_cost_tracker().unwrap();
+            assert_eq!(cost_tracker.transaction_count(), 1);
+            assert!(cost_tracker.block_cost() > 0);
+            assert_eq!(cost_tracker.get_block_limit(), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn test_scheduler_block_cost_limit_exceeded() {
+        let limits = CostTrackerLimits::new(u64::MAX, 1, u64::MAX);
+        let [(bank, _scheduler_id, result)] = do_test_scheduler_cost_limits(limits, 1, 1)
+            .try_into()
+            .unwrap();
+        assert_matches!(result, Err(TransactionError::WouldExceedMaxBlockCostLimit));
+        assert_eq!(bank.read_cost_tracker().unwrap().get_limits(), limits);
+    }
+
+    #[test]
+    fn test_scheduler_account_cost_limit_exceeded() {
+        let [(bank, _scheduler_id, _result)] = do_test_scheduler_cost_limits(
+            CostTrackerLimits::new(u64::MAX, u64::MAX, u64::MAX),
+            1,
+            1,
+        )
+        .try_into()
+        .unwrap();
+        let tx_cost = bank.read_cost_tracker().unwrap().block_cost();
+
+        // Both transfers write the mint account, so the second one exceeds the account limit.
+        let limits = CostTrackerLimits::new(tx_cost, u64::MAX, u64::MAX);
+        let [(bank, _scheduler_id, result)] = do_test_scheduler_cost_limits(limits, 2, 1)
+            .try_into()
+            .unwrap();
+        assert_matches!(
+            result,
+            Err(TransactionError::WouldExceedMaxAccountCostLimit)
+        );
+        assert_eq!(bank.read_cost_tracker().unwrap().get_limits(), limits);
     }
 
     fn do_test_scheduler_schedule_execution_failure(extra_tx_after_failure: bool) {
@@ -3807,28 +3405,26 @@ mod tests {
             DEFAULT_TIMEOUT_DURATION,
         );
         let pool = pool_raw.clone();
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.take_scheduler(context).unwrap();
 
-        let unfunded_keypair = Keypair::new();
-        let bad_tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-            &unfunded_keypair,
+        let bad_tx = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
             &solana_pubkey::new_rand(),
             2,
-            genesis_config.hash(),
+            Hash::new_unique(),
         ));
         assert_eq!(bank.transaction_count(), 0);
         scheduler.schedule_execution(bad_tx, 0).unwrap();
         sleepless_testing::at(TestCheckPoint::AfterTaskHandled);
         assert_eq!(bank.transaction_count(), 0);
 
-        let good_tx_after_bad_tx =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                3,
-                genesis_config.hash(),
-            ));
+        let good_tx_after_bad_tx = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            3,
+            genesis_config.hash(),
+        ));
         // make sure this tx is really a good one to execute.
         assert_matches!(
             bank.simulate_transaction_unchecked(&good_tx_after_bad_tx, false)
@@ -3840,7 +3436,7 @@ mod tests {
         if extra_tx_after_failure {
             assert_matches!(
                 bank.schedule_transaction_executions([(good_tx_after_bad_tx, 1)].into_iter()),
-                Err(TransactionError::AccountNotFound)
+                Err(TransactionError::BlockhashNotFound)
             );
         }
         // transaction_count should remain same as scheduler should be bailing out.
@@ -3853,7 +3449,7 @@ mod tests {
         assert_eq!(pool_raw.trashed_scheduler_inners.lock().unwrap().len(), 0);
         assert_matches!(
             bank.wait_for_completed_scheduler(),
-            Some((Err(TransactionError::AccountNotFound), _timings))
+            Some((Err(TransactionError::BlockhashNotFound), _timings))
         );
 
         // Block solScCleaner until we see trashed schedler...
@@ -3882,6 +3478,7 @@ mod tests {
 
         #[derive(Debug)]
         enum PanickingHanlderCheckPoint {
+            IgnoredPanicTaskReceived,
             BeforeNotifiedPanic,
             BeforeIgnoredPanic,
         }
@@ -3889,6 +3486,7 @@ mod tests {
         let progress = sleepless_testing::setup(&[
             &TestCheckPoint::BeforeNewTask,
             &CheckPoint::NewTask(0),
+            &PanickingHanlderCheckPoint::IgnoredPanicTaskReceived,
             &PanickingHanlderCheckPoint::BeforeNotifiedPanic,
             &CheckPoint::SchedulerThreadAborted,
             &PanickingHanlderCheckPoint::BeforeIgnoredPanic,
@@ -3899,16 +3497,16 @@ mod tests {
         struct PanickingHandler;
         impl TaskHandler for PanickingHandler {
             fn handle(
-                _result: &mut Result<()>,
                 _timings: &mut ExecuteTimings,
                 _scheduling_context: &SchedulingContext,
                 task: &Task,
                 _handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 let task_id = task.task_id();
                 if task_id == 0 {
                     sleepless_testing::at(PanickingHanlderCheckPoint::BeforeNotifiedPanic);
                 } else if task_id == 1 {
+                    sleepless_testing::at(PanickingHanlderCheckPoint::IgnoredPanicTaskReceived);
                     sleepless_testing::at(PanickingHanlderCheckPoint::BeforeIgnoredPanic);
                 } else {
                     unreachable!();
@@ -3934,13 +3532,13 @@ mod tests {
             None,
             None,
         );
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         let scheduler = pool.take_scheduler(context).unwrap();
 
         for task_id in 0..TX_COUNT {
             // Use 2 non-conflicting txes to exercise the channel disconnected case as well.
-            let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            let tx = ReplayTransaction::from(system_transaction::transfer(
                 &Keypair::new(),
                 &solana_pubkey::new_rand(),
                 1,
@@ -3978,18 +3576,20 @@ mod tests {
         struct CountingFaultyHandler;
         impl TaskHandler for CountingFaultyHandler {
             fn handle(
-                result: &mut Result<()>,
                 _timings: &mut ExecuteTimings,
                 _scheduling_context: &SchedulingContext,
                 task: &Task,
                 _handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 let task_id = task.task_id();
                 *TASK_COUNT.lock().unwrap() += 1;
-                if task_id == 1 {
-                    *result = Err(TransactionError::AccountNotFound);
-                }
+                let result = if task_id == 1 {
+                    Err(TransactionError::AccountNotFound)
+                } else {
+                    Ok(TrackedCost::default())
+                };
                 sleepless_testing::at(CheckPoint::TaskHandled(task_id));
+                result
             }
         }
 
@@ -4004,11 +3604,11 @@ mod tests {
         let pool = SchedulerPool::<PooledScheduler<CountingFaultyHandler>, _>::new_for_verification(
             None, None, None, None, None,
         );
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
 
         for i in 0..10 {
-            let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            let tx = ReplayTransaction::from(system_transaction::transfer(
                 &mint_keypair,
                 &solana_pubkey::new_rand(),
                 2,
@@ -4031,21 +3631,21 @@ mod tests {
     }
 
     fn create_genesis_config_for_block_production(lamports: u64) -> GenesisConfigInfo {
-        // The in-scope create_genesis_config(), which is imported from the `solana-runtime`,
-        // doesn't properly setup leader schedule, causing the following panic if used for poh
-        // recorder, so use the one from the `solana-ledger` crate:
+        // The in-scope create_genesis_config() doesn't properly setup leader schedule, causing
+        // the following panic if used for poh recorder, so set up a bootstrap validator stake
+        // like `solana-ledger`'s genesis_utils does:
         //
         //   thread 'tests::...' panicked at ledger/src/leader_schedule.rs:LL:CC:
         //   called `Result::unwrap()` on an `Err` value: NoItem
-        solana_ledger::genesis_utils::create_genesis_config(lamports)
+        create_genesis_config_with_leader(
+            lamports,
+            &Pubkey::new_unique(),
+            bootstrap_validator_stake_lamports(),
+        )
     }
 
-    #[test_matrix(
-        [BlockVerification, BlockProduction]
-    )]
-    fn test_scheduler_schedule_execution_blocked_at_session_ending(
-        scheduling_mode: SchedulingMode,
-    ) {
+    #[test]
+    fn test_scheduler_schedule_execution_blocked_at_session_ending() {
         agave_logger::setup();
 
         const STALLED_TRANSACTION_INDEX: OrderedTaskId = 0;
@@ -4062,12 +3662,11 @@ mod tests {
         struct StallingHandler;
         impl TaskHandler for StallingHandler {
             fn handle(
-                result: &mut Result<()>,
                 timings: &mut ExecuteTimings,
                 scheduling_context: &SchedulingContext,
                 task: &Task,
                 handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 let task_id = task.task_id();
                 match task_id {
                     STALLED_TRANSACTION_INDEX => {
@@ -4077,13 +3676,7 @@ mod tests {
                     _ => unreachable!(),
                 };
 
-                DefaultTaskHandler::handle(
-                    result,
-                    timings,
-                    scheduling_context,
-                    task,
-                    handler_context,
-                );
+                DefaultTaskHandler::handle(timings, scheduling_context, task, handler_context)
             }
         }
 
@@ -4094,13 +3687,13 @@ mod tests {
         } = create_genesis_config_for_block_production(10_000);
 
         // tx0 and tx1 is definitely conflicting to write-lock the mint address
-        let tx0 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        let tx0 = ReplayTransaction::from(system_transaction::transfer(
             &mint_keypair,
             &solana_pubkey::new_rand(),
             2,
             genesis_config.hash(),
         ));
-        let tx1 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        let tx1 = ReplayTransaction::from(system_transaction::transfer(
             &mint_keypair,
             &solana_pubkey::new_rand(),
             2,
@@ -4109,45 +3702,18 @@ mod tests {
 
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-        let supported_scheduling_mode = match scheduling_mode {
-            BlockVerification => SupportedSchedulingMode::with_verification(),
-            BlockProduction => SupportedSchedulingMode::with_production(),
-        };
         let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(
-            supported_scheduling_mode,
-            None,
-            None,
-            None,
-            None,
-            None,
+            None, None, None, None, None, None,
         );
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        if matches!(scheduling_mode, BlockProduction) {
-            pool.register_banking_stage(
-                None,
-                banking_packet_receiver,
-                Box::new(|_, _| unreachable!()),
-                transaction_recorder,
-                Box::new(DummyBankingMinitor),
-            );
-        }
 
         // This variable tracks the cumulative count of transactions since genesis, which is
         // incremented as test is progressed.
         let mut expected_transaction_count = Saturating(0);
         assert_eq!(bank.transaction_count(), expected_transaction_count.0);
 
-        let context = SchedulingContext::new_with_mode(scheduling_mode, bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.take_scheduler(context).unwrap();
         let old_scheduler_id = scheduler.id();
-        if matches!(scheduling_mode, BlockProduction) {
-            scheduler.unpause_after_taken();
-        }
 
         scheduler
             .schedule_execution(tx0, STALLED_TRANSACTION_INDEX)
@@ -4163,147 +3729,29 @@ mod tests {
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
 
         expected_transaction_count += 1;
-        if matches!(scheduling_mode, BlockVerification) {
-            // Block verification scheduler should fully clear its blocked transactions before
-            // finishing.
-            expected_transaction_count += 1;
-        }
+        // Block verification scheduler should fully clear its blocked transactions before
+        // finishing.
+        expected_transaction_count += 1;
         assert_eq!(bank.transaction_count(), expected_transaction_count.0);
 
         // Create new bank to observe behavior difference around session ending
         let bank = Arc::new(Bank::new_from_parent(
             bank.clone_without_scheduler(),
-            &Pubkey::default(),
+            SlotLeader::default(),
             bank.slot().checked_add(1).unwrap(),
         ));
         assert_eq!(bank.transaction_count(), expected_transaction_count.0);
 
-        // Update the slot so recording can succeed on new bank's slot.
-        record_receiver.shutdown();
-        for _ in record_receiver.drain() {}
-        record_receiver.restart(bank.bank_id());
-
-        let context = SchedulingContext::new_with_mode(scheduling_mode, bank.clone());
+        let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.take_scheduler(context).unwrap();
         // make sure the same scheduler is used to test its internal cross-session behavior
         // regardless scheduling_mode.
         assert_eq!(scheduler.id(), old_scheduler_id);
-        if matches!(scheduling_mode, BlockProduction) {
-            scheduler.unpause_after_taken();
-        }
 
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
 
-        if matches!(scheduling_mode, BlockProduction) {
-            // Block production scheduler should carry over transactions from previous bank
-            expected_transaction_count += 1;
-        }
         assert_eq!(bank.transaction_count(), expected_transaction_count.0);
-    }
-
-    #[test]
-    fn test_block_production_scheduler_schedule_execution_retry() {
-        agave_logger::setup();
-
-        const ORIGINAL_TRANSACTION_INDEX: OrderedTaskId = 999;
-        // This is 0 because it's the first task id assigned internally by BankingStageHelper
-        const RETRIED_TRANSACTION_INDEX: OrderedTaskId = 0;
-        const FULL_BLOCK_SLOT: Slot = 1;
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::TaskAccumulated(
-                ORIGINAL_TRANSACTION_INDEX,
-                &Err(TransactionError::WouldExceedMaxBlockCostLimit),
-            ),
-            &CheckPoint::SessionFinished(Some(FULL_BLOCK_SLOT)),
-            &TestCheckPoint::AfterSessionFinished,
-            &TestCheckPoint::AfterSession,
-            &CheckPoint::TaskAccumulated(RETRIED_TRANSACTION_INDEX, &Ok(())),
-            &TestCheckPoint::AfterTaskAccumulated,
-        ]);
-
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_for_block_production(10_000);
-
-        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let bank = Bank::new_for_tests(&genesis_config);
-
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        let bank = Arc::new(Bank::new_from_parent(
-            bank.clone(),
-            &Pubkey::default(),
-            bank.slot().checked_add(1).unwrap(),
-        ));
-        // Immediately trigger WouldExceedMaxBlockCostLimit by setting all cost limits to 0
-        bank.write_cost_tracker().unwrap().set_limits(0, 0, 0);
-
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        let old_scheduler_id = scheduler.id();
-        let bank = BankWithScheduler::new(bank, Some(scheduler));
-        record_receiver.restart(bank.bank_id());
-        bank.schedule_transaction_executions([(tx, ORIGINAL_TRANSACTION_INDEX)].into_iter())
-            .unwrap();
-        bank.unpause_new_block_production_scheduler();
-
-        // Calling wait_for_completed_scheduler() for block production scheduler causes it to be
-        // interrupted immediately; so need to wait for failed landing of the original task.
-        sleepless_testing::at(&TestCheckPoint::AfterSessionFinished);
-        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
-        sleepless_testing::at(&TestCheckPoint::AfterSession);
-        // There should be no executed transaction yet.
-        assert_eq!(bank.transaction_count(), 0);
-
-        // Shutdown channel to observe behavior difference around session ending
-        record_receiver.shutdown();
-        let bank = Arc::new(Bank::new_from_parent(
-            bank.clone_without_scheduler(),
-            &Pubkey::default(),
-            bank.slot().checked_add(1).unwrap(),
-        ));
-        // Revert the block cost limit
-        bank.write_cost_tracker()
-            .unwrap()
-            .set_limits(u64::MAX, u64::MAX, u64::MAX);
-
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        // Make sure the same scheduler is used to test its internal cross-session behavior
-        assert_eq!(scheduler.id(), old_scheduler_id);
-        let bank = BankWithScheduler::new(bank, Some(scheduler));
-        record_receiver.restart(bank.bank_id());
-        bank.unpause_new_block_production_scheduler();
-
-        // Calling wait_for_completed_scheduler() for block production scheduler causes it to be
-        // interrupted immediately; so need to wait for successful landing of the retried task.
-        sleepless_testing::at(&TestCheckPoint::AfterTaskAccumulated);
-        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
-        // Block production scheduler should carry over the temporarily-failed transaction itself
-        // and the transaction should now have been executed.
-        assert_eq!(bank.transaction_count(), 1);
     }
 
     #[test]
@@ -4314,14 +3762,14 @@ mod tests {
         struct TaskAndContextChecker;
         impl TaskHandler for TaskAndContextChecker {
             fn handle(
-                _result: &mut Result<()>,
                 _timings: &mut ExecuteTimings,
                 scheduling_context: &SchedulingContext,
                 task: &Task,
                 _handler_context: &HandlerContext,
-            ) {
+            ) -> Result<TrackedCost> {
                 // The task task_id must always be matched to the slot.
-                assert_eq!(task.task_id() as Slot, scheduling_context.slot().unwrap());
+                assert_eq!(task.task_id() as Slot, scheduling_context.slot());
+                Ok(TrackedCost::default())
             }
         }
 
@@ -4333,10 +3781,10 @@ mod tests {
 
         // Create two banks for two contexts
         let bank0 = Bank::new_for_tests(&genesis_config);
-        let bank0 = setup_dummy_fork_graph(bank0).0;
+        let (bank0, _bank_forks) = setup_dummy_fork_graph(bank0);
         let bank1 = Arc::new(Bank::new_from_parent(
             bank0.clone(),
-            &Pubkey::default(),
+            SlotLeader::default(),
             bank0.slot().checked_add(1).unwrap(),
         ));
 
@@ -4349,15 +3797,14 @@ mod tests {
         );
 
         // Create a dummy tx and two contexts
-        let dummy_tx =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
-        let context0 = &SchedulingContext::for_verification(bank0.clone());
-        let context1 = &SchedulingContext::for_verification(bank1.clone());
+        let dummy_tx: ReplayTransaction = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
+        let context0 = &SchedulingContext::new(bank0.clone());
+        let context1 = &SchedulingContext::new(bank1.clone());
 
         // Exercise the scheduler by busy-looping to expose the race condition
         for (context, task_id) in [(context0, 0), (context1, 1)]
@@ -4410,7 +3857,7 @@ mod tests {
 
         fn schedule_execution(
             &self,
-            transaction: RuntimeTransaction<SanitizedTransaction>,
+            transaction: ReplayTransaction,
             task_id: OrderedTaskId,
         ) -> ScheduleResult {
             let context = self.context().clone();
@@ -4421,24 +3868,19 @@ mod tests {
                 // is handle before finishing executing scheduled transactions
                 std::thread::sleep(std::time::Duration::from_secs(1));
 
-                let mut result = Ok(());
                 let mut timings = ExecuteTimings::default();
 
                 let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |_| {
                     UsageQueue::new(&Capability::FifoQueueing)
                 });
 
-                <DefaultTaskHandler as TaskHandler>::handle(
-                    &mut result,
+                let result = <DefaultTaskHandler as TaskHandler>::handle(
                     &mut timings,
                     &context,
                     &task,
-                    &pool.create_handler_context(
-                        BlockVerification,
-                        &crossbeam_channel::unbounded().0,
-                    ),
+                    &pool.create_handler_context(),
                 );
-                (result, timings)
+                (result.map(|_| ()), timings)
             }));
 
             Ok(())
@@ -4488,10 +3930,6 @@ mod tests {
         }
 
         fn discard_buffer(&self) {
-            unimplemented!()
-        }
-
-        fn set_next_task_id_for_block_production(&self, _next_task_id: usize) {
             unimplemented!()
         }
     }
@@ -4546,26 +3984,25 @@ mod tests {
             mint_keypair,
             ..
         } = create_genesis_config(10_000);
-        let very_old_valid_tx =
-            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-                &mint_keypair,
-                &solana_pubkey::new_rand(),
-                2,
-                genesis_config.hash(),
-            ));
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        for _ in 0..MAX_PROCESSING_AGE {
+        let very_old_valid_tx = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            2,
+            genesis_config.hash(),
+        ));
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (mut bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        for _ in 0..bank.max_processing_age() {
             bank.fill_bank_with_ticks_for_tests();
             bank.freeze();
             let slot = bank.slot();
-            bank = Bank::new_from_parent(
-                Arc::new(bank),
-                &Pubkey::default(),
+            bank = Arc::new(Bank::new_from_parent(
+                bank,
+                SlotLeader::default(),
                 slot.checked_add(1).unwrap(),
-            );
+            ));
         }
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-        let context = SchedulingContext::for_verification(bank.clone());
+        let context = SchedulingContext::new(bank.clone());
 
         let pool =
             SchedulerPool::<AsyncScheduler<TRIGGER_RACE_CONDITION>, DefaultTaskHandler>::new_dyn_for_verification(
@@ -4621,804 +4058,5 @@ mod tests {
             DefaultSchedulerPool::calculate_default_handler_count(None),
             4
         );
-    }
-
-    // See comment in SchedulingStateMachine::create_task() for the justification of this test
-    #[test]
-    fn test_enfoced_get_account_locks_validation() {
-        agave_logger::setup();
-
-        let GenesisConfigInfo {
-            genesis_config,
-            ref mint_keypair,
-            ..
-        } = create_genesis_config(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = &setup_dummy_fork_graph(bank);
-
-        let mut tx = system_transaction::transfer(
-            mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        );
-        // mangle the transfer tx to try to lock fee_payer (= mint_keypair) address twice!
-        tx.message.account_keys.push(tx.message.account_keys[0]);
-        let tx = RuntimeTransaction::from_transaction_for_tests(tx);
-
-        // this internally should call SanitizedTransaction::get_account_locks().
-        let result = &mut Ok(());
-        let timings = &mut ExecuteTimings::default();
-        let scheduling_context = &SchedulingContext::for_verification(bank.clone());
-        let handler_context = &HandlerContext {
-            thread_count: 0,
-            log_messages_bytes_limit: None,
-            transaction_status_sender: None,
-            replay_vote_sender: None,
-            prioritization_fee_cache: None,
-            banking_packet_receiver: never(),
-            banking_packet_handler: Box::new(|_, _| {}),
-            banking_stage_helper: None,
-            transaction_recorder: None,
-        };
-
-        let task = SchedulingStateMachine::create_task(tx, 0, &mut |_| {
-            UsageQueue::new(&Capability::FifoQueueing)
-        });
-        DefaultTaskHandler::handle(result, timings, scheduling_context, &task, handler_context);
-        assert_matches!(result, Err(TransactionError::AccountLoadedTwice));
-    }
-
-    enum TxResult {
-        ExecutedWithSuccess,
-        ExecutedWithFailure,
-        NotExecuted,
-    }
-
-    #[test_matrix(
-        [TxResult::ExecutedWithSuccess, TxResult::ExecutedWithFailure, TxResult::NotExecuted],
-        [false, true]
-    )]
-    fn test_task_handler_poh_recording(tx_result: TxResult, should_succeed_to_record_to_poh: bool) {
-        agave_logger::setup();
-
-        let GenesisConfigInfo {
-            genesis_config,
-            ref mint_keypair,
-            ..
-        } = create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let bank_forks = BankForks::new_rw_arc(bank);
-        let bank = bank_forks.read().unwrap().working_bank_with_scheduler();
-
-        let (tx, expected_tx_result) = match tx_result {
-            TxResult::ExecutedWithSuccess => (
-                system_transaction::transfer(
-                    mint_keypair,
-                    &solana_pubkey::new_rand(),
-                    1,
-                    genesis_config.hash(),
-                ),
-                Ok(()),
-            ),
-            TxResult::ExecutedWithFailure => (
-                system_transaction::transfer(
-                    mint_keypair,
-                    &solana_pubkey::new_rand(),
-                    1_000_000,
-                    genesis_config.hash(),
-                ),
-                Ok(()),
-            ),
-            TxResult::NotExecuted => (
-                system_transaction::transfer(
-                    mint_keypair,
-                    &solana_pubkey::new_rand(),
-                    1,
-                    Hash::default(),
-                ),
-                Err(TransactionError::BlockhashNotFound),
-            ),
-        };
-        let tx = RuntimeTransaction::from_transaction_for_tests(tx);
-
-        let result = &mut Ok(());
-        let timings = &mut ExecuteTimings::default();
-        let scheduling_context = &SchedulingContext::for_production(bank.clone());
-        let (sender, receiver) = crossbeam_channel::unbounded();
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-
-        let handler_context = &HandlerContext {
-            thread_count: 0,
-            log_messages_bytes_limit: None,
-            transaction_status_sender: Some(TransactionStatusSender {
-                sender,
-                dependency_tracker: None,
-            }),
-            replay_vote_sender: None,
-            prioritization_fee_cache: None,
-            banking_packet_receiver: never(),
-            banking_packet_handler: Box::new(|_, _| {}),
-            banking_stage_helper: None,
-            transaction_recorder: Some(transaction_recorder),
-        };
-
-        let task = SchedulingStateMachine::create_task(tx.clone(), 0, &mut |_| {
-            UsageQueue::new(&Capability::FifoQueueing)
-        });
-
-        // Recording will succeed based upon if the channel is shutdown or not.
-        if should_succeed_to_record_to_poh {
-            // If we should succeed, we reset the channel to accept records.
-            record_receiver.restart(bank.bank_id());
-        }
-
-        assert_eq!(bank.transaction_count(), 0);
-        assert_eq!(bank.transaction_error_count(), 0);
-        DefaultTaskHandler::handle(result, timings, scheduling_context, &task, handler_context);
-
-        if should_succeed_to_record_to_poh {
-            if expected_tx_result.is_ok() {
-                assert_matches!(result, Ok(()));
-                assert_eq!(bank.transaction_count(), 1);
-                if matches!(tx_result, TxResult::ExecutedWithFailure) {
-                    assert_eq!(bank.transaction_error_count(), 1);
-                } else {
-                    assert_eq!(bank.transaction_error_count(), 0);
-                }
-                assert_matches!(
-                    receiver.try_recv(),
-                    Ok(TransactionStatusMessage::Batch((
-                        TransactionStatusBatch { .. },
-                        None, // no work id
-                    )))
-                );
-                // check that the `Record` is correctly sent through the channel;
-                // in reality this would then be picked up by PoH service.
-                assert!(record_receiver.try_recv().is_ok());
-            } else {
-                assert_eq!(result, &expected_tx_result);
-                assert_eq!(bank.transaction_count(), 0);
-                assert_eq!(bank.transaction_error_count(), 0);
-                assert_matches!(receiver.try_recv(), Err(_));
-                assert!(record_receiver.try_recv().is_err());
-            }
-        } else {
-            if expected_tx_result.is_ok() {
-                assert_matches!(result, Err(TransactionError::CommitCancelled));
-            } else {
-                assert_eq!(result, &expected_tx_result);
-            }
-
-            assert_eq!(bank.transaction_count(), 0);
-            assert_matches!(receiver.try_recv(), Err(_));
-            assert!(record_receiver.try_recv().is_err());
-        }
-    }
-
-    #[derive(Debug)]
-    struct DummyBankingMinitor;
-
-    impl BankingStageMonitor for DummyBankingMinitor {
-        fn status(&mut self) -> BankingStageStatus {
-            BankingStageStatus::Active
-        }
-    }
-
-    #[test]
-    fn test_block_production_scheduler_schedule_execution_success() {
-        agave_logger::setup();
-
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_for_block_production(10_000);
-
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            // we don't use the banking packet channel in this test. so, pass panicking handler.
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        assert_eq!(bank.transaction_count(), 0);
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        scheduler.unpause_after_taken();
-        let tx0 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        scheduler.schedule_execution(tx0, 0).unwrap();
-        let bank = BankWithScheduler::new(bank, Some(scheduler));
-        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
-        assert_eq!(bank.transaction_count(), 1);
-    }
-
-    impl BankingStageHelper {
-        fn create_new_unconstrained_task(
-            &self,
-            transaction: RuntimeTransaction<SanitizedTransaction>,
-            task_id: OrderedTaskId,
-        ) -> Task {
-            self.create_new_task(
-                transaction,
-                task_id,
-                NO_CONSUMED_BLOCK_SIZE,
-                MAX_SANITIZED_EPOCH,
-                MAX_ALT_INVALIDATION_SLOT,
-            )
-        }
-    }
-
-    #[test]
-    fn test_block_production_scheduler_buffering_on_spawn() {
-        agave_logger::setup();
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::NewBufferedOrDroppedTask(17),
-            &TestCheckPoint::AfterNewBufferedTask,
-        ]);
-
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        // send fake packet batch to trigger banking_packet_handler
-        let (banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        banking_packet_sender
-            .send(BankingPacketBatch::default())
-            .unwrap();
-        assert_eq!(banking_packet_sender.len(), 1);
-
-        // Create a dummy handler which unconditionally sends tx0 back to the scheduler thread
-        let tx0 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let fixed_banking_packet_handler =
-            Box::new(move |helper: &BankingStageHelper, _banking_packet| {
-                helper.send_new_task(helper.create_new_unconstrained_task(tx0.clone(), 17))
-            });
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            fixed_banking_packet_handler,
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        // Confirm the banking packet channel is cleared, even before taking scheduler
-        sleepless_testing::at(TestCheckPoint::AfterNewBufferedTask);
-        assert_eq!(banking_packet_sender.len(), 0);
-
-        assert_eq!(bank.transaction_count(), 0);
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        scheduler.unpause_after_taken();
-        let bank = BankWithScheduler::new(bank, Some(scheduler));
-        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
-        assert_eq!(bank.transaction_count(), 1);
-    }
-
-    #[test]
-    fn test_block_production_scheduler_buffering_before_new_session() {
-        agave_logger::setup();
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::NewBufferedOrDroppedTask(18),
-            &TestCheckPoint::AfterNewBufferedTask,
-        ]);
-
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        // Create a dummy handler which unconditionally sends tx0 back to the scheduler thread
-        let tx0 = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let fixed_banking_packet_handler =
-            Box::new(move |helper: &BankingStageHelper, _banking_packet| {
-                helper.send_new_task(helper.create_new_unconstrained_task(tx0.clone(), 18))
-            });
-
-        let (banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            fixed_banking_packet_handler,
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        // Quickly take and return the scheduler so that this test can test the behavior while
-        // waiting for new session...
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.take_scheduler(context.clone()).unwrap();
-        scheduler.unpause_after_taken();
-        let bank_tmp = BankWithScheduler::new(bank.clone(), Some(scheduler));
-        assert_matches!(bank_tmp.wait_for_completed_scheduler(), Some((Ok(()), _)));
-
-        // Send fake packet batch to trigger banking_packet_handler
-        assert_eq!(banking_packet_sender.len(), 0);
-        banking_packet_sender
-            .send(BankingPacketBatch::default())
-            .unwrap();
-
-        // Confirm the banking packet channel is cleared, even before taking scheduler
-        sleepless_testing::at(TestCheckPoint::AfterNewBufferedTask);
-        assert_eq!(banking_packet_sender.len(), 0);
-
-        assert_eq!(bank.transaction_count(), 0);
-        let scheduler = pool.take_scheduler(context).unwrap();
-        scheduler.unpause_after_taken();
-        let bank = BankWithScheduler::new(bank, Some(scheduler));
-        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
-        assert_eq!(bank.transaction_count(), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "register_banking_stage() isn't called yet")]
-    fn test_block_production_scheduler_take_without_registering() {
-        agave_logger::setup();
-
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-        let bank = Arc::new(Bank::default_for_tests());
-        let context = &SchedulingContext::for_production(bank);
-        let scheduler = pool.do_take_scheduler(context.clone());
-        Box::new(scheduler.into_inner().1).return_to_pool();
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot take: Taken(0)")]
-    fn test_block_production_scheduler_double_take_without_returning() {
-        agave_logger::setup();
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::new_for_production(None, None, None, None, None);
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler1 = pool.do_take_scheduler(context.clone());
-        let scheduler2 = pool.do_take_scheduler(context);
-
-        Box::new(scheduler1.into_inner().1).return_to_pool();
-        Box::new(scheduler2.into_inner().1).return_to_pool();
-    }
-
-    #[test]
-    fn test_block_production_scheduler_drop_overgrown_on_returning() {
-        agave_logger::setup();
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::ReturningSchedulerTrashed,
-            &CheckPoint::TrashedSchedulerCleaned(1),
-            &TestCheckPoint::AfterTrashedSchedulerCleaned,
-        ]);
-
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        const REDUCED_MAX_USAGE_QUEUE_COUNT: usize = 0;
-        let pool = DefaultSchedulerPool::do_new(
-            SupportedSchedulingMode::with_production(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            SHORTENED_POOL_CLEANER_INTERVAL,
-            DEFAULT_MAX_POOLING_DURATION,
-            REDUCED_MAX_USAGE_QUEUE_COUNT,
-            DEFAULT_TIMEOUT_DURATION,
-        );
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        let context = SchedulingContext::for_production(bank);
-        let scheduler = pool.do_take_scheduler(context.clone());
-        scheduler.unpause_after_taken();
-        let trashed_old_scheduler_id = scheduler.id();
-
-        // Make scheduler overgrown and trash it by returning
-        scheduler
-            .inner
-            .usage_queue_loader
-            .load(Pubkey::new_unique());
-        Box::new(scheduler.into_inner().1).return_to_pool();
-
-        // Re-take a brand-new one
-        let scheduler = pool.do_take_scheduler(context);
-        scheduler.unpause_after_taken();
-        let respawned_new_scheduler_id = scheduler.id();
-        Box::new(scheduler.into_inner().1).return_to_pool();
-
-        // id should be different
-        assert_ne!(trashed_old_scheduler_id, respawned_new_scheduler_id);
-
-        // Ensure the actual async trashing by solScCleaner
-        sleepless_testing::at(&TestCheckPoint::AfterTrashedSchedulerCleaned);
-    }
-
-    #[test]
-    fn test_block_production_scheduler_drop_overgrown_on_idling() {
-        #[derive(Debug)]
-        struct InactiveBankingMinitor;
-
-        impl BankingStageMonitor for InactiveBankingMinitor {
-            fn status(&mut self) -> BankingStageStatus {
-                BankingStageStatus::Inactive
-            }
-        }
-
-        agave_logger::setup();
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::IdlingSchedulerTrashed,
-            &CheckPoint::TrashedSchedulerCleaned(1),
-            &TestCheckPoint::AfterTrashedSchedulerCleaned,
-        ]);
-
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::do_new(
-            SupportedSchedulingMode::with_production(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            SHORTENED_POOL_CLEANER_INTERVAL,
-            DEFAULT_MAX_POOLING_DURATION,
-            DEFAULT_MAX_USAGE_QUEUE_COUNT,
-            DEFAULT_TIMEOUT_DURATION,
-        );
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(InactiveBankingMinitor),
-        );
-
-        // Quickly take and return scheduler just to remember id
-        let context = SchedulingContext::for_production(bank);
-        let scheduler = pool.do_take_scheduler(context.clone());
-        let trashed_old_scheduler_id = scheduler.id();
-        scheduler.unpause_after_taken();
-        Box::new(scheduler.into_inner().1).return_to_pool();
-
-        pool.set_next_task_id_for_block_production(BANKING_STAGE_MAX_TASK_ID + 1);
-
-        // Re-take a brand-new one only after solScCleaner did its job...
-        sleepless_testing::at(&TestCheckPoint::AfterTrashedSchedulerCleaned);
-        let scheduler = pool.do_take_scheduler(context);
-        scheduler.unpause_after_taken();
-        let respawned_new_scheduler_id = scheduler.id();
-        Box::new(scheduler.into_inner().1).return_to_pool();
-
-        // id should be different
-        assert_ne!(trashed_old_scheduler_id, respawned_new_scheduler_id);
-    }
-
-    #[test]
-    fn test_block_production_scheduler_return_block_verification_scheduler_while_pooled() {
-        agave_logger::setup();
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::new(
-            // Both block verification and production scheduler are needed for this test.
-            SupportedSchedulingMode::Both,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            Box::new(DummyBankingMinitor),
-        );
-
-        // Make sure the assertion in BlockProductionSchedulerInner::can_put() doesn't cause false
-        // positives...
-        let context = SchedulingContext::for_verification(bank.clone());
-        let scheduler = pool.take_scheduler(context).unwrap();
-        let bank_tmp = BankWithScheduler::new(bank, Some(scheduler));
-        assert_matches!(bank_tmp.wait_for_completed_scheduler(), Some((Ok(()), _)));
-    }
-
-    #[test]
-    fn test_block_production_scheduler_discard_on_reset() {
-        #[derive(Debug)]
-        struct SimpleBankingMinitor;
-        static START_DISCARD: Mutex<bool> = Mutex::new(false);
-
-        impl BankingStageMonitor for SimpleBankingMinitor {
-            fn status(&mut self) -> BankingStageStatus {
-                if *START_DISCARD.lock().unwrap() {
-                    BankingStageStatus::Inactive
-                } else {
-                    BankingStageStatus::Active
-                }
-            }
-        }
-
-        agave_logger::setup();
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-
-        const DISCARDED_TASK_COUNT: OrderedTaskId = 3;
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::NewBufferedOrDroppedTask(DISCARDED_TASK_COUNT - 1),
-            &TestCheckPoint::BeforeDiscardRequested,
-            &CheckPoint::DiscardRequested,
-            &CheckPoint::Discarded(DISCARDED_TASK_COUNT.try_into().unwrap()),
-            &TestCheckPoint::AfterDiscarded,
-        ]);
-
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::do_new(
-            SupportedSchedulingMode::with_production(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            SHORTENED_POOL_CLEANER_INTERVAL,
-            DEFAULT_MAX_POOLING_DURATION,
-            DEFAULT_MAX_USAGE_QUEUE_COUNT,
-            DEFAULT_TIMEOUT_DURATION,
-        );
-
-        let fixed_banking_packet_handler =
-            Box::new(move |helper: &BankingStageHelper, _banking_packet| {
-                for task_id in 0..DISCARDED_TASK_COUNT {
-                    let tx = RuntimeTransaction::from_transaction_for_tests(
-                        system_transaction::transfer(
-                            &Keypair::new(),
-                            &solana_pubkey::new_rand(),
-                            2,
-                            genesis_config.hash(),
-                        ),
-                    );
-                    helper.send_new_task(helper.create_new_unconstrained_task(tx, task_id))
-                }
-            });
-
-        let (banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        banking_packet_sender
-            .send(BankingPacketBatch::default())
-            .unwrap();
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            fixed_banking_packet_handler,
-            transaction_recorder,
-            Box::new(SimpleBankingMinitor),
-        );
-
-        sleepless_testing::at(TestCheckPoint::BeforeDiscardRequested);
-        // By now, there should be a buffered transaction. Let's discard it.
-        *START_DISCARD.lock().unwrap() = true;
-
-        sleepless_testing::at(TestCheckPoint::AfterDiscarded);
-    }
-
-    #[derive(Debug)]
-    struct DummyDisabledBankingMinitor(bool);
-
-    impl BankingStageMonitor for DummyDisabledBankingMinitor {
-        fn status(&mut self) -> BankingStageStatus {
-            if self.0 {
-                BankingStageStatus::Active
-            } else {
-                BankingStageStatus::Disabled
-            }
-        }
-
-        fn toggle_banking_packet_receiver(&mut self, enable: bool) {
-            self.0 = enable;
-        }
-    }
-
-    #[test]
-    fn test_block_production_scheduler_disable_while_taken() {
-        agave_logger::setup();
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::TrashedSchedulerCleaned(1),
-            &TestCheckPoint::AfterTrashedSchedulerCleaned,
-        ]);
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::do_new(
-            SupportedSchedulingMode::with_production(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            SHORTENED_POOL_CLEANER_INTERVAL,
-            DEFAULT_MAX_POOLING_DURATION,
-            DEFAULT_MAX_USAGE_QUEUE_COUNT,
-            DEFAULT_TIMEOUT_DURATION,
-        );
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        let monitor = Box::new(DummyDisabledBankingMinitor(false));
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            monitor,
-        );
-
-        let context = SchedulingContext::for_production(bank.clone());
-        let scheduler = pool.do_take_scheduler(context.clone());
-        scheduler.unpause_after_taken();
-
-        assert!(pool.toggle_block_production_mode(false));
-
-        Box::new(scheduler.into_inner().1).return_to_pool();
-        sleepless_testing::at(&TestCheckPoint::AfterTrashedSchedulerCleaned);
-    }
-
-    #[test]
-    fn test_block_production_scheduler_disable_while_pooled() {
-        agave_logger::setup();
-
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::TrashedSchedulerCleaned(1),
-            &TestCheckPoint::AfterTrashedSchedulerCleaned,
-        ]);
-
-        let GenesisConfigInfo { genesis_config, .. } =
-            create_genesis_config_for_block_production(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-
-        let pool = DefaultSchedulerPool::do_new(
-            SupportedSchedulingMode::with_production(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            SHORTENED_POOL_CLEANER_INTERVAL,
-            DEFAULT_MAX_POOLING_DURATION,
-            DEFAULT_MAX_USAGE_QUEUE_COUNT,
-            DEFAULT_TIMEOUT_DURATION,
-        );
-
-        let (record_sender, mut record_receiver) = record_channels(true);
-        let transaction_recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
-
-        let (_banking_packet_sender, banking_packet_receiver) = crossbeam_channel::unbounded();
-        let monitor = Box::new(DummyDisabledBankingMinitor(false));
-        pool.register_banking_stage(
-            None,
-            banking_packet_receiver,
-            Box::new(|_, _| unreachable!()),
-            transaction_recorder,
-            monitor,
-        );
-
-        assert!(pool.toggle_block_production_mode(false));
-
-        sleepless_testing::at(&TestCheckPoint::AfterTrashedSchedulerCleaned);
     }
 }

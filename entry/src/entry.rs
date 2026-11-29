@@ -4,86 +4,28 @@
 //! represents an approximate amount of time since the last Entry was created.
 use {
     crate::poh::Poh,
+    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
     crossbeam_channel::{Receiver, Sender},
-    dlopen2::symbor::{Container, SymBorApi, Symbol},
     log::*,
-    rayon::{prelude::*, ThreadPool},
-    serde::{Deserialize, Serialize},
+    rayon::{ThreadPool, prelude::*},
+    smallvec::SmallVec,
+    solana_address::Address,
+    solana_cost_model::shred_limit::DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     solana_hash::Hash,
     solana_merkle_tree::MerkleTree,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
-    solana_transaction::{
-        versioned::VersionedTransaction, Transaction, TransactionVerificationMode,
-    },
-    solana_transaction_error::TransactionResult as Result,
-    std::{
-        ffi::OsStr,
-        iter::repeat_with,
-        sync::{Arc, Once, OnceLock},
-        time::Instant,
-    },
-    wincode::{
-        containers::{Pod, Vec as WincodeVec},
-        len::BincodeLen,
-        SchemaRead, SchemaWrite,
-    },
+    solana_signature::Signature,
+    solana_transaction::{Transaction, versioned::VersionedTransaction},
+    solana_transaction_error::{TransactionError, TransactionResult as Result},
+    std::{fmt::Formatter, iter::repeat_with, time::Instant},
+    wincode::{SchemaRead, SchemaWrite, containers::Vec as WincodeVec, len::BincodeLen},
 };
 
 pub type EntrySender = Sender<Vec<Entry>>;
 pub type EntryReceiver = Receiver<Vec<Entry>>;
 
-static API: OnceLock<Container<Api>> = OnceLock::new();
-
-pub fn init_poh() {
-    init(OsStr::new("libpoh-simd.so"));
-}
-
-fn init(name: &OsStr) {
-    static INIT_HOOK: Once = Once::new();
-
-    info!("Loading {name:?}");
-    INIT_HOOK.call_once(|| {
-        let path;
-        let lib_name = if let Some(perf_libs_path) = solana_perf::perf_libs::locate_perf_libs() {
-            solana_perf::perf_libs::append_to_ld_library_path(
-                perf_libs_path.to_str().unwrap_or("").to_string(),
-            );
-            path = perf_libs_path.join(name);
-            path.as_os_str()
-        } else {
-            name
-        };
-
-        match unsafe { Container::load(lib_name) } {
-            Ok(api) => _ = API.set(api),
-            Err(err) => error!("Unable to load {lib_name:?}: {err}"),
-        }
-    })
-}
-
-pub fn api() -> Option<&'static Container<Api<'static>>> {
-    {
-        static INIT_HOOK: Once = Once::new();
-        INIT_HOOK.call_once(|| {
-            if std::env::var("TEST_PERF_LIBS").is_ok() {
-                init_poh()
-            }
-        });
-    }
-
-    API.get()
-}
-
-#[derive(SymBorApi)]
-pub struct Api<'a> {
-    pub poh_verify_many_simd_avx512skx:
-        Symbol<'a, unsafe extern "C" fn(hashes: *mut u8, num_hashes: *const u64)>,
-    pub poh_verify_many_simd_avx2:
-        Symbol<'a, unsafe extern "C" fn(hashes: *mut u8, num_hashes: *const u64)>,
-}
-
-const MAX_DATA_SHREDS_PER_SLOT: usize = 32_768;
-pub const MAX_DATA_SHREDS_SIZE: usize = MAX_DATA_SHREDS_PER_SLOT * solana_packet::PACKET_DATA_SIZE;
+pub const MAX_DATA_SHREDS_SIZE: usize =
+    DEFAULT_MAX_DATA_SHREDS_PER_SLOT as usize * solana_packet::PACKET_DATA_SIZE;
 pub type MaxDataShredsLen = BincodeLen<MAX_DATA_SHREDS_SIZE>;
 
 /// Each Entry contains three pieces of data. The `num_hashes` field is the number
@@ -100,33 +42,160 @@ pub type MaxDataShredsLen = BincodeLen<MAX_DATA_SHREDS_SIZE>;
 /// hash was computed by the world's fastest processor at that time. The hash chain is both
 /// a Verifiable Delay Function (VDF) and a Proof of Work (not to be confused with Proof of
 /// Work consensus!)
-///
-/// The solana core protocol currently requires an `Entry` to contain `transactions` that are
-/// executable in parallel. Implemented in:
-///
-/// * For TPU: `solana_core::banking_stage::BankingStage::process_and_record_transactions()`
-/// * For TVU: `solana_core::replay_stage::ReplayStage::replay_blockstore_into_bank()`
-///
-/// Until SIMD83 is activated:
-/// All transactions in the `transactions` field have to follow the read/write locking restrictions
-/// with regard to the accounts they reference. A single account can be either written by a single
-/// transaction, or read by one or more transactions, but not both.
-/// This enforcement is done via a call to `solana_runtime::accounts::Accounts::lock_accounts()`
-/// with the `txs` argument holding all the `transactions` in the `Entry`.
-#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq, Clone, SchemaWrite, SchemaRead)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, SchemaWrite, SchemaRead)]
 pub struct Entry {
     /// The number of hashes since the previous Entry ID.
     pub num_hashes: u64,
 
     /// The SHA-256 hash `num_hashes` after the previous Entry ID.
-    #[wincode(with = "Pod<Hash>")]
     pub hash: Hash,
 
-    /// An unordered list of transactions that were observed before the Entry ID was
+    /// An ordered list of transactions that were observed before the Entry ID was
     /// generated. They may have been observed before a previous Entry ID but were
     /// pushed back into this list to ensure deterministic interpretation of the ledger.
-    #[wincode(with = "WincodeVec<crate::wincode::VersionedTransaction, MaxDataShredsLen>")]
+    #[wincode(with = "WincodeVec<VersionedTransaction, MaxDataShredsLen>")]
     pub transactions: Vec<VersionedTransaction>,
+}
+
+pub struct EntryView<D: AsRef<[u8]>> {
+    /// The number of hashes since the previous Entry ID.
+    pub num_hashes: u64,
+
+    /// The SHA-256 hash `num_hashes` after the previous Entry ID.
+    pub hash: Hash,
+
+    /// An ordered list of transactions that were observed before the Entry ID was
+    /// generated. They may have been observed before a previous Entry ID but were
+    /// pushed back into this list to ensure deterministic interpretation of the ledger.
+    pub transactions: Vec<UnsanitizedTransactionView<D>>,
+}
+
+// for tests only, as this is an expensive operation and not needed in production.
+#[cfg(feature = "dev-context-only-utils")]
+impl<D> PartialEq for EntryView<D>
+where
+    D: PartialEq + AsRef<[u8]>,
+{
+    fn eq(&self, other: &Self) -> bool {
+        let same_num_hashes = self.num_hashes == other.num_hashes;
+        let same_hash = self.hash == other.hash;
+        let same_transactions = || {
+            let same_len = self.transactions.len() == other.transactions.len();
+
+            if !same_len {
+                return false;
+            }
+
+            self.transactions
+                .iter()
+                .zip(other.transactions.iter())
+                .all(|(tx1, tx2)| tx1.data() == tx2.data())
+        };
+
+        same_num_hashes && same_hash && same_transactions()
+    }
+}
+
+impl<D> std::fmt::Debug for EntryView<D>
+where
+    D: AsRef<[u8]>,
+{
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EntryView")
+            .field("num_hashes", &self.num_hashes)
+            .field("hash", &self.hash)
+            .field("transactions", &self.transactions)
+            .finish()
+    }
+}
+
+impl<D: AsRef<[u8]>> EntryView<D> {
+    pub fn is_tick(&self) -> bool {
+        self.transactions.is_empty()
+    }
+}
+
+/// Serializes `entries` and re-parses them through [`crate::block_component_parser::parse`] to
+/// get byte-backed [`EntryView`]s, reusing the same parsing path production uses rather than
+/// hand-constructing transaction views.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn entry_views_for_tests(entries: Vec<Entry>) -> Vec<EntryView<bytes::Bytes>> {
+    let component = crate::block_component::BlockComponent::new_entry_batch(entries).unwrap();
+    let bytes = wincode::serialize(&component).unwrap();
+    let crate::block_component::ParsedBlockComponent::EntryBatch(views) =
+        crate::block_component_parser::parse(bytes).unwrap()
+    else {
+        panic!("expected EntryBatch");
+    };
+    views
+}
+
+// The data needed to verify an Entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryVerificationData {
+    pub num_hashes: u64,
+    pub hash: Hash,
+    pub num_transactions: usize,
+    pub signatures: Vec<Signature>,
+}
+
+impl From<&Entry> for EntryVerificationData {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            num_hashes: entry.num_hashes,
+            hash: entry.hash,
+            num_transactions: entry.transactions.len(),
+            signatures: entry
+                .transactions
+                .iter()
+                .flat_map(|tx| tx.signatures.iter().copied())
+                .collect(),
+        }
+    }
+}
+
+impl<D: AsRef<[u8]>> From<&EntryView<D>> for EntryVerificationData {
+    fn from(entry: &EntryView<D>) -> Self {
+        Self {
+            num_hashes: entry.num_hashes,
+            hash: entry.hash,
+            num_transactions: entry.transactions.len(),
+            signatures: entry
+                .transactions
+                .iter()
+                .flat_map(|tx| tx.signatures().iter().copied())
+                .collect(),
+        }
+    }
+}
+
+impl EntryVerificationData {
+    pub fn verify(&self, start_hash: &Hash) -> bool {
+        let ref_hash = next_hash_with_signatures(
+            start_hash,
+            self.num_hashes,
+            self.num_transactions,
+            &self.signatures,
+        );
+        if self.hash != ref_hash {
+            warn!(
+                "next_hash is invalid expected: {:?} actual: {:?}",
+                self.hash, ref_hash
+            );
+            return false;
+        }
+        true
+    }
+}
+
+pub fn entries_to_verification_data(entries: &[Entry]) -> Vec<EntryVerificationData> {
+    entries.iter().map(Into::into).collect()
+}
+
+pub fn entry_views_to_verification_data<D: AsRef<[u8]>>(
+    entries: &[EntryView<D>],
+) -> Vec<EntryVerificationData> {
+    entries.iter().map(Into::into).collect()
 }
 
 pub struct EntrySummary {
@@ -145,10 +214,130 @@ impl From<&Entry> for EntrySummary {
     }
 }
 
+impl<D: AsRef<[u8]>> From<&EntryView<D>> for EntrySummary {
+    fn from(entry: &EntryView<D>) -> Self {
+        Self {
+            num_hashes: entry.num_hashes,
+            hash: entry.hash,
+            num_transactions: entry.transactions.len() as u64,
+        }
+    }
+}
+
 /// Typed entry to distinguish between transaction and tick entries
 pub enum EntryType<Tx: TransactionWithMeta> {
     Transactions(Vec<Tx>),
     Tick(Hash),
+}
+
+#[derive(Debug)]
+struct TxVerificationData<D: AsRef<[u8]>> {
+    is_simple_vote: bool,
+    signatures: SmallVec<[Signature; 2]>,
+    signer_pubkeys: SmallVec<[Address; 2]>,
+    message_hash: Hash,
+    transaction_view: UnsanitizedTransactionView<D>,
+}
+
+pub struct UnverifiedSignatures<D: AsRef<[u8]>> {
+    signatures: Vec<TxVerificationData<D>>,
+}
+
+impl<D> UnverifiedSignatures<D>
+where
+    D: AsRef<[u8]> + Send + Sync,
+{
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            signatures: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Verifies all collected signatures in parallel on the current rayon
+    /// thread pool, checking each signature individually.
+    pub fn verify(&self) -> Result<()> {
+        let all_valid = self
+            .signatures
+            .par_iter()
+            .flat_map_iter(|tx| {
+                let message = tx.transaction_view.message_data();
+                tx.signatures
+                    .iter()
+                    .zip(tx.signer_pubkeys.iter())
+                    .map(move |(signature, pubkey)| (signature, pubkey, message))
+            })
+            .all(|(signature, pubkey, message)| signature.verify(pubkey.as_ref(), message));
+
+        if all_valid {
+            Ok(())
+        } else {
+            Err(TransactionError::SignatureFailure)
+        }
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    /// Per-signature verification baseline, kept only for benchmarking against
+    /// [`Self::verify`].
+    pub fn verify_single_loop_for_benches(&self) -> Result<()> {
+        self.signatures.par_iter().try_for_each(|tx_signatures| {
+            if tx_signatures
+                .signatures
+                .iter()
+                .zip(tx_signatures.signer_pubkeys.iter())
+                .all(|(signature, pubkey)| {
+                    signature.verify(
+                        pubkey.as_ref(),
+                        tx_signatures.transaction_view.message_data(),
+                    )
+                })
+            {
+                Ok(())
+            } else {
+                Err(TransactionError::SignatureFailure)
+            }
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.signatures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.signatures.is_empty()
+    }
+
+    pub fn verify_signatures(&self, index: usize) -> bool {
+        let tx_data = &self.signatures[index];
+        let message = tx_data.transaction_view.message_data();
+        tx_data
+            .signatures
+            .iter()
+            .zip(&tx_data.signer_pubkeys)
+            .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+    }
+
+    pub fn vote_transaction_message_hash(&self, index: usize) -> Option<Hash> {
+        let tx_data = &self.signatures[index];
+        (tx_data.is_simple_vote && !tx_data.signatures.is_empty()).then_some(tx_data.message_hash)
+    }
+
+    pub fn vote_transaction_message_hashes(&self) -> Vec<Hash> {
+        self.signatures
+            .iter()
+            .filter(|tx_signatures| tx_signatures.is_simple_vote)
+            .filter_map(|tx_signatures| {
+                tx_signatures
+                    .signatures
+                    .first()
+                    .map(|_| tx_signatures.message_hash)
+            })
+            .collect()
+    }
+}
+
+pub struct ValidatedHashedTransactions<Tx: TransactionWithMeta, D: AsRef<[u8]>> {
+    pub entries: Vec<EntryType<Tx>>,
+    pub unverified_signatures: UnverifiedSignatures<D>,
 }
 
 impl Entry {
@@ -193,19 +382,20 @@ impl Entry {
     /// Verifies self.hash is the result of hashing a `start_hash` `self.num_hashes` times.
     /// If the transaction is not a Tick, then hash that as well.
     pub fn verify(&self, start_hash: &Hash) -> bool {
-        let ref_hash = next_hash(start_hash, self.num_hashes, &self.transactions);
-        if self.hash != ref_hash {
-            warn!(
-                "next_hash is invalid expected: {:?} actual: {:?}",
-                self.hash, ref_hash
-            );
-            return false;
-        }
-        true
+        EntryVerificationData::from(self).verify(start_hash)
     }
 
     pub fn is_tick(&self) -> bool {
         self.transactions.is_empty()
+    }
+}
+
+pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
+    let merkle_tree = MerkleTree::new(signatures);
+    if let Some(root_hash) = merkle_tree.get_root() {
+        *root_hash
+    } else {
+        Hash::default()
     }
 }
 
@@ -215,53 +405,46 @@ pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
         .iter()
         .flat_map(|tx| tx.signatures.iter())
         .collect();
-    let merkle_tree = MerkleTree::new(&signatures);
-    if let Some(root_hash) = merkle_tree.get_root() {
-        *root_hash
-    } else {
-        Hash::default()
-    }
+    hash_signatures(&signatures)
 }
 
-/// Creates the hash `num_hashes` after `start_hash`. If the transaction contains
-/// a signature, the final hash will be a hash of both the previous ID and
-/// the signature.  If num_hashes is zero and there's no transaction data,
-///  start_hash is returned.
-pub fn next_hash(
+fn next_hash_with_signatures(
     start_hash: &Hash,
     num_hashes: u64,
-    transactions: &[VersionedTransaction],
+    num_transactions: usize,
+    signatures: &[Signature],
 ) -> Hash {
-    if num_hashes == 0 && transactions.is_empty() {
+    if num_hashes == 0 && num_transactions == 0 {
         return *start_hash;
     }
 
     let mut poh = Poh::new(*start_hash, None);
     poh.hash(num_hashes.saturating_sub(1));
-    if transactions.is_empty() {
+    if num_transactions == 0 {
         poh.tick().unwrap().hash
     } else {
-        poh.record(hash_transactions(transactions)).unwrap().hash
+        poh.record(hash_signatures(signatures)).unwrap().hash
     }
+}
+
+/// Creates the hash `num_hashes` after `start_hash`. If the transaction contains a signature, the
+/// final hash will be a hash of both the previous ID and the signature.  If num_hashes is zero and
+/// there's no transaction data, start_hash is returned.
+pub fn next_hash(
+    start_hash: &Hash,
+    num_hashes: u64,
+    transactions: &[VersionedTransaction],
+) -> Hash {
+    let signatures: Vec<_> = transactions
+        .iter()
+        .flat_map(|tx| tx.signatures.iter().copied())
+        .collect();
+    next_hash_with_signatures(start_hash, num_hashes, transactions.len(), &signatures)
 }
 
 pub struct EntryVerificationState {
     verification_status: bool,
     poh_duration_us: u64,
-}
-
-pub struct EntrySigVerificationState<Tx: TransactionWithMeta> {
-    verification_status: bool,
-    entries: Option<Vec<EntryType<Tx>>>,
-}
-
-impl<Tx: TransactionWithMeta> EntrySigVerificationState<Tx> {
-    pub fn entries(&mut self) -> Option<Vec<EntryType<Tx>>> {
-        self.entries.take()
-    }
-    pub fn status(&self) -> bool {
-        self.verification_status
-    }
 }
 
 impl EntryVerificationState {
@@ -274,249 +457,176 @@ impl EntryVerificationState {
     }
 }
 
-pub fn verify_transactions<Tx: TransactionWithMeta + Send + Sync>(
-    entries: Vec<Entry>,
+fn validate_and_hash_entry_transactions<Tx: TransactionWithMeta, F, D>(
+    entry: EntryView<D>,
+    verify: &F,
+    unverified_signatures: &mut UnverifiedSignatures<D>,
+) -> Result<EntryType<Tx>>
+where
+    F: Fn(UnsanitizedTransactionView<D>) -> Result<Tx>,
+    D: AsRef<[u8]> + Clone,
+{
+    if entry.transactions.is_empty() {
+        return Ok(EntryType::Tick(entry.hash));
+    }
+
+    let verified_transactions = entry
+        .transactions
+        .into_iter()
+        .map(|transaction_view| {
+            let num_signers: usize = transaction_view.num_required_signatures().into();
+            let static_account_keys = transaction_view.static_account_keys();
+            if static_account_keys.len() < num_signers {
+                return Err(TransactionError::SanitizeFailure);
+            }
+            let signatures = transaction_view.signatures().iter().copied().collect();
+            let signer_pubkeys = static_account_keys[..num_signers].iter().copied().collect();
+            let verified_transaction = verify(transaction_view.clone())?;
+            let message_hash = *verified_transaction.message_hash();
+            unverified_signatures.signatures.push(TxVerificationData {
+                is_simple_vote: verified_transaction.is_simple_vote_transaction(),
+                signatures,
+                message_hash,
+                transaction_view,
+                signer_pubkeys,
+            });
+
+            Ok(verified_transaction)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(EntryType::Transactions(verified_transactions))
+}
+
+/// Validates and hashes the transactions included in the given entries.
+///
+/// The function does NOT verify transaction signatures. The caller is expected to call
+/// `UnverifiedSignatures::verify()` on the returned `unverified_signatures`.
+pub fn validate_and_hash_transactions<Tx, F, D>(
+    entries: Vec<EntryView<D>>,
+    num_txs: usize,
     thread_pool: &ThreadPool,
-    verify: Arc<dyn Fn(VersionedTransaction) -> Result<Tx> + Send + Sync>,
-) -> Result<Vec<EntryType<Tx>>> {
-    thread_pool.install(|| {
+    verify: F,
+) -> Result<ValidatedHashedTransactions<Tx, D>>
+where
+    Tx: TransactionWithMeta + Send + Sync,
+    F: Fn(UnsanitizedTransactionView<D>) -> Result<Tx> + Send + Sync,
+    D: AsRef<[u8]> + Clone + Send + Sync,
+{
+    const PARALLEL_VERIFY_THRESHOLD: usize = 200;
+    if num_txs < PARALLEL_VERIFY_THRESHOLD {
+        let mut unverified_signatures = UnverifiedSignatures::with_capacity(num_txs);
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                validate_and_hash_entry_transactions(entry, &verify, &mut unverified_signatures)
+            })
+            .collect::<Result<_>>()?;
+        return Ok(ValidatedHashedTransactions {
+            entries,
+            unverified_signatures,
+        });
+    }
+
+    let verified = thread_pool.install(|| {
         entries
             .into_par_iter()
             .map(|entry| {
-                if entry.transactions.is_empty() {
-                    Ok(EntryType::Tick(entry.hash))
-                } else {
-                    Ok(EntryType::Transactions(
-                        entry
-                            .transactions
-                            .into_par_iter()
-                            .map(verify.as_ref())
-                            .collect::<Result<Vec<_>>>()?,
-                    ))
-                }
+                let mut unverified_signatures =
+                    UnverifiedSignatures::with_capacity(entry.transactions.len());
+                let verified_entry = validate_and_hash_entry_transactions(
+                    entry,
+                    &verify,
+                    &mut unverified_signatures,
+                )?;
+                Ok((verified_entry, unverified_signatures))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    let mut entries = Vec::with_capacity(verified.len());
+    let mut unverified_signatures = UnverifiedSignatures::with_capacity(num_txs);
+    for (entry, mut tx_unverified_signatures) in verified {
+        entries.push(entry);
+        unverified_signatures
+            .signatures
+            .append(&mut tx_unverified_signatures.signatures);
+    }
+    Ok(ValidatedHashedTransactions {
+        entries,
+        unverified_signatures,
     })
 }
 
-pub fn start_verify_transactions<Tx: TransactionWithMeta + Send + Sync + 'static>(
-    entries: Vec<Entry>,
-    skip_verification: bool,
+pub fn verify_entries_cpu_in_pool(
+    entries: &[EntryVerificationData],
+    start_hash: &Hash,
     thread_pool: &ThreadPool,
-    verify: Arc<
-        dyn Fn(VersionedTransaction, TransactionVerificationMode) -> Result<Tx> + Send + Sync,
-    >,
-) -> Result<EntrySigVerificationState<Tx>> {
-    start_verify_transactions_cpu(entries, skip_verification, thread_pool, verify)
+) -> EntryVerificationState {
+    thread_pool.install(|| verify_entries_cpu(entries, start_hash))
 }
 
-fn start_verify_transactions_cpu<Tx: TransactionWithMeta + Send + Sync + 'static>(
-    entries: Vec<Entry>,
-    skip_verification: bool,
-    thread_pool: &ThreadPool,
-    verify: Arc<
-        dyn Fn(VersionedTransaction, TransactionVerificationMode) -> Result<Tx> + Send + Sync,
-    >,
-) -> Result<EntrySigVerificationState<Tx>> {
-    let verify_func = {
-        let mode = if skip_verification {
-            TransactionVerificationMode::HashOnly
-        } else {
-            TransactionVerificationMode::FullVerification
-        };
-
-        move |versioned_tx| verify(versioned_tx, mode)
-    };
-
-    let entries = verify_transactions(entries, thread_pool, Arc::new(verify_func))?;
-
-    Ok(EntrySigVerificationState {
-        verification_status: true,
-        entries: Some(entries),
-    })
+fn verify_entries_cpu_generic(
+    entries: &[EntryVerificationData],
+    start_hash: &Hash,
+) -> EntryVerificationState {
+    let now = Instant::now();
+    let genesis = [EntryVerificationData {
+        num_hashes: 0,
+        hash: *start_hash,
+        num_transactions: 0,
+        signatures: Vec::new(),
+    }];
+    let entry_pairs = genesis.par_iter().chain(entries).zip(entries);
+    let res = entry_pairs.all(|(x0, x1)| {
+        let r = x1.verify(&x0.hash);
+        if !r {
+            warn!(
+                "entry invalid!: x0: {:?}, x1: {:?} num txs: {}",
+                x0.hash, x1.hash, x1.num_transactions
+            );
+        }
+        r
+    });
+    let poh_duration_us = now.elapsed().as_micros() as u64;
+    EntryVerificationState {
+        verification_status: res,
+        poh_duration_us,
+    }
 }
 
-fn compare_hashes(computed_hash: Hash, ref_entry: &Entry) -> bool {
-    let actual = if !ref_entry.transactions.is_empty() {
-        let tx_hash = hash_transactions(&ref_entry.transactions);
-        let mut poh = Poh::new(computed_hash, None);
-        poh.record(tx_hash).unwrap().hash
-    } else if ref_entry.num_hashes > 0 {
-        let mut poh = Poh::new(computed_hash, None);
-        poh.tick().unwrap().hash
-    } else {
-        computed_hash
-    };
-    actual == ref_entry.hash
+pub fn verify_entries_cpu(
+    entries: &[EntryVerificationData],
+    start_hash: &Hash,
+) -> EntryVerificationState {
+    verify_entries_cpu_generic(entries, start_hash)
 }
 
 // an EntrySlice is a slice of Entries
 pub trait EntrySlice {
     /// Verifies the hashes and counts of a slice of transactions are all consistent.
-    fn verify_cpu(&self, start_hash: &Hash, thread_pool: &ThreadPool) -> EntryVerificationState;
-    fn verify_cpu_generic(
-        &self,
-        start_hash: &Hash,
-        thread_pool: &ThreadPool,
-    ) -> EntryVerificationState;
-    fn verify_cpu_x86_simd(
-        &self,
-        start_hash: &Hash,
-        simd_len: usize,
-        thread_pool: &ThreadPool,
-    ) -> EntryVerificationState;
+    fn verify_cpu(&self, start_hash: &Hash) -> EntryVerificationState;
+    fn verify_cpu_generic(&self, start_hash: &Hash) -> EntryVerificationState;
     fn verify(&self, start_hash: &Hash, thread_pool: &ThreadPool) -> EntryVerificationState;
-    /// Checks that each entry tick has the correct number of hashes. Entry slices do not
-    /// necessarily end in a tick, so `tick_hash_count` is used to carry over the hash count
-    /// for the next entry slice.
-    fn verify_tick_hash_count(&self, tick_hash_count: &mut u64, hashes_per_tick: u64) -> bool;
-    /// Counts tick entries
-    fn tick_count(&self) -> u64;
 }
 
 impl EntrySlice for [Entry] {
     fn verify(&self, start_hash: &Hash, thread_pool: &ThreadPool) -> EntryVerificationState {
-        self.verify_cpu(start_hash, thread_pool)
+        let verification_entries = entries_to_verification_data(self);
+        verify_entries_cpu_in_pool(&verification_entries, start_hash, thread_pool)
     }
 
-    fn verify_cpu_generic(
-        &self,
-        start_hash: &Hash,
-        thread_pool: &ThreadPool,
-    ) -> EntryVerificationState {
-        let now = Instant::now();
-        let genesis = [Entry {
-            num_hashes: 0,
-            hash: *start_hash,
-            transactions: vec![],
-        }];
-        let entry_pairs = genesis.par_iter().chain(self).zip(self);
-        let res = thread_pool.install(|| {
-            entry_pairs.all(|(x0, x1)| {
-                let r = x1.verify(&x0.hash);
-                if !r {
-                    warn!(
-                        "entry invalid!: x0: {:?}, x1: {:?} num txs: {}",
-                        x0.hash,
-                        x1.hash,
-                        x1.transactions.len()
-                    );
-                }
-                r
-            })
-        });
-        let poh_duration_us = now.elapsed().as_micros() as u64;
-        EntryVerificationState {
-            verification_status: res,
-            poh_duration_us,
-        }
+    fn verify_cpu_generic(&self, start_hash: &Hash) -> EntryVerificationState {
+        let verification_entries = entries_to_verification_data(self);
+        verify_entries_cpu_generic(&verification_entries, start_hash)
     }
 
-    fn verify_cpu_x86_simd(
-        &self,
-        start_hash: &Hash,
-        simd_len: usize,
-        thread_pool: &ThreadPool,
-    ) -> EntryVerificationState {
-        use solana_hash::HASH_BYTES;
-        let now = Instant::now();
-        let genesis = [Entry {
-            num_hashes: 0,
-            hash: *start_hash,
-            transactions: vec![],
-        }];
-
-        let aligned_len = self.len().div_ceil(simd_len) * simd_len;
-        let mut hashes_bytes = vec![0u8; HASH_BYTES * aligned_len];
-        genesis
-            .iter()
-            .chain(self)
-            .enumerate()
-            .for_each(|(i, entry)| {
-                if i < self.len() {
-                    let start = i * HASH_BYTES;
-                    let end = start + HASH_BYTES;
-                    hashes_bytes[start..end].copy_from_slice(&entry.hash.to_bytes());
-                }
-            });
-        let mut hashes_chunked: Vec<_> = hashes_bytes.chunks_mut(simd_len * HASH_BYTES).collect();
-
-        let mut num_hashes: Vec<u64> = self
-            .iter()
-            .map(|entry| entry.num_hashes.saturating_sub(1))
-            .collect();
-        num_hashes.resize(aligned_len, 0);
-        let num_hashes: Vec<_> = num_hashes.chunks(simd_len).collect();
-
-        let res = thread_pool.install(|| {
-            hashes_chunked
-                .par_iter_mut()
-                .zip(num_hashes)
-                .enumerate()
-                .all(|(i, (chunk, num_hashes))| {
-                    match simd_len {
-                        8 => unsafe {
-                            (api().unwrap().poh_verify_many_simd_avx2)(
-                                chunk.as_mut_ptr(),
-                                num_hashes.as_ptr(),
-                            );
-                        },
-                        16 => unsafe {
-                            (api().unwrap().poh_verify_many_simd_avx512skx)(
-                                chunk.as_mut_ptr(),
-                                num_hashes.as_ptr(),
-                            );
-                        },
-                        _ => {
-                            panic!("unsupported simd len: {simd_len}");
-                        }
-                    }
-                    let entry_start = i * simd_len;
-                    // The last chunk may produce indexes larger than what we have in the reference entries
-                    // because it is aligned to simd_len.
-                    let entry_end = std::cmp::min(entry_start + simd_len, self.len());
-                    self[entry_start..entry_end]
-                        .iter()
-                        .enumerate()
-                        .all(|(j, ref_entry)| {
-                            let start = j * HASH_BYTES;
-                            let end = start + HASH_BYTES;
-                            let hash = <[u8; HASH_BYTES]>::try_from(&chunk[start..end])
-                                .map(Hash::new_from_array)
-                                .unwrap();
-                            compare_hashes(hash, ref_entry)
-                        })
-                })
-        });
-        let poh_duration_us = now.elapsed().as_micros() as u64;
-        EntryVerificationState {
-            verification_status: res,
-            poh_duration_us,
-        }
+    fn verify_cpu(&self, start_hash: &Hash) -> EntryVerificationState {
+        let verification_entries = entries_to_verification_data(self);
+        verify_entries_cpu(&verification_entries, start_hash)
     }
+}
 
-    fn verify_cpu(&self, start_hash: &Hash, thread_pool: &ThreadPool) -> EntryVerificationState {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let (has_avx2, has_avx512) = (
-            is_x86_feature_detected!("avx2"),
-            is_x86_feature_detected!("avx512f"),
-        );
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let (has_avx2, has_avx512) = (false, false);
-
-        if api().is_some() {
-            if has_avx512 && self.len() >= 128 {
-                self.verify_cpu_x86_simd(start_hash, 16, thread_pool)
-            } else if has_avx2 && self.len() >= 48 {
-                self.verify_cpu_x86_simd(start_hash, 8, thread_pool)
-            } else {
-                self.verify_cpu_generic(start_hash, thread_pool)
-            }
-        } else {
-            self.verify_cpu_generic(start_hash, thread_pool)
-        }
-    }
-
+impl EntrySliceTickCheck for [Entry] {
     fn verify_tick_hash_count(&self, tick_hash_count: &mut u64, hashes_per_tick: u64) -> bool {
         // When hashes_per_tick is 0, hashing is disabled.
         if hashes_per_tick == 0 {
@@ -526,6 +636,49 @@ impl EntrySlice for [Entry] {
         for entry in self {
             *tick_hash_count = tick_hash_count.saturating_add(entry.num_hashes);
             if entry.is_tick() {
+                if entry.num_hashes == 0 {
+                    return false;
+                }
+                if *tick_hash_count != hashes_per_tick {
+                    warn!(
+                        "invalid tick hash count!: entry: {entry:#?}, tick_hash_count: \
+                         {tick_hash_count}, hashes_per_tick: {hashes_per_tick}"
+                    );
+                    return false;
+                }
+                *tick_hash_count = 0;
+            }
+        }
+        *tick_hash_count < hashes_per_tick
+    }
+
+    fn tick_count(&self) -> u64 {
+        self.iter().filter(|e| e.is_tick()).count() as u64
+    }
+}
+pub trait EntrySliceTickCheck {
+    /// Checks that each entry tick has the correct number of hashes. Entry slices do not
+    /// necessarily end in a tick, so `tick_hash_count` is used to carry over the hash count
+    /// for the next entry slice.
+    fn verify_tick_hash_count(&self, tick_hash_count: &mut u64, hashes_per_tick: u64) -> bool;
+
+    /// Counts tick entries
+    fn tick_count(&self) -> u64;
+}
+
+impl<D: AsRef<[u8]>> EntrySliceTickCheck for [EntryView<D>] {
+    fn verify_tick_hash_count(&self, tick_hash_count: &mut u64, hashes_per_tick: u64) -> bool {
+        // When hashes_per_tick is 0, hashing is disabled.
+        if hashes_per_tick == 0 {
+            return true;
+        }
+
+        for entry in self {
+            *tick_hash_count = tick_hash_count.saturating_add(entry.num_hashes);
+            if entry.is_tick() {
+                if entry.num_hashes == 0 {
+                    return false;
+                }
                 if *tick_hash_count != hashes_per_tick {
                     warn!(
                         "invalid tick hash count!: entry: {entry:#?}, tick_hash_count: \
@@ -601,25 +754,60 @@ pub fn thread_pool_for_benches() -> ThreadPool {
 mod tests {
     use {
         super::*,
+        crate::block_component::{BlockComponent, ParsedBlockComponent},
         agave_reserved_account_keys::ReservedAccountKeys,
-        rand::{rng, Rng},
+        agave_transaction_view::transaction_view::SanitizedTransactionView,
+        bytes::Bytes,
+        rand::{Rng, rng},
         rayon::ThreadPoolBuilder,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_measure::measure::Measure,
-        solana_message::SimpleAddressLoader,
+        solana_message::{
+            MessageHeader, VersionedMessage, compiled_instruction::CompiledInstruction, v1,
+        },
         solana_perf::test_tx::test_tx,
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::runtime_transaction::{ReplayTransaction, RuntimeTransaction},
         solana_sha256_hasher::hash,
+        solana_signature::Signature,
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
-        solana_transaction::{
-            sanitized::{MessageHash, SanitizedTransaction},
-            versioned::VersionedTransaction,
-        },
+        solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction},
         solana_transaction_error::TransactionResult as Result,
     };
+
+    fn entry_view_from_entry(entry: Entry) -> EntryView<Bytes> {
+        let component = BlockComponent::new_entry_batch(vec![entry]).unwrap();
+        let bytes = wincode::serialize(&component).unwrap();
+        let ParsedBlockComponent::EntryBatch(mut views) =
+            crate::block_component_parser::parse(bytes).unwrap()
+        else {
+            panic!("expected EntryBatch");
+        };
+        views.pop().unwrap()
+    }
+
+    fn simple_v1_transaction_for_deserialization_tests() -> VersionedTransaction {
+        VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V1(v1::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                config: v1::TransactionConfig::empty(),
+                lifetime_specifier: Hash::new_unique(),
+                account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+                instructions: vec![CompiledInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: vec![],
+                }],
+            }),
+        }
+    }
 
     fn create_random_ticks(num_ticks: u64, max_hashes_per_tick: u64, mut hash: Hash) -> Vec<Entry> {
         repeat_with(|| {
@@ -641,29 +829,17 @@ mod tests {
     }
 
     fn test_verify_transactions<Tx: TransactionWithMeta + Send + Sync + 'static>(
-        entries: Vec<Entry>,
+        entries: Vec<EntryView<Bytes>>,
         skip_verification: bool,
         thread_pool: &ThreadPool,
-        verify: Arc<
-            dyn Fn(VersionedTransaction, TransactionVerificationMode) -> Result<Tx> + Send + Sync,
-        >,
+        verify: impl Fn(UnsanitizedTransactionView<Bytes>) -> Result<Tx> + Send + Sync,
     ) -> bool {
-        let verify_func = {
-            let verify = verify.clone();
-            let verification_mode = if skip_verification {
-                TransactionVerificationMode::HashOnly
-            } else {
-                TransactionVerificationMode::FullVerification
-            };
-            move |versioned_tx: VersionedTransaction| -> Result<Tx> {
-                verify(versioned_tx, verification_mode)
-            }
+        let num_txs = entries.iter().map(|entry| entry.transactions.len()).sum();
+        let txs = validate_and_hash_transactions(entries, num_txs, thread_pool, verify);
+        let Ok(txs) = txs else {
+            return false;
         };
-
-        let cpu_verify_result =
-            verify_transactions(entries.clone(), thread_pool, Arc::new(verify_func));
-
-        cpu_verify_result.is_ok()
+        skip_verification || txs.unverified_signatures.verify().is_ok()
     }
 
     #[test]
@@ -681,29 +857,26 @@ mod tests {
         let e1 = Entry::new(&zero, 0, vec![tx2, tx3]);
         assert!(e1.verify(&zero));
 
-        let es = vec![e0, e1];
+        let es = vec![entry_view_from_entry(e0), entry_view_from_entry(e1)];
         let thread_pool = ThreadPoolBuilder::new().build().unwrap();
 
         // Next, verify entry slice
         let verify_transaction = {
-            move |versioned_tx: VersionedTransaction,
-                  _mode: TransactionVerificationMode|
-                  -> Result<RuntimeTransaction<SanitizedTransaction>> {
-                let sanitized_tx = {
-                    let message_hash = versioned_tx.verify_and_hash_message()?;
-                    RuntimeTransaction::try_create(
-                        versioned_tx,
-                        MessageHash::Precomputed(message_hash),
+            move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
+                let sanitized = unsanitized
+                    .sanitize()
+                    .map_err(|_| TransactionError::SanitizeFailure)?;
+                let statically_loaded =
+                    RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
+                        sanitized,
+                        MessageHash::Compute,
                         None,
-                        SimpleAddressLoader::Disabled,
-                        &ReservedAccountKeys::empty_key_set(),
-                        true,
-                    )
-                }?;
-
-                sanitized_tx.verify()?;
-
-                Ok(sanitized_tx)
+                    )?;
+                ReplayTransaction::try_new(
+                    statically_loaded,
+                    None,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
             }
         };
 
@@ -711,7 +884,51 @@ mod tests {
             es,
             false,
             &thread_pool,
-            Arc::new(verify_transaction)
+            verify_transaction
+        ));
+    }
+
+    #[test]
+    fn test_validate_and_hash_transactions_and_signatures() {
+        let thread_pool = ThreadPoolBuilder::new().build().unwrap();
+        let zero = Hash::default();
+        let keypair = Keypair::new();
+        let tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
+        let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
+
+        let validate_and_hash_transaction =
+            move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
+                let sanitized = unsanitized
+                    .sanitize()
+                    .map_err(|_| TransactionError::SanitizeFailure)?;
+                let statically_loaded =
+                    RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
+                        sanitized,
+                        MessageHash::Compute,
+                        None,
+                    )?;
+                ReplayTransaction::try_new(
+                    statically_loaded,
+                    None,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
+            };
+        let txs =
+            validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
+                .expect("transaction validation and hashing must not verify signatures");
+        assert_eq!(txs.entries.len(), 1);
+        assert!(txs.unverified_signatures.verify().is_ok());
+
+        let mut tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
+        tx.signatures[0] = solana_signature::Signature::default();
+        let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
+        let txs =
+            validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
+                .expect("transaction validation and hashing must not verify signatures");
+        assert_eq!(txs.entries.len(), 1);
+        assert!(matches!(
+            txs.unverified_signatures.verify(),
+            Err(solana_transaction_error::TransactionError::SignatureFailure)
         ));
     }
 
@@ -805,17 +1022,23 @@ mod tests {
         // base case
         assert!(vec![][..].verify(&zero, &thread_pool).status());
         // singleton case 1
-        assert!(vec![Entry::new_tick(0, &zero)][..]
-            .verify(&zero, &thread_pool)
-            .status());
+        assert!(
+            vec![Entry::new_tick(0, &zero)][..]
+                .verify(&zero, &thread_pool)
+                .status()
+        );
         // singleton case 2, bad
-        assert!(!vec![Entry::new_tick(0, &zero)][..]
-            .verify(&one, &thread_pool)
-            .status());
+        assert!(
+            !vec![Entry::new_tick(0, &zero)][..]
+                .verify(&one, &thread_pool)
+                .status()
+        );
         // inductive step
-        assert!(vec![next_entry(&zero, 0, vec![]); 2][..]
-            .verify(&zero, &thread_pool)
-            .status());
+        assert!(
+            vec![next_entry(&zero, 0, vec![]); 2][..]
+                .verify(&zero, &thread_pool)
+                .status()
+        );
 
         let mut bad_ticks = vec![next_entry(&zero, 0, vec![]); 2];
         bad_ticks[1].hash = one;
@@ -834,13 +1057,17 @@ mod tests {
         // base case
         assert!(vec![][..].verify(&one, &thread_pool).status());
         // singleton case 1
-        assert!(vec![Entry::new_tick(1, &two)][..]
-            .verify(&one, &thread_pool)
-            .status());
+        assert!(
+            vec![Entry::new_tick(1, &two)][..]
+                .verify(&one, &thread_pool)
+                .status()
+        );
         // singleton case 2, bad
-        assert!(!vec![Entry::new_tick(1, &two)][..]
-            .verify(&two, &thread_pool)
-            .status());
+        assert!(
+            !vec![Entry::new_tick(1, &two)][..]
+                .verify(&two, &thread_pool)
+                .status()
+        );
 
         let mut ticks = vec![next_entry(&one, 1, vec![])];
         ticks.push(next_entry(&ticks.last().unwrap().hash, 1, vec![]));
@@ -869,13 +1096,17 @@ mod tests {
         // base case
         assert!(vec![][..].verify(&one, &thread_pool).status());
         // singleton case 1
-        assert!(vec![next_entry(&one, 1, vec![tx0.clone()])][..]
-            .verify(&one, &thread_pool)
-            .status());
+        assert!(
+            vec![next_entry(&one, 1, vec![tx0.clone()])][..]
+                .verify(&one, &thread_pool)
+                .status()
+        );
         // singleton case 2, bad
-        assert!(!vec![next_entry(&one, 1, vec![tx0.clone()])][..]
-            .verify(&two, &thread_pool)
-            .status());
+        assert!(
+            !vec![next_entry(&one, 1, vec![tx0.clone()])][..]
+                .verify(&two, &thread_pool)
+                .status()
+        );
 
         let mut ticks = vec![next_entry(&one, 1, vec![tx0.clone()])];
         ticks.push(next_entry(
@@ -932,7 +1163,7 @@ mod tests {
 
         // empty batch should succeed if hashes_per_tick hasn't been reached
         let mut tick_hash_count = 0;
-        let mut entries = vec![];
+        let mut entries: Vec<Entry> = vec![];
         assert!(entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick));
         assert_eq!(tick_hash_count, 0);
 
@@ -969,10 +1200,16 @@ mod tests {
         assert_eq!(tick_hash_count, hashes_per_tick - 1);
         tick_hash_count = 0;
 
-        // full tx entry with tick entry should succeed
-        entries = vec![full_tx_entry.clone(), no_hash_tick_entry];
-        assert!(entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick));
+        // no hash tick entry should fail
+        entries = vec![no_hash_tick_entry.clone()];
+        assert!(!entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick));
         assert_eq!(tick_hash_count, 0);
+
+        // full tx entry with no hash tick entry should still fail
+        entries = vec![full_tx_entry.clone(), no_hash_tick_entry];
+        assert!(!entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick));
+        assert_eq!(tick_hash_count, hashes_per_tick);
+        tick_hash_count = 0;
 
         // full tx entry with oversized tick entry should fail
         entries = vec![full_tx_entry.clone(), single_hash_tick_entry.clone()];
@@ -1052,5 +1289,44 @@ mod tests {
         transactions.swap(0, 1);
         let hash2 = hash_transactions(&transactions);
         assert_ne!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_deserialize_entries_rejects_txv1_unknown_config_mask_bit() {
+        let tx = simple_v1_transaction_for_deserialization_tests();
+        let entries = vec![next_versioned_entry(&Hash::default(), 1, vec![tx.clone()])];
+        let mut serialized_entries = wincode::serialize(&entries).unwrap();
+
+        assert!(wincode::deserialize::<Vec<Entry>>(&serialized_entries).is_ok());
+
+        let serialized_tx = wincode::serialize(&tx).unwrap();
+        let tx_offset = serialized_entries
+            .windows(serialized_tx.len())
+            .position(|window| window == serialized_tx)
+            .expect("serialized transaction should be embedded in serialized entry");
+
+        // txv1 begins with the version byte and the 3-byte legacy header.
+        const TXV1_CONFIG_MASK_OFFSET: usize = 1 + 3;
+        let mask_offset = tx_offset + TXV1_CONFIG_MASK_OFFSET;
+        let mask_range = mask_offset..mask_offset + core::mem::size_of::<u32>();
+        let mask = u32::from_le_bytes(serialized_entries[mask_range.clone()].try_into().unwrap());
+        assert_eq!(mask, 0);
+
+        let unknown_config_mask_bit = 1u32
+            .checked_shl(v1::TransactionConfigMask::KNOWN_BITS.trailing_ones())
+            .expect("txv1 config mask should have at least one unknown bit");
+        assert_ne!(
+            unknown_config_mask_bit & v1::TransactionConfigMask::KNOWN_BITS,
+            unknown_config_mask_bit
+        );
+        serialized_entries[mask_range]
+            .copy_from_slice(&(mask | unknown_config_mask_bit).to_le_bytes());
+
+        assert!(matches!(
+            wincode::deserialize::<Vec<Entry>>(&serialized_entries),
+            Err(wincode::ReadError::InvalidValue(
+                "invalid transaction config mask"
+            ))
+        ));
     }
 }

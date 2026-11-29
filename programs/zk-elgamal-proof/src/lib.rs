@@ -1,26 +1,19 @@
-#![cfg_attr(
-    not(feature = "agave-unstable-api"),
-    deprecated(
-        since = "3.1.0",
-        note = "This crate has been marked for formal inclusion in the Agave Unstable API. From \
-                v4.0.0 onward, the `agave-unstable-api` crate feature must be specified to \
-                acknowledge use of an interface that may break without warning."
-    )
-)]
+#![cfg(feature = "agave-unstable-api")]
 #![forbid(unsafe_code)]
 
 use {
     bytemuck::Pod,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_program_runtime::{declare_process_instruction, invoke_context::InvokeContext},
     solana_sdk_ids::system_program,
     solana_svm_log_collector::ic_msg,
-    solana_zk_sdk::zk_elgamal_proof_program::{
+    solana_zk_elgamal_proof_interface::{
         id,
         instruction::ProofInstruction,
         proof_data::*,
         state::{ProofContextState, ProofContextStateMeta},
     },
+    solana_zk_sdk::zk_elgamal_proof_program::VerifyZkProof,
     std::result::Result,
 };
 
@@ -42,7 +35,7 @@ const INSTRUCTION_DATA_LENGTH_WITH_PROOF_ACCOUNT: usize = 5;
 
 fn process_verify_proof<T, U>(invoke_context: &mut InvokeContext) -> Result<(), InstructionError>
 where
-    T: Pod + ZkProofData<U>,
+    T: Pod + ZkProofData<U> + VerifyZkProof,
     U: Pod,
 {
     let transaction_context = &invoke_context.transaction_context;
@@ -92,7 +85,7 @@ where
                 InstructionError::InvalidInstructionData
             })?;
         proof_data.verify_proof().map_err(|err| {
-            ic_msg!(invoke_context, "proof_verification failed: {:?}", err);
+            ic_msg!(invoke_context, "proof verification failed: {:?}", err);
             InstructionError::InvalidInstructionData
         })?;
 

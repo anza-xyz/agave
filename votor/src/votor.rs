@@ -18,7 +18,7 @@
 //!   │        │         │                              │ │                        │ │Voting Service│
 //!   │        │         │                              │ │                        │ └──────────────┘
 //!   │        │         │                              │ │                        │
-//!   │   ┌────┼─────────┼───────────────┐              │ │                        │
+//!   │   ┌────┼─────────┼───────────────┐              │ │    Switch Bank         │
 //!   │   │                              │              │ │      Block             │ ┌────────────────────┐
 //!   │   │   Consensus Pool Service     │              │ │  ┌─────────────────────│─┼ Replay / Broadcast │
 //!   │   │                              │              │ │  │                     │ └────────────────────┘
@@ -30,8 +30,10 @@
 //!   │   │ │ └────────────────────┘   │ ◄─────────┼  Event Handler  ┼─────────────│─►  Block creation loop │
 //!   │   │ └──────────────────────────┘ │         │                 │             │ └──────────────────────┘
 //!   │   │                              │         └─▲───────────┬───┘             │
-//!   │   └──────────────────────────────┘           │           │                 │
-//!   │                                     Timeout  │           │                 │
+//!   │   └──────────────────────────────┘           │           │ \               │
+//!   │                                     Timeout  │           │  \  RepairEvent │ ┌───────────────────────┐
+//!   │                                              │           │   \─────────────│─► BlockID Repair Service│
+//!   │                                              │           │                 │ └───────────────────────┘
 //!   │                                              │           │ Set Timeouts    │
 //!   │                                              │           │                 │
 //!   │                          ┌───────────────────┴┐     ┌────▼───────────────┐ │
@@ -44,53 +46,85 @@
 use {
     crate::{
         commitment::CommitmentAggregationData,
-        consensus_metrics::{
-            ConsensusMetrics, ConsensusMetricsEventReceiver, ConsensusMetricsEventSender,
+        consensus_metrics::ConsensusMetrics,
+        consensus_pool_service::{
+            ConsensusPoolContext, ConsensusPoolService, staked_status::StakedStatus,
         },
-        consensus_pool_service::{ConsensusPoolContext, ConsensusPoolService},
-        event::{LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
+        event::{
+            LatestSwitchRequest, LeaderWindowInfo, RepairEventSender, VotorEventReceiver,
+            VotorEventSender,
+        },
         event_handler::{EventHandler, EventHandlerContext},
         root_utils::RootContext,
+        slot_clock::SharedAlpenglowSlotClock,
         timer_manager::TimerManager,
         vote_history::VoteHistory,
         vote_history_storage::VoteHistoryStorage,
         voting_service::BLSOp,
         voting_utils::VotingContext,
     },
-    agave_votor_messages::{consensus_message::ConsensusMessage, migration::MigrationStatus},
+    agave_bls_sigverify::{
+        generated_cert_types::GeneratedCertTypes,
+        metric_types::{ConsensusMetricsEventReceiver, ConsensusMetricsEventSender},
+        rewards::RewardInput,
+        sig_verified_messages::SigVerifiedBatch,
+    },
+    agave_votor_messages::{
+        certificate::Certificate,
+        consensus_message::{Block, VoteMessage},
+    },
     crossbeam_channel::{Receiver, Sender},
     parking_lot::RwLock as PlRwLock,
+    smallvec::SmallVec,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_hash::Hash,
     solana_keypair::Keypair,
     solana_ledger::{blockstore::Blockstore, leader_schedule_cache::LeaderScheduleCache},
     solana_pubkey::Pubkey,
-    solana_rpc::{
-        optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
-        rpc_subscriptions::RpcSubscriptions,
-    },
+    solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
     solana_runtime::{
-        bank_forks::BankForks, installed_scheduler_pool::BankWithScheduler,
-        snapshot_controller::SnapshotController,
+        bank_forks::BankForks, bank_forks_controller::BankForksController,
+        validated_block_finalization::ValidatedBlockFinalizationCert,
     },
+    solana_streamer::evicting_sender::EvictingSender,
+    solana_validator_exit::Exit,
     std::{
         collections::HashMap,
-        sync::{atomic::AtomicBool, Arc, RwLock},
+        sync::{Arc, RwLock, atomic::AtomicBool},
         thread::{self, JoinHandle},
         time::Duration,
     },
 };
 
+/// Brings the whole validator down when a votor thread stops.
+pub(crate) struct ExitOnDrop {
+    validator_exit: Arc<RwLock<Exit>>,
+}
+
+impl ExitOnDrop {
+    pub(crate) fn new(validator_exit: Arc<RwLock<Exit>>) -> Self {
+        Self { validator_exit }
+    }
+}
+
+impl Drop for ExitOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut validator_exit) = self.validator_exit.write() {
+            validator_exit.exit();
+        }
+    }
+}
+
 /// Inputs to Votor
 pub struct VotorConfig {
     pub exit: Arc<AtomicBool>,
+    pub validator_exit: Arc<RwLock<Exit>>,
     // Validator config
     pub vote_account: Pubkey,
     pub wait_to_vote_slot: Option<Slot>,
-    pub wait_for_vote_to_start_leader: bool,
     pub vote_history: VoteHistory,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
+    pub generated_cert_types: Arc<GeneratedCertTypes>,
 
     // Shared state
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
@@ -98,24 +132,28 @@ pub struct VotorConfig {
     pub bank_forks: Arc<RwLock<BankForks>>,
     pub cluster_info: Arc<ClusterInfo>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
-    pub rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
+    pub alpenglow_slot_clock: SharedAlpenglowSlotClock,
     pub consensus_metrics_sender: ConsensusMetricsEventSender,
-    pub migration_status: Arc<MigrationStatus>,
+    pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    pub bank_forks_controller: Arc<dyn BankForksController>,
 
     // Senders / Notifiers
-    pub snapshot_controller: Option<Arc<SnapshotController>>,
     pub bls_sender: Sender<BLSOp>,
     pub commitment_sender: Sender<CommitmentAggregationData>,
-    pub drop_bank_sender: Sender<Vec<BankWithScheduler>>,
     pub bank_notification_sender: Option<BankNotificationSenderConfig>,
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
-    pub highest_parent_ready: Arc<RwLock<(Slot, (Slot, Hash))>>,
+    pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub event_sender: VotorEventSender,
-    pub own_vote_sender: Sender<ConsensusMessage>,
+    pub own_vote_sender: EvictingSender<VoteMessage>,
+    pub own_reward_aggregates_sender: Sender<RewardInput>,
+    pub repair_event_sender: RepairEventSender,
+    pub latest_switch_request: LatestSwitchRequest,
 
     // Receivers
     pub event_receiver: VotorEventReceiver,
-    pub consensus_message_receiver: Receiver<ConsensusMessage>,
+    pub consensus_message_receiver: Receiver<SigVerifiedBatch>,
+    pub own_votes_receiver: Receiver<VoteMessage>,
+    pub footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub consensus_metrics_receiver: ConsensusMetricsEventReceiver,
 }
 
@@ -124,10 +162,12 @@ pub(crate) struct SharedContext {
     pub(crate) blockstore: Arc<Blockstore>,
     pub(crate) bank_forks: Arc<RwLock<BankForks>>,
     pub(crate) cluster_info: Arc<ClusterInfo>,
-    pub(crate) rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
+    pub(crate) alpenglow_slot_clock: SharedAlpenglowSlotClock,
     pub(crate) leader_window_info_sender: Sender<LeaderWindowInfo>,
-    pub(crate) highest_parent_ready: Arc<RwLock<(Slot, (Slot, Hash))>>,
+    pub(crate) highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub(crate) vote_history_storage: Arc<dyn VoteHistoryStorage>,
+    pub(crate) repair_event_sender: RepairEventSender,
+    pub(crate) latest_switch_request: LatestSwitchRequest,
 }
 
 pub struct Votor {
@@ -141,9 +181,9 @@ impl Votor {
     pub fn new(config: VotorConfig) -> Self {
         let VotorConfig {
             exit,
+            validator_exit,
             vote_account,
             wait_to_vote_slot,
-            wait_for_vote_to_start_leader,
             vote_history,
             vote_history_storage,
             authorized_voter_keypairs,
@@ -151,69 +191,81 @@ impl Votor {
             bank_forks,
             cluster_info,
             leader_schedule_cache,
-            rpc_subscriptions,
-            migration_status,
-            snapshot_controller,
+            alpenglow_slot_clock,
             bls_sender,
             commitment_sender,
-            drop_bank_sender,
             bank_notification_sender,
             leader_window_info_sender,
             highest_parent_ready,
             event_sender,
             own_vote_sender,
+            own_reward_aggregates_sender,
+            repair_event_sender,
+            latest_switch_request,
             event_receiver,
-            consensus_message_receiver: bls_receiver,
+            consensus_message_receiver,
             consensus_metrics_sender,
             consensus_metrics_receiver,
+            generated_cert_types,
+            highest_finalized,
+            bank_forks_controller,
+            own_votes_receiver,
+            footer_certs_receiver,
         } = config;
 
-        let identity_keypair = cluster_info.keypair().clone();
-        let has_new_vote_been_rooted = !wait_for_vote_to_start_leader;
+        let migration_status = bank_forks.read().unwrap().migration_status();
+        let identity_keypair = cluster_info.keypair();
+        let vote_history_highest_parent_ready = vote_history.highest_parent_ready();
 
         // Get the sharable root bank
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
 
         let shared_context = SharedContext {
             blockstore: blockstore.clone(),
-            bank_forks: bank_forks.clone(),
+            bank_forks,
             cluster_info: cluster_info.clone(),
-            rpc_subscriptions,
+            alpenglow_slot_clock,
             highest_parent_ready,
             leader_window_info_sender,
-            vote_history_storage,
+            vote_history_storage: vote_history_storage.clone(),
+            repair_event_sender: repair_event_sender.clone(),
+            latest_switch_request,
         };
 
         let voting_context = VotingContext {
+            cluster_info: cluster_info.clone(),
+            leader_schedule: leader_schedule_cache.clone(),
             vote_history,
             vote_account_pubkey: vote_account,
-            identity_keypair: identity_keypair.clone(),
+            identity_keypair,
             authorized_voter_keypairs,
+            vote_history_storage,
             derived_bls_keypairs: HashMap::new(),
-            has_new_vote_been_rooted,
             own_vote_sender,
+            own_reward_sender: own_reward_aggregates_sender,
             bls_sender: bls_sender.clone(),
             commitment_sender: commitment_sender.clone(),
             wait_to_vote_slot,
             sharable_banks: sharable_banks.clone(),
-            consensus_metrics_sender: consensus_metrics_sender.clone(),
+            consensus_metrics_sender,
         };
 
         let root_context = RootContext {
-            leader_schedule_cache: leader_schedule_cache.clone(),
-            snapshot_controller,
             bank_notification_sender,
-            drop_bank_sender,
+            bank_forks_controller,
         };
 
         let timer_manager = Arc::new(PlRwLock::new(TimerManager::new(
+            cluster_info.clone(),
             event_sender.clone(),
             exit.clone(),
+            validator_exit.clone(),
             migration_status.clone(),
         )));
 
         let event_handler_context = EventHandlerContext {
             exit: exit.clone(),
+            validator_exit: validator_exit.clone(),
             migration_status: migration_status.clone(),
             event_receiver,
             timer_manager: Arc::clone(&timer_manager),
@@ -222,24 +274,30 @@ impl Votor {
             root_context,
         };
 
-        let root_epoch = sharable_banks.root().epoch();
+        let root_bank = sharable_banks.root();
 
         let consensus_pool_context = ConsensusPoolContext {
             exit: exit.clone(),
+            validator_exit,
             migration_status,
+            generated_cert_types,
             cluster_info: cluster_info.clone(),
-            my_vote_pubkey: vote_account,
             blockstore,
-            sharable_banks,
-            leader_schedule_cache,
-            consensus_message_receiver: bls_receiver,
+            sharable_banks: sharable_banks.clone(),
+            leader_schedule_cache: leader_schedule_cache.clone(),
+            vote_history_highest_parent_ready,
+            consensus_message_receiver,
+            footer_certs_receiver,
+            own_votes_receiver,
             bls_sender,
             event_sender,
-            commitment_sender,
+            repair_event_sender,
+            highest_finalized,
+            staked_status: StakedStatus::new(&root_bank, &cluster_info),
         };
 
         let metrics = ConsensusMetrics::start_metrics_loop(
-            root_epoch,
+            sharable_banks,
             consensus_metrics_receiver,
             exit.clone(),
         );

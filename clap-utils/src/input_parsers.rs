@@ -1,18 +1,18 @@
 use {
     crate::keypair::{
-        keypair_from_seed_phrase, pubkey_from_path, resolve_signer_from_path, signer_from_path,
-        ASK_KEYWORD, SKIP_SEED_PHRASE_VALIDATION_ARG,
+        ASK_KEYWORD, SKIP_SEED_PHRASE_VALIDATION_ARG, keypair_from_seed_phrase, pubkey_from_path,
+        resolve_signer_from_path, signer_from_path,
     },
     chrono::DateTime,
     clap::ArgMatches,
     solana_bls_signatures::{
-        keypair::Keypair as BLSKeypair, Pubkey as BLSPubkey,
+        BLS_PUBLIC_KEY_COMPRESSED_SIZE, Pubkey as BLSPubkey,
         PubkeyCompressed as BLSPubkeyCompressed,
     },
     solana_clock::UnixTimestamp,
     solana_cluster_type::ClusterType,
     solana_commitment_config::CommitmentConfig,
-    solana_keypair::{read_keypair_file, Keypair},
+    solana_keypair::{Keypair, read_keypair_file},
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
@@ -108,25 +108,45 @@ pub fn pubkeys_of(matches: &ArgMatches<'_>, name: &str) -> Option<Vec<Pubkey>> {
     })
 }
 
-pub fn bls_keypair_of(matches: &ArgMatches<'_>, name: &str) -> Option<BLSKeypair> {
-    matches
-        .value_of(name)
-        .and_then(|path| BLSKeypair::read_json_file(path).ok())
+fn bls_pubkey_compressed_from_base58(value: &str) -> Result<BLSPubkeyCompressed, String> {
+    let bytes = bs58::decode(value)
+        .into_vec()
+        .map_err(|err| err.to_string())?;
+    let bytes: [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE] =
+        bytes.try_into().map_err(|bytes: Vec<u8>| {
+            format!(
+                "expected {BLS_PUBLIC_KEY_COMPRESSED_SIZE} decoded bytes, got {}",
+                bytes.len()
+            )
+        })?;
+    Ok(BLSPubkeyCompressed(bytes))
+}
+
+pub fn bls_pubkey_compressed_from_str(value: &str) -> Result<BLSPubkeyCompressed, String> {
+    if let Ok(bls_pubkey) = BLSPubkeyCompressed::from_str(value) {
+        return Ok(bls_pubkey);
+    }
+
+    if let Ok(bls_pubkey) = BLSPubkey::from_str(value) {
+        return bls_pubkey
+            .try_into()
+            .map_err(|err| format!("failed to convert BLS pubkey to compressed form: {err}"));
+    }
+
+    bls_pubkey_compressed_from_base58(value).map_err(|err| {
+        format!(
+            "Failed to parse BLS pubkey as compressed string, uncompressed string, or base58 \
+             compressed bytes: {err}"
+        )
+    })
 }
 
 pub fn bls_pubkeys_of(matches: &ArgMatches<'_>, name: &str) -> Option<Vec<BLSPubkeyCompressed>> {
     matches.values_of(name).map(|values| {
         values
             .map(|value| {
-                // Most of the case it is just a compressed BLS pubkey string
-                // If the conversion fails, we try to read it as uncompressed BLS pubkey string
-                BLSPubkeyCompressed::from_str(value).unwrap_or_else(|_| {
-                    let bls_pubkey = BLSPubkey::from_str(value)
-                        .expect("Failed to parse BLS pubkey or compressed BLS pubkey from string");
-                    bls_pubkey
-                        .try_into()
-                        .expect("Failed to convert to compressed BLS pubkey")
-                })
+                bls_pubkey_compressed_from_str(value)
+                    .expect("Failed to parse BLS pubkey or compressed BLS pubkey from string")
             })
             .collect()
     })
@@ -281,6 +301,7 @@ mod tests {
     use {
         super::*,
         clap::{App, Arg},
+        solana_bls_signatures::{Pubkey as BLSPubkey, keypair::Keypair as BLSKeypair},
         solana_keypair::write_keypair_file,
         std::fs,
     };
@@ -445,27 +466,9 @@ mod tests {
     }
 
     #[test]
-    fn test_bls_keypair_of() {
-        let bls_keypair = BLSKeypair::new();
-        let outfile = tmp_file_path("test_bls_keypair_of.json", &Pubkey::new_unique());
-        bls_keypair.write_json_file(&outfile).unwrap();
-
-        let matches = app().get_matches_from(vec!["test", "--single", &outfile]);
-        let parsed = bls_keypair_of(&matches, "single").unwrap();
-        assert_eq!(parsed.public, bls_keypair.public);
-        assert!(bls_keypair_of(&matches, "multiple").is_none());
-
-        // Non-existent file should return None
-        let matches = app().get_matches_from(vec!["test", "--single", "random_bls_keypair.json"]);
-        assert!(bls_keypair_of(&matches, "single").is_none());
-
-        fs::remove_file(&outfile).unwrap();
-    }
-
-    #[test]
     fn test_bls_pubkeys_of() {
-        let bls_pubkey1: BLSPubkey = BLSKeypair::new().public.into();
-        let bls_pubkey2: BLSPubkey = BLSKeypair::new().public.into();
+        let bls_pubkey1: BLSPubkey = BLSKeypair::new().public.into_inner().into();
+        let bls_pubkey2: BLSPubkey = BLSKeypair::new().public.into_inner().into();
         let bls_pubkey1_compressed: BLSPubkeyCompressed = bls_pubkey1.try_into().unwrap();
         let bls_pubkey2_compressed: BLSPubkeyCompressed = bls_pubkey2.try_into().unwrap();
         let matches = app().get_matches_from(vec![
@@ -487,6 +490,22 @@ mod tests {
             &bls_pubkey1_compressed.to_string(),
             "--multiple",
             &bls_pubkey2_compressed.to_string(),
+        ]);
+        assert_eq!(
+            bls_pubkeys_of(&matches, "multiple"),
+            Some(vec![bls_pubkey1_compressed, bls_pubkey2_compressed])
+        );
+
+        // Test that base58-encoded compressed BLS pubkey bytes also work, matching
+        // the vote-account display format.
+        let bls_pubkey1_base58 = bs58::encode(bls_pubkey1_compressed.0).into_string();
+        let bls_pubkey2_base58 = bs58::encode(bls_pubkey2_compressed.0).into_string();
+        let matches = app().get_matches_from(vec![
+            "test",
+            "--multiple",
+            &bls_pubkey1_base58,
+            "--multiple",
+            &bls_pubkey2_base58,
         ]);
         assert_eq!(
             bls_pubkeys_of(&matches, "multiple"),

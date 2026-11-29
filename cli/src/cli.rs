@@ -1,21 +1,21 @@
 use {
     crate::{
         address_lookup_table::*, clap_app::*, cluster_query::*, feature::*, inflation::*, nonce::*,
-        program::*, program_v4::*, spend_utils::*, stake::*, validator_info::*, vote::*, wallet::*,
+        program::*, spend_utils::*, stake::*, validator_info::*, vote::*, wallet::*,
     },
-    clap::{crate_description, crate_name, value_t_or_exit, ArgMatches, Shell},
+    clap::{ArgMatches, Shell, crate_description, crate_name},
     num_traits::FromPrimitive,
     serde_json::{self, Value},
     solana_clap_utils::{self, input_parsers::*, keypair::*},
     solana_cli_config::ConfigInput,
     solana_cli_output::{
-        display::println_name_value, CliSignature, CliValidatorsSortOrder, OutputFormat,
+        CliSignature, CliValidatorsSortOrder, OutputFormat, display::println_name_value,
     },
-    solana_client::connection_cache::ConnectionCache,
     solana_clock::{Epoch, Slot},
     solana_commitment_config::CommitmentConfig,
     solana_hash::Hash,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
+    solana_message::VersionedMessage,
     solana_offchain_message::OffchainMessage,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
@@ -28,13 +28,9 @@ use {
     solana_signature::Signature,
     solana_signer::{Signer, SignerError},
     solana_stake_interface::{instruction::LockupArgs, state::Lockup},
-    solana_tpu_client::{
-        nonblocking::tpu_client::TpuClient,
-        tpu_client::{TpuClientConfig, DEFAULT_TPU_CONNECTION_POOL_SIZE},
-    },
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_error::TransactionError,
-    solana_vote_program::vote_state::VoteAuthorize,
+    solana_vote_program::{vote_instruction::CommissionKind, vote_state::VoteAuthorize},
     std::{
         collections::HashMap, error, io::stdout, rc::Rc, str::FromStr, sync::Arc, time::Duration,
     },
@@ -44,7 +40,21 @@ use {
 pub const DEFAULT_RPC_TIMEOUT_SECONDS: &str = "30";
 pub const DEFAULT_CONFIRM_TX_TIMEOUT_SECONDS: &str = "5";
 const CHECKED: bool = true;
-pub const DEFAULT_PING_USE_TPU_CLIENT: bool = false;
+
+/// Sign a message, allowing missing signatures only for offline sign-only output.
+pub(crate) fn message_into_signed_transaction(
+    message: VersionedMessage,
+    signers: &[&dyn Signer],
+    blockhash: Hash,
+    sign_only: bool,
+) -> Result<VersionedTransaction, SignerError> {
+    let mut transaction = VersionedTransaction::new_unsigned(message);
+    transaction.try_partial_sign(signers, blockhash)?;
+    if !sign_only && !transaction.is_signed() {
+        return Err(SignerError::NotEnoughSigners);
+    }
+    Ok(transaction)
+}
 
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -87,18 +97,11 @@ pub enum CliCommand {
     },
     LeaderSchedule {
         epoch: Option<Epoch>,
+        key_by_vote_account: bool,
     },
     LiveSlots,
     Logs {
         filter: RpcTransactionLogsFilter,
-    },
-    Ping {
-        interval: Duration,
-        count: Option<u64>,
-        timeout: Duration,
-        blockhash: Option<Hash>,
-        print_timestamp: bool,
-        compute_unit_price: Option<u64>,
     },
     Rent {
         data_length: usize,
@@ -132,9 +135,6 @@ pub enum CliCommand {
         until: Option<Signature>,
         limit: usize,
         show_transactions: bool,
-    },
-    WaitForMaxStake {
-        max_stake_percent: f32,
     },
     // Nonce commands
     AuthorizeNonceAccount {
@@ -179,7 +179,6 @@ pub enum CliCommand {
     // Program Deployment
     Deploy,
     Program(ProgramCliCommand),
-    ProgramV4(ProgramV4CliCommand),
     // Stake Commands
     CreateStakeAccount {
         stake_account: SignerIndex,
@@ -313,7 +312,7 @@ pub enum CliCommand {
     },
     // Validator Info Commands
     GetValidatorInfo(Option<Pubkey>),
-    SetValidatorInfo {
+    PublishValidatorInfo {
         validator_info: Value,
         force_keybase: bool,
         info_pubkey: Option<Pubkey>,
@@ -326,7 +325,15 @@ pub enum CliCommand {
         identity_account: SignerIndex,
         authorized_voter: Option<Pubkey>,
         authorized_withdrawer: Pubkey,
-        commission: u8,
+        // VoteInit (v1) args.
+        commission: Option<u8>,
+        // VoteInitV2 args (SIMD-0464).
+        use_v2_instruction: bool,
+        inflation_rewards_commission_bps: Option<u16>,
+        inflation_rewards_collector: Option<Pubkey>,
+        block_revenue_commission_bps: Option<u16>,
+        block_revenue_collector: Option<Pubkey>,
+        // Common args.
         sign_only: bool,
         dump_transaction_message: bool,
         blockhash_query: BlockhashQuery,
@@ -369,6 +376,7 @@ pub enum CliCommand {
         vote_account_pubkey: Pubkey,
         new_authorized_pubkey: Pubkey,
         vote_authorize: VoteAuthorize,
+        use_v2_instruction: bool,
         sign_only: bool,
         dump_transaction_message: bool,
         blockhash_query: BlockhashQuery,
@@ -396,6 +404,34 @@ pub enum CliCommand {
     VoteUpdateCommission {
         vote_account_pubkey: Pubkey,
         commission: u8,
+        withdraw_authority: SignerIndex,
+        sign_only: bool,
+        dump_transaction_message: bool,
+        blockhash_query: BlockhashQuery,
+        nonce_account: Option<Pubkey>,
+        nonce_authority: SignerIndex,
+        memo: Option<String>,
+        fee_payer: SignerIndex,
+        compute_unit_price: Option<u64>,
+    },
+    VoteUpdateCommissionBps {
+        vote_account_pubkey: Pubkey,
+        commission_kind: CommissionKind,
+        commission_bps: u16,
+        withdraw_authority: SignerIndex,
+        sign_only: bool,
+        dump_transaction_message: bool,
+        blockhash_query: BlockhashQuery,
+        nonce_account: Option<Pubkey>,
+        nonce_authority: SignerIndex,
+        memo: Option<String>,
+        fee_payer: SignerIndex,
+        compute_unit_price: Option<u64>,
+    },
+    VoteUpdateCommissionCollector {
+        vote_account_pubkey: Pubkey,
+        commission_kind: CommissionKind,
+        new_collector: Pubkey,
         withdraw_authority: SignerIndex,
         sign_only: bool,
         dump_transaction_message: bool,
@@ -459,6 +495,7 @@ pub enum CliCommand {
         signature: Signature,
         message: OffchainMessage,
     },
+    GetAgGenesisInfo,
 }
 
 #[derive(Debug, PartialEq)]
@@ -500,6 +537,8 @@ pub enum CliError {
     KeypairFileNotFound(String),
     #[error("Invalid signature")]
     InvalidSignature,
+    #[error("Invalid alpenglow genesis cert")]
+    InvalidAgGenesisCert,
 }
 
 impl From<Box<dyn error::Error>> for CliError {
@@ -533,7 +572,6 @@ pub struct CliConfig<'a> {
     pub send_transaction_config: RpcSendTransactionConfig,
     pub confirm_transaction_initial_timeout: Duration,
     pub address_labels: HashMap<String, String>,
-    pub use_tpu_client: bool,
 }
 
 impl CliConfig<'_> {
@@ -581,7 +619,6 @@ impl Default for CliConfig<'_> {
                 u64::from_str(DEFAULT_CONFIRM_TX_TIMEOUT_SECONDS).unwrap(),
             ),
             address_labels: HashMap::new(),
-            use_tpu_client: DEFAULT_PING_USE_TPU_CLIENT,
         }
     }
 }
@@ -629,6 +666,7 @@ pub fn parse_command(
         }
         ("epoch", Some(matches)) => parse_get_epoch(matches),
         ("epoch-info", Some(matches)) => parse_get_epoch_info(matches),
+        ("alpenglow-genesis-info", Some(matches)) => parse_get_ag_genesis_info(matches),
         ("feature", Some(matches)) => {
             parse_feature_subcommand(matches, default_signer, wallet_manager)
         }
@@ -648,7 +686,6 @@ pub fn parse_command(
             Ok(CliCommandInfo::without_signers(CliCommand::LiveSlots))
         }
         ("logs", Some(matches)) => parse_logs(matches, wallet_manager),
-        ("ping", Some(matches)) => parse_cluster_ping(matches, default_signer, wallet_manager),
         ("rent", Some(matches)) => {
             let data_length = value_of::<RentLengthValue>(matches, "data_length")
                 .unwrap()
@@ -691,17 +728,8 @@ pub fn parse_command(
         ("program", Some(matches)) => {
             parse_program_subcommand(matches, default_signer, wallet_manager)
         }
-        ("program-v4", Some(matches)) => {
-            parse_program_v4_subcommand(matches, default_signer, wallet_manager)
-        }
         ("address-lookup-table", Some(matches)) => {
             parse_address_lookup_table_subcommand(matches, default_signer, wallet_manager)
-        }
-        ("wait-for-max-stake", Some(matches)) => {
-            let max_stake_percent = value_t_or_exit!(matches, "max_percent", f32);
-            Ok(CliCommandInfo::without_signers(
-                CliCommand::WaitForMaxStake { max_stake_percent },
-            ))
         }
         // Stake Commands
         ("create-stake-account", Some(matches)) => {
@@ -748,7 +776,7 @@ pub fn parse_command(
         // Validator Info Commands
         ("validator-info", Some(matches)) => match matches.subcommand() {
             ("publish", Some(matches)) => {
-                parse_validator_info_command(matches, default_signer, wallet_manager)
+                parse_publish_validator_info_command(matches, default_signer, wallet_manager)
             }
             ("get", Some(matches)) => parse_get_validator_info_command(matches),
             _ => unreachable!(),
@@ -762,6 +790,12 @@ pub fn parse_command(
         }
         ("vote-update-commission", Some(matches)) => {
             parse_vote_update_commission(matches, default_signer, wallet_manager)
+        }
+        ("vote-update-commission-bps", Some(matches)) => {
+            parse_vote_update_commission_bps(matches, default_signer, wallet_manager)
+        }
+        ("vote-update-commission-collector", Some(matches)) => {
+            parse_vote_update_commission_collector(matches, default_signer, wallet_manager)
         }
         ("vote-authorize-voter", Some(matches)) => parse_vote_authorize(
             matches,
@@ -848,28 +882,28 @@ pub type ProcessResult = Result<String, Box<dyn std::error::Error>>;
 
 pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
     if config.verbose && config.output_format == OutputFormat::DisplayVerbose {
-        println_name_value("RPC URL:", &config.json_rpc_url);
-        println_name_value("Default Signer Path:", &config.keypair_path);
+        println_name_value("RPC URL:", &config.json_rpc_url)?;
+        println_name_value("Default Signer Path:", &config.keypair_path)?;
         if config.keypair_path.starts_with("usb://") {
             let pubkey = config
                 .pubkey()
                 .map(|pubkey| format!("{pubkey:?}"))
                 .unwrap_or_else(|_| "Unavailable".to_string());
-            println_name_value("Pubkey:", &pubkey);
+            println_name_value("Pubkey:", &pubkey)?;
         }
-        println_name_value("Commitment:", &config.commitment.commitment.to_string());
+        println_name_value("Commitment:", &config.commitment.commitment.to_string())?;
     }
 
-    let rpc_client = if config.rpc_client.is_none() {
+    let rpc_client = if let Some(rpc_client) = config.rpc_client.as_ref() {
+        // Primarily for testing
+        rpc_client.clone()
+    } else {
         Arc::new(RpcClient::new_with_timeouts_and_commitment(
             config.json_rpc_url.to_string(),
             config.rpc_timeout,
             config.commitment,
             config.confirm_transaction_initial_timeout,
         ))
-    } else {
-        // Primarily for testing
-        config.rpc_client.as_ref().unwrap().clone()
     };
 
     match &config.command {
@@ -931,111 +965,12 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         CliCommand::Inflation(inflation_subcommand) => {
             process_inflation_subcommand(&rpc_client, config, inflation_subcommand).await
         }
-        CliCommand::LeaderSchedule { epoch } => {
-            process_leader_schedule(&rpc_client, config, *epoch).await
-        }
+        CliCommand::LeaderSchedule {
+            epoch,
+            key_by_vote_account,
+        } => process_leader_schedule(&rpc_client, config, *epoch, *key_by_vote_account).await,
         CliCommand::LiveSlots => process_live_slots(config),
         CliCommand::Logs { filter } => process_logs(config, filter),
-        CliCommand::Ping {
-            interval,
-            count,
-            timeout,
-            blockhash,
-            print_timestamp,
-            compute_unit_price,
-        } => {
-            eprintln!(
-                "Warning: The 'ping' command is deprecated in v4.0 and will be removed in v4.1."
-            );
-
-            let connection_cache = if config.use_tpu_client {
-                Some({
-                    #[cfg(feature = "dev-context-only-utils")]
-                    let cache = ConnectionCache::new_quic_for_tests(
-                        "connection_cache_cli_ping_quic",
-                        DEFAULT_TPU_CONNECTION_POOL_SIZE,
-                    );
-                    #[cfg(not(feature = "dev-context-only-utils"))]
-                    let cache = ConnectionCache::new_quic(
-                        "connection_cache_cli_ping_quic",
-                        DEFAULT_TPU_CONNECTION_POOL_SIZE,
-                    );
-                    cache
-                })
-            } else {
-                None
-            };
-
-            match connection_cache {
-                Some(ConnectionCache::Quic(cache)) => {
-                    let tpu_client = TpuClient::new_with_connection_cache(
-                        rpc_client.clone(),
-                        &config.websocket_url,
-                        TpuClientConfig::default(),
-                        cache,
-                    )
-                    .await
-                    .unwrap_or_else(|err| {
-                        eprintln!("Could not create TpuClient {err:?}");
-                        std::process::exit(1);
-                    });
-
-                    process_ping(
-                        Some(&tpu_client),
-                        config,
-                        interval,
-                        count,
-                        timeout,
-                        blockhash,
-                        *print_timestamp,
-                        *compute_unit_price,
-                        &rpc_client,
-                    )
-                    .await
-                }
-                Some(ConnectionCache::Udp(cache)) => {
-                    let tpu_client = TpuClient::new_with_connection_cache(
-                        rpc_client.clone(),
-                        &config.websocket_url,
-                        TpuClientConfig::default(),
-                        cache,
-                    )
-                    .await
-                    .unwrap_or_else(|err| {
-                        eprintln!("Could not create TpuClient {err:?}");
-                        std::process::exit(1);
-                    });
-
-                    process_ping(
-                        Some(&tpu_client),
-                        config,
-                        interval,
-                        count,
-                        timeout,
-                        blockhash,
-                        *print_timestamp,
-                        *compute_unit_price,
-                        &rpc_client,
-                    )
-                    .await
-                }
-                None => {
-                    use solana_quic_client::{QuicConfig, QuicConnectionManager, QuicPool};
-                    process_ping::<QuicPool, QuicConnectionManager, QuicConfig>(
-                        None,
-                        config,
-                        interval,
-                        count,
-                        timeout,
-                        blockhash,
-                        *print_timestamp,
-                        *compute_unit_price,
-                        &rpc_client,
-                    )
-                    .await
-                }
-            }
-        }
         CliCommand::Rent {
             data_length,
             use_lamports_unit,
@@ -1057,9 +992,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 withdraw_authority.as_ref(),
             )
             .await
-        }
-        CliCommand::WaitForMaxStake { max_stake_percent } => {
-            process_wait_for_max_stake(&rpc_client, config, *max_stake_percent).await
         }
         CliCommand::ShowValidators {
             use_lamports_unit,
@@ -1227,11 +1159,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         // Deploy a custom program to the chain
         CliCommand::Program(program_subcommand) => {
             process_program_subcommand(rpc_client, config, program_subcommand).await
-        }
-
-        // Deploy a custom program v4 to the chain
-        CliCommand::ProgramV4(program_subcommand) => {
-            process_program_v4_subcommand(rpc_client, config, program_subcommand).await
         }
 
         // Stake Commands
@@ -1543,13 +1470,13 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
             process_get_validator_info(&rpc_client, config, *info_pubkey).await
         }
         // Publish validator info
-        CliCommand::SetValidatorInfo {
+        CliCommand::PublishValidatorInfo {
             validator_info,
             force_keybase,
             info_pubkey,
             compute_unit_price,
         } => {
-            process_set_validator_info(
+            process_publish_validator_info(
                 &rpc_client,
                 config,
                 validator_info,
@@ -1570,6 +1497,11 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
             authorized_voter,
             authorized_withdrawer,
             commission,
+            use_v2_instruction,
+            inflation_rewards_commission_bps,
+            inflation_rewards_collector,
+            block_revenue_commission_bps,
+            block_revenue_collector,
             sign_only,
             dump_transaction_message,
             blockhash_query,
@@ -1588,6 +1520,11 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 authorized_voter,
                 *authorized_withdrawer,
                 *commission,
+                *use_v2_instruction,
+                *inflation_rewards_commission_bps,
+                inflation_rewards_collector.as_ref(),
+                *block_revenue_commission_bps,
+                block_revenue_collector.as_ref(),
                 *sign_only,
                 *dump_transaction_message,
                 blockhash_query,
@@ -1673,6 +1610,7 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
             vote_account_pubkey,
             new_authorized_pubkey,
             vote_authorize,
+            use_v2_instruction,
             sign_only,
             dump_transaction_message,
             blockhash_query,
@@ -1690,6 +1628,7 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 vote_account_pubkey,
                 new_authorized_pubkey,
                 *vote_authorize,
+                *use_v2_instruction,
                 *authorized,
                 *new_authorized,
                 *sign_only,
@@ -1751,6 +1690,70 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 config,
                 vote_account_pubkey,
                 *commission,
+                *withdraw_authority,
+                *sign_only,
+                *dump_transaction_message,
+                blockhash_query,
+                *nonce_account,
+                *nonce_authority,
+                memo.as_ref(),
+                *fee_payer,
+                *compute_unit_price,
+            )
+            .await
+        }
+        CliCommand::VoteUpdateCommissionBps {
+            vote_account_pubkey,
+            commission_kind,
+            commission_bps,
+            withdraw_authority,
+            sign_only,
+            dump_transaction_message,
+            blockhash_query,
+            nonce_account,
+            nonce_authority,
+            memo,
+            fee_payer,
+            compute_unit_price,
+        } => {
+            process_vote_update_commission_bps(
+                &rpc_client,
+                config,
+                vote_account_pubkey,
+                commission_kind.clone(),
+                *commission_bps,
+                *withdraw_authority,
+                *sign_only,
+                *dump_transaction_message,
+                blockhash_query,
+                *nonce_account,
+                *nonce_authority,
+                memo.as_ref(),
+                *fee_payer,
+                *compute_unit_price,
+            )
+            .await
+        }
+        CliCommand::VoteUpdateCommissionCollector {
+            vote_account_pubkey,
+            commission_kind,
+            new_collector,
+            withdraw_authority,
+            sign_only,
+            dump_transaction_message,
+            blockhash_query,
+            nonce_account,
+            nonce_authority,
+            memo,
+            fee_payer,
+            compute_unit_price,
+        } => {
+            process_vote_update_commission_collector(
+                &rpc_client,
+                config,
+                vote_account_pubkey,
+                commission_kind.clone(),
+                new_collector,
                 *withdraw_authority,
                 *sign_only,
                 *dump_transaction_message,
@@ -1844,6 +1847,7 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
             signature,
             message,
         } => process_verify_offchain_signature(config, signer_pubkey, signature, message),
+        CliCommand::GetAgGenesisInfo => process_get_ag_genesis_info(&rpc_client, config).await,
     }
 }
 
@@ -1915,10 +1919,10 @@ where
     match result {
         Err(err) => {
             let maybe_tx_err = err.get_transaction_error();
-            if let Some(TransactionError::InstructionError(_, ix_error)) = maybe_tx_err {
-                if let Some(specific_error) = error_adapter(&ix_error) {
-                    return Err(specific_error.into());
-                }
+            if let Some(TransactionError::InstructionError(_, ix_error)) = maybe_tx_err
+                && let Some(specific_error) = error_adapter(&ix_error)
+            {
+                return Err(specific_error.into());
             }
             Err(err.into())
         }
@@ -1936,10 +1940,11 @@ mod tests {
     use {
         super::*,
         serde_json::json,
-        solana_keypair::{keypair_from_seed, read_keypair_file, write_keypair_file, Keypair},
+        solana_instruction::Instruction,
+        solana_keypair::{Keypair, keypair_from_seed, read_keypair_file, write_keypair_file},
         solana_presigner::Presigner,
         solana_pubkey::Pubkey,
-        solana_rpc_client::mock_sender_for_cli::SIGNATURE,
+        solana_rpc_client::{mock_sender::MocksMap, mock_sender_for_cli::SIGNATURE},
         solana_rpc_client_api::{
             request::RpcRequest,
             response::{Response, RpcResponseContext},
@@ -1949,6 +1954,66 @@ mod tests {
         solana_transaction_error::TransactionError,
         solana_transaction_status::TransactionConfirmationStatus,
     };
+
+    fn legacy_message(instructions: &[Instruction], payer: &Pubkey) -> VersionedMessage {
+        VersionedMessage::Legacy(solana_message::Message::new(instructions, Some(payer)))
+    }
+
+    fn v0_message(instructions: &[Instruction], payer: &Pubkey) -> VersionedMessage {
+        VersionedMessage::V0(
+            solana_message::v0::Message::try_compile(payer, instructions, &[], Hash::default())
+                .unwrap(),
+        )
+    }
+
+    fn v1_message(instructions: &[Instruction], payer: &Pubkey) -> VersionedMessage {
+        VersionedMessage::V1(
+            solana_message::v1::Message::try_compile_with_config(
+                payer,
+                instructions,
+                Hash::default(),
+                solana_message::v1::TransactionConfig::empty(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test_case::test_case(legacy_message; "legacy")]
+    #[test_case::test_case(v0_message; "v0")]
+    #[test_case::test_case(v1_message; "v1")]
+    fn test_sign_transaction(create_message: fn(&[Instruction], &Pubkey) -> VersionedMessage) {
+        let payer = Keypair::new();
+        let from = Keypair::new();
+        let instructions = [solana_system_interface::instruction::transfer(
+            &from.pubkey(),
+            &Pubkey::new_unique(),
+            1,
+        )];
+        let blockhash = Hash::new_unique();
+        let message = create_message(&instructions, &payer.pubkey());
+        let partial =
+            message_into_signed_transaction(message.clone(), &[&from], blockhash, true).unwrap();
+        let output = solana_cli_output::return_signers_data(
+            &partial,
+            &solana_cli_output::ReturnSignersConfig::default(),
+        );
+        assert_eq!(output.absent, vec![payer.pubkey().to_string()]);
+        assert_eq!(output.signers.len(), 1);
+        assert!(output.bad_sig.is_empty());
+        assert_eq!(*partial.message.recent_blockhash(), blockhash);
+        assert!(matches!(
+            message_into_signed_transaction(message.clone(), &[&from], blockhash, false),
+            Err(SignerError::NotEnoughSigners)
+        ));
+        assert!(matches!(
+            message_into_signed_transaction(message.clone(), &[&Keypair::new()], blockhash, true),
+            Err(SignerError::KeypairPubkeyMismatch)
+        ));
+        let tx =
+            message_into_signed_transaction(message, &[&from, &payer, &payer], blockhash, false)
+                .unwrap();
+        tx.verify_and_hash_message().unwrap();
+    }
 
     fn make_tmp_path(name: &str) -> String {
         let out_dir = std::env::var("FARF_DIR").unwrap_or_else(|_| "farf".to_string());
@@ -2265,6 +2330,14 @@ mod tests {
         let bob_keypair = Keypair::new();
         let bob_pubkey = bob_keypair.pubkey();
         let identity_keypair = Keypair::new();
+        // Feature check response: null value means feature is not active.
+        let feature_check_response = json!(Response {
+            context: RpcResponseContext {
+                slot: 1,
+                api_version: None
+            },
+            value: serde_json::Value::Null,
+        });
         let vote_account_info_response = json!(Response {
             context: RpcResponseContext {
                 slot: 1,
@@ -2278,9 +2351,13 @@ mod tests {
                 "rentEpoch": 1,
             }),
         });
-        let mut mocks = HashMap::new();
+        // Use MocksMap to queue multiple GetAccountInfo responses:
+        // 1. SIMD-0464 feature account (returns null = feature inactive)
+        // 2. Vote account
+        let mut mocks = MocksMap::default();
+        mocks.insert(RpcRequest::GetAccountInfo, feature_check_response);
         mocks.insert(RpcRequest::GetAccountInfo, vote_account_info_response);
-        let rpc_client = Some(Arc::new(RpcClient::new_mock_with_mocks(
+        let rpc_client = Some(Arc::new(RpcClient::new_mock_with_mocks_map(
             "".to_string(),
             mocks,
         )));
@@ -2291,7 +2368,13 @@ mod tests {
             identity_account: 2,
             authorized_voter: Some(bob_pubkey),
             authorized_withdrawer: bob_pubkey,
-            commission: 0,
+            commission: Some(0),
+            use_v2_instruction: false,
+
+            inflation_rewards_commission_bps: None,
+            inflation_rewards_collector: None,
+            block_revenue_commission_bps: None,
+            block_revenue_collector: None,
             sign_only: false,
             dump_transaction_message: false,
             blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2333,6 +2416,7 @@ mod tests {
             vote_account_pubkey: bob_pubkey,
             new_authorized_pubkey,
             vote_authorize: VoteAuthorize::Withdrawer,
+            use_v2_instruction: false,
             sign_only: false,
             dump_transaction_message: false,
             blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2570,7 +2654,13 @@ mod tests {
             identity_account: 2,
             authorized_voter: Some(bob_pubkey),
             authorized_withdrawer: bob_pubkey,
-            commission: 0,
+            commission: Some(0),
+            use_v2_instruction: false,
+
+            inflation_rewards_commission_bps: None,
+            inflation_rewards_collector: None,
+            block_revenue_commission_bps: None,
+            block_revenue_collector: None,
             sign_only: false,
             dump_transaction_message: false,
             blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2587,6 +2677,7 @@ mod tests {
             vote_account_pubkey: bob_pubkey,
             new_authorized_pubkey: bob_pubkey,
             vote_authorize: VoteAuthorize::Voter,
+            use_v2_instruction: false,
             sign_only: false,
             dump_transaction_message: false,
             blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2744,7 +2835,7 @@ mod tests {
         );
 
         //Test Transfer Subcommand, offline sign
-        let blockhash = Hash::new_from_array([1u8; 32]);
+        let blockhash = solana_hash::Hash::new_from_array([1u8; 32]);
         let blockhash_string = blockhash.to_string();
         let test_transfer = test_commands.clone().get_matches_from(vec![
             "test",

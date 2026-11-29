@@ -2,7 +2,7 @@
 
 use {
     crate::{counter::CounterPoint, datapoint::DataPoint},
-    crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError},
+    crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded},
     gethostname::gethostname,
     log::*,
     solana_cluster_type::ClusterType,
@@ -13,6 +13,7 @@ use {
         convert::Into,
         env,
         fmt::Write,
+        panic::PanicHookInfo,
         sync::{Arc, Barrier, Mutex, Once, RwLock},
         thread,
         time::{Duration, Instant, UNIX_EPOCH},
@@ -26,8 +27,6 @@ type CounterMap = HashMap<(&'static str, u64), CounterPoint>;
 pub enum MetricsError {
     #[error(transparent)]
     VarError(#[from] env::VarError),
-    #[error(transparent)]
-    ReqwestError(#[from] reqwest::Error),
     #[error("SOLANA_METRICS_CONFIG is invalid: '{0}'")]
     ConfigInvalid(String),
     #[error("SOLANA_METRICS_CONFIG is incomplete")]
@@ -65,7 +64,7 @@ pub struct MetricsAgent {
 pub trait MetricsWriter {
     // Write the points and empty the vector.  Called on the internal
     // MetricsAgent worker thread.
-    fn write(&self, points: Vec<DataPoint>);
+    fn write(&self, client: &reqwest::blocking::Client, points: Vec<DataPoint>);
 }
 
 struct InfluxDbMetricsWriter {
@@ -92,7 +91,7 @@ impl InfluxDbMetricsWriter {
 
         let write_url = format!(
             "{}/write?db={}&u={}&p={}&precision=n",
-            &config.host, &config.db, &config.username, &config.password
+            config.host, config.db, config.username, config.password
         );
 
         Ok(write_url)
@@ -117,15 +116,17 @@ pub fn serialize_points(points: &Vec<DataPoint>, host_id: &str) -> String {
     }
     let mut line = String::with_capacity(len);
     for point in points {
-        let _ = write!(line, "{},host_id={}", &point.name, host_id);
+        let _ = write!(line, "{},host_id={}", point.name, host_id);
         for (name, value) in point.tags.iter() {
             let _ = write!(line, ",{name}={value}");
         }
 
-        let mut first = true;
-        for (name, value) in point.fields.iter() {
-            let _ = write!(line, "{}{}={}", if first { ' ' } else { ',' }, name, value);
-            first = false;
+        let mut fields = point.fields.iter();
+        if let Some((name, value)) = fields.next() {
+            let _ = write!(line, " {name}={value}");
+            for (name, value) in fields {
+                let _ = write!(line, ",{name}={value}");
+            }
         }
         let timestamp = point.timestamp.duration_since(UNIX_EPOCH);
         let nanos = timestamp.unwrap().as_nanos();
@@ -135,24 +136,13 @@ pub fn serialize_points(points: &Vec<DataPoint>, host_id: &str) -> String {
 }
 
 impl MetricsWriter for InfluxDbMetricsWriter {
-    fn write(&self, points: Vec<DataPoint>) {
+    fn write(&self, client: &reqwest::blocking::Client, points: Vec<DataPoint>) {
         if let Some(ref write_url) = self.write_url {
             debug!("submitting {} points", points.len());
 
             let host_id = HOST_ID.read().unwrap();
 
             let line = serialize_points(&points, &host_id);
-
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build();
-            let client = match client {
-                Ok(client) => client,
-                Err(err) => {
-                    warn!("client instantiation failed: {err}");
-                    return;
-                }
-            };
 
             let response = client.post(write_url.as_str()).body(line).send();
             if let Ok(resp) = response {
@@ -259,6 +249,7 @@ impl MetricsAgent {
     // Returns an updated value for `last_write_time`.  Which is equal to `Instant::now()`, just
     // before `write` in updated.
     fn write(
+        client: &reqwest::blocking::Client,
         writer: &Arc<dyn MetricsWriter + Send + Sync>,
         max_points: usize,
         max_points_per_sec: usize,
@@ -270,14 +261,17 @@ impl MetricsAgent {
         let now = Instant::now();
         let secs_since_last_write = now.duration_since(last_write_time).as_secs();
 
-        writer.write(Self::combine_points(
-            max_points,
-            max_points_per_sec,
-            secs_since_last_write,
-            points_buffered,
-            points,
-            counters,
-        ));
+        writer.write(
+            client,
+            Self::combine_points(
+                max_points,
+                max_points_per_sec,
+                secs_since_last_write,
+                points_buffered,
+                points,
+                counters,
+            ),
+        );
 
         now
     }
@@ -296,11 +290,13 @@ impl MetricsAgent {
         let max_points = write_frequency.as_secs() as usize * max_points_per_sec;
 
         // Bind common arguments in the `Self::write()` call.
-        let write = |last_write_time: Instant,
+        let write = |client: &reqwest::blocking::Client,
+                     last_write_time: Instant,
                      points: &mut Vec<DataPoint>,
                      counters: &mut CounterMap|
          -> Instant {
             Self::write(
+                client,
                 writer,
                 max_points,
                 max_points_per_sec,
@@ -311,12 +307,18 @@ impl MetricsAgent {
             )
         };
 
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("metrics http client successfully instantiated");
+
         loop {
             match receiver.try_recv() {
                 Ok(cmd) => match cmd {
                     MetricsCommand::Flush(barrier) => {
                         debug!("metrics_thread: flush");
-                        last_write_time = write(last_write_time, &mut points, &mut counters);
+                        last_write_time =
+                            write(&client, last_write_time, &mut points, &mut counters);
                         barrier.wait();
                     }
                     MetricsCommand::Submit(point, level) => {
@@ -344,7 +346,7 @@ impl MetricsAgent {
 
             let now = Instant::now();
             if now.duration_since(last_write_time) >= write_frequency {
-                last_write_time = write(last_write_time, &mut points, &mut counters);
+                last_write_time = write(&client, last_write_time, &mut points, &mut counters);
             }
         }
 
@@ -488,23 +490,42 @@ pub fn metrics_config_sanity_check(cluster_type: ClusterType) -> Result<(), Metr
     Err(MetricsError::DbMismatch(msg))
 }
 
-pub fn query(q: &str) -> Result<String, MetricsError> {
-    let config = get_metrics_config()?;
-    let query_url = format!(
-        "{}/query?u={}&p={}&q={}",
-        &config.host, &config.username, &config.password, &q
-    );
-
-    let response = reqwest::blocking::get(query_url.as_str())?.text()?;
-
-    Ok(response)
-}
-
 /// Blocks until all pending points from previous calls to `submit` have been
 /// transmitted.
 pub fn flush() {
     let agent = get_singleton_agent();
     agent.flush();
+}
+
+pub fn submit_panic_datapoint(
+    program: &'static str,
+    version: &Option<String>,
+    panic_info: &PanicHookInfo,
+) {
+    let thread = thread::current().name().unwrap_or("unknown").to_string();
+    let location = panic_info
+        .location()
+        .map(|location| location.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let message = panic_info.to_string();
+    let version = version.clone().unwrap_or("unknown".to_string());
+
+    submit(
+        DataPoint::new("panic")
+            .add_field_str("program", program)
+            .add_field_str("thread", &thread)
+            // The 'one' field exists to give Kapacitor Alerts a numerical value
+            // to filter on
+            .add_field_i64("one", 1)
+            .add_field_str("message", &message)
+            .add_field_str("location", &location)
+            .add_field_str("version", &version)
+            .to_owned(),
+        Level::Error,
+    );
+
+    // Flush metrics immediately
+    flush();
 }
 
 /// Hook the panic handler to generate a data point on each panic
@@ -514,25 +535,7 @@ pub fn set_panic_hook(program: &'static str, version: Option<String>) {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |ono| {
             default_hook(ono);
-            let location = match ono.location() {
-                Some(location) => location.to_string(),
-                None => "?".to_string(),
-            };
-            submit(
-                DataPoint::new("panic")
-                    .add_field_str("program", program)
-                    .add_field_str("thread", thread::current().name().unwrap_or("?"))
-                    // The 'one' field exists to give Kapacitor Alerts a numerical value
-                    // to filter on
-                    .add_field_i64("one", 1)
-                    .add_field_str("message", &ono.to_string())
-                    .add_field_str("location", &location)
-                    .add_field_str("version", version.as_ref().unwrap_or(&"".to_string()))
-                    .to_owned(),
-                Level::Error,
-            );
-            // Flush metrics immediately
-            flush();
+            submit_panic_datapoint(program, &version, ono);
 
             // Exit cleanly so the process don't limp along in a half-dead state
             std::process::exit(1);
@@ -565,7 +568,7 @@ pub mod test_mocks {
     }
 
     impl MetricsWriter for MockMetricsWriter {
-        fn write(&self, points: Vec<DataPoint>) {
+        fn write(&self, _client: &reqwest::blocking::Client, points: Vec<DataPoint>) {
             assert!(!points.is_empty());
 
             let new_points = points.len();

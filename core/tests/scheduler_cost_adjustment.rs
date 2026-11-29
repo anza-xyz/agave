@@ -1,13 +1,14 @@
 #![cfg(test)]
 use {
     solana_account::{Account, ReadableAccount},
-    solana_clock::MAX_PROCESSING_AGE,
     solana_compute_budget::compute_budget_limits::MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT,
     solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_cost_model::cost_model::CostModel,
-    solana_genesis_config::{create_genesis_config, GenesisConfig},
-    solana_instruction::{error::InstructionError, AccountMeta, Instruction},
+    solana_genesis_config::{GenesisConfig, create_genesis_config},
+    solana_instruction::{AccountMeta, Instruction},
+    solana_instruction_error::InstructionError,
     solana_keypair::Keypair,
+    solana_leader_schedule::SlotLeader,
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_message::Message,
     solana_native_token::LAMPORTS_PER_SOL,
@@ -66,7 +67,7 @@ impl TestSetup {
         let bank = Bank::new_from_parent_with_bank_forks(
             &bank_forks,
             bank,
-            &Pubkey::default(),
+            SlotLeader::default(),
             self.genesis_config
                 .epoch_schedule
                 .get_first_slot_in_epoch(1),
@@ -88,7 +89,6 @@ impl TestSetup {
         let commit_result = bank
             .load_execute_and_commit_transactions(
                 &batch,
-                MAX_PROCESSING_AGE,
                 ExecutionRecordingConfig::new_single_setting(false),
                 &mut ExecuteTimings::default(),
                 None,
@@ -129,13 +129,13 @@ impl TestSetup {
 
     fn memo_ix(&self) -> (Instruction, u32) {
         // construct a memo instruction that would consume more CU than DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT
-        let memo = "The quick brown fox jumped over the lazy dog. ".repeat(22) + "!";
+        let memo = "The quick brown fox jumped over the lazy dog. ".repeat(20) + "!";
         let memo_ix = spl_memo_interface::instruction::build_memo(
             &spl_memo_interface::v3::id(),
             memo.as_bytes(),
             &[],
         );
-        let memo_ix_cost = 356_963;
+        let memo_ix_cost = 324_683;
 
         (memo_ix, memo_ix_cost)
     }
@@ -161,7 +161,7 @@ impl TestSetup {
             let lamports = self.genesis_config.rent.minimum_balance(space);
 
             let mut data = vec![0; space];
-            bincode::serialize_into(
+            wincode::serialize_into(
                 &mut data[..metadata_offset],
                 &UpgradeableLoaderState::Buffer {
                     authority_address: Some(upgrade_authority_address),
@@ -268,7 +268,7 @@ fn test_builtin_ix_cost_adjustment_with_memo_no_cu_limit() {
     test_setup.install_memo_program_account();
     let (memo_ix, _memo_ix_cost) = test_setup.memo_ix();
 
-    // A simple transfer ix, and a bpf ix (memo_ix) that needs 356_963 CUs
+    // A simple transfer ix, and a bpf ix (memo_ix) that needs 324_683 CUs
     // Cost model & Compute budget: reserve/allocate CU for 1 builtin and 1 non-builtin
     //   (3_000 + 200_000) = 203_000 CUs (note: less than memo_ix needs)
     // VM Execution: consume all allocated CUs, then fail
@@ -282,7 +282,7 @@ fn test_builtin_ix_cost_adjustment_with_memo_no_cu_limit() {
     };
     assert_eq!(
         expected,
-        test_setup.execute_test_transaction(&[test_setup.transfer_ix(), memo_ix.clone()],)
+        test_setup.execute_test_transaction(&[test_setup.transfer_ix(), memo_ix],)
     );
 }
 
@@ -296,7 +296,7 @@ fn test_builtin_ix_cost_adjustment_with_memo_and_cu_limit() {
         + solana_system_program::system_processor::DEFAULT_COMPUTE_UNITS as u32
         + solana_compute_budget_program::DEFAULT_COMPUTE_UNITS as u32;
 
-    // A simple transfer ix, and a bpf ix (memo_ix) that needs 356_963 CUs,
+    // A simple transfer ix, and a bpf ix (memo_ix) that needs 324_683 CUs,
     // and a compute-budget instruction that requests exact amount CUs.
     // Cost model & Compute budget: reserve/allocate requested CUs
     // VM Execution: consume all allocated CUs, then succeed
@@ -310,7 +310,7 @@ fn test_builtin_ix_cost_adjustment_with_memo_and_cu_limit() {
         expected,
         test_setup.execute_test_transaction(&[
             test_setup.transfer_ix(),
-            memo_ix.clone(),
+            memo_ix,
             test_setup.set_cu_limit_ix(cu_limit)
         ],)
     );
@@ -393,7 +393,7 @@ fn test_builtin_ix_precompiled() {
     };
     assert_eq!(
         expected,
-        test_setup.execute_test_transaction(&[Instruction::new_with_bincode(
+        test_setup.execute_test_transaction(&[Instruction::new_with_bytes(
             secp256k1_program::id(),
             &[0u8],
             // Add a dummy account to generate a unique transaction

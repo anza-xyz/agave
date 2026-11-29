@@ -3,6 +3,7 @@ use {
         admin_rpc_service, cli, commands::FromClapArgMatches, dashboard::Dashboard,
         ledger_lockfile, lock_ledger, println_name_value,
     },
+    agave_votor::vote_history_storage::FileVoteHistoryStorage,
     clap::{crate_name, value_t, value_t_or_exit, values_t_or_exit},
     crossbeam_channel::unbounded,
     itertools::Itertools,
@@ -10,15 +11,16 @@ use {
     solana_account::AccountSharedData,
     solana_accounts_db::accounts_index::{AccountIndex, AccountSecondaryIndexes},
     solana_clap_utils::{
-        input_parsers::{pubkey_of, pubkeys_of, value_of},
+        input_parsers::{pubkey_of, pubkeys_of},
         input_validators::normalize_to_url_if_moniker,
     },
     solana_clock::Slot,
     solana_core::consensus::tower_storage::FileTowerStorage,
     solana_epoch_schedule::EpochSchedule,
-    solana_faucet::faucet::{run_faucet, Faucet},
+    solana_faucet::faucet::{Faucet, run_faucet},
     solana_inflation::Inflation,
-    solana_keypair::{read_keypair_file, write_keypair_file, Keypair},
+    solana_keypair::{Keypair, read_keypair_file, write_keypair_file},
+    solana_ledger::blockstore_options::BlockstoreCleanupStrategy,
     solana_native_token::sol_str_to_lamports,
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
@@ -37,13 +39,12 @@ use {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         path::{Path, PathBuf},
         process::exit,
-        sync::{Arc, Mutex, RwLock},
+        sync::{Arc, Mutex},
         thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
     },
 };
 
-#[cfg(not(any(target_env = "msvc", target_os = "freebsd")))]
 #[global_allocator]
 static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
@@ -125,13 +126,22 @@ fn main() {
         );
 
         let _ = fs::remove_file(&validator_log_symlink);
-        symlink::symlink_file(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
+        agave_fs::symlink(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
 
         Some(ledger_path.join(validator_log_with_timestamp))
     } else {
         None
     };
     agave_logger::initialize_logging(logfile);
+    // NB: Align with agave to exit if any thread panics.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Call the default hook.
+        default_hook(info);
+
+        // Force a process exit (no stack unwind).
+        std::process::exit(1);
+    }));
 
     info!("{} {}", crate_name!(), solana_version::version!());
     info!("Starting validator with: {:#?}", std::env::args_os());
@@ -376,6 +386,12 @@ fn main() {
     });
 
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
+    if matches.is_present("alpenglow") {
+        println!(
+            "Warning: --alpenglow is deprecated to be removed in a future release, \
+             solana-test-validator will always run alpenglow"
+        );
+    }
 
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
         for (name, long) in &[
@@ -400,8 +416,20 @@ fn main() {
         );
     }
 
+    let cleanup_strategy = if matches.is_present("limit_ledger_size") {
+        println!("Warning: --limit-ledger-size is deprecated, use --limit-blockstore-size instead");
+        // Use `.unwrap_or()` here instead of setting `.default_value()` on the
+        // argument; `.default_value()` would create problems because
+        // --limit-leder-size and --limit-blockstore-size are conflicting
+        let limit = value_t!(matches, "limit_ledger_size", u64).unwrap_or(10_000);
+        BlockstoreCleanupStrategy::CountDataShreds(limit)
+    } else {
+        let limit = value_t_or_exit!(matches, "limit_blockstore_size", u64);
+        BlockstoreCleanupStrategy::CountDataAndCodingShreds(limit)
+    };
+
     let mut genesis = TestValidatorGenesis::default();
-    genesis.max_ledger_shreds = value_of(&matches, "limit_ledger_size");
+    genesis.blockstore_cleanup_strategy = cleanup_strategy;
     genesis.max_genesis_archive_unpacked_size = Some(u64::MAX);
     genesis.log_messages_bytes_limit = value_t!(matches, "log_messages_bytes_limit", usize).ok();
     genesis.transaction_account_lock_limit =
@@ -409,8 +437,9 @@ fn main() {
     genesis.enable_scheduler_bindings = matches.is_present("enable_scheduler_bindings");
 
     let tower_storage = Arc::new(FileTowerStorage::new(ledger_path.clone()));
+    let vote_history_storage = Arc::new(FileVoteHistoryStorage::new(ledger_path.clone()));
 
-    let admin_service_post_init = Arc::new(RwLock::new(None));
+    let admin_service_post_init = genesis.admin_rpc_service_post_init.clone();
     // If geyser_plugin_config value is invalid, the validator will exit when the values are extracted below
     let (rpc_to_plugin_manager_sender, rpc_to_plugin_manager_receiver) =
         if matches.is_present("geyser_plugin_config") {
@@ -431,6 +460,7 @@ fn main() {
             staked_nodes_overrides: genesis.staked_nodes_overrides.clone(),
             post_init: admin_service_post_init,
             tower_storage: tower_storage.clone(),
+            vote_history_storage: vote_history_storage.clone(),
             rpc_to_plugin_manager_sender,
         },
     );
@@ -481,8 +511,7 @@ fn main() {
         .unwrap_or_else(|e| {
             println!("Error: add_accounts_from_directories failed: {e}");
             exit(1);
-        })
-        .deactivate_features(&features_to_deactivate);
+        });
 
     genesis.rpc_config(JsonRpcConfig {
         enable_rpc_transaction_history: true,
@@ -493,66 +522,68 @@ fn main() {
         ..JsonRpcConfig::default_for_test()
     });
 
-    if !accounts_to_clone.is_empty() {
-        if let Err(e) = genesis.clone_accounts(
+    if !accounts_to_clone.is_empty()
+        && let Err(e) = genesis.clone_accounts(
             accounts_to_clone,
             cluster_rpc_client
                 .as_ref()
                 .expect("--clone-account requires --json-rpc-url argument"),
             false,
-        ) {
-            println!("Error: clone_accounts failed: {e}");
-            exit(1);
-        }
+        )
+    {
+        println!("Error: clone_accounts failed: {e}");
+        exit(1);
     }
 
-    if !alt_accounts_to_clone.is_empty() {
-        if let Err(e) = genesis.deep_clone_address_lookup_table_accounts(
+    if !alt_accounts_to_clone.is_empty()
+        && let Err(e) = genesis.deep_clone_address_lookup_table_accounts(
             alt_accounts_to_clone,
             cluster_rpc_client
                 .as_ref()
                 .expect("--deep-clone-address-lookup-table requires --json-rpc-url argument"),
-        ) {
-            println!("Error: alt_accounts_to_clone failed: {e}");
-            exit(1);
-        }
+        )
+    {
+        println!("Error: alt_accounts_to_clone failed: {e}");
+        exit(1);
     }
 
-    if !accounts_to_maybe_clone.is_empty() {
-        if let Err(e) = genesis.clone_accounts(
+    if !accounts_to_maybe_clone.is_empty()
+        && let Err(e) = genesis.clone_accounts(
             accounts_to_maybe_clone,
             cluster_rpc_client
                 .as_ref()
                 .expect("--maybe-clone requires --json-rpc-url argument"),
             true,
-        ) {
-            println!("Error: clone_accounts failed: {e}");
-            exit(1);
-        }
+        )
+    {
+        println!("Error: clone_accounts failed: {e}");
+        exit(1);
     }
 
-    if !upgradeable_programs_to_clone.is_empty() {
-        if let Err(e) = genesis.clone_upgradeable_programs(
+    if !upgradeable_programs_to_clone.is_empty()
+        && let Err(e) = genesis.clone_upgradeable_programs(
             upgradeable_programs_to_clone,
             cluster_rpc_client
                 .as_ref()
                 .expect("--clone-upgradeable-program requires --json-rpc-url argument"),
-        ) {
-            println!("Error: clone_upgradeable_programs failed: {e}");
-            exit(1);
-        }
+        )
+    {
+        println!("Error: clone_upgradeable_programs failed: {e}");
+        exit(1);
     }
 
-    if clone_feature_set {
-        if let Err(e) = genesis.clone_feature_set(
+    if clone_feature_set
+        && let Err(e) = genesis.clone_feature_set(
             cluster_rpc_client
                 .as_ref()
                 .expect("--clone-feature-set requires --json-rpc-url argument"),
-        ) {
-            println!("Error: clone_feature_set failed: {e}");
-            exit(1);
-        }
+        )
+    {
+        println!("Error: clone_feature_set failed: {e}");
+        exit(1);
     }
+
+    genesis.deactivate_features(&features_to_deactivate);
 
     if let Some(warp_slot) = warp_slot {
         genesis.warp_slot(warp_slot);
@@ -569,7 +600,7 @@ fn main() {
             /* enable_warmup_epochs = */ false,
         ));
 
-        genesis.rent = Rent::with_slots_per_epoch(slots_per_epoch);
+        genesis.rent = Rent::default();
     }
 
     if let Some(inflation_fixed) = inflation_fixed {

@@ -2,7 +2,7 @@ pub use solana_address::Address;
 use {
     crate::response::RpcSimulateTransactionResult,
     serde::{Deserialize, Serialize},
-    serde_json::{json, Value},
+    serde_json::{Value, json},
     solana_clock::Slot,
     std::fmt,
     thiserror::Error,
@@ -16,6 +16,7 @@ pub enum RpcRequest {
     GetBalance,
     GetBlock,
     GetBlockHeight,
+    GetBlockCommitment,
     GetBlockProduction,
     GetBlocks,
     GetBlocksWithLimit,
@@ -47,6 +48,8 @@ pub enum RpcRequest {
     GetSlot,
     GetSlotLeader,
     GetSlotLeaders,
+    GetAgGenesisCert,
+    GetVatActiveSetRankMap,
     GetStorageTurn,
     GetStorageTurnRate,
     GetSlotsPerSegment,
@@ -71,16 +74,17 @@ pub enum RpcRequest {
     SignVote,
 }
 
-#[allow(deprecated)]
-impl fmt::Display for RpcRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let method = match self {
+impl RpcRequest {
+    #[allow(deprecated)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
             RpcRequest::Custom { method } => method,
             RpcRequest::DeregisterNode => "deregisterNode",
             RpcRequest::GetAccountInfo => "getAccountInfo",
             RpcRequest::GetBalance => "getBalance",
             RpcRequest::GetBlock => "getBlock",
             RpcRequest::GetBlockHeight => "getBlockHeight",
+            RpcRequest::GetBlockCommitment => "getBlockCommitment",
             RpcRequest::GetBlockProduction => "getBlockProduction",
             RpcRequest::GetBlocks => "getBlocks",
             RpcRequest::GetBlocksWithLimit => "getBlocksWithLimit",
@@ -112,6 +116,8 @@ impl fmt::Display for RpcRequest {
             RpcRequest::GetSlot => "getSlot",
             RpcRequest::GetSlotLeader => "getSlotLeader",
             RpcRequest::GetSlotLeaders => "getSlotLeaders",
+            RpcRequest::GetAgGenesisCert => "getAgGenesisCert",
+            RpcRequest::GetVatActiveSetRankMap => "getVatActiveSetRankMap",
             RpcRequest::GetStakeMinimumDelegation => "getStakeMinimumDelegation",
             RpcRequest::GetStorageTurn => "getStorageTurn",
             RpcRequest::GetStorageTurnRate => "getStorageTurnRate",
@@ -134,9 +140,13 @@ impl fmt::Display for RpcRequest {
             RpcRequest::SendTransaction => "sendTransaction",
             RpcRequest::SimulateTransaction => "simulateTransaction",
             RpcRequest::SignVote => "signVote",
-        };
+        }
+    }
+}
 
-        write!(f, "{method}")
+impl fmt::Display for RpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_str())
     }
 }
 
@@ -146,6 +156,7 @@ pub const MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS_SLOT_RANGE: u64 = 10_000;
 pub const MAX_GET_CONFIRMED_BLOCKS_RANGE: u64 = 500_000;
 pub const MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT: usize = 1_000;
 pub const MAX_MULTIPLE_ACCOUNTS: usize = 100;
+pub const MAX_GET_INFLATION_REWARD_ADDRESSES: usize = 32;
 pub const NUM_LARGEST_ACCOUNTS: usize = 20;
 pub const MAX_GET_PROGRAM_ACCOUNT_FILTERS: usize = 4;
 pub const MAX_GET_SLOT_LEADERS: usize = 5000;

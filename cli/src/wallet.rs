@@ -1,18 +1,19 @@
 use {
     crate::{
         cli::{
-            log_instruction_custom_error, request_and_confirm_airdrop, CliCommand, CliCommandInfo,
-            CliConfig, CliError, ProcessResult,
+            CliCommand, CliCommandInfo, CliConfig, CliError, ProcessResult,
+            log_instruction_custom_error, message_into_signed_transaction,
+            request_and_confirm_airdrop,
         },
-        compute_budget::{ComputeUnitConfig, WithComputeUnitConfig},
-        memo::WithMemo,
+        compute_budget::ComputeUnitConfig,
+        message_builder::MessageBuilder,
         nonce::check_nonce_account,
-        spend_utils::{resolve_spend_tx_and_check_account_balances, SpendAmount},
+        spend_utils::{SpendAmount, resolve_spend_tx_and_check_account_balances},
     },
-    clap::{value_t_or_exit, App, Arg, ArgMatches, SubCommand},
+    clap::{App, Arg, ArgMatches, SubCommand, value_t_or_exit},
     hex::FromHex,
     solana_clap_utils::{
-        compute_budget::{compute_unit_price_arg, ComputeUnitLimit, COMPUTE_UNIT_PRICE_ARG},
+        compute_budget::{COMPUTE_UNIT_PRICE_ARG, ComputeUnitLimit, compute_unit_price_arg},
         fee_payer::*,
         hidden_unless_forced,
         input_parsers::*,
@@ -23,13 +24,13 @@ use {
         offline::*,
     },
     solana_cli_output::{
-        display::{build_balance_message, BuildBalanceMessageConfig},
-        return_signers_with_config, CliAccount, CliBalance, CliFindProgramDerivedAddress,
-        CliSignatureVerificationStatus, CliTransaction, CliTransactionConfirmation, OutputFormat,
-        ReturnSignersConfig,
+        CliAccount, CliBalance, CliFindProgramDerivedAddress, CliSignatureVerificationStatus,
+        CliTransaction, CliTransactionConfirmation, OutputFormat, ReturnSignersConfig,
+        display::{BuildBalanceMessageConfig, build_balance_message},
+        return_signers_with_config,
+        stdout::writeln_stdout,
     },
     solana_commitment_config::CommitmentConfig,
-    solana_message::Message,
     solana_offchain_message::OffchainMessage,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
@@ -39,7 +40,7 @@ use {
     solana_sdk_ids::{stake, system_program},
     solana_signature::Signature,
     solana_system_interface::{error::SystemError, instruction as system_instruction},
-    solana_transaction::{versioned::VersionedTransaction, Transaction},
+    solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::{
         EncodableWithMeta, EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction,
         TransactionBinaryEncoding, UiTransactionEncoding,
@@ -498,6 +499,95 @@ pub fn parse_create_address_with_seed(
     })
 }
 
+fn parse_structured_seed(value: &str) -> Result<Vec<u8>, CliError> {
+    let (prefix, value) = value
+        .split_once(':')
+        .ok_or_else(|| CliError::BadParameter("SEED".to_string()))?;
+
+    let invalid_seed =
+        |err: String| CliError::BadParameter(format!("Invalid seed {prefix}:{value}: {err}"));
+
+    match prefix {
+        "pubkey" => Ok(Pubkey::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_bytes()
+            .to_vec()),
+        "string" => Ok(value.as_bytes().to_vec()),
+        "hex" => Ok(Vec::<u8>::from_hex(value).map_err(|err| invalid_seed(err.to_string()))?),
+        "u8" => Ok(u8::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "u16le" => Ok(u16::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "u32le" => Ok(u32::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "u64le" => Ok(u64::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "u128le" => Ok(u128::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "i16le" => Ok(i16::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "i32le" => Ok(i32::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "i64le" => Ok(i64::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "i128le" => Ok(i128::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_le_bytes()
+            .to_vec()),
+        "u16be" => Ok(u16::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "u32be" => Ok(u32::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "u64be" => Ok(u64::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "u128be" => Ok(u128::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "i16be" => Ok(i16::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "i32be" => Ok(i32::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "i64be" => Ok(i64::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        "i128be" => Ok(i128::from_str(value)
+            .map_err(|err| invalid_seed(err.to_string()))?
+            .to_be_bytes()
+            .to_vec()),
+        _ => Err(CliError::BadParameter(format!(
+            "Invalid seed prefix: {prefix}"
+        ))),
+    }
+}
+
 pub fn parse_find_program_derived_address(
     matches: &ArgMatches<'_>,
 ) -> Result<CliCommandInfo, CliError> {
@@ -507,35 +597,10 @@ pub fn parse_find_program_derived_address(
         .values_of("seeds")
         .map(|seeds| {
             seeds
-                .map(|value| {
-                    let (prefix, value) = value.split_once(':').unwrap();
-                    match prefix {
-                        "pubkey" => Pubkey::from_str(value).unwrap().to_bytes().to_vec(),
-                        "string" => value.as_bytes().to_vec(),
-                        "hex" => Vec::<u8>::from_hex(value).unwrap(),
-                        "u8" => u8::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "u16le" => u16::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "u32le" => u32::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "u64le" => u64::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "u128le" => u128::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "i16le" => i16::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "i32le" => i32::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "i64le" => i64::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "i128le" => i128::from_str(value).unwrap().to_le_bytes().to_vec(),
-                        "u16be" => u16::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "u32be" => u32::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "u64be" => u64::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "u128be" => u128::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "i16be" => i16::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "i32be" => i32::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "i64be" => i64::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        "i128be" => i128::from_str(value).unwrap().to_be_bytes().to_vec(),
-                        // Must be unreachable due to arg validator
-                        _ => unreachable!("parse_find_program_derived_address: {prefix}:{value}"),
-                    }
-                })
-                .collect::<Vec<_>>()
+                .map(parse_structured_seed)
+                .collect::<Result<Vec<_>, CliError>>()
         })
+        .transpose()?
         .unwrap_or_default();
 
     Ok(CliCommandInfo::without_signers(
@@ -548,7 +613,7 @@ pub fn parse_transfer(
     default_signer: &DefaultSigner,
     wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
 ) -> Result<CliCommandInfo, CliError> {
-    let amount = SpendAmount::new_from_matches(matches, "amount");
+    let amount = SpendAmount::new_from_matches(matches, "amount")?;
     let to = pubkey_of_signer(matches, "to", wallet_manager)?.unwrap();
     let sign_only = matches.is_present(SIGN_ONLY_ARG.name);
     let dump_transaction_message = matches.is_present(DUMP_TRANSACTION_MESSAGE.name);
@@ -697,30 +762,55 @@ pub async fn process_airdrop(
     } else {
         config.pubkey()?
     };
-    println!(
+    writeln_stdout(format_args!(
         "Requesting airdrop of {}",
         build_balance_message(lamports, false, true),
-    );
+    ))?;
 
     let pre_balance = rpc_client.get_balance(&pubkey).await?;
 
-    let result = request_and_confirm_airdrop(rpc_client, config, &pubkey, lamports).await;
-    if let Ok(signature) = result {
-        let signature_cli_message = log_instruction_custom_error::<SystemError>(result, config)?;
-        println!("{signature_cli_message}");
+    match request_and_confirm_airdrop(rpc_client, config, &pubkey, lamports).await {
+        Ok(signature) => {
+            let signature_cli_message =
+                log_instruction_custom_error::<SystemError>(Ok(signature), config)?;
+            writeln_stdout(format_args!("{signature_cli_message}"))?;
 
-        let current_balance = rpc_client.get_balance(&pubkey).await?;
+            let current_balance = rpc_client.get_balance(&pubkey).await?;
 
-        if current_balance < pre_balance.saturating_add(lamports) {
-            println!("Balance unchanged");
-            println!("Run `solana confirm -v {signature:?}` for more info");
-            Ok("".to_string())
-        } else {
-            Ok(build_balance_message(current_balance, false, true))
+            if current_balance < pre_balance.saturating_add(lamports) {
+                writeln_stdout(format_args!("Balance unchanged"))?;
+                writeln_stdout(format_args!(
+                    "Run `solana confirm -v {signature:?}` for more info"
+                ))?;
+                Ok("".to_string())
+            } else {
+                Ok(build_balance_message(current_balance, false, true))
+            }
         }
-    } else {
-        log_instruction_custom_error::<SystemError>(result, config)
+        Err(err) => log_instruction_custom_error::<SystemError>(Err(err), config).map_err(|err| {
+            match web_faucet_url(&config.json_rpc_url, &pubkey) {
+                Some(url) => format!(
+                    "{err}\n\nThe CLI faucet is closed on this cluster. Request an airdrop \
+                     at:\n{url}"
+                )
+                .into(),
+                None => err,
+            }
+        }),
     }
+}
+
+fn web_faucet_url(json_rpc_url: &str, pubkey: &Pubkey) -> Option<String> {
+    let cluster = if json_rpc_url.contains("testnet") {
+        "testnet"
+    } else if json_rpc_url.contains("devnet") {
+        "devnet"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "https://faucet.solana.com/?walletAddress={pubkey}&cluster={cluster}"
+    ))
 }
 
 pub async fn process_balance(
@@ -767,7 +857,8 @@ pub async fn process_confirm(
                             RpcTransactionConfig {
                                 encoding: Some(UiTransactionEncoding::Base64),
                                 commitment: Some(CommitmentConfig::confirmed()),
-                                max_supported_transaction_version: Some(0),
+                                max_supported_transaction_version: Some(1),
+                                min_context_slot: None,
                             },
                         )
                         .await
@@ -926,37 +1017,37 @@ pub async fn process_transfer(
     };
     let build_message = |lamports| {
         let ixs = if let Some((base_pubkey, seed, program_id, from_pubkey)) = with_seed.as_ref() {
-            vec![system_instruction::transfer_with_seed(
+            MessageBuilder::new(vec![system_instruction::transfer_with_seed(
                 from_pubkey,
                 base_pubkey,
                 seed.clone(),
                 program_id,
                 to,
                 lamports,
-            )]
+            )])
             .with_memo(memo)
             .with_compute_unit_config(&ComputeUnitConfig {
                 compute_unit_price,
                 compute_unit_limit,
             })
         } else {
-            vec![system_instruction::transfer(&from_pubkey, to, lamports)]
-                .with_memo(memo)
-                .with_compute_unit_config(&ComputeUnitConfig {
-                    compute_unit_price,
-                    compute_unit_limit,
-                })
+            MessageBuilder::new(vec![system_instruction::transfer(
+                &from_pubkey,
+                to,
+                lamports,
+            )])
+            .with_memo(memo)
+            .with_compute_unit_config(&ComputeUnitConfig {
+                compute_unit_price,
+                compute_unit_limit,
+            })
         };
 
         if let Some(nonce_account) = &nonce_account {
-            Message::new_with_nonce(
-                ixs,
-                Some(&fee_payer.pubkey()),
-                nonce_account,
-                &nonce_authority.pubkey(),
-            )
+            ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+                .build(&fee_payer.pubkey())
         } else {
-            Message::new(&ixs, Some(&fee_payer.pubkey()))
+            ixs.build(&fee_payer.pubkey())
         }
     };
 
@@ -967,15 +1058,29 @@ pub async fn process_transfer(
         &recent_blockhash,
         &from_pubkey,
         &fee_payer.pubkey(),
-        compute_unit_limit,
+        &ComputeUnitConfig {
+            compute_unit_limit,
+            compute_unit_price,
+        },
         build_message,
         config.commitment,
     )
     .await?;
-    let mut tx = Transaction::new_unsigned(message);
 
+    if !sign_only && let Some(nonce_account) = &nonce_account {
+        let nonce_account =
+            solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
+                rpc_client,
+                nonce_account,
+                config.commitment,
+            )
+            .await?;
+        check_nonce_account(&nonce_account, &nonce_authority.pubkey(), &recent_blockhash)?;
+    }
+
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -984,18 +1089,6 @@ pub async fn process_transfer(
             },
         )
     } else {
-        if let Some(nonce_account) = &nonce_account {
-            let nonce_account =
-                solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
-                    rpc_client,
-                    nonce_account,
-                    config.commitment,
-                )
-                .await?;
-            check_nonce_account(&nonce_account, &nonce_authority.pubkey(), &recent_blockhash)?;
-        }
-
-        tx.try_sign(&config.signers, recent_blockhash)?;
         let result = if no_wait {
             rpc_client
                 .send_transaction_with_config(&tx, config.send_transaction_config)
@@ -1036,5 +1129,34 @@ pub fn process_verify_offchain_signature(
         Ok("Signature is valid".to_string())
     } else {
         Err(CliError::InvalidSignature.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_web_faucet_url() {
+        let pubkey = Pubkey::new_unique();
+        let expected = |cluster: &str| {
+            Some(format!(
+                "https://faucet.solana.com/?walletAddress={pubkey}&cluster={cluster}"
+            ))
+        };
+
+        assert_eq!(
+            web_faucet_url("https://api.devnet.solana.com", &pubkey),
+            expected("devnet")
+        );
+        assert_eq!(
+            web_faucet_url("https://api.testnet.solana.com", &pubkey),
+            expected("testnet")
+        );
+        assert_eq!(
+            web_faucet_url("https://api.mainnet.solana.com", &pubkey),
+            None
+        );
+        assert_eq!(web_faucet_url("http://localhost:8899", &pubkey), None);
     }
 }

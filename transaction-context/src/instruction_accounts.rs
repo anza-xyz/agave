@@ -1,10 +1,10 @@
 use {
     crate::{
-        IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION, TransactionContext,
+        IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION, transaction::TransactionContext,
         transaction_accounts::AccountRefMut,
     },
     solana_account::{ReadableAccount, WritableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
 };
 
@@ -56,6 +56,7 @@ impl InstructionAccount {
 }
 
 /// Shared account borrowed from the TransactionContext and an InstructionContext.
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 #[derive(Debug)]
 pub struct BorrowedInstructionAccount<'a, 'ix_data> {
     pub(crate) transaction_context: &'a TransactionContext<'ix_data>,
@@ -64,6 +65,7 @@ pub struct BorrowedInstructionAccount<'a, 'ix_data> {
     pub(crate) index_in_transaction_of_instruction_program: IndexOfAccount,
 }
 
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl BorrowedInstructionAccount<'_, '_> {
     /// Returns the index of this account (transaction wide)
     #[inline]
@@ -86,7 +88,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Assignes the owner of this account (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn set_owner(&mut self, pubkey: &[u8]) -> Result<(), InstructionError> {
         // Only the owner can assign a new owner
         if !self.is_owned_by_current_program() {
@@ -116,7 +117,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Overwrites the number of lamports of this account (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn set_lamports(&mut self, lamports: u64) -> Result<(), InstructionError> {
         // An account not owned by the program cannot have its balance decrease
         if !self.is_owned_by_current_program() && lamports < self.get_lamports() {
@@ -134,7 +134,6 @@ impl BorrowedInstructionAccount<'_, '_> {
 
         let lamports_balance = (lamports as i128).saturating_sub(old_lamports as i128);
         self.transaction_context
-            .accounts
             .add_lamports_delta(lamports_balance)?;
 
         self.touch()?;
@@ -143,7 +142,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Adds lamports to this account (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn checked_add_lamports(&mut self, lamports: u64) -> Result<(), InstructionError> {
         self.set_lamports(
             self.get_lamports()
@@ -153,7 +151,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Subtracts lamports from this account (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn checked_sub_lamports(&mut self, lamports: u64) -> Result<(), InstructionError> {
         self.set_lamports(
             self.get_lamports()
@@ -169,7 +166,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Returns a writable slice of the account data (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn get_data_mut(&mut self) -> Result<&mut [u8], InstructionError> {
         self.can_data_be_changed()?;
         self.touch()?;
@@ -181,7 +177,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     ///
     /// Call this when you have a slice of data you do not own and want to
     /// replace the account data with it.
-    #[cfg(not(target_os = "solana"))]
     pub fn set_data_from_slice(&mut self, data: &[u8]) -> Result<(), InstructionError> {
         self.can_data_be_resized(data.len())?;
         self.touch()?;
@@ -198,7 +193,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     /// Resizes the account data (transaction wide)
     ///
     /// Fills it with zeros at the end if is extended or truncates at the end otherwise.
-    #[cfg(not(target_os = "solana"))]
     pub fn set_data_length(&mut self, new_length: usize) -> Result<(), InstructionError> {
         self.can_data_be_resized(new_length)?;
         // don't touch the account if the length does not change
@@ -212,7 +206,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Appends all elements in a slice to the account
-    #[cfg(not(target_os = "solana"))]
     pub fn extend_from_slice(&mut self, data: &[u8]) -> Result<(), InstructionError> {
         let new_len = self.get_data().len().saturating_add(data.len());
         self.can_data_be_resized(new_len)?;
@@ -238,12 +231,10 @@ impl BorrowedInstructionAccount<'_, '_> {
     ///
     /// During account serialization, if an account is shared it'll get mapped as CoW, else it'll
     /// get mapped directly as writable.
-    #[cfg(not(target_os = "solana"))]
     pub fn is_shared(&self) -> bool {
         self.account.is_shared()
     }
 
-    #[cfg(not(target_os = "solana"))]
     fn make_data_mut(&mut self) {
         // if the account is still shared, it means this is the first time we're
         // about to write into it. Make the account mutable by copying it in a
@@ -257,27 +248,34 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Deserializes the account data into a state
-    #[cfg(all(not(target_os = "solana"), feature = "bincode"))]
-    pub fn get_state<T: serde::de::DeserializeOwned>(&self) -> Result<T, InstructionError> {
-        bincode::deserialize(self.account.data()).map_err(|_| InstructionError::InvalidAccountData)
+    #[cfg(feature = "wincode")]
+    pub fn get_state<T>(&self) -> Result<T, InstructionError>
+    where
+        T: for<'de> wincode::SchemaRead<'de, solana_account::WincodeConfig, Dst = T>,
+    {
+        wincode::config::deserialize(self.account.data(), solana_account::WINCODE_CONFIG)
+            .map_err(|_| InstructionError::InvalidAccountData)
     }
 
     /// Serializes a state into the account data
-    #[cfg(all(not(target_os = "solana"), feature = "bincode"))]
-    pub fn set_state<T: serde::Serialize>(&mut self, state: &T) -> Result<(), InstructionError> {
-        let data = self.get_data_mut()?;
+    #[cfg(feature = "wincode")]
+    pub fn set_state<T>(&mut self, state: &T) -> Result<(), InstructionError>
+    where
+        T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>,
+    {
+        self.can_data_be_changed()?;
+        self.touch()?;
         let serialized_size =
-            bincode::serialized_size(state).map_err(|_| InstructionError::GenericError)?;
-        if serialized_size > data.len() as u64 {
+            wincode::config::serialized_size(state, solana_account::WINCODE_CONFIG)
+                .map_err(|_| InstructionError::GenericError)?;
+        if serialized_size > self.get_data().len() as u64 {
             return Err(InstructionError::AccountDataTooSmall);
         }
-        bincode::serialize_into(&mut *data, state).map_err(|_| InstructionError::GenericError)?;
-        Ok(())
+        self.account.set_state(state)
     }
 
     // Returns whether or the lamports currently in the account is sufficient for rent exemption should the
     // data be resized to the given size
-    #[cfg(not(target_os = "solana"))]
     pub fn is_rent_exempt_at_data_length(&self, data_length: usize) -> bool {
         self.transaction_context
             .rent
@@ -288,12 +286,10 @@ impl BorrowedInstructionAccount<'_, '_> {
     #[inline]
     #[deprecated(since = "2.1.0", note = "Use `get_owner` instead")]
     pub fn is_executable(&self) -> bool {
-        #[allow(deprecated)]
         self.account.executable()
     }
 
     /// Configures whether this account is executable (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     pub fn set_executable(&mut self, is_executable: bool) -> Result<(), InstructionError> {
         // To become executable an account must be rent exempt
         if !self
@@ -312,7 +308,7 @@ impl BorrowedInstructionAccount<'_, '_> {
             return Err(InstructionError::ExecutableModified);
         }
         // don't touch the account if the executable flag does not change
-        #[allow(deprecated)]
+        #[expect(deprecated)]
         if self.is_executable() == is_executable {
             return Ok(());
         }
@@ -322,7 +318,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Returns the rent epoch of this account (transaction wide)
-    #[cfg(not(target_os = "solana"))]
     #[inline]
     pub fn get_rent_epoch(&self) -> u64 {
         self.account.rent_epoch()
@@ -347,7 +342,6 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Returns an error if the account data can not be mutated by the current program
-    #[cfg(not(target_os = "solana"))]
     pub fn can_data_be_changed(&self) -> Result<(), InstructionError> {
         // and only if the account is writable
         if !self.is_writable() {
@@ -361,27 +355,20 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 
     /// Returns an error if the account data can not be resized to the given length
-    #[cfg(not(target_os = "solana"))]
     pub fn can_data_be_resized(&self, new_len: usize) -> Result<(), InstructionError> {
         let old_len = self.get_data().len();
-        // Only the owner can change the length of the data
-        if new_len != old_len && !self.is_owned_by_current_program() {
-            return Err(InstructionError::AccountDataSizeChanged);
-        }
         self.transaction_context
             .accounts
             .can_data_be_resized(old_len, new_len)?;
         self.can_data_be_changed()
     }
 
-    #[cfg(not(target_os = "solana"))]
     fn touch(&self) -> Result<(), InstructionError> {
         self.transaction_context
             .accounts
             .touch(self.instruction_account.index_in_transaction)
     }
 
-    #[cfg(not(target_os = "solana"))]
     fn update_accounts_resize_delta(&mut self, new_len: usize) -> Result<(), InstructionError> {
         self.transaction_context
             .accounts
@@ -389,15 +376,101 @@ impl BorrowedInstructionAccount<'_, '_> {
     }
 }
 
-#[cfg(not(target_os = "solana"))]
+#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 fn is_zeroed(buf: &[u8]) -> bool {
     const ZEROS_LEN: usize = 1024;
     const ZEROS: [u8; ZEROS_LEN] = [0; ZEROS_LEN];
-    let mut chunks = buf.chunks_exact(ZEROS_LEN);
+    let (chunks, remainder) = buf.as_chunks::<ZEROS_LEN>();
 
-    #[allow(clippy::indexing_slicing)]
+    #[expect(clippy::indexing_slicing)]
     {
-        chunks.all(|chunk| chunk == &ZEROS[..])
-            && chunks.remainder() == &ZEROS[..chunks.remainder().len()]
+        chunks.iter().all(|chunk| chunk == &ZEROS[..]) && remainder == &ZEROS[..remainder.len()]
+    }
+}
+
+#[cfg(all(test, feature = "wincode"))]
+mod tests {
+    use {
+        super::*, crate::transaction::TransactionContext, solana_account::AccountSharedData,
+        solana_rent::Rent,
+    };
+
+    fn new_transaction_context(account: AccountSharedData) -> TransactionContext<'static> {
+        let mut transaction_context = TransactionContext::new(
+            vec![
+                (*account.owner(), AccountSharedData::default()),
+                (Pubkey::new_unique(), account),
+            ],
+            Rent::default(),
+            1,
+            1,
+            1,
+        );
+        transaction_context
+            .configure_top_level_instruction_for_tests(
+                0,
+                vec![InstructionAccount::new(1, false, true)],
+                vec![],
+            )
+            .unwrap();
+        transaction_context.push(true).unwrap();
+        transaction_context
+    }
+
+    fn with_account<R>(data: Vec<u8>, f: impl FnOnce(&mut BorrowedInstructionAccount) -> R) -> R {
+        let account = AccountSharedData::new_with_data(1, data, &Pubkey::new_unique());
+        let transaction_context = new_transaction_context(account);
+        let instruction_context = transaction_context
+            .get_current_instruction_context()
+            .unwrap();
+        f(&mut instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap())
+    }
+
+    #[test]
+    fn test_set_state_copies_shared_data_without_headroom() {
+        let state = 42u64;
+        let tail = [7u8; 100];
+        let data = [vec![0; size_of::<u64>()], tail.to_vec()].concat();
+        let account = AccountSharedData::new_with_data(1, data.clone(), &Pubkey::new_unique());
+        let shared = account.clone();
+        let mut transaction_context = new_transaction_context(account);
+        transaction_context
+            .get_current_instruction_context()
+            .unwrap()
+            .try_borrow_instruction_account(0)
+            .unwrap()
+            .set_state(&state)
+            .unwrap();
+        transaction_context.pop().unwrap();
+        let account = transaction_context
+            .deconstruct_without_keys()
+            .unwrap()
+            .swap_remove(1);
+
+        assert_eq!(account.capacity(), data.len());
+        assert_eq!(
+            account.data(),
+            [state.to_le_bytes().as_slice(), &tail].concat()
+        );
+        assert_eq!(shared.data(), data);
+    }
+
+    #[test]
+    fn test_set_state_get_state() {
+        let state = (Some(Pubkey::new_unique()), vec![1u64, 2, 3]);
+        let len = wincode::serialized_size(&state).unwrap() as usize;
+        assert_eq!(
+            with_account(vec![0; len], |account| {
+                account.set_state(&state)?;
+                account.get_state()
+            }),
+            Ok(state.clone()),
+        );
+        assert_eq!(
+            with_account(vec![0; len - 1], |account| account.set_state(&state)),
+            Err(InstructionError::AccountDataTooSmall),
+        );
     }
 }

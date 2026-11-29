@@ -1,27 +1,34 @@
 #![allow(clippy::arithmetic_side_effects)]
-// REMOVE once https://github.com/rust-lang/rust-clippy/issues/11153 is fixed
-#![allow(clippy::items_after_test_module)]
 
 use {
-    agave_feature_set::enable_alt_bn128_syscall,
-    assert_matches::assert_matches,
+    agave_feature_set::{
+        disable_sbpf_v0_v1_v2_deployment, enable_alt_bn128_syscall,
+        loader_v3_allow_prefunded_programdata, loader_v3_remove_extend_program,
+        loader_v3_set_program_data_to_elf_length,
+    },
     serde_json::Value,
-    solana_account::{state_traits::StateMut, ReadableAccount},
-    solana_borsh::v1::try_from_slice_unchecked,
+    solana_account::{ReadableAccount, state_traits::StateMutWincode as _},
     solana_cli::{
-        cli::{process_command, CliCommand, CliConfig},
-        program::{ProgramCliCommand, CLOSE_PROGRAM_WARNING},
-        program_v4::{AdditionalCliConfig, ProgramV4CliCommand},
+        cli::{CliCommand, CliConfig, process_command},
+        program::{CLOSE_PROGRAM_WARNING, ProgramCliCommand},
         test_utils::wait_n_slots,
     },
-    solana_cli_output::{parse_sign_only_reply_string, OutputFormat},
+    solana_cli_output::{OutputFormat, parse_sign_only_reply_string},
     solana_client::rpc_config::RpcSendTransactionConfig,
     solana_commitment_config::CommitmentConfig,
-    solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_faucet::faucet::run_local_faucet_with_unique_port_for_tests,
     solana_fee_calculator::FeeRateGovernor,
     solana_keypair::Keypair,
-    solana_loader_v3_interface::state::UpgradeableLoaderState,
+    solana_loader_v3_interface::{
+        get_program_data_address,
+        instruction::{
+            self as loader_v3_instruction, MINIMUM_EXTEND_PROGRAM_BYTES,
+            UpgradeableLoaderInstruction,
+        },
+        state::UpgradeableLoaderState,
+    },
+    solana_message::{Message, VersionedMessage},
+    solana_native_token::LAMPORTS_PER_SOL,
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -31,12 +38,12 @@ use {
     },
     solana_rpc_client_api::config::RpcTransactionConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
-    solana_sdk_ids::{bpf_loader_upgradeable, compute_budget, loader_v4},
+    solana_sdk_ids::{bpf_loader_upgradeable, compute_budget},
     solana_signature::Signature,
-    solana_signer::{null_signer::NullSigner, Signer},
-    solana_system_interface::program as system_program,
-    solana_test_validator::TestValidatorGenesis,
-    solana_transaction::Transaction,
+    solana_signer::{Signer, null_signer::NullSigner},
+    solana_system_interface::{MAX_PERMITTED_DATA_LENGTH, program as system_program},
+    solana_test_validator::{TestValidator, TestValidatorGenesis},
+    solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::UiTransactionEncoding,
     std::{
         env,
@@ -49,18 +56,52 @@ use {
     test_case::test_case,
 };
 
-fn test_validator_genesis(mint_keypair: &Keypair) -> TestValidatorGenesis {
-    let mut genesis = TestValidatorGenesis::default();
+pub struct LoaderV3Features {
+    pub set_programdata_to_elf_length: bool,
+    pub remove_extend_program: bool,
+    pub allow_prefunded_programdata: bool,
+}
+
+fn test_validator_genesis(
+    mint_keypair: &Keypair,
+    features: LoaderV3Features,
+) -> TestValidatorGenesis {
+    let mut genesis = TestValidatorGenesis::default_for_tests();
     genesis
         .fee_rate_governor(FeeRateGovernor::new(0, 0))
         .rent(Rent {
-            lamports_per_byte_year: 1,
-            exemption_threshold: 1.0,
+            lamports_per_byte: 1,
             ..Rent::default()
         })
-        .faucet_addr(Some(run_local_faucet_with_unique_port_for_tests(
-            mint_keypair.insecure_clone(),
-        )));
+        .rpc_config(JsonRpcConfig {
+            enable_rpc_transaction_history: true,
+            faucet_addr: Some(run_local_faucet_with_unique_port_for_tests(
+                mint_keypair.insecure_clone(),
+            )),
+            ..JsonRpcConfig::default_for_test()
+        });
+
+    let LoaderV3Features {
+        set_programdata_to_elf_length,
+        remove_extend_program,
+        allow_prefunded_programdata,
+    } = features;
+    // SIMD-0685 depends on SIMD-0433, since without ExtendProgram only
+    // upgrades can grow the program data account.
+    assert!(
+        !remove_extend_program || set_programdata_to_elf_length,
+        "SIMD-0685 requires SIMD-0433"
+    );
+    if !set_programdata_to_elf_length {
+        genesis.deactivate_features(&[loader_v3_set_program_data_to_elf_length::id()]);
+    }
+    if !remove_extend_program {
+        genesis.deactivate_features(&[loader_v3_remove_extend_program::id()]);
+    }
+    if !allow_prefunded_programdata {
+        genesis.deactivate_features(&[loader_v3_allow_prefunded_programdata::id()]);
+    }
+
     genesis
 }
 
@@ -104,6 +145,105 @@ async fn expect_account_absent(rpc_client: &RpcClient, pubkey: Pubkey, absent_be
     );
 }
 
+async fn fetch_and_decode_transaction(
+    rpc_client: &RpcClient,
+    signature: &Signature,
+) -> VersionedTransaction {
+    rpc_client
+        .get_transaction_with_config(
+            signature,
+            RpcTransactionConfig {
+                encoding: Some(UiTransactionEncoding::Base64),
+                commitment: Some(CommitmentConfig::confirmed()),
+                max_supported_transaction_version: Some(1),
+                ..RpcTransactionConfig::default()
+            },
+        )
+        .await
+        .unwrap()
+        .transaction
+        .transaction
+        .decode()
+        .unwrap()
+}
+
+struct ExtendProgramTestSetup<'a> {
+    test_validator: TestValidator,
+    config: CliConfig<'a>,
+    rpc_client: Arc<RpcClient>,
+    programdata_pubkey: Pubkey,
+    program_len: usize,
+}
+
+async fn setup_extend_program_test<'a>(
+    mint_keypair: &Keypair,
+    payer: &'a Keypair,
+    upgrade_authority: &'a Keypair,
+    program_keypair: &'a Keypair,
+    program_path: &Path,
+    features: LoaderV3Features,
+) -> ExtendProgramTestSetup<'a> {
+    let test_validator = test_validator_genesis(mint_keypair, features)
+        .start_async_with_mint_address(mint_keypair, SocketAddrSpace::Unspecified)
+        .await
+        .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+    config.send_transaction_config = RpcSendTransactionConfig {
+        skip_preflight: false,
+        preflight_commitment: Some(CommitmentConfig::processed().commitment),
+        ..RpcSendTransactionConfig::default()
+    };
+    config.output_format = OutputFormat::JsonCompact;
+
+    let mut file = File::open(program_path).unwrap();
+    let mut program_data = Vec::new();
+    file.read_to_end(&mut program_data).unwrap();
+    let program_len = program_data.len();
+
+    config.signers = vec![payer];
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: LAMPORTS_PER_SOL * 100,
+    };
+    process_command(&config).await.unwrap();
+
+    config.signers = vec![payer, upgrade_authority, program_keypair];
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(program_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: Some(2),
+        program_pubkey: Some(program_keypair.pubkey()),
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 1,
+        is_final: false,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: false,
+        use_rpc: false,
+        skip_feature_verification: true,
+    });
+    process_command(&config).await.unwrap();
+
+    let (programdata_pubkey, _) = Pubkey::find_program_address(
+        &[program_keypair.pubkey().as_ref()],
+        &bpf_loader_upgradeable::id(),
+    );
+
+    ExtendProgramTestSetup {
+        test_validator,
+        config,
+        rpc_client,
+        programdata_pubkey,
+        program_len,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_program_deploy_non_upgradeable() {
     agave_logger::setup();
@@ -115,10 +255,17 @@ async fn test_cli_program_deploy_non_upgradeable() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -139,10 +286,11 @@ async fn test_cli_program_deploy_non_upgradeable() {
         .unwrap();
 
     let keypair = Keypair::new();
+    let fee_headroom = 1_000_000;
     config.signers = vec![&keypair];
     config.command = CliCommand::Airdrop {
         pubkey: None,
-        lamports: 4 * minimum_balance_for_programdata, // min balance for rent exemption for three programs + leftover for tx processing
+        lamports: 4 * minimum_balance_for_programdata + fee_headroom,
     };
     process_command(&config).await.unwrap();
 
@@ -325,10 +473,17 @@ async fn test_cli_program_deploy_no_authority() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -416,11 +571,9 @@ async fn test_cli_program_deploy_no_authority() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[test_case(true, true; "Feature enabled, skip preflight")]
 #[test_case(true, false; "Feature enabled, don't skip preflight")]
-#[test_case(false, true; "Feature disabled, skip preflight")]
-#[test_case(false, false; "Feature disabled, don't skip preflight")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_program_deploy_feature(enable_feature: bool, skip_preflight: bool) {
     agave_logger::setup();
 
@@ -431,7 +584,14 @@ async fn test_cli_program_deploy_feature(enable_feature: bool, skip_preflight: b
     program_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let mut test_validator_builder = test_validator_genesis(&mint_keypair);
+    let mut test_validator_builder = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    );
 
     // Deactivate the enable alt bn128 syscall and try to submit a program with that syscall
     if !enable_feature {
@@ -526,24 +686,27 @@ async fn test_cli_program_deploy_feature(enable_feature: bool, skip_preflight: b
         // When we skip verification, we fail at a later stage
         let response = process_command(&config).await;
         if skip_preflight {
-            assert!(response
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("Deploying program failed"));
+            assert!(
+                response
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Deploying program failed")
+            );
         } else {
-            assert!(response
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("Deploying program failed: RPC response error -32002:"));
+            assert!(
+                response
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Deploying program failed: RPC response error -32002:")
+            );
         }
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[test_case(true; "Feature enabled")]
-#[test_case(false; "Feature disabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_program_upgrade_with_feature(enable_feature: bool) {
     agave_logger::setup();
 
@@ -560,7 +723,14 @@ async fn test_cli_program_upgrade_with_feature(enable_feature: bool) {
     syscall_program_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let mut test_validator_builder = test_validator_genesis(&mint_keypair);
+    let mut test_validator_builder = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    );
 
     // Deactivate the enable alt bn128 syscall and try to submit a program with that syscall
     if !enable_feature {
@@ -703,11 +873,258 @@ async fn test_cli_program_upgrade_with_feature(enable_feature: bool) {
         config.output_format = OutputFormat::JsonCompact;
 
         let response = process_command(&config).await;
-        assert!(response
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("Upgrading program failed: RPC response error -32002"));
+        assert!(
+            response
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Upgrading program failed: RPC response error -32002")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_deploy_local_verifier() {
+    agave_logger::setup();
+
+    let mut program_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    program_path.push("tests");
+    program_path.push("fixtures");
+    program_path.push("v3_call_minus_one");
+    program_path.set_extension("so");
+
+    let mint_keypair = Keypair::new();
+    let test_validator_builder = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    );
+
+    let test_validator = test_validator_builder
+        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+        .await
+        .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+
+    let mut file = File::open(program_path.to_str().unwrap()).unwrap();
+    let mut program_data = Vec::new();
+    file.read_to_end(&mut program_data).unwrap();
+    let max_len = program_data.len();
+    let minimum_balance_for_programdata = rpc_client
+        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_programdata(
+            max_len,
+        ))
+        .await
+        .unwrap();
+    let minimum_balance_for_program = rpc_client
+        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
+        .await
+        .unwrap();
+    let upgrade_authority = Keypair::new();
+
+    let keypair = Keypair::new();
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
+    };
+    config.signers = vec![&keypair];
+    process_command(&config).await.unwrap();
+
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(program_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: None,
+        program_pubkey: None,
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 1,
+        is_final: true,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        skip_feature_verification: false,
+    });
+    config.output_format = OutputFormat::JsonCompact;
+
+    expect_command_failure(
+        &config,
+        "Program contains a call -1 instruction",
+        "Verifier error: Invalid function at instruction 5 (local pre-flight)",
+    )
+    .await;
+
+    // Try again using a program with an invalid syscall
+    let mut program_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    program_path.push("tests");
+    program_path.push("fixtures");
+    program_path.push("v3_invalid_syscall");
+    program_path.set_extension("so");
+
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(program_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: None,
+        program_pubkey: None,
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 1,
+        is_final: true,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        skip_feature_verification: false,
+    });
+
+    expect_command_failure(
+        &config,
+        "Program contains an invalid syscall",
+        "Verifier error: Invalid syscall code 3623975301 (local pre-flight)",
+    )
+    .await;
+
+    // This case should work
+    let mut program_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    program_path.push("tests");
+    program_path.push("fixtures");
+    program_path.push("v3_valid_syscall");
+    program_path.set_extension("so");
+
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(program_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: None,
+        program_pubkey: None,
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 1,
+        is_final: true,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        skip_feature_verification: false,
+    });
+
+    let response = process_command(&config).await;
+    assert!(response.is_ok());
+}
+
+#[test_case(true; "Feature enabled")]
+#[test_case(false; "Feature disabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_deploy_sbpf_v0(disable_sbpf_v0_v1_v2_deployment_enabled: bool) {
+    agave_logger::setup();
+
+    let mut program_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    program_path.push("../programs/bpf_loader/test_elfs/out/noop_aligned");
+    program_path.set_extension("so");
+
+    let mint_keypair = Keypair::new();
+    let mut test_validator_builder = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    );
+    if !disable_sbpf_v0_v1_v2_deployment_enabled {
+        test_validator_builder.deactivate_features(&[disable_sbpf_v0_v1_v2_deployment::id()]);
+    }
+
+    let test_validator = test_validator_builder
+        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+        .await
+        .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+
+    let mut file = File::open(program_path.to_str().unwrap()).unwrap();
+    let mut program_data = Vec::new();
+    file.read_to_end(&mut program_data).unwrap();
+    let max_len = program_data.len();
+    let minimum_balance_for_programdata = rpc_client
+        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_programdata(
+            max_len,
+        ))
+        .await
+        .unwrap();
+    let minimum_balance_for_program = rpc_client
+        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
+        .await
+        .unwrap();
+    let upgrade_authority = Keypair::new();
+    let buffer_keypair = Keypair::new();
+
+    let keypair = Keypair::new();
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
+    };
+    config.signers = vec![&keypair];
+    process_command(&config).await.unwrap();
+    let balance = rpc_client.get_balance(&keypair.pubkey()).await.unwrap();
+
+    config.signers = vec![&keypair, &upgrade_authority, &buffer_keypair];
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(program_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: None,
+        program_pubkey: None,
+        buffer_signer_index: Some(2),
+        buffer_pubkey: Some(buffer_keypair.pubkey()),
+        upgrade_authority_signer_index: 1,
+        is_final: false,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        skip_feature_verification: false,
+    });
+    config.output_format = OutputFormat::JsonCompact;
+
+    if disable_sbpf_v0_v1_v2_deployment_enabled {
+        expect_command_failure(
+            &config,
+            "SBPFv0 deployment is disabled",
+            "program targets SBPF v0, which this CLI does not have enabled (enabled: v3–v3). \
+             Rebuild the program targeting v3.",
+        )
+        .await;
+
+        // Pre-flight fails before any transaction is sent.
+        expect_account_absent(
+            &rpc_client,
+            buffer_keypair.pubkey(),
+            "Buffer should not be created",
+        )
+        .await;
+        assert_eq!(
+            rpc_client.get_balance(&keypair.pubkey()).await.unwrap(),
+            balance,
+        );
+    } else {
+        let response = process_command(&config).await;
+        assert!(response.is_ok());
     }
 }
 
@@ -722,10 +1139,17 @@ async fn test_cli_program_deploy_with_authority() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -751,7 +1175,7 @@ async fn test_cli_program_deploy_with_authority() {
     config.signers = vec![&keypair];
     config.command = CliCommand::Airdrop {
         pubkey: None,
-        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
+        lamports: 1000 * minimum_balance_for_programdata + minimum_balance_for_program,
     };
     process_command(&config).await.unwrap();
 
@@ -1111,10 +1535,15 @@ async fn test_cli_program_deploy_with_authority() {
     assert_eq!("none", authority_pubkey_str);
 }
 
+#[test_case(true, false; "Skip preflight")]
+#[test_case(false, false; "Dont skip preflight")]
+#[test_case(true, true; "Skip preflight with SIMD-0433")]
+#[test_case(false, true; "Dont skip preflight with SIMD-0433")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[test_case(true; "Skip preflight")]
-#[test_case(false; "Dont skip preflight")]
-async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
+async fn test_cli_program_upgrade_auto_extend(
+    skip_preflight: bool,
+    set_programdata_to_elf_length: bool,
+) {
     agave_logger::setup();
 
     let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1130,10 +1559,17 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
     noop_large_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length,
+            remove_extend_program: set_programdata_to_elf_length,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -1162,10 +1598,13 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
     let upgrade_authority = Keypair::new();
 
     let keypair = Keypair::new();
+    let fee_headroom = 100_000;
     config.signers = vec![&keypair];
     config.command = CliCommand::Airdrop {
         pubkey: None,
-        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
+        lamports: 100 * minimum_balance_for_programdata
+            + minimum_balance_for_program
+            + fee_headroom,
     };
     process_command(&config).await.unwrap();
 
@@ -1192,6 +1631,7 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
     config.output_format = OutputFormat::JsonCompact;
     config.send_transaction_config.skip_preflight = skip_preflight;
     process_command(&config).await.unwrap();
+    let programdata_pubkey = get_program_data_address(&program_keypair.pubkey());
 
     // Attempt to upgrade the program with a larger program, but with the
     // --no-auto-extend flag.
@@ -1204,7 +1644,7 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
         buffer_signer_index: None,
         buffer_pubkey: None,
         upgrade_authority_signer_index: 1,
-        is_final: true,
+        is_final: false,
         max_len: None,
         skip_fee_check: false,
         compute_unit_price: None,
@@ -1213,7 +1653,45 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
         use_rpc: false,
         skip_feature_verification: true,
     });
-    if skip_preflight {
+    if set_programdata_to_elf_length {
+        // SIMD-0433: The upgrade grows the program data account by itself.
+        process_command(&config).await.unwrap();
+        let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+        assert_eq!(
+            programdata_account.data.len(),
+            UpgradeableLoaderState::size_of_programdata(program_data_large.len()),
+        );
+
+        // Wait one slot to avoid "Program was deployed in this block already" error
+        wait_n_slots(&rpc_client, 1).await;
+
+        // Shrink it back down, so the auto-extend upgrade below has to grow it.
+        config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+            program_location: Some(noop_path.to_str().unwrap().to_string()),
+            fee_payer_signer_index: 0,
+            program_signer_index: None,
+            program_pubkey: Some(program_keypair.pubkey()),
+            buffer_signer_index: None,
+            buffer_pubkey: None,
+            upgrade_authority_signer_index: 1,
+            is_final: false,
+            max_len: None,
+            skip_fee_check: false,
+            compute_unit_price: None,
+            max_sign_attempts: 5,
+            auto_extend: false, // --no-auto-extend flag is present
+            use_rpc: false,
+            skip_feature_verification: true,
+        });
+        process_command(&config).await.unwrap();
+        let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+        assert_eq!(
+            programdata_account.data.len(),
+            UpgradeableLoaderState::size_of_programdata(program_data.len()),
+        );
+
+        wait_n_slots(&rpc_client, 1).await;
+    } else if skip_preflight {
         expect_command_failure(
             &config,
             "Cannot upgrade a program when ELF does not fit into the allocated data account",
@@ -1263,16 +1741,13 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
     });
     let response = process_command(&config).await;
     let json: Value = serde_json::from_str(&response.unwrap()).unwrap();
-    let program_pubkey_str = json
+    let final_signature = json
         .as_object()
         .unwrap()
-        .get("programId")
-        .unwrap()
-        .as_str()
+        .get("signature")
+        .and_then(|s| s.as_str())
+        .map(|s| Signature::from_str(s).unwrap())
         .unwrap();
-    let program_pubkey = Pubkey::from_str(program_pubkey_str).unwrap();
-    let (programdata_pubkey, _) =
-        Pubkey::find_program_address(&[program_pubkey.as_ref()], &bpf_loader_upgradeable::id());
     let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
     if let UpgradeableLoaderState::ProgramData {
         slot: _,
@@ -1287,6 +1762,43 @@ async fn test_cli_program_upgrade_auto_extend(skip_preflight: bool) {
         programdata_account.data().len(),
         UpgradeableLoaderState::size_of_programdata(program_data_large.len()),
     );
+
+    // Only the pre-SIMD-0433 auto-extend upgrade sends an extend.
+    let signatures = loop {
+        let signatures: Vec<_> = rpc_client
+            .get_signatures_for_address_with_config(
+                &programdata_pubkey,
+                GetConfirmedSignaturesForAddress2Config {
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..GetConfirmedSignaturesForAddress2Config::default()
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|status| Signature::from_str(&status.signature).unwrap())
+            .collect();
+        if signatures.contains(&final_signature) {
+            break signatures;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let mut extends = 0;
+    for signature in &signatures {
+        let tx = fetch_and_decode_transaction(&rpc_client, signature).await;
+        for instruction in tx.message.instructions() {
+            if instruction.program_id(tx.message.static_account_keys())
+                == &bpf_loader_upgradeable::id()
+                && matches!(
+                    wincode::deserialize(&instruction.data),
+                    Ok(UpgradeableLoaderInstruction::ExtendProgram { .. })
+                )
+            {
+                extends += 1;
+            }
+        }
+    }
+    assert_eq!(extends, if set_programdata_to_elf_length { 0 } else { 1 });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1300,10 +1812,17 @@ async fn test_cli_program_close_program() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -1326,10 +1845,13 @@ async fn test_cli_program_close_program() {
     let upgrade_authority = Keypair::new();
 
     let keypair = Keypair::new();
+    let fee_headroom = 1_000_000;
     config.signers = vec![&keypair];
     config.command = CliCommand::Airdrop {
         pubkey: None,
-        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
+        lamports: 100 * minimum_balance_for_programdata
+            + minimum_balance_for_program
+            + fee_headroom,
     };
     process_command(&config).await.unwrap();
 
@@ -1422,71 +1944,28 @@ async fn test_cli_program_extend_program() {
     noop_large_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
-
-    let mut config = CliConfig::recent_for_tests();
-    config.json_rpc_url = test_validator.rpc_url();
-    let rpc_client = setup_rpc_client(&mut config);
-
-    let mut file = File::open(noop_path.to_str().unwrap()).unwrap();
-    let mut program_data = Vec::new();
-    file.read_to_end(&mut program_data).unwrap();
-    let max_len = program_data.len();
-    let minimum_balance_for_programdata = rpc_client
-        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_programdata(
-            max_len,
-        ))
-        .await
-        .unwrap();
-    let minimum_balance_for_program = rpc_client
-        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
-        .await
-        .unwrap();
-    let upgrade_authority = Keypair::new();
-
     let keypair = Keypair::new();
-    config.signers = vec![&keypair];
-    config.command = CliCommand::Airdrop {
-        pubkey: None,
-        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
-    };
-    config.send_transaction_config = RpcSendTransactionConfig {
-        skip_preflight: false,
-        preflight_commitment: Some(CommitmentConfig::processed().commitment),
-        ..RpcSendTransactionConfig::default()
-    };
-    process_command(&config).await.unwrap();
-
-    // Deploy an upgradeable program
+    let upgrade_authority = Keypair::new();
     let program_keypair = Keypair::new();
-    config.signers = vec![&keypair, &upgrade_authority, &program_keypair];
-    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
-        program_location: Some(noop_path.to_str().unwrap().to_string()),
-        fee_payer_signer_index: 0,
-        program_signer_index: Some(2),
-        program_pubkey: Some(program_keypair.pubkey()),
-        buffer_signer_index: None,
-        buffer_pubkey: None,
-        upgrade_authority_signer_index: 1,
-        is_final: false,
-        max_len: None, // Use None to check that it defaults to the max length
-        skip_fee_check: false,
-        compute_unit_price: None,
-        max_sign_attempts: 5,
-        auto_extend: false,
-        use_rpc: false,
-        skip_feature_verification: true,
-    });
-    config.output_format = OutputFormat::JsonCompact;
-    process_command(&config).await.unwrap();
-
-    let (programdata_pubkey, _) = Pubkey::find_program_address(
-        &[program_keypair.pubkey().as_ref()],
-        &bpf_loader_upgradeable::id(),
-    );
+    let ExtendProgramTestSetup {
+        test_validator: _test_validator,
+        mut config,
+        rpc_client,
+        programdata_pubkey,
+        program_len: max_len,
+    } = setup_extend_program_test(
+        &mint_keypair,
+        &keypair,
+        &upgrade_authority,
+        &program_keypair,
+        &noop_path,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .await;
 
     let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
     let expected_len = UpgradeableLoaderState::size_of_programdata(max_len);
@@ -1501,10 +1980,10 @@ async fn test_cli_program_extend_program() {
     file.read_to_end(&mut new_program_data).unwrap();
     let new_max_len = new_program_data.len();
     let additional_bytes = (new_max_len - max_len) as u32;
-    config.signers = vec![&keypair, &upgrade_authority];
-    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgramChecked {
+    config.signers = vec![&keypair];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
         program_pubkey: program_keypair.pubkey(),
-        authority_signer_index: 1,
+        payer_signer_index: 0,
         additional_bytes: additional_bytes - 1,
     });
     process_command(&config).await.unwrap();
@@ -1554,17 +2033,18 @@ async fn test_cli_program_extend_program() {
     // Wait one slot to avoid "Program was deployed in this block already" error
     wait_n_slots(&rpc_client, 1).await;
 
-    // Extend 1 last byte
-    config.signers = vec![&keypair, &upgrade_authority];
-    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgramChecked {
+    // Extend past the missing byte
+    config.signers = vec![&keypair];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
         program_pubkey: program_keypair.pubkey(),
-        authority_signer_index: 1,
-        additional_bytes: 1,
+        payer_signer_index: 0,
+        additional_bytes: MINIMUM_EXTEND_PROGRAM_BYTES,
     });
     process_command(&config).await.unwrap();
 
     let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
-    let expected_len = UpgradeableLoaderState::size_of_programdata(new_max_len);
+    let expected_len = UpgradeableLoaderState::size_of_programdata(new_max_len - 1)
+        + MINIMUM_EXTEND_PROGRAM_BYTES as usize;
     assert_eq!(expected_len, programdata_account.data.len());
 
     // Larger program deploy finally succeeds
@@ -1587,10 +2067,39 @@ async fn test_cli_program_extend_program() {
         skip_feature_verification: true,
     });
     process_command(&config).await.unwrap();
+
+    wait_n_slots(&rpc_client, 1).await;
+
+    // Extend with separate fee payer, authority, and rent payer
+    let rent_payer = Keypair::new();
+    config.signers = vec![&rent_payer];
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: Rent::default().minimum_balance(MINIMUM_EXTEND_PROGRAM_BYTES as usize),
+    };
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    let prev_len = programdata_account.data.len();
+
+    config.signers = vec![&keypair, &rent_payer];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 1,
+        additional_bytes: MINIMUM_EXTEND_PROGRAM_BYTES,
+    });
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    assert_eq!(
+        prev_len + MINIMUM_EXTEND_PROGRAM_BYTES as usize,
+        programdata_account.data.len()
+    );
 }
 
+// Tests SIMD-0431 compatibility.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_cli_program_migrate_program() {
+async fn test_cli_program_extend_program_minimum_size() {
     agave_logger::setup();
 
     let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1600,73 +2109,125 @@ async fn test_cli_program_migrate_program() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
-
-    let mut config = CliConfig::recent_for_tests();
-    config.json_rpc_url = test_validator.rpc_url();
-    let rpc_client = setup_rpc_client(&mut config);
-
-    let mut file = File::open(noop_path.to_str().unwrap()).unwrap();
-    let mut program_data = Vec::new();
-    file.read_to_end(&mut program_data).unwrap();
-    let max_len = program_data.len();
-    let minimum_balance_for_programdata = rpc_client
-        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_programdata(
-            max_len,
-        ))
-        .await
-        .unwrap();
-    let minimum_balance_for_program = rpc_client
-        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program())
-        .await
-        .unwrap();
-    let upgrade_authority = Keypair::new();
-
     let keypair = Keypair::new();
-    config.signers = vec![&keypair];
-    config.command = CliCommand::Airdrop {
-        pubkey: None,
-        lamports: 100 * minimum_balance_for_programdata + minimum_balance_for_program,
-    };
-    process_command(&config).await.unwrap();
-
-    // Deploy the upgradeable program
+    let upgrade_authority = Keypair::new();
     let program_keypair = Keypair::new();
-    config.signers = vec![&keypair, &upgrade_authority, &program_keypair];
-    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
-        program_location: Some(noop_path.to_str().unwrap().to_string()),
-        fee_payer_signer_index: 0,
-        program_signer_index: Some(2),
-        program_pubkey: Some(program_keypair.pubkey()),
-        buffer_signer_index: None,
-        buffer_pubkey: None,
-        upgrade_authority_signer_index: 1,
-        is_final: false,
-        max_len: Some(max_len),
-        skip_fee_check: false,
-        compute_unit_price: None,
-        max_sign_attempts: 5,
-        auto_extend: true,
-        use_rpc: false,
-        skip_feature_verification: true,
-    });
-    config.output_format = OutputFormat::JsonCompact;
-    process_command(&config).await.unwrap();
+    let ExtendProgramTestSetup {
+        test_validator: _test_validator,
+        mut config,
+        rpc_client,
+        programdata_pubkey,
+        program_len: max_len,
+    } = setup_extend_program_test(
+        &mint_keypair,
+        &keypair,
+        &upgrade_authority,
+        &program_keypair,
+        &noop_path,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .await;
 
-    // Wait one slot to avoid "Program was deployed in this block already" error
+    // Wait one slot to avoid "Program was deployed in this block already" error.
     wait_n_slots(&rpc_client, 1).await;
 
-    // Migrate program
+    // Attempting to extend by less than the 10 KiB minimum fails.
     config.signers = vec![&keypair, &upgrade_authority];
-    config.command = CliCommand::Program(ProgramCliCommand::MigrateProgram {
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
         program_pubkey: program_keypair.pubkey(),
-        authority_signer_index: 1,
-        compute_unit_price: Some(1),
+        payer_signer_index: 0,
+        additional_bytes: 1,
+    });
+    expect_command_failure(
+        &config,
+        "extend below minimum must be rejected by the CLI",
+        &format!(
+            "ExtendProgram requires a minimum of {MINIMUM_EXTEND_PROGRAM_BYTES} additional bytes \
+             or to extend to maximum size, but only 1 were requested"
+        ),
+    )
+    .await;
+
+    // Program data account is unchanged.
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    let prev_len = programdata_account.data.len();
+    assert_eq!(
+        prev_len,
+        UpgradeableLoaderState::size_of_programdata(max_len)
+    );
+
+    // Extending by exactly the 10 KiB minimum succeeds.
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 0,
+        additional_bytes: MINIMUM_EXTEND_PROGRAM_BYTES,
     });
     process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    assert_eq!(
+        prev_len + MINIMUM_EXTEND_PROGRAM_BYTES as usize,
+        programdata_account.data.len()
+    );
+
+    wait_n_slots(&rpc_client, 1).await;
+
+    // Now extend it out to have headroom < MINIMUM_EXTEND_PROGRAM_BYTES.
+    let headroom = 1_000;
+    let prev_len = programdata_account.data.len();
+    let new_len = MAX_PERMITTED_DATA_LENGTH as usize - headroom;
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 0,
+        additional_bytes: (new_len - prev_len) as u32,
+    });
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    assert_eq!(new_len, programdata_account.data.len());
+
+    let prev_len = programdata_account.data.len();
+
+    // Attempting to extend by less than the headroom fails.
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 0,
+        additional_bytes: 1,
+    });
+    expect_command_failure(
+        &config,
+        "extend below headroom must be rejected by the CLI",
+        &format!(
+            "Program is {headroom} bytes from maximum size, but 1 were requested. Please re-run \
+             the command with {headroom} additional bytes."
+        ),
+    )
+    .await;
+
+    wait_n_slots(&rpc_client, 1).await;
+
+    // Extending by exactly headroom minimum succeeds.
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 0,
+        additional_bytes: headroom as u32,
+    });
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    assert_eq!(prev_len + headroom, programdata_account.data.len());
+    assert_eq!(
+        MAX_PERMITTED_DATA_LENGTH as usize,
+        programdata_account.data.len()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1686,10 +2247,17 @@ async fn test_cli_program_write_buffer() {
     noop_large_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -1989,6 +2557,20 @@ async fn test_cli_program_write_buffer() {
         .await
         .unwrap()
         .lamports;
+    let mut close_message = Message::new(
+        &[loader_v3_instruction::close_any(
+            &new_buffer_pubkey,
+            &keypair.pubkey(),
+            Some(&keypair.pubkey()),
+            None,
+        )],
+        Some(&keypair.pubkey()),
+    );
+    close_message.recent_blockhash = rpc_client.get_latest_blockhash().await.unwrap();
+    let close_fee = rpc_client
+        .get_fee_for_versioned_message(&VersionedMessage::Legacy(close_message))
+        .await
+        .unwrap();
     config.signers = vec![&keypair];
     config.command = CliCommand::Program(ProgramCliCommand::Close {
         account_pubkey: Some(new_buffer_pubkey),
@@ -2006,7 +2588,7 @@ async fn test_cli_program_write_buffer() {
     .await;
     let recipient_account = rpc_client.get_account(&keypair.pubkey()).await.unwrap();
     assert_eq!(
-        pre_lamports + minimum_balance_for_buffer,
+        pre_lamports + minimum_balance_for_buffer - close_fee,
         recipient_account.lamports
     );
 
@@ -2069,7 +2651,6 @@ async fn test_cli_program_write_buffer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[test_case(true; "Feature enabled")]
-#[test_case(false; "Feature disabled")]
 async fn test_cli_program_write_buffer_feature(enable_feature: bool) {
     agave_logger::setup();
 
@@ -2080,7 +2661,14 @@ async fn test_cli_program_write_buffer_feature(enable_feature: bool) {
     program_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let mut test_validator_builder = test_validator_genesis(&mint_keypair);
+    let mut test_validator_builder = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    );
 
     // Deactivate the enable alt bn128 syscall and try to submit a program with that syscall
     if !enable_feature {
@@ -2174,10 +2762,17 @@ async fn test_cli_program_set_buffer_authority() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -2356,10 +2951,17 @@ async fn test_cli_program_mismatch_buffer_authority() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -2487,10 +3089,17 @@ async fn test_cli_program_deploy_with_offline_signing(use_offline_signer_as_fee_
     noop_large_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -2681,10 +3290,17 @@ async fn test_cli_program_show() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -2773,6 +3389,36 @@ async fn test_cli_program_show() {
         .as_u64()
         .unwrap();
     assert_eq!(max_len, data_len as usize);
+
+    // Verify show --buffers
+    config.command = CliCommand::Program(ProgramCliCommand::Show {
+        account_pubkey: None,
+        authority_pubkey: authority_keypair.pubkey(),
+        get_programs: false,
+        get_buffers: true,
+        all: false,
+        use_lamports_unit: false,
+    });
+    let response = process_command(&config).await.unwrap();
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let buffers = json
+        .as_object()
+        .unwrap()
+        .get("buffers")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let buffer_address = buffer_keypair.pubkey().to_string();
+    let buffer = buffers
+        .iter()
+        .find(|buffer| {
+            buffer.get("address").and_then(Value::as_str) == Some(buffer_address.as_str())
+        })
+        .unwrap();
+    assert_eq!(
+        buffer.get("dataLen").unwrap().as_u64().unwrap(),
+        max_len as u64
+    );
 
     // Deploy
     let program_keypair = Keypair::new();
@@ -2865,6 +3511,36 @@ async fn test_cli_program_show() {
         .as_u64()
         .unwrap();
     assert_eq!(max_len, data_len as usize);
+
+    // Verify show --programs
+    config.command = CliCommand::Program(ProgramCliCommand::Show {
+        account_pubkey: None,
+        authority_pubkey: authority_keypair.pubkey(),
+        get_programs: true,
+        get_buffers: false,
+        all: false,
+        use_lamports_unit: false,
+    });
+    let response = process_command(&config).await.unwrap();
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let programs = json
+        .as_object()
+        .unwrap()
+        .get("programs")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let program_id = program_keypair.pubkey().to_string();
+    let program = programs
+        .iter()
+        .find(|program| {
+            program.get("programId").and_then(Value::as_str) == Some(program_id.as_str())
+        })
+        .unwrap();
+    assert_eq!(
+        program.get("dataLen").unwrap().as_u64().unwrap(),
+        max_len as u64
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2878,10 +3554,17 @@ async fn test_cli_program_dump() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
@@ -3018,11 +3701,10 @@ async fn test_cli_program_deploy_with_args(compute_unit_price: Option<u64>, use_
 
     let mint_keypair = Keypair::new();
     let faucet_addr = run_local_faucet_with_unique_port_for_tests(mint_keypair.insecure_clone());
-    let test_validator = TestValidatorGenesis::default()
+    let test_validator = TestValidatorGenesis::default_for_tests()
         .fee_rate_governor(FeeRateGovernor::new(0, 0))
         .rent(Rent {
-            lamports_per_byte_year: 1,
-            exemption_threshold: 1.0,
+            lamports_per_byte: 1,
             ..Rent::default()
         })
         .rpc_config(JsonRpcConfig {
@@ -3085,17 +3767,17 @@ async fn test_cli_program_deploy_with_args(compute_unit_price: Option<u64>, use_
     config.output_format = OutputFormat::JsonCompact;
     let response = process_command(&config).await;
     let json: Value = serde_json::from_str(&response.unwrap()).unwrap();
-    let program_pubkey_str = json
-        .as_object()
-        .unwrap()
-        .get("programId")
-        .unwrap()
-        .as_str()
-        .unwrap();
+    let json_obj = json.as_object().unwrap();
+    let program_pubkey_str = json_obj.get("programId").unwrap().as_str().unwrap();
     assert_eq!(
         program_keypair.pubkey(),
         Pubkey::from_str(program_pubkey_str).unwrap()
     );
+    let deploy_signature = json_obj
+        .get("signature")
+        .and_then(|s| s.as_str())
+        .map(|s| Signature::from_str(s).unwrap())
+        .unwrap();
     let program_account = rpc_client
         .get_account(&program_keypair.pubkey())
         .await
@@ -3103,96 +3785,80 @@ async fn test_cli_program_deploy_with_args(compute_unit_price: Option<u64>, use_
     assert_eq!(program_account.lamports, minimum_balance_for_program);
     assert_eq!(program_account.owner, bpf_loader_upgradeable::id());
     assert!(program_account.executable);
-    let signature_statuses = rpc_client
-        .get_signatures_for_address_with_config(
-            &keypair.pubkey(),
-            GetConfirmedSignaturesForAddress2Config {
-                commitment: Some(CommitmentConfig::confirmed()),
-                ..GetConfirmedSignaturesForAddress2Config::default()
-            },
-        )
-        .await
-        .unwrap();
-    let signatures: Vec<_> = signature_statuses
-        .into_iter()
-        .rev()
-        .map(|status| Signature::from_str(&status.signature).unwrap())
-        .collect();
 
-    async fn fetch_and_decode_transaction(
-        rpc_client: &RpcClient,
-        signature: &Signature,
-    ) -> Transaction {
-        rpc_client
-            .get_transaction_with_config(
-                signature,
-                RpcTransactionConfig {
-                    encoding: Some(UiTransactionEncoding::Base64),
+    let signatures = loop {
+        let statuses = rpc_client
+            .get_signatures_for_address_with_config(
+                &keypair.pubkey(),
+                GetConfirmedSignaturesForAddress2Config {
                     commitment: Some(CommitmentConfig::confirmed()),
-                    ..RpcTransactionConfig::default()
+                    ..GetConfirmedSignaturesForAddress2Config::default()
                 },
             )
             .await
-            .unwrap()
-            .transaction
-            .transaction
-            .decode()
-            .unwrap()
-            .into_legacy_transaction()
-            .unwrap()
-    }
+            .unwrap();
+        let signatures: Vec<_> = statuses
+            .into_iter()
+            .rev()
+            .map(|status| Signature::from_str(&status.signature).unwrap())
+            .collect();
+        if signatures.contains(&deploy_signature) {
+            break signatures;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
 
     assert!(signatures.len() >= 4);
     let initial_tx = fetch_and_decode_transaction(&rpc_client, &signatures[1]).await;
     let write_tx = fetch_and_decode_transaction(&rpc_client, &signatures[2]).await;
-    let final_tx = fetch_and_decode_transaction(&rpc_client, signatures.last().unwrap()).await;
+    let final_tx = fetch_and_decode_transaction(&rpc_client, &deploy_signature).await;
+
+    let configs = [&initial_tx, &write_tx, &final_tx].map(|tx| {
+        let VersionedMessage::V1(message) = &tx.message else {
+            panic!("program deploy transaction should use V1");
+        };
+        assert!(tx.message.instructions().iter().all(|instruction| {
+            instruction.program_id(tx.message.static_account_keys()) != &compute_budget::id()
+        }));
+        &message.config
+    });
 
     if let Some(compute_unit_price) = compute_unit_price {
-        for tx in [&initial_tx, &write_tx, &final_tx] {
-            let ix_len = tx.message.instructions.len();
-            for i in [1, 2] {
-                assert_eq!(
-                    tx.message.instructions[ix_len - i].program_id(&tx.message.account_keys),
-                    &compute_budget::id()
-                );
-            }
-
-            assert_matches!(
-                try_from_slice_unchecked(&tx.message.instructions[ix_len - 2].data),
-                Ok(ComputeBudgetInstruction::SetComputeUnitPrice(price)) if price == compute_unit_price
+        for config in configs {
+            let limit = config.compute_unit_limit.unwrap();
+            assert!(
+                limit > 0
+                    && limit < solana_program_runtime::execution_budget::MAX_COMPUTE_UNIT_LIMIT
             );
+            let fee = u128::from(compute_unit_price)
+                .saturating_mul(u128::from(limit))
+                .div_ceil(1_000_000);
+            assert_eq!(config.priority_fee, Some(fee as u64));
         }
-
-        assert_matches!(
-            try_from_slice_unchecked(&initial_tx.message.instructions.last().unwrap().data),
-            Ok(ComputeBudgetInstruction::SetComputeUnitLimit(2820))
-        );
-        assert_matches!(
-            try_from_slice_unchecked(&write_tx.message.instructions.last().unwrap().data),
-            Ok(ComputeBudgetInstruction::SetComputeUnitLimit(2670))
-        );
-        assert_matches!(
-            try_from_slice_unchecked(&final_tx.message.instructions.last().unwrap().data),
-            Ok(ComputeBudgetInstruction::SetComputeUnitLimit(2970))
-        );
     } else {
+        assert!(configs.iter().all(|config| config.priority_fee.is_none()));
         assert_eq!(
-            initial_tx.message.instructions[0].program_id(&initial_tx.message.account_keys),
+            initial_tx.message.instructions()[0]
+                .program_id(initial_tx.message.static_account_keys()),
             &system_program::id()
         );
         assert_eq!(
-            write_tx.message.instructions[0].program_id(&write_tx.message.account_keys),
+            write_tx.message.instructions()[0].program_id(write_tx.message.static_account_keys()),
             &bpf_loader_upgradeable::id()
         );
         assert_eq!(
-            final_tx.message.instructions[0].program_id(&final_tx.message.account_keys),
+            final_tx.message.instructions()[0].program_id(final_tx.message.static_account_keys()),
             &system_program::id()
         );
     }
 }
 
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0684")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_cli_program_v4() {
+async fn test_cli_program_deploy_prefunded_programdata(allow_prefunded_programdata: bool) {
+    agave_logger::setup();
+
     let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     noop_path.push("tests");
     noop_path.push("fixtures");
@@ -3200,191 +3866,150 @@ async fn test_cli_program_v4() {
     noop_path.set_extension("so");
 
     let mint_keypair = Keypair::new();
-    let test_validator = test_validator_genesis(&mint_keypair)
-        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
-        .await
-        .expect("validator start failed");
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
 
     let mut config = CliConfig::recent_for_tests();
     config.json_rpc_url = test_validator.rpc_url();
     let rpc_client = setup_rpc_client(&mut config);
+    config.send_transaction_config.skip_preflight = false;
 
-    let payer_keypair = Keypair::new();
-    let upgrade_authority = Keypair::new();
-    let program_keypair = Keypair::new();
-    let buffer_keypair = Keypair::new();
-    config.signers = vec![
-        &payer_keypair,
-        &upgrade_authority,
-        &program_keypair,
-        &buffer_keypair,
-    ];
+    let mut file = File::open(noop_path.to_str().unwrap()).unwrap();
+    let mut program_data = Vec::new();
+    file.read_to_end(&mut program_data).unwrap();
+    let minimum_balance_for_programdata = rpc_client
+        .get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_programdata(
+            program_data.len(),
+        ))
+        .await
+        .unwrap();
+
+    let keypair = Keypair::new();
     config.command = CliCommand::Airdrop {
         pubkey: None,
-        lamports: 10000000,
+        lamports: 100 * minimum_balance_for_programdata,
     };
+    config.signers = vec![&keypair];
     process_command(&config).await.unwrap();
+
+    let program_keypair = Keypair::new();
+    let programdata_pubkey = get_program_data_address(&program_keypair.pubkey());
+    let prefund_lamports = minimum_balance_for_programdata / 2;
     config.command = CliCommand::Airdrop {
-        pubkey: Some(program_keypair.pubkey()),
-        lamports: 1000,
+        pubkey: Some(programdata_pubkey),
+        lamports: prefund_lamports,
     };
     process_command(&config).await.unwrap();
 
-    // Initial deployment
-    config.output_format = OutputFormat::JsonCompact;
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        buffer_address: None,
-        upload_signer_index: Some(2),
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
+    config.signers = vec![&keypair, &program_keypair];
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(noop_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 0,
+        program_signer_index: Some(1),
+        program_pubkey: Some(program_keypair.pubkey()),
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 0,
+        is_final: false,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        skip_feature_verification: true,
     });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
+    let result = process_command(&config).await;
 
-    // Single-step redeployment without buffer
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        buffer_address: None,
-        upload_signer_index: None,
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
+    let programdata_lamports = rpc_client.get_balance(&programdata_pubkey).await.unwrap();
+    if allow_prefunded_programdata {
+        result.unwrap();
+        assert_eq!(programdata_lamports, minimum_balance_for_programdata);
+        let program_account = rpc_client
+            .get_account(&program_keypair.pubkey())
+            .await
+            .unwrap();
+        assert!(program_account.executable);
+    } else {
+        result.unwrap_err();
+        assert_eq!(programdata_lamports, prefund_lamports);
+        expect_account_absent(
+            &rpc_client,
+            program_keypair.pubkey(),
+            "Deploy fails when the programdata account is prefunded",
+        )
+        .await;
+    }
+}
 
-    // Single-step redeployment with buffer
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        buffer_address: Some(buffer_keypair.pubkey()),
-        upload_signer_index: Some(3),
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
-    let _error = rpc_client
-        .get_account(&buffer_keypair.pubkey())
-        .await
-        .unwrap_err();
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_extend_program_removed() {
+    agave_logger::setup();
 
-    // Two-step redeployment with buffer
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: buffer_keypair.pubkey(),
-        buffer_address: Some(buffer_keypair.pubkey()),
-        upload_signer_index: Some(3),
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let buffer_account = rpc_client
-        .get_account(&buffer_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(buffer_account.owner, loader_v4::id());
-    assert!(buffer_account.executable);
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        buffer_address: Some(buffer_keypair.pubkey()),
-        upload_signer_index: None,
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
-    let _error = rpc_client
-        .get_account(&buffer_keypair.pubkey())
-        .await
-        .unwrap_err();
+    let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    noop_path.push("tests");
+    noop_path.push("fixtures");
+    noop_path.push("noop");
+    noop_path.set_extension("so");
 
-    // Transfer authority over program
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::TransferAuthority {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        authority_signer_index: 1,
-        new_authority_signer_index: 2,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
+    let mint_keypair = Keypair::new();
+    let keypair = Keypair::new();
+    let upgrade_authority = Keypair::new();
+    let program_keypair = Keypair::new();
+    let ExtendProgramTestSetup {
+        test_validator: _test_validator,
+        mut config,
+        rpc_client,
+        programdata_pubkey,
+        program_len: _,
+    } = setup_extend_program_test(
+        &mint_keypair,
+        &keypair,
+        &upgrade_authority,
+        &program_keypair,
+        &noop_path,
+        LoaderV3Features {
+            set_programdata_to_elf_length: true,
+            remove_extend_program: true,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .await;
 
-    // Close program
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Retract {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        authority_signer_index: 2,
-        close_program_entirely: true,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let _error = rpc_client
-        .get_account(&program_keypair.pubkey())
+    let prev_len = rpc_client
+        .get_account(&programdata_pubkey)
         .await
-        .unwrap_err();
+        .unwrap()
+        .data
+        .len();
 
-    // Deployment at the closed address
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Deploy {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        buffer_address: None,
-        upload_signer_index: Some(2),
-        authority_signer_index: 1,
-        path_to_elf: Some(noop_path.to_str().unwrap().to_string()),
-        upload_range: None..None,
-    });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
+    // Wait one slot to avoid "Program was deployed in this block already" error.
+    wait_n_slots(&rpc_client, 1).await;
 
-    // Finalize program
-    config.command = CliCommand::ProgramV4(ProgramV4CliCommand::Finalize {
-        additional_cli_config: AdditionalCliConfig::default(),
-        program_address: program_keypair.pubkey(),
-        authority_signer_index: 1,
-        next_version_signer_index: 2,
+    // SIMD-0685: The CLI rejects extend before sending a transaction.
+    config.signers = vec![&keypair, &upgrade_authority];
+    config.command = CliCommand::Program(ProgramCliCommand::ExtendProgram {
+        program_pubkey: program_keypair.pubkey(),
+        payer_signer_index: 0,
+        additional_bytes: MINIMUM_EXTEND_PROGRAM_BYTES,
     });
-    assert!(process_command(&config).await.is_ok());
-    let program_account = rpc_client
-        .get_account(&program_keypair.pubkey())
-        .await
-        .unwrap();
-    assert_eq!(program_account.owner, loader_v4::id());
-    assert!(program_account.executable);
+    expect_command_failure(
+        &config,
+        "extend must be rejected by the CLI once SIMD-0685 is active",
+        "ExtendProgram has been disabled by SIMD-0685. Use `solana program upgrade`, which \
+         resizes the program data account automatically",
+    )
+    .await;
+
+    let programdata_account = rpc_client.get_account(&programdata_pubkey).await.unwrap();
+    assert_eq!(prev_len, programdata_account.data.len());
 }

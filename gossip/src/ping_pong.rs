@@ -1,10 +1,10 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::cluster_info_metrics::should_report_message_signature,
-    lru::LruCache,
+    indexmap::IndexMap,
+    lazy_lru::LruCache,
     rand::{CryptoRng, Rng},
-    serde::{Deserialize, Serialize},
-    serde_big_array::BigArray,
-    siphasher::sip::SipHasher24,
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
     solana_pubkey::Pubkey,
@@ -13,30 +13,39 @@ use {
     solana_signer::Signer,
     std::{
         borrow::Cow,
-        hash::{Hash as _, Hasher},
         net::{IpAddr, SocketAddr},
+        ops::Range,
         time::{Duration, Instant},
     },
+    wincode::{SchemaRead, SchemaWrite},
 };
 
-const KEY_REFRESH_CADENCE: Duration = Duration::from_secs(60);
 const PING_PONG_HASH_PREFIX: &[u8] = "SOLANA_PING_PONG".as_bytes();
 const PONG_SIGNATURE_SAMPLE_LEADING_ZEROS: u32 = 5;
 
 // For backward compatibility we are using a const generic parameter here.
 // N should always be >= 8 and only the first 8 bytes are used. So the new code
 // should only use N == 8.
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
 pub struct Ping<const N: usize> {
     from: Pubkey,
-    #[serde(with = "BigArray")]
     token: [u8; N],
     signature: Signature,
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    frozen_abi(
+        abi_digest = "Gab1D5ug6ZAB5sRNmBpoM8JyxsixccLLaWxYZwmueVYA",
+        abi_serializer = ["wincode"],
+        test_roundtrip = "eq_and_wire",
+    )
+)]
+#[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
+// repr(C) makes this struct zero-copy eligible in wincode.
+#[repr(C)]
 pub struct Pong {
     from: Pubkey,
     hash: Hash, // Hash of received ping token.
@@ -50,51 +59,24 @@ pub struct Pong {
 pub struct PingCache<const N: usize> {
     // Time-to-live of received pong messages.
     ttl: Duration,
-    // Rate limit delay to generate pings for a given address
-    rate_limit_delay: Duration,
-    // Hashers initialized with random keys, rotated at KEY_REFRESH_CADENCE.
-    // Because at the moment that the keys are rotated some pings might already
-    // be in the flight, we need to keep the two most recent hashers.
-    hashers: [SipHasher24; 2],
-    // When hashers were last refreshed.
-    key_refresh: Instant,
-    // Timestamp of last ping message sent to a remote address key.
-    // Used to rate limit pings to remote addresses.
-    pings: LruCache<PingCacheKey, Instant>,
+    // Timeout range (ms) waiting for a Pong. Randomized per-entry to stagger expiry.
+    outstanding_ping_timeout_ms: Range<u64>,
+    // Capacity for the pings store.
+    max_pings: usize,
+    // Expiry time and expected pong hash for each pinged remote node.
+    pings: IndexMap<(Pubkey, SocketAddr), (Instant, Hash)>,
     // Verified pong responses from remote nodes.
-    pongs: LruCache<PingCacheKey, Instant>,
-    // Timestamp of last ping message sent to a remote address key.
-    ping_times: LruCache<PingCacheKey, Instant>,
+    pongs: LruCache<(Pubkey, SocketAddr), Instant>,
+    // Timestamp of last ping message sent to a remote IP.
+    ping_times: LruCache<IpAddr, Instant>,
 }
 
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
-enum PingCacheKey {
-    Ip(IpAddr),
-    Socket(SocketAddr), // For loopback (local cluster tests)
-}
-
-impl PingCacheKey {
-    fn ip(self) -> IpAddr {
-        match self {
-            Self::Ip(ip) => ip,
-            Self::Socket(socket) => socket.ip(),
-        }
-    }
-
-    fn is_loopback(self) -> bool {
-        self.ip().is_loopback()
-    }
-}
-
-impl From<SocketAddr> for PingCacheKey {
-    fn from(socket: SocketAddr) -> Self {
-        if socket.ip().is_loopback() {
-            Self::Socket(socket)
-        } else {
-            Self::Ip(socket.ip())
-        }
-    }
-}
+/// max number of slots in [`PingCache::pings`] to probe when looking for a
+/// reclaimable entry for a new ping. Probing only happens once the cache is
+/// full. The chance of hitting at least one timed-out (evictable) slot is
+/// `1 - (1 - f)^MAX_PING_PROBES`, where `f` is the fraction of entries that
+/// have timed out. E.g. with `f = 0.5` that is `1 - 0.5^8` ~ 99.6%.
+const MAX_PING_PROBES: usize = 8;
 
 impl<const N: usize> Ping<N> {
     pub fn new(token: [u8; N], keypair: &Keypair) -> Self {
@@ -183,40 +165,55 @@ impl Signable for Pong {
 }
 
 impl<const N: usize> PingCache<N> {
-    pub fn new<R: Rng + CryptoRng>(
-        rng: &mut R,
-        now: Instant,
-        ttl: Duration,
-        rate_limit_delay: Duration,
-        cap: usize,
-    ) -> Self {
-        // Sanity check ttl/rate_limit_delay
-        assert!(rate_limit_delay <= ttl / 2);
+    pub fn new(ttl: Duration, outstanding_ping_timeout_ms: Range<u64>, max_pings: usize) -> Self {
+        assert!(
+            outstanding_ping_timeout_ms.start < outstanding_ping_timeout_ms.end,
+            "outstanding_ping_timeout_ms must be non-empty"
+        );
+        assert!(
+            outstanding_ping_timeout_ms.end <= (ttl / 2).as_millis() as u64,
+            "outstanding_ping_timeout_ms.end must be <= ttl/2"
+        );
+        assert!(max_pings > 0, "Must cache nonzero amount of hosts");
         Self {
             ttl,
-            rate_limit_delay,
-            hashers: std::array::from_fn(|_| SipHasher24::new_with_key(&rng.random())),
-            key_refresh: now,
-            pings: LruCache::new(cap),
-            pongs: LruCache::new(cap),
-            ping_times: LruCache::new(cap),
+            outstanding_ping_timeout_ms,
+            max_pings,
+            pings: IndexMap::with_capacity(max_pings),
+            pongs: LruCache::new(max_pings),
+            ping_times: LruCache::new(max_pings),
         }
     }
 
-    /// Checks if the pong hash and address match a ping message sent
-    /// out previously. If so records current timestamp for the remote address and
-    /// returns true.
-    /// Note: Does not verify the signature.
+    /// Index into `self.pings` of the outstanding challenge this pong answers.
+    fn matching_ping_index(&self, pong: &Pong, socket: SocketAddr) -> Option<usize> {
+        let remote_node = (pong.pubkey(), socket);
+        // We can not just pop an entry from self.pings based on remote_node
+        // contents - that value is attacker controlled and could invalidate an
+        // in-flight ping.
+        let (index, _, (_timeout, hash)) = self.pings.get_full(&remote_node)?;
+        // check only hash, a late Pong is still perfectly valid.
+        (*hash == pong.hash).then_some(index)
+    }
+
+    /// Returns true if this pong answers a ping this node has outstanding.
+    /// Does NOT verify the signature, caller should verify sender signature
+    /// before fully confirming the Pong.
+    pub fn has_matching_ping(&self, pong: &Pong, socket: SocketAddr) -> bool {
+        self.matching_ping_index(pong, socket).is_some()
+    }
+
+    /// Checks if the pong hash matches a ping message sent out previously.
+    /// If found, it marks remote node as verified at current timestamp and returns true.
+    /// Does not verify the signature. Caller MUST have called `pong.verify()` to
+    /// confirm sender's identity first.
     pub fn add(&mut self, pong: &Pong, socket: SocketAddr, now: Instant) -> bool {
-        let remote_node = PingCacheKey::from(socket);
-        if !self.hashers.iter().copied().any(|hasher| {
-            let token = make_ping_token::<N>(hasher, &remote_node);
-            hash_ping_token(&token) == pong.hash
-        }) {
+        let Some(index) = self.matching_ping_index(pong, socket) else {
             return false;
         };
-        self.pongs.put(remote_node, now);
-        if let Some(sent_time) = self.ping_times.pop(&remote_node)
+        self.pings.swap_remove_index(index);
+        self.pongs.put((pong.pubkey(), socket), now);
+        if let Some(sent_time) = self.ping_times.pop(&socket.ip())
             && should_report_message_signature(
                 pong.signature(),
                 PONG_SIGNATURE_SAMPLE_LEADING_ZEROS,
@@ -225,7 +222,7 @@ impl<const N: usize> PingCache<N> {
             let rtt = now.saturating_duration_since(sent_time);
             datapoint_info!(
                 "ping_rtt",
-                ("peer_ip", remote_node.ip().to_string(), String),
+                ("peer_ip", socket.ip().to_string(), String),
                 ("rtt_us", rtt.as_micros() as i64, i64),
             );
         }
@@ -240,21 +237,60 @@ impl<const N: usize> PingCache<N> {
         rng: &mut R,
         keypair: &Keypair,
         now: Instant,
-        remote_socket: SocketAddr,
+        remote_node: (Pubkey, SocketAddr),
     ) -> Option<Ping<N>> {
-        let remote_node = PingCacheKey::from(remote_socket);
-        // Rate limit consecutive pings sent to a remote node (non-loopback addresses).
-        if !remote_node.is_loopback() {
-            if let Some(&last_ping) = self.pings.peek(&remote_node)
-                && now.saturating_duration_since(last_ping) < self.rate_limit_delay
-            {
+        // If the existing ping is still in-flight don't send another one.
+        let is_new_key = if let Some((expiry, _)) = self.pings.get(&remote_node) {
+            if now < *expiry {
                 return None;
             }
-            self.pings.put(remote_node, now);
+            false // existing entry will be updated in-place
+        } else {
+            true // no entry for this node yet
+        };
+
+        // If this is a new entry and the pings store is at capacity,
+        // probe random existing entries and evict the first timed-out one
+        // (expiry in the past, peer never responded).
+        // Decline if all probes are in-flight — avoids evicting challenges
+        // still awaiting a Pong.
+        if is_new_key && self.pings.len() >= self.max_pings {
+            let n = self.pings.len();
+            let mut evicted = false;
+            for _ in 0..MAX_PING_PROBES {
+                let idx = rng.random_range(0..n);
+                if let Some((_, (expiry, _))) = self.pings.get_index(idx)
+                    && now >= *expiry
+                {
+                    self.pings.swap_remove_index(idx);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                return None;
+            }
         }
-        self.maybe_refresh_key(rng, now);
-        let token = make_ping_token::<N>(self.hashers[0], &remote_node);
-        self.ping_times.put(remote_node, now);
+
+        let token = {
+            let mut token = [0u8; N];
+            const FILL: usize = std::mem::size_of::<u64>();
+            const { assert!(N >= FILL, "N must be >= size_of::<u64>()") };
+            let entropy: [u8; FILL] = rng.random();
+            *token
+                .first_chunk_mut::<FILL>()
+                .expect("token is known to fit FILL bytes") = entropy;
+            token
+        };
+        // Deadline by which we expect a reply. Randomized to stagger expiries across entries.
+        let expiry = now
+            + Duration::from_millis(rng.random_range(
+                self.outstanding_ping_timeout_ms.start..self.outstanding_ping_timeout_ms.end,
+            ));
+        // The hash we expect to see in the Pong message
+        let ping_hash = hash_ping_token(&token);
+        self.pings.insert(remote_node, (expiry, ping_hash));
+        self.ping_times.put(remote_node.1.ip(), Instant::now());
         Some(Ping::new(token, keypair))
     }
 
@@ -271,9 +307,8 @@ impl<const N: usize> PingCache<N> {
         rng: &mut R,
         keypair: &Keypair,
         now: Instant,
-        remote_socket: SocketAddr,
+        remote_node: (Pubkey, SocketAddr),
     ) -> (bool, Option<Ping<N>>) {
-        let remote_node = PingCacheKey::from(remote_socket);
         let (check, should_ping) = match self.pongs.get(&remote_node) {
             None => (false, true),
             Some(t) => {
@@ -290,33 +325,15 @@ impl<const N: usize> PingCache<N> {
             }
         };
         let ping = should_ping
-            .then(|| self.maybe_ping(rng, keypair, now, remote_socket))
+            .then(|| self.maybe_ping(rng, keypair, now, remote_node))
             .flatten();
         (check, ping)
     }
 
-    fn maybe_refresh_key<R: Rng + CryptoRng>(&mut self, rng: &mut R, now: Instant) {
-        if now.checked_duration_since(self.key_refresh) > Some(KEY_REFRESH_CADENCE) {
-            let hasher = SipHasher24::new_with_key(&rng.random());
-            self.hashers[1] = std::mem::replace(&mut self.hashers[0], hasher);
-            self.key_refresh = now;
-        }
-    }
-
     /// Only for tests and simulations.
-    pub fn mock_pong(&mut self, socket: SocketAddr, now: Instant) {
-        self.pongs.put(PingCacheKey::from(socket), now);
+    pub fn mock_pong(&mut self, node: Pubkey, socket: SocketAddr, now: Instant) {
+        self.pongs.put((node, socket), now);
     }
-}
-
-fn make_ping_token<const N: usize>(mut hasher: SipHasher24, remote_node: &PingCacheKey) -> [u8; N] {
-    // TODO: Consider including local node's (pubkey, socket-addr).
-    remote_node.hash(&mut hasher);
-    let hash = hasher.finish().to_le_bytes();
-    debug_assert!(N >= std::mem::size_of::<u64>());
-    let mut token = [0u8; N];
-    token[..std::mem::size_of::<u64>()].copy_from_slice(&hash);
-    token
 }
 
 fn hash_ping_token<const N: usize>(token: &[u8; N]) -> Hash {
@@ -327,6 +344,9 @@ fn hash_ping_token<const N: usize>(token: &[u8; N]) -> Hash {
 mod tests {
     use {
         super::*,
+        crate::cluster_info::{
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS, GOSSIP_PING_CACHE_TTL,
+        },
         std::{
             collections::HashSet,
             iter::repeat_with,
@@ -357,33 +377,30 @@ mod tests {
         let mut rng = rand::rng();
         let ttl = Duration::from_millis(256);
         let delay = ttl / 64;
-        let mut cache = PingCache::new(&mut rng, Instant::now(), ttl, delay, /*cap=*/ 1000);
+        let delay_ms = delay.as_millis() as u64;
+        let mut cache = PingCache::new(ttl, delay_ms..delay_ms + 1, /*cap=*/ 1000);
         let this_node = Keypair::new();
-        let keypairs: Vec<_> = repeat_with(Keypair::new).take(8).collect();
-        let sockets: Vec<_> = repeat_with(|| {
-            SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::new(rng.random(), rng.random(), rng.random(), rng.random()),
-                rng.random(),
-            ))
-        })
-        .take(8)
-        .collect();
-        let remote_nodes: Vec<(&Keypair, SocketAddr)> = repeat_with(|| {
-            let keypair = &keypairs[rng.random_range(0..keypairs.len())];
-            let socket = sockets[rng.random_range(0..sockets.len())];
-            (keypair, socket)
-        })
-        .take(128)
-        .collect();
+        let sockets: Vec<_> = (1u8..=3)
+            .map(|i| {
+                SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(i, i, i, i),
+                    8000 + i as u16,
+                ))
+            })
+            .collect();
+        let keypairs: Vec<_> = repeat_with(Keypair::new).take(sockets.len()).collect();
+        let remote_nodes: Vec<(&Keypair, SocketAddr)> = (0..sockets.len() * 2)
+            .map(|i| (&keypairs[i % sockets.len()], sockets[i % sockets.len()]))
+            .collect();
 
         // Initially all checks should fail. The first observation of each node
         // should create a ping packet.
-        let mut seen_nodes = HashSet::<PingCacheKey>::new();
+        let mut seen_nodes = HashSet::<(Pubkey, SocketAddr)>::new();
         let pings: Vec<Option<Ping<32>>> = remote_nodes
             .iter()
-            .map(|(_keypair, socket)| {
-                let node = PingCacheKey::from(*socket);
-                let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+            .map(|(keypair, socket)| {
+                let node = (keypair.pubkey(), *socket);
+                let (check, ping) = cache.check(&mut rng, &this_node, now, node);
                 assert!(!check);
                 assert_eq!(seen_nodes.insert(node), ping.is_some());
                 ping
@@ -396,7 +413,8 @@ mod tests {
                 None => {
                     // Already have a recent ping packets for nodes, so no new
                     // ping packet will be generated.
-                    let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+                    let node = (keypair.pubkey(), *socket);
+                    let (check, ping) = cache.check(&mut rng, &this_node, now, node);
                     assert!(check);
                     assert!(ping.is_none());
                 }
@@ -409,8 +427,9 @@ mod tests {
 
         let now = now + Duration::from_millis(1);
         // All nodes now have a recent pong packet.
-        for (_keypair, socket) in &remote_nodes {
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             assert!(check);
             assert!(ping.is_none());
         }
@@ -419,9 +438,9 @@ mod tests {
         // All nodes still have a valid pong packet, but the cache will create
         // a new ping packet to extend verification.
         seen_nodes.clear();
-        for (_keypair, socket) in &remote_nodes {
-            let node = PingCacheKey::from(*socket);
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             assert!(check);
             assert_eq!(seen_nodes.insert(node), ping.is_some());
         }
@@ -429,8 +448,9 @@ mod tests {
         let now = now + Duration::from_millis(1);
         // All nodes still have a valid pong packet, and a very recent ping
         // packet pending response. So no new ping packet will be created.
-        for (_keypair, socket) in &remote_nodes {
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             assert!(check);
             assert!(ping.is_none());
         }
@@ -440,9 +460,9 @@ mod tests {
         // remove the expired pong packet from cache and create a new ping packet.
         // check should be false because the pong is expired
         seen_nodes.clear();
-        for (_keypair, socket) in &remote_nodes {
-            let node = PingCacheKey::from(*socket);
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             if seen_nodes.insert(node) {
                 assert!(!check, "Expired pong should return check=false");
                 assert!(
@@ -458,8 +478,9 @@ mod tests {
         let now = now + Duration::from_millis(1);
         // No valid pong packet in the cache. A recent ping packet already
         // created, so no new one will be created.
-        for (_keypair, socket) in &remote_nodes {
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             assert!(!check);
             assert!(ping.is_none());
         }
@@ -468,40 +489,211 @@ mod tests {
         // No valid pong packet in the cache. Another ping packet will be
         // created for the first observation of each node.
         seen_nodes.clear();
-        for (_keypair, socket) in &remote_nodes {
-            let node = PingCacheKey::from(*socket);
-            let (check, ping) = cache.check(&mut rng, &this_node, now, *socket);
+        for (keypair, socket) in &remote_nodes {
+            let node = (keypair.pubkey(), *socket);
+            let (check, ping) = cache.check(&mut rng, &this_node, now, node);
             assert!(!check);
             assert_eq!(seen_nodes.insert(node), ping.is_some());
         }
     }
 
     #[test]
+    fn test_ping_cache_full_no_stale() {
+        // Verify that when the pings cache is at capacity and all entries are
+        // fresh, new pings are declined rather than evicting in-flight ones.
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let cap = 3usize;
+        let mut cache = PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            cap,
+        );
+        let sockets: Vec<SocketAddr> = (1u8..=4)
+            .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(i, i, i, i), 8000)))
+            .collect();
+        let keypairs: Vec<Keypair> = (0..4).map(|_| Keypair::new()).collect();
+
+        // Fill cache to capacity (3 entries)
+        let mut pings = Vec::new();
+        for i in 0..cap {
+            let node = (keypairs[i].pubkey(), sockets[i]);
+            let (check, ping) = cache.check(&mut rng, &this_node, Instant::now(), node);
+            assert!(!check, "No pong yet, check should be false");
+            assert!(ping.is_some(), "Should issue ping for entry {i}");
+            pings.push((i, ping.unwrap()));
+        }
+        assert_eq!(cache.pings.len(), cap, "Cache should be at capacity");
+
+        // 4th new node must be declined — cache full, no stale entries
+        let node4 = (keypairs[3].pubkey(), sockets[3]);
+        let (check, ping) = cache.check(&mut rng, &this_node, Instant::now(), node4);
+        assert!(!check, "No pong, check should be false");
+        assert!(
+            ping.is_none(),
+            "Must decline new ping when cache is full and no stale entries"
+        );
+
+        // Complete handshake for node 0 — frees one slot
+        let (idx0, ping0) = &pings[0];
+        let pong0 = Pong::new(ping0, &keypairs[*idx0]);
+        assert!(
+            cache.add(&pong0, sockets[0], Instant::now()),
+            "Valid pong should be accepted"
+        );
+        assert_eq!(
+            cache.pings.len(),
+            cap - 1,
+            "One slot should have been freed"
+        );
+
+        // Now 4th node should get a ping
+        let (check, ping) = cache.check(&mut rng, &this_node, Instant::now(), node4);
+        assert!(!check, "No pong for node4 yet");
+        assert!(
+            ping.is_some(),
+            "Should issue ping for node4 after slot freed"
+        );
+    }
+
+    #[test]
+    fn test_ping_cache_full_with_stale() {
+        // Verify that when the pings cache is at capacity and entries are timed
+        // out (age >= outstanding_ping_timeout, peer never responded), a new
+        // ping reclaims a stale slot.
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let cap = 3usize;
+        let mut cache = PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            cap,
+        );
+        let sockets: Vec<SocketAddr> = (1u8..=4)
+            .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(i, i, i, i), 8000)))
+            .collect();
+        let keypairs: Vec<Keypair> = (0..4).map(|_| Keypair::new()).collect();
+        let now = Instant::now();
+
+        // Fill cache to capacity with nodes that won't answer pongs
+        for i in 0..cap {
+            let node = (keypairs[i].pubkey(), sockets[i]);
+            let (_, ping) = cache.check(&mut rng, &this_node, now, node);
+            assert!(ping.is_some(), "Should issue ping for entry {i}");
+        }
+        assert_eq!(cache.pings.len(), cap, "Cache should be at capacity");
+
+        // Advance time so all in-flight pings are now stale
+        let expired =
+            now + Duration::from_millis(GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS.end + 1);
+
+        // 4th node should get a ping by reclaiming a stale slot
+        let node4 = (keypairs[3].pubkey(), sockets[3]);
+        // The 8-probe eviction is normally probabilistic; but with all entries
+        // stale, we expect it to always succeed.
+        let (check, ping) = cache.check(&mut rng, &this_node, expired, node4);
+        assert!(!check, "No pong for node4");
+        assert!(
+            ping.is_some(),
+            "Should issue ping for node4 by reclaiming a stale entry"
+        );
+        assert_eq!(
+            cache.pings.len(),
+            cap,
+            "Net size unchanged: one evicted, one inserted"
+        );
+    }
+
+    #[test]
+    fn test_add_consumes_challenge_but_has_matching_ping_does_not() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let now = Instant::now();
+        let mut cache = PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            /*cap=*/ 1000,
+        );
+        let socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 10), 8000));
+        let keypair = Keypair::new();
+        let node = (keypair.pubkey(), socket);
+
+        let stray = Pong::new(&Ping::<32>::new(rng.random(), &keypair), &keypair);
+        assert!(!cache.has_matching_ping(&stray, socket));
+        assert!(!cache.add(&stray, socket, now));
+        assert!(
+            cache.pongs.get(&node).is_none(),
+            "a pong answering no issued challenge must not verify the node"
+        );
+
+        let (check, ping) = cache.check(&mut rng, &this_node, now, node);
+        assert!(!check);
+        let pong = Pong::new(&ping.expect("first check must issue a ping"), &keypair);
+        assert_eq!(cache.pings.len(), 1);
+
+        let other_socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(12, 12, 12, 12), 8001));
+        assert!(
+            !cache.add(&pong, other_socket, now),
+            "the pong must only match the socket it was challenged on"
+        );
+        assert_eq!(
+            cache.pings.len(),
+            1,
+            "a miss must not consume the challenge"
+        );
+
+        assert!(cache.has_matching_ping(&pong, socket));
+        assert_eq!(
+            cache.pings.len(),
+            1,
+            "a peek must leave the challenge outstanding for the verified pong"
+        );
+        assert!(
+            cache.pongs.get(&node).is_none(),
+            "node must stay unverified until add is called"
+        );
+
+        assert!(cache.add(&pong, socket, now));
+        assert_eq!(cache.pings.len(), 0, "matching ping must be consumed");
+        assert!(
+            cache.check(&mut rng, &this_node, now, node).0,
+            "add must mark the node verified"
+        );
+
+        assert!(
+            !cache.has_matching_ping(&pong, socket),
+            "the consumed challenge must not match a replay"
+        );
+        assert!(!cache.add(&pong, socket, now));
+    }
+
+    #[test]
     fn test_expired_pong_returns_check_false() {
         let mut rng = rand::rng();
         let this_node = Keypair::new();
-        let remote_socket = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(rng.random(), rng.random(), rng.random(), rng.random()),
-            rng.random(),
-        ));
-        let ttl = Duration::from_secs(20 * 60); // 20 minutes
-        let delay = ttl / 64;
+        let remote_socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 10), 8000));
+        let remote_node_keypair = Keypair::new();
+        let remote_node = (remote_node_keypair.pubkey(), remote_socket);
         let mut now = Instant::now();
-        let mut cache = PingCache::<32>::new(&mut rng, now, ttl, delay, /*cap=*/ 1000);
+        let mut cache = PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            /*cap=*/ 1000,
+        );
 
         // Add a pong for the remote node
-        cache.mock_pong(remote_socket, now);
+        cache.mock_pong(remote_node.0, remote_node.1, now);
 
         // Verify the pong is valid. `check` should return true
-        let (check, ping) = cache.check(&mut rng, &this_node, now, remote_socket);
+        let (check, ping) = cache.check(&mut rng, &this_node, now, remote_node);
         assert!(check, "Pong should be valid immediately after adding");
         assert!(ping.is_none(), "Should not generate ping for recent pong");
 
         // Advance time past TTL to expire the pong
-        now = now + ttl + Duration::from_secs(1);
+        now = now + GOSSIP_PING_CACHE_TTL + Duration::from_secs(1);
 
         // After expiration, check should return false but should_ping should be true (to re-verify)
-        let (check, ping) = cache.check(&mut rng, &this_node, now, remote_socket);
+        let (check, ping) = cache.check(&mut rng, &this_node, now, remote_node);
         assert!(!check, "Expired pong should return check=false");
         assert!(
             ping.is_some(),

@@ -1,20 +1,17 @@
 use {
-    crate::{
-        blockstore::Blockstore,
-        leader_schedule::{FixedSchedule, LeaderSchedule},
-        leader_schedule_utils,
-    },
+    crate::blockstore::Blockstore,
     itertools::Itertools,
     log::*,
     solana_clock::{Epoch, Slot},
     solana_epoch_schedule::EpochSchedule,
+    solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
     solana_pubkey::Pubkey,
-    solana_runtime::bank::Bank,
+    solana_runtime::{bank::Bank, leader_schedule_utils},
     std::{
-        collections::{hash_map::Entry, HashMap, VecDeque},
+        collections::{HashMap, VecDeque, hash_map::Entry},
         sync::{
-            atomic::{AtomicU64, Ordering},
             Arc, RwLock,
+            atomic::{AtomicU64, Ordering},
         },
     },
 };
@@ -67,12 +64,6 @@ impl LeaderScheduleCache {
         cache
     }
 
-    pub fn set_max_schedules(&mut self, max_schedules: usize) {
-        if max_schedules > 0 {
-            self.max_schedules = CacheCapacity(max_schedules);
-        }
-    }
-
     pub fn max_schedules(&self) -> usize {
         self.max_schedules.0
     }
@@ -81,16 +72,18 @@ impl LeaderScheduleCache {
         let new_max_epoch = self
             .epoch_schedule
             .get_leader_schedule_epoch(root_bank.slot());
-        let old_max_epoch = self.max_epoch.swap(new_max_epoch, Ordering::AcqRel);
+        let old_max_epoch = self.max_epoch.load(Ordering::Acquire);
         assert!(new_max_epoch >= old_max_epoch);
 
-        // Calculate the epoch as soon as it's rooted
         if new_max_epoch > old_max_epoch {
+            // Install the rooted schedule before publishing the epoch to readers.
             self.compute_leader_schedule(new_max_epoch, root_bank);
+            let old_max_epoch = self.max_epoch.swap(new_max_epoch, Ordering::AcqRel);
+            assert!(new_max_epoch >= old_max_epoch);
         }
     }
 
-    pub fn slot_leader_at(&self, slot: Slot, bank: Option<&Bank>) -> Option<Pubkey> {
+    pub fn slot_leader_at(&self, slot: Slot, bank: Option<&Bank>) -> Option<SlotLeader> {
         if let Some(bank) = bank {
             self.slot_leader_at_else_compute(slot, bank)
         } else if self.epoch_schedule.slots_per_epoch == 0 {
@@ -161,7 +154,7 @@ impl LeaderScheduleCache {
         self.fixed_schedule = fixed_schedule.map(Arc::new);
     }
 
-    fn slot_leader_at_no_compute(&self, slot: Slot) -> Option<Pubkey> {
+    fn slot_leader_at_no_compute(&self, slot: Slot) -> Option<SlotLeader> {
         let (epoch, slot_index) = self.epoch_schedule.get_epoch_and_slot_index(slot);
         if let Some(ref fixed_schedule) = self.fixed_schedule {
             return Some(fixed_schedule.leader_schedule[slot_index]);
@@ -174,7 +167,7 @@ impl LeaderScheduleCache {
             .map(|schedule| schedule[slot_index])
     }
 
-    fn slot_leader_at_else_compute(&self, slot: Slot, bank: &Bank) -> Option<Pubkey> {
+    fn slot_leader_at_else_compute(&self, slot: Slot, bank: &Bank) -> Option<SlotLeader> {
         let cache_result = self.slot_leader_at_no_compute(slot);
         // Forbid asking for slots in an unconfirmed epoch
         let bank_epoch = self.epoch_schedule.get_epoch_and_slot_index(slot).0;
@@ -187,7 +180,7 @@ impl LeaderScheduleCache {
         } else {
             let (epoch, slot_index) = bank.get_epoch_and_slot_index(slot);
             self.compute_leader_schedule(epoch, bank)
-                .map(|epoch_schedule| epoch_schedule[slot_index])
+                .map(|leader_schedule| leader_schedule[slot_index])
         }
     }
 
@@ -247,18 +240,18 @@ mod tests {
         crate::{
             blockstore::make_slot_entries,
             genesis_utils::{
-                bootstrap_validator_stake_lamports, create_genesis_config,
-                create_genesis_config_with_leader, GenesisConfigInfo,
+                GenesisConfigInfo, bootstrap_validator_stake_lamports, create_genesis_config,
+                create_genesis_config_with_leader,
             },
-            leader_schedule::LeaderSchedule,
             staking_utils::tests::setup_vote_and_stake_accounts,
         },
-        crossbeam_channel::unbounded,
-        solana_clock::{DEFAULT_SLOTS_PER_EPOCH, NUM_CONSECUTIVE_LEADER_SLOTS},
+        crossbeam_channel::bounded,
+        solana_clock::DEFAULT_SLOTS_PER_EPOCH,
         solana_epoch_schedule::{
-            EpochSchedule, DEFAULT_LEADER_SCHEDULE_SLOT_OFFSET, MINIMUM_SLOTS_PER_EPOCH,
+            DEFAULT_LEADER_SCHEDULE_SLOT_OFFSET, EpochSchedule, MINIMUM_SLOTS_PER_EPOCH,
         },
         solana_keypair::Keypair,
+        solana_leader_schedule::{LeaderSchedule, NUM_CONSECUTIVE_LEADER_SLOTS, SlotLeader},
         solana_runtime::stake_utils,
         solana_signer::Signer,
         std::{sync::Arc, thread::Builder},
@@ -280,16 +273,22 @@ mod tests {
         for epoch in 0..=leader_schedule_epoch {
             let first_slot_in_leader_schedule_epoch = epoch_schedule.get_first_slot_in_epoch(epoch);
             let last_slot_in_leader_schedule_epoch = epoch_schedule.get_last_slot_in_epoch(epoch);
-            assert!(cache
-                .slot_leader_at(first_slot_in_leader_schedule_epoch, None)
-                .is_some());
-            assert!(cache
-                .slot_leader_at(last_slot_in_leader_schedule_epoch, None)
-                .is_some());
+            assert!(
+                cache
+                    .slot_leader_at(first_slot_in_leader_schedule_epoch, None)
+                    .is_some()
+            );
+            assert!(
+                cache
+                    .slot_leader_at(last_slot_in_leader_schedule_epoch, None)
+                    .is_some()
+            );
             if epoch == leader_schedule_epoch {
-                assert!(cache
-                    .slot_leader_at(last_slot_in_leader_schedule_epoch + 1, None)
-                    .is_none());
+                assert!(
+                    cache
+                        .slot_leader_at(last_slot_in_leader_schedule_epoch + 1, None)
+                        .is_none()
+                );
             }
         }
 
@@ -340,7 +339,7 @@ mod tests {
             .map(|_| {
                 let cache = cache.clone();
                 let bank = bank.clone();
-                let (sender, receiver) = unbounded();
+                let (sender, receiver) = bounded(1024);
                 (
                     Builder::new()
                         .name("test_thread_race_leader_schedule_cache".to_string())
@@ -370,9 +369,15 @@ mod tests {
     #[test]
     fn test_next_leader_slot() {
         let pubkey = solana_pubkey::new_rand();
-        let mut genesis_config =
-            create_genesis_config_with_leader(42, &pubkey, bootstrap_validator_stake_lamports())
-                .genesis_config;
+        let GenesisConfigInfo {
+            mut genesis_config,
+            voting_keypair,
+            ..
+        } = create_genesis_config_with_leader(42, &pubkey, bootstrap_validator_stake_lamports());
+        let slot_leader = SlotLeader {
+            id: pubkey,
+            vote_address: voting_keypair.pubkey(),
+        };
         genesis_config.epoch_schedule = EpochSchedule::custom(
             DEFAULT_SLOTS_PER_EPOCH,
             DEFAULT_LEADER_SCHEDULE_SLOT_OFFSET,
@@ -384,7 +389,7 @@ mod tests {
 
         assert_eq!(
             cache.slot_leader_at(bank.slot(), Some(&bank)).unwrap(),
-            pubkey
+            slot_leader
         );
         assert_eq!(
             cache.next_leader_slot(&pubkey, 0, &bank, None, u64::MAX),
@@ -420,9 +425,15 @@ mod tests {
     #[test]
     fn test_next_leader_slot_blockstore() {
         let pubkey = solana_pubkey::new_rand();
-        let mut genesis_config =
-            create_genesis_config_with_leader(42, &pubkey, bootstrap_validator_stake_lamports())
-                .genesis_config;
+        let GenesisConfigInfo {
+            mut genesis_config,
+            voting_keypair,
+            ..
+        } = create_genesis_config_with_leader(42, &pubkey, bootstrap_validator_stake_lamports());
+        let slot_leader = SlotLeader {
+            id: pubkey,
+            vote_address: voting_keypair.pubkey(),
+        };
         genesis_config.epoch_schedule.warmup = false;
 
         let bank = Bank::new_for_tests(&genesis_config);
@@ -434,7 +445,7 @@ mod tests {
 
         assert_eq!(
             cache.slot_leader_at(bank.slot(), Some(&bank)).unwrap(),
-            pubkey
+            slot_leader,
         );
         // Check that the next leader slot after 0 is slot 1
         assert_eq!(
@@ -448,7 +459,7 @@ mod tests {
         // Write a shred into slot 2 that chains to slot 1,
         // but slot 1 is empty so should not be skipped
         let (shreds, _) = make_slot_entries(2, 1, 1);
-        blockstore.insert_shreds(shreds, None, false).unwrap();
+        blockstore.insert_shreds(shreds, false).unwrap();
         assert_eq!(
             cache
                 .next_leader_slot(&pubkey, 0, &bank, Some(&blockstore), u64::MAX)
@@ -461,7 +472,7 @@ mod tests {
         let (shreds, _) = make_slot_entries(1, 0, 1);
 
         // Check that slot 1 and 2 are skipped
-        blockstore.insert_shreds(shreds, None, false).unwrap();
+        blockstore.insert_shreds(shreds, false).unwrap();
         assert_eq!(
             cache
                 .next_leader_slot(&pubkey, 0, &bank, Some(&blockstore), u64::MAX)
@@ -514,12 +525,7 @@ mod tests {
             &mint_keypair,
             &vote_account,
             &validator_identity,
-            bootstrap_validator_stake_lamports()
-                + stake_utils::get_minimum_delegation(
-                    bank.feature_set.is_active(
-                        &agave_feature_set::stake_raise_minimum_delegation_to_1_sol::id(),
-                    ),
-                ),
+            bootstrap_validator_stake_lamports() + stake_utils::get_minimum_delegation(),
         );
         let node_pubkey = validator_identity.pubkey();
 
@@ -531,10 +537,11 @@ mod tests {
             target_slot += 1;
         }
 
+        let child_bank = Bank::new_from_parent(bank.clone(), SlotLeader::default(), target_slot);
         let bank = bank_forks
             .write()
             .unwrap()
-            .insert(Bank::new_from_parent(bank, &Pubkey::default(), target_slot))
+            .insert(child_bank)
             .clone_without_scheduler();
         let mut expected_slot = 0;
         let epoch = bank.get_leader_schedule_epoch(target_slot);
@@ -544,16 +551,18 @@ mod tests {
 
         let schedule = cache.compute_leader_schedule(epoch, &bank).unwrap();
         let mut index = 0;
-        while schedule[index] != node_pubkey {
+        while schedule[index].id != node_pubkey {
             index += 1;
             assert_ne!(index, genesis_config.epoch_schedule.slots_per_epoch);
         }
         expected_slot += index;
 
         // If the max root isn't set, we'll get None
-        assert!(cache
-            .next_leader_slot(&node_pubkey, 0, &bank, None, u64::MAX)
-            .is_none());
+        assert!(
+            cache
+                .next_leader_slot(&node_pubkey, 0, &bank, None, u64::MAX)
+                .is_none()
+        );
 
         cache.set_root(&bank);
         let res = cache
@@ -561,7 +570,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.0, expected_slot);
-        assert!(res.1 >= expected_slot + NUM_CONSECUTIVE_LEADER_SLOTS - 1);
+        assert!(res.1 >= expected_slot + NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot - 1);
 
         let res = cache
             .next_leader_slot(
@@ -569,18 +578,21 @@ mod tests {
                 0,
                 &bank,
                 None,
-                NUM_CONSECUTIVE_LEADER_SLOTS - 1,
+                NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot - 1,
             )
             .unwrap();
 
         assert_eq!(res.0, expected_slot);
-        assert_eq!(res.1, expected_slot + NUM_CONSECUTIVE_LEADER_SLOTS - 2);
+        assert_eq!(
+            res.1,
+            expected_slot + NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot - 2
+        );
     }
 
     #[test]
     fn test_schedule_for_unconfirmed_epoch() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let cache = LeaderScheduleCache::new_from_bank(&bank);
 
         assert_eq!(cache.max_epoch.load(Ordering::Acquire), 1);
@@ -595,30 +607,21 @@ mod tests {
         assert_eq!(bank.get_epoch_and_slot_index(96).0, 2);
         assert!(cache.slot_leader_at(96, Some(&bank)).is_none());
 
-        let bank2 = Bank::new_from_parent(bank, &solana_pubkey::new_rand(), 95);
+        let bank2 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank,
+            SlotLeader::new_unique(),
+            95,
+        );
         assert!(bank2.epoch_vote_accounts(2).is_some());
 
         // Set root for a slot in epoch 1, so that epoch 2 is now confirmed
-        cache.set_root(&bank2);
+        cache.set_root(bank2.as_ref());
         assert_eq!(cache.max_epoch.load(Ordering::Acquire), 2);
-        assert!(cache.slot_leader_at(96, Some(&bank2)).is_some());
+        assert!(cache.slot_leader_at(96, Some(bank2.as_ref())).is_some());
         assert_eq!(bank2.get_epoch_and_slot_index(223).0, 2);
-        assert!(cache.slot_leader_at(223, Some(&bank2)).is_some());
+        assert!(cache.slot_leader_at(223, Some(bank2.as_ref())).is_some());
         assert_eq!(bank2.get_epoch_and_slot_index(224).0, 3);
-        assert!(cache.slot_leader_at(224, Some(&bank2)).is_none());
-    }
-
-    #[test]
-    fn test_set_max_schedules() {
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
-        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
-        let mut cache = LeaderScheduleCache::new_from_bank(&bank);
-
-        // Max schedules must be greater than 0
-        cache.set_max_schedules(0);
-        assert_eq!(cache.max_schedules(), MAX_SCHEDULES);
-
-        cache.set_max_schedules(usize::MAX);
-        assert_eq!(cache.max_schedules(), usize::MAX);
+        assert!(cache.slot_leader_at(224, Some(bank2.as_ref())).is_none());
     }
 }

@@ -1,11 +1,11 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 use {
-    bencher::{benchmark_group, benchmark_main, Bencher},
+    bencher::{Bencher, benchmark_group, benchmark_main},
     rand::prelude::*,
     solana_perf::{
         deduper::{self, Deduper},
-        packet::{to_packet_batches, PacketBatch},
+        packet::{PacketBatch, to_packet_batches},
     },
     std::time::Duration,
 };
@@ -26,7 +26,7 @@ fn test_packet_with_size(size: usize, rng: &mut ThreadRng) -> Vec<u8> {
 fn do_bench_dedup_packets(b: &mut Bencher, mut batches: Vec<PacketBatch>) {
     // verify packets
     let mut rng = rand::rng();
-    let mut deduper = Deduper::<2, [u8]>::new(&mut rng, /*num_bits:*/ 63_999_979);
+    let deduper = Deduper::<2, [u8]>::new(&mut rng, /*num_bits:*/ 63_999_979);
     b.iter(|| {
         let _ans = deduper::dedup_packets_and_count_discards(&deduper, &mut batches);
         deduper.maybe_reset(
@@ -34,10 +34,9 @@ fn do_bench_dedup_packets(b: &mut Bencher, mut batches: Vec<PacketBatch>) {
             0.001,                  // false_positive_rate
             Duration::from_secs(2), // reset_cycle
         );
-        batches.iter_mut().for_each(|b| {
-            b.iter_mut()
-                .for_each(|mut p| p.meta_mut().set_discard(false))
-        });
+        batches
+            .iter_mut()
+            .for_each(|b| b.iter_mut().for_each(|p| p.meta_mut().set_discard(false)));
     });
 }
 
@@ -106,7 +105,7 @@ fn bench_dedup_baseline(b: &mut Bencher) {
 
 fn bench_dedup_reset(b: &mut Bencher) {
     let mut rng = rand::rng();
-    let mut deduper = Deduper::<2, [u8]>::new(&mut rng, /*num_bits:*/ 63_999_979);
+    let deduper = Deduper::<2, [u8]>::new(&mut rng, /*num_bits:*/ 63_999_979);
     b.iter(|| {
         deduper.maybe_reset(
             &mut rng,

@@ -3,7 +3,7 @@ use {
     solana_clock::{Epoch, Slot, UnixTimestamp},
     solana_inflation::Inflation,
     solana_transaction_status_client_types::ConfirmedTransactionStatusWithSignature,
-    std::{collections::HashMap, fmt, net::SocketAddr, str::FromStr},
+    std::{collections::HashMap, fmt, net::SocketAddr, num::NonZero, str::FromStr},
     thiserror::Error,
 };
 // we re-export types that are part of the public API,
@@ -11,25 +11,24 @@ use {
 pub use {
     serde_json::Value, // used in ParsedInstruction
     solana_account_decoder_client_types::{
-        token::UiTokenAmount,
         ParsedAccount, // used in UiAccountData
         UiAccount,
         UiAccountData,     // used in UiAccount
         UiAccountEncoding, // used in UiAccountData
+        token::UiTokenAmount,
     },
     solana_fee_calculator::{FeeCalculator, FeeRateGovernor},
     solana_reward_info::RewardType,    // used in Reward
     solana_transaction as transaction, // used in EncodedTransaction (may as well re-export the whole crate)
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_transaction_status_client_types::{
-        option_serializer::OptionSerializer, // used in UiTransactionStatusMeta
-        EncodedTransaction,                  // used in EncodedTransactionWithStatusMeta
-        EncodedTransactionWithStatusMeta,    // used in UiConfirmedBlock
+        EncodedTransaction,               // used in EncodedTransactionWithStatusMeta
+        EncodedTransactionWithStatusMeta, // used in UiConfirmedBlock
         ParsedAccount as TransactionParsedAccount, // used in UiAccountsList
-        ParsedInstruction,                   // used in UiParsedInstruction
-        Reward,                              // used in Rewards
-        Rewards,                             // used in UiConfirmedBlock
-        TransactionBinaryEncoding,           // used in EncodedTransaction
+        ParsedInstruction,                // used in UiParsedInstruction
+        Reward,                           // used in Rewards
+        Rewards,                          // used in UiConfirmedBlock
+        TransactionBinaryEncoding,        // used in EncodedTransaction
         TransactionConfirmationStatus,
         UiAccountsList,        // used in EncodedTransaction
         UiCompiledInstruction, // used in UiInstruction
@@ -44,6 +43,7 @@ pub use {
         UiTransactionReturnData,
         UiTransactionStatusMeta, // used in EncodedTransactionWithStatusMeta
         UiTransactionTokenBalance,
+        option_serializer::OptionSerializer, // used in UiTransactionStatusMeta
     },
 };
 
@@ -307,8 +307,6 @@ pub struct RpcContactInfo {
     pub tpu_forwards: Option<SocketAddr>,
     /// Tpu QUIC forwards port
     pub tpu_forwards_quic: Option<SocketAddr>,
-    /// Tpu UDP vote port
-    pub tpu_vote: Option<SocketAddr>,
     /// Server repair UDP port
     pub serve_repair: Option<SocketAddr>,
     /// JSON RPC port
@@ -317,6 +315,8 @@ pub struct RpcContactInfo {
     pub pubsub: Option<SocketAddr>,
     /// Software version
     pub version: Option<String>,
+    /// Client ID
+    pub client_id: Option<String>,
     /// First 4 bytes of the FeatureSet identifier
     pub feature_set: Option<u32>,
     /// Shred version
@@ -374,6 +374,10 @@ pub struct RpcIdentity {
     pub identity: String,
 }
 
+/// A legacy TowerBFT vote notification payload.
+///
+/// These notifications are no longer produced. This type is retained for API
+/// compatibility until the next major release.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcVote {
@@ -383,6 +387,32 @@ pub struct RpcVote {
     pub hash: String,
     pub timestamp: Option<UnixTimestamp>,
     pub signature: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcVatActiveSetRankMap {
+    /// Epoch in which this rank map is effective.
+    pub epoch: Epoch,
+    /// Total stake in the full rank map, in lamports, regardless of the identity filter.
+    pub total_stake: NonZero<u64>,
+    /// Validators ordered by their Alpenglow rank.
+    pub validators: Vec<RpcVatActiveSetRankMapEntry>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcVatActiveSetRankMapEntry {
+    /// Zero-based index used in Alpenglow certificate bitmaps.
+    pub rank: u16,
+    /// Vote account address, as a base-58 encoded string.
+    pub vote_pubkey: String,
+    /// Validator identity, as a base-58 encoded string.
+    pub node_pubkey: String,
+    /// Compressed BLS public key, as a base-58 encoded string.
+    pub bls_pubkey_compressed: String,
+    /// Stake assigned to this rank, in lamports.
+    pub stake: NonZero<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -404,8 +434,20 @@ pub struct RpcVoteAccountInfo {
     /// The current stake, in lamports, delegated to this vote account
     pub activated_stake: u64,
 
-    /// An 8-bit integer used as a fraction (commission/MAX_U8) for rewards payout
+    /// An 8-bit unsigned integer used as a fraction (commission/100) for
+    /// rewards payout. Before SIMD-0291 activation, this is the native
+    /// commission value. After activation, this is derived from basis
+    /// points with: `bps.div_ceil(100).min(255)`.
     pub commission: u8,
+
+    /// A 16-bit unsigned integer used as the raw basis points for rewards
+    /// payout. Before SIMD-0291 activation, this is derived from the
+    /// percentage commission: `percent * 100`. After activation, this is the
+    /// native basis points value stored in vote state.
+    ///
+    /// Note: Field is `None` when querying a node that predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflation_rewards_commission_bps: Option<u16>,
 
     /// Whether this account is staked for the current epoch
     pub epoch_vote_account: bool,
@@ -520,6 +562,7 @@ pub struct RpcInflationReward {
     pub commission: Option<u8>, // Vote account commission when the reward was credited
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commission_bps: Option<u16>, // Vote account commission in basis points (SIMD-0291)
+    pub block_reward_amount: Option<u64>, // lamports
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug, Error, Eq, PartialEq)]
@@ -578,6 +621,25 @@ pub struct RpcPrioritizationFee {
 pub mod tests {
 
     use {super::*, serde_json::json};
+
+    #[test]
+    fn test_rank_map_stakes_are_positive_json_numbers() {
+        let mut value = json!({
+            "epoch": 1,
+            "totalStake": 100,
+            "validators": [{
+                "rank": 0, "votePubkey": "vote", "nodePubkey": "node",
+                "blsPubkeyCompressed": "bls", "stake": 100
+            }]
+        });
+        let response: RpcVatActiveSetRankMap = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), value);
+        value["totalStake"] = json!(0);
+        assert!(serde_json::from_value::<RpcVatActiveSetRankMap>(value.clone()).is_err());
+        value["totalStake"] = json!(100);
+        value["validators"][0]["stake"] = json!(0);
+        assert!(serde_json::from_value::<RpcVatActiveSetRankMap>(value).is_err());
+    }
 
     // Make sure that `RpcPerfSample` can read previous version JSON, one without the
     // `num_non_vote_transactions` field.

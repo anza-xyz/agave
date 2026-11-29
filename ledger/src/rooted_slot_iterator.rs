@@ -1,11 +1,15 @@
 use {
-    crate::{blockstore::*, blockstore_meta::SlotMeta},
+    crate::{
+        blockstore::*,
+        blockstore_meta::{NextSlots, SlotMeta},
+    },
     log::*,
+    smallvec::smallvec,
     solana_clock::Slot,
 };
 
 pub struct RootedSlotIterator<'a> {
-    next_slots: Vec<Slot>,
+    next_slots: NextSlots,
     prev_root: Slot,
     blockstore: &'a Blockstore,
 }
@@ -14,7 +18,7 @@ impl<'a> RootedSlotIterator<'a> {
     pub fn new(start_slot: Slot, blockstore: &'a Blockstore) -> Result<Self> {
         if blockstore.is_root(start_slot) {
             Ok(Self {
-                next_slots: vec![start_slot],
+                next_slots: smallvec![start_slot],
                 prev_root: start_slot,
                 blockstore,
             })
@@ -107,13 +111,7 @@ mod tests {
         let fork_point = 1;
         let mut fork_hash = Hash::default();
         for slot in 0..=3 {
-            let parent = {
-                if slot == 0 {
-                    0
-                } else {
-                    slot - 1
-                }
-            };
+            let parent = { if slot == 0 { 0 } else { slot - 1 } };
             let last_entry_hash = fill_blockstore_slot_with_ticks(
                 &blockstore,
                 ticks_per_slot,
@@ -177,13 +175,7 @@ mod tests {
 
         // Create pre-skip slots
         for slot in 0..=3 {
-            let parent = {
-                if slot == 0 {
-                    0
-                } else {
-                    slot - 1
-                }
-            };
+            let parent = { if slot == 0 { 0 } else { slot - 1 } };
             fill_blockstore_slot_with_ticks(
                 &blockstore,
                 ticks_per_slot,
