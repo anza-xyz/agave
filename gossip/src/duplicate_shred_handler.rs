@@ -138,6 +138,7 @@ impl DuplicateShredHandler {
                 chunks,
                 self.shred_version,
                 self.epoch_specs.should_enforce_correct_proof_size(slot),
+                self.epoch_specs.use_simd0376_for_shred(slot),
             )?;
             if !self.blockstore.has_duplicate_shreds_in_slot(slot) {
                 self.blockstore.store_duplicate_slot(

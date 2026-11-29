@@ -325,6 +325,7 @@ dependencies = [
  "libsecp256k1",
  "openssl",
  "rand 0.9.4",
+ "solana-ed25519 0.3.0",
  "solana-ed25519-program",
  "solana-instruction 4.0.0",
  "solana-keccak-hasher",
@@ -8344,6 +8345,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-ed25519"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60c3b53755a74abeaa7f53be4a2c0711b066fef5432d04791bf4066e96c6998a"
+dependencies = [
+ "cfg-if 1.0.5",
+ "cpufeatures 0.3.0",
+ "curve25519-dalek-derive",
+ "digest 0.11.3",
+ "ed25519 2.2.3",
+ "hashbrown 0.15.1",
+ "rustc_version 0.4.1",
+ "sha2 0.11.0",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "solana-ed25519-program"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8603,8 +8622,7 @@ dependencies = [
 [[package]]
 name = "solana-frozen-abi"
 version = "3.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14408f7b17b6012a21075ffcada1dbc226078214a2566dc49e47f6c19a3bc7b3"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 dependencies = [
  "bincode",
  "boxcar",
@@ -8630,8 +8648,7 @@ dependencies = [
 [[package]]
 name = "solana-frozen-abi-macro"
 version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1b9977653cc6841a1a1192dc1e864226248a43dce611cb8186634b37eb65df7"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8814,6 +8831,7 @@ dependencies = [
  "serial_test",
  "solana-bloom",
  "solana-clock",
+ "solana-ed25519 0.3.0",
  "solana-entry",
  "solana-epoch-schedule",
  "solana-frozen-abi",
@@ -9065,7 +9083,7 @@ dependencies = [
  "rand 0.9.4",
  "solana-address 2.9.0",
  "solana-derivation-path",
- "solana-ed25519",
+ "solana-ed25519 0.2.4",
  "solana-seed-derivable",
  "solana-seed-phrase",
  "solana-signature",
@@ -9545,6 +9563,7 @@ dependencies = [
  "rayon",
  "serde",
  "solana-clock",
+ "solana-ed25519 0.3.0",
  "solana-frozen-abi",
  "solana-frozen-abi-macro",
  "solana-hash",
@@ -9554,6 +9573,7 @@ dependencies = [
  "solana-perf",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
+ "solana-sha512-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",
@@ -10476,8 +10496,7 @@ dependencies = [
 [[package]]
 name = "solana-sanitize"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 
 [[package]]
 name = "solana-sbpf"
@@ -10699,15 +10718,14 @@ dependencies = [
 [[package]]
 name = "solana-signature"
 version = "3.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ea8b3e375e6191ceafca9ca916c395d445caa9c42f13d83d8ee0419944896b0"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 dependencies = [
  "five8",
  "rand 0.9.4",
  "serde",
  "serde-big-array",
  "serde_derive",
- "solana-ed25519",
+ "solana-ed25519 0.3.0",
  "solana-frozen-abi",
  "solana-frozen-abi-macro",
  "solana-sanitize",

@@ -7,7 +7,6 @@ use {
         banking_channels::BankingPacketSender, transaction_priority::calculate_priority_from_bytes,
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, SchedulerPriorityFloor},
-    agave_feature_set::ed25519_verify_zebra,
     agave_wake_channel::{Receiver, RecvError},
     crossbeam_channel::{Sender, TrySendError},
     solana_measure::measure_us,
@@ -201,14 +200,13 @@ impl SigVerifyWorkerPool {
             }
         }
 
-        let use_zebra = sharable_banks
-            .root()
-            .feature_set
-            .is_active(&ed25519_verify_zebra::id());
+        // SIMD-0376: transactions take the rules of the slot that includes
+        // them, so select by the working bank rather than the root bank.
+        let use_simd0376 = working_bank.use_simd0376_signature_verification();
         let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(
             &mut batch,
             reject_non_vote,
-            use_zebra,
+            use_simd0376,
         ));
         let num_valid_packets = sigverify::count_valid_packets(std::iter::once(&batch));
         state

@@ -5684,6 +5684,14 @@ impl Bank {
         }
     }
 
+    /// Returns true if Ed25519 signatures of transactions in this bank, and
+    /// of the Ed25519 precompile, are verified under the SIMD-0376 rules
+    /// rather than the strict rules.
+    pub fn use_simd0376_signature_verification(&self) -> bool {
+        self.feature_set
+            .is_active(&feature_set::verify_signatures_simd0376::id())
+    }
+
     /// Verify the transaction signatures, hash and other metadata.
     pub fn verify_transaction<D>(
         &self,
@@ -5711,7 +5719,10 @@ impl Bank {
                 .map_err(|_| TransactionError::SanitizeFailure)?;
 
             if verification_mode == TransactionVerificationMode::FullVerification
-                && !verify_transaction_view_signatures(&sanitized_tx)
+                && !verify_transaction_view_signatures(
+                    &sanitized_tx,
+                    self.use_simd0376_signature_verification(),
+                )
             {
                 return Err(TransactionError::SignatureFailure);
             }

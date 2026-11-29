@@ -84,6 +84,7 @@ impl ShredFetchStage {
                     &repair_context.repair_socket,
                     &repair_context.cluster_info.keypair(),
                     &mut shred_filter_ctx.stats,
+                    sharable_banks.root().use_simd0376_signature_verification(),
                 );
             }
 

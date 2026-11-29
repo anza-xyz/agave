@@ -113,19 +113,54 @@ impl CrdsValueLabel {
 
 impl CrdsValue {
     /// Verify the signature, short-circuiting on a previously-verified value
-    /// hash and otherwise reusing a cached decompressed verifying key. Both
-    /// caches are populated only after `verify_strict` succeeds, so neither can
-    /// be seeded with arbitrary entries to evict useful ones.
-    pub(crate) fn verify_with_cache(&self, cache: &SigVerifyCache) -> bool {
+    /// hash and otherwise reusing a cached decompressed verifying key. The
+    /// caches are populated only after the signature verifies, so none can be
+    /// seeded with arbitrary entries to evict useful ones.
+    ///
+    /// `use_simd0376` selects the SIMD-0376 rules instead of `verify_strict`.
+    pub(crate) fn verify_with_cache(&self, cache: &SigVerifyCache, use_simd0376: bool) -> bool {
         if cache.verified_values.contains(&self.hash) {
             return true;
         }
+        let verified = if use_simd0376 {
+            self.verify_simd0376_with_key_cache(cache)
+        } else {
+            self.verify_strict_with_key_cache(cache)
+        };
+        if verified {
+            cache.verified_values.insert(self.hash);
+        }
+        verified
+    }
+
+    fn verify_simd0376_with_key_cache(&self, cache: &SigVerifyCache) -> bool {
+        use solana_ed25519::ed_sigs::{Signature, VerificationKey};
+        let pubkey = self.pubkey();
+        let signable_data = self.signable_data();
+        let message = signable_data.borrow();
+        let signature = Signature::from_bytes(&self.signature.into());
+        match cache.simd0376_verifying_keys.get(&pubkey) {
+            Some(vk) => vk.verify_simd0376(&signature, message).is_ok(),
+            None => {
+                let Ok(vk) = VerificationKey::try_from(pubkey.to_bytes()) else {
+                    return false;
+                };
+                if vk.verify_simd0376(&signature, message).is_err() {
+                    return false;
+                }
+                cache.simd0376_verifying_keys.insert(pubkey, vk);
+                true
+            }
+        }
+    }
+
+    fn verify_strict_with_key_cache(&self, cache: &SigVerifyCache) -> bool {
         let pubkey = self.pubkey();
         let signable_data = self.signable_data();
         let message = signable_data.borrow();
         let sig_bytes: [u8; 64] = self.signature.into();
         let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        let verified = match cache.verifying_keys.get(&pubkey) {
+        match cache.verifying_keys.get(&pubkey) {
             Some(vk) => vk.verify_strict(message, &signature).is_ok(),
             None => {
                 let Ok(vk) = ed25519_dalek::VerifyingKey::try_from(pubkey.as_ref()) else {
@@ -137,11 +172,7 @@ impl CrdsValue {
                 cache.verifying_keys.insert(pubkey, vk);
                 true
             }
-        };
-        if verified {
-            cache.verified_values.insert(self.hash);
         }
-        verified
     }
 
     pub fn new(data: CrdsData, keypair: &Keypair) -> Self {
@@ -322,7 +353,7 @@ mod test {
         let cache = SigVerifyCache::new();
 
         assert!(
-            !value.verify_with_cache(&cache),
+            !value.verify_with_cache(&cache, false),
             "unsigned value must not verify"
         );
         assert!(
@@ -334,7 +365,7 @@ mod test {
         // insert so we know the rejection itself didn't seed the cache.
         value.sign(&wrong_keypair);
         assert!(
-            !value.verify_with_cache(&cache),
+            !value.verify_with_cache(&cache, false),
             "value signed by the wrong key must not verify"
         );
         assert!(
@@ -349,7 +380,7 @@ mod test {
         // Cold miss: a valid signature verifies and populates both caches.
         value.sign(&keypair);
         assert!(
-            value.verify_with_cache(&cache),
+            value.verify_with_cache(&cache, false),
             "validly signed value must verify"
         );
         assert!(
@@ -363,9 +394,48 @@ mod test {
 
         // Warm hit: verifies again, now short-circuited by the verified-value cache.
         assert!(
-            value.verify_with_cache(&cache),
+            value.verify_with_cache(&cache, false),
             "validly signed value must verify on a cache hit"
         );
+    }
+
+    #[test]
+    fn test_verify_with_cache_simd0376() {
+        let keypair = Keypair::new();
+        let new_value = || {
+            let mut value = CrdsValue::new_unsigned(CrdsData::from(ContactInfo::new_localhost(
+                &keypair.pubkey(),
+                0,
+            )));
+            // Sign with a torsion component in `R`.
+            let signature =
+                solana_perf::test_tx::sign_with_torsion_r(&keypair, value.signable_data().borrow());
+            value.set_signature(signature);
+            value
+        };
+
+        // The strict rules reject the signature and cache nothing.
+        let cache = SigVerifyCache::new();
+        let value = new_value();
+        assert!(!value.verify_with_cache(&cache, false));
+        assert!(cache.verifying_keys.get(&value.pubkey()).is_none());
+        assert!(!cache.verified_values.contains(&value.hash));
+
+        // The SIMD-0376 rules accept it, on both a cold and a warm key cache.
+        assert!(value.verify_with_cache(&cache, true));
+        assert!(cache.simd0376_verifying_keys.get(&value.pubkey()).is_some());
+        assert!(cache.verified_values.contains(&value.hash));
+        // Drop the verified-value cache, so the key cache is hit.
+        let mut cache = cache;
+        cache.verified_values = crate::sigverify_cache::VerifiedCrdsCache::new();
+        assert!(value.verify_with_cache(&cache, true));
+
+        // An honestly signed value verifies under both rules.
+        let mut value = new_value();
+        value.sign(&keypair);
+        for use_simd0376 in [false, true] {
+            assert!(value.verify_with_cache(&SigVerifyCache::new(), use_simd0376));
+        }
     }
 
     #[test]
@@ -434,7 +504,7 @@ mod test {
             assert_eq!(original_signature, deserialized_signature);
 
             // After deserializing, check that the signature is still the same
-            assert!(deserialized_value.verify_with_cache(cache));
+            assert!(deserialized_value.verify_with_cache(cache, false));
         }
     }
 
@@ -444,11 +514,11 @@ mod test {
         wrong_keypair: &Keypair,
     ) {
         let cache = SigVerifyCache::new();
-        assert!(!value.verify_with_cache(&cache));
+        assert!(!value.verify_with_cache(&cache, false));
         value.sign(correct_keypair);
-        assert!(value.verify_with_cache(&cache));
+        assert!(value.verify_with_cache(&cache, false));
         value.sign(wrong_keypair);
-        assert!(!value.verify_with_cache(&cache));
+        assert!(!value.verify_with_cache(&cache, false));
         serialize_deserialize_value(value, correct_keypair, &cache);
     }
 

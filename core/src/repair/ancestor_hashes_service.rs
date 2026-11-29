@@ -20,7 +20,7 @@ use {
     dashmap::{DashMap, mapref::entry::Entry::Occupied},
     solana_clock::Slot,
     solana_gossip::{contact_info::Protocol, ping_pong::Pong},
-    solana_keypair::{Keypair, Signer, signable::Signable},
+    solana_keypair::{Keypair, Signer},
     solana_ledger::blockstore::Blockstore,
     solana_perf::packet::{BytesPacket, PacketBatch, packet_config},
     solana_pubkey::Pubkey,
@@ -232,7 +232,10 @@ impl AncestorHashesService {
     ) -> JoinHandle<()> {
         let ancestor_duplicate_slots_sender = repair_info.ancestor_duplicate_slots_sender.clone();
         let cluster_info = repair_info.cluster_info.clone();
-        let migration_status = repair_info.bank_forks.read().unwrap().migration_status();
+        let (migration_status, sharable_banks) = {
+            let bank_forks = repair_info.bank_forks.read().unwrap();
+            (bank_forks.migration_status(), bank_forks.sharable_banks())
+        };
         Builder::new()
             .name("solAncHashesSvc".to_string())
             .spawn(move || {
@@ -241,6 +244,7 @@ impl AncestorHashesService {
                 let mut packet_threshold = DynamicPacketToProcessThreshold::default();
                 while !exit.load(Ordering::Relaxed) && !migration_status.is_alpenglow_enabled() {
                     let keypair = cluster_info.keypair();
+                    let use_simd0376 = sharable_banks.root().use_simd0376_signature_verification();
                     let result = Self::process_new_packets_from_channel(
                         &ancestor_hashes_request_statuses,
                         &response_receiver,
@@ -252,6 +256,7 @@ impl AncestorHashesService {
                         &retryable_slots_sender,
                         &keypair,
                         &ancestor_socket,
+                        use_simd0376,
                     );
                     match result {
                         Ok(_) | Err(RecvTimeoutError::Timeout) => (),
@@ -282,6 +287,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        use_simd0376: bool,
     ) -> Result<(), RecvTimeoutError> {
         let timeout = Duration::new(1, 0);
         let mut packet_batches = vec![response_receiver.recv_timeout(timeout)?];
@@ -312,6 +318,7 @@ impl AncestorHashesService {
                 retryable_slots_sender,
                 keypair,
                 ancestor_socket,
+                use_simd0376,
             );
         }
         packet_threshold.update(total_packets, timer.elapsed());
@@ -328,6 +335,7 @@ impl AncestorHashesService {
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        use_simd0376: bool,
     ) {
         packet_batch.iter().for_each(|packet| {
             let ancestor_request_decision = Self::verify_and_process_ancestor_response(
@@ -338,6 +346,7 @@ impl AncestorHashesService {
                 blockstore,
                 keypair,
                 ancestor_socket,
+                use_simd0376,
             );
             if let Some(ancestor_request_decision) = ancestor_request_decision {
                 Self::handle_ancestor_request_decision(
@@ -360,6 +369,7 @@ impl AncestorHashesService {
         blockstore: &Blockstore,
         keypair: &Keypair,
         ancestor_socket: &UdpSocket,
+        use_simd0376: bool,
     ) -> Option<AncestorRequestDecision> {
         let from_addr = packet.meta().socket_addr();
         let Some(packet_data) = packet.data(..) else {
@@ -440,7 +450,7 @@ impl AncestorHashesService {
                     stats.invalid_packets += 1;
                     return None;
                 }
-                if !ping.verify() {
+                if !ping.verify_with_rules(use_simd0376) {
                     stats.ping_err_verify_count += 1;
                     return None;
                 }
@@ -1523,6 +1533,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            false,
         );
         // should have processed a ping packet
         assert_eq!(decision, None);
@@ -1570,6 +1581,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            false,
         )
         .unwrap();
 
@@ -1630,6 +1642,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            false,
         )
         .unwrap();
 
@@ -1919,6 +1932,7 @@ mod test {
                 &blockstore,
                 &repair_info.cluster_info.keypair(),
                 &ancestor_hashes_request_socket,
+                false,
             )
             .is_none()
         );
@@ -2005,6 +2019,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            false,
         );
         // Should have processed a ping packet
         assert_eq!(decision, None);
@@ -2072,6 +2087,7 @@ mod test {
             &requester_blockstore,
             &requester_cluster_info.keypair(),
             &ancestor_hashes_request_socket,
+            false,
         )
         .unwrap();
 

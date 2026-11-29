@@ -7,15 +7,52 @@ use {
         transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
     },
     rayon::prelude::*,
+    solana_signature::Signature,
 };
 
 // Empirically derived to constrain max verify latency to ~8ms at lower packet counts
 pub const VERIFY_PACKET_CHUNK_SIZE: usize = 128;
 
+/// Verifies `signature` over `message` against the Ed25519 public key
+/// `pubkey`.
+///
+/// When `use_simd0376` is false this is [`Signature::verify`], the existing
+/// strict (`verify_strict`) rules. When it is true this is
+/// [`Signature::verify_simd0376`], the cofactored rules of [SIMD-0376].
+///
+/// [SIMD-0376]: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0376-verify-strict.md
+#[inline]
+#[must_use]
+pub fn verify_signature(
+    signature: &Signature,
+    pubkey: &[u8],
+    message: &[u8],
+    use_simd0376: bool,
+) -> bool {
+    if use_simd0376 {
+        signature.verify_simd0376(pubkey, message)
+    } else {
+        signature.verify(pubkey, message)
+    }
+}
+
+/// Returns true if `bytes` is a canonical encoding of an Edwards25519 point's
+/// `y` coordinate, i.e. `y < 2^255 - 19`.
+///
+/// This does not check the sign bit of an `x = 0` point: the only such
+/// non-canonical encodings are of small-order points, which both the strict
+/// and the SIMD-0376 rules reject anyway.
+fn is_canonical_y(bytes: &[u8; 32]) -> bool {
+    // y >= p iff the low 255 bits are in [2^255 - 19, 2^255 - 1], i.e. the
+    // top byte (sign bit masked) is 0x7f, the middle bytes are 0xff and the
+    // lowest byte is >= 0xed.
+    !(bytes[31] & 0x7f == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed)
+}
+
 /// Returns true if the signature on the packet verifies.
 /// Caller must do packet.set_discard(true) if this returns false.
 #[must_use]
-fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool, use_zebra: bool) -> bool {
+fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool, use_simd0376: bool) -> bool {
     // If this packet was already marked as discard, drop it
     if packet.meta().discard() {
         return false;
@@ -36,7 +73,7 @@ fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool, use_zebra: boo
         } else {
             (
                 is_simple_vote_tx,
-                verify_transaction_view_signatures_with_mode(&view, use_zebra),
+                verify_ingest_transaction_view_signatures(&view, use_simd0376),
             )
         }
     };
@@ -50,29 +87,45 @@ fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool, use_zebra: boo
 
 /// Returns true if every signature on the sanitized transaction verifies
 /// against its corresponding static account key. Short circuit on first bad signature
+///
+/// `use_simd0376` selects the verification rules, see [`verify_signature`].
 pub fn verify_transaction_view_signatures<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
-) -> bool {
-    verify_transaction_view_signatures_with_mode(view, /*use_zebra=*/ false)
-}
-
-/// Like [`verify_transaction_view_signatures`], but selects the verification
-/// rules: strict (dalek `verify_strict`) when `use_zebra` is false, or
-/// ZIP-215 (zebra) when `use_zebra` is true, per SIMD-0376.
-fn verify_transaction_view_signatures_with_mode<D: AsRef<[u8]>>(
-    view: &SanitizedTransactionView<D>,
-    use_zebra: bool,
+    use_simd0376: bool,
 ) -> bool {
     let message = view.message_data();
     view.signatures()
         .iter()
         .zip(view.static_account_keys())
         .all(|(signature, pubkey)| {
-            if use_zebra {
-                signature.verify_non_strict(pubkey.as_ref(), message)
-            } else {
-                signature.verify(pubkey.as_ref(), message)
-            }
+            verify_signature(signature, pubkey.as_ref(), message, use_simd0376)
+        })
+}
+
+/// Signature verification for transactions entering the leader's ingest
+/// pipeline, ahead of execution.
+///
+/// SIMD-0376 requires that a transaction verified before the activation slot
+/// and still buffered once it is reached is valid under the new rules. A
+/// signature accepted by the strict rules is also accepted by the SIMD-0376
+/// rules provided its public key and `R` are canonically encoded, and the
+/// strict rules already reject a non-canonical `R`. So, until SIMD-0376 is
+/// active, this also rejects non-canonical public keys, which keeps every
+/// ingested transaction valid under both rules. Honestly generated keys are
+/// always canonical.
+fn verify_ingest_transaction_view_signatures<D: AsRef<[u8]>>(
+    view: &SanitizedTransactionView<D>,
+    use_simd0376: bool,
+) -> bool {
+    if use_simd0376 {
+        return verify_transaction_view_signatures(view, true);
+    }
+    let message = view.message_data();
+    view.signatures()
+        .iter()
+        .zip(view.static_account_keys())
+        .all(|(signature, pubkey)| {
+            is_canonical_y(pubkey.as_array()) && signature.verify(pubkey.as_ref(), message)
         })
 }
 
@@ -124,21 +177,21 @@ pub fn ed25519_verify(
     batches: &mut [PacketBatch],
     reject_non_vote: bool,
     packet_count: usize,
-    use_zebra: bool,
+    use_simd0376: bool,
 ) {
     debug!("CPU ECDSA for {packet_count}");
     thread_pool.install(|| {
         batches.par_iter_mut().flatten().for_each(|packet| {
-            if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, use_zebra) {
+            if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, use_simd0376) {
                 packet.meta_mut().set_discard(true);
             }
         });
     });
 }
 
-pub fn ed25519_verify_serial(batch: &mut PacketBatch, reject_non_vote: bool, use_zebra: bool) {
+pub fn ed25519_verify_serial(batch: &mut PacketBatch, reject_non_vote: bool, use_simd0376: bool) {
     for packet in batch.iter_mut() {
-        if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, use_zebra) {
+        if !packet.meta().discard() && !verify_packet(packet, reject_non_vote, use_simd0376) {
             packet.meta_mut().set_discard(true);
         }
     }
@@ -651,36 +704,138 @@ mod tests {
         assert!(!verify_packet(&mut packet, false, false));
     }
 
-    /// Exercises the zebra (ZIP-215) verification path (`use_zebra = true`).
+    fn hex32(s: &str) -> [u8; 32] {
+        let bytes: Vec<u8> = (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect();
+        bytes.try_into().unwrap()
+    }
+
+    /// The test vectors of SIMD-0376, section "Signatures with torsion
+    /// components": vector 0 is an honest signature, vectors 1-3 carry a
+    /// torsion component in `A` and/or `R`.
     #[test]
-    fn test_verify_zebra_mode() {
+    fn test_simd0376_vectors() {
+        const MESSAGE: &[u8] = b"SIMD-0376";
+        const VECTORS: [(&str, &str, &str); 4] = [
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "378f3448cf68fc54d977c7367d4ef248fd05c1384bc8ab8c90ec3011e3d2cadb",
+                "237f8b8042af663b4ad84d04d78aead91668aa243c2598027763ec74312bce0c",
+            ),
+            (
+                "9158312a9a8d6e3b34c891d6d61444f8b8211c5117ebad15bdb0bd68b07e0245",
+                "378f3448cf68fc54d977c7367d4ef248fd05c1384bc8ab8c90ec3011e3d2cadb",
+                "ff5bd16bfb12ff7df68015870ff0d9f68fbabb71e811a6b700efa72f1e84cb08",
+            ),
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "d6e69141a5921217a696a5ed42292ed014a1ab5e7a982268f0d0716da8d05a55",
+                "d51b3303a858f99f17e0418ae47d4198787740e3d2b0bc56a6a7f6d77aeb170a",
+            ),
+            (
+                "ad38a8f0b22ab7ca46ecee7bbef12b5f336c182652fac34392f859dbd9666a7d",
+                "b670cbb7309703ab268838c982b10db702fa3ec7b43754736f13cfee1c2d3524",
+                "3388c63463dd67693a6aa65c3c9153254f23fe91a9d8089ee619a9d7b1c90201",
+            ),
+        ];
+        for (index, (pubkey, r, s)) in VECTORS.into_iter().enumerate() {
+            let pubkey = hex32(pubkey);
+            let mut signature = [0u8; 64];
+            signature[..32].copy_from_slice(&hex32(r));
+            signature[32..].copy_from_slice(&hex32(s));
+            let signature = Signature::from(signature);
+            assert_eq!(
+                verify_signature(&signature, &pubkey, MESSAGE, false),
+                index == 0,
+                "strict rules, vector {index}"
+            );
+            assert!(
+                verify_signature(&signature, &pubkey, MESSAGE, true),
+                "SIMD-0376 rules, vector {index}"
+            );
+        }
+
+        // The all-zero public key and signature must be rejected for every
+        // message under both rules.
+        for message in [&b""[..], MESSAGE] {
+            for use_simd0376 in [false, true] {
+                assert!(!verify_signature(
+                    &Signature::default(),
+                    &[0u8; 32],
+                    message,
+                    use_simd0376
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_verify_torsion_signature() {
         let threadpool = threadpool_for_tests();
+        let tx = crate::test_tx::test_tx_with_torsion_signature();
+        let packet = BytesPacket::from_data(tx).unwrap();
 
-        // Valid signatures pass with zebra verification.
-        let packet = BytesPacket::from_data(test_tx()).unwrap();
-        let mut batches = generate_packet_batches(&packet, 4, 2);
-        let packet_count = sigverify::count_packets_in_batches(&batches);
-        sigverify::ed25519_verify(&threadpool, &mut batches, false, packet_count, true);
-        assert!(
-            batches
-                .iter()
-                .flat_map(|batch| batch.iter())
-                .all(|p| !p.meta().discard())
-        );
+        let view = SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
+        assert!(!verify_transaction_view_signatures(&view, false));
+        assert!(verify_transaction_view_signatures(&view, true));
 
-        // Tampered message data fails with zebra verification.
-        let mut data = wincode::serialize(&test_tx()).unwrap();
-        let last = data.len() - 1;
-        data[last] = data[last].wrapping_add(1);
-        let packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        let mut batches = generate_packet_batches(&packet, 4, 2);
-        let packet_count = sigverify::count_packets_in_batches(&batches);
-        sigverify::ed25519_verify(&threadpool, &mut batches, false, packet_count, true);
-        assert!(
-            batches
-                .iter()
-                .flat_map(|batch| batch.iter())
-                .all(|p| p.meta().discard())
-        );
+        for use_simd0376 in [false, true] {
+            let mut batches = generate_packet_batches(&packet, 4, 2);
+            let packet_count = sigverify::count_packets_in_batches(&batches);
+            sigverify::ed25519_verify(&threadpool, &mut batches, false, packet_count, use_simd0376);
+            assert!(
+                batches
+                    .iter()
+                    .flat_map(|batch| batch.iter())
+                    .all(|p| p.meta().discard() != use_simd0376)
+            );
+
+            let mut batch = generate_packet_batches(&packet, 1, 3).pop().unwrap();
+            sigverify::ed25519_verify_serial(&mut batch, false, use_simd0376);
+            assert!(batch.iter().all(|p| p.meta().discard() != use_simd0376));
+        }
+    }
+
+    #[test]
+    fn test_verify_honest_signature_simd0376() {
+        let threadpool = threadpool_for_tests();
+        for tx in [test_tx(), test_multisig_tx()] {
+            let packet = BytesPacket::from_data(tx).unwrap();
+            let mut batches = generate_packet_batches(&packet, 4, 2);
+            let packet_count = sigverify::count_packets_in_batches(&batches);
+            sigverify::ed25519_verify(&threadpool, &mut batches, false, packet_count, true);
+            assert!(
+                batches
+                    .iter()
+                    .flat_map(|batch| batch.iter())
+                    .all(|p| !p.meta().discard())
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_canonical_y() {
+        // p - 1, the largest canonical y.
+        let mut bytes = [0xff; 32];
+        bytes[0] = 0xec;
+        bytes[31] = 0x7f;
+        assert!(is_canonical_y(&bytes));
+        // The sign bit does not affect canonicity of y.
+        bytes[31] = 0xff;
+        assert!(is_canonical_y(&bytes));
+        // y in [p, 2^255 - 1], with and without the sign bit.
+        for low in 0xed..=0xff {
+            bytes[0] = low;
+            for high in [0x7f, 0xff] {
+                bytes[31] = high;
+                assert!(!is_canonical_y(&bytes));
+            }
+        }
+        assert!(is_canonical_y(&[0u8; 32]));
+        assert!(is_canonical_y(&hex32(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        )));
     }
 }

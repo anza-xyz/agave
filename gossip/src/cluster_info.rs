@@ -2259,6 +2259,7 @@ impl ClusterInfo {
             stakes: &HashMap<Pubkey, u64>,
             stats: &GossipStats,
             sigverify_cache: &SigVerifyCache,
+            use_simd0376: bool,
         ) -> Option<(SocketAddr, Protocol)> {
             let result: wincode::ReadResult<Protocol> = packet
                 .data(..)
@@ -2276,13 +2277,18 @@ impl ClusterInfo {
                     return None;
                 }
             }
-            protocol.verify(sigverify_cache).then(|| {
+            protocol.verify(sigverify_cache, use_simd0376).then(|| {
                 stats.packets_received_verified_count.add_relaxed(1);
                 (packet.meta().socket_addr(), protocol)
             })
         }
-        let stakes = epoch_specs
-            .map(|es| es.current_epoch_staked_nodes())
+        let (stakes, use_simd0376) = epoch_specs
+            .map(|es| {
+                (
+                    es.current_epoch_staked_nodes(),
+                    es.use_simd0376_signature_verification(),
+                )
+            })
             .unwrap_or_default();
         let packets_verified: Vec<_> = {
             let _st = ScopedTimer::from(&self.stats.verify_gossip_packets_time);
@@ -2291,7 +2297,13 @@ impl ClusterInfo {
                     .iter()
                     .flatten()
                     .filter_map(|packet| {
-                        verify_packet(packet, &stakes, &self.stats, &self.sigverify_cache)
+                        verify_packet(
+                            packet,
+                            &stakes,
+                            &self.stats,
+                            &self.sigverify_cache,
+                            use_simd0376,
+                        )
                     })
                     .collect()
             } else {
@@ -2304,7 +2316,13 @@ impl ClusterInfo {
                                 .with_min_len(MIN_SIGVERIFY_PACKETS_PER_TASK)
                         })
                         .filter_map(|packet| {
-                            verify_packet(packet, &stakes, &self.stats, &self.sigverify_cache)
+                            verify_packet(
+                                packet,
+                                &stakes,
+                                &self.stats,
+                                &self.sigverify_cache,
+                                use_simd0376,
+                            )
                         })
                         .collect()
                 })
@@ -3202,7 +3220,7 @@ mod tests {
         let sigverify_cache = SigVerifyCache::new();
         push_messages.values().for_each(|v| {
             v.par_iter()
-                .for_each(|v| assert!(v.verify_with_cache(&sigverify_cache)))
+                .for_each(|v| assert!(v.verify_with_cache(&sigverify_cache, false)))
         });
 
         let mut pings = Vec::new();
@@ -3575,7 +3593,7 @@ mod tests {
             assert_eq!(addr, entrypoint.gossip().unwrap());
             match msg {
                 Protocol::PullRequest(_, value) => {
-                    assert!(value.verify_with_cache(&SigVerifyCache::new()));
+                    assert!(value.verify_with_cache(&SigVerifyCache::new(), false));
                     assert_eq!(value.pubkey(), cluster_info.id())
                 }
                 _ => panic!("wrong protocol"),

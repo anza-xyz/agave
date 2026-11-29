@@ -47,6 +47,21 @@ impl EpochSpecsTrait for EpochSpecs {
         )
     }
 
+    fn use_simd0376_signature_verification(&self) -> bool {
+        self.sharable_banks
+            .root()
+            .use_simd0376_signature_verification()
+    }
+
+    fn use_simd0376_for_shred(&self, shred_slot: Slot) -> bool {
+        // This can not be cached, as answer depends on shred's slot.
+        check_feature_activation_from_bank(
+            &feature_set::verify_signatures_simd0376::id(),
+            shred_slot,
+            &self.sharable_banks.root(),
+        )
+    }
+
     fn clone_box(&self) -> Box<dyn EpochSpecsTrait> {
         Box::new(self.clone())
     }

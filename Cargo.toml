@@ -420,6 +420,7 @@ solana-curve25519 = "4.0.1"
 solana-define-syscall = "5.3.0"
 solana-derivation-path = "3.0.0"
 solana-download-utils = { path = "download-utils", version = "=4.5.0-alpha.4", features = ["agave-unstable-api"] }
+solana-ed25519 = { version = "0.3.0", default-features = false, features = ["digest", "precomputed-tables"] }
 solana-ed25519-program = "3.0.0"
 solana-entry = { path = "entry", version = "=4.5.0-alpha.4", features = ["agave-unstable-api"] }
 solana-epoch-info = "3.1.0"
@@ -646,6 +647,12 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+# SIMD-0376: solana-signature with `verify_simd0376` (anza-xyz/solana-sdk#1090).
+# Remove once a release containing it is published.
+solana-frozen-abi = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-frozen-abi-macro = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-sanitize = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-signature = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }

@@ -187,5 +187,11 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+# SIMD-0376: solana-signature with `verify_simd0376` (anza-xyz/solana-sdk#1090).
+# Remove once a release containing it is published.
+solana-frozen-abi = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-frozen-abi-macro = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-sanitize = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
+solana-signature = { git = "https://github.com/zz-sol/solana-sdk.git", branch = "zz/verify_simd0376" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }

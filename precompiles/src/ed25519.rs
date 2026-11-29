@@ -1,5 +1,5 @@
 use {
-    agave_feature_set::FeatureSet,
+    agave_feature_set::{FeatureSet, verify_signatures_simd0376},
     ed25519_dalek::ed25519::signature::Signature,
     solana_ed25519_program::{
         Ed25519SignatureOffsets, PUBKEY_SERIALIZED_SIZE, SIGNATURE_OFFSETS_SERIALIZED_SIZE,
@@ -11,8 +11,9 @@ use {
 pub fn verify(
     data: &[u8],
     instruction_datas: &[&[u8]],
-    _feature_set: &FeatureSet,
+    feature_set: &FeatureSet,
 ) -> Result<(), PrecompileError> {
+    let use_simd0376 = feature_set.is_active(&verify_signatures_simd0376::id());
     if data.len() < SIGNATURE_OFFSETS_START {
         return Err(PrecompileError::InvalidInstructionDataSize);
     }
@@ -40,7 +41,7 @@ pub fn verify(
         };
 
         // Parse out signature
-        let signature = get_data_slice(
+        let signature_bytes = get_data_slice(
             data,
             instruction_datas,
             offsets.signature_instruction_index,
@@ -48,8 +49,8 @@ pub fn verify(
             SIGNATURE_SERIALIZED_SIZE,
         )?;
 
-        let signature =
-            Signature::from_bytes(signature).map_err(|_| PrecompileError::InvalidSignature)?;
+        let signature = ed25519_dalek::Signature::from_bytes(signature_bytes)
+            .map_err(|_| PrecompileError::InvalidSignature)?;
 
         // Parse out pubkey
         let pubkey = get_data_slice(
@@ -71,9 +72,23 @@ pub fn verify(
             offsets.message_data_offset,
             offsets.message_data_size as usize,
         )?;
-        publickey
-            .verify_strict(message, &signature)
-            .map_err(|_| PrecompileError::InvalidSignature)?;
+        if use_simd0376 {
+            // `publickey` was decoded above, so this decoding cannot fail.
+            // Every SIMD-0376 rejection, including of a non-canonical or
+            // small-order public key, is an invalid signature, just as
+            // `verify_strict` reports a small-order public key.
+            let publickey = solana_ed25519::ed_sigs::VerificationKey::try_from(pubkey)
+                .map_err(|_| PrecompileError::InvalidPublicKey)?;
+            let signature = solana_ed25519::ed_sigs::Signature::from_slice(signature_bytes)
+                .map_err(|_| PrecompileError::InvalidSignature)?;
+            publickey
+                .verify_simd0376(&signature, message)
+                .map_err(|_| PrecompileError::InvalidSignature)?;
+        } else {
+            publickey
+                .verify_strict(message, &signature)
+                .map_err(|_| PrecompileError::InvalidSignature)?;
+        }
     }
     Ok(())
 }
@@ -449,6 +464,75 @@ pub mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Vectors 1-3 of SIMD-0376 carry a torsion component in `A` and/or `R`:
+    /// the strict rules reject them and the SIMD-0376 rules accept them.
+    /// Vector 0 is an honest signature accepted by both. Small-order keys and
+    /// signatures are rejected by both.
+    #[test]
+    fn test_ed25519_simd0376() {
+        const MESSAGE: &[u8] = b"SIMD-0376";
+        const VECTORS: [(&str, &str); 4] = [
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "378f3448cf68fc54d977c7367d4ef248fd05c1384bc8ab8c90ec3011e3d2cadb\
+                 237f8b8042af663b4ad84d04d78aead91668aa243c2598027763ec74312bce0c",
+            ),
+            (
+                "9158312a9a8d6e3b34c891d6d61444f8b8211c5117ebad15bdb0bd68b07e0245",
+                "378f3448cf68fc54d977c7367d4ef248fd05c1384bc8ab8c90ec3011e3d2cadb\
+                 ff5bd16bfb12ff7df68015870ff0d9f68fbabb71e811a6b700efa72f1e84cb08",
+            ),
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "d6e69141a5921217a696a5ed42292ed014a1ab5e7a982268f0d0716da8d05a55\
+                 d51b3303a858f99f17e0418ae47d4198787740e3d2b0bc56a6a7f6d77aeb170a",
+            ),
+            (
+                "ad38a8f0b22ab7ca46ecee7bbef12b5f336c182652fac34392f859dbd9666a7d",
+                "b670cbb7309703ab268838c982b10db702fa3ec7b43754736f13cfee1c2d3524\
+                 3388c63463dd67693a6aa65c3c9153254f23fe91a9d8089ee619a9d7b1c90201",
+            ),
+        ];
+        let strict = {
+            let mut feature_set = FeatureSet::all_enabled();
+            feature_set.deactivate(&verify_signatures_simd0376::id());
+            feature_set
+        };
+        let simd0376 = FeatureSet::all_enabled();
+        let verify_instruction = |pubkey: &[u8], signature: &[u8], feature_set: &FeatureSet| {
+            let instruction = new_ed25519_instruction_raw(pubkey, signature, MESSAGE);
+            test_verify_with_alignment(verify, &instruction.data, &[&instruction.data], feature_set)
+        };
+        for (index, (pubkey, signature)) in VECTORS.into_iter().enumerate() {
+            let pubkey = hex::decode(pubkey).unwrap();
+            let signature = hex::decode(signature).unwrap();
+            let expected_strict = if index == 0 {
+                Ok(())
+            } else {
+                Err(PrecompileError::InvalidSignature)
+            };
+            assert_eq!(
+                verify_instruction(&pubkey, &signature, &strict),
+                expected_strict,
+                "strict rules, vector {index}"
+            );
+            assert_eq!(
+                verify_instruction(&pubkey, &signature, &simd0376),
+                Ok(()),
+                "SIMD-0376 rules, vector {index}"
+            );
+        }
+
+        // The all-zero (small-order) public key with the all-zero signature
+        // is rejected under both rules, with the same error.
+        for feature_set in [&strict, &simd0376] {
+            assert_eq!(
+                verify_instruction(&[0u8; 32], &[0u8; 64], feature_set),
+                Err(PrecompileError::InvalidSignature)
+            );
+        }
     }
 
     #[test]

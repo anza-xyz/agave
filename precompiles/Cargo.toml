@@ -23,6 +23,7 @@ agave-feature-set = { workspace = true }
 ed25519-dalek = "=1.0.1"
 libsecp256k1 = { workspace = true, features = ["hmac"] }
 openssl = { workspace = true }
+solana-ed25519 = { workspace = true }
 solana-ed25519-program = { workspace = true }
 solana-keccak-hasher = { workspace = true, features = ["sha3"] }
 solana-message = { workspace = true }

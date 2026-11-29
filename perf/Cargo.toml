@@ -22,7 +22,9 @@ name = "solana_perf"
 agave-unstable-api = []
 dev-context-only-utils = [
     "dep:solana-clock",
+    "dep:solana-ed25519",
     "dep:solana-keypair",
+    "dep:solana-sha512-hasher",
     "dep:solana-signer",
     "dep:solana-system-interface",
     "dep:solana-system-transaction",
@@ -51,6 +53,7 @@ rand = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 solana-clock = { workspace = true, optional = true }
+solana-ed25519 = { workspace = true, optional = true }
 solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-hash = { workspace = true }
@@ -59,6 +62,7 @@ solana-message = { workspace = true }
 solana-packet = { workspace = true }
 solana-pubkey = { workspace = true, default-features = false, features = ["rand", "serde"] }
 solana-sdk-ids = { workspace = true }
+solana-sha512-hasher = { workspace = true, optional = true, features = ["sha2"] }
 solana-short-vec = { workspace = true }
 solana-signature = { workspace = true, features = ["verify"] }
 solana-signer = { workspace = true, optional = true }

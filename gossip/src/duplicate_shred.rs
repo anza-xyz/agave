@@ -178,11 +178,14 @@ impl Error {
 ///       LAST_SHRED_IN_SLOT, however the other shred must have a higher index.
 ///     - If `shred1` and `shred2` do not share the same index and are coding shreds
 ///       verify that they have conflicting erasure metas
+///
+/// `use_simd0376` selects the SIMD-0376 rules for the shreds' signatures.
 fn check_shreds<F>(
     leader_schedule: Option<F>,
     shred1: &Shred,
     shred2: &Shred,
     shred_version: u16,
+    use_simd0376: bool,
 ) -> Result<(), Error>
 where
     F: FnOnce(Slot) -> Option<Pubkey>,
@@ -201,7 +204,9 @@ where
     if let Some(leader_schedule) = leader_schedule {
         let slot_leader =
             leader_schedule(shred1.slot()).ok_or(Error::UnknownSlotLeader(shred1.slot()))?;
-        if !shred1.verify(&slot_leader) || !shred2.verify(&slot_leader) {
+        if !shred1.verify_with_rules(&slot_leader, use_simd0376)
+            || !shred2.verify_with_rules(&slot_leader, use_simd0376)
+        {
             return Err(Error::InvalidSignature);
         }
     }
@@ -267,7 +272,15 @@ where
         return Err(Error::InvalidDuplicateShreds);
     }
     let other_shred = Shred::new_from_serialized_shred(other_payload)?;
-    check_shreds(leader_schedule, &shred, &other_shred, shred_version)?;
+    // Only tests pass a leader schedule here: in production, both shreds are
+    // already verified on ingest, so the strict rules are used for both.
+    check_shreds(
+        leader_schedule,
+        &shred,
+        &other_shred,
+        shred_version,
+        /*use_simd0376:*/ false,
+    )?;
     let slot = shred.slot();
     let proof = DuplicateSlotProof {
         shred1: shred.into_payload(),
@@ -322,6 +335,7 @@ pub(crate) fn into_shreds(
     chunks: impl IntoIterator<Item = DuplicateShred>,
     shred_version: u16,
     enforce_correct_proof_size: bool,
+    use_simd0376: bool,
 ) -> Result<(Shred, Shred), Error> {
     let mut chunks = chunks.into_iter();
     let DuplicateShred {
@@ -381,6 +395,7 @@ pub(crate) fn into_shreds(
         &shred1,
         &shred2,
         shred_version,
+        use_simd0376,
     )?;
     Ok((shred1, shred2))
 }
@@ -588,7 +603,7 @@ pub(crate) mod tests {
         .unwrap()
         .collect();
         assert!(chunks.len() > 4);
-        let (shred3, shred4) = into_shreds(&leader.pubkey(), chunks, version, true).unwrap();
+        let (shred3, shred4) = into_shreds(&leader.pubkey(), chunks, version, true, false).unwrap();
         assert_eq!(shred1, shred3);
         assert_eq!(shred2, shred4);
     }
@@ -640,7 +655,8 @@ pub(crate) mod tests {
                 &leader.pubkey(),
                 chunks.clone(),
                 version,
-                enforce_correct_proof_size
+                enforce_correct_proof_size,
+                false,
             ),
             Err(Error::InvalidShred(shred::Error::InvalidProofSize(size))) if size == proof_size
         );
@@ -653,7 +669,8 @@ pub(crate) mod tests {
                 &leader.pubkey(),
                 chunks,
                 version,
-                enforce_correct_proof_size
+                enforce_correct_proof_size,
+                false,
             ),
             Err(Error::InvalidSignature)
         );
@@ -715,7 +732,8 @@ pub(crate) mod tests {
                     &leader.pubkey(),
                     chunks,
                     version,
-                    enforce_correct_proof_size
+                    enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),
@@ -780,6 +798,7 @@ pub(crate) mod tests {
                 chunks,
                 version,
                 enforce_correct_proof_size,
+                false,
             )
             .unwrap();
             assert_eq!(shred1, &shred3);
@@ -877,6 +896,7 @@ pub(crate) mod tests {
                     chunks,
                     version,
                     enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),
@@ -930,6 +950,7 @@ pub(crate) mod tests {
                 chunks,
                 version,
                 enforce_correct_proof_size,
+                false,
             )
             .unwrap();
             assert_eq!(shred1, shred3);
@@ -1023,7 +1044,8 @@ pub(crate) mod tests {
                     &leader.pubkey(),
                     chunks,
                     version,
-                    enforce_correct_proof_size
+                    enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),
@@ -1092,6 +1114,7 @@ pub(crate) mod tests {
                 chunks,
                 version,
                 enforce_correct_proof_size,
+                false,
             )
             .unwrap();
             assert_eq!(shred1, shred3);
@@ -1177,7 +1200,8 @@ pub(crate) mod tests {
                     &leader.pubkey(),
                     chunks,
                     version,
-                    enforce_correct_proof_size
+                    enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),
@@ -1293,6 +1317,7 @@ pub(crate) mod tests {
                     chunks,
                     version,
                     enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),
@@ -1385,7 +1410,8 @@ pub(crate) mod tests {
                     &leader.pubkey(),
                     chunks,
                     version,
-                    enforce_correct_proof_size
+                    enforce_correct_proof_size,
+                    false,
                 )
                 .err()
                 .unwrap(),

@@ -13,6 +13,7 @@ use {
     solana_cost_model::shred_limit::DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     solana_hash::Hash,
     solana_merkle_tree::MerkleTree,
+    solana_perf::sigverify::verify_signature,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_signature::Signature,
     solana_transaction::{Transaction, versioned::VersionedTransaction},
@@ -255,7 +256,9 @@ where
 
     /// Verifies all collected signatures in parallel on the current rayon
     /// thread pool, checking each signature individually.
-    pub fn verify(&self) -> Result<()> {
+    ///
+    /// `use_simd0376` selects the SIMD-0376 rules instead of the strict rules.
+    pub fn verify(&self, use_simd0376: bool) -> Result<()> {
         let all_valid = self
             .signatures
             .par_iter()
@@ -266,7 +269,9 @@ where
                     .zip(tx.signer_pubkeys.iter())
                     .map(move |(signature, pubkey)| (signature, pubkey, message))
             })
-            .all(|(signature, pubkey, message)| signature.verify(pubkey.as_ref(), message));
+            .all(|(signature, pubkey, message)| {
+                verify_signature(signature, pubkey.as_ref(), message, use_simd0376)
+            });
 
         if all_valid {
             Ok(())
@@ -306,14 +311,19 @@ where
         self.signatures.is_empty()
     }
 
-    pub fn verify_signatures(&self, index: usize) -> bool {
+    /// Verifies the signatures of the transaction at `index`.
+    ///
+    /// `use_simd0376` selects the SIMD-0376 rules instead of the strict rules.
+    pub fn verify_signatures(&self, index: usize, use_simd0376: bool) -> bool {
         let tx_data = &self.signatures[index];
         let message = tx_data.transaction_view.message_data();
         tx_data
             .signatures
             .iter()
             .zip(&tx_data.signer_pubkeys)
-            .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+            .all(|(signature, pubkey)| {
+                verify_signature(signature, pubkey.as_ref(), message, use_simd0376)
+            })
     }
 
     pub fn vote_transaction_message_hash(&self, index: usize) -> Option<Hash> {
@@ -839,7 +849,7 @@ mod tests {
         let Ok(txs) = txs else {
             return false;
         };
-        skip_verification || txs.unverified_signatures.verify().is_ok()
+        skip_verification || txs.unverified_signatures.verify(false).is_ok()
     }
 
     #[test]
@@ -917,7 +927,7 @@ mod tests {
             validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
                 .expect("transaction validation and hashing must not verify signatures");
         assert_eq!(txs.entries.len(), 1);
-        assert!(txs.unverified_signatures.verify().is_ok());
+        assert!(txs.unverified_signatures.verify(false).is_ok());
 
         let mut tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
         tx.signatures[0] = solana_signature::Signature::default();
@@ -927,9 +937,59 @@ mod tests {
                 .expect("transaction validation and hashing must not verify signatures");
         assert_eq!(txs.entries.len(), 1);
         assert!(matches!(
-            txs.unverified_signatures.verify(),
+            txs.unverified_signatures.verify(false),
             Err(solana_transaction_error::TransactionError::SignatureFailure)
         ));
+    }
+
+    #[test]
+    fn test_verify_signatures_simd0376() {
+        let thread_pool = ThreadPoolBuilder::new().build().unwrap();
+        let zero = Hash::default();
+        let validate_and_hash_transaction =
+            move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
+                let sanitized = unsanitized
+                    .sanitize()
+                    .map_err(|_| TransactionError::SanitizeFailure)?;
+                let statically_loaded =
+                    RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
+                        sanitized,
+                        MessageHash::Compute,
+                        None,
+                    )?;
+                ReplayTransaction::try_new(
+                    statically_loaded,
+                    None,
+                    &ReservedAccountKeys::empty_key_set(),
+                )
+            };
+
+        // A signature with a torsion component in `R` is rejected by the
+        // strict rules and accepted by the SIMD-0376 rules.
+        let tx = solana_perf::test_tx::test_tx_with_torsion_signature();
+        let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
+        let txs =
+            validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
+                .unwrap();
+        assert_eq!(
+            txs.unverified_signatures.verify(false),
+            Err(TransactionError::SignatureFailure)
+        );
+        assert!(!txs.unverified_signatures.verify_signatures(0, false));
+        assert_eq!(txs.unverified_signatures.verify(true), Ok(()));
+        assert!(txs.unverified_signatures.verify_signatures(0, true));
+
+        // An honest signature is accepted by both.
+        let keypair = Keypair::new();
+        let tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
+        let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
+        let txs =
+            validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
+                .unwrap();
+        for use_simd0376 in [false, true] {
+            assert_eq!(txs.unverified_signatures.verify(use_simd0376), Ok(()));
+            assert!(txs.unverified_signatures.verify_signatures(0, use_simd0376));
+        }
     }
 
     #[test]

@@ -4138,8 +4138,11 @@ pub mod rpc_full {
             }
 
             if !skip_preflight {
-                let verification_error = (!verify_transaction_view_signatures(&transaction))
-                    .then_some(TransactionError::SignatureFailure);
+                let verification_error = (!verify_transaction_view_signatures(
+                    &transaction,
+                    preflight_bank.use_simd0376_signature_verification(),
+                ))
+                .then_some(TransactionError::SignatureFailure);
 
                 if verification_error.is_none() && !meta.config.skip_preflight_health_check {
                     match meta.health.check() {
@@ -4289,8 +4292,11 @@ pub mod rpc_full {
             let transaction = resolve_transaction_view(sanitized_transaction_view, bank)?;
 
             let verification_error = if sig_verify {
-                (!verify_transaction_view_signatures(&transaction))
-                    .then_some(TransactionError::SignatureFailure)
+                (!verify_transaction_view_signatures(
+                    &transaction,
+                    bank.use_simd0376_signature_verification(),
+                ))
+                .then_some(TransactionError::SignatureFailure)
             } else {
                 None
             };

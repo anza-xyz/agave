@@ -73,6 +73,7 @@ use {
     },
     solana_entry::entry::{Entry, create_ticks},
     solana_hash::Hash,
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_sha256_hasher::Hasher,
     solana_signature::Signature,
@@ -743,10 +744,28 @@ impl Shred {
         }
     }
 
+    /// Verifies the shred's signature under the strict rules.
+    ///
+    /// Shreds received from the network should be verified with
+    /// [`Self::verify_with_rules`] instead, so that SIMD-0376 is honored.
     #[must_use]
     pub fn verify(&self, pubkey: &Pubkey) -> bool {
+        self.verify_with_rules(pubkey, /*use_simd0376:*/ false)
+    }
+
+    /// Verifies the shred's signature, under the SIMD-0376 rules if
+    /// `use_simd0376` is true and the strict rules otherwise. See
+    /// [`crate::sigverify_shreds::use_simd0376_for_shred`] for how to select
+    /// the rules for a shred.
+    #[must_use]
+    pub fn verify_with_rules(&self, pubkey: &Pubkey, use_simd0376: bool) -> bool {
         match self.signed_data() {
-            Ok(data) => self.signature().verify(pubkey.as_ref(), data.as_ref()),
+            Ok(data) => verify_signature(
+                &self.signature(),
+                pubkey.as_ref(),
+                data.as_ref(),
+                use_simd0376,
+            ),
             Err(_) => false,
         }
     }

@@ -191,7 +191,7 @@ fn schedule_entries_for_tests(
         transaction_hash_verify_thread_pool(),
         validate_and_hash_transaction,
     )?;
-    unverified_signatures.verify()?;
+    unverified_signatures.verify(bank.use_simd0376_signature_verification())?;
 
     let mut entry_starting_index: usize = bank.transaction_count().try_into().unwrap();
     let replay_entries = entries.into_iter().map(|entry| {
@@ -1104,6 +1104,7 @@ impl PohVerificationJob {
 struct SignaturesVerificationJob {
     signatures: Arc<VerificationBatch<UnverifiedSignatures<Bytes>>>,
     range: Range<usize>,
+    use_simd0376: bool,
     slot: Slot,
     bank_id: BankId,
     result_sender: Sender<AsyncVerificationResult>,
@@ -1115,6 +1116,7 @@ impl SignaturesVerificationJob {
         let Self {
             signatures,
             range,
+            use_simd0376,
             slot,
             bank_id,
             result_sender,
@@ -1122,7 +1124,7 @@ impl SignaturesVerificationJob {
         } = self;
         let verified = range
             .clone()
-            .all(|index| signatures.data.verify_signatures(index));
+            .all(|index| signatures.data.verify_signatures(index, use_simd0376));
         let elapsed_us = signatures.finish_job();
         let error = (!verified).then_some(BlockstoreProcessorError::InvalidTransaction(
             TransactionError::SignatureFailure,
@@ -1261,6 +1263,7 @@ impl AsyncVerificationProgress {
         &mut self,
         worker_pool: &ReplayVerificationWorkerPool,
         signatures: UnverifiedSignatures<Bytes>,
+        use_simd0376: bool,
         slot: Slot,
         bank_id: BankId,
         replay_vote_sender: Option<ReplayVoteSender>,
@@ -1278,6 +1281,7 @@ impl AsyncVerificationProgress {
                 VerificationJob::Signatures(SignaturesVerificationJob {
                     signatures,
                     range,
+                    use_simd0376,
                     slot,
                     bank_id,
                     result_sender: sender.clone(),
@@ -1725,6 +1729,7 @@ fn confirm_slot_entries(
             .spawn_signature_verification(
                 replay_verification_worker_pool,
                 unverified_signatures,
+                bank.use_simd0376_signature_verification(),
                 slot,
                 bank_id,
                 replay_vote_sender,
@@ -5447,6 +5452,7 @@ pub mod tests {
                     .spawn_signature_verification(
                         &worker_pool,
                         unverified_signatures,
+                        false,
                         slot,
                         bank_id_generator.next(),
                         None,

@@ -690,7 +690,7 @@ impl BlockIdRepairService {
             state.response_stats.unexpected_ping_responses += 1;
             return;
         }
-        if !ping.verify() {
+        if !ping.verify_with_rules(state.serve_repair.use_simd0376_signature_verification()) {
             debug!("{my_pubkey}: Received invalid ping challenge from {addr}, ignoring");
             state.response_stats.invalid_packets += 1;
             return;
