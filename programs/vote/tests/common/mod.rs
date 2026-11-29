@@ -215,6 +215,27 @@ pub fn create_default_clock_account() -> AccountSharedData {
     create_sysvar_account(&Clock::default())
 }
 
+pub fn create_test_account() -> (Pubkey, AccountSharedData) {
+    let rent = Rent::default();
+    let vote_pubkey = solana_pubkey::new_rand();
+    let node_pubkey = solana_pubkey::new_rand();
+
+    let balance = rent.minimum_balance(VoteStateV4::size_of());
+    let account = vote_state::create_v4_account_with_authorized(
+        &node_pubkey,
+        &vote_pubkey,
+        [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+        &vote_pubkey,
+        0,
+        &vote_pubkey,
+        0,
+        &node_pubkey,
+        balance,
+    );
+
+    (vote_pubkey, account)
+}
+
 pub fn create_test_account_with_authorized() -> (Pubkey, Pubkey, Pubkey, AccountSharedData) {
     let vote_pubkey = solana_pubkey::new_rand();
     let authorized_voter = solana_pubkey::new_rand();
