@@ -50,13 +50,13 @@ fn bench_deferred_contact_info_insert_on_pong(c: &mut Criterion) {
             let (_check, ping) = ping_cache.check(&mut rng, &this_node, now, remote_node);
             let ping: Ping<32> = ping.expect("ping must be generated for new remote");
 
-            ping_cache.defer_contact_info(remote_node, now, remote_crds_value.clone());
+            ping_cache.defer_contact_info(remote_node, now, &remote_crds_value);
 
             // Remote responds; we add pong, then flush deferred value into crds.
             let pong = Pong::new(&ping, &remote_keypair);
-            assert!(ping_cache.add(&pong, remote_socket, now));
             let value = ping_cache
-                .take_deferred_contact_info(&remote_node, now)
+                .add_and_take_deferred(&pong, remote_socket, now)
+                .expect("pong must match the outstanding ping")
                 .expect("deferred value must be present");
             assert!(
                 crds.insert(

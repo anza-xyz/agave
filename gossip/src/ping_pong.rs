@@ -1,7 +1,10 @@
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
-    crate::{cluster_info_metrics::should_report_message_signature, crds_value::CrdsValue},
+    crate::{
+        cluster_info_metrics::should_report_message_signature, crds::crds_value_overrides,
+        crds_data::CrdsData, crds_value::CrdsValue,
+    },
     indexmap::IndexMap,
     lazy_lru::LruCache,
     rand::{CryptoRng, Rng},
@@ -22,6 +25,8 @@ use {
 
 const PING_PONG_HASH_PREFIX: &[u8] = "SOLANA_PING_PONG".as_bytes();
 const PONG_SIGNATURE_SAMPLE_LEADING_ZEROS: u32 = 5;
+// Max age of a ContactInfo deferred on an outstanding ping, after which it is
+// discarded instead of being forwarded for insertion once the pong arrives.
 const DEFERRED_CONTACT_INFO_TTL: Duration = Duration::from_secs(10);
 
 // For backward compatibility we are using a const generic parameter here.
@@ -64,16 +69,33 @@ pub struct PingCache<const N: usize> {
     outstanding_ping_timeout_ms: Range<u64>,
     // Capacity for the pings store.
     max_pings: usize,
-    // Expiry time and expected pong hash for each pinged remote node.
-    pings: IndexMap<(Pubkey, SocketAddr), (Instant, Hash)>,
+    // Outstanding ping state for each pinged remote node.
+    pings: IndexMap<(Pubkey, SocketAddr), OutstandingPing>,
+    // Number of entries in `pings` which carry a deferred ContactInfo.
+    num_deferred_contact_infos: usize,
     // Verified pong responses from remote nodes.
     pongs: LruCache<(Pubkey, SocketAddr), Instant>,
-    // Remote nodes whose ContactInfo was deferred on ingress until the node
-    // proves reachability by responding to a ping (used to close the duplicate
-    // instance detection window).
-    deferred_contact_infos: LruCache<(Pubkey, SocketAddr), (Instant, CrdsValue)>,
     // Timestamp of last ping message sent to a remote IP.
     ping_times: LruCache<IpAddr, Instant>,
+}
+
+/// A ping sent to a remote node for which no pong has been received yet.
+struct OutstandingPing {
+    // Deadline by which a pong is expected; once passed the entry may be
+    // re-pinged or evicted.
+    expiry: Instant,
+    // Expected hash in the pong response.
+    hash: Hash,
+    // Unverified ContactInfo received from the remote node, held until the
+    // node responds to the ping. Boxed so that the (vast majority of) entries
+    // without a deferred value stay small.
+    deferred_contact_info: Option<Box<DeferredContactInfo>>,
+}
+
+struct DeferredContactInfo {
+    // When the ContactInfo was received.
+    received_at: Instant,
+    value: CrdsValue,
 }
 
 /// max number of slots in [`PingCache::pings`] to probe when looking for a
@@ -185,44 +207,10 @@ impl<const N: usize> PingCache<N> {
             outstanding_ping_timeout_ms,
             max_pings,
             pings: IndexMap::with_capacity(max_pings),
+            num_deferred_contact_infos: 0,
             pongs: LruCache::new(max_pings),
-            deferred_contact_infos: LruCache::new(max_pings),
             ping_times: LruCache::new(max_pings),
         }
-    }
-
-    pub fn defer_contact_info(
-        &mut self,
-        remote_node: (Pubkey, SocketAddr),
-        now: Instant,
-        value: CrdsValue,
-    ) {
-        self.deferred_contact_infos.put(remote_node, (now, value));
-    }
-
-    pub fn take_deferred_contact_info(
-        &mut self,
-        remote_node: &(Pubkey, SocketAddr),
-        now: Instant,
-    ) -> Option<CrdsValue> {
-        self.deferred_contact_infos
-            .pop(remote_node)
-            .and_then(|(deferred_at, value)| {
-                if now.saturating_duration_since(deferred_at) > DEFERRED_CONTACT_INFO_TTL {
-                    None
-                } else {
-                    Some(value)
-                }
-            })
-    }
-
-    pub fn get_deferred_contact_len(&self) -> usize {
-        self.deferred_contact_infos.len()
-    }
-
-    #[cfg(test)]
-    pub fn has_deferred_contact_info(&self, remote_node: &(Pubkey, SocketAddr)) -> bool {
-        self.deferred_contact_infos.peek(remote_node).is_some()
     }
 
     /// Index into `self.pings` of the outstanding challenge this pong answers.
@@ -231,9 +219,9 @@ impl<const N: usize> PingCache<N> {
         // We can not just pop an entry from self.pings based on remote_node
         // contents - that value is attacker controlled and could invalidate an
         // in-flight ping.
-        let (index, _, (_timeout, hash)) = self.pings.get_full(&remote_node)?;
+        let (index, _, ping) = self.pings.get_full(&remote_node)?;
         // check only hash, a late Pong is still perfectly valid.
-        (*hash == pong.hash).then_some(index)
+        (ping.hash == pong.hash).then_some(index)
     }
 
     /// Returns true if this pong answers a ping this node has outstanding.
@@ -248,10 +236,27 @@ impl<const N: usize> PingCache<N> {
     /// Does not verify the signature. Caller MUST have called `pong.verify()` to
     /// confirm sender's identity first.
     pub fn add(&mut self, pong: &Pong, socket: SocketAddr, now: Instant) -> bool {
-        let Some(index) = self.matching_ping_index(pong, socket) else {
-            return false;
-        };
-        self.pings.swap_remove_index(index);
+        self.add_and_take_deferred(pong, socket, now).is_some()
+    }
+
+    /// Same as [`PingCache::add`], but additionally hands back the ContactInfo
+    /// deferred on the matching outstanding ping (see
+    /// [`PingCache::defer_contact_info`]), if any and if it has not expired.
+    /// Returns None if the pong does not match any outstanding ping.
+    /// Does not verify the signature. Caller MUST have called `pong.verify()`
+    /// to confirm sender's identity first.
+    pub fn add_and_take_deferred(
+        &mut self,
+        pong: &Pong,
+        socket: SocketAddr,
+        now: Instant,
+    ) -> Option<Option<CrdsValue>> {
+        let index = self.matching_ping_index(pong, socket)?;
+        let (_, ping) = self.swap_remove_ping(index);
+        let deferred_contact_info = ping
+            .deferred_contact_info
+            .filter(|deferred| !deferred.is_expired(now))
+            .map(|deferred| deferred.value);
         self.pongs.put((pong.pubkey(), socket), now);
         if let Some(sent_time) = self.ping_times.pop(&socket.ip())
             && should_report_message_signature(
@@ -266,7 +271,62 @@ impl<const N: usize> PingCache<N> {
                 ("rtt_us", rtt.as_micros() as i64, i64),
             );
         }
-        true
+        Some(deferred_contact_info)
+    }
+
+    /// Attaches an unverified ContactInfo received from `remote_node` to the
+    /// ping outstanding for that node, so that it can be handed back by
+    /// [`PingCache::add_and_take_deferred`] once the node responds. If a
+    /// ContactInfo is already deferred, the newer one according to CRDS
+    /// ordering is kept. No-op if there is no outstanding ping for the node
+    /// (e.g. the pings store was full), or if `value` is not a ContactInfo
+    /// for `remote_node`.
+    pub fn defer_contact_info(
+        &mut self,
+        remote_node: (Pubkey, SocketAddr),
+        now: Instant,
+        value: &CrdsValue,
+    ) {
+        let CrdsData::ContactInfo(node) = value.data() else {
+            return;
+        };
+        if node.pubkey() != &remote_node.0 || node.gossip() != Some(remote_node.1) {
+            return;
+        }
+        let Some(ping) = self.pings.get_mut(&remote_node) else {
+            return;
+        };
+        match &mut ping.deferred_contact_info {
+            None => {
+                ping.deferred_contact_info = Some(Box::new(DeferredContactInfo {
+                    received_at: now,
+                    value: value.clone(),
+                }));
+                self.num_deferred_contact_infos += 1;
+            }
+            Some(deferred) => {
+                if deferred.is_expired(now) || crds_value_overrides(value, &deferred.value) {
+                    deferred.received_at = now;
+                    deferred.value = value.clone();
+                }
+            }
+        }
+    }
+
+    /// Number of outstanding pings which carry a deferred ContactInfo.
+    pub fn num_deferred_contact_infos(&self) -> usize {
+        self.num_deferred_contact_infos
+    }
+
+    fn swap_remove_ping(&mut self, index: usize) -> ((Pubkey, SocketAddr), OutstandingPing) {
+        let (remote_node, ping) = self
+            .pings
+            .swap_remove_index(index)
+            .expect("index should be in bounds");
+        if ping.deferred_contact_info.is_some() {
+            self.num_deferred_contact_infos -= 1;
+        }
+        (remote_node, ping)
     }
 
     /// Checks if the remote node has been pinged recently. If not, calls the
@@ -280,8 +340,8 @@ impl<const N: usize> PingCache<N> {
         remote_node: (Pubkey, SocketAddr),
     ) -> Option<Ping<N>> {
         // If the existing ping is still in-flight don't send another one.
-        let is_new_key = if let Some((expiry, _)) = self.pings.get(&remote_node) {
-            if now < *expiry {
+        let is_new_key = if let Some(ping) = self.pings.get(&remote_node) {
+            if now < ping.expiry {
                 return None;
             }
             false // existing entry will be updated in-place
@@ -299,10 +359,11 @@ impl<const N: usize> PingCache<N> {
             let mut evicted = false;
             for _ in 0..MAX_PING_PROBES {
                 let idx = rng.random_range(0..n);
-                if let Some((_, (expiry, _))) = self.pings.get_index(idx)
-                    && now >= *expiry
+                if let Some((_, ping)) = self.pings.get_index(idx)
+                    && now >= ping.expiry
                 {
-                    self.pings.swap_remove_index(idx);
+                    // Any ContactInfo deferred on this entry is dropped too.
+                    self.swap_remove_ping(idx);
                     evicted = true;
                     break;
                 }
@@ -329,7 +390,27 @@ impl<const N: usize> PingCache<N> {
             ));
         // The hash we expect to see in the Pong message
         let ping_hash = hash_ping_token(&token);
-        self.pings.insert(remote_node, (expiry, ping_hash));
+        // On a retry (previous ping timed out without a response), carry over
+        // the deferred ContactInfo unless it has expired.
+        let deferred_contact_info = self
+            .pings
+            .get_mut(&remote_node)
+            .and_then(|ping| ping.deferred_contact_info.take());
+        let deferred_contact_info = match deferred_contact_info {
+            Some(deferred) if deferred.is_expired(now) => {
+                self.num_deferred_contact_infos -= 1;
+                None
+            }
+            deferred => deferred,
+        };
+        self.pings.insert(
+            remote_node,
+            OutstandingPing {
+                expiry,
+                hash: ping_hash,
+                deferred_contact_info,
+            },
+        );
         self.ping_times.put(remote_node.1.ip(), Instant::now());
         Some(Ping::new(token, keypair))
     }
@@ -376,6 +457,12 @@ impl<const N: usize> PingCache<N> {
     }
 }
 
+impl DeferredContactInfo {
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.received_at) > DEFERRED_CONTACT_INFO_TTL
+    }
+}
+
 fn hash_ping_token<const N: usize>(token: &[u8; N]) -> Hash {
     solana_sha256_hasher::hashv(&[PING_PONG_HASH_PREFIX, token])
 }
@@ -384,8 +471,9 @@ fn hash_ping_token<const N: usize>(token: &[u8; N]) -> Hash {
 mod tests {
     use {
         super::*,
-        crate::cluster_info::{
-            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS, GOSSIP_PING_CACHE_TTL,
+        crate::{
+            cluster_info::{GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS, GOSSIP_PING_CACHE_TTL},
+            contact_info::ContactInfo,
         },
         std::{
             collections::HashSet,
@@ -738,6 +826,184 @@ mod tests {
         assert!(
             ping.is_some(),
             "Should generate ping to re-verify expired node"
+        );
+    }
+
+    fn new_contact_info(keypair: &Keypair, socket: SocketAddr) -> CrdsValue {
+        let mut node = ContactInfo::new_localhost(&keypair.pubkey(), /*wallclock:*/ 1_000);
+        node.set_gossip(socket).unwrap();
+        CrdsValue::new(CrdsData::ContactInfo(node), keypair)
+    }
+
+    fn new_deferred_contact_info_cache(cap: usize) -> PingCache<32> {
+        PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            cap,
+        )
+    }
+
+    #[test]
+    fn test_defer_contact_info_requires_outstanding_ping() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let now = Instant::now();
+        let mut cache = new_deferred_contact_info_cache(/*cap=*/ 1);
+        let keypairs: Vec<_> = repeat_with(Keypair::new).take(2).collect();
+        let socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8000));
+        let other_socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8000));
+        let node = (keypairs[0].pubkey(), socket);
+        let value = new_contact_info(&keypairs[0], socket);
+
+        // No outstanding ping for the node: nothing is deferred.
+        cache.defer_contact_info(node, now, &value);
+        assert_eq!(cache.num_deferred_contact_infos(), 0);
+
+        let (check, ping) = cache.check(&mut rng, &this_node, now, node);
+        assert!(!check);
+        let ping = ping.unwrap();
+
+        // Values which do not belong to the pinged node are not deferred.
+        cache.defer_contact_info(node, now, &new_contact_info(&keypairs[1], socket));
+        cache.defer_contact_info(node, now, &new_contact_info(&keypairs[0], other_socket));
+        assert_eq!(cache.num_deferred_contact_infos(), 0);
+
+        // Pings store is full (and its entry still in flight), so the 2nd node
+        // is neither pinged nor has its ContactInfo deferred.
+        let node1 = (keypairs[1].pubkey(), other_socket);
+        let (check, ping1) = cache.check(&mut rng, &this_node, now, node1);
+        assert!(!check);
+        assert!(ping1.is_none());
+        cache.defer_contact_info(node1, now, &new_contact_info(&keypairs[1], other_socket));
+        assert_eq!(cache.num_deferred_contact_infos(), 0);
+
+        cache.defer_contact_info(node, now, &value);
+        assert_eq!(cache.num_deferred_contact_infos(), 1);
+        let pong = Pong::new(&ping, &keypairs[0]);
+        // A pong from the wrong socket does not release the deferred value.
+        assert_eq!(cache.add_and_take_deferred(&pong, other_socket, now), None);
+        assert_eq!(cache.num_deferred_contact_infos(), 1);
+        assert_eq!(
+            cache.add_and_take_deferred(&pong, socket, now),
+            Some(Some(value))
+        );
+        assert_eq!(cache.num_deferred_contact_infos(), 0);
+        // Replayed pong matches nothing.
+        assert_eq!(cache.add_and_take_deferred(&pong, socket, now), None);
+    }
+
+    #[test]
+    fn test_deferred_contact_info_retry() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let mut cache = new_deferred_contact_info_cache(/*cap=*/ 16);
+        let keypair = Keypair::new();
+        let socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8000));
+        let node = (keypair.pubkey(), socket);
+        let value = new_contact_info(&keypair, socket);
+        let ping_timeout = Duration::from_millis(GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS.end);
+
+        let now = Instant::now();
+        let (_, ping) = cache.check(&mut rng, &this_node, now, node);
+        let first_ping = ping.unwrap();
+        cache.defer_contact_info(node, now, &value);
+
+        // The first ping times out and is retried: the deferred value is
+        // carried over to the new ping.
+        let now = now + ping_timeout;
+        let (check, ping) = cache.check(&mut rng, &this_node, now, node);
+        assert!(!check);
+        let second_ping = ping.unwrap();
+        assert_eq!(cache.num_deferred_contact_infos(), 1);
+        // The pong for the superseded ping does not match.
+        let stale_pong = Pong::new(&first_ping, &keypair);
+        assert_eq!(cache.add_and_take_deferred(&stale_pong, socket, now), None);
+
+        // Retrying again after the deferral TTL drops the deferred value.
+        let now = now + DEFERRED_CONTACT_INFO_TTL;
+        let (_, ping) = cache.check(&mut rng, &this_node, now, node);
+        let third_ping = ping.unwrap();
+        assert_eq!(cache.num_deferred_contact_infos(), 0);
+        let pong = Pong::new(&second_ping, &keypair);
+        assert_eq!(cache.add_and_take_deferred(&pong, socket, now), None);
+        let pong = Pong::new(&third_ping, &keypair);
+        assert_eq!(cache.add_and_take_deferred(&pong, socket, now), Some(None));
+    }
+
+    #[test]
+    fn test_deferred_contact_info_expired_is_replaced() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let mut cache = new_deferred_contact_info_cache(/*cap=*/ 16);
+        let keypair = Keypair::new();
+        let socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8000));
+        let node = (keypair.pubkey(), socket);
+        let newer = new_contact_info(&keypair, socket);
+        let older = {
+            let CrdsData::ContactInfo(node) = newer.data() else {
+                unreachable!()
+            };
+            let mut node = node.clone();
+            node.set_wallclock(node.wallclock() - 1);
+            CrdsValue::new(CrdsData::ContactInfo(node), &keypair)
+        };
+
+        let now = Instant::now();
+        let (_, ping) = cache.check(&mut rng, &this_node, now, node);
+        let ping = ping.unwrap();
+        cache.defer_contact_info(node, now, &newer);
+        // Older value is ignored while the deferred value is live...
+        cache.defer_contact_info(node, now, &older);
+        // ...but replaces it once the deferred value has expired.
+        let now = now + DEFERRED_CONTACT_INFO_TTL + Duration::from_millis(1);
+        cache.defer_contact_info(node, now, &older);
+        assert_eq!(cache.num_deferred_contact_infos(), 1);
+        let pong = Pong::new(&ping, &keypair);
+        assert_eq!(
+            cache.add_and_take_deferred(&pong, socket, now),
+            Some(Some(older))
+        );
+    }
+
+    #[test]
+    fn test_deferred_contact_info_dropped_on_eviction() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let cap = 4;
+        let mut cache = new_deferred_contact_info_cache(cap);
+        let keypairs: Vec<_> = repeat_with(Keypair::new).take(2 * cap).collect();
+        let sockets: Vec<_> = (0..2 * cap as u8)
+            .map(|i| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, i), 8000)))
+            .collect();
+
+        let now = Instant::now();
+        for (keypair, socket) in keypairs.iter().zip(&sockets).take(cap) {
+            let node = (keypair.pubkey(), *socket);
+            assert!(cache.check(&mut rng, &this_node, now, node).1.is_some());
+            cache.defer_contact_info(node, now, &new_contact_info(keypair, *socket));
+        }
+        assert_eq!(cache.num_deferred_contact_infos(), cap);
+
+        // All pings have timed out; new nodes evict them along with their
+        // deferred values.
+        let now = now + Duration::from_millis(GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS.end);
+        let mut num_evicted = 0;
+        for (keypair, socket) in keypairs.iter().zip(&sockets).skip(cap) {
+            let node = (keypair.pubkey(), *socket);
+            if cache.check(&mut rng, &this_node, now, node).1.is_some() {
+                num_evicted += 1;
+            }
+        }
+        assert!(num_evicted > 0);
+        assert_eq!(cache.pings.len(), cap);
+        assert_eq!(cache.num_deferred_contact_infos(), cap - num_evicted);
+        assert_eq!(
+            cache.num_deferred_contact_infos(),
+            cache
+                .pings
+                .values()
+                .filter(|ping| ping.deferred_contact_info.is_some())
+                .count()
         );
     }
 }

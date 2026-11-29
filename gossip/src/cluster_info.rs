@@ -255,7 +255,7 @@ impl ClusterInfo {
 
     pub(crate) fn deferred_contact_info_len(&self) -> Option<usize> {
         match self.ping_cache.try_lock() {
-            Ok(ping_cache) => Some(ping_cache.get_deferred_contact_len()),
+            Ok(ping_cache) => Some(ping_cache.num_deferred_contact_infos()),
             Err(std::sync::TryLockError::WouldBlock) => None,
             Err(std::sync::TryLockError::Poisoned(_)) => None,
         }
@@ -1573,28 +1573,23 @@ impl ClusterInfo {
         send_gossip_packets(pongs, response_sender, &self.stats);
     }
 
-    fn handle_batch_pong_messages<I>(&self, pongs: I, now: Instant)
+    // Records verified pongs in the ping cache. Returns the ContactInfos which
+    // were deferred until the remote nodes responded to a ping; the caller
+    // should pass them through the normal admission path for CRDS values.
+    #[must_use]
+    fn handle_batch_pong_messages<I>(&self, pongs: I, now: Instant) -> Vec<CrdsValue>
     where
         I: IntoIterator<Item = (SocketAddr, Pong)>,
     {
         let _st = ScopedTimer::from(&self.stats.handle_batch_pong_messages_time);
         let mut pongs = pongs.into_iter().peekable();
-        if pongs.peek().is_some() {
-            let mut ping_cache = self.ping_cache.lock().unwrap();
-            for (addr, pong) in pongs {
-                if ping_cache.add(&pong, addr, now) {
-                    let remote_node = (pong.pubkey(), addr);
-                    if let Some(value) = ping_cache.take_deferred_contact_info(&remote_node, now) {
-                        let mut gossip_crds = self.gossip.crds.write();
-                        if let Err(err) =
-                            gossip_crds.insert(value, timestamp(), GossipRoute::PullResponse)
-                        {
-                            error!("ClusterInfo.insert_info: {err:?}");
-                        }
-                    }
-                }
-            }
+        if pongs.peek().is_none() {
+            return Vec::new();
         }
+        let mut ping_cache = self.ping_cache.lock().unwrap();
+        pongs
+            .filter_map(|(addr, pong)| ping_cache.add_and_take_deferred(&pong, addr, now)?)
+            .collect()
     }
 
     fn handle_batch_push_messages(
@@ -1871,7 +1866,10 @@ impl ClusterInfo {
         self.handle_batch_push_messages(push_messages, thread_pool, stakes, response_sender);
         self.handle_batch_pull_responses(pull_responses, stakes);
         self.trim_crds_table(CRDS_UNIQUE_PUBKEY_CAPACITY, stakes);
-        self.handle_batch_pong_messages(pong_messages, Instant::now());
+        let deferred_contact_infos = self.handle_batch_pong_messages(pong_messages, Instant::now());
+        // ContactInfos deferred until their gossip address was verified are
+        // subject to the same freshness checks as regular pull responses.
+        self.handle_batch_pull_responses(deferred_contact_infos, stakes);
         self.handle_batch_pull_requests(pull_requests, stakes, response_sender);
         Ok(())
     }
@@ -2229,13 +2227,13 @@ fn verify_gossip_addr<R: Rng + CryptoRng>(
         let mut ping_cache = ping_cache.lock().unwrap();
         let now = Instant::now();
         let (out, ping) = ping_cache.check(rng, keypair, now, node);
-        if !out && ping.is_some() {
-            // Defer until we see a valid pong from `node`. This assumes the peer's
-            // pong is observed from its gossip socket address (i.e. the pong
-            // packet source address matches `ContactInfo::gossip()`).
-            ping_cache.defer_contact_info(node, now, value.clone());
+        if !out {
+            // Hold on to the ContactInfo on the outstanding ping (whether just
+            // sent or already in flight), so that it can be inserted as soon as
+            // the node responds from its gossip address, instead of waiting for
+            // the node to push it again.
+            ping_cache.defer_contact_info(node, now, value);
         }
-
         (out, ping)
     };
     if let Some(ping) = ping {
@@ -2521,7 +2519,8 @@ mod tests {
             .map(|(ping, (keypair, socket))| (*socket, Pong::new(ping, keypair)))
             .collect();
         let now = now + Duration::from_millis(1);
-        cluster_info.handle_batch_pong_messages(pongs, now);
+        let deferred = cluster_info.handle_batch_pong_messages(pongs, now);
+        assert!(deferred.is_empty());
         // Assert that remote nodes now pass the ping/pong check.
         {
             let mut ping_cache = cluster_info.ping_cache.lock().unwrap();
@@ -2589,113 +2588,231 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_deferred_contact_info_inserted_on_pong() {
-        let mut rng = rand::rng();
-        let now = Instant::now();
+    fn new_remote_contact_info(keypair: &Keypair, socket: SocketAddr, wallclock: u64) -> CrdsValue {
+        let mut node = ContactInfo::new_localhost(&keypair.pubkey(), wallclock);
+        node.set_gossip(socket).unwrap();
+        CrdsValue::new(CrdsData::ContactInfo(node), keypair)
+    }
+
+    fn deferred_contact_info_test_setup() -> (Arc<Keypair>, ClusterInfo, Keypair, SocketAddr) {
         let this_node = Arc::new(Keypair::new());
         let cluster_info = ClusterInfo::new(
             ContactInfo::new_localhost(&this_node.pubkey(), timestamp()),
             this_node.clone(),
             SocketAddrSpace::Unspecified,
         );
-
         // ContactInfo rejects IPv6; use a fixed IPv4 gossip address.
-        let remote_keypair = Keypair::new();
         let remote_socket: SocketAddr = socketaddr!("127.0.0.1:12345");
-        let mut remote_ci = ContactInfo::new_localhost(&remote_keypair.pubkey(), timestamp());
-        remote_ci.set_gossip(remote_socket).unwrap();
-        let remote_crds_value =
-            CrdsValue::new(CrdsData::ContactInfo(remote_ci.clone()), &remote_keypair);
+        (this_node, cluster_info, Keypair::new(), remote_socket)
+    }
 
-        // Receiving a new (unverified) ContactInfo should defer it and generate a ping.
-        let mut pings = Vec::<(SocketAddr, Ping)>::new();
+    // Runs the received value through verify_gossip_addr, as process_packets
+    // would, and returns the generated pings.
+    fn receive_unverified_value(
+        this_node: &Keypair,
+        cluster_info: &ClusterInfo,
+        value: &CrdsValue,
+    ) -> Vec<(SocketAddr, Ping)> {
+        let mut pings = Vec::new();
         assert!(!verify_gossip_addr(
-            &mut rng,
-            &this_node,
-            &remote_crds_value,
+            &mut rand::rng(),
+            this_node,
+            value,
             &SocketAddrSpace::Unspecified,
             &cluster_info.ping_cache,
             &mut pings,
         ));
+        pings
+    }
+
+    // Delivers the pong, as process_packets would, and returns the deferred
+    // values handed back by the ping cache.
+    fn receive_pong(
+        cluster_info: &ClusterInfo,
+        remote_keypair: &Keypair,
+        remote_socket: SocketAddr,
+        ping: &Ping,
+        now: Instant,
+    ) -> Vec<CrdsValue> {
+        let pong = Pong::new(ping, remote_keypair);
+        let deferred = cluster_info.handle_batch_pong_messages(vec![(remote_socket, pong)], now);
+        // Some staked node, so that the remote (unstaked) node is subject to the
+        // default CRDS timeout.
+        let stakes = HashMap::from([(Pubkey::new_unique(), 1)]);
+        cluster_info.handle_batch_pull_responses(deferred.clone(), &stakes);
+        deferred
+    }
+
+    fn num_deferred_contact_infos(cluster_info: &ClusterInfo) -> usize {
+        cluster_info
+            .ping_cache
+            .lock()
+            .unwrap()
+            .num_deferred_contact_infos()
+    }
+
+    #[test]
+    fn test_deferred_contact_info_inserted_on_pong() {
+        let (this_node, cluster_info, remote_keypair, remote_socket) =
+            deferred_contact_info_test_setup();
+        let now = timestamp();
+        let value = new_remote_contact_info(&remote_keypair, remote_socket, now);
+
+        // An unverified ContactInfo is deferred on the ping sent to the node.
+        let pings = receive_unverified_value(&this_node, &cluster_info, &value);
         assert_eq!(pings.len(), 1);
-        let remote_node = (remote_keypair.pubkey(), remote_socket);
-        {
-            let ping_cache = cluster_info.ping_cache.lock().unwrap();
-            assert!(ping_cache.has_deferred_contact_info(&remote_node));
-        }
+        assert_eq!(pings[0].0, remote_socket);
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 1);
 
-        // Simulate remote responding with a pong for the generated ping.
-        let (_addr, ping) = pings.pop().unwrap();
-        let pong = Pong::new(&ping, &remote_keypair);
-        cluster_info.handle_batch_pong_messages(
-            vec![(remote_socket, pong)],
-            now + Duration::from_millis(1),
+        let deferred = receive_pong(
+            &cluster_info,
+            &remote_keypair,
+            remote_socket,
+            &pings[0].1,
+            Instant::now(),
         );
+        assert_eq!(deferred, vec![value.clone()]);
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 0);
+        let crds = cluster_info.gossip.crds.read();
+        let stored = crds.get::<&CrdsValue>(&value.label()).unwrap();
+        assert_eq!(stored, &value);
+    }
 
-        // The deferred ContactInfo should now be inserted into CRDS.
-        {
-            let crds = cluster_info.gossip.crds.read();
-            let stored = crds.get::<&ContactInfo>(remote_keypair.pubkey());
-            assert!(stored.is_some());
-        }
-        {
-            let ping_cache = cluster_info.ping_cache.lock().unwrap();
-            assert!(!ping_cache.has_deferred_contact_info(&remote_node));
-        }
+    #[test]
+    fn test_deferred_contact_info_during_existing_handshake() {
+        let (this_node, cluster_info, remote_keypair, remote_socket) =
+            deferred_contact_info_test_setup();
+        let now = timestamp();
+        let older = new_remote_contact_info(&remote_keypair, remote_socket, now);
+        let newer = {
+            let CrdsData::ContactInfo(node) = older.data() else {
+                unreachable!()
+            };
+            let mut node = node.clone();
+            node.set_wallclock(now + 1);
+            CrdsValue::new(CrdsData::ContactInfo(node), &remote_keypair)
+        };
+
+        // A ping is already in flight when the ContactInfo arrives.
+        let ping = {
+            let mut ping_cache = cluster_info.ping_cache.lock().unwrap();
+            let node = (remote_keypair.pubkey(), remote_socket);
+            let (check, ping) =
+                ping_cache.check(&mut rand::rng(), &this_node, Instant::now(), node);
+            assert!(!check);
+            ping.unwrap()
+        };
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 0);
+
+        // No new ping is sent, but the ContactInfo is still deferred.
+        assert!(receive_unverified_value(&this_node, &cluster_info, &older).is_empty());
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 1);
+        // A newer ContactInfo arriving before the pong replaces the older one.
+        assert!(receive_unverified_value(&this_node, &cluster_info, &newer).is_empty());
+        // An older ContactInfo arriving afterwards does not replace the newer one.
+        assert!(receive_unverified_value(&this_node, &cluster_info, &older).is_empty());
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 1);
+
+        let deferred = receive_pong(
+            &cluster_info,
+            &remote_keypair,
+            remote_socket,
+            &ping,
+            Instant::now(),
+        );
+        assert_eq!(deferred, vec![newer.clone()]);
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 0);
+        let crds = cluster_info.gossip.crds.read();
+        assert_eq!(crds.get::<&CrdsValue>(&newer.label()).unwrap(), &newer);
+    }
+
+    #[test]
+    fn test_deferred_contact_info_newer_outset_wins() {
+        let (this_node, cluster_info, remote_keypair, remote_socket) =
+            deferred_contact_info_test_setup();
+        let now = timestamp();
+        // CRDS ordering of ContactInfos compares the outset (instance start
+        // time) before the wallclock.
+        let stale = new_remote_contact_info(&remote_keypair, remote_socket, now + 10);
+        // Ensure the restarted instance gets a larger outset.
+        std::thread::sleep(Duration::from_millis(2));
+        let restarted = new_remote_contact_info(&remote_keypair, remote_socket, now);
+
+        let pings = receive_unverified_value(&this_node, &cluster_info, &restarted);
+        assert_eq!(pings.len(), 1);
+        assert!(receive_unverified_value(&this_node, &cluster_info, &stale).is_empty());
+
+        let deferred = receive_pong(
+            &cluster_info,
+            &remote_keypair,
+            remote_socket,
+            &pings[0].1,
+            Instant::now(),
+        );
+        assert_eq!(deferred, vec![restarted]);
     }
 
     #[test]
     fn test_deferred_contact_info_expires_before_pong() {
-        let mut rng = rand::rng();
-        let this_node = Arc::new(Keypair::new());
-        let cluster_info = ClusterInfo::new(
-            ContactInfo::new_localhost(&this_node.pubkey(), timestamp()),
-            this_node.clone(),
-            SocketAddrSpace::Unspecified,
-        );
+        let (this_node, cluster_info, remote_keypair, remote_socket) =
+            deferred_contact_info_test_setup();
+        let now = timestamp();
+        let value = new_remote_contact_info(&remote_keypair, remote_socket, now);
 
-        // ContactInfo rejects IPv6; use a fixed IPv4 gossip address.
-        let remote_keypair = Keypair::new();
-        let remote_socket: SocketAddr = socketaddr!("127.0.0.1:12345");
-        let mut remote_ci = ContactInfo::new_localhost(&remote_keypair.pubkey(), timestamp());
-        remote_ci.set_gossip(remote_socket).unwrap();
-        let remote_crds_value = CrdsValue::new(CrdsData::ContactInfo(remote_ci), &remote_keypair);
-
-        // Receiving a new (unverified) ContactInfo should defer it and generate a ping.
-        let mut pings = Vec::<(SocketAddr, Ping)>::new();
-        assert!(!verify_gossip_addr(
-            &mut rng,
-            &this_node,
-            &remote_crds_value,
-            &SocketAddrSpace::Unspecified,
-            &cluster_info.ping_cache,
-            &mut pings,
-        ));
+        let pings = receive_unverified_value(&this_node, &cluster_info, &value);
         assert_eq!(pings.len(), 1);
-        let remote_node = (remote_keypair.pubkey(), remote_socket);
-        {
-            let ping_cache = cluster_info.ping_cache.lock().unwrap();
-            assert!(ping_cache.has_deferred_contact_info(&remote_node));
-        }
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 1);
 
-        // Simulate remote responding with a pong, but after the deferred-entry TTL.
-        // PingCache enforces a 10s TTL for deferred contact infos.
-        let (_addr, ping) = pings.pop().unwrap();
-        let pong = Pong::new(&ping, &remote_keypair);
-        let now = Instant::now() + Duration::from_secs(11);
-        cluster_info.handle_batch_pong_messages(vec![(remote_socket, pong)], now);
+        // The (late but valid) pong arrives after the deferral TTL: the node is
+        // verified, but the deferred ContactInfo is dropped.
+        let deferred = receive_pong(
+            &cluster_info,
+            &remote_keypair,
+            remote_socket,
+            &pings[0].1,
+            Instant::now() + Duration::from_secs(11),
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(num_deferred_contact_infos(&cluster_info), 0);
+        assert!(
+            cluster_info
+                .gossip
+                .crds
+                .read()
+                .get::<&CrdsValue>(&value.label())
+                .is_none()
+        );
+    }
 
-        // Deferred entry should have expired (dropped), so it should not be inserted into CRDS.
-        {
-            let crds = cluster_info.gossip.crds.read();
-            let stored = crds.get::<&ContactInfo>(remote_keypair.pubkey());
-            assert!(stored.is_none());
-        }
-        {
-            let ping_cache = cluster_info.ping_cache.lock().unwrap();
-            assert!(!ping_cache.has_deferred_contact_info(&remote_node));
-        }
+    #[test]
+    fn test_deferred_contact_info_stale_wallclock_rejected() {
+        let (this_node, cluster_info, remote_keypair, remote_socket) =
+            deferred_contact_info_test_setup();
+        // Wallclock older than the CRDS timeout for unstaked nodes.
+        let wallclock = timestamp() - 10 * CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS;
+        let value = new_remote_contact_info(&remote_keypair, remote_socket, wallclock);
+
+        let pings = receive_unverified_value(&this_node, &cluster_info, &value);
+        assert_eq!(pings.len(), 1);
+
+        // The value is handed back on pong, but rejected by the freshness checks
+        // of the regular admission path.
+        let deferred = receive_pong(
+            &cluster_info,
+            &remote_keypair,
+            remote_socket,
+            &pings[0].1,
+            Instant::now(),
+        );
+        assert_eq!(deferred, vec![value.clone()]);
+        assert!(
+            cluster_info
+                .gossip
+                .crds
+                .read()
+                .get::<&CrdsValue>(&value.label())
+                .is_none()
+        );
     }
 
     fn test_crds_values(pubkey: Pubkey) -> Vec<CrdsValue> {
