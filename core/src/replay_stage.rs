@@ -190,6 +190,15 @@ struct CompletedBankReplay {
     is_unified_scheduler_enabled: bool,
 }
 
+// What one replay pass over the active banks did.
+#[derive(Default)]
+struct ActiveBanksOutcome {
+    // Slots whose banks froze in this pass.
+    new_frozen_slots: Vec<Slot>,
+    // True when an UpdateParent marker cleared an abandoned bank for rebuilding.
+    cleared_abandoned_bank: bool,
+}
+
 struct ProcessActiveBanksContext {
     bank_forks: Arc<RwLock<BankForks>>,
     blockstore: Arc<Blockstore>,
@@ -576,7 +585,10 @@ impl ReplayStage {
                 generate_new_bank_forks_time.stop();
 
                 let mut replay_active_banks_time = Measure::start("replay_active_banks_time");
-                let new_frozen_slots = match Self::process_active_banks(
+                let ActiveBanksOutcome {
+                    new_frozen_slots,
+                    cleared_abandoned_bank,
+                } = match Self::process_active_banks(
                     cluster_info.my_shred_version(),
                     &process_active_banks_context,
                     &mut progress,
@@ -585,7 +597,7 @@ impl ReplayStage {
                     &mut replay_timing,
                     &footer_certs_sender,
                 ) {
-                    Ok(new_frozen_slots) => new_frozen_slots,
+                    Ok(outcome) => outcome,
                     Err(err) => {
                         error!("ReplayStage is stopping because: {err}");
                         break;
@@ -608,7 +620,7 @@ impl ReplayStage {
                     warn!("Identity changed from {my_old_pubkey} to {my_pubkey}");
                 }
 
-                if let Err(err) = process_soft_dead_slots(
+                let restarted_soft_dead_slot = match process_soft_dead_slots(
                     &my_pubkey,
                     &blockstore,
                     &bank_forks,
@@ -619,9 +631,12 @@ impl ReplayStage {
                     entry_notification_sender.as_ref(),
                     transaction_status_sender.as_ref(),
                 ) {
-                    error!("ReplayStage is stopping because: {err}");
-                    break;
-                }
+                    Ok(restarted) => restarted,
+                    Err(err) => {
+                        error!("ReplayStage is stopping because: {err}");
+                        break;
+                    }
+                };
                 Self::alpenglow_handle_newly_frozen_banks(
                     &new_frozen_slots,
                     &bank_forks,
@@ -658,9 +673,12 @@ impl ReplayStage {
                     process_switch_bank_events_time.as_us();
 
                 let mut wait_receive_time = Measure::start("wait_receive_time");
-                if !did_complete_bank {
-                    // only wait for the signal if we did not just process a bank; maybe there are more slots available
-
+                if !did_complete_bank && !cleared_abandoned_bank && !restarted_soft_dead_slot {
+                    // Only wait for a signal if this pass didn't freeze a bank (more slots may be
+                    // ready) or clear one for an UpdateParent rebuild. generate_new_bank_forks
+                    // rebuilds a cleared bank on the next pass, and the signal that led to the
+                    // clear is already spent, so waiting would hold the rebuild until the leader's
+                    // next shreds or the timer.
                     let timer = Duration::from_millis(100);
                     let bank_forks_command_receiver = bank_forks_controller_receiver.receiver();
                     let set_root_signal_receiver =
@@ -1428,11 +1446,12 @@ impl ReplayStage {
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
         replay_result_vec: &[ReplaySlotFromBlockstore],
         my_pubkey: &Pubkey,
-    ) -> Result<Vec<Slot>, ReplayStageError> {
+    ) -> Result<ActiveBanksOutcome, ReplayStageError> {
         let bank_forks = &process_active_banks_context.bank_forks;
 
         // TODO: See if processing of blockstore replay results and bank completion can be made thread safe.
         let mut new_frozen_slots = vec![];
+        let mut cleared_abandoned_bank = false;
         for replay_result in replay_result_vec {
             if replay_result.is_slot_dead {
                 continue;
@@ -1449,7 +1468,7 @@ impl ReplayStage {
                     Err(BlockstoreProcessorError::BlockComponentProcessor(
                         BlockComponentProcessorError::AbandonedBank(update_parent),
                     )) => {
-                        handle_abandoned_bank(
+                        cleared_abandoned_bank |= handle_abandoned_bank(
                             process_active_banks_context,
                             bank,
                             bank_slot,
@@ -1663,7 +1682,10 @@ impl ReplayStage {
             }
         }
 
-        Ok(new_frozen_slots)
+        Ok(ActiveBanksOutcome {
+            new_frozen_slots,
+            cleared_abandoned_bank,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1675,14 +1697,14 @@ impl ReplayStage {
         my_pubkey: &Pubkey,
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
-    ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
+    ) -> Result<ActiveBanksOutcome, ReplayStageError> {
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
             progress,
             async_verification_freelist,
         );
         if bank_replay_result_trackers.is_empty() {
-            return Ok(vec![]);
+            return Ok(ActiveBanksOutcome::default());
         }
 
         // Perform replay execution.

@@ -1663,7 +1663,10 @@ fn test_abandon_invalidates() {
         ))),
     };
 
-    ReplayStage::process_replay_results(
+    let ActiveBanksOutcome {
+        new_frozen_slots,
+        cleared_abandoned_bank,
+    } = ReplayStage::process_replay_results(
         &context,
         &mut progress,
         &mut Vec::new(),
@@ -1672,6 +1675,8 @@ fn test_abandon_invalidates() {
     )
     .unwrap();
 
+    assert!(new_frozen_slots.is_empty());
+    assert!(cleared_abandoned_bank);
     assert_eq!(
         purge_response_thread.join().unwrap(),
         (slot, TransactionHistoryPurgeSource::AbandonedBank)
@@ -1973,18 +1978,20 @@ fn test_soft_dead_restarts() {
     fork_progress.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
     progress.insert(slot, fork_progress);
     let (transaction_status_sender, purge_response_thread) = transaction_history_purge_responder();
-    process_soft_dead_slots(
-        &Pubkey::new_unique(),
-        &blockstore,
-        &bank_forks,
-        &None,
-        &None,
-        &mut progress,
-        &mut Vec::new(),
-        None,
-        Some(&transaction_status_sender),
-    )
-    .unwrap();
+    assert!(
+        process_soft_dead_slots(
+            &Pubkey::new_unique(),
+            &blockstore,
+            &bank_forks,
+            &None,
+            &None,
+            &mut progress,
+            &mut Vec::new(),
+            None,
+            Some(&transaction_status_sender),
+        )
+        .unwrap()
+    );
 
     assert_eq!(
         purge_response_thread.join().unwrap(),
@@ -2013,7 +2020,7 @@ fn test_full_soft_dead_hardens() {
     let mut fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
     fork_progress.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
     progress.insert(slot, fork_progress);
-    process_soft_dead_slots(
+    let restarted = process_soft_dead_slots(
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -2026,6 +2033,7 @@ fn test_full_soft_dead_hardens() {
     )
     .unwrap();
 
+    assert!(!restarted);
     assert!(blockstore.is_dead(slot));
     assert_eq!(
         progress.get(&slot).unwrap().dead_reason,
