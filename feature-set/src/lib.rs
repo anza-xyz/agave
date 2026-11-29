@@ -1236,9 +1236,10 @@ pub mod ed25519_precompile_verify_strict {
     solana_pubkey::declare_id!("ed9tNscbWLYBooxWA7FE2B5KHWs8A6sxfY8EzezEcoo");
 }
 
-// Placeholder key: replace with the real SIMD-0376 feature key before merging.
+// Placeholder off-curve key (no private key exists): replace with the real
+// SIMD-0376 feature key before merging.
 pub mod verify_signatures_simd0376 {
-    solana_pubkey::declare_id!("5QNgSrr2CtajX3ykBpaZzzUycvVRUZBYv8RbUf7pNbtx");
+    solana_pubkey::declare_id!("Simd376P1aceho1derFeature211111111111111111");
 }
 
 pub mod vote_only_retransmitter_signed_fec_sets {
