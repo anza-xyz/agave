@@ -2,20 +2,20 @@
 
 use {
     crate::{
-        bank::{Bank, SquashTiming, bank_hash_details},
+        bank::{Bank, BankId, SquashTiming, bank_hash_details},
         installed_scheduler_pool::{
             BankWithScheduler, InstalledSchedulerPoolArc, SchedulingContext,
         },
         snapshot_controller::SnapshotController,
     },
     agave_feature_set,
-    agave_votor_messages::migration::MigrationStatus,
+    agave_votor_messages::{consensus_message::BlockId, migration::MigrationStatus},
     arc_swap::ArcSwap,
     log::*,
-    solana_clock::{BankId, Slot},
+    solana_clock::Slot,
     solana_hash::Hash,
     solana_measure::measure::Measure,
-    solana_program_runtime::loaded_programs::{BlockRelation, ForkGraph},
+    solana_program_runtime::program_cache::fork_graph::{BlockRelation, ForkGraph},
     solana_unified_scheduler_logic::SchedulingMode,
     std::{
         collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
@@ -79,7 +79,6 @@ pub struct BankForks {
     root: Slot,
     working_slot: Slot,
     sharable_banks: SharableBanks,
-    highest_slot_at_startup: Slot,
     scheduler_pool: Option<InstalledSchedulerPoolArc>,
 
     /// The status tracker for the Alpenglow migration. Initialized via either
@@ -136,7 +135,6 @@ impl BankForks {
             },
             banks,
             descendants,
-            highest_slot_at_startup: 0,
             scheduler_pool: None,
             migration_status,
         }));
@@ -272,7 +270,7 @@ impl BankForks {
         self.get(slot).map(|bank| bank.hash())
     }
 
-    pub fn block_id(&self, slot: Slot) -> Option<Hash> {
+    pub fn block_id(&self, slot: Slot) -> Option<BlockId> {
         self.get(slot).and_then(|bank| bank.block_id())
     }
 
@@ -303,12 +301,8 @@ impl BankForks {
     pub fn insert_with_scheduling_mode(
         &mut self,
         mode: SchedulingMode,
-        mut bank: Bank,
+        bank: Bank,
     ) -> BankWithScheduler {
-        if self.root < self.highest_slot_at_startup {
-            bank.set_check_program_deployment_slot(true);
-        }
-
         let bank = Arc::new(bank);
         let bank = if let Some(scheduler_pool) = &self.scheduler_pool {
             Self::install_scheduler_into_bank(scheduler_pool, mode, bank)
@@ -348,11 +342,6 @@ impl BankForks {
             scheduler_pool.register_timeout_listener(bank_with_scheduler.create_timeout_listener());
         }
         bank_with_scheduler
-    }
-
-    pub fn insert_from_ledger(&mut self, bank: Bank) -> BankWithScheduler {
-        self.highest_slot_at_startup = std::cmp::max(self.highest_slot_at_startup, bank.slot());
-        self.insert(bank)
     }
 
     pub fn remove(&mut self, slot: Slot) -> Option<BankWithScheduler> {
@@ -449,7 +438,7 @@ impl BankForks {
 
         let root_bank = self.root_bank();
 
-        root_bank.remove_unrooted_slots(&slots_to_purge);
+        root_bank.mark_banks_removed(&slots_to_purge);
         drop(removed_banks);
 
         for (slot, _) in slots_to_purge {
@@ -551,9 +540,9 @@ impl BankForks {
         )
     }
 
-    pub fn prune_program_cache(&self, root: Slot) {
+    pub fn root_program_cache(&self, root: Slot) {
         if let Some(root_bank) = self.banks.get(&root) {
-            root_bank.prune_program_cache(self);
+            root_bank.root_program_cache(self);
         }
     }
 
@@ -786,6 +775,7 @@ mod tests {
             block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
             genesis_utils::{
                 GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
+                create_genesis_config_with_tower_leader,
             },
             installed_scheduler_pool::{
                 InstalledScheduler, ResultWithTimings, ScheduleResult, SchedulerId,
@@ -793,13 +783,13 @@ mod tests {
             },
         },
         agave_feature_set::FeatureSet,
+        agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         agave_votor_messages::{
             certificate::{CertSignature, GenesisCert},
             consensus_message::Block,
             migration::{GENESIS_CERTIFICATE_ACCOUNT, MIGRATION_SLOT_OFFSET},
             wire::{WireBlockCertMessage, WireCertSignature},
         },
-        assert_matches::assert_matches,
         crossbeam_channel::{Receiver, Sender, bounded},
         solana_account::{Account, AccountSharedData},
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
@@ -807,15 +797,15 @@ mod tests {
         solana_epoch_schedule::EpochSchedule,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
+        solana_pubkey::Pubkey,
         solana_rent::Rent,
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_sdk_ids::system_program,
         solana_signer::Signer,
-        solana_transaction::sanitized::SanitizedTransaction,
         solana_transaction_error::TransactionError,
         solana_unified_scheduler_logic::OrderedTaskId,
         solana_vote_program::vote_state::BlockTimestamp,
-        std::{fmt::Debug, thread, time::Duration},
+        std::{assert_matches, fmt::Debug, thread, time::Duration},
     };
 
     struct BlockingScheduler {
@@ -843,7 +833,7 @@ mod tests {
 
         fn schedule_execution(
             &self,
-            _transaction: RuntimeTransaction<SanitizedTransaction>,
+            _transaction: RuntimeTransaction<ResolvedTransactionView<bytes::Bytes>>,
             _task_id: OrderedTaskId,
         ) -> ScheduleResult {
             Ok(())
@@ -937,7 +927,7 @@ mod tests {
         let account_key = Keypair::new().pubkey();
         child_bank.store_account(
             &account_key,
-            &AccountSharedData::new(42, 0, &system_program::ID),
+            &AccountSharedData::empty(42, &system_program::ID),
         );
         assert!(child_bank.get_account(&account_key).is_some());
 
@@ -988,7 +978,8 @@ mod tests {
         finish_done_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        assert!(child_bank.get_account(&account_key).is_none());
+        // A removed bank's write cache stays until the bank drops
+        assert!(child_bank.get_account(&account_key).is_some());
     }
 
     fn make_root_bank_for_migration_status_test(
@@ -998,7 +989,7 @@ mod tests {
     ) -> Bank {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = create_genesis_config(10_000);
+        } = create_genesis_config_with_tower_leader(10_000, &Pubkey::new_unique(), 0);
         genesis_config.epoch_schedule = EpochSchedule::new(32);
 
         if let Some(genesis_cert) = genesis_cert {
@@ -1011,8 +1002,7 @@ mod tests {
             };
             let cert_data = wincode::serialize(&cert).unwrap();
             let lamports = Rent::default().minimum_balance(cert_data.len());
-            let mut cert_account = Account::new(lamports, cert_data.len(), &system_program::ID);
-            cert_account.data = cert_data;
+            let cert_account = Account::new_with_data(lamports, cert_data, &system_program::ID);
             genesis_config
                 .accounts
                 .insert(*GENESIS_CERTIFICATE_ACCOUNT, cert_account);
@@ -1046,10 +1036,7 @@ mod tests {
     fn test_initialize_migration_status() {
         let ff_activation_slot = 5;
         let genesis_cert = GenesisCert {
-            block: Block {
-                slot: 1,
-                block_id: Hash::default(),
-            },
+            block: Block::new_unique(1),
             signature: CertSignature {
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: vec![],
@@ -1109,7 +1096,7 @@ mod tests {
             genesis_config,
             mint_keypair,
             ..
-        } = create_genesis_config(10_000);
+        } = create_genesis_config_with_tower_leader(10_000, &Pubkey::new_unique(), 0);
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
         let root_bank = bank_forks.read().unwrap().root_bank();
 
@@ -1140,10 +1127,7 @@ mod tests {
         // Migration can still succeed
         let mut bank = Bank::new_from_parent(root_bank, SlotLeader::default(), 10);
         let genesis_cert = GenesisCert {
-            block: Block {
-                slot: 1,
-                block_id: Hash::new_unique(),
-            },
+            block: Block::new_unique(1),
             signature: CertSignature {
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: vec![],

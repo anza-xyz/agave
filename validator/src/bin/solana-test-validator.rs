@@ -15,7 +15,6 @@ use {
         input_validators::normalize_to_url_if_moniker,
     },
     solana_clock::Slot,
-    solana_core::consensus::tower_storage::FileTowerStorage,
     solana_epoch_schedule::EpochSchedule,
     solana_faucet::faucet::{Faucet, run_faucet},
     solana_inflation::Inflation,
@@ -45,7 +44,6 @@ use {
     },
 };
 
-#[cfg(not(any(target_env = "msvc", target_os = "freebsd")))]
 #[global_allocator]
 static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
@@ -127,7 +125,7 @@ fn main() {
         );
 
         let _ = fs::remove_file(&validator_log_symlink);
-        symlink::symlink_file(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
+        agave_fs::symlink(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
 
         Some(ledger_path.join(validator_log_with_timestamp))
     } else {
@@ -387,13 +385,11 @@ fn main() {
     });
 
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
-    if matches.is_present("alpenglow")
-        && features_to_deactivate
-            .iter()
-            .any(|feature| *feature == agave_feature_set::alpenglow::id())
-    {
-        println!("Error: --alpenglow requires the alpenglow feature to be active");
-        exit(1);
+    if matches.is_present("alpenglow") {
+        println!(
+            "Warning: --alpenglow is deprecated to be removed in a future release, \
+             solana-test-validator will always run alpenglow"
+        );
     }
 
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
@@ -406,7 +402,6 @@ fn main() {
             ("slots_per_epoch", "--slots-per-epoch"),
             ("inflation_fixed", "--inflation-fixed"),
             ("faucet_sol", "--faucet-sol"),
-            ("alpenglow", "--alpenglow"),
             ("deactivate_feature", "--deactivate-feature"),
         ] {
             if matches.is_present(name) {
@@ -440,7 +435,6 @@ fn main() {
         value_t!(matches, "transaction_account_lock_limit", usize).ok();
     genesis.enable_scheduler_bindings = matches.is_present("enable_scheduler_bindings");
 
-    let tower_storage = Arc::new(FileTowerStorage::new(ledger_path.clone()));
     let vote_history_storage = Arc::new(FileVoteHistoryStorage::new(ledger_path.clone()));
 
     let admin_service_post_init = genesis.admin_rpc_service_post_init.clone();
@@ -463,7 +457,6 @@ fn main() {
             authorized_voter_keypairs: genesis.authorized_voter_keypairs.clone(),
             staked_nodes_overrides: genesis.staked_nodes_overrides.clone(),
             post_init: admin_service_post_init,
-            tower_storage: tower_storage.clone(),
             vote_history_storage: vote_history_storage.clone(),
             rpc_to_plugin_manager_sender,
         },
@@ -498,10 +491,9 @@ fn main() {
 
     genesis
         .ledger_path(&ledger_path)
-        .tower_storage(tower_storage)
         .add_account(
             faucet_pubkey,
-            AccountSharedData::new(faucet_lamports, 0, &system_program::id()),
+            AccountSharedData::empty(faucet_lamports, &system_program::id()),
         )
         .pubsub_config(pub_sub_config)
         .rpc_port(rpc_port)
@@ -585,10 +577,6 @@ fn main() {
     {
         println!("Error: clone_feature_set failed: {e}");
         exit(1);
-    }
-
-    if matches.is_present("alpenglow") {
-        genesis.activate_alpenglow();
     }
 
     genesis.deactivate_features(&features_to_deactivate);

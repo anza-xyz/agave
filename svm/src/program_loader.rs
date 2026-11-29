@@ -1,29 +1,28 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
 #[cfg(feature = "metrics")]
-use solana_program_runtime::program_metrics::LoadProgramMetrics;
+use solana_program_runtime::program_cache::metrics::LoadProgramMetrics;
 use {
-    solana_account::{AccountSharedData, ReadableAccount},
+    solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Slot,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_loader_v4_interface::state::{LoaderV4State, LoaderV4Status},
-    solana_program_runtime::{
-        loaded_programs::{
-            ProgramCacheForTxBatch, ProgramCacheMatchCriteria, ProgramRuntimeEnvironment,
-            ProgramToLoad,
-        },
-        program_cache_entry::{ProgramCacheEntry, ProgramCacheEntryOwner, ProgramCacheEntryType},
+    solana_program_runtime::program_cache::{
+        entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment, global::ProgramToLoad,
+        owner::ProgramCacheEntryOwner, tx_batch::ProgramCacheForTxBatch,
     },
     solana_pubkey::Pubkey,
+    solana_sbpf::elf_parser::consts::ELFMAG,
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, loader_v4},
-    solana_svm_callback::TransactionProcessingCallback,
+    solana_svm_callback::AccountLoadCallback,
     solana_svm_timings::ExecuteTimings,
     solana_svm_type_overrides::sync::Arc,
-    solana_transaction_error::{TransactionError, TransactionResult},
     std::sync::atomic::Ordering,
 };
 
 #[derive(Debug)]
-pub(crate) enum ProgramAccountLoadResult {
+enum ProgramAccountLoadResult {
     InvalidAccountData(ProgramCacheEntryOwner),
     ProgramOfLoaderV1(AccountSharedData),
     ProgramOfLoaderV2(AccountSharedData),
@@ -31,13 +30,40 @@ pub(crate) enum ProgramAccountLoadResult {
     ProgramOfLoaderV4(AccountSharedData, Slot),
 }
 
-pub(crate) fn load_program_accounts<CB: TransactionProcessingCallback>(
+impl ProgramAccountLoadResult {
+    /// The global-cache key execution searches for, or `None` if the program is
+    /// closed, retracted, or otherwise not executable. A `None` program must
+    /// stay out of the search list (see `filter_executable_program_accounts`).
+    fn cache_key(&self) -> Option<(ProgramCacheEntryOwner, Slot)> {
+        match self {
+            Self::InvalidAccountData(_) => None,
+            // V1 & V2 programs are immutable and hold no deployment metadata.
+            // As long as there is *some* kind of ELF present, use slot 0.
+            Self::ProgramOfLoaderV1(account) => account
+                .data()
+                .starts_with(&ELFMAG)
+                .then_some((ProgramCacheEntryOwner::LoaderV1, 0)),
+            Self::ProgramOfLoaderV2(account) => account
+                .data()
+                .starts_with(&ELFMAG)
+                .then_some((ProgramCacheEntryOwner::LoaderV2, 0)),
+            Self::ProgramOfLoaderV3(_, _, slot) => Some((ProgramCacheEntryOwner::LoaderV3, *slot)),
+            Self::ProgramOfLoaderV4(_, slot) => Some((ProgramCacheEntryOwner::LoaderV4, *slot)),
+        }
+    }
+}
+
+fn load_program_accounts<CB: AccountLoadCallback>(
     callbacks: &CB,
     pubkey: &Pubkey,
-) -> Option<(ProgramAccountLoadResult, Slot)> {
-    let (program_account, last_modification_slot) = callbacks.get_account_shared_data(pubkey)?;
+) -> Option<ProgramAccountLoadResult> {
+    let program_account = callbacks.get_account_shared_data(pubkey)?;
 
     let load_result = if loader_v4::check_id(program_account.owner()) {
+        // V4 programs must have valid state and must not be retracted!
+        // Loader V4 state does not have a leading discriminator, and
+        // `LoaderV4Status::Retracted` holds variant 0, so a gifting attack
+        // can happen if we don't disallow `Retracted`.
         loader_v4_get_state(program_account.data())
             .ok()
             .and_then(|state| {
@@ -48,18 +74,20 @@ pub(crate) fn load_program_accounts<CB: TransactionProcessingCallback>(
                 ProgramCacheEntryOwner::LoaderV4,
             ))
     } else if bpf_loader_upgradeable::check_id(program_account.owner()) {
+        // V3 programs must have both a valid Program account as well as
+        // a valid ProgramData account.
         if let Ok(UpgradeableLoaderState::Program {
             programdata_address,
-        }) = bincode::deserialize(program_account.data())
+        }) = program_account.state()
         {
-            if let Some((programdata_account, _slot)) =
+            if let Some(programdata_account) =
                 callbacks.get_account_shared_data(&programdata_address)
             {
                 if bpf_loader_upgradeable::check_id(programdata_account.owner()) {
                     if let Ok(UpgradeableLoaderState::ProgramData {
                         slot,
                         upgrade_authority_address: _,
-                    }) = bincode::deserialize(programdata_account.data())
+                    }) = programdata_account.state()
                     {
                         ProgramAccountLoadResult::ProgramOfLoaderV3(
                             program_account,
@@ -88,7 +116,7 @@ pub(crate) fn load_program_accounts<CB: TransactionProcessingCallback>(
         return None;
     };
 
-    Some((load_result, last_modification_slot))
+    Some(load_result)
 }
 
 /// Loads the program with the given pubkey.
@@ -96,13 +124,13 @@ pub(crate) fn load_program_accounts<CB: TransactionProcessingCallback>(
 /// If the account doesn't exist it returns `None`. If the account does exist, it must be a program
 /// account (belong to one of the program loaders). Returns `Some(InvalidAccountData)` if the program
 /// account is `Closed`, contains invalid data or any of the programdata accounts are invalid.
-pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
+pub fn load_program_with_pubkey<CB: AccountLoadCallback>(
     callbacks: &CB,
     program_runtime_environment: &ProgramRuntimeEnvironment,
     pubkey: &Pubkey,
     current_slot: Slot,
     execute_timings: &mut ExecuteTimings,
-) -> Option<(Arc<ProgramCacheEntry>, Slot)> {
+) -> Option<Arc<ProgramCacheEntry>> {
     #[cfg(feature = "metrics")]
     let mut load_program_metrics = LoadProgramMetrics {
         program_id: pubkey.to_string(),
@@ -111,13 +139,13 @@ pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
     #[cfg(not(feature = "metrics"))]
     let _ = execute_timings;
 
-    let (load_result, last_modification_slot) = load_program_accounts(callbacks, pubkey)?;
+    let load_result = load_program_accounts(callbacks, pubkey)?;
     let loaded_program = match load_result {
-        ProgramAccountLoadResult::InvalidAccountData(owner) => Ok(
-            ProgramCacheEntry::new_tombstone(current_slot, owner, ProgramCacheEntryType::Closed),
-        ),
+        ProgramAccountLoadResult::InvalidAccountData(owner) => {
+            Ok(ProgramCacheEntry::new_closed_tombstone(current_slot, owner))
+        }
 
-        ProgramAccountLoadResult::ProgramOfLoaderV1(program_account) => ProgramCacheEntry::new(
+        ProgramAccountLoadResult::ProgramOfLoaderV1(program_account) => ProgramCacheEntry::load(
             program_account.owner(),
             ProgramRuntimeEnvironment::clone(program_runtime_environment),
             0,
@@ -127,7 +155,7 @@ pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
         )
         .map_err(|_| (0, ProgramCacheEntryOwner::LoaderV1)),
 
-        ProgramAccountLoadResult::ProgramOfLoaderV2(program_account) => ProgramCacheEntry::new(
+        ProgramAccountLoadResult::ProgramOfLoaderV2(program_account) => ProgramCacheEntry::load(
             program_account.owner(),
             ProgramRuntimeEnvironment::clone(program_runtime_environment),
             0,
@@ -146,7 +174,7 @@ pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
             .get(UpgradeableLoaderState::size_of_programdata_metadata()..)
             .ok_or(())
             .and_then(|programdata| {
-                ProgramCacheEntry::new(
+                ProgramCacheEntry::load(
                     program_account.owner(),
                     ProgramRuntimeEnvironment::clone(program_runtime_environment),
                     deployment_slot,
@@ -164,7 +192,7 @@ pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
                 .get(LoaderV4State::program_data_offset()..)
                 .ok_or(())
                 .and_then(|elf_bytes| {
-                    ProgramCacheEntry::new(
+                    ProgramCacheEntry::load(
                         &loader_v4::id(),
                         ProgramRuntimeEnvironment::clone(program_runtime_environment),
                         deployment_slot,
@@ -179,97 +207,50 @@ pub fn load_program_with_pubkey<CB: TransactionProcessingCallback>(
     }
     .unwrap_or_else(|(deployment_slot, owner)| {
         let env = ProgramRuntimeEnvironment::clone(program_runtime_environment);
-        ProgramCacheEntry::new_tombstone(
-            deployment_slot,
-            owner,
-            ProgramCacheEntryType::FailedVerification(env),
-        )
+        ProgramCacheEntry::new_failed_verification_tombstone(deployment_slot, owner, env)
     });
 
     #[cfg(feature = "metrics")]
     load_program_metrics.submit_datapoint(&mut execute_timings.details);
-    loaded_program.update_access_slot(current_slot);
-    Some((Arc::new(loaded_program), last_modification_slot))
+    Some(Arc::new(loaded_program))
 }
 
-/// Find the slot in which the program was most recently re-/deployed.
-/// Returns slot 0 for programs deployed with v1/v2 loaders, since programs deployed
-/// with those loaders do not retain deployment slot information.
-/// Returns an error if the program's account state can not be found or parsed.
-pub(crate) fn get_program_deployment_slot<CB: TransactionProcessingCallback>(
+/// Resolves a `pubkey` to a `ProgramToLoad` for global program cache lookup.
+fn resolve_executable_program<'a, CB: AccountLoadCallback>(
     callbacks: &CB,
-    program: &AccountSharedData,
-    loader: ProgramCacheEntryOwner,
-) -> TransactionResult<Slot> {
-    match loader {
-        ProgramCacheEntryOwner::LoaderV1 | ProgramCacheEntryOwner::LoaderV2 => Ok(0),
-        ProgramCacheEntryOwner::LoaderV3 => {
-            if let Ok(UpgradeableLoaderState::Program {
-                programdata_address,
-            }) = bincode::deserialize(program.data())
-            {
-                let (programdata, _slot) = callbacks
-                    .get_account_shared_data(&programdata_address)
-                    .ok_or(TransactionError::ProgramAccountNotFound)?;
-                if let Ok(UpgradeableLoaderState::ProgramData {
-                    slot,
-                    upgrade_authority_address: _,
-                }) = bincode::deserialize(programdata.data())
-                {
-                    return Ok(slot);
-                }
-            }
-            Err(TransactionError::ProgramAccountNotFound)
-        }
-        ProgramCacheEntryOwner::LoaderV4 => {
-            let state = loader_v4_get_state(program.data())
-                .map_err(|_| TransactionError::ProgramAccountNotFound)?;
-            Ok(state.slot)
-        }
-        ProgramCacheEntryOwner::NativeLoader => unreachable!(),
-    }
+    pubkey: &'a Pubkey,
+) -> Option<ProgramToLoad<'a>> {
+    let (loader, deployment_slot) = load_program_accounts(callbacks, pubkey)?.cache_key()?;
+    Some(ProgramToLoad {
+        program_id: pubkey,
+        loader,
+        deployment_slot,
+    })
 }
 
-/// Appends to a set of executable program accounts (all accounts owned by any loader)
-/// for transactions with a valid blockhash or nonce.
-pub fn filter_executable_program_accounts<'a, CB: TransactionProcessingCallback>(
+// Returns the set of programs to extract from the global program cache for a
+// given transaction's account keys.
+//
+// This list should only contain valid, active programs. Closed programs MUST
+// NOT be included in the search list.
+//
+// The global program cache searches for entries based on deployment slot, and
+// a closed program has no deployment slot. If a closed program ends up in the
+// search list, `replenish_program_cache` will miss during extraction, attempt
+// to reload, and insert a closed tombstone, BUT it will not remove the program
+// from the search list, resulting in reload loop.
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+pub(crate) fn filter_executable_program_accounts<'a, CB: AccountLoadCallback>(
     callbacks: &CB,
     program_cache_for_tx_batch: &ProgramCacheForTxBatch,
     keys: impl Iterator<Item = &'a Pubkey>,
-    check_program_deployment_slot: bool,
 ) -> Vec<ProgramToLoad<'a>> {
     let mut result = Vec::new();
     for account_key in keys {
         if let Some(cache_entry) = program_cache_for_tx_batch.find(account_key) {
             cache_entry.stats.uses.fetch_add(1, Ordering::Relaxed);
-        } else if let Some((account, last_modification_slot)) =
-            callbacks.get_account_shared_data(account_key)
-        {
-            let loader = if loader_v4::check_id(account.owner()) {
-                ProgramCacheEntryOwner::LoaderV4
-            } else if bpf_loader_upgradeable::check_id(account.owner()) {
-                ProgramCacheEntryOwner::LoaderV3
-            } else if bpf_loader::check_id(account.owner()) {
-                ProgramCacheEntryOwner::LoaderV2
-            } else if bpf_loader_deprecated::check_id(account.owner()) {
-                ProgramCacheEntryOwner::LoaderV1
-            } else {
-                continue;
-            };
-            let match_criteria = if check_program_deployment_slot {
-                get_program_deployment_slot(callbacks, &account, loader)
-                    .map_or(ProgramCacheMatchCriteria::Tombstone, |slot| {
-                        ProgramCacheMatchCriteria::DeployedOnOrAfterSlot(slot)
-                    })
-            } else {
-                ProgramCacheMatchCriteria::NoCriteria
-            };
-            result.push(ProgramToLoad {
-                program_id: account_key,
-                loader,
-                match_criteria,
-                last_modification_slot,
-            });
+        } else if let Some(program) = resolve_executable_program(callbacks, account_key) {
+            result.push(program);
         }
     }
     result
@@ -291,18 +272,81 @@ fn loader_v4_get_state(data: &[u8]) -> Result<&LoaderV4State, InstructionError> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod test_utils {
     use {
         super::*,
+        solana_account::WritableAccount,
+        std::{fs::File, io::Read},
+    };
+
+    pub fn load_test_program() -> Vec<u8> {
+        let mut dir = std::env::current_dir().unwrap();
+        dir.push("tests");
+        dir.push("example-programs");
+        dir.push("hello-solana");
+        dir.push("hello_solana_program.so");
+        let mut file = File::open(dir.clone()).expect("file not found");
+        let metadata = std::fs::metadata(dir).expect("Unable to read metadata");
+        let mut buffer = vec![0; metadata.len() as usize];
+        file.read_exact(&mut buffer).expect("Buffer overflow");
+        buffer
+    }
+
+    pub fn loader_v3_program_account(programdata_address: Pubkey) -> AccountSharedData {
+        AccountSharedData::new_data(
+            0,
+            &UpgradeableLoaderState::Program {
+                programdata_address,
+            },
+            &bpf_loader_upgradeable::id(),
+        )
+        .unwrap()
+    }
+
+    pub fn loader_v3_programdata_account(slot: Slot, elf: &[u8]) -> AccountSharedData {
+        let offset = UpgradeableLoaderState::size_of_programdata_metadata();
+        let mut account = AccountSharedData::new_data_with_space(
+            0,
+            &UpgradeableLoaderState::ProgramData {
+                slot,
+                upgrade_authority_address: None,
+            },
+            offset + elf.len(),
+            &bpf_loader_upgradeable::id(),
+        )
+        .unwrap();
+        account.data_as_mut_slice()[offset..].copy_from_slice(elf);
+        account
+    }
+
+    pub fn loader_v4_account(slot: Slot, status: LoaderV4Status, elf: &[u8]) -> AccountSharedData {
+        let mut data = vec![0u8; LoaderV4State::program_data_offset()];
+        data[0..8].copy_from_slice(&slot.to_le_bytes());
+        data[8..40].copy_from_slice(Pubkey::new_unique().as_ref());
+        data[40..48].copy_from_slice(&(status as u64).to_le_bytes());
+        data.extend_from_slice(elf);
+
+        let mut account = AccountSharedData::default();
+        account.set_owner(loader_v4::id());
+        account.set_data_from_slice(&data);
+        account
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::{test_utils::*, *},
         crate::transaction_processor::TransactionBatchProcessor,
         solana_account::WritableAccount,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::compiled_instruction::CompiledInstruction,
         solana_program_runtime::{
-            loaded_programs::{
-                BlockRelation, ForkGraph, ProgramRuntimeEnvironment,
-                get_mock_program_runtime_environment,
+            program_cache::{
+                entry::ProgramCacheEntryType,
+                env::{ProgramRuntimeEnvironment, get_mock_program_runtime_environment},
+                fork_graph::{BlockRelation, ForkGraph},
             },
             solana_sbpf::program::BuiltinProgram,
         },
@@ -310,13 +354,8 @@ mod tests {
         solana_svm_transaction::svm_message::SVMMessage,
         solana_svm_type_overrides::sync::atomic::AtomicU64,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
-        std::{
-            cell::RefCell,
-            collections::HashMap,
-            env,
-            fs::{self, File},
-            io::Read,
-        },
+        std::{cell::RefCell, collections::HashMap},
+        test_case::test_case,
     };
 
     struct TestForkGraph {}
@@ -329,134 +368,217 @@ mod tests {
 
     #[derive(Default, Clone)]
     pub(crate) struct MockBankCallback {
-        pub(crate) account_shared_data: RefCell<HashMap<Pubkey, (AccountSharedData, Slot)>>,
+        pub(crate) account_shared_data: RefCell<HashMap<Pubkey, AccountSharedData>>,
     }
 
-    impl TransactionProcessingCallback for MockBankCallback {
-        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+    impl AccountLoadCallback for MockBankCallback {
+        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
             self.account_shared_data.borrow().get(pubkey).cloned()
         }
     }
 
-    #[test]
-    fn test_load_program_accounts_account_not_found() {
-        let mock_bank = MockBankCallback::default();
-        let key = Pubkey::new_unique();
-
-        let result = load_program_accounts(&mock_bank, &key);
-        assert!(result.is_none());
-
-        let mut account_data = AccountSharedData::default();
-        account_data.set_owner(bpf_loader_upgradeable::id());
-        let state = UpgradeableLoaderState::Program {
-            programdata_address: Pubkey::new_unique(),
+    macro_rules! unwrap_as {
+        ($result:expr, $variant:ident($($field:ident),*) $(,)?) => {
+            let ($($field,)*) = match $result {
+                Some(ProgramAccountLoadResult::$variant($($field),*)) => {
+                    ($($field,)*)
+                }
+                other => panic!("Invalid result: {other:?}"),
+            };
         };
-        account_data.set_data(bincode::serialize(&state).unwrap());
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
-
-        let result = load_program_accounts(&mock_bank, &key);
-        assert!(matches!(
-            result,
-            Some((ProgramAccountLoadResult::InvalidAccountData(_), _))
-        ));
-
-        account_data.set_data(Vec::new());
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key, (account_data, 0));
-
-        let result = load_program_accounts(&mock_bank, &key);
-
-        assert!(matches!(
-            result,
-            Some((ProgramAccountLoadResult::InvalidAccountData(_), _))
-        ));
     }
 
     #[test]
-    fn test_load_program_accounts_loader_v1_or_v2() {
-        let key = Pubkey::new_unique();
+    fn test_load_program_accounts_unknown_owner() {
         let mock_bank = MockBankCallback::default();
+        let key = Pubkey::new_unique();
+        let mut account_data = AccountSharedData::default();
+        account_data.set_owner(Pubkey::new_unique());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account_data);
+        assert!(load_program_accounts(&mock_bank, &key).is_none());
+
+        // The native loader is not one of the four this checks for, so a
+        // builtin's account is unknown here in exactly the same way.
+        let mut account_data = AccountSharedData::default();
+        account_data.set_owner(native_loader::id());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account_data);
+        assert!(load_program_accounts(&mock_bank, &key).is_none());
+    }
+
+    #[test]
+    fn test_load_program_accounts_loader_v1() {
+        let mock_bank = MockBankCallback::default();
+        let key = Pubkey::new_unique();
+
+        // Fail: account not found
+        assert!(load_program_accounts(&mock_bank, &key).is_none());
+
+        let mut account_data = AccountSharedData::default();
+        account_data.set_owner(bpf_loader_deprecated::id());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account_data.clone());
+
+        let result = load_program_accounts(&mock_bank, &key);
+        unwrap_as!(result, ProgramOfLoaderV1(program));
+        assert_eq!(program, account_data);
+    }
+
+    #[test]
+    fn test_load_program_accounts_loader_v2() {
+        let mock_bank = MockBankCallback::default();
+        let key = Pubkey::new_unique();
+
+        // Fail: account not found
+        assert!(load_program_accounts(&mock_bank, &key).is_none());
+
         let mut account_data = AccountSharedData::default();
         account_data.set_owner(bpf_loader::id());
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
+            .insert(key, account_data.clone());
 
         let result = load_program_accounts(&mock_bank, &key);
-        match result {
-            Some((ProgramAccountLoadResult::ProgramOfLoaderV1(data), last_modification_slot))
-            | Some((ProgramAccountLoadResult::ProgramOfLoaderV2(data), last_modification_slot)) => {
-                assert_eq!(data, account_data);
-                assert_eq!(last_modification_slot, 0);
-            }
-            _ => panic!("Invalid result"),
-        }
+        unwrap_as!(result, ProgramOfLoaderV2(program));
+        assert_eq!(program, account_data);
     }
 
     #[test]
-    fn test_load_program_accounts_success() {
-        let key1 = Pubkey::new_unique();
-        let key2 = Pubkey::new_unique();
+    fn test_load_program_accounts_loader_v3() {
         let mock_bank = MockBankCallback::default();
+        let program_key = Pubkey::new_unique();
+        let programdata_key = Pubkey::new_unique();
 
-        let mut account_data = AccountSharedData::default();
-        account_data.set_owner(bpf_loader_upgradeable::id());
+        // Fail: program account not found
+        assert!(load_program_accounts(&mock_bank, &program_key).is_none());
 
-        let state = UpgradeableLoaderState::Program {
-            programdata_address: key2,
-        };
-        account_data.set_data(bincode::serialize(&state).unwrap());
+        // Fail: program account invalid state
+        // The load gives up before it ever looks the programdata account up.
+        let mut invalid_program_account = AccountSharedData::default();
+        invalid_program_account.set_owner(bpf_loader_upgradeable::id());
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key1, (account_data.clone(), 25));
+            .insert(program_key, invalid_program_account);
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV3);
 
-        let state = UpgradeableLoaderState::ProgramData {
-            slot: 25,
-            upgrade_authority_address: None,
-        };
-        let mut account_data2 = AccountSharedData::default();
-        account_data2.set_owner(bpf_loader_upgradeable::id());
-        account_data2.set_data(bincode::serialize(&state).unwrap());
+        let program_account = loader_v3_program_account(programdata_key);
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key2, (account_data2.clone(), 25));
+            .insert(program_key, program_account.clone());
 
-        let result = load_program_accounts(&mock_bank, &key1);
+        // Fail: programdata account missing
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV3);
 
-        match result {
-            Some((
-                ProgramAccountLoadResult::ProgramOfLoaderV3(data1, data2, deployment_slot),
-                last_modification_slot,
-            )) => {
-                assert_eq!(data1, account_data);
-                assert_eq!(data2, account_data2);
-                assert_eq!(deployment_slot, 25);
-                assert_eq!(last_modification_slot, 25);
-            }
+        // Fail: programdata wrong owner
+        let mut programdata_account = loader_v3_programdata_account(7, &[]);
+        programdata_account.set_owner(Pubkey::new_unique());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV3);
 
-            _ => panic!("Invalid result"),
-        }
+        // Fail: programdata invalid state
+        // Same here, fails the load but the last modified slot is returned.
+        let mut programdata_account = AccountSharedData::default();
+        programdata_account.set_owner(bpf_loader_upgradeable::id());
+        programdata_account.set_data_from_slice(&[0u8; 4]); // `Uninitialized`
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV3);
+
+        // Success
+        let programdata_account = loader_v3_programdata_account(7, &[]);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account.clone());
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(
+            result,
+            ProgramOfLoaderV3(program, programdata, deployment_slot),
+        );
+        assert_eq!(program, program_account);
+        assert_eq!(programdata, programdata_account);
+        assert_eq!(deployment_slot, 7);
     }
 
-    fn load_test_program() -> Vec<u8> {
-        let mut dir = env::current_dir().unwrap();
-        dir.push("tests");
-        dir.push("example-programs");
-        dir.push("hello-solana");
-        dir.push("hello_solana_program.so");
-        let mut file = File::open(dir.clone()).expect("file not found");
-        let metadata = fs::metadata(dir).expect("Unable to read metadata");
-        let mut buffer = vec![0; metadata.len() as usize];
-        file.read_exact(&mut buffer).expect("Buffer overflow");
-        buffer
+    #[test]
+    fn test_load_program_accounts_loader_v4() {
+        let mock_bank = MockBankCallback::default();
+        let key = Pubkey::new_unique();
+
+        // Fail: account not found
+        assert!(load_program_accounts(&mock_bank, &key).is_none());
+
+        // Fail: invalid state
+        let mut program_account = AccountSharedData::default();
+        program_account.set_owner(loader_v4::id());
+        program_account.set_data_from_slice(&[0u8; 4]); // `Uninitialized`
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, program_account);
+        let result = load_program_accounts(&mock_bank, &key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV4);
+
+        // Fail: "gifted" state
+        // Sized correctly, all-zeroes. Since `LoaderV4Status::Retracted` holds
+        // variant `0`, we catch this case.
+        let mut program_account = AccountSharedData::default();
+        program_account.set_owner(loader_v4::id());
+        program_account.set_data_from_slice(&[0u8; LoaderV4State::program_data_offset()]);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, program_account);
+        let result = load_program_accounts(&mock_bank, &key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV4);
+
+        // Fail: status is Retracted
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v4_account(9, LoaderV4Status::Retracted, &[]));
+        let result = load_program_accounts(&mock_bank, &key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV4);
+
+        // Success: any status but `Retracted`, and the state's slot is the
+        // deployment slot
+        for status in [LoaderV4Status::Deployed, LoaderV4Status::Finalized] {
+            let program_account = loader_v4_account(9, status, &[]);
+            mock_bank
+                .account_shared_data
+                .borrow_mut()
+                .insert(key, program_account.clone());
+            let result = load_program_accounts(&mock_bank, &key);
+            unwrap_as!(result, ProgramOfLoaderV4(program, deployment_slot));
+            assert_eq!(program, program_account);
+            assert_eq!(deployment_slot, 9);
+        }
     }
 
     #[test]
@@ -469,7 +591,7 @@ mod tests {
         let slot: Slot = 2;
         let environment = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
 
-        let result = ProgramCacheEntry::new(
+        let result = ProgramCacheEntry::load(
             &loader,
             ProgramRuntimeEnvironment::clone(&environment),
             slot,
@@ -499,32 +621,134 @@ mod tests {
 
     #[test]
     fn test_load_program_invalid_account_data() {
-        let key = Pubkey::new_unique();
+        let program_key = Pubkey::new_unique();
+        let programdata_key = Pubkey::new_unique();
         let mock_bank = MockBankCallback::default();
-        let mut account_data = AccountSharedData::default();
-        account_data.set_owner(bpf_loader_upgradeable::id());
         let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+
+        // Create a valid program account.
+        let program_account = loader_v3_program_account(programdata_key);
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
+            .insert(program_key, program_account.clone());
 
-        let result = load_program_with_pubkey(
+        // Create the programdata account as loader-owned, but with no state.
+        let mut programdata_account = AccountSharedData::default();
+        programdata_account.set_owner(bpf_loader_upgradeable::id());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+
+        // Just like we saw earlier in `test_load_program_accounts_loader_v3`,
+        // the load result should be `InvalidAccountData(owner)`.
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(result, InvalidAccountData(owner));
+        assert_eq!(owner, ProgramCacheEntryOwner::LoaderV3);
+
+        // This is key, because we should now get a `Closed` tombstone.
+        let entry = load_program_with_pubkey(
             &mock_bank,
             &batch_processor.program_runtime_environment_for_epoch(20),
-            &key,
-            0, // Slot 0
+            &program_key,
+            100, // Slot 100
             &mut ExecuteTimings::default(),
-        );
+        )
+        .unwrap();
 
-        let loaded_program = ProgramCacheEntry::new_tombstone(
-            0, // Slot 0
+        // Assert the result matches a `Closed` tombstone.
+        let closed_tombstone = ProgramCacheEntry::new_closed_tombstone(
+            100, // Slot 100
             ProgramCacheEntryOwner::LoaderV3,
-            ProgramCacheEntryType::FailedVerification(
-                batch_processor.program_runtime_environment_for_epoch(20),
-            ),
         );
-        assert_eq!(result.unwrap(), (Arc::new(loaded_program), 0));
+        assert_eq!(entry, Arc::new(closed_tombstone));
+
+        // Assert that it is NOT a `FailedVerification` tombstone.
+        let fv_tombstone = ProgramCacheEntry::new_failed_verification_tombstone(
+            100, // Slot 100
+            ProgramCacheEntryOwner::LoaderV3,
+            batch_processor.program_runtime_environment_for_epoch(20),
+        );
+        assert_ne!(entry, Arc::new(fv_tombstone));
+
+        // Assert that it is NOT a `DelayVisibility` tombstone.
+        let dv_tombstone = ProgramCacheEntry::new_delay_visibility_tombstone(
+            100, // Slot 100
+            ProgramCacheEntryOwner::LoaderV3,
+            Arc::default(),
+        );
+        assert_ne!(entry, Arc::new(dv_tombstone));
+    }
+
+    #[test]
+    fn test_load_program_invalid_elf_bytes() {
+        let program_key = Pubkey::new_unique();
+        let programdata_key = Pubkey::new_unique();
+        let mock_bank = MockBankCallback::default();
+        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+
+        // Create a valid program account.
+        let program_account = loader_v3_program_account(programdata_key);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(program_key, program_account.clone());
+
+        // Create a valid programdata account, but with invalid ELF bytes after
+        // the metadata.
+        let mut programdata_account = loader_v3_programdata_account(7, &[]);
+        let mut data = programdata_account.data().to_vec();
+        data.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+        data.extend_from_slice(&[0xff; 64]);
+        programdata_account.set_data_from_slice(&data);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+
+        // The accounts themselves are fine, so the load result carries the
+        // deployment slot the programdata account named.
+        let result = load_program_accounts(&mock_bank, &program_key);
+        unwrap_as!(
+            result,
+            ProgramOfLoaderV3(_program, _programdata, deployment_slot),
+        );
+        assert_eq!(deployment_slot, 7);
+
+        // This is key, because the ELF fails to verify, so we should now get a
+        // `FailedVerification` tombstone.
+        let entry = load_program_with_pubkey(
+            &mock_bank,
+            &batch_processor.program_runtime_environment_for_epoch(20),
+            &program_key,
+            100, // Slot 100
+            &mut ExecuteTimings::default(),
+        )
+        .unwrap();
+
+        // Assert the result matches a `FailedVerification` tombstone.
+        let fv_tombstone = ProgramCacheEntry::new_failed_verification_tombstone(
+            7, // Deployment slot, not the current slot
+            ProgramCacheEntryOwner::LoaderV3,
+            batch_processor.program_runtime_environment_for_epoch(20),
+        );
+        assert_eq!(entry, Arc::new(fv_tombstone));
+
+        // Assert that it is NOT a `Closed` tombstone.
+        let closed_tombstone = ProgramCacheEntry::new_closed_tombstone(
+            7, // Deployment slot, not the current slot
+            ProgramCacheEntryOwner::LoaderV3,
+        );
+        assert_ne!(entry, Arc::new(closed_tombstone));
+
+        // Assert that it is NOT a `DelayVisibility` tombstone.
+        let dv_tombstone = ProgramCacheEntry::new_delay_visibility_tombstone(
+            7, // Deployment slot, not the current slot
+            ProgramCacheEntryOwner::LoaderV3,
+            Arc::default(),
+        );
+        assert_ne!(entry, Arc::new(dv_tombstone));
     }
 
     #[test]
@@ -537,43 +761,43 @@ mod tests {
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
+            .insert(key, account_data.clone());
 
         // This should return an error
-        let result = load_program_with_pubkey(
+        let entry = load_program_with_pubkey(
             &mock_bank,
             &batch_processor.program_runtime_environment_for_epoch(20),
             &key,
             200,
             &mut ExecuteTimings::default(),
-        );
-        let loaded_program = ProgramCacheEntry::new_tombstone(
+        )
+        .unwrap();
+        let loaded_program = ProgramCacheEntry::new_failed_verification_tombstone(
             0,
             ProgramCacheEntryOwner::LoaderV2,
-            ProgramCacheEntryType::FailedVerification(
-                batch_processor.program_runtime_environment_for_epoch(20),
-            ),
+            batch_processor.program_runtime_environment_for_epoch(20),
         );
-        assert_eq!(result.unwrap(), (Arc::new(loaded_program), 0));
+        assert_eq!(entry, Arc::new(loaded_program));
 
         let buffer = load_test_program();
-        account_data.set_data(buffer);
+        account_data.set_data_from_slice(&buffer);
 
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
+            .insert(key, account_data.clone());
 
-        let result = load_program_with_pubkey(
+        let entry = load_program_with_pubkey(
             &mock_bank,
             &batch_processor.program_runtime_environment_for_epoch(20),
             &key,
             200,
             &mut ExecuteTimings::default(),
-        );
+        )
+        .unwrap();
 
         let program_runtime_environment = get_mock_program_runtime_environment();
-        let expected = ProgramCacheEntry::new(
+        let expected = ProgramCacheEntry::load(
             account_data.owner(),
             ProgramRuntimeEnvironment::clone(&program_runtime_environment),
             0,
@@ -582,7 +806,7 @@ mod tests {
             &mut LoadProgramMetrics::default(),
         );
 
-        assert_eq!(result.unwrap(), (Arc::new(expected.unwrap()), 0));
+        assert_eq!(entry, Arc::new(expected.unwrap()));
     }
 
     #[test]
@@ -592,48 +816,42 @@ mod tests {
         let mock_bank = MockBankCallback::default();
         let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
 
-        let mut account_data = AccountSharedData::default();
-        account_data.set_owner(bpf_loader_upgradeable::id());
-
         let state = UpgradeableLoaderState::Program {
             programdata_address: key2,
         };
-        account_data.set_data(bincode::serialize(&state).unwrap());
+        let mut account_data =
+            AccountSharedData::new_data(0, &state, &bpf_loader_upgradeable::id()).unwrap();
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key1, (account_data.clone(), 0));
+            .insert(key1, account_data.clone());
 
         let state = UpgradeableLoaderState::ProgramData {
             slot: 0,
             upgrade_authority_address: None,
         };
-        let mut account_data2 = AccountSharedData::default();
-        account_data2.set_data(bincode::serialize(&state).unwrap());
+        let account_data2 = AccountSharedData::new_data(0, &state, &Pubkey::default()).unwrap();
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key2, (account_data2.clone(), 0));
+            .insert(key2, account_data2.clone());
 
-        // This should return an error
-        let result = load_program_with_pubkey(
+        // The programdata account is not owned by the loader, so this is a
+        // `Closed` tombstone rather than a `FailedVerification` one.
+        let entry = load_program_with_pubkey(
             &mock_bank,
             &batch_processor.program_runtime_environment_for_epoch(0),
             &key1,
             0,
             &mut ExecuteTimings::default(),
-        );
-        let loaded_program = ProgramCacheEntry::new_tombstone(
-            0,
-            ProgramCacheEntryOwner::LoaderV3,
-            ProgramCacheEntryType::FailedVerification(
-                batch_processor.program_runtime_environment_for_epoch(0),
-            ),
-        );
-        assert_eq!(result.unwrap(), (Arc::new(loaded_program), 0));
+        )
+        .unwrap();
+        let loaded_program =
+            ProgramCacheEntry::new_closed_tombstone(0, ProgramCacheEntryOwner::LoaderV3);
+        assert_eq!(entry, Arc::new(loaded_program));
 
         let mut buffer = load_test_program();
-        let mut header = bincode::serialize(&state).unwrap();
+        let mut header = wincode::serialize(&state).unwrap();
         let mut complement = vec![
             0;
             std::cmp::max(
@@ -643,27 +861,28 @@ mod tests {
         ];
         header.append(&mut complement);
         header.append(&mut buffer);
-        account_data.set_data(header);
+        account_data.set_data_from_slice(&header);
 
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key2, (account_data.clone(), 0));
+            .insert(key2, account_data.clone());
 
-        let result = load_program_with_pubkey(
+        let entry = load_program_with_pubkey(
             &mock_bank,
             &batch_processor.program_runtime_environment_for_epoch(20),
             &key1,
             200,
             &mut ExecuteTimings::default(),
-        );
+        )
+        .unwrap();
 
-        let data = account_data.data();
+        let data = account_data.data().to_vec();
         account_data
-            .set_data(data[UpgradeableLoaderState::size_of_programdata_metadata()..].to_vec());
+            .set_data_from_slice(&data[UpgradeableLoaderState::size_of_programdata_metadata()..]);
 
         let program_runtime_environment = get_mock_program_runtime_environment();
-        let expected = ProgramCacheEntry::new(
+        let expected = ProgramCacheEntry::load(
             account_data.owner(),
             ProgramRuntimeEnvironment::clone(&program_runtime_environment),
             0,
@@ -671,7 +890,71 @@ mod tests {
             #[cfg(feature = "metrics")]
             &mut LoadProgramMetrics::default(),
         );
-        assert_eq!(result.unwrap(), (Arc::new(expected.unwrap()), 0));
+        assert_eq!(entry, Arc::new(expected.unwrap()));
+    }
+
+    #[test]
+    fn test_load_program_program_loader_v4() {
+        let key = Pubkey::new_unique();
+        let mock_bank = MockBankCallback::default();
+        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let environment = batch_processor.program_runtime_environment_for_epoch(20);
+
+        // Retracted, closed tombstone.
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v4_account(9, LoaderV4Status::Retracted, &[]));
+        let entry = load_program_with_pubkey(
+            &mock_bank,
+            &environment,
+            &key,
+            200,
+            &mut ExecuteTimings::default(),
+        )
+        .unwrap();
+        assert!(matches!(entry.program, ProgramCacheEntryType::Closed));
+        assert_eq!(entry.deployment_slot, 200);
+
+        // No ELF, fail verification.
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v4_account(9, LoaderV4Status::Deployed, &[]));
+        let entry = load_program_with_pubkey(
+            &mock_bank,
+            &environment,
+            &key,
+            200,
+            &mut ExecuteTimings::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            entry.program,
+            ProgramCacheEntryType::FailedVerification(_)
+        ));
+        assert_eq!(entry.deployment_slot, 9);
+
+        // Valid ELF, success.
+        let mut account = loader_v4_account(9, LoaderV4Status::Deployed, &[]);
+        let mut data = account.data().to_vec();
+        data.extend_from_slice(&load_test_program());
+        account.set_data_from_slice(&data);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account);
+        let entry = load_program_with_pubkey(
+            &mock_bank,
+            &environment,
+            &key,
+            200,
+            &mut ExecuteTimings::default(),
+        )
+        .unwrap();
+        assert!(matches!(entry.program, ProgramCacheEntryType::Loaded(_)));
+        assert_eq!(entry.deployment_slot, 9);
+        assert_eq!(entry.account_owner, ProgramCacheEntryOwner::LoaderV4);
     }
 
     #[test]
@@ -693,10 +976,10 @@ mod tests {
         mock_bank
             .account_shared_data
             .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
+            .insert(key, account_data.clone());
 
         for is_upcoming_env in [false, true] {
-            let (result, _last_modification_slot) = load_program_with_pubkey(
+            let result = load_program_with_pubkey(
                 &mock_bank,
                 &batch_processor.program_runtime_environment_for_epoch(is_upcoming_env as u64),
                 &key,
@@ -715,81 +998,173 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_program_modification_slot_account_not_found() {
-        let mock_bank = MockBankCallback::default();
-        let key = Pubkey::new_unique();
+    const PROGRAMDATA_KEY: Pubkey = Pubkey::new_from_array([7; 32]);
 
-        let mut account_data = AccountSharedData::new(100, 100, &bpf_loader_upgradeable::id());
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
-
-        let result = get_program_deployment_slot(
-            &mock_bank,
-            &mock_bank.get_account_shared_data(&key).unwrap().0,
-            ProgramCacheEntryOwner::LoaderV3,
-        );
-        assert_eq!(result.err(), Some(TransactionError::ProgramAccountNotFound));
-
-        let state = UpgradeableLoaderState::Program {
-            programdata_address: Pubkey::new_unique(),
-        };
-        account_data.set_data(bincode::serialize(&state).unwrap());
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key, (account_data.clone(), 0));
-
-        let result = get_program_deployment_slot(
-            &mock_bank,
-            &mock_bank.get_account_shared_data(&key).unwrap().0,
-            ProgramCacheEntryOwner::LoaderV3,
-        );
-        assert_eq!(result.err(), Some(TransactionError::ProgramAccountNotFound));
+    fn empty(owner: &Pubkey) -> AccountSharedData {
+        AccountSharedData::empty(1, owner)
     }
 
-    #[test]
-    fn test_program_deployment_slot_success() {
+    fn account_with_data(owner: &Pubkey, data: Vec<u8>) -> AccountSharedData {
+        AccountSharedData::new_with_data(1, data, owner)
+    }
+
+    fn with_owner(mut account: AccountSharedData, owner: &Pubkey) -> AccountSharedData {
+        account.set_owner(*owner);
+        account
+    }
+
+    #[test_case(
+        Some(account_with_data(&bpf_loader_deprecated::id(), ELFMAG.to_vec())),
+        None,
+        Some((ProgramCacheEntryOwner::LoaderV1, 0));
+        "v1 with elf"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader_deprecated::id(), vec![0u8; 4])),
+        None,
+        None;
+        "v1 without elf"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader_deprecated::id(), (1..=5).collect())),
+        None,
+        None;
+        "v1 with invalid data"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader::id(), ELFMAG.to_vec())),
+        None,
+        Some((ProgramCacheEntryOwner::LoaderV2, 0));
+        "v2 with elf"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader::id(), vec![0u8; 4])),
+        None,
+        None;
+        "v2 without elf"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader::id(), (1..=5).collect())),
+        None,
+        None;
+        "v2 with invalid data"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(loader_v3_programdata_account(7, &[])),
+        Some((ProgramCacheEntryOwner::LoaderV3, 7));
+        "v3 valid"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(account_with_data(&bpf_loader_upgradeable::id(), vec![0u8; 4])), // `Uninitialized`
+        None;
+        "v3 closed"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(account_with_data(&bpf_loader_upgradeable::id(), (1..=4).collect())),
+        None;
+        "v3 invalid data"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(empty(&bpf_loader_upgradeable::id())),
+        None;
+        "v3 programdata empty"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        None,
+        None;
+        "v3 programdata missing"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(with_owner(loader_v3_programdata_account(7, &[]), &Pubkey::new_unique())),
+        None;
+        "v3 programdata wrong owner"
+    )]
+    #[test_case(
+        Some(loader_v3_program_account(PROGRAMDATA_KEY)),
+        Some(
+            AccountSharedData::new_data(
+                1,
+                &UpgradeableLoaderState::Buffer { authority_address: None },
+                &bpf_loader_upgradeable::id(),
+            )
+            .unwrap()
+        ),
+        None;
+        "v3 programdata wrong state"
+    )]
+    #[test_case(
+        Some(account_with_data(&bpf_loader_upgradeable::id(), vec![0u8; 4])), // `Uninitialized`
+        Some(loader_v3_programdata_account(7, &[])),
+        None;
+        "v3 program wrong state"
+    )]
+    #[test_case(
+        Some(loader_v4_account(9, LoaderV4Status::Deployed, &[])),
+        None,
+        Some((ProgramCacheEntryOwner::LoaderV4, 9));
+        "v4 deployed"
+    )]
+    #[test_case(
+        Some(loader_v4_account(9, LoaderV4Status::Finalized, &[])),
+        None,
+        Some((ProgramCacheEntryOwner::LoaderV4, 9));
+        "v4 finalized"
+    )]
+    #[test_case(
+        Some(loader_v4_account(9, LoaderV4Status::Retracted, &[])),
+        None,
+        None;
+        "v4 retracted"
+    )]
+    #[test_case(
+        Some(account_with_data(&loader_v4::id(), vec![0u8; LoaderV4State::program_data_offset()])),
+        None,
+        None;
+        "v4 zeroed data"
+    )]
+    #[test_case(
+        Some(account_with_data(&loader_v4::id(), vec![0u8; 4])),
+        None,
+        None;
+        "v4 data too small"
+    )]
+    #[test_case(
+        Some(account_with_data(&native_loader::id(), ELFMAG.to_vec())),
+        None,
+        None;
+        "native loader"
+    )]
+    #[test_case(
+        Some(account_with_data(&Pubkey::new_unique(), ELFMAG.to_vec())),
+        None,
+        None;
+        "unknown owner"
+    )]
+    #[test_case(None, None, None; "not found")]
+    fn test_resolve_executable_program(
+        program: Option<AccountSharedData>,
+        programdata: Option<AccountSharedData>,
+        expected: Option<(ProgramCacheEntryOwner, Slot)>,
+    ) {
         let mock_bank = MockBankCallback::default();
+        let program_key = Pubkey::new_unique();
+        {
+            let mut accounts = mock_bank.account_shared_data.borrow_mut();
+            accounts.extend(program.map(|account| (program_key, account)));
+            accounts.extend(programdata.map(|account| (PROGRAMDATA_KEY, account)));
+        }
 
-        let key1 = Pubkey::new_unique();
-        let key2 = Pubkey::new_unique();
-
-        let account_data = AccountSharedData::new_data(
-            100,
-            &UpgradeableLoaderState::Program {
-                programdata_address: key2,
-            },
-            &bpf_loader_upgradeable::id(),
-        )
-        .unwrap();
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key1, (account_data, 0));
-
-        let account_data = AccountSharedData::new_data(
-            100,
-            &UpgradeableLoaderState::ProgramData {
-                slot: 77,
-                upgrade_authority_address: None,
-            },
-            &bpf_loader_upgradeable::id(),
-        )
-        .unwrap();
-        mock_bank
-            .account_shared_data
-            .borrow_mut()
-            .insert(key2, (account_data.clone(), 0));
-
-        let result = get_program_deployment_slot(
-            &mock_bank,
-            &mock_bank.get_account_shared_data(&key1).unwrap().0,
-            ProgramCacheEntryOwner::LoaderV3,
-        );
-        assert_eq!(result.unwrap(), 77);
+        let resolved = resolve_executable_program(&mock_bank, &program_key).map(|program| {
+            assert_eq!(program.program_id, &program_key);
+            (program.loader, program.deployment_slot)
+        });
+        assert_eq!(resolved, expected);
     }
 
     #[test]
@@ -829,17 +1204,37 @@ mod tests {
             );
             mock_bank.account_shared_data.borrow_mut().insert(
                 loader_ids[i],
-                (AccountSharedData::new(1, 1, &program_ids[3]), 0),
+                AccountSharedData::new_with_data(1, vec![0; 1], &program_ids[3]),
             );
-            mock_bank.account_shared_data.borrow_mut().insert(
-                program_ids[i],
-                (AccountSharedData::new(1, 1, &loader_ids[i]), 0),
-            );
+            let program = AccountSharedData::new_with_data(1, ELFMAG.to_vec(), &loader_ids[i]);
+            mock_bank
+                .account_shared_data
+                .borrow_mut()
+                .insert(program_ids[i], program);
             mock_bank.account_shared_data.borrow_mut().insert(
                 account_ids[i],
-                (AccountSharedData::new(1, 1, &program_ids[i]), 0),
+                AccountSharedData::new_with_data(1, vec![0; 1], &program_ids[i]),
             );
         }
+
+        let programdata_address = Pubkey::new_unique();
+        let state = UpgradeableLoaderState::Program {
+            programdata_address,
+        };
+        let program = AccountSharedData::new_data(1, &state, &loader_ids[2]).unwrap();
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(program_ids[2], program);
+        let state = UpgradeableLoaderState::ProgramData {
+            slot: 0,
+            upgrade_authority_address: None,
+        };
+        let programdata = AccountSharedData::new_data(1, &state, &loader_ids[2]).unwrap();
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_address, programdata);
 
         let tx = Transaction::new_with_compiled_instructions(
             &[&feepayer],
@@ -863,7 +1258,6 @@ mod tests {
             &mock_bank,
             &loaded_programs_for_tx_batch,
             sanitized_tx.account_keys().iter(),
-            false,
         );
         assert_eq!(
             missing_programs,
@@ -871,40 +1265,243 @@ mod tests {
                 ProgramToLoad {
                     program_id: &program_ids[1],
                     loader: ProgramCacheEntryOwner::LoaderV2,
-                    match_criteria: ProgramCacheMatchCriteria::NoCriteria,
-                    last_modification_slot: 0,
+                    deployment_slot: 0,
                 },
                 ProgramToLoad {
                     program_id: &program_ids[2],
                     loader: ProgramCacheEntryOwner::LoaderV3,
-                    match_criteria: ProgramCacheMatchCriteria::NoCriteria,
-                    last_modification_slot: 0,
+                    deployment_slot: 0,
                 },
             ]
         );
+    }
 
-        let missing_programs = filter_executable_program_accounts(
-            &mock_bank,
-            &loaded_programs_for_tx_batch,
-            sanitized_tx.account_keys().iter(),
-            true,
-        );
-        assert_eq!(
-            missing_programs,
-            &[
-                ProgramToLoad {
-                    program_id: &program_ids[1],
-                    loader: ProgramCacheEntryOwner::LoaderV2,
-                    match_criteria: ProgramCacheMatchCriteria::DeployedOnOrAfterSlot(0),
-                    last_modification_slot: 0,
-                },
-                ProgramToLoad {
-                    program_id: &program_ids[2],
-                    loader: ProgramCacheEntryOwner::LoaderV3,
-                    match_criteria: ProgramCacheMatchCriteria::Tombstone,
-                    last_modification_slot: 0,
-                },
-            ]
-        );
+    #[test]
+    fn test_filter_executable_program_accounts_cache_hit() {
+        let mock_bank = MockBankCallback::default();
+        let mut batch = ProgramCacheForTxBatch::new(10);
+        let key = Pubkey::new_unique();
+
+        let mut account = AccountSharedData::default();
+        account.set_owner(bpf_loader::id());
+        account.set_data_from_slice(&[1u8; 4]);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account);
+
+        let entry = Arc::new(ProgramCacheEntry::new_closed_tombstone(
+            0,
+            ProgramCacheEntryOwner::LoaderV2,
+        ));
+        batch.replenish(key, Arc::clone(&entry));
+
+        // Already in the batch, so it is counted as used and not asked for
+        // again. The account is never looked at.
+        let keys = [key];
+        let result = filter_executable_program_accounts(&mock_bank, &batch, keys.iter());
+        assert!(result.is_empty());
+        assert_eq!(entry.stats.uses.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_filter_executable_program_accounts_account_not_found() {
+        let mock_bank = MockBankCallback::default();
+        let batch = ProgramCacheForTxBatch::new(10);
+
+        // The account does not exist, so there is no program to queue.
+        let keys = [Pubkey::new_unique()];
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+    }
+
+    #[test]
+    fn test_filter_executable_program_accounts_invalid_owner() {
+        let mock_bank = MockBankCallback::default();
+        let batch = ProgramCacheForTxBatch::new(10);
+
+        // The account exists, but is not owned by any loader, so there is no
+        // program to queue.
+        let key = Pubkey::new_unique();
+        let mut account = AccountSharedData::default();
+        account.set_owner(Pubkey::new_unique());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, account);
+
+        let keys = [key];
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+    }
+
+    #[test]
+    fn test_filter_executable_program_accounts_loader_v1_v2() {
+        let mock_bank = MockBankCallback::default();
+        let batch = ProgramCacheForTxBatch::new(10);
+        let key = Pubkey::new_unique();
+        let keys = [key];
+
+        for (owner, loader) in [
+            (
+                bpf_loader_deprecated::id(),
+                ProgramCacheEntryOwner::LoaderV1,
+            ),
+            (bpf_loader::id(), ProgramCacheEntryOwner::LoaderV2),
+        ] {
+            // Empty data returns `ProgramAccountNotFound` for deployment slot,
+            // so nothing is queued.
+            let mut empty = AccountSharedData::default();
+            empty.set_owner(owner);
+            mock_bank
+                .account_shared_data
+                .borrow_mut()
+                .insert(key, empty);
+            assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+            // Same goes for non-empty but zero filled data.
+            let mut account = AccountSharedData::default();
+            account.set_owner(owner);
+            account.set_data_from_slice(&[0u8; 4]); // `Uninitialized`
+            mock_bank
+                .account_shared_data
+                .borrow_mut()
+                .insert(key, account.clone());
+            assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+            // Account must start with ELFMAG to be considered a program.
+            account.set_data_from_slice(&ELFMAG);
+            mock_bank
+                .account_shared_data
+                .borrow_mut()
+                .insert(key, account);
+            let result = filter_executable_program_accounts(&mock_bank, &batch, keys.iter());
+            assert_eq!(result.len(), 1);
+            let program_to_load = result.first().unwrap();
+            assert_eq!(program_to_load.loader, loader);
+            assert_eq!(program_to_load.deployment_slot, 0);
+        }
+    }
+
+    #[test]
+    fn test_filter_executable_program_accounts_loader_v3() {
+        let mock_bank = MockBankCallback::default();
+        let batch = ProgramCacheForTxBatch::new(10);
+        let key = Pubkey::new_unique();
+        let programdata_key = Pubkey::new_unique();
+        let keys = [key];
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v3_program_account(programdata_key));
+
+        // Case: programdata account does not exist.
+        // Can't read deployment slot, nothing is queued.
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Case: programdata account exists, but wrong owner.
+        // Can't read deployment slot, nothing is queued.
+        let mut programdata_account = loader_v3_programdata_account(7, &[]);
+        programdata_account.set_owner(Pubkey::new_unique());
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Case: programdata account exists, but wrong state.
+        // Can't read deployment slot, nothing is queued.
+        let mut programdata_account = AccountSharedData::default();
+        programdata_account.set_owner(bpf_loader_upgradeable::id());
+        programdata_account.set_data_from_slice(&[0u8; 4]); // `Uninitialized`
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, programdata_account);
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Successfully queued.
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(programdata_key, loader_v3_programdata_account(7, &[]));
+        let result = filter_executable_program_accounts(&mock_bank, &batch, keys.iter());
+        assert_eq!(result.len(), 1);
+        let program_to_load = result.first().unwrap();
+        assert_eq!(program_to_load.loader, ProgramCacheEntryOwner::LoaderV3);
+        assert_eq!(program_to_load.deployment_slot, 7);
+    }
+
+    #[test]
+    fn test_filter_executable_program_accounts_loader_v4() {
+        let mock_bank = MockBankCallback::default();
+        let batch = ProgramCacheForTxBatch::new(10);
+        let key = Pubkey::new_unique();
+        let keys = [key];
+
+        // Case: program account exists, but wrong state.
+        // Can't read deployment slot, nothing is queued.
+        let mut too_small = AccountSharedData::default();
+        too_small.set_owner(loader_v4::id());
+        too_small.set_data_from_slice(&[0u8; 4]);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, too_small);
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Case: program account is sized correctly, but all-zeroes. Since
+        // `LoaderV4Status::Retracted` holds variant `0`, this is a retracted
+        // program, and nothing should be queued.
+        let mut gifted = AccountSharedData::default();
+        gifted.set_owner(loader_v4::id());
+        gifted.set_data_from_slice(&[0u8; LoaderV4State::program_data_offset()]);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, gifted);
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Case: program account holds valid state, but is `Retracted`.
+        // `load_program_accounts` calls this invalid, so nothing should be
+        // queued here either.
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v4_account(9, LoaderV4Status::Retracted, &[]));
+        assert!(filter_executable_program_accounts(&mock_bank, &batch, keys.iter()).is_empty());
+
+        // Successfully queued.
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, loader_v4_account(9, LoaderV4Status::Deployed, &[]));
+        let result = filter_executable_program_accounts(&mock_bank, &batch, keys.iter());
+        assert_eq!(result.len(), 1);
+        let program_to_load = result.first().unwrap();
+        assert_eq!(program_to_load.loader, ProgramCacheEntryOwner::LoaderV4);
+        assert_eq!(program_to_load.deployment_slot, 9);
+    }
+
+    #[test]
+    fn test_loader_v4_get_state() {
+        // Anything shorter than the state itself is rejected.
+        for len in [0, LoaderV4State::program_data_offset().saturating_sub(1)] {
+            assert!(matches!(
+                loader_v4_get_state(&vec![0u8; len]),
+                Err(InstructionError::AccountDataTooSmall)
+            ));
+        }
+
+        // Exactly the state, and the state with program data after it, both
+        // read back the fields which were written.
+        for extra_bytes in [0, 8] {
+            let mut account = loader_v4_account(42, LoaderV4Status::Deployed, &[]);
+            let mut data = account.data().to_vec();
+            data.resize(data.len().saturating_add(extra_bytes), 0);
+            account.set_data_from_slice(&data);
+
+            let state = loader_v4_get_state(account.data()).unwrap();
+            assert_eq!(state.slot, 42);
+            assert!(matches!(state.status, LoaderV4Status::Deployed));
+        }
     }
 }

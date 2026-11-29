@@ -2,26 +2,27 @@
 //! packets to a node that is or will be leader soon.
 
 use {
-    crate::next_leader::next_leaders,
     agave_banking_stage_ingress_types::BankingPacketBatch,
     agave_transaction_view::transaction_view::SanitizedTransactionView,
-    async_trait::async_trait,
     crossbeam_channel::{Receiver, RecvTimeoutError},
     packet_container::PacketContainer,
+    smallvec::SmallVec,
+    solana_clock::FORWARD_TRANSACTIONS_TO_LEADER_AT_SLOT_OFFSET,
     solana_cost_model::cost_model::CostModel,
     solana_fee_structure::FeeDetails,
-    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol, node::NodeMultihoming},
+    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_keypair::Keypair,
-    solana_net_utils::{multihomed_sockets::BindIpAddrs, token_bucket::TokenBucket},
-    solana_packet as packet,
+    solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
+    solana_net_utils::token_bucket::TokenBucket,
+    solana_perf::packet,
     solana_poh::poh_recorder::PohRecorder,
+    solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, CollectorFeeDetails},
         bank_forks::SharableBanks,
     },
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, sanitize_config::sanitize_config,
-        transaction_meta::TransactionMeta,
+        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
     },
     solana_streamer::sendmmsg::{SendPktsError, batch_send},
     solana_tls_utils::NotifyKeyUpdate,
@@ -53,10 +54,9 @@ mod packet_container;
 /// [`ForwardingClientConfig`] is the config for `tpu-client-next` instance.
 pub struct ForwardingClientConfig<'a> {
     pub stake_identity: &'a Keypair,
-    pub tpu_client_sockets: Box<[UdpSocket]>,
+    pub tpu_client_socket: UdpSocket,
     pub runtime_handle: RuntimeHandle,
     pub cancel: CancellationToken,
-    pub node_multihoming: Arc<NodeMultihoming>,
 }
 
 /// Maximum forwarding rate in bytes per second.
@@ -102,22 +102,40 @@ impl ForwardAddressGetter {
         }
     }
 
-    /// Returns a list of forwarding addresses for non-vote transactions.
-    fn get_non_vote_forwarding_addresses(
-        &self,
-        max_count: u64,
-        protocol: Protocol,
-    ) -> Vec<SocketAddr> {
-        next_leaders(&self.cluster_info, &self.poh_recorder, max_count, |node| {
-            node.tpu_forwards(protocol)
-        })
+    /// Appends forwarding addresses for non-vote transactions to `leaders`.
+    fn non_vote_forwarding_addresses(&self, max_count: u64, leaders: &mut Vec<SocketAddr>) {
+        let mut leader_pubkeys = Vec::with_capacity(max_count as usize);
+        let recorder = self.poh_recorder.read().unwrap();
+        leader_pubkeys.extend((0..max_count).filter_map(|i| {
+            recorder.leader_after_n_slots(
+                FORWARD_TRANSACTIONS_TO_LEADER_AT_SLOT_OFFSET
+                    + i * NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
+            )
+        }));
+        drop(recorder);
+
+        leaders.extend(leader_pubkeys.iter().filter_map(|leader_pubkey| {
+            self.cluster_info
+                .lookup_contact_info(leader_pubkey, |node| node.tpu_forwards(Protocol::QUIC))?
+                .filter(|addr| self.cluster_info.socket_addr_space().check(addr))
+        }));
     }
 
-    /// Returns the TPU vote forwarding address of the next leader, if
-    /// available.
-    fn get_vote_forwarding_addresses(&self, max_count: u64) -> Vec<SocketAddr> {
-        next_leaders(&self.cluster_info, &self.poh_recorder, max_count, |node| {
-            node.tpu_vote(Protocol::UDP)
+    /// Returns the TPU vote forwarding address of the next leader, if available.
+    fn next_vote_forwarding_address(&self) -> Option<SocketAddr> {
+        let mut leader_pubkeys = SmallVec::<[Pubkey; NUM_LOOKAHEAD_LEADERS as usize]>::new();
+        let recorder = self.poh_recorder.read().unwrap();
+        leader_pubkeys.extend((0..NUM_LOOKAHEAD_LEADERS).filter_map(|i| {
+            recorder.leader_after_n_slots(
+                FORWARD_TRANSACTIONS_TO_LEADER_AT_SLOT_OFFSET
+                    + i * NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
+            )
+        }));
+        drop(recorder);
+        leader_pubkeys.into_iter().find_map(|leader_pubkey| {
+            self.cluster_info
+                .lookup_contact_info(&leader_pubkey, |node| node.tpu_vote(Protocol::UDP))?
+                .filter(|addr| self.cluster_info.socket_addr_space().check(addr))
         })
     }
 }
@@ -141,49 +159,30 @@ pub(crate) fn spawn_forwarding_stage(
 
     let ForwardingClientConfig {
         stake_identity,
-        tpu_client_sockets,
+        tpu_client_socket,
         runtime_handle,
         cancel,
-        node_multihoming,
     } = tpu_forwarding_client_config;
 
-    // Create TPU clients for each socket provided.
-    // Number of clients is same as number of bind IP addresses.
-    let non_vote_clients: Box<[TpuClientNextClient]> = tpu_client_sockets
-        .into_vec()
-        .into_iter()
-        .map(|socket| {
-            TpuClientNextClient::new(
-                runtime_handle.clone(),
-                forward_address_getter.clone(),
-                Some(stake_identity),
-                socket,
-                cancel.clone(),
-            )
-        })
-        .collect();
+    let non_vote_client = TpuClientNextClient::new(
+        runtime_handle,
+        forward_address_getter,
+        Some(stake_identity),
+        tpu_client_socket,
+        cancel,
+    );
     let forwarding_stage = ForwardingStage::new(
         receiver,
         vote_client,
-        non_vote_clients.clone(),
+        non_vote_client.clone(),
         sharable_banks,
-        Some(node_multihoming.bind_ip_addrs.clone()),
     );
     SpawnForwardingStageResult {
         join_handle: Builder::new()
             .name("solFwdStage".to_string())
             .spawn(move || forwarding_stage.run())
             .unwrap(),
-        client_updater: Arc::new(UpdateHandles(non_vote_clients))
-            as Arc<dyn NotifyKeyUpdate + Send + Sync>,
-    }
-}
-
-/// Local struct to be able to update keys on all clients at once
-struct UpdateHandles(Box<[TpuClientNextClient]>);
-impl NotifyKeyUpdate for UpdateHandles {
-    fn update_key(&self, key: &Keypair) -> Result<(), Box<dyn std::error::Error>> {
-        self.0.iter().try_for_each(|client| client.update_key(key))
+        client_updater: Arc::new(non_vote_client) as Arc<dyn NotifyKeyUpdate + Send + Sync>,
     }
 }
 
@@ -192,10 +191,9 @@ struct ForwardingStage<VoteClient: ForwardingClient, NonVoteClient: ForwardingCl
     packet_container: PacketContainer,
     sharable_banks: SharableBanks,
     vote_client: VoteClient,
-    non_vote_clients: Box<[NonVoteClient]>,
+    non_vote_client: NonVoteClient,
     data_budget: TokenBucket,
     metrics: ForwardingStageMetrics,
-    bind_ip_addrs: Option<Arc<BindIpAddrs>>,
 }
 
 impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
@@ -204,9 +202,8 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
     fn new(
         receiver: Receiver<(BankingPacketBatch, bool)>,
         vote_client: VoteClient,
-        non_vote_clients: Box<[NonVoteClient]>,
+        non_vote_client: NonVoteClient,
         sharable_banks: SharableBanks,
-        bind_ip_addrs: Option<Arc<BindIpAddrs>>,
     ) -> Self {
         let data_budget = TokenBucket::new(
             MAX_BYTES_PER_SECOND,
@@ -217,11 +214,10 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
             receiver,
             packet_container: PacketContainer::with_capacity(4 * 4096),
             sharable_banks,
-            non_vote_clients,
+            non_vote_client,
             vote_client,
             data_budget,
             metrics: ForwardingStageMetrics::default(),
-            bind_ip_addrs,
         }
     }
 
@@ -273,7 +269,6 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
         is_tpu_vote_batch: bool,
         bank: &Bank,
     ) {
-        let sanitize_config = sanitize_config();
         for packet in packet_batch
             .iter()
             .filter(|p| initial_packet_meta_filter(p.meta()))
@@ -293,19 +288,17 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
 
             // Perform basic sanitization checks and calculate priority.
             // If any steps fail, drop the packet.
-            let Some(priority) =
-                SanitizedTransactionView::try_new_sanitized(packet_data, &sanitize_config)
+            let Some(priority) = SanitizedTransactionView::try_new_sanitized(packet_data)
+                .map_err(|_| ())
+                .and_then(|transaction| {
+                    RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+                        transaction,
+                        MessageHash::Compute,
+                    )
                     .map_err(|_| ())
-                    .and_then(|transaction| {
-                        RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
-                            transaction,
-                            MessageHash::Compute,
-                            Some(packet.meta().is_simple_vote_tx()),
-                        )
-                        .map_err(|_| ())
-                    })
-                    .ok()
-                    .and_then(|transaction| calculate_priority(&transaction, bank))
+                })
+                .ok()
+                .and_then(|transaction| calculate_priority(&transaction, bank))
             else {
                 self.metrics.votes_dropped_on_receive += vote_count;
                 self.metrics.non_votes_dropped_on_receive += non_vote_count;
@@ -330,8 +323,7 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
                     usize::from(!dropped_packet.meta().is_simple_vote_tx());
             }
 
-            self.packet_container
-                .insert(packet.to_bytes_packet(), priority);
+            self.packet_container.insert(packet.clone(), priority);
         }
     }
 
@@ -344,16 +336,6 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
         let mut non_vote_batch = Vec::with_capacity(FORWARD_BATCH_SIZE);
         let mut vote_batch = Vec::with_capacity(FORWARD_BATCH_SIZE);
 
-        // determine the client to use for next batch based on current active interface
-        // use primary interface bind (index 0) if not in multihoming context.
-        let active_non_vote_client = {
-            let active_index = self
-                .bind_ip_addrs
-                .as_ref()
-                .map(|binds| binds.active_index())
-                .unwrap_or(0);
-            &self.non_vote_clients[active_index]
-        };
         // Loop through packets creating batches of packets to forward.
         while let Some(packet) = self.packet_container.pop_max() {
             // If it exceeds our data-budget, drop.
@@ -383,7 +365,7 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
                 non_vote_batch.push(packet_data_vec);
                 send_batch_if_full(
                     &mut non_vote_batch,
-                    active_non_vote_client,
+                    &self.non_vote_client,
                     &mut self.metrics.non_votes_forwarded,
                     &mut self.metrics.non_votes_dropped_on_send,
                 );
@@ -405,7 +387,8 @@ impl<VoteClient: ForwardingClient, NonVoteClient: ForwardingClient>
         if !non_vote_batch.is_empty() {
             let num_non_votes = non_vote_batch.len();
             self.metrics.non_votes_forwarded += num_non_votes;
-            if active_non_vote_client
+            if self
+                .non_vote_client
                 .send_transactions_in_batch(non_vote_batch)
                 .is_err()
             {
@@ -462,11 +445,8 @@ impl VoteClient {
         }
     }
 
-    fn get_next_valid_leader(&self) -> Option<SocketAddr> {
-        let node_addresses = self
-            .forward_address_getter
-            .get_vote_forwarding_addresses(NUM_LOOKAHEAD_LEADERS);
-        node_addresses.first().copied()
+    fn next_valid_leader(&self) -> Option<SocketAddr> {
+        self.forward_address_getter.next_vote_forwarding_address()
     }
 }
 
@@ -475,7 +455,7 @@ impl ForwardingClient for VoteClient {
         &self,
         wire_transactions: Vec<Vec<u8>>,
     ) -> Result<(), ForwardingClientError> {
-        let Some(current_address) = self.get_next_valid_leader() else {
+        let Some(current_address) = self.next_valid_leader() else {
             return Err(ForwardingClientError::LeaderContactMissing);
         };
         let batch_with_addresses = wire_transactions
@@ -486,13 +466,10 @@ impl ForwardingClient for VoteClient {
     }
 }
 
-#[async_trait]
 impl LeaderUpdater for ForwardAddressGetter {
-    fn next_leaders(&mut self, lookahead_slots: usize) -> Vec<SocketAddr> {
-        self.get_non_vote_forwarding_addresses(lookahead_slots as u64, Protocol::QUIC)
+    fn next_leaders(&mut self, lookahead_slots: usize, leaders: &mut Vec<SocketAddr>) {
+        self.non_vote_forwarding_addresses(lookahead_slots as u64, leaders);
     }
-
-    async fn stop(&mut self) {}
 }
 
 #[derive(Clone)]
@@ -777,7 +754,7 @@ mod tests {
         packet::PacketFlags,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_perf::packet::{Packet, PacketBatch, RecycledPacketBatch},
+        solana_perf::packet::{BytesPacket, PacketBatch},
         solana_pubkey::Pubkey,
         solana_runtime::genesis_utils::create_genesis_config,
         solana_system_transaction as system_transaction,
@@ -817,14 +794,14 @@ mod tests {
         meta
     }
 
-    fn simple_transfer_with_flags(packet_flags: PacketFlags) -> Packet {
+    fn simple_transfer_with_flags(packet_flags: PacketFlags) -> BytesPacket {
         let transaction = system_transaction::transfer(
             &Keypair::new(),
             &Pubkey::new_unique(),
             1,
             Hash::default(),
         );
-        let mut packet = Packet::from_data(None, &transaction).unwrap();
+        let mut packet = BytesPacket::from_data(&transaction).unwrap();
         packet.meta_mut().flags = packet_flags;
         packet
     }
@@ -860,34 +837,27 @@ mod tests {
         let mut forwarding_stage = ForwardingStage::new(
             packet_batch_receiver,
             vote_mock_client.clone(),
-            Box::new([non_vote_mock_client.clone()]),
+            non_vote_mock_client.clone(),
             sharable_banks,
-            None,
         );
 
         // Send packet batches.
-        let non_vote_packets =
-            BankingPacketBatch::new(PacketBatch::from(RecycledPacketBatch::new(vec![
-                simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE),
-                simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE | PacketFlags::DISCARD),
-                simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE | PacketFlags::FORWARDED),
-            ])));
-        let vote_packets =
-            BankingPacketBatch::new(PacketBatch::from(RecycledPacketBatch::new(vec![
-                simple_transfer_with_flags(
-                    PacketFlags::SIMPLE_VOTE_TX | PacketFlags::FROM_STAKED_NODE,
-                ),
-                simple_transfer_with_flags(
-                    PacketFlags::SIMPLE_VOTE_TX
-                        | PacketFlags::FROM_STAKED_NODE
-                        | PacketFlags::DISCARD,
-                ),
-                simple_transfer_with_flags(
-                    PacketFlags::SIMPLE_VOTE_TX
-                        | PacketFlags::FROM_STAKED_NODE
-                        | PacketFlags::FORWARDED,
-                ),
-            ])));
+        let non_vote_packets = BankingPacketBatch::new(PacketBatch::from(vec![
+            simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE),
+            simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE | PacketFlags::DISCARD),
+            simple_transfer_with_flags(PacketFlags::FROM_STAKED_NODE | PacketFlags::FORWARDED),
+        ]));
+        let vote_packets = BankingPacketBatch::new(PacketBatch::from(vec![
+            simple_transfer_with_flags(PacketFlags::SIMPLE_VOTE_TX | PacketFlags::FROM_STAKED_NODE),
+            simple_transfer_with_flags(
+                PacketFlags::SIMPLE_VOTE_TX | PacketFlags::FROM_STAKED_NODE | PacketFlags::DISCARD,
+            ),
+            simple_transfer_with_flags(
+                PacketFlags::SIMPLE_VOTE_TX
+                    | PacketFlags::FROM_STAKED_NODE
+                    | PacketFlags::FORWARDED,
+            ),
+        ]));
 
         packet_batch_sender
             .send((non_vote_packets.clone(), false))

@@ -3,23 +3,20 @@ use {
     agave_votor_messages::migration::AG_MIGRATION_EPOCH_CREDIT,
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
     log::info,
-    solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
+    solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote::vote_account::VoteAccount,
-    solana_vote_interface::state::{
-        BlockTimestamp, LandedVote, Lockout, MAX_EPOCH_CREDITS_HISTORY,
-    },
+    solana_vote_interface::state::{BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY},
     solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
-        collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+        collections::{HashMap, HashSet, hash_map::Entry},
         num::NonZero,
     },
     thiserror::Error,
 };
 
 pub(crate) mod epoch_inflation_account_state;
-mod migration_test;
 
 /// Different types of errors that can happen when calculating and paying voting reward.
 ///
@@ -52,13 +49,8 @@ pub enum RewardStateError {
     MissingEpochStakes { reward_slot: Slot, bank_slot: Slot },
     #[error("missing EpochInflationAccountState for bank_slot {bank_slot}")]
     MissingEpochInflationAccountState { bank_slot: Slot },
-    #[error(
-        "missing validator stake info for reward epoch {reward_epoch} in bank_slot {bank_slot}"
-    )]
-    NoEpochValidatorStake {
-        reward_epoch: Epoch,
-        bank_slot: Slot,
-    },
+    #[error("missing epoch inflation state for in bank_slot {bank_slot}")]
+    MissingEpochInflationState { bank_slot: Slot },
     #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
     MissingRewardSlotValidator {
         pubkey: Pubkey,
@@ -93,10 +85,10 @@ impl VoteState {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let versions = match bincode::deserialize(account.account().data()) {
+        let versions = match wincode::deserialize(account.account().data()) {
             Ok(s) => s,
             Err(e) => {
-                info!("bincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
+                info!("wincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
                 return None;
             }
         };
@@ -117,12 +109,12 @@ impl VoteState {
     }
 
     fn serialize(self) -> Option<(Pubkey, AccountSharedData)> {
-        let mut updated_account = AccountSharedData::new(self.lamports, self.space, &self.owner);
-        match self
-            .handler
-            .serialize_into(updated_account.data_as_mut_slice())
-        {
-            Ok(()) => Some((self.vote_pubkey, updated_account)),
+        match self.handler.serialize_padded(self.space) {
+            Ok(data) => {
+                let updated_account =
+                    AccountSharedData::new_with_data(self.lamports, data, &self.owner);
+                Some((self.vote_pubkey, updated_account))
+            }
             Err(e) => {
                 info!(
                     "serializing account vote_pubkey={} failed with {e}",
@@ -136,12 +128,9 @@ impl VoteState {
     /// Updates `votes` and `last_timestamp` in the vote state.
     fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
         let latest_voted_slot = slot
-            .max(self.handler.last_voted_slot().unwrap_or(0))
+            .max(self.handler.latest_vote_slot().unwrap_or(0))
             .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_votes(VecDeque::from([LandedVote {
-            lockout: Lockout::new(latest_voted_slot),
-            latency: 0,
-        }]));
+        self.handler.set_latest_vote_slot(latest_voted_slot);
 
         let timestamp = slot_timestamp_ns / 1_000_000_000;
         if timestamp > self.handler.last_timestamp().timestamp {
@@ -175,9 +164,8 @@ struct RewardState<'a> {
     accounts: &'a HashMap<Pubkey, (u64, VoteAccount)>,
     /// Total stake at `reward_slot`.
     total_stake: u64,
-    /// inflation state at `reward_slot`.
+    /// inflation state at the current bank's epoch.
     epoch_inflation_state: EpochInflationState,
-    migration_epoch: Epoch,
 }
 
 impl<'a> RewardState<'a> {
@@ -196,32 +184,24 @@ impl<'a> RewardState<'a> {
         )?;
         let accounts = epoch_stakes.stakes().vote_accounts().as_ref();
         let total_stake = epoch_stakes.total_stake();
-        // This assumes that if the epoch_schedule ever changes, the new schedule will maintain correct
-        // info about older slots as well.
-        let reward_epoch = bank.epoch_schedule.get_epoch(reward_slot);
+        let current_epoch = bank.epoch();
         let epoch_inflation_state = {
+            // rewards are always credited to the bank's epoch so use the inflation budget from that
+            // epoch.
             let epoch_inflation_account_state = EpochInflationAccountState::new_from_bank(bank);
             // This function should only be called after alpenglow is active and the slot in the the epoch
             // that activated Alpenglow should have created the account.
             debug_assert!(epoch_inflation_account_state.is_some());
             epoch_inflation_account_state
                 .ok_or(RewardStateError::MissingEpochInflationAccountState { bank_slot })?
-                .get_epoch_state(reward_epoch)
-                .ok_or(RewardStateError::NoEpochValidatorStake {
-                    reward_epoch,
-                    bank_slot,
-                })?
+                .get_epoch_state(current_epoch)
+                .ok_or(RewardStateError::MissingEpochInflationState { bank_slot })?
         };
-        let migration_epoch =
-            get_migration_epoch(bank).ok_or(RewardStateError::GenesisCertNotFound {
-                reward_slot,
-                bank_slot,
-            })?;
         let reward_slot_timestamp_ns =
             calc_slot_timestamp(bank, reward_slot, block_producer_time_nanos);
         Ok(Self {
             reward_slot_timestamp_ns,
-            current_epoch: bank.epoch(),
+            current_epoch,
             reward_slot,
             reward_validators,
             bank_slot,
@@ -229,7 +209,6 @@ impl<'a> RewardState<'a> {
             accounts,
             total_stake,
             epoch_inflation_state,
-            migration_epoch,
         })
     }
 
@@ -275,7 +254,6 @@ impl<'a> RewardState<'a> {
             if let Some(reward) = NonZero::new(reward) {
                 increment_credits(
                     vote_state.handler.epoch_credits_mut(),
-                    self.migration_epoch,
                     self.current_epoch,
                     reward,
                 );
@@ -292,7 +270,6 @@ impl<'a> RewardState<'a> {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
         increment_credits(
             vote_state.handler.epoch_credits_mut(),
-            self.migration_epoch,
             self.current_epoch,
             leader_reward,
         );
@@ -429,15 +406,17 @@ fn update_accounts(
 
 /// Calculates voting rewards based on the `reward_cert` and updates fields in the vote account
 /// based on the calculated rewards and the `final_cert_input`.
+///
+/// Returns number of vote accounts updated.
 pub(super) fn calc_vote_rewards_update_vote_states(
     bank: &Bank,
     reward_cert: Option<ValidatedRewardCert>,
     final_cert_input: Option<(&HashSet<Pubkey>, Slot)>,
     block_producer_time_nanos: i64,
-) -> Result<(), CalcVoteRewardUpdateVoteStatesError> {
+) -> Result<usize, CalcVoteRewardUpdateVoteStatesError> {
     let Some(updated_accounts) = allocate_updated_accounts(bank, &reward_cert, &final_cert_input)?
     else {
-        return Ok(());
+        return Ok(0);
     };
     let reward_state = match &reward_cert {
         Some(c) => Some(RewardState::try_new(
@@ -454,7 +433,7 @@ pub(super) fn calc_vote_rewards_update_vote_states(
     let vote_accounts = bank.vote_accounts();
 
     let updated_accounts = match (&reward_state, &final_cert_state) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(0),
         (Some(state), None) => update_accounts(
             &reward_state,
             &final_cert_state,
@@ -479,7 +458,7 @@ pub(super) fn calc_vote_rewards_update_vote_states(
     };
 
     bank.store_accounts((bank.slot(), updated_accounts.as_slice()), None);
-    Ok(())
+    Ok(updated_accounts.len())
 }
 
 /// Computes the voting reward in Lamports.
@@ -516,31 +495,11 @@ fn calc_slot_timestamp(bank: &Bank, slot: Slot, block_producer_time_nanos: i64) 
     )
 }
 
-fn get_migration_epoch(bank: &Bank) -> Option<Epoch> {
-    let migration_slot = bank.get_alpenglow_migration_slot()?;
-    let migration_epoch = bank.epoch_schedule.get_epoch(migration_slot);
-    Some(migration_epoch)
-}
-
-fn ensure_marker(epoch_credits: &mut Vec<(Epoch, u64, u64)>) {
-    for elem in epoch_credits.iter().rev() {
-        if elem == &AG_MIGRATION_EPOCH_CREDIT {
-            return;
-        }
-    }
-    epoch_credits.push(AG_MIGRATION_EPOCH_CREDIT);
-}
-
 fn increment_credits(
     epoch_credits: &mut Vec<(Epoch, u64, u64)>,
-    migration_epoch: Epoch,
     epoch: Epoch,
     new_credits: NonZero<u64>,
 ) {
-    if epoch == migration_epoch {
-        ensure_marker(epoch_credits);
-    }
-
     let Some(entry) = epoch_credits.last_mut() else {
         // no entries, insert a new entry and we are done.
         epoch_credits.push((epoch, new_credits.get(), 0));
@@ -591,7 +550,6 @@ fn increment_credits(
     );
     epoch_credits.push(entry);
 
-    // maybe included a marker and a new entry above.  So might have multiple entries to remove here.
     while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
         epoch_credits.remove(0);
     }
@@ -604,11 +562,10 @@ mod tests {
         crate::{
             bank_forks::BankForks,
             genesis_utils::{
-                ValidatorVoteKeypairs, activate_all_features_alpenglow,
-                create_genesis_config_with_alpenglow_vote_accounts,
-                create_genesis_config_with_leader_ex, create_validator,
+                ValidatorVoteKeypairs, create_genesis_config_with_leader_ex,
+                create_genesis_config_with_vote_accounts, create_validator,
             },
-            inflation_rewards::commission_split_preserve_lamports,
+            inflation_rewards::{MAX_BPS, commission_split_preserve_lamports},
             stake_utils,
             validated_block_finalization::ValidatedBlockFinalizationCert,
         },
@@ -620,13 +577,14 @@ mod tests {
         },
         bitvec::prelude::*,
         rand::seq::IndexedRandom,
-        solana_account::{Account, ReadableAccount, WritableAccount},
+        solana_account::{
+            Account, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
+        },
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_cluster_type::ClusterType,
         solana_epoch_schedule::EpochSchedule,
         solana_fee_calculator::FeeRateGovernor,
         solana_genesis_config::GenesisConfig,
-        solana_hash::Hash,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_native_token::LAMPORTS_PER_SOL,
@@ -658,7 +616,7 @@ mod tests {
     }
 
     fn vote_state_from_account(account: &AccountSharedData) -> VoteStateHandler {
-        let versions = bincode::deserialize(account.data()).unwrap();
+        let versions = wincode::deserialize(account.data()).unwrap();
         VoteStateHandler::try_new_from_vote_state_versions(versions).unwrap()
     }
 
@@ -672,10 +630,7 @@ mod tests {
         bank: &Bank,
         signing_ranks: &[usize],
     ) -> ValidatedBlockFinalizationCert {
-        let block = Block {
-            slot: bank.slot(),
-            block_id: Hash::new_unique(),
-        };
+        let block = Block::new_unique(bank.slot());
         let max_rank = signing_ranks.iter().copied().max().unwrap_or(0);
         let mut bitvec = BitVec::<u8, Lsb0>::repeat(false, max_rank.saturating_add(1));
         for &rank in signing_ranks {
@@ -717,12 +672,48 @@ mod tests {
         let mut handle = VoteStateHandler::default_v4();
         let epoch = 1234;
         let credits = 543432;
-        handle.increment_credits(epoch, credits);
+        increment_credits(
+            handle.epoch_credits_mut(),
+            epoch,
+            NonZero::new(credits).unwrap(),
+        );
         let (got_epoch, got_final_credits, got_initial_credits) =
             *handle.epoch_credits().last().unwrap();
         assert_eq!(got_epoch, epoch);
         assert_eq!(got_final_credits, credits);
         assert_eq!(got_initial_credits, 0);
+    }
+
+    #[test]
+    fn increment_credits_preserves_migration_marker() {
+        for tower_history_len in [0, 1, MAX_EPOCH_CREDITS_HISTORY - 1] {
+            let mut epoch_credits = (0..tower_history_len as u64)
+                .map(|epoch| (epoch, (epoch + 1) * 10, epoch * 10))
+                .collect::<Vec<_>>();
+            let initial_credits = epoch_credits.last().map_or(0, |entry| entry.1);
+            epoch_credits.push(AG_MIGRATION_EPOCH_CREDIT);
+            let mut expected = epoch_credits.clone();
+            let epoch = MAX_EPOCH_CREDITS_HISTORY as u64;
+
+            increment_credits(&mut epoch_credits, epoch, NonZero::new(7).unwrap());
+            expected.push((epoch, initial_credits + 7, initial_credits));
+            if expected.len() > MAX_EPOCH_CREDITS_HISTORY {
+                expected.remove(0);
+            }
+            assert_eq!(epoch_credits, expected);
+
+            increment_credits(&mut epoch_credits, epoch, NonZero::new(3).unwrap());
+            expected.last_mut().unwrap().1 += 3;
+            assert_eq!(epoch_credits, expected);
+
+            increment_credits(&mut epoch_credits, epoch + 1, NonZero::new(5).unwrap());
+            expected.push((epoch + 1, initial_credits + 15, initial_credits + 10));
+            if expected.len() > MAX_EPOCH_CREDITS_HISTORY {
+                expected.remove(0);
+            }
+            assert_eq!(epoch_credits, expected);
+            assert!(epoch_credits.contains(&AG_MIGRATION_EPOCH_CREDIT));
+        }
     }
 
     fn calc_reward_for_test(
@@ -751,7 +742,7 @@ mod tests {
         let validator_keypairs = (0..num_validators)
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
-        let mut genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
+        let mut genesis_config = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![per_validator_stake; validator_keypairs.len()],
@@ -850,7 +841,7 @@ mod tests {
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
         let per_validator_stake = LAMPORTS_PER_SOL * 100;
-        let mut genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
+        let mut genesis_config = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![per_validator_stake; validator_keypairs.len()],
@@ -908,9 +899,8 @@ mod tests {
 
         let handle = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(handle.root_slot(), Some(final_cert.slot().slot()));
-        assert_eq!(handle.votes().len(), 1);
         assert_eq!(
-            handle.votes().front().unwrap().lockout.slot(),
+            handle.latest_vote_slot().unwrap(),
             final_cert.slot().slot().max(reward_slot)
         );
     }
@@ -921,7 +911,7 @@ mod tests {
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
         let per_validator_stake = LAMPORTS_PER_SOL * 100;
-        let mut genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
+        let mut genesis_config = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![per_validator_stake; validator_keypairs.len()],
@@ -980,11 +970,7 @@ mod tests {
 
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(vote_state.root_slot(), None);
-        assert_eq!(vote_state.votes().len(), 1);
-        assert_eq!(
-            vote_state.votes().front().unwrap().lockout.slot(),
-            reward_slot
-        );
+        assert_eq!(vote_state.latest_vote_slot().unwrap(), reward_slot);
     }
 
     #[test]
@@ -1002,7 +988,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let mut genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
+        let mut genesis_config = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![per_validator_stake; validator_keypairs.len()],
@@ -1059,7 +1045,7 @@ mod tests {
         for validator in validators {
             let vote_pubkey = validator.vote_keypair.pubkey();
             let account = genesis_config.accounts.get_mut(&vote_pubkey).unwrap();
-            let vote_state_versions = bincode::deserialize(&account.data).unwrap();
+            let vote_state_versions = account.state().unwrap();
             let VoteStateVersions::V4(mut vote_state) = vote_state_versions else {
                 panic!();
             };
@@ -1070,6 +1056,29 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    pub fn split_commission_checked(commission_bps: u16, reward: u64) -> (u64, u64) {
+        let (voter_reward, staker_reward, is_split) =
+            commission_split_preserve_lamports(commission_bps, reward);
+        assert_eq!(
+            voter_reward + staker_reward,
+            reward,
+            "commission split must not lose lamports at {commission_bps} bps"
+        );
+        assert_eq!(
+            is_split,
+            commission_bps != 0 && commission_bps != MAX_BPS,
+            "is_split must be false only at the commission endpoints"
+        );
+        match commission_bps {
+            0 => assert_eq!(voter_reward, 0, "0 bps must pay the voter nothing"),
+            MAX_BPS => {
+                assert_eq!(staker_reward, 0, "100% commission must pay stakers nothing")
+            }
+            _ => {}
+        }
+        (voter_reward, staker_reward)
     }
 
     struct State {
@@ -1118,7 +1127,6 @@ mod tests {
                 vec![],
             );
             genesis_config.epoch_schedule = EpochSchedule::without_warmup();
-            activate_all_features_alpenglow(&mut genesis_config);
             for (ind, keypair) in validators.iter().enumerate().skip(1) {
                 let node_pubkey = keypair.node_keypair.pubkey();
                 let vote_pubkey = keypair.vote_keypair.pubkey();
@@ -1271,9 +1279,8 @@ mod tests {
                 }
                 let stake = initial_lamports - rent_exempt_reserve;
                 let stake_weighted_reward = validator_reward * stake / validator_stake;
-                let (voter_reward, staker_reward, is_split) =
-                    commission_split_preserve_lamports(self.commission_bps, stake_weighted_reward);
-                assert!(is_split);
+                let (voter_reward, staker_reward) =
+                    split_commission_checked(self.commission_bps, stake_weighted_reward);
                 assert_eq!(
                     staker_reward,
                     final_lamports - initial_lamports,
@@ -1454,7 +1461,7 @@ mod tests {
         bank
     }
 
-    #[test_matrix([true, false], [1_000, 5_000], [0, 10])]
+    #[test_matrix([true, false], [0, 1, 1_000, 5_000, 9_999, 10_000], [0, 10])]
     fn test_vote_reward_payout(pay_leader: bool, commission_bps: u16, num_add_stakers: u64) {
         let num_validators = 2;
         let num_reward_slots = 10;
@@ -1465,11 +1472,10 @@ mod tests {
         state.validate_rewards(&initial_bank, &final_bank, num_reward_slots);
     }
 
-    #[test]
-    fn test_per_pays_rewards_for_reward_slots_across_epoch_boundary() {
+    #[test_matrix([0, 1_000, 10_000])]
+    fn test_per_pays_rewards_for_reward_slots_across_epoch_boundary(commission_bps: u16) {
         let num_validators = 2;
         let num_add_stakers = 1;
-        let commission_bps = 1_000;
         let (state, initial_bank) =
             State::new(num_validators, num_add_stakers, true, commission_bps);
 
@@ -1542,13 +1548,12 @@ mod tests {
             .collect::<HashMap<_, HashMap<Epoch, u64>>>();
         let leader_vote_pubkey = rewarded_bank.leader().vote_address;
         for &reward_slot in &reward_slots {
-            let reward_epoch = rewarded_bank.epoch_schedule.get_epoch(reward_slot);
             let processing_epoch = rewarded_bank
                 .epoch_schedule
                 .get_epoch(reward_slot.saturating_add(NUM_SLOTS_FOR_REWARD));
             let epoch_state = EpochInflationAccountState::new_from_bank(&rewarded_bank)
                 .unwrap()
-                .get_epoch_state(reward_epoch)
+                .get_epoch_state(processing_epoch)
                 .unwrap();
             let epoch_stakes = rewarded_bank.epoch_stakes_from_slot(reward_slot).unwrap();
             let total_stake = epoch_stakes.total_stake();
@@ -1624,5 +1629,79 @@ mod tests {
                     .unwrap_or_default(),
             );
         }
+    }
+
+    fn run_straddle_boundary(flat_inflation: bool) {
+        let slots_per_epoch = 32;
+        let stake = 200_000_000 * LAMPORTS_PER_SOL;
+        let validators = vec![ValidatorVoteKeypairs::new_rand()];
+        let mut genesis_config = create_genesis_config_with_vote_accounts(
+            100_000_000 * LAMPORTS_PER_SOL,
+            &validators,
+            vec![stake],
+        )
+        .genesis_config;
+        genesis_config.epoch_schedule =
+            EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
+        genesis_config.rent = Rent::default();
+        if flat_inflation {
+            genesis_config.inflation = solana_inflation::Inflation::new_fixed(0.08);
+        }
+
+        let leader = SlotLeader {
+            id: validators[0].node_keypair.pubkey(),
+            vote_address: validators[0].vote_keypair.pubkey(),
+        };
+        let (mut bank, _bank_forks) = new_bank_for_tests(leader, &genesis_config);
+
+        let boundary_slot = slots_per_epoch * 3;
+        for slot in 1..boundary_slot {
+            bank = new_bank_from_parent(bank, slot);
+            let Some(reward_slot) = slot.checked_sub(NUM_SLOTS_FOR_REWARD) else {
+                continue;
+            };
+            calc_vote_rewards_update_vote_states(
+                &bank,
+                Some(ValidatedRewardCert::new_for_tests(
+                    reward_slot,
+                    vec![leader.vote_address],
+                )),
+                None,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as i64,
+            )
+            .unwrap();
+        }
+
+        // Every reward credited during epoch 2 uses epoch 2's inflation state, including delayed
+        // rewards earned in epoch 1.
+        let processing_epoch = bank.epoch();
+        assert_eq!(processing_epoch, 2);
+        let epoch_state = EpochInflationAccountState::new_from_bank(&bank)
+            .unwrap()
+            .get_epoch_state(processing_epoch)
+            .unwrap();
+        let expected_epoch_credits =
+            slots_per_epoch * (epoch_state.max_possible_validator_reward / slots_per_epoch);
+        let vote_state = vote_state_from_bank(&bank, &leader.vote_address);
+        let &(credit_epoch, final_credits, initial_credits) =
+            vote_state.epoch_credits().last().unwrap();
+        assert_eq!(credit_epoch, processing_epoch);
+        assert_eq!(final_credits - initial_credits, expected_epoch_credits);
+
+        // Settling epoch 2 against its own budget happens here.
+        new_bank_from_parent(bank, boundary_slot);
+    }
+
+    #[test]
+    fn test_straddled_rewards_fit_declining_processing_epoch_budget() {
+        run_straddle_boundary(false);
+    }
+
+    #[test]
+    fn test_straddled_rewards_fit_flat_epoch_budget() {
+        run_straddle_boundary(true);
     }
 }

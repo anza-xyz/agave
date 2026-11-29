@@ -1,7 +1,7 @@
 use {
     crate::bank::Bank,
     log::*,
-    solana_account::ReadableAccount,
+    solana_account::{ReadableAccount, state_traits::StateMutWincode as _},
     solana_accounts_db::{
         accounts_index::{AccountIndex, IndexKey},
         accounts_scan::ScanResult,
@@ -47,9 +47,7 @@ pub fn calculate_non_circulating_supply(bank: &Bank) -> ScanResult<NonCirculatin
     };
 
     for (pubkey, account) in stake_accounts.iter() {
-        let stake_account = account
-            .deserialize_data::<StakeStateV2>()
-            .unwrap_or_default();
+        let stake_account: StakeStateV2 = account.state().unwrap_or_default();
         match stake_account {
             StakeStateV2::Initialized(meta)
                 if (meta.lockup.is_in_force(&clock, None)
@@ -455,13 +453,13 @@ mod tests {
         for _ in 0..num_genesis_accounts {
             accounts.insert(
                 solana_pubkey::new_rand(),
-                Account::new(balance, 0, &Pubkey::default()),
+                Account::empty(balance, &Pubkey::default()),
             );
         }
         let non_circulating_accounts = non_circulating_accounts();
         let num_non_circulating_accounts = non_circulating_accounts.len() as u64;
         for key in non_circulating_accounts.clone() {
-            accounts.insert(key, Account::new(balance, 0, &Pubkey::default()));
+            accounts.insert(key, Account::empty(balance, &Pubkey::default()));
         }
 
         let num_stake_accounts = 3;
@@ -516,7 +514,7 @@ mod tests {
         for key in non_circulating_accounts {
             bank.store_account(
                 &key,
-                &AccountSharedData::new(new_balance, 0, &Pubkey::default()),
+                &AccountSharedData::empty(new_balance, &Pubkey::default()),
             );
         }
         let non_circulating_supply = calculate_non_circulating_supply(&bank).unwrap();

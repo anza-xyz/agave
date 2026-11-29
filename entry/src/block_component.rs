@@ -130,13 +130,14 @@
 /// └─────────────────────────────────────────┘
 /// ```
 use {
-    crate::entry::{Entry, MaxDataShredsLen},
+    crate::entry::{Entry, EntryView, MaxDataShredsLen},
     agave_votor_messages::{
         certificate::{CertSignature, CertificateType, GenesisCert},
-        consensus_message::Block,
+        consensus_message::{Block, BlockId},
         reward_certificate::{NotarRewardCertificate, SkipRewardCertificate},
         unverified_vote_message::UnverifiedCertificate,
     },
+    bytes::Bytes,
     solana_bls_signatures::{
         BlsError, Signature as BLSSignature, SignatureCompressed as BLSSignatureCompressed,
         signature::AsSignatureAffine,
@@ -250,20 +251,20 @@ pub struct BlockFooterV1 {
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
 pub struct BlockHeaderV1 {
     pub parent_slot: Slot,
-    pub parent_block_id: Hash,
+    pub parent_block_id: BlockId,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
 pub struct UpdateParentV1 {
     pub new_parent_slot: Slot,
-    pub new_parent_block_id: Hash,
+    pub new_parent_block_id: BlockId,
 }
 
 /// Attests to genesis block finalization with a BLS aggregate signature.
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
 pub struct GenesisCertBlockMarker {
     pub slot: Slot,
-    pub block_id: Hash,
+    pub block_id: BlockId,
     #[wincode(with = "PodBLSSignature")]
     pub bls_signature: BLSSignature,
     #[wincode(with = "WincodeVec<u8, BincodeLen>")]
@@ -298,7 +299,7 @@ impl TryFrom<GenesisCert> for GenesisCertBlockMarker {
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
 pub struct BlockFinalizationCert {
     pub slot: Slot,
-    pub block_id: Hash,
+    pub block_id: BlockId,
     pub final_aggregate: VotesAggregate,
     pub notar_aggregate: Option<VotesAggregate>,
 }
@@ -308,7 +309,7 @@ impl BlockFinalizationCert {
     pub fn new_for_tests() -> BlockFinalizationCert {
         BlockFinalizationCert {
             slot: 1234567890,
-            block_id: Hash::new_from_array([1u8; 32]),
+            block_id: BlockId::new_unique(),
             final_aggregate: VotesAggregate {
                 signature: BLSSignatureCompressed(
                     [0; solana_bls_signatures::BLS_SIGNATURE_COMPRESSED_SIZE],
@@ -329,6 +330,30 @@ pub struct VotesAggregate {
 }
 
 impl VotesAggregate {
+    /// Creates a new `VotesAggregate` from a compressed signature and bitmap.
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn new(signature: BLSSignatureCompressed, bitmap: Vec<u8>) -> Self {
+        Self { signature, bitmap }
+    }
+
+    /// Returns a reference to the compressed signature.
+    pub fn signature(&self) -> &BLSSignatureCompressed {
+        &self.signature
+    }
+
+    /// Returns a reference to the bitmap.
+    pub fn bitmap(&self) -> &[u8] {
+        &self.bitmap
+    }
+
+    /// Returns every field of the aggregate. Callers that must not silently
+    /// ignore new fields (e.g. the geyser boundary conversion) bind this
+    /// tuple exhaustively, so growing it breaks them at compile time.
+    pub fn as_parts(&self) -> (&BLSSignatureCompressed, &[u8]) {
+        let Self { signature, bitmap } = self;
+        (signature, bitmap)
+    }
+
     /// Creates a VotesAggregate from a Certificate's signature and bitmap.
     ///
     /// # Panics
@@ -479,6 +504,25 @@ impl VersionedBlockMarker {
             Self::V1(_) => false,
         }
     }
+
+    pub fn is_parent_marker(&self) -> bool {
+        match self {
+            Self::V1(BlockMarkerV1::UpdateParent(_)) | Self::V1(BlockMarkerV1::BlockHeader(_)) => {
+                true
+            }
+            Self::V1(_) => false,
+        }
+    }
+
+    pub fn as_update_parent(&self) -> Option<&UpdateParentV1> {
+        match self {
+            Self::V1(BlockMarkerV1::UpdateParent(update_parent)) => {
+                let VersionedUpdateParent::V1(update_parent) = update_parent.inner();
+                Some(update_parent)
+            }
+            Self::V1(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,36 +532,24 @@ pub enum BlockComponent {
     BlockMarker(VersionedBlockMarker),
 }
 
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum ParsedBlockComponent {
+    EntryBatch(Vec<EntryView<Bytes>>),
+    BlockMarker(VersionedBlockMarker),
+}
+
 impl BlockComponent {
-    const MAX_ENTRIES: usize = u32::MAX as usize;
-    const ENTRY_COUNT_SIZE: usize = 8;
-    const EMPTY_ENTRY_BATCH: [u8; Self::ENTRY_COUNT_SIZE] = 0u64.to_le_bytes();
+    pub(crate) const MAX_ENTRIES: usize = u32::MAX as usize;
+    pub(crate) const ENTRY_COUNT_SIZE: usize = 8;
+    pub(crate) const EMPTY_ENTRY_BATCH: [u8; Self::ENTRY_COUNT_SIZE] = 0u64.to_le_bytes();
 
-    pub fn new_entry_batch(entries: Vec<Entry>) -> Result<Self, BlockComponentError> {
-        if entries.is_empty() {
-            return Err(BlockComponentError::EmptyEntryBatch);
-        }
-
-        if entries.len() >= Self::MAX_ENTRIES {
-            return Err(BlockComponentError::TooManyEntries {
-                count: entries.len(),
-                max: Self::MAX_ENTRIES,
-            });
-        }
-
-        Ok(Self::EntryBatch(entries))
-    }
-
-    pub const fn new_block_marker(marker: VersionedBlockMarker) -> Self {
-        Self::BlockMarker(marker)
-    }
-
-    pub fn new_block_header(parent_slot: Slot, parent_block_id: Hash) -> Self {
+    pub fn new_block_header(parent_slot: Slot, parent_block_id: BlockId) -> Self {
         let header = BlockHeaderV1 {
             parent_slot,
             parent_block_id,
         };
-        Self::new_block_marker(VersionedBlockMarker::from_block_header(header))
+        Self::BlockMarker(VersionedBlockMarker::from_block_header(header))
     }
 
     pub const fn as_marker(&self) -> Option<&VersionedBlockMarker> {
@@ -543,6 +575,27 @@ impl BlockComponent {
     /// are aborting the block
     pub fn infer_is_empty_entry_batch(data: &[u8]) -> bool {
         *data == Self::EMPTY_ENTRY_BATCH
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub const fn new_block_marker(marker: VersionedBlockMarker) -> Self {
+        Self::BlockMarker(marker)
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn new_entry_batch(entries: Vec<Entry>) -> Result<Self, BlockComponentError> {
+        if entries.is_empty() {
+            return Err(BlockComponentError::EmptyEntryBatch);
+        }
+
+        if entries.len() >= Self::MAX_ENTRIES {
+            return Err(BlockComponentError::TooManyEntries {
+                count: entries.len(),
+                max: Self::MAX_ENTRIES,
+            });
+        }
+
+        Ok(Self::EntryBatch(entries))
     }
 }
 
@@ -708,7 +761,7 @@ mod tests {
     #[test]
     fn parse_genesis_certificate_from_shred() {
         let parent_slot = 41;
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         let shred_version = 123;
         let signature: BlsSignature = BlsKeypair::new().sign(b"genesis").into();
         let bitmap = vec![0xa5; 64];
@@ -745,7 +798,7 @@ mod tests {
     #[test]
     fn finalization_certificates_from_fast_footer() {
         let slot = 42;
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         let shred_version = 123;
         let final_bitmap = vec![0x11; 64];
         let (final_aggregate, final_signature) =
@@ -776,7 +829,7 @@ mod tests {
     #[test]
     fn finalization_certificates_from_slow_footer() {
         let slot = 42;
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         let shred_version = 123;
         let final_bitmap = vec![0x11; 64];
         let notar_bitmap = vec![0x22; 64];
@@ -815,7 +868,7 @@ mod tests {
     fn round_trips() {
         let header = BlockHeaderV1 {
             parent_slot: 12345,
-            parent_block_id: Hash::new_unique(),
+            parent_block_id: BlockId::new_unique(),
         };
         let bytes = wincode::serialize(&header).unwrap();
         assert_eq!(
@@ -832,7 +885,7 @@ mod tests {
 
         let marker = GenesisCertBlockMarker {
             slot: 999,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
             bls_signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: vec![1, 2, 3],
         };
@@ -864,7 +917,7 @@ mod tests {
     fn length_prefixed_rejects_inner_size_mismatch() {
         let header = VersionedBlockHeader::V1(BlockHeaderV1 {
             parent_slot: 12345,
-            parent_block_id: Hash::new_unique(),
+            parent_block_id: BlockId::new_unique(),
         });
         let prefixed = LengthPrefixed::new(header);
         let mut bytes = wincode::serialize(&prefixed).unwrap();
@@ -883,7 +936,7 @@ mod tests {
     fn length_prefixed_rejects_oversized_deserialized_inner() {
         let marker = GenesisCertBlockMarker {
             slot: 999,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
             bls_signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: vec![0xAB; usize::from(u16::MAX) + 1],
         };

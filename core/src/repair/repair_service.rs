@@ -2,36 +2,28 @@
 //! regularly finds missing shreds in the ledger and sends repair requests for those shreds
 use {
     super::standard_repair_handler::StandardRepairHandler,
-    crate::{
-        cluster_slots_service::cluster_slots::ClusterSlots,
-        repair::{
-            ancestor_hashes_service::{
-                AncestorHashesChannels, AncestorHashesReplayUpdateReceiver, AncestorHashesService,
-            },
-            duplicate_repair_status::AncestorDuplicateSlotToRepair,
-            outstanding_requests::OutstandingRequests,
-            repair_weight::RepairWeight,
-            serve_repair::{
-                REPAIR_PEERS_CACHE_CAPACITY, RepairPeers, RepairProtocol, RepairRequestHeader,
-                ServeRepair, ShredRepairType,
-            },
+    crate::repair::{
+        outstanding_requests::OutstandingRequests,
+        repair_weight::RepairWeight,
+        serve_repair::{
+            REPAIR_PEERS_CACHE_CAPACITY, RepairPeers, RepairProtocol, RepairRequestHeader,
+            ServeRepair, ShredRepairType,
         },
     },
-    agave_votor_messages::{VerifiedVoterSlotsReceiver, migration::MigrationStatus},
+    agave_bls_sigverify::pubkeys::{VerifiedVotorSlotsMessage, VoteAccountPubkeys},
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     ahash::AHashMap,
     bytes::Bytes,
-    crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender},
+    crossbeam_channel::Receiver as CrossbeamReceiver,
     lazy_lru::LruCache,
-    rand::prelude::IndexedRandom as _,
     solana_clock::Slot,
     solana_epoch_schedule::EpochSchedule,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_hash::Hash,
     solana_keypair::Signer,
     solana_ledger::{
         blockstore::Blockstore,
-        blockstore_meta::{BlockLocation, SlotMetaRepair},
-        shred,
+        blockstore_db::DBPinnableSlice,
+        blockstore_meta::{BlockLocation, NextSlots, SlotMetaRepair},
     },
     solana_measure::measure::Measure,
     solana_net_utils::{PinnedXdpSender, Protocol},
@@ -54,8 +46,6 @@ use {
         time::{Duration, Instant},
     },
 };
-#[cfg(test)]
-use {crate::repair::duplicate_repair_status::DuplicateSlotRepairStatus, solana_keypair::Keypair};
 
 // Time to defer repair requests after repair observes, or infers from a later
 // FEC, that the missing shred's FEC set has started arriving. Value was derived
@@ -67,12 +57,6 @@ const FEC_REPAIR_DELAY: Duration = Duration::from_millis(250);
 // expected network delays in requesting repairs and receiving shreds.
 pub(crate) const REPAIR_REQUEST_TIMEOUT_MS: u64 = 150;
 
-// When requesting repair for a specific shred through the admin RPC, we will
-// request up to NUM_PEERS_TO_SAMPLE_FOR_REPAIRS in the event a specific, valid
-// target node is not provided. This number was chosen to provide reasonable
-// chance of sampling duplicate in the event of cluster partition.
-const NUM_PEERS_TO_SAMPLE_FOR_REPAIRS: usize = 10;
-
 // Minimum initial capacity for FEC set observations in a slot. This is to avoid
 // frequent reallocations for typical mainnet blocks while still letting unusually
 // large blocks grow lazily.
@@ -80,7 +64,7 @@ const MIN_FEC_SET_OBSERVATION_CAPACITY: usize = 32;
 
 /// Returns the fixed-size FEC set ordinal containing `shred_index`.
 fn fec_set_ordinal(shred_index: u64) -> usize {
-    shred_index as usize / shred::DATA_SHREDS_PER_FEC_BLOCK
+    shred_index as usize / DATA_SHREDS_PER_FEC_BLOCK
 }
 
 /// Per-slot repair timing tracked at FEC granularity.
@@ -264,15 +248,7 @@ impl RepairEligibility {
     }
 }
 
-pub type AncestorDuplicateSlotsSender = CrossbeamSender<AncestorDuplicateSlotToRepair>;
-pub type AncestorDuplicateSlotsReceiver = CrossbeamReceiver<AncestorDuplicateSlotToRepair>;
-pub type ConfirmedSlotsSender = CrossbeamSender<Vec<Slot>>;
-pub type ConfirmedSlotsReceiver = CrossbeamReceiver<Vec<Slot>>;
-pub type DumpedSlotsSender = CrossbeamSender<Vec<(Slot, Hash)>>;
-pub type DumpedSlotsReceiver = CrossbeamReceiver<Vec<(Slot, Hash)>>;
 pub type OutstandingShredRepairs = OutstandingRequests<ShredRepairType, BlockLocation>;
-pub type PopularPrunedForksSender = CrossbeamSender<Vec<Slot>>;
-pub type PopularPrunedForksReceiver = CrossbeamReceiver<Vec<Slot>>;
 
 #[derive(Default, Debug)]
 pub struct SlotRepairs {
@@ -391,11 +367,9 @@ impl RepairStats {
 #[derive(Default, Debug)]
 pub struct RepairTiming {
     pub set_root_us: u64,
-    pub dump_slots_us: u64,
     pub get_votes_us: u64,
     pub add_voters_us: u64,
     pub purge_outstanding_repairs_us: u64,
-    pub handle_popular_pruned_forks_us: u64,
     pub get_best_orphans_us: u64,
     pub get_best_shreds_us: u64,
     pub get_unknown_last_index_us: u64,
@@ -409,17 +383,11 @@ impl RepairTiming {
         datapoint_info!(
             "repair_service-repair_timing",
             ("set-root-us", self.set_root_us, i64),
-            ("dump-slots-us", self.dump_slots_us, i64),
             ("get-votes-us", self.get_votes_us, i64),
             ("add-voters-us", self.add_voters_us, i64),
             (
                 "purge-outstanding-repairs-us",
                 self.purge_outstanding_repairs_us,
-                i64
-            ),
-            (
-                "handle-popular-pruned-forks-us",
-                self.handle_popular_pruned_forks_us,
                 i64
             ),
             ("get-best-orphans-us", self.get_best_orphans_us, i64),
@@ -442,6 +410,9 @@ impl RepairTiming {
 
 #[derive(Default, Debug)]
 pub struct BestRepairsStats {
+    /// Full-slot cache lookups for weighted candidate visits only.
+    pub weighted_shreds_cache_hits: u64,
+    pub weighted_shreds_cache_misses: u64,
     pub call_count: u64,
     pub num_orphan_slots: u64,
     pub num_orphan_repairs: u64,
@@ -487,6 +458,16 @@ impl BestRepairsStats {
         datapoint_info!(
             "serve_repair-best-repairs",
             ("call-count", self.call_count, i64),
+            (
+                "weighted-shreds-cache-hits",
+                self.weighted_shreds_cache_hits,
+                i64
+            ),
+            (
+                "weighted-shreds-cache-misses",
+                self.weighted_shreds_cache_misses,
+                i64
+            ),
             ("orphan-slots", self.num_orphan_slots, i64),
             ("orphan-repairs", self.num_orphan_repairs, i64),
             ("best-shreds-slots", self.num_best_shreds_slots, i64),
@@ -522,8 +503,6 @@ impl BestRepairsStats {
 }
 
 pub const MAX_REPAIR_LENGTH: usize = 512;
-pub const MAX_REPAIR_PER_DUPLICATE: usize = 20;
-pub const MAX_DUPLICATE_WAIT_MS: usize = 10_000;
 pub const REPAIR_MS: u64 = 1;
 pub const MAX_ORPHANS: usize = 5;
 pub const MAX_UNKNOWN_LAST_INDEX_REPAIRS: usize = 10;
@@ -533,9 +512,7 @@ pub const MAX_CLOSEST_COMPLETION_REPAIRS: usize = 100;
 pub struct RepairInfo {
     pub bank_forks: Arc<RwLock<BankForks>>,
     pub cluster_info: Arc<ClusterInfo>,
-    pub cluster_slots: Arc<ClusterSlots>,
     pub epoch_schedule: EpochSchedule,
-    pub ancestor_duplicate_slots_sender: AncestorDuplicateSlotsSender,
     // Validators from which repairs are requested
     pub repair_validators: Option<HashSet<Pubkey>>,
     // Validators which should be given priority when serving
@@ -557,33 +534,70 @@ impl Default for RepairSlotRange {
 }
 
 struct RepairChannels {
-    verified_voter_slots_receiver: VerifiedVoterSlotsReceiver,
-    dumped_slots_receiver: DumpedSlotsReceiver,
-    popular_pruned_forks_sender: PopularPrunedForksSender,
+    verified_voter_slots_receiver: CrossbeamReceiver<VerifiedVotorSlotsMessage>,
 }
 
 pub struct RepairServiceChannels {
     repair_channels: RepairChannels,
-    ancestors_hashes_channels: AncestorHashesChannels,
 }
 
 impl RepairServiceChannels {
     pub fn new(
-        verified_voter_slots_receiver: VerifiedVoterSlotsReceiver,
-        dumped_slots_receiver: DumpedSlotsReceiver,
-        popular_pruned_forks_sender: PopularPrunedForksSender,
-        ancestor_hashes_replay_update_receiver: AncestorHashesReplayUpdateReceiver,
+        verified_voter_slots_receiver: CrossbeamReceiver<VerifiedVotorSlotsMessage>,
     ) -> Self {
         Self {
             repair_channels: RepairChannels {
                 verified_voter_slots_receiver,
-                dumped_slots_receiver,
-                popular_pruned_forks_sender,
-            },
-            ancestors_hashes_channels: AncestorHashesChannels {
-                ancestor_hashes_replay_update_receiver,
             },
         }
+    }
+}
+
+/// Caches child links for slots known to be full across repair iterations.
+///
+/// Full slots do not need to be checked for missing shreds again, but their [`NextSlots`] can
+/// still change when Blockstore inserts or removes descendants. `slot_meta_topology_generation`
+/// records the Blockstore topology generation for which `entries` are valid. Before each
+/// traversal, [`Self::invalidate_if_stale`] clears all entries if Blockstore has advanced that
+/// generation. Root advancement prunes older entries separately through
+/// [`Self::retain_from_root`].
+struct FullSlotsCache {
+    /// Maps each cached full slot to its children in Blockstore.
+    entries: AHashMap<Slot, NextSlots>,
+    /// Blockstore metadata generation observed when `entries` was last validated.
+    slot_meta_topology_generation: u64,
+}
+
+impl FullSlotsCache {
+    fn new(blockstore: &Blockstore) -> Self {
+        Self {
+            entries: AHashMap::new(),
+            slot_meta_topology_generation: blockstore.slot_meta_topology_generation(),
+        }
+    }
+
+    fn retain_from_root(&mut self, root: Slot) {
+        self.entries.retain(|slot, _next_slots| *slot >= root);
+    }
+
+    /// Clears cached child links if Blockstore metadata changed since they were last validated.
+    ///
+    /// This must run before the cache is used for a repair traversal. Adopting the current
+    /// generation only after clearing the entries keeps the map and its generation synchronized.
+    fn invalidate_if_stale(&mut self, blockstore: &Blockstore) {
+        let current_generation = blockstore.slot_meta_topology_generation();
+        if current_generation != self.slot_meta_topology_generation {
+            self.entries.clear();
+            self.slot_meta_topology_generation = current_generation;
+        }
+    }
+
+    /// Exposes the validated entries for traversal lookups and cache population.
+    ///
+    /// [`Self::invalidate_if_stale`] must be called before using the returned map in a new repair
+    /// traversal.
+    fn entries_mut(&mut self) -> &mut AHashMap<Slot, NextSlots> {
+        &mut self.entries
     }
 }
 
@@ -593,15 +607,14 @@ struct RepairTracker {
     serve_repair: ServeRepair,
     repair_metrics: RepairMetrics,
     peers_cache: LruCache<u64, RepairPeers>,
-    popular_pruned_forks_requests: HashSet<Slot>,
     // Maps a repair that may still be outstanding to the timestamp it was requested.
     outstanding_repairs: HashMap<ShredRepairType, u64>,
     repair_eligibility: RepairEligibility,
+    full_slots_cache: FullSlotsCache,
 }
 
 pub struct RepairService {
     t_repair: JoinHandle<()>,
-    ancestor_hashes_service: Option<AncestorHashesService>,
 }
 
 impl RepairService {
@@ -609,7 +622,6 @@ impl RepairService {
         blockstore: Arc<Blockstore>,
         exit: Arc<AtomicBool>,
         repair_socket: Arc<UdpSocket>,
-        ancestor_hashes_socket: Arc<UdpSocket>,
         repair_info: RepairInfo,
         outstanding_requests: Arc<RwLock<OutstandingShredRepairs>>,
         repair_service_channels: RepairServiceChannels,
@@ -635,85 +647,46 @@ impl RepairService {
                 .unwrap()
         };
 
-        let ancestor_hashes_service = AncestorHashesService::new(
-            exit,
-            blockstore,
-            ancestor_hashes_socket,
-            repair_service_channels.ancestors_hashes_channels,
-            repair_info,
-        );
-
-        RepairService {
-            t_repair,
-            ancestor_hashes_service,
-        }
+        RepairService { t_repair }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_weighting_heuristic(
         blockstore: &Blockstore,
         root_bank: Arc<Bank>,
         repair_weight: &mut RepairWeight,
-        popular_pruned_forks_requests: &mut HashSet<Slot>,
-        dumped_slots_receiver: &DumpedSlotsReceiver,
-        verified_voter_slots_receiver: &VerifiedVoterSlotsReceiver,
-        migration_status: &MigrationStatus,
+        verified_voter_slots_receiver: &CrossbeamReceiver<VerifiedVotorSlotsMessage>,
         repair_metrics: &mut RepairMetrics,
+        full_slots_cache: &mut FullSlotsCache,
     ) {
-        if repair_weight.is_pruned_tree_tracking_enabled()
-            && migration_status.is_alpenglow_enabled()
-        {
-            repair_weight.disable_pruned_tree_tracking();
-            popular_pruned_forks_requests.clear();
-        }
-
         // Purge outdated slots from the weighting heuristic
         let mut set_root_us = Measure::start("set_root_us");
+        let old_root = repair_weight.root();
         repair_weight.set_root(root_bank.slot());
+        if repair_weight.root() != old_root {
+            full_slots_cache.retain_from_root(repair_weight.root());
+        }
         set_root_us.stop();
 
-        // Remove dumped slots from the weighting heuristic
-        let mut dump_slots_us = Measure::start("dump_slots_us");
-        dumped_slots_receiver
-            .try_iter()
-            .for_each(|slot_hash_keys_to_dump| {
-                // Currently we don't use the correct_hash in repair. Since this dumped
-                // slot is DuplicateConfirmed, we have a >= 52% chance on receiving the
-                // correct version.
-                for (slot, _correct_hash) in slot_hash_keys_to_dump {
-                    // `slot` is dumped in blockstore wanting to be repaired, we orphan it along with
-                    // descendants while copying the weighting heuristic so that it can be
-                    // repaired with correct ancestor information
-                    //
-                    // We still check to see if this slot is too old, as bank forks root
-                    // might have been updated in between the send and our receive. If that
-                    // is the case we can safely ignore this dump request as the slot in
-                    // question would have already been purged in `repair_weight.set_root`
-                    // and there is no chance of it being part of the rooted path.
-                    if slot >= repair_weight.root() {
-                        let dumped_slots = repair_weight.split_off(slot);
-                        // Remove from outstanding ancestor hashes requests. Also clean any
-                        // requests that might have been since fixed
-                        popular_pruned_forks_requests.retain(|slot| {
-                            !dumped_slots.contains(slot) && repair_weight.is_pruned(*slot)
-                        });
-                    }
-                }
-            });
-        dump_slots_us.stop();
+        full_slots_cache.invalidate_if_stale(blockstore);
 
         // Add new votes to the weighting heuristic
         let mut get_votes_us = Measure::start("get_votes_us");
-        let mut slot_to_vote_pubkeys: HashMap<Slot, Vec<Pubkey>> = HashMap::new();
-        verified_voter_slots_receiver
-            .try_iter()
-            .for_each(|(vote_pubkey, vote_slots)| {
-                for slot in vote_slots {
-                    slot_to_vote_pubkeys
-                        .entry(slot)
-                        .or_default()
-                        .push(vote_pubkey);
+        let mut slot_to_vote_pubkeys = HashMap::new();
+        for (slot, pubkeys) in verified_voter_slots_receiver.try_iter() {
+            match slot_to_vote_pubkeys.entry(slot) {
+                Entry::Vacant(e) => {
+                    let pubkeys = match pubkeys {
+                        VoteAccountPubkeys::Shared(p) => Arc::unwrap_or_clone(p),
+                        VoteAccountPubkeys::Owned(p) => p,
+                    };
+                    e.insert(pubkeys);
                 }
-            });
+                Entry::Occupied(e) => {
+                    e.into_mut().extend_from_slice(pubkeys.as_slice());
+                }
+            }
+        }
         get_votes_us.stop();
 
         let mut add_voters_us = Measure::start("add_voters_us");
@@ -726,19 +699,20 @@ impl RepairService {
         add_voters_us.stop();
 
         repair_metrics.timing.set_root_us += set_root_us.as_us();
-        repair_metrics.timing.dump_slots_us += dump_slots_us.as_us();
         repair_metrics.timing.get_votes_us += get_votes_us.as_us();
         repair_metrics.timing.add_voters_us += add_voters_us.as_us();
     }
 
-    fn identify_repairs(
-        blockstore: &Blockstore,
+    fn identify_repairs<'db>(
+        blockstore: &'db Blockstore,
+        pinnable_slice: &mut DBPinnableSlice<'db>,
         root_bank: Arc<Bank>,
         _repair_info: &RepairInfo,
         repair_weight: &mut RepairWeight,
         repair_eligibility: &mut RepairEligibility,
         outstanding_repairs: &mut HashMap<ShredRepairType, u64>,
         repair_metrics: &mut RepairMetrics,
+        full_slots_cache: &mut AHashMap<Slot, NextSlots>,
     ) -> Vec<ShredRepairType> {
         let mut purge_outstanding_repairs_us = Measure::start("purge_outstanding_repairs_us");
         // Purge old entries. They've either completed or need to be retried.
@@ -751,6 +725,7 @@ impl RepairService {
 
         repair_weight.get_best_weighted_repairs(
             blockstore,
+            pinnable_slice,
             root_bank.epoch_stakes_map(),
             root_bank.epoch_schedule(),
             MAX_ORPHANS,
@@ -760,40 +735,8 @@ impl RepairService {
             repair_eligibility,
             repair_metrics,
             outstanding_repairs,
+            full_slots_cache,
         )
-    }
-
-    fn handle_popular_pruned_forks(
-        root_bank: Arc<Bank>,
-        repair_weight: &mut RepairWeight,
-        popular_pruned_forks_requests: &mut HashSet<Slot>,
-        popular_pruned_forks_sender: &PopularPrunedForksSender,
-        repair_metrics: &mut RepairMetrics,
-    ) {
-        let mut handle_popular_pruned_forks_us = Measure::start("handle_popular_pruned_forks_us");
-        let mut popular_pruned_forks = repair_weight
-            .get_popular_pruned_forks(root_bank.epoch_stakes_map(), root_bank.epoch_schedule());
-        // Check if we've already sent a request along this pruned fork
-        popular_pruned_forks.retain(|slot| {
-            if popular_pruned_forks_requests
-                .iter()
-                .any(|prev_req_slot| repair_weight.same_tree(*slot, *prev_req_slot))
-            {
-                false
-            } else {
-                popular_pruned_forks_requests.insert(*slot);
-                true
-            }
-        });
-        if !popular_pruned_forks.is_empty() {
-            warn!("Notifying repair of popular pruned forks {popular_pruned_forks:?}");
-            popular_pruned_forks_sender
-                .send(popular_pruned_forks)
-                .unwrap_or_else(|err| error!("failed to send popular pruned forks {err}"));
-        }
-        handle_popular_pruned_forks_us.stop();
-        repair_metrics.timing.handle_popular_pruned_forks_us +=
-            handle_popular_pruned_forks_us.as_us();
     }
 
     fn build_and_send_repair_batch(
@@ -838,15 +781,11 @@ impl RepairService {
                 }
             } else {
                 let batch = batch.iter().map(|(bytes, addr)| (bytes, addr));
-                match batch_send(repair_socket, batch) {
-                    Ok(()) => (),
-                    Err(SendPktsError::IoError(err, num_failed)) => {
-                        error!(
-                            "{} batch_send failed to send {num_failed}/{num_pkts} packets first \
-                             error {err:?}",
-                            repair_info.cluster_info.id()
-                        );
-                    }
+                if let Err(SendPktsError::IoError(err)) = batch_send(repair_socket, batch) {
+                    error!(
+                        "{} batch_send failed to send a batch of {num_pkts} packets: {err:?}",
+                        repair_info.cluster_info.id()
+                    );
                 }
             }
         }
@@ -856,20 +795,18 @@ impl RepairService {
         repair_metrics.timing.send_batch_us += send_batch_us.as_us();
     }
 
-    fn run_repair_iteration(
-        blockstore: &Blockstore,
+    fn run_repair_iteration<'db>(
+        blockstore: &'db Blockstore,
+        pinnable_slice: &mut DBPinnableSlice<'db>,
         repair_channels: &RepairChannels,
         repair_info: &RepairInfo,
         repair_tracker: &mut RepairTracker,
         outstanding_requests: &RwLock<OutstandingShredRepairs>,
         repair_socket: &UdpSocket,
         xdp_sender: Option<&PinnedXdpSender>,
-        migration_status: &MigrationStatus,
     ) {
         let RepairChannels {
             verified_voter_slots_receiver,
-            dumped_slots_receiver,
-            popular_pruned_forks_sender,
         } = repair_channels;
         let RepairTracker {
             sharable_banks,
@@ -877,9 +814,9 @@ impl RepairService {
             serve_repair,
             repair_metrics,
             peers_cache,
-            popular_pruned_forks_requests,
             outstanding_repairs,
             repair_eligibility,
+            full_slots_cache,
         } = repair_tracker;
         let root_bank = sharable_banks.root();
 
@@ -887,32 +824,22 @@ impl RepairService {
             blockstore,
             root_bank.clone(),
             repair_weight,
-            popular_pruned_forks_requests,
-            dumped_slots_receiver,
             verified_voter_slots_receiver,
-            migration_status,
             repair_metrics,
+            full_slots_cache,
         );
 
         let repairs = Self::identify_repairs(
             blockstore,
+            pinnable_slice,
             root_bank.clone(),
             repair_info,
             repair_weight,
             repair_eligibility,
             outstanding_repairs,
             repair_metrics,
+            full_slots_cache.entries_mut(),
         );
-
-        if !migration_status.is_alpenglow_enabled() {
-            Self::handle_popular_pruned_forks(
-                root_bank.clone(),
-                repair_weight,
-                popular_pruned_forks_requests,
-                popular_pruned_forks_sender,
-                repair_metrics,
-            );
-        }
 
         Self::build_and_send_repair_batch(
             serve_repair,
@@ -935,13 +862,7 @@ impl RepairService {
         outstanding_requests: &RwLock<OutstandingShredRepairs>,
         xdp_sender: Option<PinnedXdpSender>,
     ) {
-        let (sharable_banks, migration_status) = {
-            let bank_forks_r = repair_info.bank_forks.read().unwrap();
-            (
-                bank_forks_r.sharable_banks(),
-                bank_forks_r.migration_status(),
-            )
-        };
+        let sharable_banks = repair_info.bank_forks.read().unwrap().sharable_banks();
         let root_bank_slot = sharable_banks.root().slot();
         let mut repair_tracker = RepairTracker {
             sharable_banks: sharable_banks.clone(),
@@ -952,26 +873,26 @@ impl RepairService {
                     sharable_banks,
                     repair_info.repair_whitelist.clone(),
                     Box::new(StandardRepairHandler::new(blockstore.clone())),
-                    migration_status.clone(),
                 )
             },
             repair_metrics: RepairMetrics::default(),
             peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),
-            popular_pruned_forks_requests: HashSet::new(),
             outstanding_repairs: HashMap::new(),
             repair_eligibility: RepairEligibility::default(),
+            full_slots_cache: FullSlotsCache::new(&blockstore),
         };
 
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
         while !exit.load(Ordering::Relaxed) {
             Self::run_repair_iteration(
                 blockstore.as_ref(),
+                &mut pinnable_slice,
                 &repair_channels,
                 &repair_info,
                 &mut repair_tracker,
                 outstanding_requests,
                 repair_socket,
                 xdp_sender.as_ref(),
-                migration_status.as_ref(),
             );
             repair_tracker.repair_metrics.maybe_report();
             sleep(Duration::from_millis(REPAIR_MS));
@@ -1027,19 +948,30 @@ impl RepairService {
         }
     }
 
-    /// Repairs any fork starting at the input slot (uses blockstore for fork info)
-    pub fn generate_repairs_for_fork(
-        blockstore: &Blockstore,
+    /// Repairs a Blockstore fork starting at `slot`, reusing validated metadata for full slots.
+    ///
+    /// Full slots cannot need shred repair, so their child topology is retained across repair
+    /// iterations and reused by the remaining repair strategies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_repairs_for_fork<'db>(
+        blockstore: &'db Blockstore,
+        pinnable_slice: &mut DBPinnableSlice<'db>,
         repairs: &mut Vec<ShredRepairType>,
         max_repairs: usize,
         slot: Slot,
+        full_slots_cache: &mut AHashMap<Slot, NextSlots>,
         repair_eligibility: &mut RepairEligibility,
         outstanding_repairs: &mut HashMap<ShredRepairType, u64>,
     ) {
         let mut pending_slots = vec![slot];
         while repairs.len() < max_repairs && !pending_slots.is_empty() {
             let slot = pending_slots.pop().unwrap();
-            if let Some(slot_meta) = blockstore.meta_repair(slot).unwrap() {
+            if let Some(next_slots) = full_slots_cache.get(&slot) {
+                pending_slots.extend(next_slots.iter().copied());
+                continue;
+            }
+            if let Some(slot_meta) = blockstore.meta_repair_into(slot, pinnable_slice).unwrap() {
+                let is_full = slot_meta.is_full();
                 let new_repairs = Self::generate_repairs_for_slot(
                     blockstore,
                     slot,
@@ -1050,103 +982,48 @@ impl RepairService {
                 );
                 repairs.extend(new_repairs);
                 let next_slots = slot_meta.next_slots;
-                pending_slots.extend(next_slots);
+                if is_full {
+                    pending_slots.extend(next_slots.iter().copied());
+                    full_slots_cache.insert(slot, next_slots);
+                } else {
+                    pending_slots.extend(next_slots);
+                }
             } else {
                 break;
             }
         }
     }
 
-    fn get_repair_peers(
-        cluster_info: Arc<ClusterInfo>,
-        cluster_slots: Arc<ClusterSlots>,
-        slot: u64,
-    ) -> Vec<(Pubkey, SocketAddr)> {
-        // Find the repair peers that have this slot frozen.
-        let Some(peers_with_slot) = cluster_slots.lookup(slot) else {
-            warn!("No repair peers have frozen slot: {slot}");
-            return vec![];
-        };
-
-        // Filter out any peers that don't have a valid repair socket.
-        let repair_peers: Vec<(Pubkey, SocketAddr, u32)> = peers_with_slot
-            .iter()
-            .filter_map(|(pubkey, stake)| {
-                let peer_repair_addr = cluster_info
-                    .lookup_contact_info(pubkey, |node| node.serve_repair(Protocol::UDP));
-                if let Some(Some(peer_repair_addr)) = peer_repair_addr {
-                    trace!("Repair peer {pubkey} has a valid repair socket: {peer_repair_addr:?}");
-                    Some((
-                        *pubkey,
-                        peer_repair_addr,
-                        (stake / solana_native_token::LAMPORTS_PER_SOL) as u32,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Sample a subset of the repair peers weighted by stake.
-        let mut rng = rand::rng();
-        let Ok(weighted_sample_repair_peers) = repair_peers.choose_multiple_weighted(
-            &mut rng,
-            NUM_PEERS_TO_SAMPLE_FOR_REPAIRS,
-            |(_, _, stake)| *stake,
-        ) else {
-            return vec![];
-        };
-
-        // Return the pubkey and repair socket address for the sampled peers.
-        weighted_sample_repair_peers
-            .collect::<Vec<_>>()
-            .iter()
-            .map(|(pubkey, addr, _)| (*pubkey, *addr))
-            .collect()
-    }
-
+    /// Sends a repair request for the shred to `pubkey`.
+    ///
+    /// Returns false without sending if `pubkey` has no valid serve-repair socket.
     pub fn request_repair_for_shred_from_peer(
         cluster_info: Arc<ClusterInfo>,
-        cluster_slots: Arc<ClusterSlots>,
-        pubkey: Option<Pubkey>,
+        pubkey: Pubkey,
         slot: u64,
         shred_index: u64,
         repair_socket: &UdpSocket,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
-    ) {
-        let mut repair_peers = vec![];
-
-        // Check validity of passed in peer.
-        if let Some(pubkey) = pubkey {
-            let peer_repair_addr =
-                cluster_info.lookup_contact_info(&pubkey, |node| node.serve_repair(Protocol::UDP));
-            if let Some(Some(peer_repair_addr)) = peer_repair_addr {
-                trace!("Repair peer {pubkey} has valid repair socket: {peer_repair_addr:?}");
-                repair_peers.push((pubkey, peer_repair_addr));
-            }
+    ) -> bool {
+        let peer_repair_addr =
+            cluster_info.lookup_contact_info(&pubkey, |node| node.serve_repair(Protocol::UDP));
+        let Some(Some(peer_repair_addr)) = peer_repair_addr else {
+            return false;
         };
-
-        // Select weighted sample of valid peers if no valid peer was passed in.
-        if repair_peers.is_empty() {
-            debug!(
-                "No pubkey was provided or no valid repair socket was found. Sampling a set of \
-                 repair peers instead."
-            );
-            repair_peers = Self::get_repair_peers(cluster_info.clone(), cluster_slots, slot);
+        if !cluster_info.socket_addr_space().check(&peer_repair_addr) {
+            return false;
         }
-
-        // Send repair request to each peer.
-        for (pubkey, peer_repair_addr) in repair_peers {
-            Self::request_repair_for_shred_from_address(
-                cluster_info.clone(),
-                pubkey,
-                peer_repair_addr,
-                slot,
-                shred_index,
-                repair_socket,
-                outstanding_repair_requests.clone(),
-            );
-        }
+        trace!("Repair peer {pubkey} has valid repair socket: {peer_repair_addr:?}");
+        Self::request_repair_for_shred_from_address(
+            cluster_info,
+            pubkey,
+            peer_repair_addr,
+            slot,
+            shred_index,
+            repair_socket,
+            outstanding_repair_requests,
+        );
+        true
     }
 
     fn request_repair_for_shred_from_address(
@@ -1182,10 +1059,10 @@ impl RepairService {
 
         // Send packet batch
         match batch_send(repair_socket, reqs) {
-            Ok(()) => {
+            Ok(_) => {
                 debug!("successfully sent repair request to {pubkey} / {address}!");
             }
-            Err(SendPktsError::IoError(err, _num_failed)) => {
+            Err(SendPktsError::IoError(err)) => {
                 error!("batch_send failed to send packet - error = {err:?}");
             }
         }
@@ -1241,161 +1118,8 @@ impl RepairService {
         repairs
     }
 
-    #[cfg(test)]
-    fn generate_duplicate_repairs_for_slot(
-        blockstore: &Blockstore,
-        slot: Slot,
-    ) -> Option<Vec<ShredRepairType>> {
-        if let Some(slot_meta) = blockstore.meta_repair(slot).unwrap() {
-            if slot_meta.is_full() {
-                // If the slot is full, no further need to repair this slot
-                None
-            } else {
-                let mut repair_eligibility = RepairEligibility::default();
-                repair_eligibility.observe_slot_as_elapsed_for_tests(slot, &slot_meta);
-                Some(Self::generate_repairs_for_slot(
-                    blockstore,
-                    slot,
-                    &slot_meta,
-                    &mut repair_eligibility,
-                    MAX_REPAIR_PER_DUPLICATE,
-                    &mut HashMap::default(),
-                ))
-            }
-        } else {
-            error!("Slot meta for duplicate slot does not exist, cannot generate repairs");
-            // Filter out this slot from the set of duplicates to be repaired as
-            // the SlotMeta has to exist for duplicates to be generated
-            None
-        }
-    }
-
-    #[cfg(test)]
-    fn generate_and_send_duplicate_repairs(
-        duplicate_slot_repair_statuses: &mut HashMap<Slot, DuplicateSlotRepairStatus>,
-        cluster_slots: &ClusterSlots,
-        blockstore: &Blockstore,
-        serve_repair: &ServeRepair,
-        repair_stats: &mut RepairStats,
-        repair_socket: &UdpSocket,
-        repair_validators: &Option<HashSet<Pubkey>>,
-        outstanding_requests: &RwLock<OutstandingShredRepairs>,
-        identity_keypair: &Keypair,
-    ) {
-        duplicate_slot_repair_statuses.retain(|slot, status| {
-            Self::update_duplicate_slot_repair_addr(
-                *slot,
-                status,
-                cluster_slots,
-                serve_repair,
-                repair_validators,
-                &identity_keypair.pubkey(),
-            );
-            if let Some((repair_pubkey, repair_addr)) = status.repair_pubkey_and_addr {
-                let repairs = Self::generate_duplicate_repairs_for_slot(blockstore, *slot);
-
-                if let Some(repairs) = repairs {
-                    let mut outstanding_requests = outstanding_requests.write().unwrap();
-                    for repair_type in repairs {
-                        let location = repair_type
-                            .block_id()
-                            .map_or(BlockLocation::Original, |block_id| {
-                                BlockLocation::Alternate { block_id }
-                            });
-                        let nonce = outstanding_requests.add_request_with_metadata(
-                            repair_type,
-                            timestamp(),
-                            Some(location),
-                        );
-
-                        match serve_repair.map_repair_request(
-                            &repair_type,
-                            &repair_pubkey,
-                            repair_stats,
-                            nonce,
-                            identity_keypair,
-                        ) {
-                            Ok(req) => {
-                                if let Err(e) = repair_socket.send_to(&req, repair_addr) {
-                                    info!(
-                                        "repair req send_to {repair_pubkey} ({repair_addr}) error \
-                                         {e:?}"
-                                    );
-                                }
-                            }
-                            Err(e) => info!("map_repair_request err={e}"),
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            }
-        })
-    }
-
-    #[cfg(test)]
-    fn update_duplicate_slot_repair_addr(
-        slot: Slot,
-        status: &mut DuplicateSlotRepairStatus,
-        cluster_slots: &ClusterSlots,
-        serve_repair: &ServeRepair,
-        repair_validators: &Option<HashSet<Pubkey>>,
-        my_pubkey: &Pubkey,
-    ) {
-        let now = timestamp();
-        if status.repair_pubkey_and_addr.is_none()
-            || now.saturating_sub(status.start_ts) >= MAX_DUPLICATE_WAIT_MS as u64
-        {
-            status.repair_pubkey_and_addr = serve_repair
-                .repair_request_duplicate_compute_best_peer(
-                    slot,
-                    cluster_slots,
-                    repair_validators,
-                    my_pubkey,
-                );
-            status.start_ts = timestamp();
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn initiate_repair_for_duplicate_slot(
-        slot: Slot,
-        duplicate_slot_repair_statuses: &mut HashMap<Slot, DuplicateSlotRepairStatus>,
-        cluster_slots: &ClusterSlots,
-        serve_repair: &ServeRepair,
-        repair_validators: &Option<HashSet<Pubkey>>,
-        my_pubkey: &Pubkey,
-    ) {
-        // If we're already in the middle of repairing this, ignore the signal.
-        if duplicate_slot_repair_statuses.contains_key(&slot) {
-            return;
-        }
-        // Mark this slot as special repair, try to download from single
-        // validator to avoid corruption
-        let repair_pubkey_and_addr = serve_repair.repair_request_duplicate_compute_best_peer(
-            slot,
-            cluster_slots,
-            repair_validators,
-            my_pubkey,
-        );
-        let new_duplicate_slot_repair_status = DuplicateSlotRepairStatus {
-            correct_ancestor_to_repair: (slot, Hash::default()),
-            repair_pubkey_and_addr,
-            start_ts: timestamp(),
-        };
-        duplicate_slot_repair_statuses.insert(slot, new_duplicate_slot_repair_status);
-    }
-
     pub fn join(self) -> thread::Result<()> {
-        self.t_repair.join()?;
-        if let Some(ancestor_hashes_service) = self.ancestor_hashes_service {
-            ancestor_hashes_service.join()?;
-        }
-        Ok(())
+        self.t_repair.join()
     }
 }
 
@@ -1410,18 +1134,19 @@ mod test {
     use {
         super::*,
         crate::repair::serve_repair,
-        solana_gossip::{contact_info::ContactInfo, node::Node},
+        solana_gossip::contact_info::ContactInfo,
         solana_keypair::Keypair,
         solana_ledger::{
             blockstore::{
                 Blockstore, make_chaining_slot_entries, make_many_slot_entries, make_slot_entries,
             },
+            blockstore_meta::SlotMeta,
             genesis_utils::{GenesisConfigInfo, create_genesis_config},
             get_tmp_ledger_path_auto_delete,
             shred::max_ticks_per_n_shreds,
         },
         solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
-        solana_perf::packet::PacketRef,
+        solana_perf::packet::{BytesPacket, PACKET_DATA_SIZE},
         solana_runtime::bank::Bank,
         solana_signer::Signer,
         solana_time_utils::timestamp,
@@ -1432,6 +1157,70 @@ mod test {
         let keypair = Arc::new(Keypair::new());
         let contact_info = ContactInfo::new_localhost(&keypair.pubkey(), timestamp());
         ClusterInfo::new(contact_info, keypair, SocketAddrSpace::Unspecified)
+    }
+
+    #[test]
+    fn test_slot_meta_invalidation_clears_full_slots_cache() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let root_bank = bank_forks.read().unwrap().root_bank();
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let (_verified_voter_slots_sender, verified_voter_slots_receiver) =
+            crossbeam_channel::unbounded();
+        let mut repair_weight = RepairWeight::new(root_bank.slot());
+        let mut full_slots_cache = FullSlotsCache::new(&blockstore);
+        full_slots_cache.entries = AHashMap::from([(0, vec![1].into()), (1, vec![].into())]);
+        let mut repair_metrics = RepairMetrics::default();
+
+        let meta = SlotMeta {
+            slot: 42,
+            ..SlotMeta::default()
+        };
+        blockstore.put_meta(42, &meta).unwrap();
+        RepairService::update_weighting_heuristic(
+            &blockstore,
+            root_bank.clone(),
+            &mut repair_weight,
+            &verified_voter_slots_receiver,
+            &mut repair_metrics,
+            &mut full_slots_cache,
+        );
+
+        assert!(full_slots_cache.entries.is_empty());
+        full_slots_cache.entries.insert(0, NextSlots::new());
+        RepairService::update_weighting_heuristic(
+            &blockstore,
+            root_bank,
+            &mut repair_weight,
+            &verified_voter_slots_receiver,
+            &mut repair_metrics,
+            &mut full_slots_cache,
+        );
+        assert_eq!(full_slots_cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn test_full_slots_cache_retain_from_root() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut full_slots_cache = FullSlotsCache::new(&blockstore);
+        full_slots_cache.entries = AHashMap::from([
+            (1, NextSlots::new()),
+            (2, NextSlots::new()),
+            (3, NextSlots::new()),
+        ]);
+
+        full_slots_cache.retain_from_root(2);
+
+        assert_eq!(
+            full_slots_cache
+                .entries
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
+            HashSet::from([2, 3])
+        );
     }
 
     #[test]
@@ -1458,11 +1247,12 @@ mod test {
         );
 
         // Receive and translate repair packet
-        let mut packets = vec![solana_packet::Packet::default(); 1];
-        let _recv_count = solana_streamer::recvmmsg::recv_mmsg(&reader, &mut packets[..]).unwrap();
-        let packet = &packets[0];
-
-        let remote_request = PacketRef::from(packet).to_bytes_packet();
+        let mut buffer = vec![0u8; PACKET_DATA_SIZE];
+        let (nrecv, from) = reader
+            .recv_from(&mut buffer)
+            .expect("should receive the request");
+        buffer.truncate(nrecv);
+        let remote_request = BytesPacket::from_bytes(Some(&from), buffer);
         // Deserialize and check the request
         let deserialized =
             serve_repair::deserialize_request::<RepairProtocol>(&remote_request).unwrap();
@@ -1483,6 +1273,7 @@ mod test {
     pub fn test_repair_orphan() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
 
         // Create some orphan slots
         let (mut shreds, _) = make_slot_entries(1, 0, 1);
@@ -1493,6 +1284,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1502,6 +1294,7 @@ mod test {
                 &mut RepairEligibility::default(),
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             vec![
                 ShredRepairType::Orphan(2),
@@ -1514,6 +1307,7 @@ mod test {
     pub fn test_repair_empty_slot() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
 
         let (shreds, _) = make_slot_entries(2, 0, 1);
 
@@ -1526,6 +1320,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1535,6 +1330,7 @@ mod test {
                 &mut RepairEligibility::default(),
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             vec![ShredRepairType::HighestShred(0, 0)]
         );
@@ -1544,6 +1340,7 @@ mod test {
     pub fn test_generate_repairs() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
 
         let nth = 3;
         let num_slots = 2;
@@ -1582,6 +1379,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1591,6 +1389,7 @@ mod test {
                 &mut repair_eligibility,
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             vec![]
         );
@@ -1599,6 +1398,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1608,6 +1408,7 @@ mod test {
                 &mut repair_eligibility,
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             expected
         );
@@ -1615,6 +1416,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1624,6 +1426,7 @@ mod test {
                 &mut repair_eligibility,
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             )[..],
             expected[0..expected.len() - 2]
         );
@@ -1689,7 +1492,7 @@ mod test {
         );
 
         let slot = 1;
-        let missing_fec_start = shred::DATA_SHREDS_PER_FEC_BLOCK as u64;
+        let missing_fec_start = DATA_SHREDS_PER_FEC_BLOCK as u64;
         let future_fec_start = 2 * missing_fec_start;
         let shreds_by_index = make_shreds_by_index(slot, 0, future_fec_start);
         let shreds_to_insert: Vec<_> = (0..missing_fec_start)
@@ -1730,6 +1533,7 @@ mod test {
     pub fn test_generate_highest_repair() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
 
         let num_entries_per_slot = 100;
 
@@ -1755,6 +1559,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1764,6 +1569,7 @@ mod test {
                 &mut repair_eligibility,
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             vec![]
         );
@@ -1772,6 +1578,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut pinnable_slice,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1781,6 +1588,7 @@ mod test {
                 &mut repair_eligibility,
                 &mut RepairMetrics::default(),
                 &mut HashMap::default(),
+                &mut AHashMap::default(),
             ),
             expected
         );
@@ -1924,226 +1732,5 @@ mod test {
             RepairService::generate_repairs_in_range(&blockstore, usize::MAX, &repair_slot_range,),
             expected
         );
-    }
-
-    #[test]
-    pub fn test_generate_duplicate_repairs_for_slot() {
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
-        let dead_slot = 9;
-
-        // SlotMeta doesn't exist, should make no repairs
-        assert!(
-            RepairService::generate_duplicate_repairs_for_slot(&blockstore, dead_slot,).is_none()
-        );
-
-        // Insert some shreds to create a SlotMeta, should make repairs
-        let num_entries_per_slot = max_ticks_per_n_shreds(1, None) + 1;
-        let (mut shreds, _) = make_slot_entries(
-            dead_slot,     // slot
-            dead_slot - 1, // parent_slot
-            num_entries_per_slot,
-        );
-        blockstore
-            .insert_shreds(shreds[..shreds.len() - 1].to_vec(), false)
-            .unwrap();
-        assert!(
-            RepairService::generate_duplicate_repairs_for_slot(&blockstore, dead_slot,).is_some()
-        );
-
-        // SlotMeta is full, should make no repairs
-        blockstore
-            .insert_shreds(vec![shreds.pop().unwrap()], false)
-            .unwrap();
-        assert!(
-            RepairService::generate_duplicate_repairs_for_slot(&blockstore, dead_slot,).is_none()
-        );
-    }
-
-    #[test]
-    pub fn test_generate_and_send_duplicate_repairs() {
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let bank_forks = BankForks::new_rw_arc(bank);
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
-        let cluster_slots = ClusterSlots::default_for_tests();
-        let cluster_info = Arc::new(new_test_cluster_info());
-        let identity_keypair = cluster_info.keypair();
-        let serve_repair = {
-            let bank_forks_r = bank_forks.read().unwrap();
-            ServeRepair::new(
-                cluster_info,
-                bank_forks_r.sharable_banks(),
-                Arc::new(RwLock::new(HashSet::default())),
-                Box::new(StandardRepairHandler::new(blockstore.clone())),
-                bank_forks_r.migration_status(),
-            )
-        };
-        let mut duplicate_slot_repair_statuses = HashMap::new();
-        let dead_slot = 9;
-        let receive_socket = &bind_to_localhost_unique().expect("should bind - receive socket");
-        let duplicate_status = DuplicateSlotRepairStatus {
-            correct_ancestor_to_repair: (dead_slot, Hash::default()),
-            start_ts: u64::MAX,
-            repair_pubkey_and_addr: None,
-        };
-
-        // Insert some shreds to create a SlotMeta,
-        let num_entries_per_slot = max_ticks_per_n_shreds(1, None) + 1;
-        let (mut shreds, _) = make_slot_entries(dead_slot, dead_slot - 1, num_entries_per_slot);
-        blockstore
-            .insert_shreds(shreds[..shreds.len() - 1].to_vec(), false)
-            .unwrap();
-
-        duplicate_slot_repair_statuses.insert(dead_slot, duplicate_status);
-
-        // There is no repair_addr, so should not get filtered because the timeout
-        // `u64::MAX` has not expired
-        RepairService::generate_and_send_duplicate_repairs(
-            &mut duplicate_slot_repair_statuses,
-            &cluster_slots,
-            &blockstore,
-            &serve_repair,
-            &mut RepairStats::default(),
-            &bind_to_localhost_unique().expect("should bind - repair socket"),
-            &None,
-            &RwLock::new(OutstandingRequests::default()),
-            &identity_keypair,
-        );
-        assert!(
-            duplicate_slot_repair_statuses
-                .get(&dead_slot)
-                .unwrap()
-                .repair_pubkey_and_addr
-                .is_none()
-        );
-        assert!(duplicate_slot_repair_statuses.contains_key(&dead_slot));
-
-        // Give the slot a repair address
-        duplicate_slot_repair_statuses
-            .get_mut(&dead_slot)
-            .unwrap()
-            .repair_pubkey_and_addr =
-            Some((Pubkey::default(), receive_socket.local_addr().unwrap()));
-
-        // Slot is not yet full, should not get filtered from `duplicate_slot_repair_statuses`
-        RepairService::generate_and_send_duplicate_repairs(
-            &mut duplicate_slot_repair_statuses,
-            &cluster_slots,
-            &blockstore,
-            &serve_repair,
-            &mut RepairStats::default(),
-            &bind_to_localhost_unique().expect("should bind - repair socket"),
-            &None,
-            &RwLock::new(OutstandingRequests::default()),
-            &identity_keypair,
-        );
-        assert_eq!(duplicate_slot_repair_statuses.len(), 1);
-        assert!(duplicate_slot_repair_statuses.contains_key(&dead_slot));
-
-        // Insert rest of shreds. Slot is full, should get filtered from
-        // `duplicate_slot_repair_statuses`
-        blockstore
-            .insert_shreds(vec![shreds.pop().unwrap()], false)
-            .unwrap();
-        RepairService::generate_and_send_duplicate_repairs(
-            &mut duplicate_slot_repair_statuses,
-            &cluster_slots,
-            &blockstore,
-            &serve_repair,
-            &mut RepairStats::default(),
-            &bind_to_localhost_unique().expect("should bind - repair socket"),
-            &None,
-            &RwLock::new(OutstandingRequests::default()),
-            &identity_keypair,
-        );
-        assert!(duplicate_slot_repair_statuses.is_empty());
-    }
-
-    #[test]
-    pub fn test_update_duplicate_slot_repair_addr() {
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
-        let bank = Bank::new_for_tests(&genesis_config);
-        let bank_forks = BankForks::new_rw_arc(bank);
-        let dummy_addr = Some((
-            Pubkey::default(),
-            bind_to_localhost_unique()
-                .expect("should bind - dummy socket")
-                .local_addr()
-                .unwrap(),
-        ));
-        let cluster_info = Arc::new(new_test_cluster_info());
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
-        let serve_repair = {
-            let bank_forks_r = bank_forks.read().unwrap();
-            ServeRepair::new(
-                cluster_info.clone(),
-                bank_forks_r.sharable_banks(),
-                Arc::new(RwLock::new(HashSet::default())),
-                Box::new(StandardRepairHandler::new(blockstore)),
-                bank_forks_r.migration_status(),
-            )
-        };
-        let valid_repair_peer = Node::new_localhost().info;
-        let my_pubkey = cluster_info.id();
-
-        // Signal that this peer has confirmed the dead slot, and is thus
-        // a valid target for repair
-        let dead_slot = 9;
-        let cluster_slots = ClusterSlots::default_for_tests();
-        cluster_slots.fake_epoch_info_for_tests(HashMap::from([(*valid_repair_peer.pubkey(), 42)]));
-        cluster_slots.insert_node_id(dead_slot, *valid_repair_peer.pubkey());
-        cluster_info.insert_info(valid_repair_peer);
-
-        // Not enough time has passed, should not update the
-        // address
-        let mut duplicate_status = DuplicateSlotRepairStatus {
-            correct_ancestor_to_repair: (dead_slot, Hash::default()),
-            start_ts: u64::MAX,
-            repair_pubkey_and_addr: dummy_addr,
-        };
-        RepairService::update_duplicate_slot_repair_addr(
-            dead_slot,
-            &mut duplicate_status,
-            &cluster_slots,
-            &serve_repair,
-            &None,
-            &my_pubkey,
-        );
-        assert_eq!(duplicate_status.repair_pubkey_and_addr, dummy_addr);
-
-        // If the repair address is None, should try to update
-        let mut duplicate_status = DuplicateSlotRepairStatus {
-            correct_ancestor_to_repair: (dead_slot, Hash::default()),
-            start_ts: u64::MAX,
-            repair_pubkey_and_addr: None,
-        };
-        RepairService::update_duplicate_slot_repair_addr(
-            dead_slot,
-            &mut duplicate_status,
-            &cluster_slots,
-            &serve_repair,
-            &None,
-            &my_pubkey,
-        );
-        assert!(duplicate_status.repair_pubkey_and_addr.is_some());
-
-        // If sufficient time has passed, should try to update
-        let mut duplicate_status = DuplicateSlotRepairStatus {
-            correct_ancestor_to_repair: (dead_slot, Hash::default()),
-            start_ts: timestamp() - MAX_DUPLICATE_WAIT_MS as u64,
-            repair_pubkey_and_addr: dummy_addr,
-        };
-        RepairService::update_duplicate_slot_repair_addr(
-            dead_slot,
-            &mut duplicate_status,
-            &cluster_slots,
-            &serve_repair,
-            &None,
-            &my_pubkey,
-        );
-        assert_ne!(duplicate_status.repair_pubkey_and_addr, dummy_addr);
     }
 }

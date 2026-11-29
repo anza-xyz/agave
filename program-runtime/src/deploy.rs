@@ -1,15 +1,17 @@
 //! Program deployment functionality.
 
 #[cfg(feature = "metrics")]
-use {crate::program_metrics::LoadProgramMetrics, solana_svm_measure::measure::Measure};
+use {crate::program_cache::metrics::LoadProgramMetrics, solana_svm_measure::measure::Measure};
 use {
     crate::{
         invoke_context::InvokeContext,
-        loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironment},
-        program_cache_entry::ProgramCacheEntry,
+        program_cache::{
+            entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment,
+            owner::ProgramCacheEntryOwner, tx_batch::ProgramCacheForTxBatch,
+        },
     },
     solana_clock::Slot,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_sbpf::{
         elf::{ElfError, Executable},
@@ -21,7 +23,9 @@ use {
     std::{cell::RefCell, rc::Rc},
 };
 
-fn morph_into_deployment_environment(
+/// Derives the stricter environment that programs are verified against at
+/// deployment.
+pub fn morph_into_deployment_environment(
     from: ProgramRuntimeEnvironment,
     disable_sbpf_v0_v1_v2_deployment: bool,
 ) -> Result<BuiltinProgram<InvokeContext<'static, 'static>>, ElfError> {
@@ -100,30 +104,21 @@ pub fn deploy_program(
         verify_code_time.stop();
         load_program_metrics.verify_code_us = verify_code_time.as_us();
     }
-    // Reload but with program_runtime_environment
-    let executor = unsafe {
-        // SAFETY: The executable has been verified just above.
-        ProgramCacheEntry::reload(
-            loader_key,
-            program_runtime_environment,
-            deployment_slot,
-            programdata,
-            #[cfg(feature = "metrics")]
-            load_program_metrics,
-        )
-    }
-    .map_err(|err| {
-        ic_logger_msg!(log_collector, "{}", err);
-        InstructionError::InvalidAccountData
-    })?;
+    // Insert but with program_runtime_environment
+    let program_cache_entry = ProgramCacheEntry::new_unloaded(
+        deployment_slot,
+        ProgramCacheEntryOwner::try_from(loader_key)
+            .map_err(|_| InstructionError::InvalidAccountData)?,
+        program_runtime_environment,
+    );
     if let Some(old_entry) = program_cache_for_tx_batch.find(program_id) {
-        executor.stats.merge_from(&old_entry.stats);
+        program_cache_entry.stats.merge_from(&old_entry.stats);
     }
     #[cfg(feature = "metrics")]
     {
         load_program_metrics.program_id = program_id.to_string();
     }
-    program_cache_for_tx_batch.store_modified_entry(*program_id, Arc::new(executor));
+    program_cache_for_tx_batch.store_modified_entry(*program_id, Arc::new(program_cache_entry));
     Ok(())
 }
 
@@ -140,7 +135,8 @@ macro_rules! deploy_program {
             $invoke_context.program_cache_for_tx_batch.slot()
         );
         #[cfg(feature = "metrics")]
-        let mut load_program_metrics = $crate::program_metrics::LoadProgramMetrics::default();
+        let mut load_program_metrics =
+            $crate::program_cache::metrics::LoadProgramMetrics::default();
         $crate::deploy::deploy_program(
             $invoke_context.get_log_collector(),
             #[cfg(feature = "metrics")]

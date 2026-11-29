@@ -31,7 +31,7 @@ impl TargetCoreBpf {
 
         // The program account should exist.
         let program_account = bank
-            .get_account_with_fixed_root(program_address)
+            .get_account(program_address)
             .ok_or(CoreBpfMigrationError::AccountNotFound(*program_address))?;
 
         // The program account should be owned by the upgradeable loader.
@@ -47,7 +47,7 @@ impl TargetCoreBpf {
         }
 
         // The program account should have a pointer to its data account.
-        match program_account.deserialize_data::<UpgradeableLoaderState>()? {
+        match wincode::deserialize::<UpgradeableLoaderState>(program_account.data())? {
             UpgradeableLoaderState::Program {
                 programdata_address,
             } if programdata_address == program_data_address => (),
@@ -59,11 +59,9 @@ impl TargetCoreBpf {
         }
 
         // The program data account should exist.
-        let program_data_account = bank
-            .get_account_with_fixed_root(&program_data_address)
-            .ok_or(CoreBpfMigrationError::ProgramHasNoDataAccount(
-                *program_address,
-            ))?;
+        let program_data_account = bank.get_account(&program_data_address).ok_or(
+            CoreBpfMigrationError::ProgramHasNoDataAccount(*program_address),
+        )?;
 
         // The program data account should be owned by the upgradeable loader.
         if program_data_account.owner() != &bpf_loader_upgradeable::id() {
@@ -76,7 +74,7 @@ impl TargetCoreBpf {
             && let UpgradeableLoaderState::ProgramData {
                 upgrade_authority_address,
                 ..
-            } = bincode::deserialize(&program_data_account.data()[..programdata_metadata_size])?
+            } = wincode::deserialize(&program_data_account.data()[..programdata_metadata_size])?
         {
             return Ok(Self {
                 program_address: *program_address,
@@ -94,16 +92,15 @@ impl TargetCoreBpf {
 #[cfg(test)]
 mod tests {
     use {
-        super::*, crate::bank::tests::create_simple_test_bank, assert_matches::assert_matches,
-        solana_account::WritableAccount, solana_sdk_ids::bpf_loader_upgradeable,
+        super::*, crate::bank::tests::create_simple_test_bank, solana_account::WritableAccount,
+        solana_sdk_ids::bpf_loader_upgradeable, std::assert_matches,
     };
 
     fn store_account(bank: &Bank, address: &Pubkey, data: &[u8], owner: &Pubkey, executable: bool) {
         let space = data.len();
         let lamports = bank.get_minimum_balance_for_rent_exemption(space);
-        let mut account = AccountSharedData::new(lamports, space, owner);
+        let mut account = AccountSharedData::new_with_data(lamports, data.to_vec(), owner);
         account.set_executable(executable);
-        account.data_as_mut_slice().copy_from_slice(data);
         bank.store_account_and_update_capitalization(address, &account);
     }
 
@@ -124,7 +121,7 @@ mod tests {
         store_account(
             &bank,
             &program_address,
-            &bincode::serialize(&UpgradeableLoaderState::Program {
+            &wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address: program_data_address,
             })
             .unwrap(),
@@ -140,7 +137,7 @@ mod tests {
         store_account(
             &bank,
             &program_address,
-            &bincode::serialize(&UpgradeableLoaderState::Program {
+            &wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address: program_data_address,
             })
             .unwrap(),
@@ -162,7 +159,7 @@ mod tests {
         );
         assert_matches!(
             TargetCoreBpf::new_checked(&bank, &program_address).unwrap_err(),
-            CoreBpfMigrationError::BincodeError(..)
+            CoreBpfMigrationError::WincodeReadError(..)
         );
 
         // Fail if the program account does not have the correct state.
@@ -170,7 +167,7 @@ mod tests {
         store_account(
             &bank,
             &program_address,
-            &bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            &wincode::serialize(&UpgradeableLoaderState::ProgramData {
                 slot: 0,
                 upgrade_authority_address: Some(Pubkey::new_unique()),
             })
@@ -189,7 +186,7 @@ mod tests {
         store_account(
             &bank,
             &program_address,
-            &bincode::serialize(&UpgradeableLoaderState::Program {
+            &wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address: Pubkey::new_unique(), // Not the correct program data account
             })
             .unwrap(),
@@ -201,7 +198,7 @@ mod tests {
         store_account(
             &bank,
             &program_address,
-            &bincode::serialize(&UpgradeableLoaderState::Program {
+            &wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address: program_data_address,
             })
             .unwrap(),
@@ -219,7 +216,7 @@ mod tests {
         store_account(
             &bank,
             &program_data_address,
-            &bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            &wincode::serialize(&UpgradeableLoaderState::ProgramData {
                 slot: 0,
                 upgrade_authority_address: Some(Pubkey::new_unique()),
             })
@@ -242,7 +239,7 @@ mod tests {
         );
         assert_matches!(
             TargetCoreBpf::new_checked(&bank, &program_address).unwrap_err(),
-            CoreBpfMigrationError::BincodeError(..)
+            CoreBpfMigrationError::WincodeReadError(..)
         );
 
         // Fail if the program data account does not have the correct state.
@@ -250,7 +247,7 @@ mod tests {
         store_account(
             &bank,
             &program_data_address,
-            &bincode::serialize(&UpgradeableLoaderState::Program {
+            &wincode::serialize(&UpgradeableLoaderState::Program {
                 programdata_address: program_data_address,
             })
             .unwrap(),
@@ -270,7 +267,7 @@ mod tests {
             let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
             let data_len = programdata_metadata_size + elf.len();
             let mut data = vec![0u8; data_len];
-            bincode::serialize_into(
+            wincode::serialize_into(
                 &mut data[..programdata_metadata_size],
                 &UpgradeableLoaderState::ProgramData {
                     slot: 0,
@@ -293,7 +290,7 @@ mod tests {
             assert_eq!(target_core_bpf.program_address, program_address);
             assert_eq!(target_core_bpf.program_data_address, program_data_address);
             assert_eq!(
-                bincode::deserialize::<UpgradeableLoaderState>(
+                wincode::deserialize::<UpgradeableLoaderState>(
                     &target_core_bpf.program_data_account.data()[..programdata_metadata_size]
                 )
                 .unwrap(),

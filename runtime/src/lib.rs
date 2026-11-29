@@ -1,5 +1,4 @@
 #![cfg(feature = "agave-unstable-api")]
-#![cfg_attr(feature = "frozen-abi", feature(min_specialization))]
 #![allow(clippy::arithmetic_side_effects)]
 
 #[cfg(not(feature = "dev-context-only-utils"))]
@@ -12,11 +11,10 @@ pub mod bank;
 pub mod bank_client;
 pub mod bank_forks;
 pub mod bank_forks_controller;
+#[cfg(feature = "dev-context-only-utils")]
 pub mod bank_utils;
 pub mod block_component_processor;
 pub mod commitment;
-#[cfg(any(feature = "conformance", feature = "dev-context-only-utils"))]
-pub mod conformance;
 pub mod dependency_tracker;
 pub mod epoch_stakes;
 pub mod genesis_utils;
@@ -27,6 +25,8 @@ pub mod loader_utils;
 pub mod non_circulating_supply;
 pub mod prioritization_fee;
 pub mod prioritization_fee_cache;
+#[cfg(feature = "dev-context-only-utils")]
+pub mod program_cache_utils;
 mod read_optimized_dashmap;
 pub mod rent_collector;
 mod reward_info;
@@ -42,25 +42,22 @@ pub mod snapshot_utils;
 mod stake_account;
 #[cfg(feature = "dev-context-only-utils")]
 pub mod stake_account;
-mod stake_delegation;
 pub mod stake_history;
 pub mod stake_utils;
 pub mod stake_weighted_timestamp;
 pub mod stakes;
 pub mod static_ids;
 pub mod status_cache;
+#[cfg(not(feature = "dev-context-only-utils"))]
 mod sysvar_account;
+#[cfg(feature = "dev-context-only-utils")]
+pub mod sysvar_account;
 pub mod test_utils;
 pub mod transaction_balances;
 pub mod transaction_batch;
 pub mod transaction_execution;
 pub mod validated_block_finalization;
 pub mod validated_reward_certificate;
-pub mod vote_sender_types;
 
 #[macro_use]
 extern crate solana_metrics;
-
-#[cfg_attr(feature = "frozen-abi", macro_use)]
-#[cfg(feature = "frozen-abi")]
-extern crate solana_frozen_abi_macro;

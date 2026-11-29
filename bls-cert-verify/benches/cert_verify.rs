@@ -3,7 +3,7 @@ use {
         aggregate_pubkeys, collect_pubkeys, test_create_base2_unverified_certificate,
         test_create_base3_unverified_certificate, verify_certificate,
     },
-    agave_votor_messages::{certificate::CertificateType, consensus_message::Block},
+    agave_votor_messages::{certificate::CertificateType, stake::NonZeroStake},
     bitvec::vec::BitVec,
     criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main},
     rand::Rng,
@@ -11,8 +11,6 @@ use {
         keypair::Keypair as BlsKeypair,
         pubkey::{PopVerified, PubkeyAffine as BlsPubkeyAffine},
     },
-    solana_hash::Hash,
-    std::num::NonZero,
 };
 
 // Creates random BLS keypairs for bench tests
@@ -52,11 +50,7 @@ fn bench_verify_cert(c: &mut Criterion) {
         // Assume 2/3rds of validators sign
         let num_signers_base2 = (size * 2) / 3;
         let slot = 100;
-        let hash = Hash::new_unique();
-        let cert_type = CertificateType::Notarize(Block {
-            slot,
-            block_id: hash,
-        });
+        let cert_type = CertificateType::new_unique_notar(slot);
         let cert_base2 = test_create_base2_unverified_certificate(
             &keypairs,
             shred_version,
@@ -86,24 +80,30 @@ fn bench_verify_cert(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("Component_Aggregate_Pubkeys", size),
             &size,
-            |b, &_| b.iter(|| aggregate_pubkeys(&pre_collected_pubkeys).unwrap()),
+            |b, &_| b.iter(|| aggregate_pubkeys(&pre_collected_pubkeys, None).unwrap()),
         );
 
         group.bench_with_input(
             BenchmarkId::new("Base2_Notarize", size),
             &size,
             |b, &total_validators| {
-                let total_stake = NonZero::new(TEST_STAKE * total_validators as u64).unwrap();
+                let total_stake = NonZeroStake::new(TEST_STAKE * total_validators as u64).unwrap();
                 b.iter_batched(
                     || cert_base2.clone(),
                     |cert_base2| {
                         // The rank_map closure simulates the Bank lookup.
                         // It adds stake (we use 1000 per validator) and returns the pubkey.
-                        verify_certificate(cert_base2, total_validators, total_stake, |rank| {
-                            pubkeys_ref
-                                .get(rank)
-                                .map(|bls_pubkey| (NonZero::new(TEST_STAKE).unwrap(), *bls_pubkey))
-                        })
+                        verify_certificate(
+                            cert_base2,
+                            total_validators,
+                            total_stake,
+                            |rank| {
+                                pubkeys_ref.get(rank).map(|bls_pubkey| {
+                                    (NonZeroStake::new(TEST_STAKE).unwrap(), *bls_pubkey)
+                                })
+                            },
+                            None,
+                        )
                         .unwrap();
                     },
                     BatchSize::SmallInput,
@@ -116,11 +116,7 @@ fn bench_verify_cert(c: &mut Criterion) {
         let num_notarize = (size * 40) / 100;
         let num_fallback = (size * 30) / 100;
         let slot = 100;
-        let hash = Hash::new_unique();
-        let cert_type = CertificateType::NotarizeFallback(Block {
-            slot,
-            block_id: hash,
-        });
+        let cert_type = CertificateType::new_unique_notar_fallback(slot);
         let cert_base3 = test_create_base3_unverified_certificate(
             &keypairs,
             shred_version,
@@ -133,15 +129,21 @@ fn bench_verify_cert(c: &mut Criterion) {
             BenchmarkId::new("Base3_NotarizeFallback", size),
             &size,
             |b, &total_validators| {
-                let total_stake = NonZero::new(TEST_STAKE * total_validators as u64).unwrap();
+                let total_stake = NonZeroStake::new(TEST_STAKE * total_validators as u64).unwrap();
                 b.iter_batched(
                     || cert_base3.clone(),
                     |cert_base3| {
-                        verify_certificate(cert_base3, total_validators, total_stake, |rank| {
-                            pubkeys_ref
-                                .get(rank)
-                                .map(|bls_pubkey| (NonZero::new(TEST_STAKE).unwrap(), *bls_pubkey))
-                        })
+                        verify_certificate(
+                            cert_base3,
+                            total_validators,
+                            total_stake,
+                            |rank| {
+                                pubkeys_ref.get(rank).map(|bls_pubkey| {
+                                    (NonZeroStake::new(TEST_STAKE).unwrap(), *bls_pubkey)
+                                })
+                            },
+                            None,
+                        )
                         .unwrap();
                     },
                     BatchSize::SmallInput,

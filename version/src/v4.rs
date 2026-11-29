@@ -1,9 +1,9 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, frozen_abi};
 use {
     crate::{client_ids::ClientId, compute_commit},
     rand::{Rng, rng},
-    serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::Error as _},
     solana_sanitize::Sanitize,
-    solana_serde_varint as serde_varint,
     solana_wincode_varint::Leb128Int,
     std::{convert::TryInto, fmt, mem::MaybeUninit, str::FromStr},
     wincode::{
@@ -13,7 +13,6 @@ use {
     },
 };
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prerelease {
     Stable,
@@ -85,14 +84,8 @@ impl FromStr for Prerelease {
     }
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, SchemaRead, SchemaWrite)]
-#[serde(transparent)]
-struct PackedMinor(
-    #[serde(with = "serde_varint")]
-    #[wincode(with = "Leb128Int<u16>")]
-    u16,
-);
+#[derive(Clone, Debug, PartialEq, SchemaRead, SchemaWrite)]
+struct PackedMinor(#[wincode(with = "Leb128Int<u16>")] u16);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PackedMinorPackError {
@@ -157,11 +150,11 @@ impl PackedMinor {
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi),
     frozen_abi(
         abi_digest = "CAvtbh3st7PCvB93NjvDDQj1tBz82BmYPL4cNXMByfLX",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire",
     )
 )]
@@ -350,92 +343,24 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for Version {
     }
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
-#[derive(Deserialize, Serialize, SchemaRead, SchemaWrite)]
+#[derive(SchemaRead, SchemaWrite)]
 struct SerializedVersion {
-    #[serde(with = "serde_varint")]
     #[wincode(with = "Leb128Int<u16>")]
     major: u16,
-    #[serde(rename = "minor")]
     packed_minor: PackedMinor,
-    #[serde(with = "serde_varint")]
     #[wincode(with = "Leb128Int<u16>")]
     patch: u16,
     commit: u32,
     feature_set: u32,
-    #[serde(with = "serde_varint")]
     #[wincode(with = "Leb128Int<u16>")]
     client: u16,
-}
-
-impl Serialize for Version {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let &Version {
-            major,
-            minor,
-            patch,
-            commit,
-            feature_set,
-            ref client,
-            ref prerelease,
-        } = self;
-
-        let (packed_minor, patch) = PackedMinor::try_pack(minor, patch, prerelease)
-            .map_err(|err| S::Error::custom(format!("{err:?}")))?;
-        let client = u16::try_from(client.clone()).map_err(S::Error::custom)?;
-
-        let serialized_version = SerializedVersion {
-            major,
-            packed_minor,
-            patch,
-            commit,
-            feature_set,
-            client,
-        };
-
-        SerializedVersion::serialize(&serialized_version, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Version {
-    fn deserialize<D>(deserializer: D) -> Result<Version, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let SerializedVersion {
-            major,
-            packed_minor,
-            patch,
-            commit,
-            feature_set,
-            client,
-        } = SerializedVersion::deserialize(deserializer)?;
-
-        let (minor, patch, prerelease) = packed_minor
-            .try_unpack(patch)
-            .map_err(|err| D::Error::custom(format!("{err:?}")))?;
-        let client = ClientId::from(client);
-
-        Ok(Version {
-            major,
-            minor,
-            patch,
-            commit,
-            feature_set,
-            client,
-            prerelease,
-        })
-    }
 }
 
 // Generates a random, always-serializable `Version`. `Version` has a packed
 // wire format with cross-field invariants (`minor` fits in 14 bits, non-stable
 // prereleases force `patch == 0`; see `PackedMinor::try_pack`), so the fields
-// cannot be sampled independently. Used by tests and as the `StableAbi` sampler.
-#[cfg(any(test, feature = "frozen-abi"))]
+// cannot be sampled independently. Used as the `StableAbi` sampler.
+#[cfg(feature = "stable-abi")]
 fn random_version<R: Rng + ?Sized>(rng: &mut R) -> Version {
     let minor = rng.random::<u16>() & PackedMinor::PRERELEASE_MINOR_MAX;
     let (prerelease, patch) = match rng.random::<u8>() % 4 {
@@ -457,7 +382,7 @@ fn random_version<R: Rng + ?Sized>(rng: &mut R) -> Version {
 
 // `StableAbiSample` cannot be derived here because it samples fields
 // independently; `random_version` upholds the cross-field invariants instead.
-#[cfg(feature = "frozen-abi")]
+#[cfg(feature = "stable-abi")]
 impl solana_frozen_abi::rand::distr::Distribution<Version>
     for solana_frozen_abi::rand::distr::StandardUniform
 {
@@ -468,27 +393,7 @@ impl solana_frozen_abi::rand::distr::Distribution<Version>
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::v3};
-
-    #[test]
-    fn test_wincode_compatibility() {
-        let mut rng = rand::rng();
-        for _ in 0..1000 {
-            let version = random_version(&mut rng);
-
-            // Serialize with bincode, deserialize with wincode, check results agree.
-            let bincode_bytes = bincode::serialize(&version).unwrap();
-            let wincode_decoded: Version = wincode::deserialize(&bincode_bytes).unwrap();
-            assert_eq!(version, wincode_decoded);
-
-            // Serialize with wincode, deserialize with bincode, check results agree.
-            let wincode_bytes = wincode::serialize(&version).unwrap();
-            let bincode_decoded: Version = bincode::deserialize(&wincode_bytes).unwrap();
-            assert_eq!(version, bincode_decoded);
-
-            assert_eq!(bincode_bytes, wincode_bytes);
-        }
-    }
+    use super::*;
 
     #[test]
     fn test_prerelease_patch_is_valid() {
@@ -746,56 +651,14 @@ mod tests {
     }
 
     #[test]
-    fn test_v3_and_v4_same_size() {
-        // smallest
-        let v3_version = v3::Version {
-            major: 0,
-            minor: 0,
-            patch: 0,
-            commit: 0,
-            feature_set: 0,
-            client: 0,
-        };
-        let v4_version =
-            Version::new_from_parts(0, 0, 0, 0, 0, ClientId::Agave, Prerelease::Stable);
-        assert_eq!(
-            bincode::serialized_size(&v3_version).unwrap(),
-            bincode::serialized_size(&v4_version).unwrap(),
-        );
-
-        // largest
-        let v3_version = v3::Version {
-            major: u16::MAX,
-            minor: u16::MAX,
-            patch: u16::MAX,
-            commit: u32::MAX,
-            feature_set: u32::MAX,
-            client: u16::MAX,
-        };
-        let v4_version = Version::new_from_parts(
-            u16::MAX,
-            PackedMinor::PRERELEASE_MINOR_MAX,
-            0,
-            u32::MAX,
-            u32::MAX,
-            ClientId::Unknown(u16::MAX),
-            Prerelease::Alpha(u16::MAX),
-        );
-        assert_eq!(
-            bincode::serialized_size(&v3_version).unwrap(),
-            bincode::serialized_size(&v4_version).unwrap(),
-        );
-    }
-
-    #[test]
-    fn test_serde() {
+    fn test_wire_layout() {
         let version =
             Version::new_from_parts(0, 0, 0, 0, 0, ClientId::SolanaLabs, Prerelease::Stable);
 
-        let bytes = bincode::serialize(&version).unwrap();
+        let bytes = wincode::serialize(&version).unwrap();
         assert_eq!(bytes, [0u8; 12]);
 
-        let de_version: Version = bincode::deserialize(&bytes).unwrap();
+        let de_version: Version = wincode::deserialize(&bytes).unwrap();
         assert_eq!(version, de_version);
 
         let version = Version::new_from_parts(
@@ -808,7 +671,7 @@ mod tests {
             Prerelease::Alpha(u16::MAX),
         );
 
-        let bytes = bincode::serialize(&version).unwrap();
+        let bytes = wincode::serialize(&version).unwrap();
         assert_eq!(
             bytes,
             [
@@ -817,7 +680,7 @@ mod tests {
             ]
         );
 
-        let de_version: Version = bincode::deserialize(&bytes).unwrap();
+        let de_version: Version = wincode::deserialize(&bytes).unwrap();
         assert_eq!(version, de_version);
     }
 

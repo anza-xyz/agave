@@ -1,15 +1,14 @@
 //! Defines ConsensusPool to store received and generated votes and certificates.
 use {
     crate::{
-        aggregate_accumulator::AggregateAccumulatorError,
         consensus_pool::{
             parent_ready_tracker::{ParentReady, ParentReadyTracker},
             slot_stake_counters::SlotStakeCounters,
             stats::ConsensusPoolStats,
-            vote_pool::VotePool,
+            vote_pool::{VotePoolError, VotePools},
         },
         consensus_pool_service::{PoolMessage, PoolVote},
-        event::VotorEvent,
+        event::{FinalizationType, VotorEvent},
     },
     agave_bls_sigverify::generated_cert_types::GeneratedCertTypes,
     agave_votor_messages::{
@@ -20,6 +19,7 @@ use {
         consensus_message::Block,
         finalized_slot::FinalizedSlot,
         migration::MigrationStatus,
+        stake::Stake,
     },
     log::trace,
     solana_clock::Slot,
@@ -45,7 +45,7 @@ pub(crate) enum AddVoteError {
     #[error("Received old msg with slot:{slot} in root_slot:{root_slot}")]
     OldMessage { slot: Slot, root_slot: Slot },
     #[error("Adding vote to vote_pool failed with {0}")]
-    VotePoolAddVote(AggregateAccumulatorError),
+    VotePoolAddVote(VotePoolError),
 }
 
 fn get_rank_map(bank: &Bank, slot: Slot) -> Result<&BLSPubkeyToRankMap, AddVoteError> {
@@ -64,7 +64,7 @@ fn get_rank_map(bank: &Bank, slot: Slot) -> Result<&BLSPubkeyToRankMap, AddVoteE
 pub(crate) struct ConsensusPool {
     cluster_info: Arc<ClusterInfo>,
     // Vote pools to do bean counting for votes.
-    vote_pools: BTreeMap<Slot, VotePool>,
+    vote_pools: VotePools,
     /// Completed certificates
     completed_certificates: BTreeMap<CertificateType, Arc<Certificate>>,
     /// Set of certs that the pool has generated itself.  Used to inform the bls sigverifier so it
@@ -105,7 +105,7 @@ impl ConsensusPool {
 
         Self {
             cluster_info,
-            vote_pools: BTreeMap::new(),
+            vote_pools: VotePools::new(root.slot()),
             completed_certificates: BTreeMap::new(),
             highest_finalized_slot_cert: None,
             parent_ready_tracker,
@@ -122,13 +122,14 @@ impl ConsensusPool {
         &mut self,
         rank_map: &BLSPubkeyToRankMap,
         msg: &PoolVote,
-    ) -> Result<(u64, Option<Certificate>), AddVoteError> {
-        let slot = msg.vote().slot();
-        let pool = self
-            .vote_pools
-            .entry(slot)
-            .or_insert_with(|| VotePool::new(rank_map.len()));
-        pool.add_pool_vote(rank_map.total_stake(), msg, &self.completed_certificates)
+    ) -> Result<(Stake, Option<Certificate>), AddVoteError> {
+        self.vote_pools
+            .add_pool_vote(
+                rank_map.len(),
+                rank_map.total_stake(),
+                msg,
+                &self.completed_certificates,
+            )
             .map_err(AddVoteError::VotePoolAddVote)
     }
 
@@ -158,9 +159,12 @@ impl ConsensusPool {
                     .add_new_notar_fallback_or_stronger(block, events);
 
                 if let Some(finalize_cert) = self.get_finalize_cert(block.slot) {
-                    // It's fine to set FastFinalization to false here, because
+                    // It's fine to set FastFinalization to Slow here, because
                     // we will report correctly as long as we have FastFinalization cert.
-                    events.push(VotorEvent::Finalized(block, false));
+                    events.push(VotorEvent::Finalized {
+                        block,
+                        finalization_type: FinalizationType::Slow,
+                    });
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(block.slot))
@@ -184,7 +188,10 @@ impl ConsensusPool {
             CertificateType::Finalize(slot) => {
                 if let Some(notarize_cert) = self.get_notarize_cert(slot) {
                     let block = notarize_cert.block;
-                    events.push(VotorEvent::Finalized(block, false));
+                    events.push(VotorEvent::Finalized {
+                        block,
+                        finalization_type: FinalizationType::Slow,
+                    });
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(slot))
@@ -206,7 +213,10 @@ impl ConsensusPool {
                 }
             }
             CertificateType::FinalizeFast(block) => {
-                events.push(VotorEvent::Finalized(block, true));
+                events.push(VotorEvent::Finalized {
+                    block,
+                    finalization_type: FinalizationType::Fast,
+                });
                 self.parent_ready_tracker
                     .add_new_notar_fallback_or_stronger(block, events);
                 if self
@@ -278,24 +288,7 @@ impl ConsensusPool {
                 }
                 new_certs
             }
-            PoolMessage::Certificates(certs) => {
-                let mut new_certs = vec![];
-                for cert in certs {
-                    let cert_type = cert.cert_type;
-                    match self.add_certificate(root_bank, cert, events) {
-                        Err(e) => {
-                            trace!(
-                                "{}: add_certificate(cert_type={cert_type:?}) failed with {e:?}",
-                                self.cluster_info.id()
-                            );
-                        }
-                        Ok(mut certs) => {
-                            new_certs.append(&mut certs);
-                        }
-                    }
-                }
-                new_certs
-            }
+            PoolMessage::Certificates(certs) => self.add_certs(root_bank, certs, events),
         };
         // If we have a new highest finalized slot, return it
         let new_finalized_slot = if self.highest_finalized_slot() > current_highest_finalized_slot {
@@ -328,7 +321,6 @@ impl ConsensusPool {
                 root_slot: root_bank.slot(),
             });
         }
-        let vote_type = vote.get_type();
         let (entry_stake, new_cert) = self.update_vote_pool(rank_map, &msg)?;
         let fallback_vote_counters = self
             .slot_stake_counters_map
@@ -350,34 +342,40 @@ impl ConsensusPool {
             self.stats.incr_generated_cert(&cert.cert_type);
             cert
         });
-        self.stats.incr_ingested_vote_type(vote_type);
+        self.stats.incr_ingested_vote(vote);
         Ok(new_cert)
     }
 
-    fn add_certificate(
+    fn add_certs(
         &mut self,
         root_bank: &Bank,
-        cert: Certificate,
+        certs: impl IntoIterator<Item = Certificate>,
         events: &mut Vec<VotorEvent>,
-    ) -> Result<Vec<Arc<Certificate>>, AddVoteError> {
-        let cert_type = cert.cert_type;
-        self.stats.incoming_certs = self.stats.incoming_certs.saturating_add(1);
-        if cert_type.slot() < root_bank.slot() {
-            self.stats.out_of_range_certs = self.stats.out_of_range_certs.saturating_add(1);
-            return Err(AddVoteError::OldMessage {
-                slot: cert_type.slot(),
-                root_slot: root_bank.slot(),
-            });
+    ) -> Vec<Arc<Certificate>> {
+        let mut new_certs = vec![];
+        for cert in certs {
+            self.stats.incoming_certs = self.stats.incoming_certs.saturating_add(1);
+            let cert_type = &cert.cert_type;
+            if cert_type.slot() < root_bank.slot() {
+                self.stats.out_of_range_certs = self.stats.out_of_range_certs.saturating_add(1);
+                trace!(
+                    "{}: received old cert: cert_slot: {} root_slot: {}",
+                    self.cluster_info.id(),
+                    cert_type.slot(),
+                    root_bank.slot()
+                );
+                continue;
+            }
+            if self.completed_certificates.contains_key(cert_type) {
+                self.stats.exist_certs = self.stats.exist_certs.saturating_add(1);
+                continue;
+            }
+            self.stats.incr_ingested_cert(cert_type);
+            let cert = Arc::new(cert);
+            self.insert_certificate(root_bank, cert.clone(), events);
+            new_certs.push(cert);
         }
-        if self.completed_certificates.contains_key(&cert_type) {
-            self.stats.exist_certs = self.stats.exist_certs.saturating_add(1);
-            return Ok(vec![]);
-        }
-        let cert = Arc::new(cert);
-        self.insert_certificate(root_bank, cert.clone(), events);
-        self.stats.incr_ingested_cert(&cert_type);
-
-        Ok(vec![cert])
+        new_certs
     }
 
     /// Get the Notarize certificate for a slot
@@ -441,9 +439,14 @@ impl ConsensusPool {
             .unwrap_or(0)
     }
 
-    /// Checks if any block in the `slot` is finalized
+    /// Checks if any block in the `slot` received a Finalize or FinalizeFast
+    /// certificate.
+    ///
+    /// Note that this does *not* answer the question of whether `slot` is
+    /// finalized, as a slot can be finalized without getting a certificate if
+    /// it has a descendant that is finalized.
     #[cfg(test)]
-    fn is_finalized(&self, slot: Slot) -> bool {
+    fn slot_has_finalize_or_finalizefast(&self, slot: Slot) -> bool {
         self.completed_certificates
             .keys()
             .any(|cert_type| match cert_type {
@@ -501,7 +504,7 @@ impl ConsensusPool {
 
         if needs_notar_cert
             && !self.slot_has_notar_fallback_or_notar(parent_slot)
-            && !self.is_finalized(parent_slot)
+            && !self.slot_has_finalize_or_finalizefast(parent_slot)
         {
             error!("Missing notarization certificate {parent_slot}");
             return false;
@@ -537,7 +540,7 @@ impl ConsensusPool {
         self.completed_certificates
             .retain(|c, _| c.slot() >= root_slot);
         self.generated_cert_types.prune(root_slot);
-        self.vote_pools = self.vote_pools.split_off(&root_slot);
+        self.vote_pools.purge(root_slot);
         self.slot_stake_counters_map = self.slot_stake_counters_map.split_off(&root_slot);
         self.parent_ready_tracker.set_root(root_slot);
         self.pending_safe_to_notar
@@ -586,25 +589,22 @@ mod tests {
     use {
         super::{parent_ready_tracker::BlockProductionParent, *},
         crate::tests::get_cluster_info,
+        agave_bls_sigverify::sig_verified_messages::{SigVerifiedBatch, VoteAggregate},
         agave_votor_messages::{
-            consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
-            sig_verified_messages::{SigVerifiedBatch, VoteAggregate},
+            consensus_message::{BLS_KEYPAIR_DERIVE_SEED, BlockId, VoteMessage},
             vote::Vote,
             wire::get_vote_payload_to_sign,
         },
         bitvec::vec::BitVec,
         solana_bls_signatures::{
             BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature, VerifiableSignature,
-            keypair::Keypair as BLSKeypair,
+            keypair::Keypair as BLSKeypair, signature::SignatureAffine,
         },
         solana_clock::Slot,
-        solana_hash::Hash,
         solana_runtime::{
-            bank::{Bank, NewBankOptions, SlotLeader},
+            bank::{Bank, SlotLeader},
             bank_forks::BankForks,
-            genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-            },
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
         solana_signer::Signer,
         solana_signer_store::encode_base2,
@@ -627,15 +627,15 @@ mod tests {
         encode_base2(&bitvec).unwrap()
     }
 
-    struct TestContext {
-        validators: Vec<ValidatorVoteKeypairs>,
-        bank_forks: Arc<RwLock<BankForks>>,
-        pool: ConsensusPool,
+    pub struct TestContext {
+        pub validators: Vec<ValidatorVoteKeypairs>,
+        pub bank_forks: Arc<RwLock<BankForks>>,
+        pub pool: ConsensusPool,
         generated_cert_types: Arc<GeneratedCertTypes>,
     }
 
     impl TestContext {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let num_validators = 10;
             let validator_keypairs = (0..num_validators)
                 .map(|_| ValidatorVoteKeypairs::new_rand())
@@ -719,13 +719,8 @@ mod tests {
                     (new_certs, events)
                 }
                 SigVerifiedBatch::Certificates(certs) => {
-                    let mut new_certs = vec![];
                     let mut events = vec![];
-                    for cert in certs {
-                        let mut certs =
-                            self.pool.add_certificate(&bank, cert, &mut events).unwrap();
-                        new_certs.append(&mut certs);
-                    }
+                    let new_certs = self.pool.add_certs(&bank, certs, &mut events);
                     (new_certs, events)
                 }
             };
@@ -743,7 +738,7 @@ mod tests {
             )
         }
 
-        fn new_vote_msg(&self, rank: usize, vote: Vote) -> VoteMessage {
+        pub fn new_vote_msg(&self, rank: usize, vote: Vote) -> VoteMessage {
             let bls_keypair = BLSKeypair::derive_from_signer(
                 &self.validators[rank].vote_keypair,
                 BLS_KEYPAIR_DERIVE_SEED,
@@ -762,7 +757,7 @@ mod tests {
                 .unwrap()
                 .stake;
             let payload = get_vote_payload_to_sign(vote, self.pool.cluster_info.my_shred_version());
-            let signature: BLSSignature = bls_keypair.sign(&payload).into();
+            let signature = SignatureAffine::from(bls_keypair.sign(&payload));
             VoteMessage {
                 vote,
                 signature,
@@ -820,7 +815,7 @@ mod tests {
             .unwrap()
             .stake;
         let payload = get_vote_payload_to_sign(*vote, shred_version);
-        let signature: BLSSignature = bls_keypair.sign(&payload).into();
+        let signature = SignatureAffine::from(bls_keypair.sign(&payload));
         let msg = VoteMessage {
             vote: *vote,
             signature,
@@ -831,13 +826,13 @@ mod tests {
     }
 
     fn create_bank(slot: Slot, parent: Arc<Bank>, leader: SlotLeader) -> Bank {
-        Bank::new_from_parent_with_options(parent, leader, slot, NewBankOptions::default())
+        Bank::new_from_parent(parent, leader, slot)
     }
 
     pub(crate) fn create_bank_forks(
         validator_keypairs: &[ValidatorVoteKeypairs],
     ) -> Arc<RwLock<BankForks>> {
-        let genesis = create_genesis_config_with_alpenglow_vote_accounts(
+        let genesis = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             validator_keypairs,
             vec![100; validator_keypairs.len()],
@@ -1020,10 +1015,7 @@ mod tests {
         ctx.bank_forks.write().unwrap().insert(bank);
 
         // Notarize slot 5
-        ctx.add_certificate(Vote::new_notarization_vote(Block {
-            slot: 5,
-            block_id: Hash::default(),
-        }));
+        ctx.add_certificate(Vote::new_unique_notar(5));
         assert_eq!(ctx.pool.highest_notarized_slot(), 5);
 
         // No skip certificate for 6-10
@@ -1044,10 +1036,7 @@ mod tests {
         let mut ctx = TestContext::new();
 
         // Notarize slot 5
-        ctx.add_certificate(Vote::new_notarization_vote(Block {
-            slot: 5,
-            block_id: Hash::default(),
-        }));
+        ctx.add_certificate(Vote::new_unique_notar(5));
         assert_eq!(ctx.pool.highest_notarized_slot(), 5);
 
         // Leader slot is just +1 from notarized slot (no skip needed)
@@ -1066,10 +1055,7 @@ mod tests {
         let mut ctx = TestContext::new();
 
         // Notarize slot 5
-        ctx.add_certificate(Vote::new_notarization_vote(Block {
-            slot: 5,
-            block_id: Hash::default(),
-        }));
+        ctx.add_certificate(Vote::new_unique_notar(5));
         assert_eq!(ctx.pool.highest_notarized_slot(), 5);
 
         // Valid skip certificate for 6-9 exists
@@ -1092,10 +1078,7 @@ mod tests {
         let mut ctx = TestContext::new();
 
         // Notarize slot 5
-        ctx.add_certificate(Vote::new_notarization_vote(Block {
-            slot: 5,
-            block_id: Hash::default(),
-        }));
+        ctx.add_certificate(Vote::new_unique_notar(5));
         assert_eq!(ctx.pool.highest_notarized_slot(), 5);
 
         // Valid skip certificate for 4-9 exists
@@ -1115,9 +1098,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_add_vote_creates_notar_cert() {
+        let block = Block::new_unique(6);
+        test_add_vote_and_create_new_certificate_with_types(
+            Vote::new_notarization_vote(block),
+            vec![CertificateType::Notarize(block)],
+        );
+    }
+
+    #[test]
+    fn test_add_vote_creates_notar_fallback_cert() {
+        let block = Block::new_unique(6);
+        test_add_vote_and_create_new_certificate_with_types(
+            Vote::new_notarization_fallback_vote(block),
+            vec![CertificateType::NotarizeFallback(block)],
+        );
+    }
+
     #[test_case(Vote::new_finalization_vote(5), vec![CertificateType::Finalize(5)])]
-    #[test_case(Vote::new_notarization_vote(Block { slot: 6, block_id: Hash::default() }), vec![CertificateType::Notarize(Block { slot: 6, block_id: Hash::default() })])]
-    #[test_case(Vote::new_notarization_fallback_vote(Block { slot: 7, block_id: Hash::default() }), vec![CertificateType::NotarizeFallback(Block { slot: 7, block_id: Hash::default() })])]
     #[test_case(Vote::new_skip_vote(8), vec![CertificateType::Skip(8)])]
     #[test_case(Vote::new_skip_fallback_vote(9), vec![CertificateType::Skip(9)])]
     fn test_add_vote_and_create_new_certificate_with_types(
@@ -1131,17 +1130,12 @@ mod tests {
         // For Finalize votes, we need a corresponding Notarize certificate first
         // because finalization requires both Finalize and Notarize certificates
         if vote.is_finalize() {
-            let notarize_cert = Certificate {
-                cert_type: CertificateType::Notarize(Block {
-                    slot: vote.slot(),
-                    block_id: Hash::default(),
-                }),
+            let notarize_cert = [Certificate {
+                cert_type: CertificateType::Notarize(Block::new_unique(vote.slot())),
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: dummy_bitmap(),
-            };
-            ctx.pool
-                .add_certificate(&bank, notarize_cert, &mut vec![])
-                .unwrap();
+            }];
+            ctx.pool.add_certs(&bank, notarize_cert, &mut vec![]);
         }
 
         let highest_slot_fn = match &vote {
@@ -1213,19 +1207,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_finalize_fast_cert() {
+        let block = Block::new_unique(6);
+        test_add_certificate_with_types(
+            CertificateType::FinalizeFast(block),
+            Vote::new_notarization_vote(block),
+        );
+    }
+
+    #[test]
+    fn test_notar_cert() {
+        let block = Block::new_unique(6);
+        test_add_certificate_with_types(
+            CertificateType::Notarize(block),
+            Vote::new_notarization_vote(block),
+        );
+    }
+
+    #[test]
+    fn test_notar_fallback_cert() {
+        let block = Block::new_unique(6);
+        test_add_certificate_with_types(
+            CertificateType::NotarizeFallback(block),
+            Vote::new_notarization_fallback_vote(block),
+        );
+    }
+
     #[test_case(CertificateType::Finalize(5), Vote::new_finalization_vote(5))]
-    #[test_case(
-        CertificateType::FinalizeFast(Block { slot: 6, block_id: Hash::default() }),
-        Vote::new_notarization_vote(Block { slot: 6, block_id: Hash::default() })
-    )]
-    #[test_case(
-        CertificateType::Notarize(Block { slot: 6, block_id: Hash::default() }),
-        Vote::new_notarization_vote(Block { slot: 6, block_id: Hash::default() })
-    )]
-    #[test_case(
-        CertificateType::NotarizeFallback(Block { slot: 7, block_id: Hash::default() }),
-        Vote::new_notarization_fallback_vote(Block { slot: 7, block_id: Hash::default() })
-    )]
     #[test_case(CertificateType::Skip(8), Vote::new_skip_vote(8))]
     fn test_add_certificate_with_types(cert_type: CertificateType, vote: Vote) {
         let mut ctx = TestContext::new();
@@ -1240,10 +1249,7 @@ mod tests {
         // because finalization requires both certificates to be present
         if matches!(cert_type, CertificateType::Finalize(slot) if slot == 5) {
             let notarize_cert = Certificate {
-                cert_type: CertificateType::Notarize(Block {
-                    slot: 5,
-                    block_id: Hash::default(),
-                }),
+                cert_type: CertificateType::Notarize(Block::new_unique(5)),
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: dummy_bitmap(),
             };
@@ -1586,7 +1592,7 @@ mod tests {
 
         // Use slot 0 (first in leader window: 0 % 4 == 0) so SafeToNotar goes directly to events
         let slot = 0;
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
 
         // Add a skip from myself.
         let vote = Vote::new_skip_vote(slot);
@@ -1616,7 +1622,7 @@ mod tests {
 
         // Use slot 4 (first in leader window: 4 % 4 == 0) for the second part
         let slot = 4;
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
 
         // Add 20% notarize, but no vote from myself, should fail
         for rank in 1..3 {
@@ -1632,10 +1638,7 @@ mod tests {
         }
 
         // Add a notarize from myself for some other block, but still not enough notar or skip, should fail.
-        let vote = Vote::new_notarization_vote(Block {
-            slot,
-            block_id: Hash::new_unique(),
-        });
+        let vote = Vote::new_unique_notar(slot);
         let ret_events = ctx.add_own_vote_msg(0, vote);
         assert!(ret_events.is_empty());
 
@@ -1669,7 +1672,7 @@ mod tests {
         // Add 20% notarization for another block, we should notify on new block_id
         // but not on the same block_id because we already sent the event
         let mut events = vec![];
-        let duplicate_block_id = Hash::new_unique();
+        let duplicate_block_id = BlockId::new_unique();
         for rank in 7..9 {
             let vote = Vote::new_notarization_vote(Block {
                 slot,
@@ -1707,7 +1710,7 @@ mod tests {
         let mut new_events = vec![];
 
         // Add a notarize from myself.
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         let vote = Vote::new_notarization_vote(Block { slot: 2, block_id });
         let ret_events = ctx.add_own_vote_msg(0, vote);
         // Should still fail because there are no other votes.
@@ -1756,27 +1759,24 @@ mod tests {
         };
         ctx.add_batch(SigVerifiedBatch::Certificates(vec![cert_1]));
         let cert_2 = Certificate {
-            cert_type: CertificateType::FinalizeFast(Block {
-                slot: 2,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::FinalizeFast(Block::new_unique(2)),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
         ctx.add_batch(SigVerifiedBatch::Certificates(vec![cert_2]));
         assert!(ctx.pool.skip_certified(1));
-        assert!(ctx.pool.is_finalized(2));
+        assert!(ctx.pool.slot_has_finalize_or_finalizefast(2));
 
         let new_bank = Arc::new(create_bank(2, root_bank, SlotLeader::new_unique()));
         ctx.pool.maybe_prune(new_bank.slot());
         // Check that cert for 1 is gone, but cert for 2 is still there
         assert!(!ctx.pool.skip_certified(1));
-        assert!(ctx.pool.is_finalized(2));
+        assert!(ctx.pool.slot_has_finalize_or_finalizefast(2));
         let new_bank = Arc::new(create_bank(3, new_bank, SlotLeader::new_unique()));
         ctx.pool.maybe_prune(new_bank.slot());
         // Now both certs should be gone
         assert!(!ctx.pool.skip_certified(1));
-        assert!(!ctx.pool.is_finalized(2));
+        assert!(!ctx.pool.slot_has_finalize_or_finalizefast(2));
         // Send a vote on slot 1, it should be rejected
         let vote = Vote::new_skip_vote(1);
         let aggregate = new_vote_aggregate(
@@ -1792,18 +1792,14 @@ mod tests {
             .unwrap_err();
 
         // Send a cert on slot 2, it should be rejected
-        let cert_type = CertificateType::Notarize(Block {
-            slot: 2,
-            block_id: Hash::new_unique(),
-        });
-        let cert = Certificate {
+        let cert_type = CertificateType::new_unique_notar(2);
+        let cert = [Certificate {
             cert_type,
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
-        };
-        ctx.pool
-            .add_certificate(&new_bank, cert, &mut vec![])
-            .unwrap_err();
+        }];
+        ctx.pool.add_certs(&new_bank, cert, &mut vec![]);
+        assert_eq!(ctx.pool.stats.out_of_range_certs, 1);
     }
 
     #[test]
@@ -1815,10 +1811,7 @@ mod tests {
 
         // Add notar-fallback cert on 3 and finalize cert on 4
         let cert_3 = Certificate {
-            cert_type: CertificateType::NotarizeFallback(Block {
-                slot: 3,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::new_unique_notar_fallback(3),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1839,10 +1832,7 @@ mod tests {
 
         // Add Notarize cert on 5
         let cert_5 = Certificate {
-            cert_type: CertificateType::Notarize(Block {
-                slot: 5,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::new_unique_notar(5),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1858,10 +1848,7 @@ mod tests {
 
         // Add FinalizeFast cert on 5
         let cert_5 = Certificate {
-            cert_type: CertificateType::FinalizeFast(Block {
-                slot: 5,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::FinalizeFast(Block::new_unique(5)),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1873,10 +1860,7 @@ mod tests {
 
         // Now add Notarize cert on 6
         let cert_6 = Certificate {
-            cert_type: CertificateType::Notarize(Block {
-                slot: 6,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::new_unique_notar(6),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1896,10 +1880,7 @@ mod tests {
         ctx.add_batch(SigVerifiedBatch::Certificates(vec![cert_6_finalize]));
         // Add a NotarizeFallback cert on 6
         let cert_6_notarize_fallback = Certificate {
-            cert_type: CertificateType::NotarizeFallback(Block {
-                slot: 6,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::new_unique_notar_fallback(6),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1934,10 +1915,7 @@ mod tests {
         };
         ctx.add_batch(SigVerifiedBatch::Certificates(vec![cert_8_finalize]));
         let cert_8_notarize = Certificate {
-            cert_type: CertificateType::Notarize(Block {
-                slot: 8,
-                block_id: Hash::new_unique(),
-            }),
+            cert_type: CertificateType::new_unique_notar(8),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -1955,13 +1933,10 @@ mod tests {
         let mut events = vec![];
 
         // Add a notarization cert on slot 1 to 3
-        let hash = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         for slot in 1..=3 {
             let cert = Certificate {
-                cert_type: CertificateType::Notarize(Block {
-                    slot,
-                    block_id: hash,
-                }),
+                cert_type: CertificateType::Notarize(Block { slot, block_id }),
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: dummy_bitmap(),
             };
@@ -1975,17 +1950,14 @@ mod tests {
                 .any(|event| matches!(event, VotorEvent::ParentReady {
                 slot: 4,
                 parent_block
-            } if parent_block == &Block { slot: 3, block_id: hash }))
+            } if parent_block == &Block { slot: 3, block_id }))
         );
         events.clear();
 
         // Also works if we add FinalizeFast for slot 4 to 7
         for slot in 4..=7 {
             let cert = Certificate {
-                cert_type: CertificateType::FinalizeFast(Block {
-                    slot,
-                    block_id: hash,
-                }),
+                cert_type: CertificateType::FinalizeFast(Block { slot, block_id }),
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: dummy_bitmap(),
             };
@@ -1999,17 +1971,14 @@ mod tests {
                 .any(|event| matches!(event, VotorEvent::ParentReady {
                 slot: 8,
                 parent_block
-            } if parent_block == &Block { slot: 7, block_id: hash }))
+            } if parent_block == &Block { slot: 7, block_id }))
         );
         events.clear();
 
         // NotarizeFallback on slot 8 to 10 and FinalizeFast on slot 11
         for slot in 8..=10 {
             let cert = Certificate {
-                cert_type: CertificateType::NotarizeFallback(Block {
-                    slot,
-                    block_id: hash,
-                }),
+                cert_type: CertificateType::NotarizeFallback(Block { slot, block_id }),
                 signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                 bitmap: dummy_bitmap(),
             };
@@ -2017,10 +1986,7 @@ mod tests {
             events.append(&mut ret_events);
         }
         let cert = Certificate {
-            cert_type: CertificateType::FinalizeFast(Block {
-                slot: 11,
-                block_id: hash,
-            }),
+            cert_type: CertificateType::FinalizeFast(Block { slot: 11, block_id }),
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
             bitmap: dummy_bitmap(),
         };
@@ -2034,7 +2000,7 @@ mod tests {
                 .any(|event| matches!(event, VotorEvent::ParentReady {
             slot: 12,
             parent_block
-        } if parent_block == &Block { slot: 11, block_id: hash }))
+        } if parent_block == &Block { slot: 11, block_id }))
         );
     }
 
@@ -2043,7 +2009,7 @@ mod tests {
         let mut ctx = TestContext::new();
         let parent_bank = ctx.bank_forks.read().unwrap().root_bank();
         let root_bank = create_bank(63, parent_bank, SlotLeader::new_unique());
-        let root_block_id = Hash::new_unique();
+        let root_block_id = BlockId::new_unique();
         root_bank.set_block_id(Some(root_block_id));
         root_bank.freeze();
         let root_block = Block {
@@ -2083,10 +2049,7 @@ mod tests {
         let ctx = TestContext::new();
         let bank = ctx.bank_forks.read().unwrap().root_bank();
         let rank_to_test = 3;
-        let vote = Vote::new_notarization_vote(Block {
-            slot: 42,
-            block_id: Hash::new_unique(),
-        });
+        let vote = Vote::new_unique_notar(42);
 
         let batch = new_vote_aggregate_batch(
             &bank,
@@ -2115,11 +2078,8 @@ mod tests {
     fn received_certs_do_not_set_generated_certs() {
         let mut ctx = TestContext::new();
         let slot = ctx.bank_forks.read().unwrap().root_bank().slot() + 1;
-        let hash = Hash::default();
-        let cert_type = CertificateType::NotarizeFallback(Block {
-            slot,
-            block_id: hash,
-        });
+        let block_id = BlockId::default();
+        let cert_type = CertificateType::NotarizeFallback(Block { slot, block_id });
         let cert = Certificate {
             cert_type,
             signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),

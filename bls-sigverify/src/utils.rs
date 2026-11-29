@@ -1,151 +1,154 @@
 use {
     crate::{
         errors::{SigVerifyCertError, SigVerifyVoteError},
-        rewards::RewardInput,
-        stats::{SigVerifyCertStats, SigVerifyVoteStats},
-    },
-    agave_votor_messages::{
-        VerifiedVoterSlotsSender,
         metric_types::{ConsensusMetricsEvent, ConsensusMetricsEventSender},
+        pubkeys::{VerifiedVotorSlotsMessage, VoteAccountPubkeys},
+        rewards::RewardInput,
         sig_verified_messages::{SigVerifiedBatch, VoteAggregate},
+        stats::{SenderStats, VoteSenderStats},
     },
+    agave_votor_messages::certificate::Certificate,
     crossbeam_channel::{Sender, TrySendError},
-    log::{error, info},
+    log::{error, info, warn},
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::{collections::HashMap, num::Saturating, time::Instant},
+    solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
+    std::time::Instant,
 };
 
+const REWARDS_CHANNEL: &str = "channel_to_rewards";
+const METRICS_CHANNEL: &str = "channel_to_metrics";
+const POOL_CHANNEL: &str = "channel_to_pool";
+const REPAIR_CHANNEL: &str = "channel_to_repair";
+
 pub(super) fn send_votes_to_metrics(
-    votes: Vec<ConsensusMetricsEvent>,
+    my_pubkey: &Pubkey,
+    event: ConsensusMetricsEvent,
     channel: &ConsensusMetricsEventSender,
-    stats: &mut SigVerifyVoteStats,
-) -> Result<(), SigVerifyVoteError> {
-    let len = votes.len();
-    let msg = (Instant::now(), votes);
+    stats: &mut VoteSenderStats,
+) {
+    let msg = (Instant::now(), event);
     match channel.try_send(msg) {
-        Ok(()) => {
-            stats.metrics_sent += len as u64;
-            Ok(())
-        }
+        Ok(()) => stats.metrics_sender.sent += 1,
         Err(TrySendError::Full(_)) => {
-            stats.metrics_channel_full += 1;
-            Ok(())
+            warn!("{my_pubkey}: channel \"{METRICS_CHANNEL}\" is full, dropping msg");
+            stats.metrics_sender.channel_full += 1;
         }
-        Err(TrySendError::Disconnected(_)) => Err(SigVerifyVoteError::MetricsChannelDisconnected),
+        Err(TrySendError::Disconnected(_)) => {
+            warn!("{my_pubkey}: channel \"{METRICS_CHANNEL}\" disconnected");
+        }
     }
 }
 
 pub(super) fn send_votes_to_rewards(
+    my_pubkey: &Pubkey,
     votes: Vec<VoteAggregate>,
     channel: &Sender<RewardInput>,
-    stats: &mut SigVerifyVoteStats,
-) -> Result<(), SigVerifyVoteError> {
+    stats: &mut VoteSenderStats,
+) {
     if votes.is_empty() {
-        return Ok(());
+        return;
     }
     let len = votes.len();
     let msg = RewardInput::External(votes);
     match channel.try_send(msg) {
-        Ok(()) => {
-            stats.rewards_sent += len as u64;
-            Ok(())
-        }
+        Ok(()) => stats.rewards_sender.sent += len as u64,
         Err(TrySendError::Full(_)) => {
-            stats.rewards_channel_full += 1;
-            Ok(())
+            warn!("{my_pubkey}: channel \"{REWARDS_CHANNEL}\" is full, dropping msg");
+            stats.rewards_sender.channel_full += 1
         }
-        Err(TrySendError::Disconnected(_)) => Err(SigVerifyVoteError::RewardsChannelDisconnected),
+        Err(TrySendError::Disconnected(_)) => {
+            warn!("{my_pubkey}: channel \"{REWARDS_CHANNEL}\" disconnected");
+        }
     }
 }
 
 /// Sends the `batch` to the consensus pool.  If the channel is full, then does a
 /// blocking send.
 pub(super) fn send_sig_verified_batch_to_pool(
-    batch: SigVerifiedBatch,
+    my_pubkey: &Pubkey,
+    votes: Vec<VoteAggregate>,
     channel: &Sender<SigVerifiedBatch>,
-    stats: &mut SigVerifyVoteStats,
+    stats: &mut VoteSenderStats,
 ) -> Result<(), SigVerifyVoteError> {
-    if batch.is_empty() {
+    if votes.is_empty() {
         return Ok(());
     }
-    let len = batch.len();
+    let len = votes.len();
+    let batch = SigVerifiedBatch::Votes(votes);
     match channel.try_send(batch) {
         Ok(()) => {
-            stats.pool_sent += len as u64;
-            stats.pool_outstanding_msgs = Saturating(channel.len() as u64);
+            stats.pool_sender.sent += len as u64;
             Ok(())
         }
         Err(TrySendError::Full(msgs)) => {
-            stats.pool_channel_full += 1;
-            error!("votes channel to consensus pool is full.  Doing a blocking send.");
+            stats.pool_sender.channel_full += 1;
+            error!("{my_pubkey}: channel \"{POOL_CHANNEL}\" is full.  Doing a blocking send.");
             match channel.send(msgs) {
                 Ok(()) => {
-                    info!("votes channel to consensus pool has space again");
-                    stats.pool_sent += len as u64;
+                    info!("{my_pubkey}: channel \"{POOL_CHANNEL}\" has space again");
+                    stats.pool_sender.sent += len as u64;
                     Ok(())
                 }
-                Err(_) => Err(SigVerifyVoteError::ConsensusPoolChannelDisconnected),
+                Err(_) => Err(SigVerifyVoteError::ChannelDisconnected(POOL_CHANNEL)),
             }
         }
         Err(TrySendError::Disconnected(_)) => {
-            Err(SigVerifyVoteError::ConsensusPoolChannelDisconnected)
+            Err(SigVerifyVoteError::ChannelDisconnected(POOL_CHANNEL))
         }
     }
 }
 
 pub(super) fn send_votes_to_repair(
-    votes: HashMap<Pubkey, Vec<Slot>>,
-    channel: &VerifiedVoterSlotsSender,
-    stats: &mut SigVerifyVoteStats,
-) -> Result<(), SigVerifyVoteError> {
-    for (pubkey, slots) in votes {
-        match channel.try_send((pubkey, slots)) {
-            Ok(()) => {
-                stats.repair_sent += 1;
-            }
-            Err(TrySendError::Full(_)) => {
-                stats.repair_channel_full += 1;
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(SigVerifyVoteError::RepairChannelDisconnected);
-            }
+    my_pubkey: &Pubkey,
+    msg: (Slot, VoteAccountPubkeys),
+    channel: &EvictingSender<VerifiedVotorSlotsMessage>,
+    stats: &mut VoteSenderStats,
+) {
+    match channel.try_send(msg) {
+        Ok(()) => stats.repair_sender.sent += 1,
+        Err(TrySendError::Full(_)) => {
+            warn!("{my_pubkey}: channel \"{REPAIR_CHANNEL}\" is full, dropping msg");
+            stats.repair_sender.channel_full += 1
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            warn!("{my_pubkey}: channel \"{REPAIR_CHANNEL}\" disconnected");
         }
     }
-    Ok(())
 }
 
 /// Sends the `batch` to the consensus pool.  If the channel is bounded and full, then does a
 /// blocking send.
 pub(super) fn send_certs_to_pool(
-    batch: SigVerifiedBatch,
-    channel_to_pool: &Sender<SigVerifiedBatch>,
-    stats: &mut SigVerifyCertStats,
+    my_pubkey: &Pubkey,
+    certs: Vec<Certificate>,
+    channel: &Sender<SigVerifiedBatch>,
+    stats: &mut SenderStats,
 ) -> Result<(), SigVerifyCertError> {
-    if batch.is_empty() {
+    if certs.is_empty() {
         return Ok(());
     }
-    let len = batch.len();
-    match channel_to_pool.try_send(batch) {
+    let len = certs.len();
+    let batch = SigVerifiedBatch::Certificates(certs);
+    match channel.try_send(batch) {
         Ok(()) => {
-            stats.pool_sent += len as u64;
-            stats.pool_outstanding_msgs = Saturating(channel_to_pool.len() as u64);
+            stats.sent += len as u64;
             Ok(())
         }
         Err(TrySendError::Full(msgs)) => {
-            stats.pool_channel_full += 1;
-            error!("certs channel to consensus pool is full.  Doing a blocking send.");
-            match channel_to_pool.send(msgs) {
+            stats.channel_full += 1;
+            error!("{my_pubkey}: channel \"{POOL_CHANNEL}\" is full.  Doing a blocking send.");
+            match channel.send(msgs) {
                 Ok(()) => {
-                    info!("certs channel to consensus pool has space again");
-                    stats.pool_sent += len as u64;
+                    info!("{my_pubkey}: channel \"{POOL_CHANNEL}\" has space again");
+                    stats.sent += len as u64;
                     Ok(())
                 }
-                Err(_) => Err(SigVerifyCertError::ConsensusPoolChannelDisconnected),
+                Err(_) => Err(SigVerifyCertError::ChannelDisconnected(POOL_CHANNEL)),
             }
         }
         Err(TrySendError::Disconnected(_)) => {
-            Err(SigVerifyCertError::ConsensusPoolChannelDisconnected)
+            Err(SigVerifyCertError::ChannelDisconnected(POOL_CHANNEL))
         }
     }
 }

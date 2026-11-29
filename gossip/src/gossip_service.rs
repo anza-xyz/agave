@@ -2,7 +2,10 @@
 
 use {
     crate::{
-        cluster_info::{ClusterInfo, GOSSIP_CHANNEL_CAPACITY},
+        cluster_info::{
+            CHANNEL_CONSUME_CAPACITY, ClusterInfo, GOSSIP_CHANNEL_CAPACITY,
+            GOSSIP_INGRESS_CHANNEL_CAPACITY,
+        },
         cluster_info_metrics::submit_gossip_stats,
         contact_info::ContactInfo,
         epoch_specs::EpochSpecs,
@@ -10,11 +13,9 @@ use {
     crossbeam_channel::Sender,
     solana_keypair::Keypair,
     solana_net_utils::{
-        DEFAULT_IP_ECHO_SERVER_THREADS, PinnedXdpSender as XdpSender, SocketAddrSpace,
-        TrySendError,
-        multihomed_sockets::{BindIpAddrs, MultihomedSocketProvider, SocketProvider},
+        DEFAULT_IP_ECHO_SERVER_THREADS, PinnedXdpSender as XdpSender, SocketAddrSpace, TrySendError,
     },
-    solana_perf::{packet::PacketBatch, recycler::Recycler},
+    solana_perf::packet::PacketBatch,
     solana_pubkey::Pubkey,
     solana_signer::Signer,
     solana_streamer::{
@@ -48,7 +49,7 @@ impl GossipService {
     pub fn new(
         cluster_info: &Arc<ClusterInfo>,
         mut epoch_specs: Option<Box<dyn EpochSpecs>>,
-        gossip_sockets: Arc<[UdpSocket]>,
+        gossip_socket: UdpSocket,
         xdp_sender: Option<XdpSender>,
         gossip_validators: Option<HashSet<Pubkey>>,
         should_check_duplicate_instance: bool,
@@ -56,32 +57,27 @@ impl GossipService {
         exit: Arc<AtomicBool>,
     ) -> Self {
         let (request_sender, request_receiver) =
-            EvictingSender::new_bounded(GOSSIP_CHANNEL_CAPACITY);
+            EvictingSender::new_bounded(GOSSIP_INGRESS_CHANNEL_CAPACITY);
+        let gossip_socket = Arc::new(gossip_socket);
         trace!(
-            "GossipService: id: {}, listening on primary interface: {:?}, all available \
-             interfaces: {:?}",
+            "GossipService: id: {}, listening on: {:?}",
             cluster_info.id(),
-            gossip_sockets[0].local_addr().unwrap(),
-            gossip_sockets,
+            gossip_socket.local_addr().unwrap(),
         );
         let socket_addr_space = *cluster_info.socket_addr_space();
         let gossip_receiver_stats = Arc::new(StreamerReceiveStats::new("gossip_receiver"));
-        let t_receiver = streamer::receiver_atomic(
+        let t_receiver = streamer::receiver(
             "solRcvrGossip".to_string(),
-            gossip_sockets.clone(),
-            cluster_info.bind_ip_addrs(),
+            gossip_socket.clone(),
             exit.clone(),
             request_sender,
-            Recycler::default(),
             gossip_receiver_stats.clone(),
             Some(Duration::from_millis(1)), // coalesce
             false,
-            false,
         );
         let (consume_sender, listen_receiver) =
-            EvictingSender::new_bounded(GOSSIP_CHANNEL_CAPACITY);
+            EvictingSender::new_bounded(CHANNEL_CONSUME_CAPACITY);
         let t_socket_consume = cluster_info.clone().start_socket_consume_thread(
-            epoch_specs.as_ref().map(|es| es.clone_box()),
             request_receiver,
             consume_sender,
             exit.clone(),
@@ -104,8 +100,7 @@ impl GossipService {
         let gossip_responder_socket = match xdp_sender {
             Some(xdp_sender) => GossipResponderSocket::Xdp(xdp_sender),
             None => GossipResponderSocket::Udp {
-                sockets: gossip_sockets.clone(),
-                bind_ip_addrs: cluster_info.bind_ip_addrs(),
+                socket: gossip_socket,
                 socket_addr_space,
             },
         };
@@ -343,12 +338,11 @@ pub fn make_node(
             .map(ContactInfo::new_gossip_entry_point)
             .collect::<Vec<_>>(),
     );
-    let gossip_sockets = Arc::new([gossip_socket]);
     let cluster_info = Arc::new(cluster_info);
     let gossip_service = GossipService::new(
         &cluster_info,
         None,
-        gossip_sockets,
+        gossip_socket,
         None,
         None,
         should_check_duplicate_instance,
@@ -360,8 +354,7 @@ pub fn make_node(
 
 enum GossipResponderSocket {
     Udp {
-        sockets: Arc<[UdpSocket]>,
-        bind_ip_addrs: Arc<BindIpAddrs>,
+        socket: Arc<UdpSocket>,
         socket_addr_space: SocketAddrSpace,
     },
     Xdp(XdpSender),
@@ -377,13 +370,15 @@ fn run_responder(
         .name(format!("solRspndr{name}"))
         .spawn(move || match socket {
             GossipResponderSocket::Udp {
-                sockets,
-                bind_ip_addrs,
+                socket,
                 socket_addr_space,
             } => responder_loop(
                 name,
                 r,
-                GossipUdpSocketProvider::new(sockets, bind_ip_addrs, socket_addr_space),
+                GossipUdpSocketSender {
+                    socket,
+                    socket_addr_space,
+                },
                 stats_reporter_sender,
             ),
             GossipResponderSocket::Xdp(xdp_sender) => {
@@ -393,29 +388,15 @@ fn run_responder(
         .unwrap()
 }
 
-struct GossipUdpSocketProvider {
-    socket_provider: MultihomedSocketProvider,
+struct GossipUdpSocketSender {
+    socket: Arc<UdpSocket>,
     socket_addr_space: SocketAddrSpace,
 }
 
-impl GossipUdpSocketProvider {
-    pub fn new(
-        sockets: Arc<[UdpSocket]>,
-        bind_ip_addrs: Arc<BindIpAddrs>,
-        socket_addr_space: SocketAddrSpace,
-    ) -> Self {
-        Self {
-            socket_provider: MultihomedSocketProvider::new(sockets, bind_ip_addrs),
-            socket_addr_space,
-        }
-    }
-}
-
-impl ResponseSender for GossipUdpSocketProvider {
+impl ResponseSender for GossipUdpSocketSender {
     fn send_batch(&self, batch: PacketBatch) -> std::result::Result<(), SendPktsError> {
         let packets = filter_packets_by_socket_addr_space(batch.iter(), &self.socket_addr_space);
-        let sock = self.socket_provider.current_socket_ref();
-        batch_send(sock, packets.collect::<Vec<_>>())
+        batch_send(&self.socket, packets.collect::<Vec<_>>()).map(|_num_sent| ())
     }
 }
 
@@ -425,12 +406,16 @@ impl ResponseSender for GossipXdpSender {
     fn send_batch(&self, batch: PacketBatch) -> std::result::Result<(), SendPktsError> {
         let packets = batch.iter().filter_map(|pkt| {
             let addr = pkt.meta().socket_addr();
-            let data = pkt.data(..)?;
 
             // For XDP, we don't support IPv6 and no private or loopback IPv4 addresses.
-            match addr.ip() {
-                IpAddr::V4(ip) if !ip.is_private() && !ip.is_loopback() => Some((data, addr)),
-                _ => None,
+            if !pkt.meta().discard()
+                && let IpAddr::V4(ip) = addr.ip()
+                && !ip.is_private()
+                && !ip.is_loopback()
+            {
+                Some((pkt.buffer().clone(), addr))
+            } else {
+                None
             }
         });
 
@@ -439,10 +424,7 @@ impl ResponseSender for GossipXdpSender {
         let mut num_dropped_disconnected = 0;
 
         for (idx, (payload, addr)) in packets.enumerate() {
-            match self
-                .0
-                .try_send(idx, addr, bytes::Bytes::copy_from_slice(payload))
-            {
+            match self.0.try_send(idx, addr, payload) {
                 Ok(()) => {
                     num_sent += 1;
                 }
@@ -464,18 +446,14 @@ impl ResponseSender for GossipXdpSender {
             } else {
                 io::ErrorKind::WouldBlock
             };
-            return Err(SendPktsError::IoError(
-                io::Error::new(
-                    kind,
-                    format!(
-                        "XDP sender failed to enqueue {num_failed} out of {num_total} gossip \
-                         packets ({num_dropped_full} full queue, {num_dropped_disconnected} \
-                         disconnected)",
-                        num_total = num_sent + num_failed
-                    ),
+            return Err(SendPktsError::IoError(io::Error::new(
+                kind,
+                format!(
+                    "XDP sender failed to enqueue {num_failed} out of {num_total} gossip packets \
+                     ({num_dropped_full} full queue, {num_dropped_disconnected} disconnected)",
+                    num_total = num_sent + num_failed
                 ),
-                num_failed,
-            ));
+            )));
         }
         Ok(())
     }

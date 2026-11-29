@@ -3,16 +3,65 @@ use {
         RewardRequest, RewardRespSucc, RewardResponse,
     },
     agave_bls_sigverify::rewards::RewardInput,
+    agave_math_utils::welford_stats::WelfordStats,
     agave_votor_messages::reward_certificate::{BuildRewardCertsRespError, NUM_SLOTS_FOR_REWARD},
-    crossbeam_channel::RecvError,
     entry::Entry,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
+    solana_measure::measure_us,
     solana_runtime::bank::Bank,
-    std::{collections::BTreeMap, sync::Arc},
+    std::{
+        collections::BTreeMap,
+        sync::Arc,
+        time::{Duration, Instant},
+    },
 };
 
 mod entry;
+
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Metrics {
+    last_report: Instant,
+    build_us: WelfordStats,
+    purged_state: u64,
+    queue_waited_us: WelfordStats,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            last_report: Instant::now(),
+            build_us: WelfordStats::default(),
+            purged_state: 0,
+            queue_waited_us: WelfordStats::default(),
+        }
+    }
+}
+
+impl Metrics {
+    fn maybe_report(&mut self) {
+        let Self {
+            last_report,
+            build_us,
+            purged_state,
+            queue_waited_us,
+        } = self;
+        if last_report.elapsed() > REPORT_INTERVAL {
+            datapoint_info!(
+                "reward-certs-builder",
+                ("build_us_count", build_us.count(), i64),
+                ("build_us_max", build_us.maximum::<u64>(), Option<i64>),
+                ("build_us_mean", build_us.mean::<u64>(), Option<i64>),
+                ("queue_waited_us_count", queue_waited_us.count(), i64),
+                ("queue_waited_us_max", queue_waited_us.maximum::<u64>(), Option<i64>),
+                ("queue_waited_us_mean", queue_waited_us.mean::<u64>(), Option<i64>),
+                ("purged_state", *purged_state, i64),
+            );
+            *self = Self::default();
+        }
+    }
+}
 
 /// Container to store state needed to generate reward certificates.
 pub(super) struct CertsBuilder {
@@ -20,6 +69,7 @@ pub(super) struct CertsBuilder {
     aggregates: BTreeMap<Slot, Entry>,
     /// Stores the latest pubkey for the current node.
     cluster_info: Arc<ClusterInfo>,
+    metrics: Metrics,
 }
 
 impl CertsBuilder {
@@ -28,7 +78,12 @@ impl CertsBuilder {
         Self {
             aggregates: BTreeMap::default(),
             cluster_info,
+            metrics: Metrics::default(),
         }
+    }
+
+    pub(super) fn maybe_report(&mut self) {
+        self.metrics.maybe_report();
     }
 
     /// Builds reward certificates.
@@ -48,49 +103,51 @@ impl CertsBuilder {
         }
     }
 
-    pub(super) fn build_request(
-        &mut self,
-        request: Result<RewardRequest, RecvError>,
-    ) -> Result<(), ()> {
+    pub(super) fn build_request(&mut self, request: RewardRequest) {
+        let RewardRequest {
+            bank_slot,
+            reply_sender,
+            request_sent,
+        } = request;
+
         let my_pubkey = self.cluster_info.id();
-        match request {
-            Ok(RewardRequest {
-                bank_slot,
-                reply_sender,
-            }) => {
-                let resp = RewardResponse {
-                    result: self.build_certs(bank_slot),
-                };
-                let _ = reply_sender.send(resp).inspect_err(|_| {
-                    info!(
-                        "{my_pubkey}: channel to send reply for bank_slot={bank_slot} disconnected"
-                    );
-                });
-                Ok(())
-            }
-            Err(_) => {
-                error!("{my_pubkey}: build reward certs channel is disconnected; exiting.");
-                Err(())
-            }
-        }
+        let queue_waited_us = request_sent
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let (result, build_us) = measure_us!(self.build_certs(bank_slot));
+        let resp = RewardResponse { result };
+        let _ = reply_sender.send(resp).inspect_err(|_| {
+            info!("{my_pubkey}: channel to send reply for bank_slot={bank_slot} disconnected");
+        });
+        self.metrics.build_us.add_sample(build_us);
+        self.metrics.queue_waited_us.add_sample(queue_waited_us);
+        self.metrics.maybe_report();
     }
 
     pub(super) fn handle_input(&mut self, root_bank: &Bank, input: RewardInput) {
         let root_slot = root_bank.slot();
         // drop state that is too old based on how the root slot has progressed
-        // TODO: if this actually purges state, that probably indicates that the leader missed its
-        // window.  We should have a metric for this.
-        self.aggregates = self
+        // if this actually drops state, that probably indicates that the leader missed its
+        // window.
+        let new_aggregates = self
             .aggregates
             .split_off(&root_slot.saturating_sub(NUM_SLOTS_FOR_REWARD));
+        if !self.aggregates.is_empty() {
+            self.metrics.purged_state += 1;
+        }
+        self.aggregates = new_aggregates;
 
         match input {
             RewardInput::External(aggregates) => {
                 for aggregate in aggregates {
-                    let slot = aggregate.vote().slot();
-                    let Some(rank_map) = root_bank.get_rank_map(slot) else {
+                    let vote = *aggregate.vote();
+                    let vote_slot = vote.slot();
+                    let Some(rank_map) = root_bank.get_rank_map(vote_slot) else {
                         warn!(
-                            "failed to look up rank_map for slot {slot} using bank for slot {}",
+                            "failed to look up rank_map for slot {vote_slot} using bank for slot \
+                             {}",
                             root_bank.slot()
                         );
                         return;
@@ -104,10 +161,9 @@ impl CertsBuilder {
                         vote_account_pubkeys.push(stake_entry.vote_account_pubkey);
                     }
 
-                    let vote = *aggregate.vote();
                     match self
                         .aggregates
-                        .entry(aggregate.vote().slot())
+                        .entry(vote_slot)
                         .or_insert_with(|| Entry::new(max_validators))
                         .add_aggregate(aggregate, vote_account_pubkeys)
                     {
@@ -119,10 +175,11 @@ impl CertsBuilder {
                 }
             }
             RewardInput::Own(vote_msg) => {
-                let slot = vote_msg.vote.slot();
-                let Some(rank_map) = root_bank.get_rank_map(slot) else {
+                let vote = vote_msg.vote;
+                let vote_slot = vote.slot();
+                let Some(rank_map) = root_bank.get_rank_map(vote_slot) else {
                     warn!(
-                        "failed to look up rank_map for slot {slot} using bank for slot {}",
+                        "failed to look up rank_map for slot {vote_slot} using bank for slot {}",
                         root_bank.slot()
                     );
                     return;
@@ -133,7 +190,6 @@ impl CertsBuilder {
                     return;
                 };
 
-                let vote = vote_msg.vote;
                 match self
                     .aggregates
                     .entry(vote_msg.vote.slot())
@@ -147,5 +203,6 @@ impl CertsBuilder {
                 }
             }
         }
+        self.metrics.maybe_report();
     }
 }

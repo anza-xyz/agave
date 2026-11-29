@@ -3,15 +3,16 @@ use {
         checks::{check_account_for_fee_with_commitment, check_unique_pubkeys},
         cli::{
             CliCommand, CliCommandInfo, CliConfig, CliError, ProcessResult,
-            log_instruction_custom_error,
+            log_instruction_custom_error, message_into_signed_transaction,
         },
-        compute_budget::{
-            ComputeUnitConfig, WithComputeUnitConfig, simulate_and_update_compute_unit_limit,
-        },
+        compute_budget::{ComputeUnitConfig, simulate_and_update_compute_unit_limit},
         feature::get_feature_is_active,
-        memo::WithMemo,
+        message_builder::MessageBuilder,
         nonce::check_nonce_account,
-        spend_utils::{SpendAmount, resolve_spend_tx_and_check_account_balances},
+        spend_utils::{
+            SpendAmount, resolve_spend_tx_and_check_account_balances,
+            resolve_spend_tx_and_check_account_balances_with_reserve,
+        },
         stake::check_current_authority,
     },
     agave_feature_set::{
@@ -37,17 +38,15 @@ use {
     },
     solana_commitment_config::CommitmentConfig,
     solana_feature_gate_interface::from_account,
-    solana_message::Message,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::config::RpcGetVoteAccountsConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_system_interface::error::SystemError,
-    solana_transaction::Transaction,
     solana_vote_program::{
         vote_error::VoteError,
-        vote_instruction::{self, CreateVoteAccountConfig, withdraw},
+        vote_instruction::{self, CommissionKind, CreateVoteAccountConfig, withdraw},
         vote_state::{
             VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs,
             create_bls_proof_of_possession,
@@ -59,6 +58,9 @@ use {
 pub trait VoteSubCommands {
     fn vote_subcommands(self) -> Self;
 }
+
+// All public clusters use 200ms slots and have Alpenglow activated.
+const VAT_TO_BURN_PER_EPOCH: u64 = 800_000_000;
 
 impl VoteSubCommands for App<'_, '_> {
     fn vote_subcommands(self) -> Self {
@@ -399,6 +401,93 @@ impl VoteSubCommands for App<'_, '_> {
                 .arg(compute_unit_price_arg()),
         )
         .subcommand(
+            SubCommand::with_name("vote-update-commission-bps")
+                .about("Update the vote account's commission in basis points")
+                .arg(pubkey!(
+                    Arg::with_name("vote_account_pubkey")
+                        .index(1)
+                        .value_name("VOTE_ACCOUNT_ADDRESS")
+                        .required(true),
+                    "Vote account to update."
+                ))
+                .arg(
+                    Arg::with_name("commission_kind")
+                        .index(2)
+                        .value_name("COMMISSION_KIND")
+                        .takes_value(true)
+                        .required(true)
+                        .possible_values(&["inflation-rewards", "block-revenue"])
+                        .help("Which commission kind to update"),
+                )
+                .arg(
+                    Arg::with_name("commission_bps")
+                        .index(3)
+                        .value_name("BASIS_POINTS")
+                        .takes_value(true)
+                        .required(true)
+                        .validator(is_valid_basis_points)
+                        .help("The new commission in basis points (0-10000)"),
+                )
+                .arg(
+                    Arg::with_name("authorized_withdrawer")
+                        .index(4)
+                        .value_name("AUTHORIZED_KEYPAIR")
+                        .takes_value(true)
+                        .required(true)
+                        .validator(is_valid_signer)
+                        .help("Authorized withdrawer keypair"),
+                )
+                .offline_args()
+                .nonce_args(false)
+                .arg(fee_payer_arg())
+                .arg(memo_arg())
+                .arg(compute_unit_price_arg()),
+        )
+        .subcommand(
+            SubCommand::with_name("vote-update-commission-collector")
+                .about(
+                    "Update the vote account's commission collector for inflation rewards or \
+                     block revenue",
+                )
+                .arg(pubkey!(
+                    Arg::with_name("vote_account_pubkey")
+                        .index(1)
+                        .value_name("VOTE_ACCOUNT_ADDRESS")
+                        .required(true),
+                    "Vote account to update."
+                ))
+                .arg(
+                    Arg::with_name("commission_kind")
+                        .index(2)
+                        .value_name("COMMISSION_KIND")
+                        .takes_value(true)
+                        .required(true)
+                        .possible_values(&["inflation-rewards", "block-revenue"])
+                        .help("Which commission collector to update"),
+                )
+                .arg(pubkey!(
+                    Arg::with_name("new_collector")
+                        .index(3)
+                        .value_name("COLLECTOR_PUBKEY")
+                        .required(true),
+                    "Account that will collect the commission."
+                ))
+                .arg(
+                    Arg::with_name("authorized_withdrawer")
+                        .index(4)
+                        .value_name("AUTHORIZED_KEYPAIR")
+                        .takes_value(true)
+                        .required(true)
+                        .validator(is_valid_signer)
+                        .help("Authorized withdrawer keypair"),
+                )
+                .offline_args()
+                .nonce_args(false)
+                .arg(fee_payer_arg())
+                .arg(memo_arg())
+                .arg(compute_unit_price_arg()),
+        )
+        .subcommand(
             SubCommand::with_name("vote-account")
                 .about("Show the contents of a vote account")
                 .alias("show-vote-account")
@@ -475,7 +564,21 @@ impl VoteSubCommands for App<'_, '_> {
                         .validator(is_amount_or_all)
                         .help(
                             "The amount to withdraw, in SOL; accepts keyword ALL, which for this \
-                             command means account balance minus rent-exempt minimum",
+                             command leaves the rent-exempt minimum, any rewards pending \
+                             distribution to delegators, and enough SOL for the next Validator \
+                             Admission Ticket (VAT) burn, unless --allow-vat-withdrawal is set",
+                        ),
+                )
+                .arg(
+                    Arg::with_name("allow_vat_withdrawal")
+                        .long("allow-vat-withdrawal")
+                        .takes_value(false)
+                        .help(
+                            "Bypass the CLI's Validator Admission Ticket (VAT) reserve check, \
+                             allowing the requested amount to include the VAT reserve. This may \
+                             make the vote account ineligible for validator admission, or an \
+                             exact full-balance withdrawal may close it. This flag is required \
+                             with --sign-only because the balance cannot be checked offline",
                         ),
                 )
                 .arg(
@@ -792,6 +895,110 @@ pub fn parse_vote_update_commission(
     })
 }
 
+pub fn parse_vote_update_commission_bps(
+    matches: &ArgMatches<'_>,
+    default_signer: &DefaultSigner,
+    wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
+) -> Result<CliCommandInfo, CliError> {
+    let vote_account_pubkey =
+        pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
+    let commission_kind = match matches.value_of("commission_kind").unwrap() {
+        "inflation-rewards" => CommissionKind::InflationRewards,
+        "block-revenue" => CommissionKind::BlockRevenue,
+        kind => unreachable!("unexpected commission kind: {kind}"),
+    };
+    let commission_bps = value_t_or_exit!(matches, "commission_bps", u16);
+    let (authorized_withdrawer, authorized_withdrawer_pubkey) =
+        signer_of(matches, "authorized_withdrawer", wallet_manager)?;
+
+    let sign_only = matches.is_present(SIGN_ONLY_ARG.name);
+    let dump_transaction_message = matches.is_present(DUMP_TRANSACTION_MESSAGE.name);
+    let blockhash_query = BlockhashQuery::new_from_matches(matches);
+    let nonce_account = pubkey_of(matches, NONCE_ARG.name);
+    let memo = matches.value_of(MEMO_ARG.name).map(String::from);
+    let (nonce_authority, nonce_authority_pubkey) =
+        signer_of(matches, NONCE_AUTHORITY_ARG.name, wallet_manager)?;
+    let (fee_payer, fee_payer_pubkey) = signer_of(matches, FEE_PAYER_ARG.name, wallet_manager)?;
+    let compute_unit_price = value_of(matches, COMPUTE_UNIT_PRICE_ARG.name);
+
+    let mut bulk_signers = vec![fee_payer, authorized_withdrawer];
+    if nonce_account.is_some() {
+        bulk_signers.push(nonce_authority);
+    }
+    let signer_info =
+        default_signer.generate_unique_signers(bulk_signers, matches, wallet_manager)?;
+
+    Ok(CliCommandInfo {
+        command: CliCommand::VoteUpdateCommissionBps {
+            vote_account_pubkey,
+            commission_kind,
+            commission_bps,
+            withdraw_authority: signer_info.index_of(authorized_withdrawer_pubkey).unwrap(),
+            sign_only,
+            dump_transaction_message,
+            blockhash_query,
+            nonce_account,
+            nonce_authority: signer_info.index_of(nonce_authority_pubkey).unwrap(),
+            memo,
+            fee_payer: signer_info.index_of(fee_payer_pubkey).unwrap(),
+            compute_unit_price,
+        },
+        signers: signer_info.signers,
+    })
+}
+
+pub fn parse_vote_update_commission_collector(
+    matches: &ArgMatches<'_>,
+    default_signer: &DefaultSigner,
+    wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
+) -> Result<CliCommandInfo, CliError> {
+    let vote_account_pubkey =
+        pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
+    let commission_kind = match matches.value_of("commission_kind").unwrap() {
+        "inflation-rewards" => CommissionKind::InflationRewards,
+        "block-revenue" => CommissionKind::BlockRevenue,
+        kind => unreachable!("unexpected commission kind: {kind}"),
+    };
+    let new_collector = pubkey_of_signer(matches, "new_collector", wallet_manager)?.unwrap();
+    let (authorized_withdrawer, authorized_withdrawer_pubkey) =
+        signer_of(matches, "authorized_withdrawer", wallet_manager)?;
+
+    let sign_only = matches.is_present(SIGN_ONLY_ARG.name);
+    let dump_transaction_message = matches.is_present(DUMP_TRANSACTION_MESSAGE.name);
+    let blockhash_query = BlockhashQuery::new_from_matches(matches);
+    let nonce_account = pubkey_of(matches, NONCE_ARG.name);
+    let memo = matches.value_of(MEMO_ARG.name).map(String::from);
+    let (nonce_authority, nonce_authority_pubkey) =
+        signer_of(matches, NONCE_AUTHORITY_ARG.name, wallet_manager)?;
+    let (fee_payer, fee_payer_pubkey) = signer_of(matches, FEE_PAYER_ARG.name, wallet_manager)?;
+    let compute_unit_price = value_of(matches, COMPUTE_UNIT_PRICE_ARG.name);
+
+    let mut bulk_signers = vec![fee_payer, authorized_withdrawer];
+    if nonce_account.is_some() {
+        bulk_signers.push(nonce_authority);
+    }
+    let signer_info =
+        default_signer.generate_unique_signers(bulk_signers, matches, wallet_manager)?;
+
+    Ok(CliCommandInfo {
+        command: CliCommand::VoteUpdateCommissionCollector {
+            vote_account_pubkey,
+            commission_kind,
+            new_collector,
+            withdraw_authority: signer_info.index_of(authorized_withdrawer_pubkey).unwrap(),
+            sign_only,
+            dump_transaction_message,
+            blockhash_query,
+            nonce_account,
+            nonce_authority: signer_info.index_of(nonce_authority_pubkey).unwrap(),
+            memo,
+            fee_payer: signer_info.index_of(fee_payer_pubkey).unwrap(),
+            compute_unit_price,
+        },
+        signers: signer_info.signers,
+    })
+}
+
 pub fn parse_vote_get_account_command(
     matches: &ArgMatches<'_>,
     wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
@@ -822,14 +1029,24 @@ pub fn parse_withdraw_from_vote_account(
     default_signer: &DefaultSigner,
     wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
 ) -> Result<CliCommandInfo, CliError> {
+    let sign_only = matches.is_present(SIGN_ONLY_ARG.name);
+    let allow_vat_withdrawal = matches.is_present("allow_vat_withdrawal");
+    if sign_only && !allow_vat_withdrawal {
+        return Err(CliError::BadParameter(
+            "--allow-vat-withdrawal is required with --sign-only because the vote account balance \
+             and VAT reserve cannot be checked offline"
+                .to_string(),
+        ));
+    }
+
     let vote_account_pubkey =
         pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
     let destination_account_pubkey =
         pubkey_of_signer(matches, "destination_account_pubkey", wallet_manager)?.unwrap();
     let mut withdraw_amount = SpendAmount::new_from_matches(matches, "amount")?;
-    // As a safeguard for vote accounts for running validators, `ALL` withdraws only the amount in
-    // excess of the rent-exempt minimum. In order to close the account with this subcommand, a
-    // validator must specify the withdrawal amount precisely.
+    // As a safeguard for running validators, `ALL` retains rent and pending delegator rewards.
+    // The VAT reserve is added while resolving the amount unless the VAT withdrawal override is
+    // present.
     if withdraw_amount == SpendAmount::All {
         withdraw_amount = SpendAmount::RentExempt;
     }
@@ -837,7 +1054,6 @@ pub fn parse_withdraw_from_vote_account(
     let (withdraw_authority, withdraw_authority_pubkey) =
         signer_of(matches, "authorized_withdrawer", wallet_manager)?;
 
-    let sign_only = matches.is_present(SIGN_ONLY_ARG.name);
     let dump_transaction_message = matches.is_present(DUMP_TRANSACTION_MESSAGE.name);
     let blockhash_query = BlockhashQuery::new_from_matches(matches);
     let nonce_account = pubkey_of(matches, NONCE_ARG.name);
@@ -860,6 +1076,7 @@ pub fn parse_withdraw_from_vote_account(
             destination_account_pubkey,
             withdraw_authority: signer_info.index_of(withdraw_authority_pubkey).unwrap(),
             withdraw_amount,
+            allow_vat_withdrawal,
             sign_only,
             dump_transaction_message,
             blockhash_query,
@@ -1074,7 +1291,7 @@ pub async fn process_create_vote_account(
             )
         };
 
-        let ixs = ixs
+        let ixs = MessageBuilder::new(ixs)
             .with_memo(memo)
             .with_compute_unit_config(&ComputeUnitConfig {
                 compute_unit_price,
@@ -1082,14 +1299,10 @@ pub async fn process_create_vote_account(
             });
 
         if let Some(nonce_account) = &nonce_account {
-            Message::new_with_nonce(
-                ixs,
-                Some(&fee_payer.pubkey()),
-                nonce_account,
-                &nonce_authority.pubkey(),
-            )
+            ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+                .build(&fee_payer.pubkey())
         } else {
-            Message::new(&ixs, Some(&fee_payer.pubkey()))
+            ixs.build(&fee_payer.pubkey())
         }
     };
 
@@ -1104,7 +1317,10 @@ pub async fn process_create_vote_account(
         &recent_blockhash,
         &config.signers[0].pubkey(),
         &fee_payer.pubkey(),
-        compute_unit_limit,
+        &ComputeUnitConfig {
+            compute_unit_limit,
+            compute_unit_price,
+        },
         build_message,
         config.commitment,
     )
@@ -1136,9 +1352,9 @@ pub async fn process_create_vote_account(
         }
     }
 
-    let mut tx = Transaction::new_unsigned(message);
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -1147,7 +1363,6 @@ pub async fn process_create_vote_account(
             },
         )
     } else {
-        tx.try_sign(&config.signers, recent_blockhash)?;
         let result = rpc_client
             .send_and_confirm_transaction_with_spinner_and_config(
                 &tx,
@@ -1312,7 +1527,7 @@ pub async fn process_vote_authorize(
         BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
         BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
     };
-    let ixs = vec![vote_ix]
+    let ixs = MessageBuilder::new(vec![vote_ix])
         .with_memo(memo)
         .with_compute_unit_config(&ComputeUnitConfig {
             compute_unit_price,
@@ -1327,20 +1542,22 @@ pub async fn process_vote_authorize(
     let fee_payer = config.signers[fee_payer];
 
     let mut message = if let Some(nonce_account) = &nonce_account {
-        Message::new_with_nonce(
-            ixs,
-            Some(&fee_payer.pubkey()),
-            nonce_account,
-            &nonce_authority.pubkey(),
-        )
+        ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+            .build(&fee_payer.pubkey())
     } else {
-        Message::new(&ixs, Some(&fee_payer.pubkey()))
+        ixs.build(&fee_payer.pubkey())
     };
-    simulate_and_update_compute_unit_limit(&compute_unit_limit, rpc_client, &mut message).await?;
-    let mut tx = Transaction::new_unsigned(message);
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
 
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -1349,7 +1566,6 @@ pub async fn process_vote_authorize(
             },
         )
     } else {
-        tx.try_sign(&config.signers, recent_blockhash)?;
         if let Some(nonce_account) = &nonce_account {
             let nonce_account =
                 solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
@@ -1408,11 +1624,11 @@ pub async fn process_vote_update_validator(
         BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
         BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
     };
-    let ixs = vec![vote_instruction::update_validator_identity(
+    let ixs = MessageBuilder::new(vec![vote_instruction::update_validator_identity(
         vote_account_pubkey,
         &authorized_withdrawer.pubkey(),
         &new_identity_pubkey,
-    )]
+    )])
     .with_memo(memo)
     .with_compute_unit_config(&ComputeUnitConfig {
         compute_unit_price,
@@ -1422,20 +1638,22 @@ pub async fn process_vote_update_validator(
     let fee_payer = config.signers[fee_payer];
 
     let mut message = if let Some(nonce_account) = &nonce_account {
-        Message::new_with_nonce(
-            ixs,
-            Some(&fee_payer.pubkey()),
-            nonce_account,
-            &nonce_authority.pubkey(),
-        )
+        ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+            .build(&fee_payer.pubkey())
     } else {
-        Message::new(&ixs, Some(&fee_payer.pubkey()))
+        ixs.build(&fee_payer.pubkey())
     };
-    simulate_and_update_compute_unit_limit(&compute_unit_limit, rpc_client, &mut message).await?;
-    let mut tx = Transaction::new_unsigned(message);
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
 
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -1444,7 +1662,6 @@ pub async fn process_vote_update_validator(
             },
         )
     } else {
-        tx.try_sign(&config.signers, recent_blockhash)?;
         if let Some(nonce_account) = &nonce_account {
             let nonce_account =
                 solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
@@ -1497,11 +1714,11 @@ pub async fn process_vote_update_commission(
         BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
         BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
     };
-    let ixs = vec![vote_instruction::update_commission(
+    let ixs = MessageBuilder::new(vec![vote_instruction::update_commission(
         vote_account_pubkey,
         &authorized_withdrawer.pubkey(),
         commission,
-    )]
+    )])
     .with_memo(memo)
     .with_compute_unit_config(&ComputeUnitConfig {
         compute_unit_price,
@@ -1511,19 +1728,21 @@ pub async fn process_vote_update_commission(
     let fee_payer = config.signers[fee_payer];
 
     let mut message = if let Some(nonce_account) = &nonce_account {
-        Message::new_with_nonce(
-            ixs,
-            Some(&fee_payer.pubkey()),
-            nonce_account,
-            &nonce_authority.pubkey(),
-        )
+        ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+            .build(&fee_payer.pubkey())
     } else {
-        Message::new(&ixs, Some(&fee_payer.pubkey()))
+        ixs.build(&fee_payer.pubkey())
     };
-    simulate_and_update_compute_unit_limit(&compute_unit_limit, rpc_client, &mut message).await?;
-    let mut tx = Transaction::new_unsigned(message);
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -1532,7 +1751,190 @@ pub async fn process_vote_update_commission(
             },
         )
     } else {
-        tx.try_sign(&config.signers, recent_blockhash)?;
+        if let Some(nonce_account) = &nonce_account {
+            let nonce_account =
+                solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
+                    rpc_client,
+                    nonce_account,
+                    config.commitment,
+                )
+                .await?;
+            check_nonce_account(&nonce_account, &nonce_authority.pubkey(), &recent_blockhash)?;
+        }
+        check_account_for_fee_with_commitment(
+            rpc_client,
+            &config.signers[0].pubkey(),
+            &tx.message,
+            config.commitment,
+        )
+        .await?;
+        let result = rpc_client
+            .send_and_confirm_transaction_with_spinner_and_config(
+                &tx,
+                config.commitment,
+                config.send_transaction_config,
+            )
+            .await;
+        log_instruction_custom_error::<VoteError>(result, config)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn process_vote_update_commission_bps(
+    rpc_client: &RpcClient,
+    config: &CliConfig<'_>,
+    vote_account_pubkey: &Pubkey,
+    commission_kind: CommissionKind,
+    commission_bps: u16,
+    withdraw_authority: SignerIndex,
+    sign_only: bool,
+    dump_transaction_message: bool,
+    blockhash_query: &BlockhashQuery,
+    nonce_account: Option<Pubkey>,
+    nonce_authority: SignerIndex,
+    memo: Option<&String>,
+    fee_payer: SignerIndex,
+    compute_unit_price: Option<u64>,
+) -> ProcessResult {
+    let authorized_withdrawer = config.signers[withdraw_authority];
+
+    let recent_blockhash = blockhash_query
+        .get_blockhash(rpc_client, config.commitment)
+        .await?;
+    let compute_unit_limit = match blockhash_query {
+        BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
+        BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
+    };
+    let ixs = MessageBuilder::new(vec![vote_instruction::update_commission_bps(
+        vote_account_pubkey,
+        &authorized_withdrawer.pubkey(),
+        commission_kind,
+        commission_bps,
+    )])
+    .with_memo(memo)
+    .with_compute_unit_config(&ComputeUnitConfig {
+        compute_unit_price,
+        compute_unit_limit,
+    });
+    let nonce_authority = config.signers[nonce_authority];
+    let fee_payer = config.signers[fee_payer];
+
+    let mut message = if let Some(nonce_account) = &nonce_account {
+        ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+            .build(&fee_payer.pubkey())
+    } else {
+        ixs.build(&fee_payer.pubkey())
+    };
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
+    if sign_only {
+        return_signers_with_config(
+            &tx,
+            &config.output_format,
+            &ReturnSignersConfig {
+                dump_transaction_message,
+            },
+        )
+    } else {
+        if let Some(nonce_account) = &nonce_account {
+            let nonce_account =
+                solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
+                    rpc_client,
+                    nonce_account,
+                    config.commitment,
+                )
+                .await?;
+            check_nonce_account(&nonce_account, &nonce_authority.pubkey(), &recent_blockhash)?;
+        }
+        check_account_for_fee_with_commitment(
+            rpc_client,
+            &config.signers[0].pubkey(),
+            &tx.message,
+            config.commitment,
+        )
+        .await?;
+        let result = rpc_client
+            .send_and_confirm_transaction_with_spinner_and_config(
+                &tx,
+                config.commitment,
+                config.send_transaction_config,
+            )
+            .await;
+        log_instruction_custom_error::<VoteError>(result, config)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn process_vote_update_commission_collector(
+    rpc_client: &RpcClient,
+    config: &CliConfig<'_>,
+    vote_account_pubkey: &Pubkey,
+    commission_kind: CommissionKind,
+    new_collector: &Pubkey,
+    withdraw_authority: SignerIndex,
+    sign_only: bool,
+    dump_transaction_message: bool,
+    blockhash_query: &BlockhashQuery,
+    nonce_account: Option<Pubkey>,
+    nonce_authority: SignerIndex,
+    memo: Option<&String>,
+    fee_payer: SignerIndex,
+    compute_unit_price: Option<u64>,
+) -> ProcessResult {
+    let authorized_withdrawer = config.signers[withdraw_authority];
+
+    let recent_blockhash = blockhash_query
+        .get_blockhash(rpc_client, config.commitment)
+        .await?;
+    let compute_unit_limit = match blockhash_query {
+        BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
+        BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
+    };
+    let ixs = MessageBuilder::new(vec![vote_instruction::update_commission_collector(
+        vote_account_pubkey,
+        &authorized_withdrawer.pubkey(),
+        new_collector,
+        commission_kind,
+    )])
+    .with_memo(memo)
+    .with_compute_unit_config(&ComputeUnitConfig {
+        compute_unit_price,
+        compute_unit_limit,
+    });
+    let nonce_authority = config.signers[nonce_authority];
+    let fee_payer = config.signers[fee_payer];
+
+    let mut message = if let Some(nonce_account) = &nonce_account {
+        ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+            .build(&fee_payer.pubkey())
+    } else {
+        ixs.build(&fee_payer.pubkey())
+    };
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
+    if sign_only {
+        return_signers_with_config(
+            &tx,
+            &config.output_format,
+            &ReturnSignersConfig {
+                dump_transaction_message,
+            },
+        )
+    } else {
         if let Some(nonce_account) = &nonce_account {
             let nonce_account =
                 solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
@@ -1580,14 +1982,20 @@ pub(crate) async fn get_vote_account(
         ))
         .into());
     }
-    let vote_state =
-        VoteStateV4::deserialize(&vote_account.data, vote_account_pubkey).map_err(|_| {
-            CliError::RpcRequestError(
-                "Account data could not be deserialized to vote state".to_string(),
-            )
-        })?;
+    let vote_state = deserialize_vote_state(&vote_account, vote_account_pubkey)?;
 
     Ok((vote_account, vote_state))
+}
+
+/// Rewards held by the vote account for distribution to its stake delegators.
+///
+/// The vote program reserves these lamports on top of the rent-exempt minimum,
+/// so they are not withdrawable.
+pub(crate) fn get_pending_delegator_rewards(
+    vote_account: &Account,
+    vote_account_pubkey: &Pubkey,
+) -> Result<u64, CliError> {
+    Ok(deserialize_vote_state(vote_account, vote_account_pubkey)?.pending_delegator_rewards)
 }
 
 pub async fn process_show_vote_account(
@@ -1687,6 +2095,7 @@ pub async fn process_withdraw_from_vote_account(
     vote_account_pubkey: &Pubkey,
     withdraw_authority: SignerIndex,
     withdraw_amount: SpendAmount,
+    allow_vat_withdrawal: bool,
     destination_account_pubkey: &Pubkey,
     sign_only: bool,
     dump_transaction_message: bool,
@@ -1697,6 +2106,15 @@ pub async fn process_withdraw_from_vote_account(
     fee_payer: SignerIndex,
     compute_unit_price: Option<u64>,
 ) -> ProcessResult {
+    if sign_only && !allow_vat_withdrawal {
+        return Err(CliError::BadParameter(
+            "--allow-vat-withdrawal is required with --sign-only because the vote account balance \
+             and VAT reserve cannot be checked offline"
+                .to_string(),
+        )
+        .into());
+    }
+
     let withdraw_authority = config.signers[withdraw_authority];
     let recent_blockhash = blockhash_query
         .get_blockhash(rpc_client, config.commitment)
@@ -1709,13 +2127,31 @@ pub async fn process_withdraw_from_vote_account(
         BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
         BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
     };
+    let vat_to_reserve = if allow_vat_withdrawal {
+        0
+    } else {
+        VAT_TO_BURN_PER_EPOCH
+    };
+    // VAT eligibility uses the rent-exempt minimum of the current vote-state layout, even for a
+    // legacy vote account whose serialized data is smaller.
+    let minimum_rent_exempt_balance_to_reserve = if vat_to_reserve > 0 {
+        rpc_client
+            .get_minimum_balance_for_rent_exemption(VoteStateV4::size_of())
+            .await?
+    } else {
+        0
+    };
+    let withdraw_amount = match withdraw_amount {
+        SpendAmount::All | SpendAmount::RentExempt => SpendAmount::RentExempt,
+        withdraw_amount => withdraw_amount,
+    };
     let build_message = |lamports| {
-        let ixs = vec![withdraw(
+        let ixs = MessageBuilder::new(vec![withdraw(
             vote_account_pubkey,
             &withdraw_authority.pubkey(),
             lamports,
             destination_account_pubkey,
-        )]
+        )])
         .with_memo(memo)
         .with_compute_unit_config(&ComputeUnitConfig {
             compute_unit_price,
@@ -1723,52 +2159,52 @@ pub async fn process_withdraw_from_vote_account(
         });
 
         if let Some(nonce_account) = &nonce_account {
-            Message::new_with_nonce(
-                ixs,
-                Some(&fee_payer.pubkey()),
-                nonce_account,
-                &nonce_authority.pubkey(),
-            )
+            ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
+                .build(&fee_payer.pubkey())
         } else {
-            Message::new(&ixs, Some(&fee_payer.pubkey()))
+            ixs.build(&fee_payer.pubkey())
         }
     };
 
-    let (message, _) = resolve_spend_tx_and_check_account_balances(
-        rpc_client,
-        sign_only,
-        withdraw_amount,
-        &recent_blockhash,
-        vote_account_pubkey,
-        &fee_payer.pubkey(),
-        compute_unit_limit,
-        build_message,
-        config.commitment,
-    )
-    .await?;
+    let (message, resolved_withdraw_amount) =
+        resolve_spend_tx_and_check_account_balances_with_reserve(
+            rpc_client,
+            sign_only,
+            withdraw_amount,
+            minimum_rent_exempt_balance_to_reserve,
+            vat_to_reserve,
+            &recent_blockhash,
+            vote_account_pubkey,
+            &fee_payer.pubkey(),
+            &ComputeUnitConfig {
+                compute_unit_limit,
+                compute_unit_price,
+            },
+            build_message,
+            config.commitment,
+        )
+        .await?;
 
     if !sign_only {
-        let current_balance = rpc_client.get_balance(vote_account_pubkey).await?;
-        let minimum_balance = rpc_client
-            .get_minimum_balance_for_rent_exemption(VoteStateV4::size_of())
+        let (vote_account, vote_state) =
+            get_vote_account(rpc_client, vote_account_pubkey, config.commitment).await?;
+        let account_rent_exempt_minimum = rpc_client
+            .get_minimum_balance_for_rent_exemption(vote_account.data.len())
             .await?;
-        if let SpendAmount::Some(withdraw_amount) = withdraw_amount {
-            let balance_remaining = current_balance.saturating_sub(withdraw_amount);
-            if balance_remaining < minimum_balance && balance_remaining != 0 {
-                return Err(CliError::BadParameter(format!(
-                    "Withdraw amount too large. The vote account balance must be at least {} SOL \
-                     to remain rent exempt",
-                    build_balance_message(minimum_balance, false, false)
-                ))
-                .into());
-            }
-        }
+        let rent_exempt_minimum =
+            account_rent_exempt_minimum.max(minimum_rent_exempt_balance_to_reserve);
+        check_remaining_balance(
+            vote_account.lamports,
+            resolved_withdraw_amount,
+            rent_exempt_minimum,
+            vote_state.pending_delegator_rewards,
+            vat_to_reserve,
+        )?;
     }
 
-    let mut tx = Transaction::new_unsigned(message);
-
+    let tx =
+        message_into_signed_transaction(message, &config.signers, recent_blockhash, sign_only)?;
     if sign_only {
-        tx.try_partial_sign(&config.signers, recent_blockhash)?;
         return_signers_with_config(
             &tx,
             &config.output_format,
@@ -1777,7 +2213,6 @@ pub async fn process_withdraw_from_vote_account(
             },
         )
     } else {
-        tx.try_sign(&config.signers, recent_blockhash)?;
         if let Some(nonce_account) = &nonce_account {
             let nonce_account =
                 solana_rpc_client_nonce_utils::nonblocking::get_account_with_commitment(
@@ -1790,7 +2225,7 @@ pub async fn process_withdraw_from_vote_account(
         }
         check_account_for_fee_with_commitment(
             rpc_client,
-            &tx.message.account_keys[0],
+            &tx.message.static_account_keys()[0],
             &tx.message,
             config.commitment,
         )
@@ -1843,25 +2278,30 @@ pub async fn process_close_vote_account(
     let current_balance = rpc_client.get_balance(vote_account_pubkey).await?;
 
     let compute_unit_limit = ComputeUnitLimit::Simulated;
-    let ixs = vec![withdraw(
+    let ixs = MessageBuilder::new(vec![withdraw(
         vote_account_pubkey,
         &withdraw_authority.pubkey(),
         current_balance,
         destination_account_pubkey,
-    )]
+    )])
     .with_memo(memo)
     .with_compute_unit_config(&ComputeUnitConfig {
         compute_unit_price,
         compute_unit_limit,
     });
 
-    let mut message = Message::new(&ixs, Some(&fee_payer.pubkey()));
-    simulate_and_update_compute_unit_limit(&compute_unit_limit, rpc_client, &mut message).await?;
-    let mut tx = Transaction::new_unsigned(message);
-    tx.try_sign(&config.signers, latest_blockhash)?;
+    let mut message = ixs.build(&fee_payer.pubkey());
+    simulate_and_update_compute_unit_limit(
+        &compute_unit_limit,
+        compute_unit_price,
+        rpc_client,
+        &mut message,
+    )
+    .await?;
+    let tx = message_into_signed_transaction(message, &config.signers, latest_blockhash, false)?;
     check_account_for_fee_with_commitment(
         rpc_client,
-        &tx.message.account_keys[0],
+        &tx.message.static_account_keys()[0],
         &tx.message,
         config.commitment,
     )
@@ -1874,6 +2314,75 @@ pub async fn process_close_vote_account(
         )
         .await;
     log_instruction_custom_error::<VoteError>(result, config)
+}
+
+fn deserialize_vote_state(
+    vote_account: &Account,
+    vote_account_pubkey: &Pubkey,
+) -> Result<VoteStateV4, CliError> {
+    VoteStateV4::deserialize(&vote_account.data, vote_account_pubkey).map_err(|_| {
+        CliError::RpcRequestError(
+            "Account data could not be deserialized to vote state".to_string(),
+        )
+    })
+}
+
+/// Applies the vote program's rent and pending-reward constraints, plus the
+/// CLI's VAT reserve unless the user explicitly bypassed it.
+fn check_remaining_balance(
+    current_balance: u64,
+    withdraw_amount: u64,
+    rent_exempt_minimum: u64,
+    pending_delegator_rewards: u64,
+    vat_to_reserve: u64,
+) -> Result<(), CliError> {
+    let balance_remaining = current_balance.saturating_sub(withdraw_amount);
+    if balance_remaining == 0 {
+        if pending_delegator_rewards > 0 {
+            return Err(CliError::BadParameter(format!(
+                "Withdraw amount too large. The vote account cannot be closed while {} SOL of \
+                 rewards are pending distribution to delegators",
+                build_balance_message(pending_delegator_rewards, false, false)
+            )));
+        }
+        if vat_to_reserve == 0 {
+            return Ok(());
+        }
+    }
+
+    let minimum_balance = rent_exempt_minimum
+        .saturating_add(pending_delegator_rewards)
+        .saturating_add(vat_to_reserve);
+    if balance_remaining < minimum_balance {
+        let mut requirements = vec![format!(
+            "{} SOL to remain rent exempt",
+            build_balance_message(rent_exempt_minimum, false, false)
+        )];
+        if vat_to_reserve > 0 {
+            requirements.push(format!(
+                "{} SOL for the Validator Admission Ticket (VAT)",
+                build_balance_message(vat_to_reserve, false, false)
+            ));
+        }
+        if pending_delegator_rewards > 0 {
+            requirements.push(format!(
+                "{} SOL of rewards pending distribution to delegators",
+                build_balance_message(pending_delegator_rewards, false, false)
+            ));
+        }
+        let requirement = requirements.join(", plus ");
+        let vat_override_hint = if vat_to_reserve > 0 {
+            "; use --allow-vat-withdrawal to bypass the VAT reserve check"
+        } else {
+            ""
+        };
+        return Err(CliError::BadParameter(format!(
+            "Withdraw amount too large. The vote account balance must retain at least \
+             {requirement}{vat_override_hint}"
+        )));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2708,6 +3217,120 @@ mod tests {
             }
         );
 
+        for (kind_arg, commission_kind) in [
+            ("inflation-rewards", CommissionKind::InflationRewards),
+            ("block-revenue", CommissionKind::BlockRevenue),
+        ] {
+            let test_update_commission_bps = test_commands.clone().get_matches_from(vec![
+                "test",
+                "vote-update-commission-bps",
+                &pubkey_string,
+                kind_arg,
+                "250",
+                &keypair_file,
+            ]);
+            assert_eq!(
+                parse_command(&test_update_commission_bps, &default_signer, &mut None).unwrap(),
+                CliCommandInfo {
+                    command: CliCommand::VoteUpdateCommissionBps {
+                        vote_account_pubkey: pubkey,
+                        commission_kind: commission_kind.clone(),
+                        commission_bps: 250,
+                        withdraw_authority: 1,
+                        sign_only: false,
+                        dump_transaction_message: false,
+                        blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
+                        nonce_account: None,
+                        nonce_authority: 0,
+                        memo: None,
+                        fee_payer: 0,
+                        compute_unit_price: None,
+                    },
+                    signers: vec![
+                        Box::new(read_keypair_file(&default_keypair_file).unwrap()),
+                        Box::new(read_keypair_file(&keypair_file).unwrap()),
+                    ],
+                }
+            );
+
+            let test_update_commission_collector = test_commands.clone().get_matches_from(vec![
+                "test",
+                "vote-update-commission-collector",
+                &pubkey_string,
+                kind_arg,
+                &pubkey2_string,
+                &keypair_file,
+            ]);
+            assert_eq!(
+                parse_command(
+                    &test_update_commission_collector,
+                    &default_signer,
+                    &mut None
+                )
+                .unwrap(),
+                CliCommandInfo {
+                    command: CliCommand::VoteUpdateCommissionCollector {
+                        vote_account_pubkey: pubkey,
+                        commission_kind,
+                        new_collector: pubkey2,
+                        withdraw_authority: 1,
+                        sign_only: false,
+                        dump_transaction_message: false,
+                        blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
+                        nonce_account: None,
+                        nonce_authority: 0,
+                        memo: None,
+                        fee_payer: 0,
+                        compute_unit_price: None,
+                    },
+                    signers: vec![
+                        Box::new(read_keypair_file(&default_keypair_file).unwrap()),
+                        Box::new(read_keypair_file(&keypair_file).unwrap()),
+                    ],
+                }
+            );
+        }
+
+        let test_bad_commission_kind = test_commands.clone().get_matches_from_safe(vec![
+            "test",
+            "vote-update-commission-bps",
+            &pubkey_string,
+            "transaction-fees",
+            "250",
+            &keypair_file,
+        ]);
+        assert_eq!(
+            test_bad_commission_kind.unwrap_err().kind,
+            clap::ErrorKind::InvalidValue
+        );
+
+        let test_bad_commission_kind_collector = test_commands.clone().get_matches_from_safe(vec![
+            "test",
+            "vote-update-commission-collector",
+            &pubkey_string,
+            "transaction-fees",
+            &pubkey2_string,
+            &keypair_file,
+        ]);
+        assert_eq!(
+            test_bad_commission_kind_collector.unwrap_err().kind,
+            clap::ErrorKind::InvalidValue
+        );
+
+        // Basis points are capped at 10000 (100%).
+        let test_bad_commission_bps = test_commands.clone().get_matches_from_safe(vec![
+            "test",
+            "vote-update-commission-bps",
+            &pubkey_string,
+            "block-revenue",
+            "10001",
+            &keypair_file,
+        ]);
+        assert_eq!(
+            test_bad_commission_bps.unwrap_err().kind,
+            clap::ErrorKind::ValueValidation
+        );
+
         // Test WithdrawFromVoteAccount subcommand
         let test_withdraw_from_vote_account = test_commands.clone().get_matches_from(vec![
             "test",
@@ -2724,6 +3347,7 @@ mod tests {
                     destination_account_pubkey: pubkey,
                     withdraw_authority: 0,
                     withdraw_amount: SpendAmount::Some(42_000_000_000),
+                    allow_vat_withdrawal: false,
                     sign_only: false,
                     dump_transaction_message: false,
                     blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2753,6 +3377,38 @@ mod tests {
                     destination_account_pubkey: pubkey,
                     withdraw_authority: 0,
                     withdraw_amount: SpendAmount::RentExempt,
+                    allow_vat_withdrawal: false,
+                    sign_only: false,
+                    dump_transaction_message: false,
+                    blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
+                    nonce_account: None,
+                    nonce_authority: 0,
+                    memo: None,
+                    fee_payer: 0,
+                    compute_unit_price: None,
+                },
+                signers: vec![Box::new(read_keypair_file(&default_keypair_file).unwrap())],
+            }
+        );
+
+        // Test WithdrawFromVoteAccount subcommand with the VAT withdrawal override
+        let test_withdraw_from_vote_account = test_commands.clone().get_matches_from(vec![
+            "test",
+            "withdraw-from-vote-account",
+            &keypair_file,
+            &pubkey_string,
+            "ALL",
+            "--allow-vat-withdrawal",
+        ]);
+        assert_eq!(
+            parse_command(&test_withdraw_from_vote_account, &default_signer, &mut None).unwrap(),
+            CliCommandInfo {
+                command: CliCommand::WithdrawFromVoteAccount {
+                    vote_account_pubkey: read_keypair_file(&keypair_file).unwrap().pubkey(),
+                    destination_account_pubkey: pubkey,
+                    withdraw_authority: 0,
+                    withdraw_amount: SpendAmount::RentExempt,
+                    allow_vat_withdrawal: true,
                     sign_only: false,
                     dump_transaction_message: false,
                     blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2787,6 +3443,7 @@ mod tests {
                     destination_account_pubkey: pubkey,
                     withdraw_authority: 1,
                     withdraw_amount: SpendAmount::Some(42_000_000_000),
+                    allow_vat_withdrawal: false,
                     sign_only: false,
                     dump_transaction_message: false,
                     blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
@@ -2803,7 +3460,8 @@ mod tests {
             }
         );
 
-        // Test WithdrawFromVoteAccount subcommand with offline authority
+        // Offline withdrawal signing requires an explicit acknowledgement that
+        // the vote account balance and VAT reserve cannot be checked.
         let test_withdraw_from_vote_account = test_commands.clone().get_matches_from(vec![
             "test",
             "withdraw-from-vote-account",
@@ -2818,6 +3476,27 @@ mod tests {
             "--fee-payer",
             &withdraw_authority_file,
         ]);
+        assert!(
+            parse_command(&test_withdraw_from_vote_account, &default_signer, &mut None).is_err()
+        );
+
+        // Test WithdrawFromVoteAccount subcommand with offline authority and
+        // the VAT withdrawal acknowledgement.
+        let test_withdraw_from_vote_account = test_commands.clone().get_matches_from(vec![
+            "test",
+            "withdraw-from-vote-account",
+            &keypair.pubkey().to_string(),
+            &pubkey_string,
+            "42",
+            "--authorized-withdrawer",
+            &withdraw_authority_file,
+            "--blockhash",
+            &blockhash_string,
+            "--sign-only",
+            "--fee-payer",
+            &withdraw_authority_file,
+            "--allow-vat-withdrawal",
+        ]);
         assert_eq!(
             parse_command(&test_withdraw_from_vote_account, &default_signer, &mut None).unwrap(),
             CliCommandInfo {
@@ -2826,6 +3505,7 @@ mod tests {
                     destination_account_pubkey: pubkey,
                     withdraw_authority: 0,
                     withdraw_amount: SpendAmount::Some(42_000_000_000),
+                    allow_vat_withdrawal: true,
                     sign_only: true,
                     dump_transaction_message: false,
                     blockhash_query: BlockhashQuery::Static(blockhash),
@@ -2866,6 +3546,7 @@ mod tests {
                     destination_account_pubkey: pubkey,
                     withdraw_authority: 0,
                     withdraw_amount: SpendAmount::Some(42_000_000_000),
+                    allow_vat_withdrawal: false,
                     sign_only: false,
                     dump_transaction_message: false,
                     blockhash_query: BlockhashQuery::Validated(Source::Cluster, blockhash),
@@ -2965,5 +3646,72 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn test_check_remaining_balance() {
+        const RENT_EXEMPT_MINIMUM: u64 = 27_000_000;
+        const PENDING_DELEGATOR_REWARDS: u64 = 5_000_000;
+        const VAT_TO_RESERVE: u64 = 500_000;
+        const BALANCE: u64 = 33_000_000;
+        // Largest withdrawals leaving each applicable reserve behind.
+        const MAX_WITHDRAWAL: u64 = BALANCE - RENT_EXEMPT_MINIMUM;
+        const MAX_WITHDRAWAL_WITH_VAT: u64 = MAX_WITHDRAWAL - VAT_TO_RESERVE;
+        const MAX_WITHDRAWAL_WITH_ALL_RESERVES: u64 =
+            MAX_WITHDRAWAL_WITH_VAT - PENDING_DELEGATOR_REWARDS;
+
+        // Without pending rewards, only the rent-exempt minimum must remain.
+        check_remaining_balance(BALANCE, MAX_WITHDRAWAL, RENT_EXEMPT_MINIMUM, 0, 0).unwrap();
+        check_remaining_balance(BALANCE, MAX_WITHDRAWAL + 1, RENT_EXEMPT_MINIMUM, 0, 0)
+            .unwrap_err();
+
+        // The VAT reserve is protected by default.
+        check_remaining_balance(
+            BALANCE,
+            MAX_WITHDRAWAL_WITH_VAT,
+            RENT_EXEMPT_MINIMUM,
+            0,
+            VAT_TO_RESERVE,
+        )
+        .unwrap();
+        check_remaining_balance(
+            BALANCE,
+            MAX_WITHDRAWAL_WITH_VAT + 1,
+            RENT_EXEMPT_MINIMUM,
+            0,
+            VAT_TO_RESERVE,
+        )
+        .unwrap_err();
+
+        // Pending rewards must remain in the account alongside the VAT reserve.
+        check_remaining_balance(
+            BALANCE,
+            MAX_WITHDRAWAL_WITH_ALL_RESERVES,
+            RENT_EXEMPT_MINIMUM,
+            PENDING_DELEGATOR_REWARDS,
+            VAT_TO_RESERVE,
+        )
+        .unwrap();
+        check_remaining_balance(
+            BALANCE,
+            MAX_WITHDRAWAL_WITH_ALL_RESERVES + 1,
+            RENT_EXEMPT_MINIMUM,
+            PENDING_DELEGATOR_REWARDS,
+            VAT_TO_RESERVE,
+        )
+        .unwrap_err();
+
+        // Closing requires the VAT withdrawal override and no pending rewards.
+        check_remaining_balance(BALANCE, BALANCE, RENT_EXEMPT_MINIMUM, 0, VAT_TO_RESERVE)
+            .unwrap_err();
+        check_remaining_balance(BALANCE, BALANCE, RENT_EXEMPT_MINIMUM, 0, 0).unwrap();
+        check_remaining_balance(
+            BALANCE,
+            BALANCE,
+            RENT_EXEMPT_MINIMUM,
+            PENDING_DELEGATOR_REWARDS,
+            0,
+        )
+        .unwrap_err();
     }
 }

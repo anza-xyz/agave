@@ -1,12 +1,23 @@
 use {
+    crate::bank_id::BankId,
     solana_account::{AccountSharedData, ReadableAccount},
-    solana_clock::{BankId, Epoch, Slot},
+    solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_transaction::sanitized::SanitizedTransaction,
     std::sync::Arc,
 };
 
 pub trait AccountsUpdateNotifierInterface: std::fmt::Debug {
+    /// Whether any loaded plugin needs runtime account updates.
+    /// If plugins only need transaction or bank notifications, this is false so AccountsDb
+    /// skips collecting account updates while still announcing bank creation.
+    fn account_notifications_enabled(&self) -> bool {
+        true
+    }
+
+    /// Called before the bank can produce account updates or other bank-scoped notifications.
+    fn notify_bank_creation(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId);
+
     /// Enable account notifications from snapshot
     fn snapshot_notifications_enabled(&self) -> bool;
 

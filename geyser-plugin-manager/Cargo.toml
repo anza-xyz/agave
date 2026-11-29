@@ -19,17 +19,16 @@ rustdoc-args = ["--cfg=docsrs"]
 agave-unstable-api = []
 
 [dependencies]
+agave-geyser-plugin-host = { workspace = true }
 agave-geyser-plugin-interface = { workspace = true }
 arc-swap.workspace = true
 bs58 = { workspace = true }
 crossbeam-channel = { workspace = true }
-json5 = { workspace = true }
 jsonrpc-core = { workspace = true }
-lazy-lru = { workspace = true }
-libloading = { workspace = true }
 log = { workspace = true }
-serde_json = { workspace = true }
+smallvec = { workspace = true }
 solana-account = { workspace = true }
+solana-account-decoder-client-types = { workspace = true }
 solana-accounts-db = { workspace = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
@@ -43,9 +42,22 @@ solana-rpc = { workspace = true }
 solana-runtime = { workspace = true }
 solana-signature = { workspace = true }
 solana-transaction = { workspace = true }
+solana-transaction-context = { workspace = true }
 solana-transaction-status = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+agave-votor-messages = { path = "../votor-messages", features = ["agave-unstable-api"] }
+libloading = { workspace = true }
+solana-bls-signatures = { workspace = true }
+solana-entry = { path = "../entry", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-gossip = { path = "../gossip", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-keypair = { workspace = true }
+solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
+solana-reward-info = { workspace = true }
+solana-signer = { workspace = true }
+solana-transaction-error = { workspace = true }
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@ fn mem_op_consume(invoke_context: &mut InvokeContext, n: u64) -> Result<(), Erro
         n.checked_div(compute_cost.cpi_bytes_per_unit)
             .unwrap_or(u64::MAX),
     );
-    invoke_context.compute_meter.consume_checked(cost)
+    invoke_context.consume_checked(cost)
 }
 
 /// Check that two regions do not overlap.
@@ -23,9 +23,11 @@ where
     }
 }
 
-declare_builtin_function!(
-    /// memcpy
-    SyscallMemcpy,
+/// memcpy
+pub struct SyscallMemcpy {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMemcpy {
+    type Error = Error;
+
     fn rust(
         invoke_context: &mut InvokeContext<'_, '_>,
         dst_addr: u64,
@@ -43,11 +45,12 @@ declare_builtin_function!(
         // host addresses can overlap so we always invoke memmove
         memmove(invoke_context, dst_addr, src_addr, n)
     }
-);
+}
 
-declare_builtin_function!(
-    /// memmove
-    SyscallMemmove,
+/// memmove
+pub struct SyscallMemmove {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMemmove {
+    type Error = Error;
     fn rust(
         invoke_context: &mut InvokeContext<'_, '_>,
         dst_addr: u64,
@@ -59,11 +62,12 @@ declare_builtin_function!(
         mem_op_consume(invoke_context, n)?;
         memmove(invoke_context, dst_addr, src_addr, n)
     }
-);
+}
 
-declare_builtin_function!(
-    /// memcmp
-    SyscallMemcmp,
+/// memcmp
+pub struct SyscallMemcmp {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMemcmp {
+    type Error = Error;
     fn rust(
         invoke_context: &mut InvokeContext<'_, '_>,
         s1_addr: u64,
@@ -73,21 +77,10 @@ declare_builtin_function!(
         _arg5: u64,
     ) -> Result<u64, Error> {
         mem_op_consume(invoke_context, n)?;
-        let check_aligned = invoke_context.get_check_aligned();
-        let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-
-        let s1 = translate_slice::<u8>(
-            memory_mapping,
-            s1_addr,
-            n,
-            check_aligned,
-        )?;
-        let s2 = translate_slice::<u8>(
-            memory_mapping,
-            s2_addr,
-            n,
-            check_aligned,
-        )?;
+        let abi = invoke_context.abi();
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        let s1 = translate_slice::<u8>(memory_mapping, s1_addr, n, abi)?;
+        let s2 = translate_slice::<u8>(memory_mapping, s2_addr, n, abi)?;
 
         debug_assert_eq!(s1.len(), n as usize);
         debug_assert_eq!(s2.len(), n as usize);
@@ -98,19 +91,21 @@ declare_builtin_function!(
         let result = unsafe { memcmp(s1, s2, n as usize) };
 
         translate_mut!(
-            memory_mapping,
-            check_aligned,
+            invoke_context,
+            abi,
             let cmp_result_ref_mut: (&mut std::mem::MaybeUninit<i32>) = map(cmp_result_addr)?;
         );
         cmp_result_ref_mut.write(result);
 
         Ok(0)
     }
-);
+}
 
-declare_builtin_function!(
-    /// memset
-    SyscallMemset,
+/// memset
+pub struct SyscallMemset {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMemset {
+    type Error = Error;
+
     fn rust(
         invoke_context: &mut InvokeContext<'_, '_>,
         dst_addr: u64,
@@ -121,17 +116,16 @@ declare_builtin_function!(
     ) -> Result<u64, Error> {
         mem_op_consume(invoke_context, n)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
-        let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
+        let abi = invoke_context.abi();
         translate_mut!(
-            memory_mapping,
-            check_aligned,
+            invoke_context,
+            abi,
             let s: (&mut [MaybeUninit<u8>]) = map(dst_addr, n)?;
         );
         s.fill(MaybeUninit::new(c as u8));
         Ok(0)
     }
-);
+}
 
 fn memmove(
     invoke_context: &mut InvokeContext,
@@ -139,20 +133,20 @@ fn memmove(
     src_addr: u64,
     n: u64,
 ) -> Result<u64, Error> {
-    let check_aligned = invoke_context.get_check_aligned();
-    let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
+    let abi = invoke_context.abi();
     // In a rare exception to the rule we manually translate addresses to a raw pointer rather than
     // using `translate_mut!` because the src and dst memory regions may overlap for this syscall.
-    touch_slice_mut::<MaybeUninit<u8>>(memory_mapping, dst_addr, n)?;
+    touch_slice_mut::<MaybeUninit<u8>>(invoke_context, dst_addr, n)?;
+    let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
     let slice = translate_slice_inner!(
         memory_mapping,
         AccessType::Store,
         dst_addr,
         n,
         MaybeUninit<u8>,
-        check_aligned,
+        abi,
     )?;
-    let src_ptr = translate_slice::<u8>(memory_mapping, src_addr, n, check_aligned)?.as_ptr();
+    let src_ptr = translate_slice::<u8>(memory_mapping, src_addr, n, abi)?.as_ptr();
     unsafe { std::ptr::copy(src_ptr.cast(), slice as *mut MaybeUninit<u8>, n as usize) };
     Ok(0)
 }

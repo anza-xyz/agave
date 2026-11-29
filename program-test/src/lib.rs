@@ -10,8 +10,10 @@ use {
     base64::{Engine, prelude::BASE64_STANDARD},
     chrono_humanize::{Accuracy, HumanTime, Tense},
     log::*,
-    serde::Serialize,
-    solana_account::{Account, AccountSharedData, ReadableAccount, state_traits::StateMut},
+    solana_account::{
+        Account, AccountSharedData, ReadableAccount, WINCODE_CONFIG, WincodeConfig,
+        state_traits::StateMutWincode as _,
+    },
     solana_account_info::AccountInfo,
     solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
     solana_address::Address,
@@ -25,10 +27,8 @@ use {
     solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
     solana_genesis_config::GenesisConfig,
     solana_hash::Hash,
-    solana_instruction::{
-        Instruction,
-        error::{InstructionError, UNSUPPORTED_SYSVAR},
-    },
+    solana_instruction::Instruction,
+    solana_instruction_error::{InstructionError, UNSUPPORTED_SYSVAR},
     solana_keypair::Keypair,
     solana_native_token::LAMPORTS_PER_SOL,
     solana_poh_config::PohConfig,
@@ -36,8 +36,11 @@ use {
     solana_program_entrypoint::{SUCCESS, deserialize},
     solana_program_error::{ProgramError, ProgramResult},
     solana_program_runtime::{
-        invoke_context::BuiltinFunctionRegisterer, program_cache_entry::ProgramCacheEntry,
-        serialization::serialize_parameters, stable_log, sysvar_cache::SysvarCache,
+        invoke_context::BuiltinFunctionRegisterer,
+        program_cache::entry::ProgramCacheEntry,
+        serialization::{SerializationResult, serialize_parameters},
+        stable_log,
+        sysvar_cache::SysvarCache,
     },
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -71,6 +74,7 @@ use {
     },
     thiserror::Error,
     tokio::task::JoinHandle,
+    wincode::{SchemaRead, SchemaWrite, Serialize},
 };
 // Export types so test clients can limit their solana crate dependencies
 pub use {
@@ -116,12 +120,13 @@ pub fn invoke_builtin_function(
 ) -> Result<u64, Box<dyn std::error::Error>> {
     set_invoke_context(invoke_context);
 
+    let abi = invoke_context.abi();
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let instruction_account_indices = 0..instruction_context.get_number_of_instruction_accounts();
 
     // mock builtin program must consume units
-    invoke_context.compute_meter.consume_checked(1)?;
+    invoke_context.consume_checked(1)?;
 
     let log_collector = invoke_context.get_log_collector();
     let program_id = instruction_context.get_program_key()?;
@@ -139,13 +144,16 @@ pub fn invoke_builtin_function(
         .direct_account_pointers_in_program_input;
 
     // Serialize entrypoint parameters with SBF ABI
-    let (mut parameter_bytes, _regions, _account_lengths, _instruction_data_offset) =
-        serialize_parameters(
-            &instruction_context,
-            false, // There is no VM so virtual_address_space_adjustments can not be implemented here
-            false, // There is no VM so account_data_direct_mapping can not be implemented here
-            direct_account_pointers_in_program_input,
-        )?;
+    let SerializationResult {
+        mut parameter_bytes,
+        ..
+    } = serialize_parameters(
+        &instruction_context,
+        abi,
+        false, // There is no VM so virtual_address_space_adjustments can not be implemented here
+        false, // There is no VM so account_data_direct_mapping can not be implemented here
+        direct_account_pointers_in_program_input,
+    )?;
 
     // Deserialize data back into instruction params
     let (program_id, account_infos, input) =
@@ -253,7 +261,6 @@ fn get_sysvar<T: Clone>(
 ) -> u64 {
     let invoke_context = get_invoke_context();
     if invoke_context
-        .compute_meter
         .consume_checked(invoke_context.get_execution_cost().sysvar_base_cost + sysvar_size as u64)
         .is_err()
     {
@@ -320,7 +327,7 @@ pub fn sol_get_last_restart_slot(var_addr: *mut u8) -> u64 {
 struct SyscallStubs {}
 
 impl SyscallStubs {
-    fn fetch_and_write_sysvar<T: Serialize>(
+    fn fetch_and_write_sysvar<T: Serialize<Src = T>>(
         &self,
         var_addr: *mut u8,
         offset: u64,
@@ -340,7 +347,6 @@ impl SyscallStubs {
         let sysvar_buf_cost = length.checked_div(cpi_bytes_per_unit).unwrap_or(0);
 
         if invoke_context
-            .compute_meter
             .consume_checked(
                 sysvar_base_cost
                     .saturating_add(sysvar_id_cost)
@@ -358,7 +364,7 @@ impl SyscallStubs {
 
         // Check that the requested length is not greater than
         // the actual serialized length of the sysvar data.
-        let Ok(expected_length) = bincode::serialized_size(&sysvar) else {
+        let Ok(expected_length) = wincode::serialized_size(sysvar.as_ref()) else {
             return UNSUPPORTED_SYSVAR;
         };
 
@@ -367,7 +373,7 @@ impl SyscallStubs {
         }
 
         // Write only the requested slice [offset, offset + length).
-        if let Ok(serialized) = bincode::serialize(&sysvar) {
+        if let Ok(serialized) = wincode::serialize(sysvar.as_ref()) {
             unsafe {
                 ptr::copy_nonoverlapping(
                     serialized[offset as usize..].as_ptr(),
@@ -657,12 +663,15 @@ fn required_sysvar_data_len(sysvar_id: &Pubkey, serialized_len: usize) -> usize 
         .max(serialized_len)
 }
 
-fn create_sysvar_account<T: SysvarId + Serialize>(sysvar: &T) -> Account {
-    let serialized_len = bincode::serialized_size(sysvar).unwrap() as usize;
+fn create_sysvar_account<T>(sysvar: &T) -> Account
+where
+    T: SysvarId
+        + SchemaWrite<WincodeConfig, Src = T>
+        + for<'de> SchemaRead<'de, WincodeConfig, Dst = T>,
+{
+    let serialized_len = wincode::config::serialized_size(sysvar, WINCODE_CONFIG).unwrap() as usize;
     let data_len = required_sysvar_data_len(&T::id(), serialized_len);
-    let mut account = Account::new(1, data_len, &sysvar::id());
-    bincode::serialize_into(account.data.as_mut_slice(), sysvar).unwrap();
-    account
+    Account::new_data_with_space(1, sysvar, data_len, &sysvar::id()).unwrap()
 }
 
 pub fn find_file(filename: &str) -> Option<PathBuf> {
@@ -803,15 +812,13 @@ impl ProgramTest {
     ) {
         self.add_account(
             address,
-            Account {
+            Account::new_with_data(
                 lamports,
-                data: read_file(find_file(filename).unwrap_or_else(|| {
+                read_file(find_file(filename).unwrap_or_else(|| {
                     panic!("Unable to locate {filename}");
                 })),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            },
+                &owner,
+            ),
         );
     }
 
@@ -826,19 +833,22 @@ impl ProgramTest {
     ) {
         self.add_account(
             address,
-            Account {
+            Account::new_with_data(
                 lamports,
-                data: BASE64_STANDARD
+                BASE64_STANDARD
                     .decode(data_base64)
                     .unwrap_or_else(|err| panic!("Failed to base64 decode: {err}")),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            },
+                &owner,
+            ),
         );
     }
 
-    pub fn add_sysvar_account<S: SysvarId + Serialize>(&mut self, address: Pubkey, sysvar: &S) {
+    pub fn add_sysvar_account<S>(&mut self, address: Pubkey, sysvar: &S)
+    where
+        S: SysvarId
+            + SchemaWrite<WincodeConfig, Src = S>
+            + for<'de> SchemaRead<'de, WincodeConfig, Dst = S>,
+    {
         self.add_account(address, create_sysvar_account(sysvar));
     }
 
@@ -863,8 +873,12 @@ impl ProgramTest {
             panic!("Program file data not available for {program_name} ({program_id})")
         });
         let elf = read_file(program_file);
-        let program_accounts =
-            programs::bpf_loader_upgradeable_program_accounts(program_id, &elf, &Rent::default());
+        let program_accounts = programs::bpf_loader_upgradeable_program_accounts(
+            program_id,
+            &elf,
+            &Pubkey::default(),
+            &Rent::default(),
+        );
         for (address, account) in program_accounts {
             self.add_genesis_account(address, account);
         }
@@ -914,7 +928,7 @@ impl ProgramTest {
                     data,
                     owner: solana_sdk_ids::bpf_loader::id(),
                     executable: true,
-                    rent_epoch: 0,
+                    ..Account::default()
                 },
             );
         };
@@ -991,7 +1005,7 @@ impl ProgramTest {
         self.builtin_programs.push((
             program_id,
             program_name,
-            ProgramCacheEntry::new_builtin(0, builtin),
+            ProgramCacheEntry::new_builtin(builtin),
         ));
     }
 
@@ -1164,9 +1178,8 @@ impl ProgramTest {
             .await
             .unwrap_or_else(|err| panic!("Failed to start banks client: {err}"));
 
-        // Run a simulated PohService to provide the client with new blockhashes.  New blockhashes
-        // are required when sending multiple otherwise identical transactions in series from a
-        // test
+        // Periodically provide the client with new blockhashes. New blockhashes are required when
+        // sending multiple otherwise identical transactions in series from a test.
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(target_slot_duration).await;
@@ -1273,9 +1286,8 @@ impl ProgramTestContext {
         last_blockhash: Hash,
         genesis_config_info: GenesisConfigInfo,
     ) -> Self {
-        // Run a simulated PohService to provide the client with new blockhashes.  New blockhashes
-        // are required when sending multiple otherwise identical transactions in series from a
-        // test
+        // Periodically provide the client with new blockhashes. New blockhashes are required when
+        // sending multiple otherwise identical transactions in series from a test.
         let running_bank_forks = bank_forks.clone();
         let target_tick_duration = genesis_config_info
             .genesis_config
@@ -1399,7 +1411,12 @@ impl ProgramTestContext {
     /// that would be difficult to replicate on a new test cluster. Beware
     /// that it can be used to create states that would not be reachable
     /// under normal conditions!
-    pub fn set_sysvar<T: SysvarId + Serialize>(&self, sysvar: &T) {
+    pub fn set_sysvar<T>(&self, sysvar: &T)
+    where
+        T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>
+            + for<'de> wincode::SchemaRead<'de, solana_account::WincodeConfig, Dst = T>
+            + SysvarId,
+    {
         let bank_forks = self.bank_forks.read().unwrap();
         let bank = bank_forks.working_bank();
         bank.set_sysvar_for_tests(sysvar);

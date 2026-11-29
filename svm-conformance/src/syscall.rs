@@ -9,11 +9,14 @@ use {
     },
     solana_program_runtime::{
         invoke_context::{BpfAllocator, InvokeContext},
-        loaded_programs::ProgramCacheForTxBatch,
         memory_context::MemoryContext,
+        program_cache::tx_batch::ProgramCacheForTxBatch,
         solana_sbpf::{
             aligned_memory::AlignedMemory,
-            ebpf::{HOST_ALIGN, MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_STACK_START},
+            ebpf::{
+                HOST_ALIGN, MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_RODATA_START,
+                MM_STACK_START,
+            },
             error::{EbpfError, ProgramResult, StableResult},
             memory_region::{AccessViolationHandler, MemoryMapping, MemoryRegion},
             program::{BuiltinProgram, SBPFVersion},
@@ -24,6 +27,7 @@ use {
     solana_svm::conformance::{
         callback::ConformanceCallback,
         err::{UnpackedResult, unpack_stable_result},
+        fd_hash::fd_hash_or_zero,
         instr::context::InstrContext,
         programs::{fill_program_cache_from_accounts, new_program_cache_with_builtins},
         serialization::{SerializedParameters, push_and_serialize_parameters},
@@ -40,13 +44,19 @@ const STACK_SIZE: usize = 64 * STACK_GAP_SIZE as usize;
 /// Upper bound on `vm_context.heap_max` — matches Firedancer's cap so the same
 /// fuzzer inputs run on either implementation.
 const HEAP_MAX: usize = 256 * 1024;
-const SBPF_VERSION: SBPFVersion = SBPFVersion::V0;
 
 pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
     let instr_context = InstrContext::from(input.instr_ctx.expect("missing instr context"));
     let mut vm_context = input.vm_ctx.expect("missing vm context");
     let syscall_invocation = input.syscall_invocation.unwrap_or_default();
     let registers = get_registers(&vm_context);
+    let sbpf_version = match vm_context.sbpf_version {
+        0 => SBPFVersion::V0,
+        1 => SBPFVersion::V1,
+        2 => SBPFVersion::V2,
+        3 => SBPFVersion::V3,
+        v => panic!("unsupported sbpf_version {v}"),
+    };
 
     let feature_set = instr_context.feature_set;
     let virtual_address_space_adjustments = feature_set.virtual_address_space_adjustments;
@@ -138,6 +148,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             &mut heap,
             input_memory_regions,
             &config,
+            sbpf_version,
             access_violation_handler,
         )
     };
@@ -165,7 +176,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         let invoke_context_static: &mut InvokeContext<'static, 'static> =
             unsafe { std::mem::transmute(&mut invoke_context) };
 
-        let mut vm = EbpfVm::new(loader, SBPF_VERSION, invoke_context_static, STACK_SIZE);
+        let mut vm = EbpfVm::new(loader, sbpf_version, invoke_context_static, STACK_SIZE);
         vm.registers = registers;
 
         vm.invoke_function(syscall_function);
@@ -200,11 +211,11 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         error_kind,
         r0,
         cu_avail,
-        heap: heap.as_slice().to_vec(),
-        stack: stack.as_slice().to_vec(),
+        heap_hash: fd_hash_or_zero(heap.as_slice()),
+        stack_hash: fd_hash_or_zero(stack.as_slice()),
         input_data_regions,
         frame_count: call_depth,
-        rodata: rodata.as_slice().to_vec(),
+        rodata_hash: fd_hash_or_zero(rodata.as_slice()),
         pc: 0,
         ..Default::default()
     }
@@ -264,15 +275,22 @@ unsafe fn create_memory_mapping(
     heap: &mut AlignedMemory<HOST_ALIGN>,
     input_memory_regions: Vec<MemoryRegion>,
     config: &Config,
+    sbpf_version: SBPFVersion,
     acces_violation_handler: AccessViolationHandler,
 ) -> MemoryMapping {
-    let stack_frame_gap = if SBPF_VERSION.stack_frame_gaps() && config.enable_stack_frame_gaps {
+    let stack_frame_gap = if sbpf_version.stack_frame_gaps() && config.enable_stack_frame_gaps {
         config.stack_frame_size as u64
     } else {
         0
     };
+    // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
+    let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
+        MM_RODATA_START
+    } else {
+        MM_BYTECODE_START
+    };
     let regions = [
-        MemoryRegion::new(rodata.as_slice() as *const [u8], MM_BYTECODE_START),
+        MemoryRegion::new(rodata.as_slice() as *const [u8], rodata_start),
         MemoryRegion::new_gapped(
             stack.as_slice_mut() as *mut [u8],
             MM_STACK_START,
@@ -287,7 +305,7 @@ unsafe fn create_memory_mapping(
         MemoryMapping::new_with_access_violation_handler(
             regions,
             config,
-            SBPF_VERSION,
+            sbpf_version,
             acces_violation_handler,
         )
         .expect("failed to create memory mapping")
@@ -325,7 +343,7 @@ fn extract_input_data_regions(
 fn mem_region_to_input_data_region(region: &MemoryRegion) -> ProtoInputDataRegion {
     let host_buffer = region.host_buffer();
     ProtoInputDataRegion {
-        content: unsafe { host_buffer.ptr().as_ref_unchecked().to_vec() },
+        content_hash: fd_hash_or_zero(unsafe { host_buffer.ptr().as_ref_unchecked() }),
         offset: region.vm_addr_range().start.saturating_sub(MM_INPUT_START),
         is_writable: host_buffer.is_mutable(),
     }
@@ -367,6 +385,7 @@ mod tests {
         protosol::protos::{
             AcctState as ProtoAcctState, InstrContext as ProtoInstrContext,
             SyscallInvocation as ProtoSyscallInvocation, VmContext as ProtoVmContext,
+            acct_state::DataRepr,
         },
         solana_rent::Rent,
         solana_sdk_ids::sysvar,
@@ -385,14 +404,16 @@ mod tests {
         let program_account = ProtoAcctState {
             address: PROGRAM_ID.to_vec(),
             lamports: 0,
-            data: vec![],
+            data_repr: Some(DataRepr::Data(vec![])),
             executable: true,
             owner: Pubkey::default().to_bytes().to_vec(),
         };
         let rent_sysvar = ProtoAcctState {
             address: sysvar::rent::id().to_bytes().to_vec(),
             lamports: 1,
-            data: bincode::serialize(&Rent::default()).unwrap(),
+            data_repr: Some(DataRepr::Data(
+                wincode::serialize(&Rent::default()).unwrap(),
+            )),
             executable: false,
             owner: sysvar::id().to_bytes().to_vec(),
         };
@@ -451,12 +472,11 @@ mod tests {
         ));
 
         assert_eq!(effects.error, 0);
-        assert_eq!(&effects.heap[..8], &[0x42; 8]);
-        assert_eq!(
-            &effects.heap[8..16],
-            &[0u8; 8],
-            "must not write past length"
-        );
+        // Effects carry only a hash, so rebuild the heap image the syscall
+        // should have produced: 0x42 for the requested 8 bytes, zero after.
+        let mut expected_heap = vec![0u8; 1024];
+        expected_heap[..8].fill(0x42);
+        assert_eq!(effects.heap_hash, fd_hash_or_zero(&expected_heap));
     }
 
     #[test]

@@ -20,19 +20,18 @@ crate-type = ["lib"]
 name = "solana_storage_bigtable"
 
 [features]
-frozen-abi = [
+stable-abi = [
     "dep:solana-frozen-abi",
     "dep:solana-frozen-abi-macro",
-    "solana-signature/frozen-abi",
-    "solana-transaction/frozen-abi",
-    "solana-transaction-error/frozen-abi",
+    "solana-signature/stable-abi",
+    "solana-transaction-error/stable-abi",
+    "solana-transaction/stable-abi",
 ]
 agave-unstable-api = []
 
 [dependencies]
 agave-reserved-account-keys = { workspace = true }
 base64 = { workspace = true }
-bincode = { workspace = true }
 bzip2 = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
@@ -42,39 +41,34 @@ hyper-util = { workspace = true, features = ["client-legacy"] }
 log = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
-serde = { workspace = true }
 smpl_jwt = { workspace = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
-solana-frozen-abi = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
-solana-frozen-abi-macro = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-serde = { workspace = true }
-solana-signature = { workspace = true }
+solana-signature = { workspace = true, features = ["wincode"] }
 solana-storage-proto = { workspace = true }
 solana-time-utils = { workspace = true }
-solana-transaction = { workspace = true }
-solana-transaction-error = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
+solana-transaction-error = { workspace = true, features = ["wincode"] }
 solana-transaction-status = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true, features = ["tls-ring", "transport"] }
+tonic = { workspace = true, features = ["channel", "codegen", "tls-ring"] }
 tonic-prost = { workspace = true }
 wincode = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+agave-votor-messages = { path = "../votor-messages", features = ["agave-unstable-api"] }
 solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-system-transaction = { workspace = true }
-solana-transaction-context = { path = "../transaction-context", features = ["agave-unstable-api", "bincode"] }
+solana-transaction-context = { path = "../transaction-context", features = ["agave-unstable-api"] }
 
 [lints]
 workspace = true

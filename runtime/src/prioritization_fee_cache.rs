@@ -1,9 +1,12 @@
 use {
-    crate::{bank::Bank, prioritization_fee::PrioritizationFee},
+    crate::{
+        bank::{Bank, BankId},
+        prioritization_fee::PrioritizationFee,
+    },
     crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded},
     log::*,
     solana_accounts_db::account_locks::validate_account_locks,
-    solana_clock::{BankId, Slot},
+    solana_clock::Slot,
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -204,9 +207,9 @@ impl PrioritizationFeeCache {
         }
     }
 
-    /// Update with a list of non-vote transactions' compute_budget_details and account_locks; Only
-    /// transactions have both valid compute_budget_details and account_locks will be used to update
-    /// fee_cache asynchronously.
+    /// Update with a list of transactions' compute budget details and account locks. Only
+    /// transactions with both valid compute budget details and account locks are used to update
+    /// the fee cache asynchronously.
     pub fn update<'a, Tx: TransactionWithMeta + 'a>(
         &self,
         bank: &Bank,
@@ -214,18 +217,14 @@ impl PrioritizationFeeCache {
     ) {
         let (_, send_updates_us) = measure_us!({
             for sanitized_transaction in txs {
-                // Vote transactions are not prioritized, therefore they are excluded from
-                // updating fee_cache.
-                if sanitized_transaction.is_simple_vote_transaction() {
-                    continue;
-                }
-
                 let transaction_configuration =
                     sanitized_transaction.transaction_configuration(&bank.feature_set);
-                let lock_result = validate_account_locks(
-                    sanitized_transaction.account_keys(),
-                    bank.get_transaction_account_lock_limit(),
-                );
+                let limits = bank.get_transaction_account_lock_limits();
+                let Ok(limit) = limits.for_version(sanitized_transaction.version()) else {
+                    continue;
+                };
+                let lock_result =
+                    validate_account_locks(sanitized_transaction.account_keys(), limit);
 
                 if transaction_configuration.is_err() || lock_result.is_err() {
                     continue;
@@ -341,13 +340,13 @@ impl PrioritizationFeeCache {
             if pre_purge_bank_count > 0 && post_purge_bank_count == 0 {
                 warn!(
                     "Finalized bank has empty prioritization fee cache. slot {slot} bank id \
-                     {bank_id}"
+                     {bank_id:?}"
                 );
             }
 
             if let Some(prioritization_fee) = &mut prioritization_fee {
                 if let Err(err) = prioritization_fee.mark_block_completed() {
-                    error!("Unsuccessful finalizing slot {slot}, bank ID {bank_id}: {err:?}");
+                    error!("Unsuccessful finalizing slot {slot}, bank ID {bank_id:?}: {err:?}");
                 }
                 prioritization_fee.report_metrics(slot);
             }

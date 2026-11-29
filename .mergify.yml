@@ -1,7 +1,4 @@
 # https://doc.mergify.io/
-shared:
-  backport_assignee: &BackportAssignee
-    - "{{ merged_by|replace('mergify[bot]', label|select('equalto', 'community')|first|default(author)|replace('community', '@anza-xyz/community-pr-subscribers')) }}"
 pull_request_rules:
   - name: label changes from community
     conditions:
@@ -9,6 +6,7 @@ pull_request_rules:
       - author≠mergify[bot]
       - author≠dependabot[bot]
       - author≠github-actions[bot]
+      - author≠agave-version-bumper[bot]
     actions:
       label:
         add:
@@ -20,6 +18,7 @@ pull_request_rules:
       - author≠mergify[bot]
       - author≠dependabot[bot]
       - author≠github-actions[bot]
+      - author≠agave-version-bumper[bot]
       # Only request reviews from the pr subscribers group if no one
       # has reviewed the community PR yet. These checks only match
       # reviewers with admin, write or maintain permission on the repository.
@@ -31,114 +30,33 @@ pull_request_rules:
       request_reviews:
         teams:
           - "@anza-xyz/community-pr-subscribers"
-  - name: automatic merge (squash) on CI success
+  - name: v4.4 backport
     conditions:
-      - and:
-        - status-success=buildkite/agave
-        - status-success=ci-gate
-        - label=automerge
-        - label!=no-automerge
-        - or:
-          - -files~=(\.rs|Cargo\.toml|Cargo\.lock|\.github/scripts/cargo-clippy-before-script\.sh|\.github/workflows/cargo\.yml)$
-          - or:
-            - check-success=clippy-nightly (macos-latest)
-            - check-success=clippy-nightly (macos-latest-large)
-        - or:
-          - -files~=(Cargo\.toml|.github/workflows/crate-check\.yml|ci/check-crates\.sh)$
-          - check-success=crate check
-    actions:
-      merge:
-        method: squash
-  - name: remove automerge label on CI failure
-    conditions:
-      - and:
-        - label=automerge
-        - "#status-failure!=0"
-        - -merged
-    actions:
-      label:
-        remove:
-          - automerge
-      comment:
-        message: automerge label removed due to a CI failure
-  - name: v4.0 feature-gate backport
-    conditions:
-      - label=v4.0
-      - label=feature-gate
+      - label=v4.4
     actions:
       backport:
-        assignees: *BackportAssignee
-        title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
-        ignore_conflicts: true
-        labels:
-          - feature-gate
-        branches:
-          - v4.0
-  - name: v4.0 non-feature-gate backport
-    conditions:
-      - label=v4.0
-      - label!=feature-gate
-    actions:
-      backport:
-        assignees: *BackportAssignee
+        assignees:
+          - "{{ merged_by }}"
         title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
         ignore_conflicts: true
         branches:
-          - v4.0
-  - name: v4.1 feature-gate backport
+          - v4.4
+  - name: v4.5 backport
     conditions:
-      - label=v4.1
-      - label=feature-gate
+      - label=v4.5
     actions:
       backport:
-        assignees: *BackportAssignee
-        title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
-        ignore_conflicts: true
-        labels:
-          - feature-gate
-        branches:
-          - v4.1
-  - name: v4.1 non-feature-gate backport
-    conditions:
-      - label=v4.1
-      - label!=feature-gate
-    actions:
-      backport:
-        assignees: *BackportAssignee
+        assignees:
+          - "{{ merged_by }}"
         title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
         ignore_conflicts: true
         branches:
-          - v4.1
-  - name: v4.2 feature-gate backport
-    conditions:
-      - label=v4.2
-      - label=feature-gate
-    actions:
-      backport:
-        assignees: *BackportAssignee
-        title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
-        ignore_conflicts: true
-        labels:
-          - feature-gate
-        branches:
-          - v4.2
-  - name: v4.2 non-feature-gate backport
-    conditions:
-      - label=v4.2
-      - label!=feature-gate
-    actions:
-      backport:
-        assignees: *BackportAssignee
-        title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
-        ignore_conflicts: true
-        branches:
-          - v4.2
+          - v4.5
   - name: backport warning comment
     conditions:
       - or:
-        - label=v4.0
-        - label=v4.1
-        - label=v4.2
+        - label=v4.4
+        - label=v4.5
     actions:
       comment:
         message: >
@@ -154,9 +72,8 @@ pull_request_rules:
   - name: close PRs against EoL version branches
     conditions:
       - base ~= ^v[0-9]+\.[0-9]+$
-      - base != v4.0
-      - base != v4.1
-      - base != v4.2
+      - base != v4.4
+      - base != v4.5
     actions:
       close:
         message: "`{{base}}` is end-of-life and no longer accepts changes."
@@ -197,8 +114,34 @@ pull_request_rules:
           keep refactors to a minimum.
 
 commands_restrictions:
-  # The author of copied PRs is the Mergify user.
-  # Restrict `copy` access to Core Contributors
+  # Only users with write access to the repository may run Mergify commands.
   copy:
     conditions:
-    - author=@anza
+      # The author of copied PRs is the Mergify user.
+      # Restrict `copy` to Core Contributor PRs.
+      - author=@anza
+      - sender-permission>=write
+  backport:
+    conditions:
+      - sender-permission>=write
+  dequeue:
+    conditions:
+      - sender-permission>=write
+  queue:
+    conditions:
+      - sender-permission>=write
+  rebase:
+    conditions:
+      - sender-permission>=write
+  refresh:
+    conditions:
+      - sender-permission>=write
+  requeue:
+    conditions:
+      - sender-permission>=write
+  squash:
+    conditions:
+      - sender-permission>=write
+  update:
+    conditions:
+      - sender-permission>=write

@@ -1,6 +1,8 @@
 use {
-    super::*, crate::blockstore::error::BlockstoreManualPurgeError, crossbeam_channel::Sender,
-    solana_message::AccountKeys,
+    super::*,
+    crate::blockstore::error::BlockstoreManualPurgeError,
+    crossbeam_channel::Sender,
+    solana_message::{AccountKeys, v0::LoadedAddresses},
 };
 
 #[derive(Default)]
@@ -8,6 +10,33 @@ pub struct PurgeStats {
     delete_range: u64,
     write_batch: u64,
     delete_file_in_range: u64,
+}
+
+/// Work performed while removing transaction history before an UpdateParent boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransactionHistoryPurgeStats {
+    pub transactions_processed: u64,
+    pub deletion_keys_staged: u64,
+    /// Time spent obtaining transactions and reconstructing deletion keys.
+    pub prepare_deletions_us: u64,
+    /// Time spent committing the deletions to Blockstore.
+    pub write_batch_us: u64,
+}
+
+impl TransactionHistoryPurgeStats {
+    pub fn report(&self, slot: Slot, source: &str, queue_wait_us: u128, request_elapsed_us: u128) {
+        datapoint_info!(
+            "transaction-status-service-purge-transaction-history",
+            "source" => source,
+            ("slot", slot, i64),
+            ("queue_wait_us", queue_wait_us, i64),
+            ("transactions_processed", self.transactions_processed, i64),
+            ("deletion_keys_staged", self.deletion_keys_staged, i64),
+            ("prepare_deletions_us", self.prepare_deletions_us, i64),
+            ("write_batch_us", self.write_batch_us, i64),
+            ("request_elapsed_us", request_elapsed_us, i64),
+        );
+    }
 }
 
 impl PurgeStats {
@@ -126,8 +155,9 @@ impl Blockstore {
         self.do_purge_slot_cleanup_chaining(slot, /* purge_alt_columns */ true)
     }
 
-    /// Like `purge_slot_cleanup_chaining` but preserves alternate block columns.
-    /// Used when switching from an alternate block to allow repair data to be retained.
+    /// Like `purge_slot_cleanup_chaining` but preserves alternate block columns and the duplicate
+    /// proof. Used when switching from an alternate block to allow repair data and the historical
+    /// equivocation evidence to be retained.
     pub(crate) fn purge_slot_cleanup_chaining_keep_alt(&self, slot: Slot) -> Result<()> {
         self.do_purge_slot_cleanup_chaining(slot, /* purge_alt_columns */ false)
     }
@@ -136,7 +166,7 @@ impl Blockstore {
         let Some(mut slot_meta) = self.meta(slot)? else {
             return Err(BlockstoreError::SlotUnavailable);
         };
-        let mut write_batch = self.get_write_batch()?;
+        let mut write_batch = self.get_write_batch();
 
         self.purge_range(
             &mut write_batch,
@@ -173,6 +203,8 @@ impl Blockstore {
             error!("Error: {e:?} while submitting write batch for slot {slot:?}")
         })?;
 
+        self.advance_slot_meta_topology_generation();
+
         Ok(())
     }
 
@@ -193,7 +225,7 @@ impl Blockstore {
         cleanup_chaining: bool,
         purge_stats: &mut PurgeStats,
     ) -> Result<()> {
-        let mut write_batch = self.get_write_batch()?;
+        let mut write_batch = self.get_write_batch();
 
         let mut delete_range_timer = Measure::start("delete_range");
         self.purge_range(
@@ -215,6 +247,7 @@ impl Blockstore {
                  to_slot {to_slot}"
             )
         })?;
+        self.advance_slot_meta_topology_generation();
         write_timer.stop();
 
         let mut purge_files_in_range_timer = Measure::start("delete_file_in_range");
@@ -261,8 +294,6 @@ impl Blockstore {
             .delete_range_in_batch(write_batch, from_slot, to_slot);
         self.dead_slots_cf
             .delete_range_in_batch(write_batch, from_slot, to_slot);
-        self.duplicate_slots_cf
-            .delete_range_in_batch(write_batch, from_slot, to_slot);
         self.erasure_meta_cf
             .delete_range_in_batch(write_batch, from_slot, to_slot);
         self.orphans_cf
@@ -297,6 +328,11 @@ impl Blockstore {
             // entire column.
             self.double_merkle_meta_cf
                 .delete_range_in_batch(write_batch, from_slot, to_slot);
+            // This column stores the proof that the leader was malicious and
+            // equivocated. We do not want to purge this unless we are in cleanup,
+            // as this information can be used to slash leaders in the future.
+            self.duplicate_slots_cf
+                .delete_range_in_batch(write_batch, from_slot, to_slot);
         } else {
             // This column stores information for both the original and alternate
             // locations. When `purge_alt_columns` is not specified we only delete the
@@ -308,7 +344,14 @@ impl Blockstore {
         }
 
         match purge_type {
-            PurgeType::Exact => self.purge_special_columns_exact(write_batch, from_slot, to_slot),
+            PurgeType::Exact => self
+                .purge_special_columns_exact(
+                    write_batch,
+                    from_slot,
+                    to_slot,
+                    /*fail_on_slot_error:*/ false,
+                )
+                .map(|_| ()),
             PurgeType::CompactionFilter => {
                 // Relying on the compaction filter means there is no action
                 // required here. Instead, the compaction filter cleans the
@@ -442,11 +485,243 @@ impl Blockstore {
         Ok(transaction_status_empty && address_signatures_empty)
     }
 
+    fn recover_slot_components_for_exact_purge(
+        &self,
+        slot: Slot,
+    ) -> Result<Vec<ParsedBlockComponent>> {
+        let (completed_ranges, slot_meta) = self.get_completed_ranges(slot, 0)?;
+        let slot_meta = slot_meta.ok_or(BlockstoreError::SlotUnavailable)?;
+        let replay_fec_set_index = slot_meta
+            .has_update_parent()
+            .then_some(slot_meta.replay_fec_set_index);
+        let mut resume_at = 0;
+        let mut recovered_components = vec![];
+
+        for completed_range in completed_ranges {
+            if completed_range.start < resume_at {
+                continue;
+            }
+            let completed_range_end = completed_range.end;
+            match self.get_slot_component_views_in_block(
+                slot,
+                std::slice::from_ref(&completed_range),
+                Some(&slot_meta),
+            ) {
+                Ok(slot_components) => recovered_components.extend(slot_components),
+                Err(
+                    error @ (BlockstoreError::InvalidShredData(_)
+                    | BlockstoreError::BlockAborted(_)),
+                ) => {
+                    warn!(
+                        "Skipping malformed transaction-history purge component for slot {slot} \
+                         at shred range {completed_range:?}: {error}",
+                    );
+                    if let Some(replay_fec_set_index) = replay_fec_set_index
+                        && completed_range_end <= replay_fec_set_index
+                    {
+                        resume_at = replay_fec_set_index;
+                    } else {
+                        break;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(recovered_components)
+    }
+
+    fn stage_transaction_history_deletes(
+        &self,
+        write_batch: &mut WriteBatch,
+        slot: Slot,
+        transaction_index: usize,
+        signature: Signature,
+        static_account_keys: &[Pubkey],
+        loaded_addresses: Option<&LoadedAddresses>,
+        stats: &mut TransactionHistoryPurgeStats,
+    ) -> Result<()> {
+        let transaction_index = u32::try_from(transaction_index)
+            .map_err(|_| BlockstoreError::TransactionIndexOverflow)?;
+
+        self.transaction_status_cf
+            .delete_in_batch(write_batch, (signature, slot));
+        stats.deletion_keys_staged = stats.deletion_keys_staged.saturating_add(1);
+
+        self.transaction_memos_cf
+            .delete_in_batch(write_batch, (signature, slot));
+        stats.deletion_keys_staged = stats.deletion_keys_staged.saturating_add(1);
+
+        let account_keys = AccountKeys::new(static_account_keys, loaded_addresses);
+        for pubkey in account_keys.iter() {
+            self.address_signatures_cf
+                .delete_in_batch(write_batch, (*pubkey, slot, transaction_index, signature));
+            stats.deletion_keys_staged = stats.deletion_keys_staged.saturating_add(1);
+        }
+
+        Ok(())
+    }
+
+    /// Removes transaction history written before the UpdateParent boundary
+    /// recorded in SlotMeta. All deletes are staged before the write batch is
+    /// committed. A malformed or aborted component ends the prefix replay could
+    /// have executed, so deletions staged from earlier components are retained.
+    pub fn purge_transaction_history_for_replay_slot_exact(
+        &self,
+        slot: Slot,
+    ) -> Result<TransactionHistoryPurgeStats> {
+        let mut write_batch = self.get_write_batch();
+        let mut stats = TransactionHistoryPurgeStats::default();
+        let mut prepare_deletions_timer = Measure::start("prepare_transaction_history_deletions");
+
+        let (mut completed_ranges, slot_meta) = self.get_completed_ranges(slot, 0)?;
+        let slot_meta =
+            slot_meta.ok_or(BlockstoreError::TransactionHistoryPurgeUpdateParentNotFound(slot))?;
+        if !slot_meta.has_update_parent() {
+            return Err(BlockstoreError::TransactionHistoryPurgeUpdateParentNotFound(slot));
+        }
+        completed_ranges.retain(|range| range.end <= slot_meta.replay_fec_set_index);
+        let mut transaction_index = 0usize;
+        // Decode each completed component separately so malformed data does not
+        // discard transactions reconstructed from earlier valid components.
+        for completed_range in completed_ranges {
+            let slot_components = match self.get_slot_component_views_in_block(
+                slot,
+                std::slice::from_ref(&completed_range),
+                Some(&slot_meta),
+            ) {
+                Ok(slot_components) => slot_components,
+                Err(
+                    error @ (BlockstoreError::InvalidShredData(_)
+                    | BlockstoreError::BlockAborted(_)),
+                ) => {
+                    info!(
+                        "Stopping transaction-history purge reconstruction for slot {slot} at \
+                         shred range {completed_range:?}; transaction history from earlier \
+                         components will still be purged: {error}"
+                    );
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+
+            for transaction in slot_components
+                .into_iter()
+                .filter_map(|component| match component {
+                    ParsedBlockComponent::EntryBatch(entries) => Some(entries),
+                    ParsedBlockComponent::BlockMarker(_) => None,
+                })
+                .flatten()
+                .flat_map(|entry| entry.transactions)
+            {
+                if let Some(&signature) = transaction.signatures().first()
+                    && let Some(meta) = self.read_transaction_status((signature, slot))?
+                {
+                    self.stage_transaction_history_deletes(
+                        &mut write_batch,
+                        slot,
+                        transaction_index,
+                        signature,
+                        transaction.static_account_keys(),
+                        Some(&meta.loaded_addresses),
+                        &mut stats,
+                    )?;
+                }
+                transaction_index = transaction_index
+                    .checked_add(1)
+                    .ok_or(BlockstoreError::TransactionIndexOverflow)?;
+                stats.transactions_processed = stats.transactions_processed.saturating_add(1);
+            }
+        }
+        prepare_deletions_timer.stop();
+        stats.prepare_deletions_us = prepare_deletions_timer.as_us();
+
+        let mut write_batch_timer = Measure::start("write_transaction_history_purge_batch");
+        let write_result = self.write_batch(write_batch);
+        write_batch_timer.stop();
+        stats.write_batch_us = write_batch_timer.as_us();
+        write_result?;
+
+        Ok(stats)
+    }
+
+    /// Removes transaction history for the provided ordered transactions in a slot.
+    pub fn purge_transaction_history_for_slot_transactions_exact(
+        &self,
+        slot: Slot,
+        transactions: &[VersionedTransaction],
+    ) -> Result<TransactionHistoryPurgeStats> {
+        if transactions.is_empty() {
+            return Ok(TransactionHistoryPurgeStats::default());
+        }
+
+        let mut write_batch = self.get_write_batch();
+        let mut stats = TransactionHistoryPurgeStats::default();
+        let mut prepare_deletions_timer = Measure::start("prepare_transaction_history_deletions");
+
+        for (transaction_index, transaction) in transactions.iter().enumerate() {
+            if let Some(&signature) = transaction.signatures.first() {
+                let meta = self
+                    .read_transaction_status((signature, slot))?
+                    .ok_or(BlockstoreError::MissingTransactionMetadata)?;
+                self.stage_transaction_history_deletes(
+                    &mut write_batch,
+                    slot,
+                    transaction_index,
+                    signature,
+                    transaction.message.static_account_keys(),
+                    Some(&meta.loaded_addresses),
+                    &mut stats,
+                )?;
+            }
+            stats.transactions_processed = stats.transactions_processed.saturating_add(1);
+        }
+        prepare_deletions_timer.stop();
+        stats.prepare_deletions_us = prepare_deletions_timer.as_us();
+
+        let mut write_batch_timer = Measure::start("write_transaction_history_purge_batch");
+        let write_result = self.write_batch(write_batch);
+        write_batch_timer.stop();
+        stats.write_batch_us = write_batch_timer.as_us();
+        write_result?;
+
+        Ok(stats)
+    }
+
+    /// Removes transaction history for the entire persisted slot.
+    pub fn purge_transaction_history_for_slot_exact(
+        &self,
+        slot: Slot,
+    ) -> Result<TransactionHistoryPurgeStats> {
+        let mut write_batch = self.get_write_batch();
+        let mut prepare_deletions_timer = Measure::start("prepare_transaction_history_deletions");
+        // An empty but readable slot succeeds with no deletion keys. Propagate reconstruction
+        // failures rather than report a partial purge as successful.
+        let mut stats = self.purge_special_columns_exact(
+            &mut write_batch,
+            slot,
+            slot,
+            /*fail_on_slot_error:*/ true,
+        )?;
+        prepare_deletions_timer.stop();
+        stats.prepare_deletions_us = prepare_deletions_timer.as_us();
+
+        let mut write_batch_timer = Measure::start("write_transaction_history_purge_batch");
+        let write_result = self.write_batch(write_batch);
+        write_batch_timer.stop();
+        stats.write_batch_us = write_batch_timer.as_us();
+        write_result?;
+
+        Ok(stats)
+    }
+
     /// Purges special columns (using a non-Slot primary-index) exactly, by
     /// deserializing each slot being purged and iterating through all
     /// transactions to determine the keys of individual records.
     ///
     /// The purge range applies to \[`from_slot`, `to_slot`\].
+    ///
+    /// `fail_on_slot_error` makes an unreadable slot fatal.
     ///
     /// **This method is very slow.**
     fn purge_special_columns_exact(
@@ -454,45 +729,60 @@ impl Blockstore {
         batch: &mut WriteBatch,
         from_slot: Slot,
         to_slot: Slot,
-    ) -> Result<()> {
+        fail_on_slot_error: bool,
+    ) -> Result<TransactionHistoryPurgeStats> {
+        let mut stats = TransactionHistoryPurgeStats::default();
         if self.special_columns_empty()? {
-            return Ok(());
+            return Ok(stats);
         }
 
         for slot in from_slot..=to_slot {
-            let Ok((slot_entries, _, _)) =
-                self.get_slot_entries_with_shred_info(slot, 0, /*allow_dead_slots:*/ true)
-            else {
-                continue;
+            let mut slot_components = self
+                .get_slot_component_views_with_shred_info(slot, 0, /*allow_dead_slots:*/ true)
+                .map(|(components, _, _)| components);
+            if matches!(
+                &slot_components,
+                Err(BlockstoreError::InvalidShredData(_) | BlockstoreError::BlockAborted(_))
+            ) {
+                slot_components = self.recover_slot_components_for_exact_purge(slot);
+            }
+            let slot_components = match slot_components {
+                Ok(slot_components) => slot_components,
+                Err(error) if fail_on_slot_error => return Err(error),
+                Err(_) => continue,
             };
-            let transactions = slot_entries
-                .into_iter()
-                .flat_map(|entry| entry.transactions);
-            for (i, transaction) in transactions.enumerate() {
-                if let Some(&signature) = transaction.signatures.first() {
-                    self.transaction_status_cf
-                        .delete_in_batch(batch, (signature, slot));
-                    self.transaction_memos_cf
-                        .delete_in_batch(batch, (signature, slot));
-
-                    let meta = self.read_transaction_status((signature, slot))?;
-                    let loaded_addresses = meta.map(|meta| meta.loaded_addresses);
-                    let account_keys = AccountKeys::new(
-                        transaction.message.static_account_keys(),
-                        loaded_addresses.as_ref(),
-                    );
-
-                    let transaction_index =
-                        u32::try_from(i).map_err(|_| BlockstoreError::TransactionIndexOverflow)?;
-                    for pubkey in account_keys.iter() {
-                        self.address_signatures_cf
-                            .delete_in_batch(batch, (*pubkey, slot, transaction_index, signature));
+            let mut transaction_index = 0usize;
+            for component in slot_components {
+                match component {
+                    ParsedBlockComponent::EntryBatch(entries) => {
+                        for transaction in entries.into_iter().flat_map(|entry| entry.transactions)
+                        {
+                            if let Some(&signature) = transaction.signatures().first() {
+                                let meta = self.read_transaction_status((signature, slot))?;
+                                self.stage_transaction_history_deletes(
+                                    batch,
+                                    slot,
+                                    transaction_index,
+                                    signature,
+                                    transaction.static_account_keys(),
+                                    meta.as_ref().map(|meta| &meta.loaded_addresses),
+                                    &mut stats,
+                                )?;
+                            }
+                            transaction_index += 1;
+                            stats.transactions_processed =
+                                stats.transactions_processed.saturating_add(1);
+                        }
                     }
+                    ParsedBlockComponent::BlockMarker(marker) if marker.is_update_parent() => {
+                        transaction_index = 0;
+                    }
+                    ParsedBlockComponent::BlockMarker(_) => {}
                 }
             }
         }
 
-        Ok(())
+        Ok(stats)
     }
 
     pub(crate) fn register_manual_purge_request_sender(&self, sender: Sender<Slot>) {
@@ -533,7 +823,11 @@ pub mod tests {
     use {
         super::*,
         crate::{
-            blockstore::tests::make_slot_entries_with_transactions, get_tmp_ledger_path_auto_delete,
+            blockstore::tests::{
+                insert_complete_update_parent_slot, make_slot_entries_with_transactions,
+                write_transaction_statuses_for_entries,
+            },
+            get_tmp_ledger_path_auto_delete,
         },
         solana_entry::entry::next_entry_mut,
         solana_hash::Hash,
@@ -770,9 +1064,23 @@ pub mod tests {
 
         let (shreds, _) = make_many_slot_entries(0, 50, 5);
         blockstore.insert_shreds(shreds, false).unwrap();
+        let mut slot_meta_topology_generation = blockstore.slot_meta_topology_generation();
 
         blockstore.purge_slots(0, 5, PurgeType::Exact).unwrap();
+        assert_ne!(
+            slot_meta_topology_generation,
+            blockstore.slot_meta_topology_generation()
+        );
+        slot_meta_topology_generation = blockstore.slot_meta_topology_generation();
         all_columns_empty_or_greater_than_slot(&blockstore, 6);
+
+        let slot = 6;
+        let meta = blockstore.meta(slot).unwrap().unwrap();
+        blockstore.put_meta(slot, &meta).unwrap();
+        assert_ne!(
+            slot_meta_topology_generation,
+            blockstore.slot_meta_topology_generation()
+        );
 
         blockstore.purge_slots(0, 50, PurgeType::Exact).unwrap();
         // min slot shouldn't matter, blockstore should be empty
@@ -1040,6 +1348,226 @@ pub mod tests {
         assert_eq!(status_entry_iterator.next(), None);
     }
 
+    #[test]
+    fn test_purge_transaction_history_exact_leader_uses_transactions() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let slot = 42;
+        let entries = make_slot_entries_with_transactions(1);
+        let accumulated_txs = entries
+            .iter()
+            .flat_map(|entry| entry.transactions.iter().cloned())
+            .collect::<Vec<_>>();
+        let expected_address_deletion_keys = accumulated_txs
+            .iter()
+            .map(|transaction| transaction.message.static_account_keys().len() as u64)
+            .sum::<u64>();
+        let address = entries[0].transactions[0].message.static_account_keys()[0];
+        let shreds = entries_to_test_shreds(&entries, slot, slot - 1, true, 0);
+        blockstore.insert_shreds(shreds, true).unwrap();
+        let signatures = write_transaction_statuses_for_entries(&blockstore, slot, &entries);
+        for signature in &signatures {
+            blockstore
+                .write_transaction_memos(signature, slot, "memo".to_string())
+                .unwrap();
+        }
+
+        let error = blockstore
+            .purge_transaction_history_for_replay_slot_exact(slot)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BlockstoreError::TransactionHistoryPurgeUpdateParentNotFound(error_slot)
+                if error_slot == slot
+        ));
+
+        let signature = signatures[0];
+        assert!(
+            blockstore
+                .read_transaction_status((signature, slot))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            blockstore
+                .read_transaction_memos(signature, slot)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get((address, slot, 0, signature))
+                .unwrap()
+                .is_some()
+        );
+
+        let stats = blockstore
+            .purge_transaction_history_for_slot_transactions_exact(slot, &accumulated_txs)
+            .unwrap();
+        assert_eq!(stats.transactions_processed, signatures.len() as u64);
+        assert_eq!(
+            stats.deletion_keys_staged,
+            signatures.len() as u64 * 2 + expected_address_deletion_keys
+        );
+        assert!(
+            blockstore
+                .read_transaction_status((signature, slot))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blockstore
+                .read_transaction_memos(signature, slot)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get((address, slot, 0, signature))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_purge_transaction_history_exact_uses_update_parent_marker() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let slot = 104;
+        let fixture = insert_complete_update_parent_slot(&blockstore, slot, 103, 100);
+        for signature in fixture
+            .pre_update_signatures
+            .iter()
+            .chain(&fixture.post_update_signatures)
+        {
+            blockstore
+                .write_transaction_memos(signature, slot, "memo".to_string())
+                .unwrap();
+        }
+
+        let stats = blockstore
+            .purge_transaction_history_for_replay_slot_exact(slot)
+            .unwrap();
+        assert_eq!(
+            stats.transactions_processed,
+            fixture.pre_update_signatures.len() as u64
+        );
+
+        let pre_update_signature = fixture.pre_update_signatures[0];
+        assert!(
+            blockstore
+                .read_transaction_status((pre_update_signature, slot))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blockstore
+                .read_transaction_memos(pre_update_signature, slot)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get((fixture.pre_update_address, slot, 0, pre_update_signature))
+                .unwrap()
+                .is_none()
+        );
+
+        let post_update_signature = fixture.post_update_signatures[0];
+        assert!(
+            blockstore
+                .read_transaction_status((post_update_signature, slot))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            blockstore
+                .read_transaction_memos(post_update_signature, slot)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get((fixture.post_update_address, slot, 0, post_update_signature,))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test_case(false; "valid prefix")]
+    #[test_case(true; "invalid prefix")]
+    fn test_purge_update_parent_transaction_indexes(invalid_prefix: bool) {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+
+        let slot = 104;
+        let fixture = insert_complete_update_parent_slot(&blockstore, slot, 103, 100);
+        if invalid_prefix {
+            blockstore
+                .data_shred_cf
+                .put_bytes((slot, 0), &[1, 1, 1])
+                .unwrap();
+            assert!(
+                blockstore
+                    .get_slot_components_with_shred_info(slot, 0, true)
+                    .is_err()
+            );
+        }
+        let address_signature = (
+            fixture.post_update_address,
+            slot,
+            0,
+            fixture.post_update_signatures[0],
+        );
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get(address_signature)
+                .unwrap()
+                .is_some()
+        );
+
+        blockstore
+            .purge_slots(slot, slot, PurgeType::Exact)
+            .unwrap();
+        assert!(
+            blockstore
+                .address_signatures_cf
+                .get(address_signature)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_purge_switch_bank_without_original_block() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+
+        let history_slot = 103;
+        let switch_slot = 104;
+        let entries = make_slot_entries_with_transactions(1);
+        let signature =
+            write_transaction_statuses_for_entries(&blockstore, history_slot, &entries)[0];
+
+        assert!(blockstore.meta(switch_slot).unwrap().is_none());
+        let stats = blockstore
+            .purge_transaction_history_for_slot_exact(switch_slot)
+            .unwrap();
+        assert_eq!(stats.transactions_processed, 0);
+        assert_eq!(stats.deletion_keys_staged, 0);
+        assert!(
+            blockstore
+                .read_transaction_status((signature, history_slot))
+                .unwrap()
+                .is_some()
+        );
+    }
+
     fn purge_exact(blockstore: &Blockstore, oldest_slot: Slot) {
         blockstore
             .purge_slots(0, oldest_slot - 1, PurgeType::Exact)
@@ -1114,9 +1642,14 @@ pub mod tests {
         );
         blockstore.insert_shreds(shreds, false).unwrap();
 
-        let mut write_batch = blockstore.get_write_batch().unwrap();
+        let mut write_batch = blockstore.get_write_batch();
         blockstore
-            .purge_special_columns_exact(&mut write_batch, slot, slot + 1)
+            .purge_special_columns_exact(
+                &mut write_batch,
+                slot,
+                slot + 1,
+                /*fail_on_slot_error:*/ false,
+            )
             .unwrap();
     }
 
@@ -1199,9 +1732,19 @@ pub mod tests {
         blockstore.insert_shreds(slot_11, false).unwrap();
         let (slot_12, _) = make_slot_entries(12, 5, 5);
         blockstore.insert_shreds(slot_12, false).unwrap();
+        blockstore
+            .store_duplicate_slot(5, vec![1], vec![2])
+            .unwrap();
+        assert!(blockstore.has_duplicate_shreds_in_slot(5));
 
+        let slot_meta_topology_generation = blockstore.slot_meta_topology_generation();
         blockstore.purge_slot_cleanup_chaining(5).unwrap();
+        assert_ne!(
+            slot_meta_topology_generation,
+            blockstore.slot_meta_topology_generation()
+        );
 
+        assert!(!blockstore.has_duplicate_shreds_in_slot(5));
         let slot_meta = blockstore.meta(5).unwrap().unwrap();
         let expected_slot_meta = SlotMeta {
             slot: 5,

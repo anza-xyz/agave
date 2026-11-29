@@ -19,106 +19,77 @@ rustdoc-args = ["--cfg=docsrs"]
 bench = false
 
 [features]
-frozen-abi = [
+stable-abi = [
     "dep:solana-frozen-abi",
     "dep:solana-frozen-abi-macro",
-    "solana-bloom/frozen-abi",
-    "solana-hash/frozen-abi",
-    "solana-ledger/frozen-abi",
-    "solana-perf/frozen-abi",
-    "solana-pubkey/frozen-abi",
-    "solana-short-vec/frozen-abi",
-    "solana-signature/frozen-abi",
-    "solana-transaction/frozen-abi",
-    "solana-version/frozen-abi",
-    "solana-vote/frozen-abi",
-    "solana-vote-program/frozen-abi",
+    "solana-bloom/stable-abi",
+    "solana-hash/stable-abi",
+    "solana-perf/stable-abi",
+    "solana-pubkey/stable-abi",
+    "solana-signature/stable-abi",
+    "solana-version/stable-abi",
 ]
 agave-unstable-api = []
 dev-context-only-utils = [
-    "agave-votor-messages/dev-context-only-utils",
+    "dep:qualifier_attr",
     "solana-bloom/dev-context-only-utils",
 ]
-conformance = ["dep:prost", "dep:protosol", "dev-context-only-utils"]
-dummy-for-ci-check = ["conformance"]
 
 [dependencies]
 agave-logger = { workspace = true }
 agave-random = { workspace = true }
-agave-votor-messages = { workspace = true }
 arc-swap = { workspace = true }
-assert_matches = { workspace = true }
-bv = { workspace = true, features = ["serde"] }
+arrayvec = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
-ed25519-dalek = { workspace = true }
-flate2 = { workspace = true }
 indexmap = { workspace = true, features = ["rayon"] }
 itertools = { workspace = true }
 lazy-lru = { workspace = true }
 log = { workspace = true }
 num-traits = { workspace = true }
-prost = { version = "0.11", optional = true }
-protosol = { workspace = true, optional = true }
+parking_lot = { workspace = true }
+qualifier_attr = { workspace = true, optional = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 rayon = { workspace = true }
-serde = { workspace = true }
-serde-big-array = { workspace = true }
-serde_bytes = { workspace = true }
 solana-bloom = { workspace = true }
 solana-clock = { workspace = true }
-solana-entry = { workspace = true }
-solana-epoch-schedule = { workspace = true }
-solana-frozen-abi = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
-solana-frozen-abi-macro = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
-solana-hash = { workspace = true }
+solana-ed25519 = { workspace = true }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-hash = { workspace = true, features = ["atomic", "copy", "wincode"] }
 solana-keypair = { workspace = true }
-solana-ledger = { workspace = true }
 solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
 solana-native-token = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-packet = { workspace = true }
 solana-perf = { workspace = true }
-solana-pubkey = { workspace = true, features = ["rand"] }
+solana-pubkey = { workspace = true, features = ["rand", "wincode"] }
 solana-rayon-threadlimit = { workspace = true }
 solana-sanitize = { workspace = true }
-solana-serde-varint = { workspace = true }
 solana-sha256-hasher = { workspace = true }
 solana-short-vec = { workspace = true }
-solana-signature = { workspace = true, default-features = false }
+solana-signature = { workspace = true, default-features = false, features = ["wincode"] }
 solana-signer = { workspace = true }
 solana-streamer = { workspace = true }
 solana-time-utils = { workspace = true }
-solana-transaction = { workspace = true, features = ["wincode"] }
 solana-version = { workspace = true }
-solana-vote = { workspace = true }
-solana-vote-program = { workspace = true }
 solana-wincode-varint = { workspace = true }
 static_assertions = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
-bincode = { workspace = true }
-bs58 = { workspace = true }
+bs58 = { workspace = true, features = ["alloc"] }
 criterion = { workspace = true }
 num_cpus = { workspace = true }
 rand_chacha = { workspace = true }
 serial_test = { workspace = true }
-solana-gossip = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils", "conformance"] }
+solana-gossip = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-perf = { path = "../perf", features = ["agave-unstable-api", "dev-context-only-utils"] }
-solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signature = { workspace = true, features = ["rand"] }
-solana-system-transaction = { workspace = true }
-solana-vote-interface = { workspace = true }
 static_assertions = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }

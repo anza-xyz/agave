@@ -1,8 +1,9 @@
 use {
-    crate::entry_notifier_interface::EntryNotifierArc,
-    crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded},
-    solana_clock::{BankId, Slot},
+    crate::entry_notifier_interface::{EntryNotifierArc, EntryUpdateParentInfo},
+    crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, TrySendError, bounded},
+    solana_clock::Slot,
     solana_entry::{block_component::VersionedBlockFooter, entry::EntrySummary},
+    solana_runtime::bank::BankId,
     std::{
         sync::{
             Arc,
@@ -26,10 +27,35 @@ pub enum EntryNotification {
         bank_id: BankId,
         block_footer: Box<VersionedBlockFooter>,
     },
+    UpdateParent(EntryUpdateParentInfo),
 }
 
 pub type EntryNotifierSender = Sender<EntryNotification>;
 pub type EntryNotifierReceiver = Receiver<EntryNotification>;
+
+/// Maximum number of entry notifications buffered while a notifier is busy.
+/// Blocking producers on saturation preserves notifications without allowing an
+/// arbitrarily slow notifier to grow validator memory without bound.
+const ENTRY_NOTIFICATION_CHANNEL_CAPACITY: usize = 2048;
+
+/// Try the nonblocking fast path first so saturation is observable, then block
+/// rather than dropping an entry notification.
+pub fn send_entry_notification(
+    sender: &EntryNotifierSender,
+    notification: EntryNotification,
+) -> Result<(), SendError<EntryNotification>> {
+    match sender.try_send(notification) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(notification)) => {
+            log::error!(
+                "EntryNotifier channel is full (capacity {ENTRY_NOTIFICATION_CHANNEL_CAPACITY}); \
+                 blocking to preserve the notification"
+            );
+            sender.send(notification)
+        }
+        Err(TrySendError::Disconnected(notification)) => Err(SendError(notification)),
+    }
+}
 
 pub struct EntryNotifierService {
     sender: EntryNotifierSender,
@@ -38,7 +64,8 @@ pub struct EntryNotifierService {
 
 impl EntryNotifierService {
     pub fn new(entry_notifier: EntryNotifierArc, exit: Arc<AtomicBool>) -> Self {
-        let (entry_notification_sender, entry_notification_receiver) = unbounded();
+        let (entry_notification_sender, entry_notification_receiver) =
+            bounded(ENTRY_NOTIFICATION_CHANNEL_CAPACITY);
         let thread_hdl = Builder::new()
             .name("solEntryNotif".to_string())
             .spawn(move || {
@@ -86,6 +113,9 @@ impl EntryNotifierService {
                 bank_id,
                 block_footer,
             } => entry_notifier.notify_block_footer(slot, bank_id, block_footer.as_ref()),
+            EntryNotification::UpdateParent(update_parent) => {
+                entry_notifier.notify_entry_update_parent(&update_parent)
+            }
         }
         Ok(())
     }
@@ -107,6 +137,7 @@ impl EntryNotifierService {
 mod tests {
     use {
         super::*, crate::entry_notifier_interface::EntryNotifier,
+        agave_votor_messages::consensus_message::BlockId,
         solana_entry::block_component::BlockFooterV1, solana_hash::Hash, std::sync::Mutex,
     };
 
@@ -123,6 +154,7 @@ mod tests {
             bank_id: BankId,
             block_footer: Box<VersionedBlockFooter>,
         },
+        UpdateParent(Slot, BankId, Slot, Hash),
     }
 
     #[derive(Default)]
@@ -159,11 +191,20 @@ mod tests {
                 block_footer: Box::new(block_footer.clone()),
             });
         }
+
+        fn notify_entry_update_parent(&self, update_parent: &EntryUpdateParentInfo) {
+            self.events.lock().unwrap().push(TestEvent::UpdateParent(
+                update_parent.slot,
+                update_parent.cleared_bank_id,
+                update_parent.parent_slot,
+                update_parent.parent_block_id.to_hash(),
+            ));
+        }
     }
 
     #[test]
-    fn test_forwards_entry_and_block_footer_in_order() {
-        let (sender, receiver) = unbounded();
+    fn test_forwards_entry_notifications_in_order() {
+        let (sender, receiver) = bounded(3);
         let notifier = Arc::new(TestEntryNotifier::default());
         let block_footer = VersionedBlockFooter::V1(BlockFooterV1 {
             bank_hash: Hash::new_unique(),
@@ -173,11 +214,12 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
+        let parent_block_id = BlockId::new_unique();
 
         sender
             .send(EntryNotification::Entry {
                 slot: 42,
-                bank_id: 9,
+                bank_id: BankId::new(9),
                 index: 3,
                 entry: EntrySummary {
                     num_hashes: 1,
@@ -188,13 +230,22 @@ mod tests {
             })
             .unwrap();
         sender
+            .send(EntryNotification::UpdateParent(EntryUpdateParentInfo {
+                slot: 42,
+                cleared_bank_id: BankId::new(9),
+                parent_slot: 40,
+                parent_block_id,
+            }))
+            .unwrap();
+        sender
             .send(EntryNotification::BlockFooter {
                 slot: 42,
-                bank_id: 9,
+                bank_id: BankId::new(9),
                 block_footer: Box::new(block_footer.clone()),
             })
             .unwrap();
 
+        EntryNotifierService::notify(&receiver, notifier.clone()).unwrap();
         EntryNotifierService::notify(&receiver, notifier.clone()).unwrap();
         EntryNotifierService::notify(&receiver, notifier.clone()).unwrap();
 
@@ -203,13 +254,14 @@ mod tests {
             vec![
                 TestEvent::Entry {
                     slot: 42,
-                    bank_id: 9,
+                    bank_id: BankId::new(9),
                     index: 3,
                     starting_transaction_index: 7,
                 },
+                TestEvent::UpdateParent(42, BankId::new(9), 40, parent_block_id.to_hash()),
                 TestEvent::BlockFooter {
                     slot: 42,
-                    bank_id: 9,
+                    bank_id: BankId::new(9),
                     block_footer: Box::new(block_footer),
                 },
             ]

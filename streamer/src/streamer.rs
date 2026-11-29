@@ -3,21 +3,15 @@
 
 use {
     crate::{
-        packet::{
-            self, PACKETS_PER_BATCH, Packet, PacketBatch, PacketBatchRecycler, PacketRef,
-            RecycledPacketBatch,
-        },
+        packet::{self, BytesPacket, BytesPacketBatch, PACKETS_PER_BATCH, PacketBatch},
+        recvmmsg::PacketBufferPool,
         sendmmsg::SendPktsError,
     },
-    crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, TrySendError},
-    solana_measure::measure::Measure,
-    solana_net_utils::{
-        SocketAddrSpace,
-        multihomed_sockets::{
-            BindIpAddrs, CurrentSocket, FixedSocketProvider, MultihomedSocketProvider,
-            SocketProvider,
-        },
+    crossbeam_channel::{
+        Receiver, RecvTimeoutError, SendError, Sender, TryRecvError, TrySendError,
     },
+    solana_measure::measure::Measure,
+    solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
     std::{
         cmp::Reverse,
@@ -38,7 +32,7 @@ use {
     std::os::fd::AsFd,
 };
 
-pub trait ChannelSend<T>: Send + 'static {
+pub trait ChannelSend<T>: Clone + Send + 'static {
     fn try_send(&self, msg: T) -> std::result::Result<(), TrySendError<T>>;
 
     fn is_empty(&self) -> bool;
@@ -63,6 +57,53 @@ where
     #[inline]
     fn len(&self) -> usize {
         self.len()
+    }
+}
+
+impl<T> ChannelSend<T> for agave_wake_channel::Sender<T>
+where
+    T: Send + 'static,
+{
+    #[inline]
+    fn try_send(&self, msg: T) -> std::result::Result<(), TrySendError<T>> {
+        self.try_send(msg)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The receiving-side counterpart of [`ChannelSend`], for code that needs to pop from a channel it
+/// also sends to, such as [`crate::evicting_sender::EvictingSender`].
+pub trait ChannelTryRecv<T>: Clone + Send + 'static {
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError>;
+}
+
+impl<T> ChannelTryRecv<T> for Receiver<T>
+where
+    T: Send + 'static,
+{
+    #[inline]
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
+        self.try_recv()
+    }
+}
+
+impl<T, Mode> ChannelTryRecv<T> for agave_wake_channel::common::Receiver<T, Mode>
+where
+    T: Send + 'static,
+    Mode: Send + 'static,
+{
+    #[inline]
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
+        self.try_recv()
     }
 }
 
@@ -149,40 +190,30 @@ impl StreamerReceiveStats {
 
 pub type Result<T> = std::result::Result<T, StreamerError>;
 
-fn recv_loop<P: SocketProvider>(
-    provider: &mut P,
+fn recv_loop(
+    socket: &UdpSocket,
     exit: &AtomicBool,
     packet_batch_sender: &impl ChannelSend<PacketBatch>,
-    recycler: &PacketBatchRecycler,
     stats: &StreamerReceiveStats,
     coalesce: Option<Duration>,
-    use_pinned_memory: bool,
     is_staked_service: bool,
 ) -> Result<()> {
-    fn setup_socket(socket: &UdpSocket) -> Result<()> {
-        // Non-unix implementation may block indefinitely due to its lack of polling support,
-        // so we set a read timeout to avoid blocking indefinitely.
-        #[cfg(not(unix))]
-        socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
+    // Non-unix implementation may block indefinitely due to its lack of polling support,
+    // so we set a read timeout to avoid blocking indefinitely.
+    #[cfg(not(unix))]
+    socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
 
-        #[cfg(unix)]
-        socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    socket.set_nonblocking(true)?;
 
-        Ok(())
-    }
-
-    let mut socket = provider.current_socket_ref();
-    setup_socket(socket)?;
     #[cfg(unix)]
     let mut poll_fd = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
+    // Receive buffers outlive the batches they are handed to, so that a call that reads
+    // fewer packets than it provisioned for does not throw the spare buffers away.
+    let mut pool = PacketBufferPool::new();
 
     loop {
-        let mut packet_batch = if use_pinned_memory {
-            RecycledPacketBatch::new_with_recycler(recycler, PACKETS_PER_BATCH, stats.name)
-        } else {
-            RecycledPacketBatch::with_capacity(PACKETS_PER_BATCH)
-        };
-        packet_batch.resize(PACKETS_PER_BATCH, Packet::default());
+        let mut packet_batch = BytesPacketBatch::with_capacity(PACKETS_PER_BATCH);
 
         loop {
             // Check for exit signal, even if socket is busy
@@ -192,9 +223,10 @@ fn recv_loop<P: SocketProvider>(
             }
 
             #[cfg(unix)]
-            let result = packet::recv_from(&mut packet_batch, socket, coalesce, &mut poll_fd);
+            let result =
+                packet::recv_from(&mut packet_batch, socket, coalesce, &mut poll_fd, &mut pool);
             #[cfg(not(unix))]
-            let result = packet::recv_from(&mut packet_batch, socket, coalesce);
+            let result = packet::recv_from(&mut packet_batch, socket, coalesce, &mut pool);
 
             if let Ok(len) = result {
                 if len > 0 {
@@ -215,7 +247,8 @@ fn recv_loop<P: SocketProvider>(
                     packet_batch
                         .iter_mut()
                         .for_each(|p| p.meta_mut().set_from_staked_node(is_staked_service));
-                    match packet_batch_sender.try_send(packet_batch.into()) {
+                    let batch = PacketBatch::from(packet_batch);
+                    match packet_batch_sender.try_send(batch) {
                         Ok(_) => {}
                         Err(TrySendError::Full(_)) => {
                             stats.num_packets_dropped.fetch_add(len, Ordering::Relaxed);
@@ -228,16 +261,6 @@ fn recv_loop<P: SocketProvider>(
                 break;
             }
         }
-
-        if let CurrentSocket::Changed(s) = provider.current_socket() {
-            socket = s;
-            setup_socket(socket)?;
-
-            #[cfg(unix)]
-            {
-                poll_fd = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
-            }
-        }
     }
 }
 
@@ -247,55 +270,19 @@ pub fn receiver(
     socket: Arc<UdpSocket>,
     exit: Arc<AtomicBool>,
     packet_batch_sender: impl ChannelSend<PacketBatch>,
-    recycler: PacketBatchRecycler,
     stats: Arc<StreamerReceiveStats>,
     coalesce: Option<Duration>,
-    use_pinned_memory: bool,
     is_staked_service: bool,
 ) -> JoinHandle<()> {
     Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let mut provider = FixedSocketProvider::new(socket);
             let _ = recv_loop(
-                &mut provider,
+                &socket,
                 &exit,
                 &packet_batch_sender,
-                &recycler,
                 &stats,
                 coalesce,
-                use_pinned_memory,
-                is_staked_service,
-            );
-        })
-        .unwrap()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn receiver_atomic(
-    thread_name: String,
-    sockets: Arc<[UdpSocket]>,
-    bind_ip_addrs: Arc<BindIpAddrs>,
-    exit: Arc<AtomicBool>,
-    packet_batch_sender: impl ChannelSend<PacketBatch>,
-    recycler: PacketBatchRecycler,
-    stats: Arc<StreamerReceiveStats>,
-    coalesce: Option<Duration>,
-    use_pinned_memory: bool,
-    is_staked_service: bool,
-) -> JoinHandle<()> {
-    Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let mut provider = MultihomedSocketProvider::new(sockets, bind_ip_addrs);
-            let _ = recv_loop(
-                &mut provider,
-                &exit,
-                &packet_batch_sender,
-                &recycler,
-                &stats,
-                coalesce,
-                use_pinned_memory,
                 is_staked_service,
             );
         })
@@ -398,7 +385,7 @@ impl StreamerSendStats {
         self.since = Some(Instant::now());
     }
 
-    fn record(&mut self, pkt: PacketRef) {
+    fn record(&mut self, pkt: &BytesPacket) {
         let ent = self.host_map.entry(pkt.meta().addr).or_default();
         ent.count += 1;
         ent.bytes += pkt.data(..).map(<[u8]>::len).unwrap_or_default() as u64;
@@ -442,7 +429,7 @@ impl StakedNodes {
 }
 
 pub fn filter_packets_by_socket_addr_space<'a>(
-    packets: impl Iterator<Item = PacketRef<'a>> + 'a,
+    packets: impl Iterator<Item = &'a BytesPacket> + 'a,
     socket_addr_space: &'a SocketAddrSpace,
 ) -> impl Iterator<Item = (&'a [u8], SocketAddr)> + 'a {
     packets.filter_map(move |pkt| {
@@ -455,9 +442,8 @@ pub fn filter_packets_by_socket_addr_space<'a>(
 pub trait ResponseSender {
     /// Send a batch of packets.
     ///
-    /// Returns Ok if all the packets with valid destination within batch were sent successfully,
-    /// and returns an error if any packet within the batch failed to send with number of failed
-    /// packets.
+    /// Returns Ok if the batch was handed to a usable socket, and an error if the send path is
+    /// broken. Packets with an invalid or unreachable destination are dropped silently.
     fn send_batch(&self, batch: PacketBatch) -> std::result::Result<(), SendPktsError>;
 }
 
@@ -542,13 +528,12 @@ mod test {
     use {
         super::*,
         crate::{
-            packet::{PACKET_DATA_SIZE, Packet, RecycledPacketBatch},
+            packet::{BytesPacket, BytesPacketBatch, Meta, PACKET_DATA_SIZE},
             sendmmsg::batch_send,
             streamer::receiver,
         },
         crossbeam_channel::bounded,
         solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
-        solana_perf::recycler::Recycler,
         std::{
             io::{self, Write},
             net::UdpSocket,
@@ -570,7 +555,7 @@ mod test {
         fn send_batch(&self, batch: PacketBatch) -> std::result::Result<(), SendPktsError> {
             let packets =
                 filter_packets_by_socket_addr_space(batch.iter(), &self.socket_addr_space);
-            batch_send(self.socket.as_ref(), packets.collect::<Vec<_>>())
+            batch_send(self.socket.as_ref(), packets.collect::<Vec<_>>()).map(|_num_sent| ())
         }
     }
 
@@ -591,8 +576,7 @@ mod test {
 
     #[test]
     fn streamer_debug() {
-        write!(io::sink(), "{:?}", Packet::default()).unwrap();
-        write!(io::sink(), "{:?}", RecycledPacketBatch::default()).unwrap();
+        write!(io::sink(), "{:?}", BytesPacketBatch::default()).unwrap();
     }
     #[test]
     fn streamer_send_test() {
@@ -608,10 +592,8 @@ mod test {
             Arc::new(read),
             exit.clone(),
             s_reader,
-            Recycler::default(),
             stats.clone(),
             Some(Duration::from_millis(1)), // coalesce
-            true,
             false,
         );
         const NUM_PACKETS: usize = 5;
@@ -631,15 +613,14 @@ mod test {
                     );
                 })
                 .unwrap();
-            let mut packet_batch = RecycledPacketBatch::default();
+            let mut packet_batch = BytesPacketBatch::with_capacity(NUM_PACKETS);
             for i in 0..NUM_PACKETS {
-                let mut p = Packet::default();
-                {
-                    p.buffer_mut()[0] = i as u8;
-                    p.meta_mut().size = PACKET_DATA_SIZE;
-                    p.meta_mut().set_socket_addr(&addr);
-                }
-                packet_batch.push(p);
+                let mut buffer = vec![0u8; PACKET_DATA_SIZE];
+                buffer[0] = i as u8;
+                let mut meta = Meta::default();
+                meta.size = PACKET_DATA_SIZE;
+                meta.set_socket_addr(&addr);
+                packet_batch.push(BytesPacket::new(buffer.into(), meta));
             }
             let packet_batch = PacketBatch::from(packet_batch);
             s_responder.send(packet_batch).expect("send");

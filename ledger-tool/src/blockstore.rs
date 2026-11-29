@@ -4,7 +4,6 @@ use {
     crate::{
         error::{LedgerToolError, Result},
         ledger_path::canonicalize_ledger_path,
-        ledger_utils::get_program_ids,
         output::{CliDuplicateSlotProof, SlotBounds, SlotInfo, output_ledger, output_slot},
     },
     chrono::{DateTime, Utc},
@@ -21,15 +20,16 @@ use {
     solana_ledger::{
         ancestor_iterator::AncestorIterator,
         blockstore::{
-            Blockstore, PurgeType,
+            Blockstore, BlockstoreError, PurgeType,
             column::{Column, ColumnName},
         },
         blockstore_options::AccessType,
         shred::Shred,
     },
+    solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::sanitized::SanitizedVersionedTransaction,
     std::{
-        borrow::Cow,
-        collections::{BTreeMap, BTreeSet, HashMap},
+        collections::{BTreeMap, BTreeSet},
         fs::File,
         io::{BufRead, BufReader},
         path::{Path, PathBuf},
@@ -164,15 +164,32 @@ fn raw_key_to_slot(key: &[u8], column_name: &str) -> Option<Slot> {
 
 /// Returns true if the supplied slot contains any nonvote transactions
 fn slot_contains_nonvote_tx(blockstore: &Blockstore, slot: Slot) -> bool {
+    let Some(slot_meta) = blockstore.meta(slot).expect("Failed to get slot meta") else {
+        return false;
+    };
+
     let (entries, _, _) = blockstore
-        .get_slot_entries_with_shred_info(slot, 0, false)
+        .get_slot_entries_with_shred_info(slot, u64::from(slot_meta.replay_fec_set_index), false)
         .expect("Failed to get slot entries");
 
     entries
-        .iter()
-        .flat_map(|entry| entry.transactions.iter())
-        .flat_map(get_program_ids)
-        .any(|program_id| *program_id != solana_vote_program::id())
+        .into_iter()
+        .flat_map(|entry| entry.transactions.into_iter())
+        .enumerate()
+        .any(
+            |(transaction_index, tx)| match SanitizedVersionedTransaction::try_new(tx) {
+                Ok(transaction) => transaction
+                    .program_instructions_iter()
+                    .any(|(program_id, _)| *program_id != solana_vote_program::id()),
+                Err(err) => {
+                    error!(
+                        "Failed to sanitize transaction {transaction_index} in slot {slot}: \
+                         {err:?}"
+                    );
+                    true
+                }
+            },
+        )
 }
 
 type OptimisticSlotInfo = (Slot, Option<(Hash, UnixTimestamp)>, bool);
@@ -626,14 +643,18 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
                 arg_matches,
                 AccessType::PrimaryForMaintenance,
             );
+            let mut pinnable_slice = target.new_pinnable_slice();
+            let mut write_batch = target.get_write_batch();
 
             for (slot, _meta) in source.slot_meta_iterator(starting_slot)? {
                 if slot > ending_slot {
                     break;
                 }
                 let shreds = source.get_data_shreds_for_slot(slot, 0)?;
-                let shreds = shreds.into_iter().map(Cow::Owned);
-                if target.insert_cow_shreds(shreds, true).is_err() {
+                if target
+                    .insert_trusted_shreds(shreds, &mut pinnable_slice, &mut write_batch)
+                    .is_err()
+                {
                     warn!("error inserting shreds for slot {slot}");
                 }
             }
@@ -669,10 +690,6 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
             let slots =
                 get_latest_optimistic_slots(&blockstore, num_slots, exclude_vote_only_slots);
 
-            println!(
-                "{:>20} {:>44} {:>32} {:>13}",
-                "Slot", "Bank Hash", "Timestamp", "Vote Only?"
-            );
             for (slot, hash_and_timestamp_opt, contains_nonvote) in slots.iter() {
                 let (time_str, hash_str) = if let Some((hash, timestamp)) = hash_and_timestamp_opt {
                     let secs: u64 = (timestamp / 1_000) as u64;
@@ -685,9 +702,10 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
                     let unknown = "Unknown";
                     (String::from(unknown), String::from(unknown))
                 };
+                let vote_only = !contains_nonvote;
                 println!(
-                    "{:>20} {:>44} {:>32} {:>13}",
-                    slot, hash_str, time_str, !contains_nonvote
+                    "Slot {slot}\n  Bank Hash: {hash_str:>44}, Timestamp: {time_str}, Vote Only: \
+                     {vote_only}",
                 );
             }
         }
@@ -708,7 +726,14 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
                 .into_iter()
                 .rev()
             {
-                let blockhash = blockstore.get_slot_entries(slot, 0)?.last().unwrap().hash;
+                let slot_meta = blockstore
+                    .meta(slot)?
+                    .ok_or(BlockstoreError::SlotUnavailable)?;
+                let blockhash = blockstore
+                    .get_slot_entries(slot, u64::from(slot_meta.replay_fec_set_index))?
+                    .last()
+                    .unwrap()
+                    .hash;
                 println!("{slot}: {blockhash:?}");
             }
         }
@@ -955,7 +980,6 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
                     allow_dead_slots,
                     &output_format,
                     verbose_level,
-                    &mut HashMap::new(),
                 )?;
             }
         }
@@ -968,8 +992,98 @@ fn do_blockstore_process_command(ledger_path: &Path, matches: &ArgMatches<'_>) -
 pub mod tests {
     use {
         super::*,
-        solana_ledger::{blockstore::make_many_slot_entries, get_tmp_ledger_path_auto_delete},
+        solana_entry::entry::next_versioned_entry,
+        solana_instruction::Instruction,
+        solana_ledger::{
+            blockstore::{entries_to_test_shreds, make_many_slot_entries},
+            get_tmp_ledger_path_auto_delete,
+        },
+        solana_message::{Message, VersionedMessage, v0},
+        solana_pubkey::Pubkey,
+        solana_signature::Signature,
+        solana_transaction::versioned::VersionedTransaction,
+        test_case::{test_case, test_matrix},
     };
+
+    fn new_legacy_transaction(program_id: Pubkey) -> VersionedTransaction {
+        let payer = Pubkey::new_unique();
+        let instructions = [Instruction::new_with_bytes(program_id, &[], vec![])];
+        VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::Legacy(Message::new(&instructions, Some(&payer))),
+        }
+    }
+
+    fn new_v0_transaction(program_id: Pubkey) -> VersionedTransaction {
+        let payer = Pubkey::new_unique();
+        let instructions = [Instruction::new_with_bytes(program_id, &[], vec![])];
+        VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V0(
+                v0::Message::try_compile(&payer, &instructions, &[], Hash::default()).unwrap(),
+            ),
+        }
+    }
+
+    #[test_case(new_legacy_transaction(solana_vote_program::id()), false)]
+    #[test_case(new_legacy_transaction(Pubkey::new_unique()), true)]
+    #[test_case(new_v0_transaction(solana_vote_program::id()), false)]
+    #[test_case(new_v0_transaction(Pubkey::new_unique()), true)]
+    fn test_slot_contains_nonvote_tx(transaction: VersionedTransaction, is_nonvote: bool) {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let entry = next_versioned_entry(&Hash::default(), 1, vec![transaction]);
+        let shreds = entries_to_test_shreds(&[entry], 1, 0, true, 0);
+
+        blockstore.insert_shreds(shreds, false).unwrap();
+
+        assert_eq!(slot_contains_nonvote_tx(&blockstore, 1), is_nonvote);
+    }
+
+    enum SanitizationFailure {
+        MissingSignatures,
+        InvalidProgramIdIndex,
+    }
+
+    #[test_matrix(
+        [
+            new_legacy_transaction(Pubkey::new_unique()),
+            new_v0_transaction(Pubkey::new_unique()),
+        ],
+        [SanitizationFailure::MissingSignatures, SanitizationFailure::InvalidProgramIdIndex]
+    )]
+    fn test_slot_contains_nonvote_tx_includes_unsanitized_transaction(
+        mut transaction: VersionedTransaction,
+        failure: SanitizationFailure,
+    ) {
+        match failure {
+            SanitizationFailure::MissingSignatures => transaction.signatures.clear(),
+            SanitizationFailure::InvalidProgramIdIndex => {
+                let instructions = match &mut transaction.message {
+                    VersionedMessage::Legacy(message) => &mut message.instructions,
+                    VersionedMessage::V0(message) => &mut message.instructions,
+                    VersionedMessage::V1(message) => &mut message.instructions,
+                };
+                instructions[0].program_id_index = u8::MAX;
+            }
+        }
+
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let entry = next_versioned_entry(
+            &Hash::default(),
+            1,
+            vec![
+                new_legacy_transaction(solana_vote_program::id()),
+                transaction,
+            ],
+        );
+        let shreds = entries_to_test_shreds(&[entry], 1, 0, true, 0);
+
+        blockstore.insert_shreds(shreds, false).unwrap();
+
+        assert!(slot_contains_nonvote_tx(&blockstore, 1));
+    }
 
     #[test]
     fn test_latest_optimistic_ancestors() {

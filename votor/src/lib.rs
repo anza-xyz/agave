@@ -1,5 +1,4 @@
 #![cfg(feature = "agave-unstable-api")]
-#![cfg_attr(feature = "frozen-abi", feature(min_specialization))]
 
 #[macro_use]
 extern crate log;
@@ -12,8 +11,9 @@ pub mod consensus_pool;
 mod consensus_pool_service;
 pub mod event;
 mod event_handler;
+pub mod peer_list_updater;
 pub mod root_utils;
-mod staked_validators_cache;
+pub mod slot_clock;
 mod timer_manager;
 pub mod vote_history;
 pub mod vote_history_storage;
@@ -21,16 +21,11 @@ pub mod voting_service;
 pub mod voting_utils;
 pub mod votor;
 
-#[cfg_attr(feature = "frozen-abi", macro_use)]
-#[cfg(feature = "frozen-abi")]
-extern crate solana_frozen_abi_macro;
-
 #[cfg(test)]
 mod tests {
     use {
-        agave_votor_messages::{
-            consensus_message::VoteMessage, sig_verified_messages::VoteAggregate,
-        },
+        agave_bls_sigverify::sig_verified_messages::VoteAggregate,
+        agave_votor_messages::consensus_message::VoteMessage,
         solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
         solana_keypair::Keypair,
         solana_net_utils::SocketAddrSpace,

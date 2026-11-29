@@ -1,24 +1,21 @@
 //! Program helpers: builtins, keyed accounts, and program cache.
 
-#[cfg(feature = "metrics")]
-use solana_program_runtime::program_metrics::LoadProgramMetrics;
 use {
     crate::program_loader::load_program_with_pubkey,
     solana_account::{Account, AccountSharedData},
-    solana_compute_budget::compute_budget::ComputeBudget,
     solana_program_runtime::{
         invoke_context::BuiltinFunctionRegisterer,
-        loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironment},
-        program_cache_entry::ProgramCacheEntry,
+        program_cache::{
+            entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment,
+            tx_batch::ProgramCacheForTxBatch,
+        },
         solana_sbpf::program::BuiltinFunctionDefinition,
     },
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable},
-    solana_svm_callback::TransactionProcessingCallback,
-    solana_svm_feature_set::SVMFeatureSet,
+    solana_svm_callback::AccountLoadCallback,
     solana_svm_timings::ExecuteTimings,
-    solana_syscalls::create_program_runtime_environment,
     std::{collections::HashSet, sync::Arc},
 };
 
@@ -111,41 +108,11 @@ pub fn new_program_cache_with_builtins(slot: u64) -> ProgramCacheForTxBatch {
     for builtin in SVM_BUILTINS {
         cache.replenish(
             builtin.program_id,
-            Arc::new(ProgramCacheEntry::new_builtin(0u64, builtin.register_fn)),
+            Arc::new(ProgramCacheEntry::new_builtin(builtin.register_fn)),
         );
     }
 
     cache
-}
-
-/// Add a program loaded from ELF bytes to the cache.
-pub fn add_program_to_program_cache(
-    cache: &mut ProgramCacheForTxBatch,
-    program_id: &Pubkey,
-    loader_key: &Pubkey,
-    elf: &[u8],
-    feature_set: &SVMFeatureSet,
-) {
-    let compute_budget = ComputeBudget::new_with_defaults(feature_set.raise_cpi_nesting_limit_to_8);
-    let program_runtime_environment = create_program_runtime_environment(
-        feature_set,
-        &compute_budget.to_budget(),
-        false, /* reject_deployment_of_broken_elfs */
-        false, /* debugging_features */
-    )
-    .unwrap();
-
-    let entry = ProgramCacheEntry::new(
-        loader_key,
-        program_runtime_environment,
-        0, // deployment_slot
-        elf,
-        #[cfg(feature = "metrics")]
-        &mut LoadProgramMetrics::default(),
-    )
-    .unwrap();
-
-    cache.replenish(*program_id, Arc::new(entry));
 }
 
 /// Populate a `ProgramCacheForTxBatch` via `load_program_with_pubkey` from any program accounts.
@@ -170,7 +137,7 @@ pub fn fill_program_cache_from_accounts(
             {
                 continue;
             }
-            if let Some((loaded_program, _last_modification_slot)) = load_program_with_pubkey(
+            if let Some(loaded_program) = load_program_with_pubkey(
                 &FillFromAccountsCallback(accounts),
                 program_runtime_environment,
                 &acc.0,
@@ -185,11 +152,11 @@ pub fn fill_program_cache_from_accounts(
 
 struct FillFromAccountsCallback<'a>(&'a [(Pubkey, Account)]);
 
-impl TransactionProcessingCallback for FillFromAccountsCallback<'_> {
-    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, u64)> {
+impl AccountLoadCallback for FillFromAccountsCallback<'_> {
+    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
         self.0
             .iter()
             .find(|(found_pubkey, _)| *found_pubkey == *pubkey)
-            .map(|(_, account)| (AccountSharedData::from(account.clone()), 0u64))
+            .map(|(_, account)| AccountSharedData::from(account.clone()))
     }
 }

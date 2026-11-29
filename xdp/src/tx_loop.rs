@@ -33,6 +33,27 @@ use {
     },
 };
 
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TxLoopError {
+    #[error("failed to read MAC address of {interface}: {source}")]
+    ReadMacAddress {
+        interface: String,
+        source: io::Error,
+    },
+    #[error("failed to allocate UMEM for {interface} queue {queue_id:?}")]
+    AllocateUmem {
+        interface: String,
+        queue_id: QueueId,
+    },
+    #[error("failed to create AF_XDP TX socket for queue {queue_id:?} on CPU {cpu_id}: {source}")]
+    CreateSocket {
+        queue_id: QueueId,
+        cpu_id: usize,
+        source: io::Error,
+    },
+}
+
 pub struct TxLoopConfigBuilder {
     zero_copy: bool,
     maybe_src_mac: Option<MacAddress>,
@@ -56,20 +77,27 @@ impl TxLoopConfigBuilder {
         self
     }
 
-    pub fn build_with_src_device(self, src_device: &NetworkDevice) -> TxLoopConfig {
+    pub fn build_with_src_device(
+        self,
+        src_device: &NetworkDevice,
+    ) -> Result<TxLoopConfig, TxLoopError> {
         let Self {
             zero_copy,
             maybe_src_mac,
         } = self;
 
-        let src_mac = maybe_src_mac.unwrap_or_else(|| {
-            // if no source MAC is provided, use the device's MAC address
-            src_device
+        // If no source MAC is provided, use the device's MAC address.
+        let src_mac = match maybe_src_mac {
+            Some(src_mac) => src_mac,
+            None => src_device
                 .mac_addr()
-                .expect("no src_mac provided, device must have a MAC address")
-        });
+                .map_err(|source| TxLoopError::ReadMacAddress {
+                    interface: src_device.name().to_string(),
+                    source,
+                })?,
+        };
 
-        TxLoopConfig { zero_copy, src_mac }
+        Ok(TxLoopConfig { zero_copy, src_mac })
     }
 }
 
@@ -100,7 +128,7 @@ impl TxLoopBuilder<OwnedUmem> {
         queue_id: QueueId,
         config: TxLoopConfig,
         dev: &NetworkDevice,
-    ) -> TxLoopBuilder<OwnedUmem> {
+    ) -> Result<TxLoopBuilder<OwnedUmem>, TxLoopError> {
         let TxLoopConfig { zero_copy, src_mac } = config;
 
         log::info!(
@@ -114,19 +142,35 @@ impl TxLoopBuilder<OwnedUmem> {
         // some drivers require frame_size=page_size
         let frame_size = unsafe { sysconf(_SC_PAGESIZE) } as usize;
 
-        let queue = dev
-            .open_queue(queue_id)
-            .expect("failed to open queue for AF_XDP socket");
-        let RingSizes {
-            rx: rx_size,
-            tx: tx_size,
-        } = queue.ring_sizes().unwrap_or_else(|| {
+        let queue = dev.open_queue(queue_id);
+        let ring_sizes = queue.ring_sizes().unwrap_or_else(|| {
             log::info!(
                 "using default ring sizes for {} queue {queue_id:?}",
                 dev.name()
             );
             RingSizes::default()
         });
+
+        // Align the ring sizes reported by buggy drivers. Only in copy mode, where the AF_XDP rings
+        // are decoupled from the hardware rings.
+        let ring_sizes = if zero_copy {
+            ring_sizes
+        } else {
+            let aligned = align_ring_sizes(ring_sizes);
+            if aligned != ring_sizes {
+                log::warn!(
+                    "{} queue {queue_id:?} reports ring sizes {ring_sizes:?}, which AF_XDP \
+                     rejects as not a power of two; using {aligned:?}",
+                    dev.name()
+                );
+            }
+            aligned
+        };
+
+        let RingSizes {
+            rx: rx_size,
+            tx: tx_size,
+        } = ring_sizes;
 
         let frame_count = (rx_size + tx_size) * 2;
 
@@ -138,20 +182,23 @@ impl TxLoopBuilder<OwnedUmem> {
                     log::warn!("huge page alloc failed, falling back to regular page size");
                     PageAlignedMemory::alloc(frame_size, frame_count)
                 })
-                .unwrap();
-        let umem = OwnedUmem::new(memory, frame_size as u32).unwrap();
+                .map_err(|_| TxLoopError::AllocateUmem {
+                    interface: dev.name().to_string(),
+                    queue_id,
+                })?;
+        let umem = OwnedUmem::new(memory, frame_size as u32);
 
-        TxLoopBuilder {
+        Ok(TxLoopBuilder {
             cpu_id,
             zero_copy,
             src_mac,
             queue,
             tx_size,
             umem,
-        }
+        })
     }
 
-    pub fn build(self) -> Result<TxLoop<OwnedUmem>, io::Error> {
+    pub fn build(self) -> Result<TxLoop<OwnedUmem>, TxLoopError> {
         let TxLoopBuilder {
             cpu_id,
             zero_copy,
@@ -163,12 +210,12 @@ impl TxLoopBuilder<OwnedUmem> {
 
         let queue_id = queue.id();
         let (socket, tx) =
-            Socket::tx(queue, umem, zero_copy, tx_size * 2, tx_size).map_err(|err| {
-                log::error!(
-                    "failed to create AF_XDP TX socket for queue {queue_id:?} on CPU {cpu_id}: \
-                     {err}"
-                );
-                err
+            Socket::tx(queue, umem, zero_copy, tx_size * 2, tx_size).map_err(|source| {
+                TxLoopError::CreateSocket {
+                    queue_id,
+                    cpu_id,
+                    source,
+                }
             })?;
 
         let Tx {
@@ -177,7 +224,7 @@ impl TxLoopBuilder<OwnedUmem> {
             // this is where we'll get completion events once frames have been picked up by the NIC
             completion,
         } = tx;
-        let ring = ring.unwrap();
+        let ring = ring.expect("Socket::tx always creates a TX ring");
 
         Ok(TxLoop {
             cpu_id,
@@ -186,6 +233,23 @@ impl TxLoopBuilder<OwnedUmem> {
             ring,
             completion,
         })
+    }
+}
+
+/// Rounds up ring sizes from drivers that report a depth AF_XDP rejects, like bnxt_en's 511. Zero
+/// means "no ring" and is left alone.
+fn align_ring_sizes(RingSizes { rx, tx }: RingSizes) -> RingSizes {
+    fn align(size: usize) -> usize {
+        if size == 0 {
+            0
+        } else {
+            size.next_power_of_two()
+        }
+    }
+
+    RingSizes {
+        rx: align(rx),
+        tx: align(tx),
     }
 }
 
@@ -325,12 +389,19 @@ impl<T> Receiver<T> for TxReceiver<T> {
 }
 
 impl<U: Umem> TxLoop<U> {
-    pub fn run<T, Rx, D, R>(self, receiver: Rx, mut drop_item: D, route_fn: R)
+    /// Runs the tx loop: receives packets from the channel, routes each
+    /// destination, and writes them into the XDP ring.
+    ///
+    /// Packets are written as IPv4, so IPv6 destinations are not supported.
+    /// The destination is checked before waiting for ring space or reserving a
+    /// frame: debug builds panic on an IPv6 destination, release builds drop
+    /// the packet silently — consistent with the other drop paths.
+    pub fn run<T, Rx, D, R>(self, receiver: Rx, mut drop_item: D, mut route_fn: R)
     where
         T: TxPacket,
         Rx: Receiver<T>,
         D: FnMut(T),
-        R: Fn(&IpAddr) -> Option<NextHop>,
+        R: FnMut(&IpAddr) -> Option<NextHop>,
     {
         // How long we sleep waiting to receive packets from the channel.
         const RECV_TIMEOUT: Duration = Duration::from_nanos(1000);
@@ -387,6 +458,11 @@ impl<U: Umem> TxLoop<U> {
             let ecn = item.ecn();
             let can_overflow_mtu = item.allow_mtu_overflow();
             for addr in item.dst_addrs().as_ref() {
+                let IpAddr::V4(dst_ip) = addr.ip() else {
+                    debug_assert!(false, "IPv6 destination in XDP tx loop");
+                    continue;
+                };
+
                 if ring.available() == 0 || umem.available() == 0 {
                     commit_pending(&mut ring, &mut written_uncommitted);
                     kick(&ring);
@@ -416,9 +492,6 @@ impl<U: Umem> TxLoop<U> {
                 // at this point we're guaranteed to have a frame to write the next packet into and
                 // a slot in the ring to submit it
                 let mut frame = umem.reserve().unwrap();
-                let IpAddr::V4(dst_ip) = addr.ip() else {
-                    panic!("IPv6 not supported");
-                };
 
                 let payload = item.payload().as_ref();
                 let len = payload.len();
@@ -431,6 +504,17 @@ impl<U: Umem> TxLoop<U> {
                 };
 
                 if let Some(gre) = &next_hop.gre {
+                    let Some(dest_mac) = gre.underlay_mac_addr else {
+                        log::warn!(
+                            "dropping packet: GRE peer {addr} must be routed through {} on if{} \
+                             which has no known MAC address",
+                            gre.underlay_ip_addr,
+                            gre.underlay_if_index
+                        );
+                        umem.release(frame);
+                        continue;
+                    };
+
                     let l3_inner_packet_len = INNER_PACKET_HEADER_SIZE + len;
                     let l3_outer_gre_packet_len =
                         IP_HEADER_SIZE + GRE_HEADER_BASE_SIZE + l3_inner_packet_len;
@@ -468,7 +552,7 @@ impl<U: Umem> TxLoop<U> {
                     if let Err(err) = construct_gre_packet(
                         &mut packet,
                         &src_mac,
-                        &gre.mac_addr,
+                        &dest_mac,
                         inner_src_ip,
                         &dst_ip,
                         src_port,
@@ -681,7 +765,28 @@ fn kick_error(e: std::io::Error) {
 
 #[cfg(test)]
 mod tests {
-    use crate::tx_loop::{Receiver, TryRecvError, TrySendError, channel};
+    use crate::{
+        device::RingSizes,
+        tx_loop::{Receiver, TryRecvError, TrySendError, align_ring_sizes, channel},
+    };
+
+    #[test]
+    fn test_align_ring_sizes() {
+        // bnxt_en reports 511/511.
+        let aligned = align_ring_sizes(RingSizes { rx: 511, tx: 511 });
+        assert_eq!(aligned, RingSizes { rx: 512, tx: 512 });
+        // The completion ring is twice the TX ring.
+        assert!((aligned.tx * 2).is_power_of_two());
+
+        let sizes = RingSizes { rx: 1024, tx: 4096 };
+        assert_eq!(align_ring_sizes(sizes), sizes);
+        assert_eq!(align_ring_sizes(RingSizes::default()), RingSizes::default());
+
+        assert_eq!(
+            align_ring_sizes(RingSizes { rx: 0, tx: 511 }),
+            RingSizes { rx: 0, tx: 512 }
+        );
+    }
 
     #[test]
     fn test_send_full() {

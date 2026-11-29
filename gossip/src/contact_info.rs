@@ -1,3 +1,7 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::{field_qualifiers, qualifiers};
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 pub use solana_net_utils::Protocol;
 use {
     crate::{
@@ -5,16 +9,16 @@ use {
         define_tlv_enum,
         tlv::{self, TlvDecodeError, TlvRecord},
     },
-    assert_matches::{assert_matches, debug_assert_matches},
-    serde::{Deserialize, Deserializer, Serialize},
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
-    solana_serde_varint as serde_varint, solana_short_vec as short_vec,
+    solana_short_vec as short_vec,
     static_assertions::const_assert_eq,
     std::{
+        assert_matches,
         cmp::Ordering,
         collections::HashSet,
+        debug_assert_matches,
         mem::MaybeUninit,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::{SystemTime, UNIX_EPOCH},
@@ -35,21 +39,22 @@ const SOCKET_TAG_GOSSIP: u8 = 0;
 const SOCKET_TAG_RPC: u8 = 2;
 const SOCKET_TAG_RPC_PUBSUB: u8 = 3;
 const SOCKET_TAG_SERVE_REPAIR: u8 = 4;
-const SOCKET_TAG_SERVE_REPAIR_QUIC: u8 = 1;
+const SOCKET_TAG_SERVE_REPAIR_QUIC: u8 = 1; // not in use
 const SOCKET_TAG_TPU: u8 = 5; // not in use
 const SOCKET_TAG_TPU_FORWARDS: u8 = 6; // not in use
 const SOCKET_TAG_TPU_FORWARDS_QUIC: u8 = 7;
 const SOCKET_TAG_TPU_QUIC: u8 = 8;
-const SOCKET_TAG_TPU_VOTE: u8 = 9;
-const SOCKET_TAG_TPU_VOTE_QUIC: u8 = 12;
+const SOCKET_TAG_TPU_VOTE: u8 = 9; // not in use
+const SOCKET_TAG_TPU_VOTE_QUIC: u8 = 12; // not in use
 const SOCKET_TAG_TVU: u8 = 10;
-const SOCKET_TAG_TVU_QUIC: u8 = 11;
+const SOCKET_TAG_TVU_QUIC: u8 = 11; // not in use
 const SOCKET_TAG_ALPENGLOW: u8 = 13;
 const_assert_eq!(SOCKET_CACHE_SIZE, 14);
 const SOCKET_CACHE_SIZE: usize = SOCKET_TAG_ALPENGLOW as usize + 1usize;
 
-// An alias for a function that reads data from a ContactInfo entry stored in
-// the gossip CRDS table.
+/// An alias for a function that reads data from a ContactInfo entry stored in
+/// the gossip CRDS table.
+/// Runs under the CRDS read lock, so it must not call back into `ClusterInfo`.
 pub trait ContactInfoQuery<R>: Fn(&ContactInfo) -> R {}
 impl<R, F: Fn(&ContactInfo) -> R> ContactInfoQuery<R> for F {}
 
@@ -82,18 +87,17 @@ pub enum Error {
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi),
     frozen_abi(
         abi_digest = "8uEsgsqpoykiQgP3Majk8kurCVNB3TESe9dejgDowub4",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = ["wincode"],
         test_roundtrip = "eq_and_wire",
     )
 )]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, SchemaWrite)]
+#[derive(Clone, Debug, Eq, PartialEq, SchemaWrite)]
 pub struct ContactInfo {
     pubkey: Pubkey,
-    #[serde(with = "serde_varint")]
     #[wincode(with = "solana_wincode_varint::Leb128Int<u64>")]
     wallclock: u64,
     // When the node instance was first created.
@@ -102,28 +106,28 @@ pub struct ContactInfo {
     shred_version: u16,
     version: solana_version::Version,
     // All IP addresses are unique and referenced at least once in sockets.
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<IpAddr, short_vec::ShortU16>")]
     addrs: Vec<IpAddr>,
     // All sockets have a unique key and a valid IP address index.
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<SocketEntry, short_vec::ShortU16>")]
     sockets: Vec<SocketEntry>,
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<Extension, short_vec::ShortU16>")]
     extensions: Vec<Extension>,
     // Only sanitized socket-addrs can be cached!
-    #[serde(skip_serializing)]
     #[wincode(skip(default_val = EMPTY_SOCKET_ADDR_CACHE))]
     cache: [SocketAddr; SOCKET_CACHE_SIZE],
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, SchemaWrite, SchemaRead)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, SchemaWrite, SchemaRead)]
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    field_qualifiers(key(pub), index(pub), offset(pub))
+)]
 pub(crate) struct SocketEntry {
     pub(crate) key: u8,   // Protocol identifier, e.g. tvu, tpu, etc
     pub(crate) index: u8, // IpAddr index in the accompanying addrs vector.
-    #[serde(with = "serde_varint")]
     #[wincode(with = "solana_wincode_varint::Leb128Int<u16>")]
     pub(crate) offset: u16, // Port offset with respect to the previous entry.
 }
@@ -143,26 +147,21 @@ define_tlv_enum!(
 );
 
 // As part of deserialization, self.addrs and self.sockets should be cross
-// verified and self.cache needs to be populated. This type serves as a
-// workaround since serde does not have an initializer.
-// https://github.com/serde-rs/serde/issues/642
-#[derive(Deserialize, SchemaRead)]
+// verified and self.cache needs to be populated. This type is the raw wire
+// shape, converted into ContactInfo via TryFrom once those checks pass.
+#[derive(SchemaRead)]
 struct ContactInfoLite {
     pubkey: Pubkey,
-    #[serde(with = "serde_varint")]
     #[wincode(with = "solana_wincode_varint::Leb128Int<u64>")]
     wallclock: u64,
     outset: u64,
     shred_version: u16,
     version: solana_version::Version,
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<IpAddr, short_vec::ShortU16>")]
     addrs: Vec<IpAddr>,
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<SocketEntry, short_vec::ShortU16>")]
     sockets: Vec<SocketEntry>,
     #[allow(dead_code)]
-    #[serde(with = "short_vec")]
     #[wincode(with = "wincode::containers::Vec<TlvRecord, short_vec::ShortU16>")]
     extensions: Vec<TlvRecord>,
 }
@@ -271,13 +270,14 @@ impl ContactInfo {
         &self.version
     }
 
-    // Conformance-only accessors; unused under DCOU.
-    #[cfg(any(test, feature = "conformance"))]
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn addrs(&self) -> &[IpAddr] {
         &self.addrs
     }
 
-    #[cfg(any(test, feature = "conformance"))]
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn sockets(&self) -> &[SocketEntry] {
         &self.sockets
     }
@@ -329,7 +329,6 @@ impl ContactInfo {
         SOCKET_TAG_SERVE_REPAIR,
         SOCKET_TAG_SERVE_REPAIR_QUIC
     );
-    set_socket!(set_tpu_vote, SOCKET_TAG_TPU_VOTE, SOCKET_TAG_TPU_VOTE_QUIC);
     set_socket!(set_tvu, SOCKET_TAG_TVU, SOCKET_TAG_TVU_QUIC);
     set_socket!(set_alpenglow, SOCKET_TAG_ALPENGLOW);
 
@@ -484,9 +483,6 @@ impl ContactInfo {
         node.set_tpu(QUIC, (Ipv4Addr::LOCALHOST, 8009)).unwrap();
         node.set_tpu_forwards(QUIC, (Ipv4Addr::LOCALHOST, 8010))
             .unwrap();
-        node.set_tpu_vote(UDP, (Ipv4Addr::LOCALHOST, 8005)).unwrap();
-        node.set_tpu_vote(QUIC, (Ipv4Addr::LOCALHOST, 8007))
-            .unwrap();
         node.set_rpc((Ipv4Addr::LOCALHOST, DEFAULT_RPC_PORT))
             .unwrap();
         node.set_rpc_pubsub((Ipv4Addr::LOCALHOST, DEFAULT_RPC_PUBSUB_PORT))
@@ -513,8 +509,6 @@ impl ContactInfo {
         node.set_tvu(QUIC, (addr, port + 3)).unwrap();
         node.set_tpu(QUIC, (addr, port + 6)).unwrap();
         node.set_tpu_forwards(QUIC, (addr, port + 11)).unwrap();
-        node.set_tpu_vote(UDP, (addr, port + 7)).unwrap();
-        node.set_tpu_vote(QUIC, (addr, port + 9)).unwrap();
         node.set_rpc((addr, DEFAULT_RPC_PORT)).unwrap();
         node.set_rpc_pubsub((addr, DEFAULT_RPC_PUBSUB_PORT))
             .unwrap();
@@ -563,16 +557,6 @@ impl Default for ContactInfo {
             0, // wallclock
             0, // shred_version
         )
-    }
-}
-
-impl<'de> Deserialize<'de> for ContactInfo {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let node = ContactInfoLite::deserialize(deserializer)?;
-        ContactInfo::try_from(node).map_err(serde::de::Error::custom)
     }
 }
 
@@ -711,30 +695,13 @@ fn sanitize_entries(addrs: &[IpAddr], sockets: &[SocketEntry]) -> Result<(), Err
     Ok(())
 }
 
-#[cfg(all(test, feature = "frozen-abi"))]
-impl solana_frozen_abi::abi_example::AbiExample for ContactInfo {
-    fn example() -> Self {
-        Self {
-            pubkey: Pubkey::example(),
-            wallclock: u64::example(),
-            outset: u64::example(),
-            shred_version: u16::example(),
-            version: solana_version::Version::example(),
-            addrs: Vec::<IpAddr>::example(),
-            sockets: Vec::<SocketEntry>::example(),
-            extensions: vec![],
-            cache: EMPTY_SOCKET_ADDR_CACHE,
-        }
-    }
-}
-
 // `ContactInfo` derives only `StableAbi` (not `StableAbiSample`): `cache` is a
 // derived field recomputed on deserialize, and `addrs`/`sockets` must satisfy
 // cross-field invariants (`sanitize_entries`), so independent per-field sampling
 // can't produce round-trippable values. We build a valid node via `set_socket`,
 // which maintains every invariant (including `cache`), so the digest test can use
 // `test_roundtrip = "eq_and_wire"`.
-#[cfg(feature = "frozen-abi")]
+#[cfg(feature = "stable-abi")]
 impl solana_frozen_abi::rand::distr::Distribution<ContactInfo>
     for solana_frozen_abi::rand::distr::StandardUniform
 {
@@ -930,8 +897,7 @@ mod tests {
             extensions: Vec::default(),
             cache: EMPTY_SOCKET_ADDR_CACHE,
         };
-        let bytes = bincode::serialize(&node).unwrap();
-        assert!(bincode::deserialize::<ContactInfo>(&bytes).is_err());
+        let bytes = wincode::serialize(&node).unwrap();
         assert!(wincode::deserialize::<ContactInfo>(&bytes).is_err());
     }
 
@@ -1059,11 +1025,9 @@ mod tests {
                 )
                 .is_ok()
             );
-            // Assert that serde round trips.
+            // Assert that the wire encoding round trips.
             let bytes = wincode::serialize(&node).unwrap();
-            assert_eq!(bytes, bincode::serialize(&node).unwrap());
             let other: ContactInfo = wincode::deserialize(&bytes).unwrap();
-            assert_eq!(other, bincode::deserialize::<ContactInfo>(&bytes).unwrap());
             assert_eq!(node, other);
         }
     }
@@ -1178,43 +1142,6 @@ mod tests {
             assert!(!other.check_duplicate(&node));
             assert_eq!(node.overrides(&other), Some(false));
             assert_eq!(other.overrides(&node), Some(true));
-        }
-    }
-
-    #[test]
-    fn test_wincode_compatibility_contact_info() {
-        let mut rng = rand::rng();
-        for _ in 0..1000 {
-            let node = ContactInfo::new_rand(&mut rng, None);
-
-            let bincode_bytes = bincode::serialize(&node).unwrap();
-            let wincode_decoded: ContactInfo = wincode::deserialize(&bincode_bytes).unwrap();
-            assert_eq!(node, wincode_decoded);
-
-            let wincode_bytes = wincode::serialize(&node).unwrap();
-            assert_eq!(wincode_bytes, bincode_bytes);
-            let bincode_decoded: ContactInfo = bincode::deserialize(&wincode_bytes).unwrap();
-            assert_eq!(node, bincode_decoded);
-        }
-    }
-
-    #[test]
-    fn test_wincode_compatibility_socket_entry() {
-        let mut rng = rand::rng();
-        for _ in 0..1000 {
-            let entry = SocketEntry {
-                key: rng.random(),
-                index: rng.random(),
-                offset: rng.random(),
-            };
-
-            let bincode_bytes = bincode::serialize(&entry).unwrap();
-            let wincode_decoded: SocketEntry = wincode::deserialize(&bincode_bytes).unwrap();
-            assert_eq!(entry, wincode_decoded);
-
-            let wincode_bytes = wincode::serialize(&entry).unwrap();
-            let bincode_decoded: SocketEntry = bincode::deserialize(&wincode_bytes).unwrap();
-            assert_eq!(entry, bincode_decoded);
         }
     }
 }

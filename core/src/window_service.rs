@@ -13,42 +13,32 @@ use {
         },
         result::{Error, Result},
     },
-    agave_feature_set as feature_set,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded},
-    rayon::{ThreadPool, prelude::*},
-    solana_clock::Slot,
-    solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::{
         blockstore::{Blockstore, BlockstoreInsertionMetrics, PossibleDuplicateShred},
-        blockstore_meta::BlockLocation,
-        shred::{self, ReedSolomonCache, Shred, filter::ShredRecoveryContext},
+        blockstore_db::{DBPinnableSlice, WriteBatch},
+        shred::filter::{RetransmitSender, ShredRecoveryContext},
+        sigverify_shreds::VerifiedShred,
     },
     solana_measure::measure::Measure,
     solana_net_utils::PinnedXdpSender,
-    solana_rayon_threadlimit::get_thread_count,
-    solana_runtime::bank_forks::{BankForks, SharableBanks},
-    solana_streamer::evicting_sender::EvictingSender,
+    solana_runtime::bank_forks::SharableBanks,
     std::{
-        borrow::Cow,
         net::UdpSocket,
         sync::{
             Arc, RwLock,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
     },
 };
 
-type DuplicateSlotSender = Sender<Slot>;
-pub(crate) type DuplicateSlotReceiver = Receiver<Slot>;
-
 #[derive(Default)]
 struct WindowServiceMetrics {
     run_insert_count: u64,
-    num_repairs: AtomicUsize,
+    num_repairs: usize,
     num_shreds_received: usize,
-    handle_packets_elapsed_us: u64,
     shred_receiver_elapsed_us: u64,
     num_errors: u64,
     num_errors_blockstore: u64,
@@ -63,13 +53,8 @@ impl WindowServiceMetrics {
     fn report_metrics(&self) {
         datapoint_info!(
             Self::NAME,
-            (
-                "handle_packets_elapsed_us",
-                self.handle_packets_elapsed_us,
-                i64
-            ),
             ("run_insert_count", self.run_insert_count as i64, i64),
-            ("num_repairs", self.num_repairs.load(Ordering::Relaxed), i64),
+            ("num_repairs", self.num_repairs, i64),
             ("num_shreds_received", self.num_shreds_received, i64),
             (
                 "shred_receiver_elapsed_us",
@@ -106,96 +91,13 @@ impl WindowServiceMetrics {
     }
 }
 
-/// Per-shred duplicate handling, extracted from `run_check_duplicate` so callers
-/// can run the same duplicate-detection path without gossip/channel side effects.
-///
-/// Returns the duplicate proof (`shred` and the conflicting payload) when one is
-/// detected, leaving propagation to the caller.
-pub fn check_duplicate_shred(
-    blockstore: &Blockstore,
-    shred: PossibleDuplicateShred,
-    no_verify_chained_merkle_root: bool,
-) -> Result<Option<(Shred, shred::Payload)>> {
-    let shred_slot = shred.slot();
-    let (shred1, shred2) = match shred {
-        PossibleDuplicateShred::LastIndexConflict(shred, conflict)
-        | PossibleDuplicateShred::ErasureConflict(shred, conflict)
-        | PossibleDuplicateShred::MerkleRootConflict(shred, conflict) => (shred, conflict),
-        PossibleDuplicateShred::FixedFECChainedMerkleRootConflict(_slot) => {
-            if no_verify_chained_merkle_root {
-                // If we're in the full alpenglow epoch, we stop validating the chained merkle root.
-                // In Alpenglow we only use the double merkle root
-                return Ok(None);
-            }
-            blockstore.set_dead_slot(shred_slot)?;
-            return Ok(None);
-        }
-        PossibleDuplicateShred::Exists(shred) => {
-            // Unlike the other cases we have to wait until here to decide to handle the duplicate and store
-            // in blockstore. This is because the duplicate could have been part of the same insert batch,
-            // so we wait until the batch has been written.
-            if blockstore.has_duplicate_shreds_in_slot(shred_slot) {
-                return Ok(None); // A duplicate is already recorded
-            }
-            let Some(existing_shred_payload) = blockstore.is_shred_duplicate(&shred) else {
-                return Ok(None); // Not a duplicate
-            };
-            blockstore.store_duplicate_slot(
-                shred_slot,
-                existing_shred_payload.clone(),
-                shred.clone().into_payload(),
-            )?;
-            (shred, shred::Payload::from(existing_shred_payload))
-        }
-    };
-
-    Ok(Some((shred1, shred2)))
-}
-
 fn run_check_duplicate(
-    cluster_info: &ClusterInfo,
     blockstore: &Blockstore,
     shred_receiver: &Receiver<PossibleDuplicateShred>,
-    duplicate_slots_sender: &DuplicateSlotSender,
-    bank_forks: &RwLock<BankForks>,
 ) -> Result<()> {
-    let (mut root_bank, migration_status) = {
-        let bank_forks_r = bank_forks.read().unwrap();
-        (bank_forks_r.root_bank(), bank_forks_r.migration_status())
-    };
-    let mut last_updated = Instant::now();
     let check_duplicate = |shred: PossibleDuplicateShred| -> Result<()> {
-        if last_updated.elapsed().as_nanos() > root_bank.ns_per_slot {
-            // Grabs bank forks lock once a slot
-            last_updated = Instant::now();
-            root_bank = bank_forks.read().unwrap().root_bank();
-        }
         let shred_slot = shred.slot();
-        let no_verify_chained_merkle_root = shred::filter::check_feature_activation_from_bank(
-            &feature_set::alpenglow::id(),
-            shred_slot,
-            &root_bank,
-        );
-
-        let Some((shred1, shred2)) =
-            check_duplicate_shred(blockstore, shred, no_verify_chained_merkle_root)?
-        else {
-            return Ok(());
-        };
-
-        if migration_status.should_respond_to_ancestor_hashes_requests(shred_slot) {
-            // In alpenglow we store the duplicate block proofs in blockstore for the purposes of slashing,
-            // however we do not need to propagate the duplicate proof through gossip.
-            // We still propagate during the mixed migration epoch, to account for other nodes that are stuck
-            // and require a duplicate proof to proceed
-            cluster_info.push_duplicate_shred(&shred1, &shred2)?;
-        }
-
-        if !migration_status.is_alpenglow_enabled() {
-            // The state machine can be exited as soon as alpenglow is enabled.
-            // Notify duplicate consensus state machine. If channel is full we wait.
-            duplicate_slots_sender.send(shred_slot)?;
-        }
+        blockstore.set_dead_slot_if_duplicate_and_not_full(shred_slot)?;
 
         Ok(())
     };
@@ -206,11 +108,12 @@ fn run_check_duplicate(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_insert<F>(
-    thread_pool: &ThreadPool,
-    verified_receiver: &Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
-    blockstore: &Blockstore,
+fn run_insert<'db, F>(
+    verified_receiver: &Receiver<Vec<VerifiedShred>>,
+    blockstore: &'db Blockstore,
     shred_recovery_context: &mut ShredRecoveryContext,
+    pinnable_slice: &mut DBPinnableSlice<'db>,
+    write_batch: &mut WriteBatch,
     handle_duplicate: F,
     metrics: &mut BlockstoreInsertionMetrics,
     ws_metrics: &mut WindowServiceMetrics,
@@ -226,27 +129,17 @@ where
     shred_receiver_elapsed.stop();
     ws_metrics.shred_receiver_elapsed_us += shred_receiver_elapsed.as_us();
     ws_metrics.run_insert_count += 1;
-    let handle_shred = |(shred, repair, block_location): (shred::Payload, bool, BlockLocation)| {
-        if repair {
-            ws_metrics.num_repairs.fetch_add(1, Ordering::Relaxed);
-        }
-        let shred = Shred::new_from_serialized_shred(shred).ok()?;
-        Some((Cow::Owned(shred), repair, block_location))
-    };
-    let now = Instant::now();
-    let shreds: Vec<_> = thread_pool.install(|| {
-        shreds
-            .into_par_iter()
-            .with_min_len(32)
-            .filter_map(handle_shred)
-            .collect()
-    });
-    ws_metrics.handle_packets_elapsed_us += now.elapsed().as_micros() as u64;
+    ws_metrics.num_repairs += shreds
+        .iter()
+        .filter(|verified_shred| verified_shred.is_repaired)
+        .count();
     ws_metrics.num_shreds_received += shreds.len();
     let completed_data_sets = blockstore.insert_shreds_at_location_handle_duplicate(
         shreds,
         false, // is_trusted
         shred_recovery_context,
+        pinnable_slice,
+        write_batch,
         &handle_duplicate,
         metrics,
     )?;
@@ -259,20 +152,18 @@ where
 }
 
 pub struct WindowServiceChannels {
-    pub verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
-    pub retransmit_sender: EvictingSender<Vec<shred::Payload>>,
+    pub verified_receiver: Receiver<Vec<VerifiedShred>>,
+    pub retransmit_sender: RetransmitSender,
     pub completed_data_sets_sender: Option<CompletedDataSetsSender>,
-    pub duplicate_slots_sender: DuplicateSlotSender,
     pub repair_service_channels: RepairServiceChannels,
     pub block_id_repair_channels: BlockIdRepairChannels,
 }
 
 impl WindowServiceChannels {
     pub fn new(
-        verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
-        retransmit_sender: EvictingSender<Vec<shred::Payload>>,
+        verified_receiver: Receiver<Vec<VerifiedShred>>,
+        retransmit_sender: RetransmitSender,
         completed_data_sets_sender: Option<CompletedDataSetsSender>,
-        duplicate_slots_sender: DuplicateSlotSender,
         repair_service_channels: RepairServiceChannels,
         block_id_repair_channels: BlockIdRepairChannels,
     ) -> Self {
@@ -280,7 +171,6 @@ impl WindowServiceChannels {
             verified_receiver,
             retransmit_sender,
             completed_data_sets_sender,
-            duplicate_slots_sender,
             repair_service_channels,
             block_id_repair_channels,
         }
@@ -299,7 +189,6 @@ impl WindowService {
     pub(crate) fn new(
         blockstore: Arc<Blockstore>,
         repair_socket: Arc<UdpSocket>,
-        ancestor_hashes_socket: Arc<UdpSocket>,
         block_id_repair_socket: Arc<UdpSocket>,
         exit: Arc<AtomicBool>,
         repair_info: RepairInfo,
@@ -308,14 +197,12 @@ impl WindowService {
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
         repair_xdp_sender: Option<PinnedXdpSender>,
     ) -> WindowService {
-        let cluster_info = repair_info.cluster_info.clone();
         let bank_forks = repair_info.bank_forks.clone();
 
         let WindowServiceChannels {
             verified_receiver,
             retransmit_sender,
             completed_data_sets_sender,
-            duplicate_slots_sender,
             repair_service_channels,
             block_id_repair_channels,
         } = window_service_channels;
@@ -324,7 +211,6 @@ impl WindowService {
             blockstore.clone(),
             exit.clone(),
             repair_socket.clone(),
-            ancestor_hashes_socket,
             repair_info.clone(),
             outstanding_repair_requests.clone(),
             repair_service_channels,
@@ -344,12 +230,9 @@ impl WindowService {
         let (duplicate_sender, duplicate_receiver) = unbounded();
 
         let t_check_duplicate = Self::start_check_duplicate_thread(
-            cluster_info,
             exit.clone(),
             blockstore.clone(),
             duplicate_receiver,
-            duplicate_slots_sender,
-            bank_forks.clone(),
         );
 
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
@@ -373,24 +256,16 @@ impl WindowService {
     }
 
     fn start_check_duplicate_thread(
-        cluster_info: Arc<ClusterInfo>,
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
         duplicate_receiver: Receiver<PossibleDuplicateShred>,
-        duplicate_slots_sender: DuplicateSlotSender,
-        bank_forks: Arc<RwLock<BankForks>>,
     ) -> JoinHandle<()> {
         Builder::new()
             .name("solWinCheckDup".to_string())
             .spawn(move || {
                 while !exit.load(Ordering::Relaxed) {
-                    if let Err(e) = run_check_duplicate(
-                        &cluster_info,
-                        &blockstore,
-                        &duplicate_receiver,
-                        &duplicate_slots_sender,
-                        &bank_forks,
-                    ) && Self::should_exit_on_error(e)
+                    if let Err(e) = run_check_duplicate(&blockstore, &duplicate_receiver)
+                        && Self::should_exit_on_error(e)
                     {
                         break;
                     }
@@ -404,24 +279,14 @@ impl WindowService {
         blockstore: Arc<Blockstore>,
         sharable_banks: SharableBanks,
         shred_version: u16,
-        verified_receiver: Receiver<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
+        verified_receiver: Receiver<Vec<VerifiedShred>>,
         check_duplicate_sender: Sender<PossibleDuplicateShred>,
         completed_data_sets_sender: Option<CompletedDataSetsSender>,
-        retransmit_sender: EvictingSender<Vec<shred::Payload>>,
+        retransmit_sender: RetransmitSender,
     ) -> JoinHandle<()> {
-        let reed_solomon_cache = ReedSolomonCache::default();
         Builder::new()
             .name("solWinInsert".to_string())
             .spawn(move || {
-                let thread_pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(get_thread_count().min(8))
-                    // Use the current thread as one of the workers. This reduces overhead when the
-                    // pool is used to process a small number of shreds, since they'll be processed
-                    // directly on the current thread.
-                    .use_current_thread()
-                    .thread_name(|i| format!("solWinInsert{i:02}"))
-                    .build()
-                    .unwrap();
                 let handle_duplicate = |possible_duplicate_shred| {
                     let _ = check_duplicate_sender.send(possible_duplicate_shred);
                 };
@@ -431,20 +296,22 @@ impl WindowService {
                 let mut ws_metrics = WindowServiceMetrics::default();
                 let mut last_print = Instant::now();
                 let mut shred_recovery_context = ShredRecoveryContext::new(
-                    reed_solomon_cache,
                     retransmit_sender,
                     sharable_banks.root(),
                     shred_version,
                 );
+                let mut pinnable_slice = blockstore.new_pinnable_slice();
+                let mut write_batch = blockstore.get_write_batch();
 
                 while !exit.load(Ordering::Relaxed) {
                     shred_recovery_context.maybe_update(sharable_banks.root());
 
                     if let Err(e) = run_insert(
-                        &thread_pool,
                         &verified_receiver,
                         &blockstore,
                         &mut shred_recovery_context,
+                        &mut pinnable_slice,
+                        &mut write_batch,
                         handle_duplicate,
                         &mut metrics,
                         &mut ws_metrics,
@@ -502,20 +369,21 @@ mod test {
         super::*,
         crossbeam_channel::bounded,
         rand::Rng,
+        solana_clock::Slot,
         solana_entry::entry::{Entry, create_ticks},
-        solana_gossip::contact_info::ContactInfo,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_ledger::{
             blockstore::{Blockstore, make_many_slot_entries},
-            genesis_utils::create_genesis_config,
             get_tmp_ledger_path_auto_delete,
-            shred::{ProcessShredsStats, Shredder},
+            shred::{ProcessShredsStats, Shred, Shredder, filter::new_dummy_retransmit_sender},
         },
-        solana_net_utils::SocketAddrSpace,
-        solana_runtime::bank::Bank,
-        solana_signer::Signer,
-        solana_time_utils::timestamp,
+        solana_pubkey::Pubkey,
+        solana_runtime::{
+            bank::Bank,
+            bank_forks::BankForks,
+            genesis_utils::{create_genesis_config, create_genesis_config_with_leader},
+        },
     };
 
     fn local_entries_to_shred(
@@ -533,7 +401,6 @@ mod test {
             Hash::new_from_array(rand::rng().random()),
             0, // next_shred_index
             0, // next_code_index
-            &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
         data_shreds
@@ -554,84 +421,52 @@ mod test {
         assert_eq!(blockstore.get_slot_entries(0, 0).unwrap(), original_entries);
     }
 
+    /// A conflicting shred at an occupied index stores the proof and marks the non-full
+    /// slot dead at insert time.
     #[test]
-    fn test_run_check_duplicate() {
+    fn test_run_check_duplicate_marks_existing_index_conflict_dead() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let genesis_config = create_genesis_config(10_000).genesis_config;
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
-        let (sender, receiver) = bounded(1024);
-        let (duplicate_slot_sender, duplicate_slot_receiver) = bounded(1024);
-        let (shreds, _) = make_many_slot_entries(5, 5, 10);
-        blockstore.insert_shreds(shreds.clone(), false).unwrap();
-        let duplicate_index = 0;
-        let original_shred = shreds[duplicate_index].clone();
-        let duplicate_shred = {
-            let (mut shreds, _) = make_many_slot_entries(5, 1, 10);
-            shreds.swap_remove(duplicate_index)
-        };
-        assert_eq!(duplicate_shred.slot(), shreds[0].slot());
-        let duplicate_shred_slot = duplicate_shred.slot();
-        sender
-            .send(PossibleDuplicateShred::Exists(duplicate_shred.clone()))
-            .unwrap();
-        assert!(!blockstore.has_duplicate_shreds_in_slot(duplicate_shred_slot));
-        let keypair = Keypair::new();
-        let contact_info = ContactInfo::new_localhost(&keypair.pubkey(), timestamp());
-        let cluster_info = ClusterInfo::new(
-            contact_info,
-            Arc::new(keypair),
-            SocketAddrSpace::Unspecified,
-        );
-        run_check_duplicate(
-            &cluster_info,
-            &blockstore,
-            &receiver,
-            &duplicate_slot_sender,
-            &bank_forks,
-        )
-        .unwrap();
-
-        // Make sure the correct duplicate proof was stored
-        let duplicate_proof = blockstore.get_duplicate_slot(duplicate_shred_slot).unwrap();
-        assert_eq!(duplicate_proof.shred1, *original_shred.payload());
-        assert_eq!(duplicate_proof.shred2, *duplicate_shred.payload());
-
-        // Make sure a duplicate signal was sent
-        assert_eq!(
-            duplicate_slot_receiver.try_recv().unwrap(),
-            duplicate_shred_slot
-        );
-    }
-
-    #[test]
-    fn test_check_duplicate_shred_returns_duplicate_proof() {
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
-        let (shreds, _) = make_many_slot_entries(5, 5, 10);
-        blockstore.insert_shreds(shreds.clone(), false).unwrap();
-        let duplicate_index = 0;
-        let original_shred = shreds[duplicate_index].clone();
+        let (sender, receiver) = bounded(1024);
+        let (shreds, _) = make_many_slot_entries(5, 1, 10);
+        let original_shred = shreds[0].clone();
         let duplicate_shred = {
             let (mut shreds, _) = make_many_slot_entries(5, 1, 10);
-            shreds.swap_remove(duplicate_index)
+            shreds.swap_remove(0)
         };
-        let duplicate_shred_slot = duplicate_shred.slot();
-        assert!(!blockstore.has_duplicate_shreds_in_slot(duplicate_shred_slot));
+        let slot = original_shred.slot();
+        blockstore
+            .insert_shreds(vec![original_shred.clone()], false)
+            .unwrap();
 
-        let (returned_shred, conflicting_payload) = check_duplicate_shred(
-            &blockstore,
-            PossibleDuplicateShred::Exists(duplicate_shred.clone()),
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let dummy_retransmit_sender = new_dummy_retransmit_sender();
+        let is_trusted = false;
+        blockstore
+            .insert_shreds_handle_duplicate(
+                [(duplicate_shred, /*is_repaired:*/ false)],
+                is_trusted,
+                &mut ShredRecoveryContext::new(
+                    dummy_retransmit_sender,
+                    bank_forks.read().unwrap().root_bank(),
+                    0, // shred_version
+                ),
+                &|shred| sender.send(shred).unwrap(),
+                &mut BlockstoreInsertionMetrics::default(),
+            )
+            .unwrap();
+        assert!(blockstore.has_duplicate_shreds_in_slot(slot));
+        assert!(
+            blockstore.is_dead(slot),
+            "duplicate slot that is not full must be marked dead at insert time"
+        );
 
-        assert_eq!(returned_shred.payload(), duplicate_shred.payload());
-        assert_eq!(conflicting_payload, *original_shred.payload());
-        let duplicate_proof = blockstore.get_duplicate_slot(duplicate_shred_slot).unwrap();
-        assert_eq!(duplicate_proof.shred1, *original_shred.payload());
-        assert_eq!(duplicate_proof.shred2, *duplicate_shred.payload());
+        run_check_duplicate(&blockstore, &receiver).unwrap();
+        assert!(
+            blockstore.is_dead(slot),
+            "duplicate slot that is not full must be marked dead"
+        );
     }
 
     #[test]
@@ -639,26 +474,16 @@ mod test {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
         let (duplicate_shred_sender, duplicate_shred_receiver) = bounded(1024);
-        let (duplicate_slot_sender, duplicate_slot_receiver) = bounded(1024);
         let exit = Arc::new(AtomicBool::new(false));
-        let keypair = Keypair::new();
-        let contact_info = ContactInfo::new_localhost(&keypair.pubkey(), timestamp());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            contact_info,
-            Arc::new(keypair),
-            SocketAddrSpace::Unspecified,
-        ));
-        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let genesis_config =
+            create_genesis_config_with_leader(10_000, &Pubkey::new_unique(), 1_000).genesis_config;
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
 
         // Start duplicate thread receiving and inserting duplicates
         let t_check_duplicate = WindowService::start_check_duplicate_thread(
-            cluster_info,
             exit.clone(),
             blockstore.clone(),
             duplicate_shred_receiver,
-            duplicate_slot_sender,
-            bank_forks.clone(),
         );
 
         let handle_duplicate = |shred| {
@@ -677,14 +502,13 @@ mod test {
             // Simulate storing both duplicate shreds in the same batch
             let shreds = [&original_shred, &duplicate_shred]
                 .into_iter()
-                .map(|shred| (Cow::Borrowed(shred), /*is_repaired:*/ false));
-            let (dummy_retransmit_sender, _) = EvictingSender::new_bounded(0);
+                .map(|shred| (shred.clone(), /*is_repaired:*/ false));
+            let dummy_retransmit_sender = new_dummy_retransmit_sender();
             blockstore
                 .insert_shreds_handle_duplicate(
                     shreds,
                     false, // is_trusted
                     &mut ShredRecoveryContext::new(
-                        ReedSolomonCache::default(),
                         dummy_retransmit_sender,
                         bank_forks.read().unwrap().root_bank(),
                         0, // shred_version
@@ -694,16 +518,15 @@ mod test {
                 )
                 .unwrap();
 
-            // Make sure a duplicate signal was sent
-            assert_eq!(
-                duplicate_slot_receiver
-                    .recv_timeout(Duration::from_millis(5_000))
-                    .unwrap(),
-                slot
-            );
-
             // Make sure the correct duplicate proof was stored
-            let duplicate_proof = blockstore.get_duplicate_slot(slot).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let duplicate_proof = loop {
+                if let Some(proof) = blockstore.get_duplicate_slot(slot) {
+                    break proof;
+                }
+                assert!(Instant::now() < deadline, "duplicate proof was not stored");
+                std::thread::yield_now();
+            };
             assert_eq!(duplicate_proof.shred1, *original_shred.payload());
             assert_eq!(duplicate_proof.shred2, *duplicate_shred.payload());
         }

@@ -371,7 +371,7 @@ impl ValidatedBlockFinalizationCert {
     ) -> Result<CertSignature, BlockFinalizationCertError> {
         let cert_type = cert.cert_type;
         let cert = bank
-            .verify_certificate(cert)
+            .verify_certificate(cert, None)
             .map_err(|_| BlockFinalizationCertError::CertificateVerificationFailed(cert_type))?;
         debug_assert_eq!(cert.cert_type, cert_type);
         Ok(CertSignature {
@@ -413,15 +413,12 @@ impl ValidatedBlockFinalizationCert {
 mod tests {
     use {
         super::*,
-        crate::genesis_utils::{
-            ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-        },
+        crate::genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         agave_votor_messages::{vote::Vote, wire::get_vote_payload_to_sign},
         bitvec::prelude::*,
         rand::Rng,
         solana_bls_signatures::SignatureProjective,
         solana_entry::block_component::VotesAggregate,
-        solana_hash::Hash,
         solana_signer_store::encode_base2,
         std::sync::Arc,
     };
@@ -437,11 +434,8 @@ mod tests {
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect();
 
-        let genesis_config_info = create_genesis_config_with_alpenglow_vote_accounts(
-            10_000_000,
-            &validator_keypairs,
-            stakes,
-        );
+        let genesis_config_info =
+            create_genesis_config_with_vote_accounts(10_000_000, &validator_keypairs, stakes);
 
         let bank = Arc::new(Bank::new_for_tests(&genesis_config_info.genesis_config));
         (bank, validator_keypairs)
@@ -505,10 +499,7 @@ mod tests {
         let (bank, validator_keypairs) = create_bank_with_bls_validators(num_validators, stakes);
         let shred_version = rand::rng().random();
 
-        let block = Block {
-            slot: bank.slot(),
-            block_id: Hash::new_unique(),
-        };
+        let block = Block::new_unique(bank.slot());
 
         // Test 1: Fast finalize (requires 80% stake = 4400)
         // Top 6 validators = 1000+900+800+700+600+500 = 4500 (>= 80%)
@@ -599,10 +590,7 @@ mod tests {
         let (bank, validator_keypairs) = create_bank_with_bls_validators(stakes.len(), stakes);
         let shred_version = rand::rng().random();
 
-        let block = Block {
-            slot: bank.slot(),
-            block_id: Hash::new_unique(),
-        };
+        let block = Block::new_unique(bank.slot());
 
         let notarize_vote = Vote::new_notarization_vote(block);
         let notarize_signing_ranks = vec![0, 1, 3];
@@ -665,10 +653,7 @@ mod tests {
         let (bank, validator_keypairs) = create_bank_with_bls_validators(num_validators, stakes);
         let shred_version = rand::rng().random();
 
-        let block = Block {
-            slot: bank.slot(),
-            block_id: Hash::new_unique(),
-        };
+        let block = Block::new_unique(bank.slot());
 
         // Fast finalize with insufficient stake (requires 80% = 4400)
         // Top 5 validators = 1000+900+800+700+600 = 4000 (< 80%)

@@ -22,30 +22,24 @@ name = "solana_bloom"
 [features]
 agave-unstable-api = []
 dev-context-only-utils = []
-frozen-abi = [
+stable-abi = [
     "dep:solana-frozen-abi",
     "dep:solana-frozen-abi-macro",
-    "solana-hash/frozen-abi",
+    "solana-hash/stable-abi",
 ]
 
 [dependencies]
-bv = { workspace = true, features = ["serde"] }
+bv = { workspace = true }
 fnv = { workspace = true }
 rand = { workspace = true }
-serde = { workspace = true, features = ["rc"] }
-solana-frozen-abi = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
-solana-frozen-abi-macro = { workspace = true, optional = true, features = [
-    "frozen-abi",
-] }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-sanitize = { workspace = true }
 solana-time-utils = { workspace = true }
 wincode = { workspace = true, features = ["bv"] }
 
 [dev-dependencies]
 bencher = { workspace = true }
-bincode = { workspace = true }
 rayon = { workspace = true }
 solana-bloom = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-hash = { workspace = true, features = ["atomic", "wincode"] }

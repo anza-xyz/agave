@@ -17,18 +17,19 @@ CHANNEL="$(jq -r '.CHANNEL' <<<"$channel_info")"
 export RUST_BACKTRACE=1
 export RUSTFLAGS="-D warnings -A incomplete_features"
 
-# sort
-if [[ -n $CI ]]; then
-  # exclude from printing "Checking xxx ..."
-  _ scripts/cargo-for-all-lock-files.sh -- sort --workspace --check > /dev/null
-else
-  _ scripts/cargo-for-all-lock-files.sh -- sort --workspace --check
-fi
+# format and sort TOML files
+_ tombi format --check --diff --offline
+
+# lint the changelog
+_ rumdl check CHANGELOG.md
 
 # check dev-context-only-utils isn't used in normal dependencies
 _ scripts/check-dev-context-only-utils.sh tree
 
-# fmt
+# workspace-member dev-deps must be path-only so `cargo package` strips them
+_ cargo xtask dev-deps check
+
+# fmt; nightly for the unstable import and string options in rustfmt.toml
 _ scripts/cargo-for-all-lock-files.sh -- "+${rust_nightly}" fmt --all -- --check
 
 # run cargo check for all rust files in this monorepo for faster turnaround in
@@ -36,8 +37,8 @@ _ scripts/cargo-for-all-lock-files.sh -- "+${rust_nightly}" fmt --all -- --check
 
 # Only force up-to-date lock files on edge
 if [[ $CI_BASE_BRANCH = "$EDGE_CHANNEL" ]]; then
-  if _ scripts/cargo-for-all-lock-files.sh "+${rust_nightly}" check \
-    --locked --workspace --all-targets --features dummy-for-ci-check,frozen-abi; then
+  if _ scripts/cargo-for-all-lock-files.sh check \
+    --locked --workspace --all-targets --features dummy-for-ci-check,stable-abi; then
     true
   else
     check_status=$?

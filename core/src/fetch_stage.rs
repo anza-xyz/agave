@@ -4,15 +4,11 @@ use {
     crate::result::{Error, Result},
     crossbeam_channel::{RecvTimeoutError, TrySendError, unbounded},
     solana_clock::{DEFAULT_TICKS_PER_SLOT, HOLD_TRANSACTIONS_SLOT_OFFSET},
-    solana_packet::PacketFlags,
-    solana_perf::{
-        packet::{PacketBatch, PacketBatchRecycler, PacketRefMut},
-        recycler::Recycler,
-    },
+    solana_perf::packet::{BytesPacket, PacketBatch, PacketFlags},
     solana_poh::poh_recorder::PohRecorder,
     solana_streamer::{
         evicting_sender::EvictingSender,
-        streamer::{self, PacketBatchReceiver, PacketBatchSender, StreamerReceiveStats},
+        streamer::{self, ChannelSend, PacketBatchReceiver, StreamerReceiveStats},
     },
     std::{
         net::UdpSocket,
@@ -99,11 +95,12 @@ impl FetchStage {
         )
     }
 
+    /// The stage only needs [`ChannelSend`] from its packet sinks.
     pub fn new_with_sender(
         tpu_vote_sockets: Vec<UdpSocket>,
         exit: Arc<AtomicBool>,
-        sender: &PacketBatchSender,
-        vote_sender: &EvictingSender<PacketBatch>,
+        sender: &impl ChannelSend<PacketBatch>,
+        vote_sender: &impl ChannelSend<PacketBatch>,
         forward_receiver: PacketBatchReceiver,
         poh_recorder: &Arc<RwLock<PohRecorder>>,
         coalesce: Option<Duration>,
@@ -122,11 +119,11 @@ impl FetchStage {
 
     fn handle_forwarded_packets(
         recvr: &PacketBatchReceiver,
-        sendr: &PacketBatchSender,
+        sendr: &impl ChannelSend<PacketBatch>,
         poh_recorder: &Arc<RwLock<PohRecorder>>,
         stats: &mut ForwardingStats,
     ) -> Result<()> {
-        let mark_forwarded = |mut packet: PacketRefMut| {
+        let mark_forwarded = |packet: &mut BytesPacket| {
             packet.meta_mut().flags |= PacketFlags::FORWARDED;
         };
 
@@ -171,14 +168,12 @@ impl FetchStage {
     fn new_multi_socket(
         tpu_vote_sockets: Vec<Arc<UdpSocket>>,
         exit: Arc<AtomicBool>,
-        sender: &PacketBatchSender,
-        vote_sender: &EvictingSender<PacketBatch>,
+        sender: &impl ChannelSend<PacketBatch>,
+        vote_sender: &impl ChannelSend<PacketBatch>,
         forward_receiver: PacketBatchReceiver,
         poh_recorder: &Arc<RwLock<PohRecorder>>,
         coalesce: Option<Duration>,
     ) -> Self {
-        let recycler: PacketBatchRecycler = Recycler::new();
-
         let tpu_vote_stats = Arc::new(StreamerReceiveStats::new("tpu_vote_receiver"));
         let tpu_vote_threads: Vec<_> = tpu_vote_sockets
             .into_iter()
@@ -189,10 +184,8 @@ impl FetchStage {
                     socket,
                     exit.clone(),
                     vote_sender.clone(),
-                    recycler.clone(),
                     tpu_vote_stats.clone(),
                     coalesce,
-                    true,
                     true, // only staked connections should be voting
                 )
             })

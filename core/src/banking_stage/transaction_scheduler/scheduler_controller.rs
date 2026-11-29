@@ -12,6 +12,7 @@ use {
         banking_stage::{
             TOTAL_BUFFERED_PACKETS,
             consume_worker::ConsumeWorkerMetrics,
+            consumer::Consumer,
             decision_maker::{BufferedPacketsDecision, DecisionMaker},
             transaction_scheduler::{
                 receive_and_buffer::ReceivingStats, transaction_priority_id::TransactionPriorityId,
@@ -24,7 +25,7 @@ use {
     solana_clock::DEFAULT_MS_PER_SLOT,
     solana_cost_model::cost_tracker::SharedBlockCost,
     solana_measure::measure_us,
-    solana_runtime::bank_forks::SharableBanks,
+    solana_runtime::{bank::BankId, bank_forks::SharableBanks},
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     std::{
         num::{NonZeroU64, Saturating},
@@ -44,6 +45,32 @@ const CHECK_CHUNK: usize = 128;
 const SATURATION_BUFFER_PCT: u8 = 99;
 /// Clear the priority floor once the retained buffer drains below this watermark.
 const DESATURATION_BUFFER_PCT: u8 = 95;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BankTransitionStatus {
+    Ready,
+    Transitioned,
+    WaitingForInFlight,
+}
+
+// bank_id is globally unique (monotonically assigned per bank, regardless of
+// slot), so it alone is sufficient to detect a transition: a bank replaced
+// mid-slot (e.g. during a sad leader handover) gets a new bank_id even though
+// the slot is unchanged.
+fn update_scheduling_bank(
+    scheduling_bank_id: &mut Option<BankId>,
+    decision_bank_id: Option<BankId>,
+    has_in_flight_transactions: bool,
+) -> BankTransitionStatus {
+    if *scheduling_bank_id == decision_bank_id {
+        BankTransitionStatus::Ready
+    } else if has_in_flight_transactions {
+        BankTransitionStatus::WaitingForInFlight
+    } else {
+        *scheduling_bank_id = decision_bank_id;
+        BankTransitionStatus::Transitioned
+    }
+}
 
 #[derive(Clone)]
 pub struct SchedulerConfig {
@@ -139,7 +166,7 @@ where
     /// over an interval and during a leader slot.
     timing_metrics: SchedulerTimingMetrics,
     /// Metric report handles for the worker threads.
-    worker_metrics: Vec<Arc<ConsumeWorkerMetrics>>,
+    worker_metrics: Vec<(String, Arc<ConsumeWorkerMetrics>)>,
     /// Detailed scheduling metrics.
     scheduling_details: SchedulingDetails,
     /// Cursor for incremental recheck sweep of the priority queue.
@@ -178,7 +205,11 @@ where
             scheduler,
             count_metrics: SchedulerCountMetrics::default(),
             timing_metrics: SchedulerTimingMetrics::default(),
-            worker_metrics,
+            worker_metrics: worker_metrics
+                .into_iter()
+                .enumerate()
+                .map(|(id, metrics)| (id.to_string(), metrics))
+                .collect(),
             scheduling_details: SchedulingDetails::default(),
             recheck_cursor: None,
             recheck_chunk: Vec::with_capacity(CHECK_CHUNK),
@@ -187,7 +218,8 @@ where
     }
 
     pub fn run(&mut self) -> Result<(), SchedulerError> {
-        let mut most_recent_leader_slot = None;
+        let mut scheduling_bank_id = None;
+        let mut scheduling_blocked_at = None;
         let mut cost_pacer = None;
 
         while !self.exit.load(Ordering::Relaxed) {
@@ -208,14 +240,35 @@ where
                 timing_metrics.decision_time_us += decision_time_us;
             });
             let new_leader_slot = decision.bank().map(|b| b.slot());
+            let new_leader_bank_id = decision.bank().map(|b| b.bank_id());
             self.count_metrics
                 .maybe_report_and_reset_slot(new_leader_slot);
             self.timing_metrics
                 .maybe_report_and_reset_slot(new_leader_slot);
 
-            if most_recent_leader_slot != new_leader_slot {
+            self.receive_completed()?;
+            // bank_id alone (not slot) detects the transition: it's globally unique,
+            // so a bank replaced mid-slot during a sad leader handover still yields
+            // a new bank_id and correctly triggers a transition here.
+            let bank_transition_status = update_scheduling_bank(
+                &mut scheduling_bank_id,
+                new_leader_bank_id,
+                self.scheduler.has_in_flight_transactions(),
+            );
+            let scheduling_enabled =
+                bank_transition_status != BankTransitionStatus::WaitingForInFlight;
+            let scheduling_blocked =
+                !scheduling_enabled && matches!(decision, BufferedPacketsDecision::Consume(_));
+            if scheduling_blocked {
+                scheduling_blocked_at.get_or_insert_with(Instant::now);
+            } else if let Some(blocked_at) = scheduling_blocked_at.take() {
+                self.timing_metrics.update(|timing_metrics| {
+                    timing_metrics.scheduling_slot_transition_blocked_time_us +=
+                        blocked_at.elapsed().as_micros() as u64;
+                });
+            }
+            if bank_transition_status == BankTransitionStatus::Transitioned {
                 self.container.flush_held_transactions();
-                most_recent_leader_slot = new_leader_slot;
                 cost_pacer = decision.bank().map(|b| {
                     let cost_tracker = b.read_cost_tracker().unwrap();
                     let block_limit = cost_tracker.get_block_limit();
@@ -246,22 +299,37 @@ where
                         block_limit,
                         shared_block_cost,
                         detection_time: now,
-                        fill_time,
+                        fill_time: self.config.scheduler_pacing.fill_time(),
                     }
                 });
             }
 
-            self.receive_completed()?;
-            let scheduled = self.process_transactions(&decision, cost_pacer.as_ref(), &now)?;
-            if scheduled == 0 {
+            let mut receiving_stats = self.drain_check_results(&decision);
+            // A slot transition gates only new scheduling. Check-result processing,
+            // ingestion, buffering, and maintenance below continue while old work returns.
+            let _scheduled =
+                if scheduling_enabled || !matches!(decision, BufferedPacketsDecision::Consume(_)) {
+                    self.process_transactions(&decision, cost_pacer.as_ref(), &now)?
+                } else {
+                    0
+                };
+            if decision.bank().is_none() {
                 let (_, clean_time_us) = measure_us!(self.incremental_recheck());
                 self.timing_metrics.update(|timing_metrics| {
                     timing_metrics.clean_time_us += clean_time_us;
                 });
             }
-            let receiving_stats = self.receive_and_buffer_packets(&decision).map_err(|_| {
-                SchedulerError::DisconnectedRecvChannel("receive and buffer disconnected")
-            })?;
+            receiving_stats.accumulate(self.receive_and_buffer_packets(&decision).map_err(
+                |err| match err {
+                    DisconnectedError::Receiver => {
+                        SchedulerError::DisconnectedRecvChannel("receive and buffer disconnected")
+                    }
+                    DisconnectedError::CheckWorker => {
+                        SchedulerError::DisconnectedSendChannel("check worker disconnected")
+                    }
+                },
+            )?);
+            self.update_receiving_metrics(&receiving_stats);
             // Report metrics only if there is data.
             // Reset intervals when appropriate, regardless of report.
             let should_report = self.count_metrics.interval_has_data();
@@ -276,7 +344,7 @@ where
                 .maybe_report_and_reset_interval(should_report);
             self.worker_metrics
                 .iter()
-                .for_each(|metrics| metrics.maybe_report_and_reset());
+                .for_each(|(id, metrics)| metrics.maybe_report_and_reset(id));
             self.scheduling_details.maybe_report();
         }
 
@@ -291,14 +359,15 @@ where
         now: &Instant,
     ) -> Result<usize, SchedulerError> {
         let scheduled = match decision {
-            BufferedPacketsDecision::Consume(_bank) => {
+            BufferedPacketsDecision::Consume(bank) => {
                 let scheduling_budget = cost_pacer
                     .expect("cost pacer must be set for Consume")
                     .scheduling_budget(now);
-                let (scheduling_summary, schedule_time_us) = measure_us!(
-                    self.scheduler
-                        .schedule(&mut self.container, scheduling_budget,)?
-                );
+                let (scheduling_summary, schedule_time_us) = measure_us!(self.scheduler.schedule(
+                    &mut self.container,
+                    bank.slot(),
+                    scheduling_budget,
+                )?);
 
                 self.count_metrics.update(|count_metrics| {
                     count_metrics.num_scheduled += scheduling_summary.num_scheduled;
@@ -410,11 +479,11 @@ where
         };
         let lock_results = [const { Ok(()) }; CHECK_CHUNK];
         let mut error_counters = TransactionErrorMetrics::default();
-        let results = bank.check_transactions::<R::Transaction>(
+        let results = Consumer::check_transactions_for_scheduling::<R::Transaction>(
+            &bank,
             &txs,
             &lock_results[..txs.len()],
             bank.max_processing_age(),
-            true,
             &mut error_counters,
         );
 
@@ -452,10 +521,16 @@ where
         &mut self,
         decision: &BufferedPacketsDecision,
     ) -> Result<ReceivingStats, DisconnectedError> {
-        let receiving_stats = self
-            .receive_and_buffer
-            .receive_and_buffer_packets(&mut self.container, decision)?;
+        self.receive_and_buffer
+            .receive_and_buffer_packets(&mut self.container, decision)
+    }
 
+    fn drain_check_results(&mut self, decision: &BufferedPacketsDecision) -> ReceivingStats {
+        self.receive_and_buffer
+            .drain_check_results(&mut self.container, decision)
+    }
+
+    fn update_receiving_metrics(&mut self, receiving_stats: &ReceivingStats) {
         self.count_metrics.update(|count_metrics| {
             let ReceivingStats {
                 num_received,
@@ -467,6 +542,7 @@ where
                 num_dropped_on_already_processed,
                 num_dropped_on_fee_payer,
                 num_dropped_on_filter_key,
+                num_dropped_on_check_work_queue_full,
                 num_dropped_on_capacity,
                 num_dropped_on_nonce_dedup,
                 num_buffered,
@@ -486,6 +562,8 @@ where
                 *num_dropped_on_already_processed;
             count_metrics.num_dropped_on_receive_fee_payer += *num_dropped_on_fee_payer;
             count_metrics.num_dropped_on_filter_key += *num_dropped_on_filter_key;
+            count_metrics.num_dropped_on_check_work_queue_full +=
+                *num_dropped_on_check_work_queue_full;
             count_metrics.num_dropped_on_capacity += *num_dropped_on_capacity;
             count_metrics.num_dropped_on_nonce_dedup += *num_dropped_on_nonce_dedup;
             count_metrics.num_buffered += *num_buffered;
@@ -496,8 +574,6 @@ where
             timing_metrics.receive_time_us += receiving_stats.receive_time_us;
             timing_metrics.buffer_time_us += receiving_stats.buffer_time_us;
         });
-
-        Ok(receiving_stats)
     }
 }
 
@@ -537,14 +613,18 @@ mod tests {
             consumer::{RetryableIndex, TARGET_NUM_TRANSACTIONS_PER_BATCH},
             scheduler_messages::{ConsumeWork, FinishedConsumeWork, TransactionBatchId},
             tests::create_slow_genesis_config,
-            transaction_scheduler::greedy_scheduler::{GreedyScheduler, GreedySchedulerConfig},
+            transaction_scheduler::{
+                check_worker::spawn_check_workers,
+                greedy_scheduler::{GreedyScheduler, GreedySchedulerConfig},
+            },
         },
         agave_banking_stage_ingress_types::{
             BankingPacketBatch, BankingPacketReceiver, to_banking_packet_batch,
         },
+        agave_votor::slot_clock::SharedAlpenglowSlotClock,
         crossbeam_channel::{Receiver, Sender, bounded},
         itertools::Itertools,
-        solana_account::AccountSharedData,
+        solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_fee_calculator::FeeRateGovernor,
         solana_hash::Hash,
@@ -554,14 +634,55 @@ mod tests {
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_poh::poh_recorder::{LeaderState, SharedLeaderState},
         solana_pubkey::Pubkey,
-        solana_runtime::{bank::Bank, bank_forks::BankForks},
+        solana_runtime::{
+            bank::{Bank, BankIdGenerator},
+            bank_forks::BankForks,
+        },
         solana_runtime_transaction::transaction_meta::TransactionMeta,
         solana_sdk_ids::system_program,
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::Transaction,
-        std::sync::{Arc, RwLock},
+        std::{
+            num::NonZeroUsize,
+            sync::{Arc, RwLock},
+        },
     };
+
+    #[test]
+    fn test_scheduling_bank_waits_for_in_flight_and_adopts_latest_bank() {
+        // bank_id is globally unique regardless of slot, so tracking it alone
+        // also correctly handles a sad leader handover: a new bank for the same
+        // slot still carries a new bank_id and is treated as a transition below.
+        let bank_id_generator = BankIdGenerator::default();
+        let in_flight_bank_id = bank_id_generator.next();
+        let newer_bank_id = bank_id_generator.next();
+        let latest_bank_id = bank_id_generator.next();
+        let mut scheduling_bank_id = Some(in_flight_bank_id);
+
+        assert_eq!(
+            update_scheduling_bank(&mut scheduling_bank_id, Some(newer_bank_id), true),
+            BankTransitionStatus::WaitingForInFlight
+        );
+        assert_eq!(scheduling_bank_id, Some(in_flight_bank_id));
+
+        // Ingestion may observe a newer bank while old work is still in flight.
+        assert_eq!(
+            update_scheduling_bank(&mut scheduling_bank_id, Some(latest_bank_id), true),
+            BankTransitionStatus::WaitingForInFlight
+        );
+        assert_eq!(scheduling_bank_id, Some(in_flight_bank_id));
+
+        assert_eq!(
+            update_scheduling_bank(&mut scheduling_bank_id, Some(latest_bank_id), false),
+            BankTransitionStatus::Transitioned
+        );
+        assert_eq!(scheduling_bank_id, Some(latest_bank_id));
+        assert_eq!(
+            update_scheduling_bank(&mut scheduling_bank_id, Some(latest_bank_id), true),
+            BankTransitionStatus::Ready
+        );
+    }
 
     fn create_channels<T>(num: usize) -> (Vec<Sender<T>>, Vec<Receiver<T>>) {
         (0..num).map(|_| bounded(1024)).unzip()
@@ -584,11 +705,17 @@ mod tests {
         receiver: BankingPacketReceiver,
         bank_forks: Arc<RwLock<BankForks>>,
     ) -> TransactionViewReceiveAndBuffer {
-        TransactionViewReceiveAndBuffer {
-            receiver,
-            sharable_banks: bank_forks.read().unwrap().sharable_banks(),
-            filter_keys: Arc::default(),
-        }
+        let (check_work_sender, check_work_receiver) = bounded(10_000);
+        let (check_result_sender, check_result_receiver) = bounded(10_000);
+        let _check_worker_handles = spawn_check_workers(
+            NonZeroUsize::new(1).unwrap(),
+            check_work_receiver,
+            check_result_sender,
+            bank_forks.read().unwrap().sharable_banks(),
+            SharedLeaderState::new(0, None, None),
+            Arc::default(),
+        );
+        TransactionViewReceiveAndBuffer::new(receiver, check_work_sender, check_result_receiver)
     }
 
     #[allow(clippy::type_complexity)]
@@ -609,7 +736,11 @@ mod tests {
 
         let shared_leader_state = SharedLeaderState::new(0, None, None);
 
-        let decision_maker = DecisionMaker::new(shared_leader_state.clone());
+        let decision_maker = DecisionMaker::new(
+            shared_leader_state.clone(),
+            bank_forks.read().unwrap().migration_status(),
+            SharedAlpenglowSlotClock::default(),
+        );
 
         let (banking_packet_sender, banking_packet_receiver) = bounded(1024);
         let receive_and_buffer =
@@ -717,9 +848,7 @@ mod tests {
         banking_packet_sender
             .send(to_banking_packet_batch(&[transaction]))
             .unwrap();
-        scheduler_controller
-            .receive_and_buffer_packets(&BufferedPacketsDecision::Hold)
-            .unwrap();
+        test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
 
         assert!(
             scheduler_controller
@@ -754,9 +883,7 @@ mod tests {
         banking_packet_sender
             .send(to_banking_packet_batch(std::slice::from_ref(&transaction)))
             .unwrap();
-        scheduler_controller
-            .receive_and_buffer_packets(&BufferedPacketsDecision::Hold)
-            .unwrap();
+        test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
 
         assert!(
             scheduler_controller
@@ -776,6 +903,52 @@ mod tests {
         );
     }
 
+    fn test_receive_all<R: ReceiveAndBuffer>(
+        scheduler_controller: &mut SchedulerController<R, impl Scheduler<R::Transaction>>,
+        decision: &BufferedPacketsDecision,
+    ) {
+        fn count_check_results(stats: &ReceivingStats) -> usize {
+            stats.num_dropped_without_parsing
+                + stats.num_dropped_on_parsing_and_sanitization
+                + stats.num_dropped_on_lock_validation
+                + stats.num_dropped_on_compute_budget
+                + stats.num_dropped_on_age
+                + stats.num_dropped_on_already_processed
+                + stats.num_dropped_on_fee_payer
+                + stats.num_dropped_on_filter_key
+                + stats.num_dropped_on_nonce_dedup
+                + stats.num_buffered
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut num_received = 0;
+        let mut num_check_results = 0;
+        loop {
+            let check_result_stats = scheduler_controller.drain_check_results(decision);
+            let stats = scheduler_controller
+                .receive_and_buffer_packets(decision)
+                .unwrap();
+            if num_received == 0
+                && num_check_results == 0
+                && stats.num_received == 0
+                && count_check_results(&check_result_stats) == 0
+            {
+                return;
+            }
+            num_received += stats.num_received;
+            num_check_results += count_check_results(&check_result_stats);
+            if num_received > 0 && num_check_results == num_received {
+                return;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for check-worker results"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     // Helper function to let test receive and then schedule packets.
     // The order of operations here is convenient for testing, but does not
     // match the order of operations in the actual scheduler.
@@ -792,15 +965,7 @@ mod tests {
         assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
         assert!(scheduler_controller.receive_completed().is_ok());
 
-        // Time is not a reliable way for deterministic testing.
-        // Loop here until no more packets are received, this avoids parallel
-        // tests from inconsistently timing out and not receiving
-        // from the channel.
-        while scheduler_controller
-            .receive_and_buffer_packets(&decision)
-            .map(|n| n.num_received > 0)
-            .unwrap_or_default()
-        {}
+        test_receive_all(scheduler_controller, &decision);
         let now = Instant::now();
         let slot_time = decision
             .bank()
@@ -837,6 +1002,7 @@ mod tests {
         finished_consume_work_sender
             .send(FinishedConsumeWork {
                 work: ConsumeWork {
+                    target_slot: 0,
                     batch_id: TransactionBatchId::new(0),
                     ids: vec![],
                     transactions: vec![],
@@ -898,6 +1064,7 @@ mod tests {
 
         test_receive_then_schedule(&mut scheduler_controller);
         let consume_work = consume_work_receivers[0].try_recv().unwrap();
+        assert_eq!(consume_work.target_slot, bank.slot());
         assert_eq!(consume_work.ids.len(), 2);
         assert_eq!(consume_work.transactions.len(), 2);
         let message_hashes = consume_work
@@ -1077,10 +1244,10 @@ mod tests {
             .send(to_banking_packet_batch(&txs))
             .unwrap();
 
-        // Priority Expectation:
-        // Thread 0: [3, 1]
+        // Transactions 1, 2, and 3 have equal priority and are scheduled FIFO.
+        // Thread 0: [1, 3]
         // Thread 1: [2, 0]
-        let t0_expected = [3, 1]
+        let t0_expected = [1, 3]
             .into_iter()
             .map(|i| txs[i].message().hash())
             .collect_vec();

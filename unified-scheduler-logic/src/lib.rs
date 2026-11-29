@@ -98,14 +98,16 @@
 //! scheduler pool.
 use {
     crate::utils::{ShortCounter, Token, TokenCell},
-    assert_matches::assert_matches,
     solana_clock::{Epoch, Slot},
     solana_hash::Hash,
     solana_pubkey::Pubkey,
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-    solana_transaction::sanitized::SanitizedTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::ReplayTransaction, transaction_meta::TransactionMeta,
+    },
+    solana_svm_transaction::svm_message::SVMMessage,
     static_assertions::const_assert_eq,
     std::{
+        assert_matches,
         cmp::Ordering,
         collections::{BTreeMap, HashSet, VecDeque},
         mem,
@@ -443,7 +445,7 @@ mod utils {
 type LockResult = Result<(), ()>;
 const_assert_eq!(mem::size_of::<LockResult>(), 1);
 
-/// Something to be scheduled; usually a wrapper of [`SanitizedTransaction`].
+/// Something to be scheduled.
 pub type Task = Arc<TaskInner>;
 const_assert_eq!(mem::size_of::<Task>(), 8);
 
@@ -463,7 +465,7 @@ const_assert_eq!(mem::size_of::<BlockedUsageCountToken>(), 0);
 /// Internal scheduling data about a particular task.
 #[derive(Debug)]
 pub struct TaskInner {
-    transaction: RuntimeTransaction<SanitizedTransaction>,
+    transaction: ReplayTransaction,
     /// For block verification, the index of a transaction in ledger entries. Carrying this along
     /// with the transaction is needed to properly record the execution result of it.
     /// For block production, the priority of a transaction for reordering with
@@ -505,7 +507,7 @@ impl TaskInner {
         self.alt_invalidation_slot
     }
 
-    pub fn transaction(&self) -> &RuntimeTransaction<SanitizedTransaction> {
+    pub fn transaction(&self) -> &ReplayTransaction {
         &self.transaction
     }
 
@@ -563,7 +565,7 @@ impl TaskInner {
             })
     }
 
-    pub fn into_transaction(self: Task) -> RuntimeTransaction<SanitizedTransaction> {
+    pub fn into_transaction(self: Task) -> ReplayTransaction {
         Task::into_inner(self).unwrap().transaction
     }
 }
@@ -1030,6 +1032,11 @@ impl UsageQueue {
     pub fn new(capability: &Capability) -> Self {
         Self(Arc::new(TokenCell::new(UsageQueueInner::new(capability))))
     }
+
+    /// Returns whether another owner currently holds this queue.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
 }
 
 type TaskHash = Hash;
@@ -1275,7 +1282,7 @@ impl SchedulingStateMachine {
         }
     }
 
-    /// Creates a new task with [`RuntimeTransaction<SanitizedTransaction>`] with all of
+    /// Creates a new task with [`ReplayTransaction`] with all of
     /// its corresponding [`UsageQueue`]s preloaded.
     ///
     /// Closure (`usage_queue_loader`) is used to delegate the (possibly multi-threaded)
@@ -1289,7 +1296,7 @@ impl SchedulingStateMachine {
     /// after created, if `has_no_active_task()` is `true`. Also note that this is desired for
     /// separation of concern.
     pub fn create_task(
-        transaction: RuntimeTransaction<SanitizedTransaction>,
+        transaction: ReplayTransaction,
         task_id: OrderedTaskId,
         usage_queue_loader: &mut impl FnMut(Pubkey) -> UsageQueue,
     ) -> Task {
@@ -1304,7 +1311,7 @@ impl SchedulingStateMachine {
     }
 
     pub fn create_block_production_task(
-        transaction: RuntimeTransaction<SanitizedTransaction>,
+        transaction: ReplayTransaction,
         task_id: OrderedTaskId,
         consumed_block_size: BlockSize,
         sanitized_epoch: Epoch,
@@ -1322,7 +1329,7 @@ impl SchedulingStateMachine {
     }
 
     fn do_create_task(
-        transaction: RuntimeTransaction<SanitizedTransaction>,
+        transaction: ReplayTransaction,
         task_id: OrderedTaskId,
         consumed_block_size: BlockSize,
         sanitized_epoch: Epoch,
@@ -1358,15 +1365,14 @@ impl SchedulingStateMachine {
         // `Bank::prepare_unlocked_batch_from_single_tx()` as well.
         // This redundancy is known. It was just left as-is out of abundance
         // of caution.
-        let lock_contexts = transaction
-            .message()
+        let mut lock_contexts: Vec<_> = transaction
             .account_keys()
             .iter()
             .enumerate()
             .map(|(task_id, address)| {
                 LockContext::new(
                     usage_queue_loader(*address),
-                    if transaction.message().is_writable(task_id) {
+                    if transaction.is_writable(task_id) {
                         RequestedUsage::Writable
                     } else {
                         RequestedUsage::Readonly
@@ -1374,6 +1380,9 @@ impl SchedulingStateMachine {
                 )
             })
             .collect();
+        lock_contexts.extend(transaction.implicit_read_locks().iter().map(|address| {
+            LockContext::new(usage_queue_loader(*address), RequestedUsage::Readonly)
+        }));
 
         Task::new(TaskInner {
             transaction,
@@ -1508,10 +1517,19 @@ impl SchedulingStateMachine {
 mod tests {
     use {
         super::*,
+        agave_transaction_view::transaction_view::SanitizedTransactionView,
+        bytes::Bytes,
         solana_instruction::{AccountMeta, Instruction},
-        solana_message::Message,
+        solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0},
         solana_pubkey::Pubkey,
-        solana_transaction::{Transaction, sanitized::SanitizedTransaction},
+        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_signature::Signature,
+        solana_svm_transaction::{
+            svm_message::SVMStaticMessage, svm_transaction::SVMStaticTransaction,
+        },
+        solana_transaction::{
+            Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
+        },
         std::{
             cell::RefCell,
             collections::HashMap,
@@ -1521,22 +1539,24 @@ mod tests {
         test_case::test_matrix,
     };
 
-    fn simplest_transaction() -> RuntimeTransaction<SanitizedTransaction> {
-        let message = Message::new(&[], Some(&Pubkey::new_unique()));
-        let unsigned = Transaction::new_unsigned(message);
-        RuntimeTransaction::from_transaction_for_tests(unsigned)
+    fn simplest_transaction() -> ReplayTransaction {
+        simplest_transaction_with_payer(&Pubkey::new_unique())
     }
 
-    fn transaction_with_readonly_address(
-        address: Pubkey,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
+    fn simplest_transaction_with_payer(payer: &Pubkey) -> ReplayTransaction {
+        let message = Message::new(&[], Some(payer));
+        let unsigned = Transaction::new_unsigned(message);
+        ReplayTransaction::from(unsigned)
+    }
+
+    fn transaction_with_readonly_address(address: Pubkey) -> ReplayTransaction {
         transaction_with_readonly_address_with_payer(address, &Pubkey::new_unique())
     }
 
     fn transaction_with_readonly_address_with_payer(
         address: Pubkey,
         payer: &Pubkey,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
+    ) -> ReplayTransaction {
         let instruction = Instruction {
             program_id: Pubkey::default(),
             accounts: vec![AccountMeta::new_readonly(address, false)],
@@ -1544,19 +1564,17 @@ mod tests {
         };
         let message = Message::new(&[instruction], Some(payer));
         let unsigned = Transaction::new_unsigned(message);
-        RuntimeTransaction::from_transaction_for_tests(unsigned)
+        ReplayTransaction::from(unsigned)
     }
 
-    fn transaction_with_writable_address(
-        address: Pubkey,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
+    fn transaction_with_writable_address(address: Pubkey) -> ReplayTransaction {
         transaction_with_writable_address_with_payer(address, &Pubkey::new_unique())
     }
 
     fn transaction_with_writable_address_with_payer(
         address: Pubkey,
         payer: &Pubkey,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
+    ) -> ReplayTransaction {
         let instruction = Instruction {
             program_id: Pubkey::default(),
             accounts: vec![AccountMeta::new(address, false)],
@@ -1564,7 +1582,170 @@ mod tests {
         };
         let message = Message::new(&[instruction], Some(payer));
         let unsigned = Transaction::new_unsigned(message);
-        RuntimeTransaction::from_transaction_for_tests(unsigned)
+        ReplayTransaction::from(unsigned)
+    }
+
+    #[derive(Clone, Copy)]
+    enum LoadedAddressAccess {
+        Writable,
+        Readable,
+    }
+
+    /// Builds a v0 transaction whose only reference to `loaded_address` is through an address
+    /// lookup table, i.e. `loaded_address` never appears in `static_account_keys()`.
+    /// `RuntimeTransaction::from_transaction_view_for_tests` can't express this since it always
+    /// resolves with `loaded_addresses: None`, so this goes through the same
+    /// sanitize/statically-load/resolve pipeline by hand, providing the loaded address explicitly.
+    fn transaction_with_loaded_address_with_payer(
+        loaded_address: Pubkey,
+        payer: &Pubkey,
+        access: LoadedAddressAccess,
+    ) -> ReplayTransaction {
+        let instruction = Instruction {
+            program_id: Pubkey::default(),
+            accounts: vec![match access {
+                LoadedAddressAccess::Writable => AccountMeta::new(loaded_address, false),
+                LoadedAddressAccess::Readable => AccountMeta::new_readonly(loaded_address, false),
+            }],
+            data: vec![],
+        };
+        let message = v0::Message::try_compile(
+            payer,
+            &[instruction],
+            &[AddressLookupTableAccount {
+                key: Pubkey::new_unique(),
+                addresses: vec![loaded_address],
+            }],
+            Hash::default(),
+        )
+        .unwrap();
+        let versioned_transaction = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V0(message),
+        };
+        let data: Bytes = Bytes::from(wincode::serialize(&versioned_transaction).unwrap());
+        let sanitized_view = SanitizedTransactionView::try_new_sanitized(data).unwrap();
+        let static_runtime_tx = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+            sanitized_view,
+            MessageHash::Compute,
+        )
+        .unwrap();
+        let loaded_addresses = match access {
+            LoadedAddressAccess::Writable => v0::LoadedAddresses {
+                writable: vec![loaded_address],
+                readonly: vec![],
+            },
+            LoadedAddressAccess::Readable => v0::LoadedAddresses {
+                writable: vec![],
+                readonly: vec![loaded_address],
+            },
+        };
+        let mut tx =
+            ReplayTransaction::try_new(static_runtime_tx, Some(loaded_addresses), &HashSet::new())
+                .unwrap();
+        tx.load_implicit_read_locks();
+        tx
+    }
+
+    #[test_matrix([None, Some(false), Some(true)])]
+    fn test_implicit_read_locks_and_explicit_overlaps(explicit_writable_programdata: Option<bool>) {
+        let capability = Capability::FifoQueueing;
+        let program = Pubkey::new_unique();
+        let programdata = solana_loader_v3_interface::get_program_data_address(&program);
+        let payer = Pubkey::new_unique();
+        let keys = match explicit_writable_programdata {
+            None => vec![payer, program],
+            Some(_) => vec![payer, programdata, program],
+        };
+        let transaction = ReplayTransaction::from(Transaction::new_unsigned(Message {
+            header: solana_message::MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_unsigned_accounts: if explicit_writable_programdata == Some(false) {
+                    2
+                } else {
+                    1
+                },
+                ..solana_message::MessageHeader::default()
+            },
+            account_keys: keys,
+            ..Message::default()
+        }));
+        let loader = &mut create_address_loader(None, &capability);
+        let first = SchedulingStateMachine::create_task(transaction, 1, loader);
+        let reader = SchedulingStateMachine::create_task(
+            transaction_with_readonly_address(program),
+            2,
+            loader,
+        );
+        let writer = SchedulingStateMachine::create_task(
+            transaction_with_writable_address(programdata),
+            3,
+            loader,
+        );
+        let mut state = unsafe {
+            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
+        };
+
+        // A duplicate request must neither block on itself nor panic in priority mode.
+        assert!(state.schedule_task(first.clone()).is_some());
+        let reader_blocked = explicit_writable_programdata == Some(true);
+        assert_eq!(
+            state.schedule_task(reader.clone()).is_none(),
+            reader_blocked
+        );
+        assert!(state.schedule_task(writer.clone()).is_none());
+        state.deschedule_task(&first);
+        if reader_blocked {
+            assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 2);
+        }
+        // The remaining reader still protects ProgramData after the first task completes.
+        assert!(state.schedule_next_unblocked_task().is_none());
+        state.deschedule_task(&reader);
+        assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 3);
+        state.deschedule_task(&writer);
+        assert!(state.has_no_active_task());
+
+        // All acquisitions were released; no leaked read or write lock remains.
+        let next = SchedulingStateMachine::create_task(
+            transaction_with_writable_address(programdata),
+            4,
+            loader,
+        );
+        assert!(state.schedule_task(next.clone()).is_some());
+        state.deschedule_task(&next);
+        assert!(state.has_no_active_task());
+    }
+
+    #[test]
+    fn test_programdata_writer_waits_for_implicit_reader() {
+        let capability = Capability::FifoQueueing;
+        let program = Pubkey::new_unique();
+        let programdata = solana_loader_v3_interface::get_program_data_address(&program);
+        let transaction = transaction_with_readonly_address(program);
+        assert!(
+            !transaction
+                .account_keys()
+                .iter()
+                .any(|key| *key == programdata)
+        );
+        let loader = &mut create_address_loader(None, &capability);
+        let reader = SchedulingStateMachine::create_task(transaction, 1, loader);
+        let writer = SchedulingStateMachine::create_task(
+            transaction_with_writable_address(programdata),
+            2,
+            loader,
+        );
+        let mut state = unsafe {
+            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
+        };
+        // Distinct payers and no explicit ProgramData in the reader: the implicit lock
+        // is the only reason these transactions cannot run concurrently.
+        assert!(state.schedule_task(reader.clone()).is_some());
+        assert!(state.schedule_task(writer.clone()).is_none());
+        state.deschedule_task(&reader);
+        assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 2);
+        state.deschedule_task(&writer);
+        assert!(state.has_no_active_task());
     }
 
     fn create_address_loader(
@@ -1583,7 +1764,7 @@ mod tests {
 
     #[test]
     fn test_scheduling_state_machine_creation() {
-        let state_machine = unsafe {
+        let state_machine: SchedulingStateMachine = unsafe {
             SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
         };
         assert_eq!(state_machine.active_task_count(), 0);
@@ -1593,7 +1774,7 @@ mod tests {
 
     #[test]
     fn test_scheduling_state_machine_good_reinitialization() {
-        let mut state_machine = unsafe {
+        let mut state_machine: SchedulingStateMachine = unsafe {
             SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
         };
         state_machine.total_task_count.increment_self();
@@ -1702,6 +1883,150 @@ mod tests {
             Some(103)
         );
         state_machine.deschedule_task(&task3);
+        assert!(state_machine.has_no_active_task());
+    }
+
+    /// `do_create_task` must lock accounts resolved through an address lookup table, not just
+    /// `static_account_keys()`. task1 and task2 share `loaded_address` as their only common
+    /// writable account, resolved purely via each transaction's lookup table, so they must
+    /// conflict.
+    #[test_matrix([Capability::FifoQueueing, Capability::PriorityQueueing])]
+    fn test_conflicting_tasks_sharing_only_a_loaded_address(capability: Capability) {
+        let loaded_address = Pubkey::new_unique();
+        let address_loader = &mut create_address_loader(None, &capability);
+        let task1 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Writable,
+            ),
+            101,
+            address_loader,
+        );
+        let task2 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Writable,
+            ),
+            102,
+            address_loader,
+        );
+
+        let mut state_machine = unsafe {
+            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
+        };
+        assert_matches!(
+            state_machine
+                .schedule_task(task1.clone())
+                .map(|t| t.task_id()),
+            Some(101)
+        );
+        assert_matches!(state_machine.schedule_task(task2.clone()), None);
+
+        state_machine.deschedule_task(&task1);
+        assert_matches!(
+            state_machine
+                .schedule_next_unblocked_task()
+                .map(|t| t.task_id()),
+            Some(102)
+        );
+        state_machine.deschedule_task(&task2);
+        assert!(state_machine.has_no_active_task());
+    }
+
+    /// task1 and task2 share `loaded_address` as a *readonly* lookup-table entry only, so they
+    /// must not conflict.
+    #[test_matrix([Capability::FifoQueueing, Capability::PriorityQueueing])]
+    fn test_readonly_tasks_sharing_only_a_loaded_address_do_not_conflict(capability: Capability) {
+        let loaded_address = Pubkey::new_unique();
+        let address_loader = &mut create_address_loader(None, &capability);
+        let task1 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Readable,
+            ),
+            101,
+            address_loader,
+        );
+        let task2 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Readable,
+            ),
+            102,
+            address_loader,
+        );
+
+        let mut state_machine = unsafe {
+            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
+        };
+        assert_matches!(
+            state_machine
+                .schedule_task(task1.clone())
+                .map(|t| t.task_id()),
+            Some(101)
+        );
+        assert_matches!(
+            state_machine
+                .schedule_task(task2.clone())
+                .map(|t| t.task_id()),
+            Some(102)
+        );
+
+        state_machine.deschedule_task(&task1);
+        state_machine.deschedule_task(&task2);
+        assert!(state_machine.has_no_active_task());
+    }
+
+    /// task1 writes `loaded_address` via a lookup table; task2 only reads it via the same
+    /// lookup table. They must still conflict.
+    #[test_matrix([Capability::FifoQueueing, Capability::PriorityQueueing])]
+    fn test_writable_task_blocks_readonly_task_sharing_only_a_loaded_address(
+        capability: Capability,
+    ) {
+        let loaded_address = Pubkey::new_unique();
+        let address_loader = &mut create_address_loader(None, &capability);
+        let task1 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Writable,
+            ),
+            101,
+            address_loader,
+        );
+        let task2 = SchedulingStateMachine::create_task(
+            transaction_with_loaded_address_with_payer(
+                loaded_address,
+                &Pubkey::new_unique(),
+                LoadedAddressAccess::Readable,
+            ),
+            102,
+            address_loader,
+        );
+
+        let mut state_machine = unsafe {
+            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
+        };
+        assert_matches!(
+            state_machine
+                .schedule_task(task1.clone())
+                .map(|t| t.task_id()),
+            Some(101)
+        );
+        assert_matches!(state_machine.schedule_task(task2.clone()), None);
+
+        state_machine.deschedule_task(&task1);
+        assert_matches!(
+            state_machine
+                .schedule_next_unblocked_task()
+                .map(|t| t.task_id()),
+            Some(102)
+        );
+        state_machine.deschedule_task(&task2);
         assert!(state_machine.has_no_active_task());
     }
 
@@ -2008,7 +2333,7 @@ mod tests {
             });
         // task2's fee payer should have been locked already even if task2 is blocked still via the
         // above the schedule_task(task2) call
-        let fee_payer = task2.transaction().message().fee_payer();
+        let fee_payer = task2.transaction().fee_payer();
         let usage_queue = usage_queues.get(fee_payer).unwrap();
         usage_queue
             .0
@@ -2046,7 +2371,8 @@ mod tests {
 
     #[test_matrix([Capability::FifoQueueing, Capability::PriorityQueueing])]
     #[should_panic(
-        expected = "assertion failed: `Readonly` does not match `RequestedUsage::Writable`"
+        expected = "assertion `left matches right` failed\n  left: Readonly\n right: \
+                    RequestedUsage::Writable"
     )]
     fn test_unreachable_unlock_conditions2(capability: Capability) {
         let mut state_machine = unsafe {

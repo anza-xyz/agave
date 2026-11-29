@@ -5,11 +5,12 @@ use {
         block_metadata_notifier_interface::BlockMetadataNotifierArc,
         deshred_transaction_notifier::DeshredTransactionNotifierImpl,
         entry_notifier::EntryNotifierImpl,
-        geyser_plugin_manager::{GeyserPluginManager, GeyserPluginManagerRequest},
+        geyser_plugin_manager::{self, GeyserPluginManagerRequest},
         slot_status_notifier::SlotStatusNotifierImpl,
         slot_status_observer::SlotStatusObserver,
         transaction_notifier::TransactionNotifierImpl,
     },
+    agave_geyser_plugin_host::GeyserPluginHost,
     arc_swap::ArcSwap,
     crossbeam_channel::Receiver,
     log::*,
@@ -41,7 +42,7 @@ pub(crate) const ARC_TRY_UNWRAP_ATTEMPT_SLEEP_DURATION: Duration = Duration::fro
 /// The service managing the Geyser plugin workflow.
 pub struct GeyserPluginService {
     slot_status_observer: Option<SlotStatusObserver>,
-    plugin_manager: Arc<ArcSwap<GeyserPluginManager>>,
+    plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
     accounts_update_notifier: Option<AccountsUpdateNotifier>,
     transaction_notifier: Option<TransactionNotifierArc>,
     deshred_transaction_notifier: Option<DeshredTransactionNotifierArc>,
@@ -88,9 +89,7 @@ impl GeyserPluginService {
         )>,
     ) -> Result<Self, GeyserPluginServiceError> {
         info!("Starting GeyserPluginService from config files: {geyser_plugin_config_files:?}");
-        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginManager {
-            plugins: Vec::new(),
-        })));
+        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::default())));
 
         for geyser_plugin_config_file in geyser_plugin_config_files {
             Self::load_plugin(&plugin_manager, geyser_plugin_config_file)?;
@@ -99,9 +98,6 @@ impl GeyserPluginService {
         let account_data_notifications_enabled =
             plugin_manager.load().account_data_notifications_enabled()
                 || geyser_plugin_always_enabled;
-        let account_data_snapshot_notifications_enabled = plugin_manager
-            .load()
-            .account_data_snapshot_notifications_enabled();
         let transaction_notifications_enabled =
             plugin_manager.load().transaction_notifications_enabled()
                 || geyser_plugin_always_enabled;
@@ -114,13 +110,19 @@ impl GeyserPluginService {
                 || plugin_manager.load().block_footer_notifications_enabled()
                 || geyser_plugin_always_enabled;
 
-        let accounts_update_notifier: Option<AccountsUpdateNotifier> =
-            if account_data_notifications_enabled {
-                let accounts_update_notifier = AccountsUpdateNotifierImpl::new(
-                    plugin_manager.clone(),
-                    account_data_snapshot_notifications_enabled,
-                );
-                Some(Arc::new(accounts_update_notifier))
+        // Keep the notifier for bank creation even when no plugin subscribes to accounts.
+        // With dynamic loading enabled, it must also exist before the first plugin is loaded.
+        let accounts_update_notifier =
+            if plugin_manager.load().plugins().next().is_some() || geyser_plugin_always_enabled {
+                let snapshot_notifications_enabled = account_data_notifications_enabled
+                    && plugin_manager
+                        .load()
+                        .account_data_snapshot_notifications_enabled();
+                Some(Arc::new(AccountsUpdateNotifierImpl::new(
+                    Arc::clone(&plugin_manager),
+                    account_data_notifications_enabled,
+                    snapshot_notifications_enabled,
+                )) as AccountsUpdateNotifier)
             } else {
                 None
             };
@@ -195,10 +197,10 @@ impl GeyserPluginService {
     }
 
     fn load_plugin(
-        plugin_manager: &ArcSwap<GeyserPluginManager>,
+        plugin_manager: &ArcSwap<GeyserPluginHost>,
         geyser_plugin_config_file: &Path,
     ) -> Result<(), GeyserPluginServiceError> {
-        GeyserPluginManager::load_plugin(plugin_manager, geyser_plugin_config_file)
+        geyser_plugin_manager::load_plugin(plugin_manager, geyser_plugin_config_file)
             .map_err(|e| GeyserPluginServiceError::FailedToLoadPlugin(e.into()))?;
         Ok(())
     }
@@ -212,7 +214,7 @@ impl GeyserPluginService {
     /// contact info notifier) outside `GeyserPluginService::new`,
     /// because they require resources (such as `ClusterInfo`) that are
     /// not available at this point.
-    pub fn plugin_manager_handle(&self) -> Arc<ArcSwap<GeyserPluginManager>> {
+    pub fn plugin_manager_handle(&self) -> Arc<ArcSwap<GeyserPluginHost>> {
         self.plugin_manager.clone()
     }
 
@@ -241,9 +243,7 @@ impl GeyserPluginService {
             slot_status_observer.join()?;
         }
 
-        let empty_plugin_manager = GeyserPluginManager {
-            plugins: Vec::new(),
-        };
+        let empty_plugin_manager = GeyserPluginHost::default();
         let mut geyser_plugin_manager_ref =
             self.plugin_manager.swap(Arc::new(empty_plugin_manager));
         loop {
@@ -263,7 +263,7 @@ impl GeyserPluginService {
     }
 
     fn start_manager_rpc_handler(
-        plugin_manager: Arc<ArcSwap<GeyserPluginManager>>,
+        plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
         request_receiver: Receiver<GeyserPluginManagerRequest>,
         exit: Arc<AtomicBool>,
     ) {
@@ -274,7 +274,8 @@ impl GeyserPluginService {
                     if let Ok(request) = request_receiver.recv_timeout(Duration::from_secs(5)) {
                         match request {
                             GeyserPluginManagerRequest::ListPlugins { response_sender } => {
-                                let plugin_list = plugin_manager.load().list_plugins();
+                                let plugin_list =
+                                    geyser_plugin_manager::list_plugins(&plugin_manager.load());
                                 response_sender
                                     .send(plugin_list)
                                     .expect("Admin rpc service will be waiting for response");
@@ -285,7 +286,7 @@ impl GeyserPluginService {
                                 ref config_file,
                                 response_sender,
                             } => {
-                                let reload_result = GeyserPluginManager::reload_plugin(
+                                let reload_result = geyser_plugin_manager::reload_plugin(
                                     &plugin_manager,
                                     name,
                                     config_file,
@@ -299,8 +300,10 @@ impl GeyserPluginService {
                                 ref config_file,
                                 response_sender,
                             } => {
-                                let load_result =
-                                    GeyserPluginManager::load_plugin(&plugin_manager, config_file);
+                                let load_result = geyser_plugin_manager::load_plugin(
+                                    &plugin_manager,
+                                    config_file,
+                                );
                                 response_sender
                                     .send(load_result)
                                     .expect("Admin rpc service will be waiting for response");
@@ -311,7 +314,7 @@ impl GeyserPluginService {
                                 response_sender,
                             } => {
                                 let unload_result =
-                                    GeyserPluginManager::unload_plugin(&plugin_manager, name);
+                                    geyser_plugin_manager::unload_plugin(&plugin_manager, name);
                                 response_sender
                                     .send(unload_result)
                                     .expect("Admin rpc service will be waiting for response");
@@ -332,4 +335,116 @@ impl GeyserPluginService {
 pub enum GeyserPluginServiceError {
     #[error("Failed to load a geyser plugin")]
     FailedToLoadPlugin(#[from] Box<dyn std::error::Error>),
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::geyser_plugin_manager::{TESTPLUGIN_CONFIG, TESTPLUGIN2_CONFIG},
+        crossbeam_channel::{Sender, unbounded},
+        jsonrpc_core::Result as JsonRpcResult,
+        tokio::sync::oneshot,
+    };
+
+    fn request<T>(
+        sender: &Sender<GeyserPluginManagerRequest>,
+        make_request: impl FnOnce(oneshot::Sender<JsonRpcResult<T>>) -> GeyserPluginManagerRequest,
+    ) -> JsonRpcResult<T> {
+        let (response_sender, response) = oneshot::channel();
+        sender.send(make_request(response_sender)).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), response)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+    }
+
+    #[test]
+    fn test_service_dispatches_admin_requests_and_unloads_on_shutdown() {
+        let (slot_sender, slot_receiver) = unbounded();
+        let (sender, receiver) = unbounded();
+        let exit = Arc::new(AtomicBool::new(false));
+        let service = GeyserPluginService::new_with_receiver(
+            slot_receiver,
+            true,
+            &[PathBuf::from(TESTPLUGIN_CONFIG)],
+            Some((receiver, Arc::clone(&exit))),
+        )
+        .unwrap();
+        let manager = service.plugin_manager_handle();
+        assert!(service.get_accounts_update_notifier().is_some());
+        assert!(service.get_transaction_notifier().is_some());
+        assert!(service.get_deshred_transaction_notifier().is_some());
+        assert!(service.get_entry_notifier().is_some());
+        assert!(service.get_block_metadata_notifier().is_some());
+        assert!(service.get_slot_status_notifier().is_some());
+
+        let names = request(&sender, |response_sender| {
+            GeyserPluginManagerRequest::ListPlugins { response_sender }
+        })
+        .unwrap();
+        assert_eq!(names, ["dummy"]);
+        request(&sender, |response_sender| {
+            GeyserPluginManagerRequest::UnloadPlugin {
+                name: "dummy".to_owned(),
+                response_sender,
+            }
+        })
+        .unwrap();
+        assert!(manager.load().plugins().next().is_none());
+        let name = request(&sender, |response_sender| {
+            GeyserPluginManagerRequest::LoadPlugin {
+                config_file: TESTPLUGIN2_CONFIG.to_owned(),
+                response_sender,
+            }
+        })
+        .unwrap();
+        assert_eq!(name, "another_dummy");
+        request(&sender, |response_sender| {
+            GeyserPluginManagerRequest::ReloadPlugin {
+                name,
+                config_file: TESTPLUGIN_CONFIG.to_owned(),
+                response_sender,
+            }
+        })
+        .unwrap();
+        assert_eq!(manager.load().plugins().next().unwrap().name(), "dummy");
+
+        exit.store(true, Ordering::Relaxed);
+        drop(sender);
+        drop(slot_sender);
+        service.join().unwrap();
+        assert!(manager.load().plugins().next().is_none());
+    }
+
+    #[test]
+    fn test_service_without_plugins_keeps_notifier_for_dynamic_loading() {
+        let (sender, receiver) = unbounded();
+        let service = GeyserPluginService::new(receiver, true, &[]).unwrap();
+        let notifier = service.get_accounts_update_notifier().unwrap();
+        assert!(notifier.account_notifications_enabled());
+        assert!(!notifier.snapshot_notifications_enabled());
+        drop(notifier);
+        drop(sender);
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn test_service_without_plugins_disables_notifiers() {
+        let (_sender, receiver) = unbounded();
+        let service = GeyserPluginService::new(receiver, false, &[]).unwrap();
+        assert!(service.get_accounts_update_notifier().is_none());
+        assert!(service.get_transaction_notifier().is_none());
+        assert!(service.get_deshred_transaction_notifier().is_none());
+        assert!(service.get_entry_notifier().is_none());
+        assert!(service.get_block_metadata_notifier().is_none());
+        assert!(service.get_slot_status_notifier().is_none());
+        service.join().unwrap();
+    }
 }

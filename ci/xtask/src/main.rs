@@ -6,6 +6,7 @@ use {
 
 mod commands;
 mod github;
+mod release_bucket;
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Build tasks", version)]
@@ -21,12 +22,18 @@ struct Xtask {
 enum Commands {
     #[command(about = "Hello")]
     Hello,
+    #[command(about = "Check that the toolchain and workspace Rust versions match")]
+    CheckMsrv,
     #[command(about = "Bump version")]
     BumpVersion(xtask_shared::commands::bump_version::CommandArgs),
     #[command(about = "Update crate version")]
     UpdateCrate(xtask_shared::commands::update_crate::CommandArgs),
     #[command(about = "Publish crates")]
     Publish(xtask_shared::commands::publish::CommandArgs),
+    #[command(about = "Check workspace dev-dependencies")]
+    DevDeps(xtask_shared::commands::dev_deps::CommandArgs),
+    #[command(about = "Print the number of parallel jobs this host can afford")]
+    Jobs,
     #[command(about = "Generate Buildkite pipeline")]
     GeneratePipeline(commands::generate_pipeline::CommandArgs),
     #[command(about = "Print release channel info")]
@@ -35,6 +42,12 @@ enum Commands {
     XdpTest(commands::xdp_test::CommandArgs),
     #[command(about = "Emit conformance fixture dispatch table as JSON")]
     ConformanceTable(commands::conformance_table::CommandArgs),
+    #[command(about = "Check the workspace against a release profile")]
+    ReleaseCheck(commands::release_check::CommandArgs),
+    #[command(about = "Publish the install script for this tag or edge build")]
+    PublishInstaller(commands::publish_installer::CommandArgs),
+    #[command(about = "Point the stable and beta release channels at their latest tags")]
+    SyncReleaseChannels(commands::sync_release_channels::CommandArgs),
 }
 
 #[derive(Args, Debug)]
@@ -73,6 +86,7 @@ async fn try_main(xtask: Xtask) -> Result<()> {
     // run the command
     match xtask.command {
         Commands::Hello => commands::hello::run()?,
+        Commands::CheckMsrv => commands::check_msrv::run()?,
         Commands::BumpVersion(args) => {
             xtask_shared::commands::bump_version::run(args)?;
         }
@@ -82,6 +96,10 @@ async fn try_main(xtask: Xtask) -> Result<()> {
         Commands::Publish(args) => {
             xtask_shared::commands::publish::run(args)?;
         }
+        Commands::DevDeps(args) => {
+            xtask_shared::commands::dev_deps::run(args)?;
+        }
+        Commands::Jobs => xtask_shared::commands::jobs::run()?,
         Commands::GeneratePipeline(args) => {
             commands::generate_pipeline::run(args).await?;
         }
@@ -93,6 +111,15 @@ async fn try_main(xtask: Xtask) -> Result<()> {
         }
         Commands::ConformanceTable(args) => {
             commands::conformance_table::run(args).await?;
+        }
+        Commands::ReleaseCheck(args) => {
+            commands::release_check::run(args)?;
+        }
+        Commands::PublishInstaller(args) => {
+            commands::publish_installer::run(args).await?;
+        }
+        Commands::SyncReleaseChannels(args) => {
+            commands::sync_release_channels::run(args).await?;
         }
     }
 

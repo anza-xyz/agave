@@ -1,50 +1,173 @@
 use {
-    crate::staked_validators_cache::StakedValidatorsCache,
     agave_votor_messages::{
         certificate::Certificate, consensus_message::VoteMessage,
-        wire::VersionedWireConsensusMessage,
+        reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
     },
+    agave_votor_transport::endpoint::EgressMessage,
+    bytes::Bytes,
     crossbeam_channel::{Receiver, RecvTimeoutError},
-    solana_client::connection_cache::ConnectionCache,
     solana_clock::Slot,
-    solana_connection_cache::client_connection::ClientConnection,
     solana_gossip::cluster_info::ClusterInfo,
+    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        bank_forks::BankForks, validated_block_finalization::ValidatedBlockFinalizationCert,
+        slot_params::slot_time_feature_gates,
+        validated_block_finalization::ValidatedBlockFinalizationCert,
     },
-    solana_transaction_error::TransportError,
     std::{
-        collections::{BTreeMap, HashMap, HashSet},
-        net::SocketAddr,
+        collections::{BTreeMap, HashSet},
         ops::Bound::{Excluded, Included, Unbounded},
         sync::{Arc, RwLock},
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
     },
+    tokio::sync::{mpsc, mpsc::error::TrySendError},
 };
 
-const STAKED_VALIDATORS_CACHE_TTL_S: u64 = 5;
-/// Target number of epochs to keep in the staked validators cache. Due to lazy-lru eviction
-/// semantics, the cache may hold up to `2 * STAKED_VALIDATORS_CACHE_NUM_EPOCH_TARGET` entries
-/// before evicting down to this target.
-const STAKED_VALIDATORS_CACHE_NUM_EPOCH_TARGET: usize = 3;
-
-/// The maximum amount of packets per second we expect from an honest node
-pub const VOTOR_RATE_LIMIT_PPS: u64 = 50;
-
-/// Max new packets per second in steady state:
+/// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
 /// - NotarizeFallback + Notarize + FastFinalize + Finalize certificates
-///
-/// 200ms slots, 6 packets * 5 slots per second = 30 PPS
-const NEW_PACKETS_PER_SECOND: usize = 30;
+const NEW_PACKETS_PER_SLOT: usize = 6;
 
 /// The amount of packets we should send per second from the standstill queue
-const STANDSTILL_REFRESH_BATCH_SIZE: usize = VOTOR_RATE_LIMIT_PPS as usize - NEW_PACKETS_PER_SECOND;
+const STANDSTILL_REFRESH_BATCH_SIZE: usize = 20;
+
+/// The packets per second an honest node produces at `slot_duration`.
+///
+/// `NEW_PACKETS_PER_SLOT` for every slot in a second, plus the standstill refresh
+/// budget:
+///
+/// `pps = NEW_PACKETS_PER_SLOT * 1_000 / slot_duration_ms + STANDSTILL_REFRESH_BATCH_SIZE`
+fn rate_limit_pps_for_slot_duration(slot_duration: Duration) -> usize {
+    const MS_IN_SEC: usize = 1_000;
+
+    let slot_ms = slot_duration.as_millis();
+    assert!(slot_ms > 0, "slot duration must be at least 1ms");
+
+    let new_packets_per_second = NEW_PACKETS_PER_SLOT
+        .saturating_mul(MS_IN_SEC)
+        .div_ceil(slot_ms.try_into().expect("slot_ms can't exceed usize::MAX"));
+
+    new_packets_per_second.saturating_add(STANDSTILL_REFRESH_BATCH_SIZE)
+}
+
+/// The maximum amount of packets per second we expect from an honest node.
+/// Calculated based on the min slot duration from `slot_time_feature_gates`.
+pub fn votor_rate_limit_pps() -> usize {
+    // The shortest slot duration the runtime can run at, across every slot-time
+    // reduction feature.
+    let min_slot_duration = slot_time_feature_gates()
+        .iter()
+        .min_by_key(|(_, params)| params.ns_per_slot())
+        .map(|(_, params)| Duration::from_nanos_u128(params.ns_per_slot()))
+        .expect("slot_time_feature_gates is never empty");
+
+    rate_limit_pps_for_slot_duration(min_slot_duration)
+}
 
 /// How often we should refresh messages from the standstill queue
 const STANDSTILL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Delays, relative to the broadcast, of the extra copies of reward votes
+/// (Notarize or Skip) sent to the leader that builds its reward certificate.
+///
+/// These were picked mostly empirically, based on measurements.
+const REWARD_VOTE_COPY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(400), // do not retry immediately, let congestion dissipate
+    Duration::from_millis(800),
+    Duration::from_millis(1200), // 1600 ms is cutoff for when reward leader is making its block
+];
+
+/// Cap on pending reward vote copies (not votes). Bounds the cost of scanning
+/// `pending` during e.g. replay/catchup, where many votes may be cast in a short burst.
+const MAX_PENDING_REWARD_VOTE_COPIES: usize = 128;
+
+/// A pending copy of one of our reward votes.
+struct RewardVoteCopy {
+    due: Instant,
+    /// Leader of the slot that builds the reward certificate for the vote.
+    reward_leader: Pubkey,
+    message: Bytes,
+}
+
+/// Copies of our own reward votes waiting to be sent to their reward leaders.
+///
+/// Holds at most `REWARD_VOTE_COPY_DELAYS.len()` entries per vote cast.
+#[derive(Default)]
+struct RewardVoteCopies {
+    pending: Vec<RewardVoteCopy>,
+}
+
+impl RewardVoteCopies {
+    /// Schedule copies of `message` for the leader that builds the reward certificate
+    /// for `vote`, if `vote` counts towards rewards and that leader is not us.
+    fn schedule(
+        &mut self,
+        vote: &Vote,
+        message: &Bytes,
+        my_pubkey: Pubkey,
+        leader_schedule_cache: &LeaderScheduleCache,
+    ) {
+        if !vote.counts_for_rewards() {
+            return;
+        }
+        let reward_slot = vote.slot().saturating_add(NUM_SLOTS_FOR_REWARD);
+        let Some(reward_leader) = leader_schedule_cache.slot_leader_at(reward_slot, None) else {
+            return;
+        };
+        // Our own votes do not get lost
+        if reward_leader.id == my_pubkey {
+            return;
+        }
+        if self
+            .pending
+            .len()
+            .saturating_add(REWARD_VOTE_COPY_DELAYS.len())
+            > MAX_PENDING_REWARD_VOTE_COPIES
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.pending
+            .extend(REWARD_VOTE_COPY_DELAYS.iter().map(|delay| {
+                RewardVoteCopy {
+                    due: now
+                        .checked_add(*delay)
+                        .expect("copy delays are sub-second and cannot overflow Instant"),
+                    reward_leader: reward_leader.id,
+                    message: message.clone(),
+                }
+            }));
+    }
+
+    /// Send every copy that is due. In standstill all pending copies are dropped
+    /// to stay within the rate budget.
+    fn send_due(&mut self, in_standstill: bool, egress: &mpsc::Sender<EgressMessage>) {
+        if in_standstill {
+            self.pending.clear();
+            return;
+        }
+        let now = Instant::now();
+        self.pending.retain(|copy| {
+            if copy.due > now {
+                return true;
+            }
+            VotingService::send_to_egress(
+                EgressMessage::Unicast {
+                    peer: copy.reward_leader,
+                    message: copy.message.clone(),
+                },
+                egress,
+            );
+            false
+        });
+    }
+
+    /// When the next copy is due, if any are pending.
+    fn next_due(&self) -> Option<Instant> {
+        self.pending.iter().map(|copy| copy.due).min()
+    }
+}
 
 #[derive(Debug)]
 pub enum BLSOp {
@@ -176,122 +299,43 @@ impl StandstillRefreshQueue {
     }
 }
 
-fn send_message(
-    buf: Vec<u8>,
-    socket: &SocketAddr,
-    connection_cache: &ConnectionCache,
-) -> Result<(), TransportError> {
-    let client = connection_cache.get_connection(socket);
-
-    client.send_data_async(Arc::new(buf))
-}
-
 pub struct VotingService {
     thread_hdl: JoinHandle<()>,
-}
-
-/// Override for Alpenglow ports to allow testing with different ports
-/// The last_modified is used to determine if the override has changed so
-/// StakedValidatorsCache can refresh its cache.
-/// Inside the map, the key is the validator's vote pubkey and the value
-/// is the overridden socket address.
-/// For example, if you want validator A to send messages for validator B's
-/// Alpenglow port to a new_address, you would insert an entry into the A's
-/// map like this: (B will not get the message as a result):
-/// `override_map.insert(validator_b_pubkey, new_address);`
-#[derive(Clone, Default)]
-pub struct AlpenglowPortOverride {
-    inner: Arc<RwLock<AlpenglowPortOverrideInner>>,
-}
-
-#[derive(Clone)]
-struct AlpenglowPortOverrideInner {
-    override_map: HashMap<Pubkey, SocketAddr>,
-    last_modified: Instant,
-}
-
-impl Default for AlpenglowPortOverrideInner {
-    fn default() -> Self {
-        Self {
-            override_map: HashMap::new(),
-            last_modified: Instant::now(),
-        }
-    }
-}
-
-impl AlpenglowPortOverride {
-    pub fn update_override(&self, new_override: HashMap<Pubkey, SocketAddr>) {
-        let mut inner = self.inner.write().unwrap();
-        inner.override_map = new_override;
-        inner.last_modified = Instant::now();
-    }
-
-    pub fn has_new_override(&self, previous: Instant) -> bool {
-        self.inner.read().unwrap().last_modified != previous
-    }
-
-    pub fn last_modified(&self) -> Instant {
-        self.inner.read().unwrap().last_modified
-    }
-
-    pub fn clear(&self) {
-        let mut inner = self.inner.write().unwrap();
-        inner.override_map.clear();
-        inner.last_modified = Instant::now();
-    }
-
-    pub fn get_override_map(&self) -> HashMap<Pubkey, SocketAddr> {
-        self.inner.read().unwrap().override_map.clone()
-    }
-}
-
-#[derive(Clone)]
-pub struct VotingServiceOverride {
-    pub additional_listeners: Vec<SocketAddr>,
-    pub alpenglow_port_override: AlpenglowPortOverride,
 }
 
 impl VotingService {
     pub fn new(
         bls_receiver: Receiver<BLSOp>,
         cluster_info: Arc<ClusterInfo>,
-        connection_cache: Arc<ConnectionCache>,
-        bank_forks: Arc<RwLock<BankForks>>,
+        egress: mpsc::Sender<EgressMessage>,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
         highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
-        test_override: Option<VotingServiceOverride>,
     ) -> Self {
-        let (additional_listeners, alpenglow_port_override) = match test_override {
-            None => (Vec::new(), None),
-            Some(VotingServiceOverride {
-                additional_listeners,
-                alpenglow_port_override,
-            }) => (additional_listeners, Some(alpenglow_port_override)),
-        };
         let mut standstill_queue = StandstillRefreshQueue::default();
-
+        let mut reward_vote_copies = RewardVoteCopies::default();
         let thread_hdl = Builder::new()
             .name("solVotorVoteSvc".to_string())
             .spawn(move || {
-                let mut staked_validators_cache = StakedValidatorsCache::new(
-                    bank_forks.clone(),
-                    Duration::from_secs(STAKED_VALIDATORS_CACHE_TTL_S),
-                    STAKED_VALIDATORS_CACHE_NUM_EPOCH_TARGET,
-                    false,
-                    alpenglow_port_override,
-                );
-
                 info!("AlpenglowVotingService has started");
                 loop {
                     Self::maybe_handle_standstill_queue(
                         &mut standstill_queue,
                         highest_finalized.as_ref(),
                         &cluster_info,
-                        &connection_cache,
-                        &additional_listeners,
-                        &mut staked_validators_cache,
+                        &egress,
                     );
+                    // The standstill queue is only populated while in standstill.
+                    let in_standstill = !standstill_queue.is_empty();
+                    reward_vote_copies.send_due(in_standstill, &egress);
 
-                    let bls_op = match bls_receiver.recv_timeout(STANDSTILL_REFRESH_INTERVAL) {
+                    let timeout =
+                        reward_vote_copies
+                            .next_due()
+                            .map_or(STANDSTILL_REFRESH_INTERVAL, |due| {
+                                due.saturating_duration_since(Instant::now())
+                                    .min(STANDSTILL_REFRESH_INTERVAL)
+                            });
+                    let bls_op = match bls_receiver.recv_timeout(timeout) {
                         Ok(bls_op) => bls_op,
                         Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -299,10 +343,10 @@ impl VotingService {
                     Self::handle_bls_op(
                         &cluster_info,
                         bls_op,
-                        &connection_cache,
-                        &additional_listeners,
-                        &mut staked_validators_cache,
+                        &egress,
                         &mut standstill_queue,
+                        &mut reward_vote_copies,
+                        &leader_schedule_cache,
                     );
                 }
                 info!("AlpenglowVotingService has stopped");
@@ -311,14 +355,12 @@ impl VotingService {
         Self { thread_hdl }
     }
 
-    /// If more than 1 second has passed, prune and send out messages from the queue
+    /// If more than 1 second has passed, prune and send out messages from the queue.
     fn maybe_handle_standstill_queue(
         standstill_queue: &mut StandstillRefreshQueue,
         highest_finalized: &RwLock<Option<ValidatedBlockFinalizationCert>>,
         cluster_info: &ClusterInfo,
-        connection_cache: &ConnectionCache,
-        additional_listeners: &[SocketAddr],
-        staked_validators_cache: &mut StakedValidatorsCache,
+        egress: &mpsc::Sender<EgressMessage>,
     ) {
         if !standstill_queue.should_refresh() {
             return;
@@ -333,12 +375,9 @@ impl VotingService {
 
         let highest_finalized_slot_and_certs = {
             let highest_finalized = highest_finalized.read().unwrap();
-            highest_finalized.as_ref().map(|highest_finalized| {
-                (
-                    highest_finalized.slot(),
-                    highest_finalized.clone_certificates(),
-                )
-            })
+            highest_finalized
+                .as_ref()
+                .map(|hf| (hf.slot(), hf.clone_certificates()))
         };
 
         if let Some((highest_finalized_slot, certificates)) = highest_finalized_slot_and_certs {
@@ -350,13 +389,7 @@ impl VotingService {
                     certificate,
                     cluster_info.my_shred_version(),
                 );
-                Self::broadcast_consensus_message(
-                    cluster_info,
-                    &message,
-                    connection_cache,
-                    additional_listeners,
-                    staked_validators_cache,
-                );
+                Self::broadcast_consensus_message(&message, egress);
                 num_sent_messages = num_sent_messages.saturating_add(1);
             }
         }
@@ -364,45 +397,42 @@ impl VotingService {
         // Refresh the next messages from the queue while adhering to the budget
         let remaining_budget = STANDSTILL_REFRESH_BATCH_SIZE.saturating_sub(num_sent_messages);
         standstill_queue.for_next_n_messages(remaining_budget, |message| {
-            Self::broadcast_consensus_message(
-                cluster_info,
-                message,
-                connection_cache,
-                additional_listeners,
-                staked_validators_cache,
-            );
+            Self::broadcast_consensus_message(message, egress);
         });
 
         standstill_queue.reset_refresh_timer();
     }
 
+    /// Serialize a consensus message and hand it to the endpoint. The
+    /// endpoint fans it out to every connected peer.
+    /// Returns the serialized message, or `None` if serialization failed.
     fn broadcast_consensus_message(
-        cluster_info: &ClusterInfo,
         message: &VersionedWireConsensusMessage,
-        connection_cache: &ConnectionCache,
-        additional_listeners: &[SocketAddr],
-        staked_validators_cache: &mut StakedValidatorsCache,
-    ) {
+        egress: &mpsc::Sender<EgressMessage>,
+    ) -> Option<Bytes> {
         let buf = match wincode::serialize(message) {
-            Ok(buf) => buf,
+            Ok(buf) => Bytes::from(buf),
             Err(err) => {
                 error!("Failed to serialize alpenglow message: {err:?}");
-                return;
+                return None;
             }
         };
 
-        let (staked_validator_alpenglow_sockets, _) = staked_validators_cache
-            .get_staked_validators_by_slot(message.slot(), cluster_info, Instant::now());
-        let sockets = additional_listeners
-            .iter()
-            .chain(staked_validator_alpenglow_sockets.iter());
+        Self::send_to_egress(EgressMessage::Broadcast(buf.clone()), egress);
+        Some(buf)
+    }
 
-        // We use send_message in a loop right now because we worry that sending packets too fast
-        // will cause a packet spike and overwhelm the network. If we later find out that this is
-        // not an issue, we can optimize this by using multi_targret_send or similar methods.
-        for socket in sockets {
-            if let Err(e) = send_message(buf.clone(), socket, connection_cache) {
-                warn!("Failed to send alpenglow message to {socket}: {e:?}");
+    fn send_to_egress(message: EgressMessage, egress: &mpsc::Sender<EgressMessage>) {
+        // Drop on full / closed channel: votor consensus tolerates loss, we
+        // never want to backpressure into consensus, but will shout loudly.
+        match egress.try_send(message) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                error!("alpenglow transport egress channel full; dropping votes/certs!");
+            }
+            Err(TrySendError::Closed(_)) => {
+                // this is intentional - we can tear down the transport before votor.
+                warn!("alpenglow egress channel closed; must be shutting down");
             }
         }
     }
@@ -410,24 +440,26 @@ impl VotingService {
     fn handle_bls_op(
         cluster_info: &ClusterInfo,
         bls_op: BLSOp,
-        connection_cache: &ConnectionCache,
-        additional_listeners: &[SocketAddr],
-        staked_validators_cache: &mut StakedValidatorsCache,
+        egress: &mpsc::Sender<EgressMessage>,
         standstill_queue: &mut StandstillRefreshQueue,
+        reward_vote_copies: &mut RewardVoteCopies,
+        leader_schedule_cache: &LeaderScheduleCache,
     ) {
         match bls_op {
-            BLSOp::PushVote { vote, .. } => {
+            BLSOp::PushVote { vote } => {
+                let vote_kind = vote.vote;
                 let msg = VersionedWireConsensusMessage::new_from_vote(
                     Arc::unwrap_or_clone(vote),
                     cluster_info.my_shred_version(),
                 );
-                Self::broadcast_consensus_message(
-                    cluster_info,
-                    &msg,
-                    connection_cache,
-                    additional_listeners,
-                    staked_validators_cache,
-                );
+                if let Some(buf) = Self::broadcast_consensus_message(&msg, egress) {
+                    reward_vote_copies.schedule(
+                        &vote_kind,
+                        &buf,
+                        cluster_info.id(),
+                        leader_schedule_cache,
+                    );
+                }
             }
             BLSOp::PushCertificates { certificates } => {
                 for certificate in certificates {
@@ -435,13 +467,7 @@ impl VotingService {
                         Arc::unwrap_or_clone(certificate),
                         cluster_info.my_shred_version(),
                     );
-                    Self::broadcast_consensus_message(
-                        cluster_info,
-                        &msg,
-                        connection_cache,
-                        additional_listeners,
-                        staked_validators_cache,
-                    );
+                    Self::broadcast_consensus_message(&msg, egress);
                 }
             }
             BLSOp::RefreshVotes { votes } => {
@@ -471,57 +497,78 @@ impl VotingService {
 }
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use {
         super::*,
+        crate::peer_list_updater::PeerListService,
         agave_votor_messages::{
             certificate::{Certificate, CertificateType},
-            consensus_message::{ConsensusMessage, VoteMessage},
+            consensus_message::{Block, ConsensusMessage, VoteMessage},
+            migration::MigrationStatus,
+            stake::NonZeroStake,
             vote::Vote,
+            wire::get_vote_payload_to_sign,
         },
-        crossbeam_channel::bounded,
+        agave_votor_transport::{
+            PeerList, PeerListReceiver, PeerListSender,
+            endpoint::{Datagram, QuicDatagramEndpoint},
+        },
+        arc_swap::ArcSwap,
+        bytes::Bytes,
+        crossbeam_channel::{Receiver, bounded, unbounded},
         rand::Rng,
-        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
-        solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
+        solana_bls_signatures::{
+            BLS_SIGNATURE_AFFINE_SIZE, Keypair as BlsKeypair, Signature as BLSSignature,
+            signature::SignatureAffine,
+        },
+        solana_gossip::contact_info::ContactInfo,
         solana_keypair::Keypair,
-        solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
+        solana_net_utils::{
+            SocketAddrSpace, quic_socket::QuicSocket, sockets::bind_to_localhost_unique,
+        },
         solana_perf::packet::packet_config,
+        solana_pubkey::Pubkey,
         solana_runtime::{
             bank::Bank,
             bank_forks::BankForks,
-            genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-            },
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
         solana_signer::Signer,
-        solana_streamer::{
-            nonblocking::swqos::SwQosConfig,
-            quic::{QuicStreamerConfig, SpawnServerResult, spawn_stake_weighted_qos_server},
-            streamer::StakedNodes,
-        },
         std::{
+            collections::HashMap,
             net::SocketAddr,
-            num::NonZero,
             sync::{Arc, RwLock},
         },
         test_case::test_case,
+        tokio::{
+            runtime::{Builder, Runtime},
+            sync::watch,
+        },
         tokio_util::sync::CancellationToken,
     };
 
     fn test_vote_message(
         vote: Vote,
         rank: u16,
-        shred_verion: u16,
+        shred_version: u16,
     ) -> VersionedWireConsensusMessage {
         VersionedWireConsensusMessage::new_from_vote(
-            VoteMessage {
-                vote,
-                signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-                rank,
-                stake: NonZero::new(123).unwrap(),
-            },
-            shred_verion,
+            test_vote(vote, rank, shred_version),
+            shred_version,
         )
+    }
+
+    fn test_vote(vote: Vote, rank: u16, shred_version: u16) -> VoteMessage {
+        let bls_keypair = BlsKeypair::new();
+        let payload = get_vote_payload_to_sign(vote, shred_version);
+        let signature = SignatureAffine::from(bls_keypair.sign(&payload));
+        VoteMessage {
+            vote,
+            signature,
+            rank,
+            stake: NonZeroStake::new(123).unwrap(),
+        }
     }
 
     fn test_certificate_message(
@@ -536,6 +583,214 @@ mod tests {
             },
             my_shred_version,
         )
+    }
+
+    #[test]
+    fn test_rate_limit_pps_for_slot_duration() {
+        assert_eq!(
+            rate_limit_pps_for_slot_duration(Duration::from_millis(100)),
+            80
+        );
+        assert_eq!(
+            rate_limit_pps_for_slot_duration(Duration::from_millis(200)),
+            50
+        );
+        assert_eq!(
+            rate_limit_pps_for_slot_duration(Duration::from_millis(400)),
+            35
+        );
+    }
+
+    #[test]
+    fn test_votor_rate_limit_pps_covers_every_slot_time_reduction() {
+        let limit = votor_rate_limit_pps();
+
+        for (_, params) in slot_time_feature_gates() {
+            let duration = Duration::from_nanos_u128(params.ns_per_slot());
+            assert!(
+                limit >= rate_limit_pps_for_slot_duration(duration),
+                "limit {limit} is below the honest rate at {duration:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reward_vote_copies_fit_rate_limit() {
+        let limit = votor_rate_limit_pps();
+        for (_, params) in slot_time_feature_gates() {
+            let slot_ms = Duration::from_nanos_u128(params.ns_per_slot()).as_millis() as usize;
+            let packets_per_slot = NEW_PACKETS_PER_SLOT + REWARD_VOTE_COPY_DELAYS.len();
+            let pps = (packets_per_slot * 1_000).div_ceil(slot_ms);
+            assert!(
+                pps <= limit,
+                "{pps} pps at {slot_ms}ms slots, with copies of at most one reward vote per slot, \
+                 exceeds the receiver limit of {limit} pps"
+            );
+        }
+    }
+
+    fn test_leader_schedule_cache() -> LeaderScheduleCache {
+        let num_validators = 4;
+        let validator_keypairs = (0..num_validators)
+            .map(|_| ValidatorVoteKeypairs::new_rand())
+            .collect::<Vec<_>>();
+        let genesis = create_genesis_config_with_vote_accounts(
+            1_000_000_000,
+            &validator_keypairs,
+            vec![100; num_validators],
+        );
+        LeaderScheduleCache::new_from_bank(&Bank::new_for_tests(&genesis.genesis_config))
+    }
+
+    fn reward_leader(vote: &Vote, leader_schedule_cache: &LeaderScheduleCache) -> Pubkey {
+        leader_schedule_cache
+            .slot_leader_at(vote.slot() + NUM_SLOTS_FOR_REWARD, None)
+            .expect("leader schedule must cover the reward slot")
+            .id
+    }
+
+    #[test_case(Vote::new_unique_notar(5), true; "notarize")]
+    #[test_case(Vote::new_skip_vote(5), true; "skip")]
+    #[test_case(Vote::new_finalization_vote(5), false; "finalize")]
+    #[test_case(Vote::new_unique_notar_fallback(5), false; "notarize_fallback")]
+    #[test_case(Vote::new_skip_fallback_vote(5), false; "skip_fallback")]
+    #[test_case(Vote::new_genesis_vote(Block::new_unique(5)), false; "genesis")]
+    fn test_reward_vote_copies_schedule(vote: Vote, counts_for_rewards: bool) {
+        let leader_schedule_cache = test_leader_schedule_cache();
+        let reward_leader = reward_leader(&vote, &leader_schedule_cache);
+        let message = Bytes::from_static(b"vote");
+        let mut copies = RewardVoteCopies::default();
+
+        let before = Instant::now();
+        copies.schedule(
+            &vote,
+            &message,
+            Pubkey::new_unique(),
+            &leader_schedule_cache,
+        );
+        let after = Instant::now();
+
+        if !counts_for_rewards {
+            assert!(
+                copies.pending.is_empty(),
+                "{vote:?} does not count for rewards and must not be copied"
+            );
+            return;
+        }
+        assert_eq!(copies.pending.len(), REWARD_VOTE_COPY_DELAYS.len());
+        for (copy, delay) in copies.pending.iter().zip(REWARD_VOTE_COPY_DELAYS) {
+            assert!(
+                before + delay <= copy.due && copy.due <= after + delay,
+                "copy must be due {delay:?} after scheduling"
+            );
+            assert_eq!(copy.reward_leader, reward_leader);
+            assert_eq!(copy.message, message);
+        }
+    }
+
+    #[test]
+    fn test_reward_vote_copies_not_scheduled_for_self() {
+        let leader_schedule_cache = test_leader_schedule_cache();
+        let vote = Vote::new_skip_vote(5);
+        let my_pubkey = reward_leader(&vote, &leader_schedule_cache);
+        let mut copies = RewardVoteCopies::default();
+
+        copies.schedule(
+            &vote,
+            &Bytes::from_static(b"vote"),
+            my_pubkey,
+            &leader_schedule_cache,
+        );
+
+        assert!(
+            copies.pending.is_empty(),
+            "no copies when we build the reward certificate ourselves"
+        );
+    }
+
+    #[test]
+    fn test_reward_vote_copies_capped() {
+        let leader_schedule_cache = test_leader_schedule_cache();
+        let vote = Vote::new_skip_vote(5);
+        let message = Bytes::from_static(b"vote");
+        let mut copies = RewardVoteCopies::default();
+
+        for _ in 0..MAX_PENDING_REWARD_VOTE_COPIES {
+            copies.schedule(
+                &vote,
+                &message,
+                Pubkey::new_unique(),
+                &leader_schedule_cache,
+            );
+        }
+
+        let max_votes = MAX_PENDING_REWARD_VOTE_COPIES / REWARD_VOTE_COPY_DELAYS.len();
+        assert_eq!(
+            copies.pending.len(),
+            max_votes * REWARD_VOTE_COPY_DELAYS.len(),
+            "scheduling must stop once another vote's copies would exceed the cap"
+        );
+    }
+
+    fn due_and_future_copies() -> RewardVoteCopies {
+        let now = Instant::now();
+        RewardVoteCopies {
+            pending: vec![
+                RewardVoteCopy {
+                    due: now,
+                    reward_leader: Pubkey::new_unique(),
+                    message: Bytes::from_static(b"due"),
+                },
+                RewardVoteCopy {
+                    due: now + Duration::from_secs(60),
+                    reward_leader: Pubkey::new_unique(),
+                    message: Bytes::from_static(b"future"),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_reward_vote_copies_send_due() {
+        let (egress, mut egress_receiver) = mpsc::channel(16);
+        let mut copies = due_and_future_copies();
+        let due_leader = copies.pending[0].reward_leader;
+        let future = copies.pending[1].due;
+
+        let in_standstill = false;
+        copies.send_due(in_standstill, &egress);
+
+        match egress_receiver.try_recv() {
+            Ok(EgressMessage::Unicast { peer, message }) => {
+                assert_eq!(peer, due_leader);
+                assert_eq!(message, Bytes::from_static(b"due"));
+            }
+            other => panic!("expected a unicast of the due copy, got {other:?}"),
+        }
+        assert!(
+            egress_receiver.try_recv().is_err(),
+            "copies not yet due must not be sent"
+        );
+        assert_eq!(copies.next_due(), Some(future));
+    }
+
+    #[test]
+    fn test_reward_vote_copies_cleared_in_standstill() {
+        let (egress, mut egress_receiver) = mpsc::channel(16);
+        let mut copies = due_and_future_copies();
+
+        let in_standstill = true;
+        copies.send_due(in_standstill, &egress);
+
+        assert!(
+            egress_receiver.try_recv().is_err(),
+            "nothing is sent in standstill"
+        );
+        assert_eq!(
+            copies.next_due(),
+            None,
+            "standstill drops all pending copies"
+        );
     }
 
     #[test]
@@ -607,22 +862,68 @@ mod tests {
         assert_eq!(queue.next_messages(10), vec![(7, vote_7)]);
     }
 
+    /// Spin up a votor transport endpoint with the given keypair.
+    /// Inbound admission follows `peer_list_receiver`.
+    fn spawn_endpoint(
+        keypair: Keypair,
+        peer_list_receiver: PeerListReceiver,
+    ) -> (
+        QuicDatagramEndpoint,
+        mpsc::Sender<EgressMessage>,
+        Receiver<Datagram>,
+        SocketAddr,
+        Runtime,
+    ) {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let socket = bind_to_localhost_unique().expect("bind UDP");
+        let addr = socket.local_addr().expect("local addr");
+        let client_socket =
+            QuicSocket::Kernel(bind_to_localhost_unique().expect("bind client UDP"));
+        let (ingress_sender, ingress_receiver) = bounded(4096);
+        let (egress, endpoint) = QuicDatagramEndpoint::spawn(
+            rt.handle(),
+            &keypair,
+            vec![QuicSocket::Kernel(socket)],
+            client_socket,
+            ingress_sender,
+            peer_list_receiver,
+            SocketAddrSpace::Unspecified,
+            votor_rate_limit_pps(),
+            CancellationToken::new(),
+        )
+        .expect("QuicDatagramEndpoint::spawn");
+        (endpoint, egress, ingress_receiver, addr, rt)
+    }
+
     fn create_voting_service(
         bls_receiver: Receiver<BLSOp>,
-        listener: SocketAddr,
-    ) -> (VotingService, Vec<ValidatorVoteKeypairs>, Arc<ClusterInfo>) {
-        // Create 10 node validatorvotekeypairs vec
+        spy_listener: (Pubkey, SocketAddr),
+        egress: mpsc::Sender<EgressMessage>,
+        peer_list: PeerListSender,
+    ) -> (
+        VotingService,
+        PeerListService,
+        Vec<ValidatorVoteKeypairs>,
+        Arc<ClusterInfo>,
+    ) {
         let validator_keypairs = (0..10)
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
-        let genesis = create_genesis_config_with_alpenglow_vote_accounts(
+        let genesis = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![100; validator_keypairs.len()],
         );
         let bank0 = Bank::new_for_tests(&genesis.genesis_config);
+        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank0));
         let bank_forks = BankForks::new_rw_arc(bank0);
-        let keypair = Keypair::new();
+        // The sending node must itself be staked, otherwise the peer_list
+        // refresh publishes an empty set and never connects to the listener.
+        let keypair = validator_keypairs[0].node_keypair.insecure_clone();
         let contact_info = ContactInfo::new_localhost(&keypair.pubkey(), 0);
         let cluster_info = Arc::new(ClusterInfo::new(
             contact_info,
@@ -630,121 +931,131 @@ mod tests {
             SocketAddrSpace::Unspecified,
         ));
 
+        let peer_list_service = PeerListService::new(
+            cluster_info.clone(),
+            peer_list,
+            bank_forks.read().unwrap().sharable_banks(),
+            Arc::new(ArcSwap::from_pointee(HashMap::from([(
+                spy_listener.0,
+                Some(spy_listener.1),
+            )]))),
+            Arc::new(MigrationStatus::post_migration_status()),
+        );
         (
             VotingService::new(
                 bls_receiver,
                 cluster_info.clone(),
-                Arc::new(ConnectionCache::new_quic(
-                    "TestAlpenglowConnectionCache",
-                    10,
-                )),
-                bank_forks,
+                egress,
+                leader_schedule_cache,
                 Arc::new(RwLock::new(None)),
-                Some(VotingServiceOverride {
-                    additional_listeners: vec![listener],
-                    alpenglow_port_override: AlpenglowPortOverride::default(),
-                }),
             ),
+            peer_list_service,
             validator_keypairs,
             cluster_info,
         )
     }
 
-    #[test_case(BLSOp::PushVote {
-        vote: Arc::new(VoteMessage {
-            vote: Vote::new_skip_vote(5),
-            signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-            rank: 1,
-            stake:NonZero::new(123).unwrap()
-        }),
-    }, ConsensusMessage::Vote(VoteMessage {
-        vote: Vote::new_skip_vote(5),
-        signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-        rank: 1,
-        stake:NonZero::new(123).unwrap()
-    }))]
+    #[test_case(BLSOp::PushVote { vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)) }, None)]
     #[test_case(BLSOp::PushCertificates {
         certificates: vec![Arc::new(Certificate {
         cert_type: CertificateType::Skip(5),
         signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
         bitmap: Vec::new(),
         })],
-    }, ConsensusMessage::Certificate(Certificate {
+    }, Some(ConsensusMessage::Certificate(Certificate {
         cert_type: CertificateType::Skip(5),
         signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
         bitmap: Vec::new(),
-    }))]
+    })))]
     #[test_case(BLSOp::RefreshVotes {
-        votes: vec![Arc::new(VoteMessage {
-        vote: Vote::new_skip_vote(6),
-        signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-        rank: 1,
-        stake:NonZero::new(123).unwrap()
-        })],
-    }, ConsensusMessage::Vote(VoteMessage {
-        vote: Vote::new_skip_vote(6),
-        signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-        rank: 1,
-        stake:NonZero::new(123).unwrap()
-    }))]
-    fn test_send_message(bls_op: BLSOp, expected_message: ConsensusMessage) {
+        votes: vec![Arc::new(test_vote(Vote::new_skip_vote(6), 1, 0))],
+    }, None)]
+    fn test_send_message(bls_op: BLSOp, expected_message: Option<ConsensusMessage>) {
         agave_logger::setup();
-        let (bls_sender, bls_receiver) = bounded(1024);
-        // Create listener thread on a random port we allocated and return SocketAddr to create VotingService
 
-        // Bind to a random UDP port
-        let socket = bind_to_localhost_unique().unwrap();
-        let listener_addr = socket.local_addr().unwrap();
+        let expected_message = expected_message.unwrap_or_else(|| match &bls_op {
+            BLSOp::PushVote { vote } => ConsensusMessage::Vote((**vote).clone()),
+            BLSOp::RefreshVotes { votes } => ConsensusMessage::Vote((*votes[0]).clone()),
+            _ => panic!("expected message is required for certificate operations"),
+        });
 
-        // Create VotingService with the listener address
-        let (_, validator_keypairs, cluster_info) =
-            create_voting_service(bls_receiver, listener_addr);
+        let listener_kp = Keypair::new();
+        let listener_pubkey = listener_kp.pubkey();
+        let client_kp = Keypair::new();
+        let client_pubkey = client_kp.pubkey();
 
-        // Send a BLS message via the VotingService
-        assert!(bls_sender.send(bls_op).is_ok());
+        // Listener must admit the client, but never pushes to it.
+        let (_spy_peer_list_sender, spy_peer_list_receiver) = watch::channel(Arc::new(PeerList {
+            peers: HashMap::from([(client_pubkey, None)]),
+            push_enabled: false,
+        }));
+        let (endpoint, _egress, ingress_rx, listener_addr, rt) =
+            spawn_endpoint(listener_kp, spy_peer_list_receiver);
 
-        // Start a quick streamer to handle quick control packets
-        let (sender, receiver) = bounded(1024);
-        let stakes = validator_keypairs
-            .iter()
-            .map(|x| (x.node_keypair.pubkey(), 100))
-            .collect();
-        let staked_nodes: Arc<RwLock<StakedNodes>> = Arc::new(RwLock::new(StakedNodes::new(
-            Arc::new(stakes),
-            HashMap::<Pubkey, u64>::default(), // overrides
-        )));
-        let cancel = CancellationToken::new();
-        let SpawnServerResult {
-            endpoints: _,
-            thread: quic_server_thread,
-            key_updater: _,
-        } = spawn_stake_weighted_qos_server(
-            "AlpenglowLocalClusterTest",
-            "voting_service_test",
-            [socket.into()],
-            &Keypair::new(),
-            sender,
-            staked_nodes,
-            QuicStreamerConfig::default_for_tests(),
-            SwQosConfig::default(),
-            cancel.clone(),
-        )
-        .unwrap();
+        // Seed the client's peer_list empty; create_voting_service installs an override
+        // that injects the listener.
+        let (peer_list_sender, peer_list_receiver) = watch::channel(Arc::new(PeerList {
+            peers: HashMap::new(),
+            push_enabled: false,
+        }));
+        let (client_endpoint, egress, _client_ingress_rx, _client_addr, client_rt) =
+            spawn_endpoint(client_kp, peer_list_receiver);
 
-        let packets = receiver.recv().unwrap();
-        let packet = packets.first().expect("No packets received");
-        let received_message =
-            VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
-                packet.data(..).unwrap(),
-                packet_config(),
-                cluster_info.my_shred_version(),
-            )
-            .unwrap();
+        let (bls_sender, bls_receiver) = unbounded();
+        let (_voting_service, peer_list_service, _validator_keypairs, cluster_info) =
+            create_voting_service(
+                bls_receiver,
+                (listener_pubkey, listener_addr),
+                egress.clone(),
+                peer_list_sender,
+            );
+
+        // Wait for the peer_list-driven connection to land, broadcast disposable
+        // packets until one reaches the listener, confirming the connection is
+        // up.
+        let warmup = Bytes::from_static(b"warmup");
+        let warmup_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = egress.try_send(warmup.clone().into());
+            if ingress_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < warmup_deadline,
+                "warmup datagram did not reach listener within 5s; connection never completed",
+            );
+        }
+
+        bls_sender.send(bls_op).expect("bls_sender.send");
+
+        // The listener endpoint should receive the serialized VersionedWireConsensusMessage.
+        // Drain ingress skipping the warmup datagrams (which fail to deserialize).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let received = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("listener never received the message");
+            }
+            let recv_result = ingress_rx.recv_timeout(remaining);
+            if let Ok(dg) = recv_result
+                && let Ok(msg) =
+                    VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
+                        dg.message.as_ref(),
+                        packet_config(),
+                        0,
+                    )
+            {
+                break msg;
+            }
+        };
         assert_eq!(
-            VersionedWireConsensusMessage::new(expected_message, cluster_info.my_shred_version()),
-            received_message
+            received,
+            VersionedWireConsensusMessage::new(expected_message, cluster_info.my_shred_version())
         );
-        cancel.cancel();
-        quic_server_thread.join().unwrap();
+        rt.block_on(endpoint.join());
+        // Dropping the client endpoint drops its peer_list receiver, which is the
+        // service's exit signal.
+        client_rt.block_on(client_endpoint.join());
+        peer_list_service.join().expect("peer_list_service join");
     }
 }

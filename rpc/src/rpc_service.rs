@@ -5,8 +5,8 @@ use {
         cluster_tpu_info::ClusterTpuInfo,
         max_slots::MaxSlots,
         optimistically_confirmed_bank_tracker::OptimisticallyConfirmedBank,
-        rpc::{rpc_accounts::*, rpc_accounts_scan::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *},
-        rpc_cache::LargestAccountsCache,
+        rpc::{rpc_accounts::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *},
+        rpc_cache::RankMapCache,
         rpc_health::*,
     },
     agave_snapshots::{
@@ -33,11 +33,10 @@ use {
     solana_metrics::inc_new_counter_info,
     solana_net_utils::Protocol,
     solana_perf::thread::renice_this_thread,
-    solana_poh::poh_recorder::PohRecorder,
     solana_runtime::{
-        bank::Bank, bank_forks::BankForks, commitment::BlockCommitmentCache,
-        non_circulating_supply::calculate_non_circulating_supply,
+        bank_forks::BankForks, commitment::BlockCommitmentCache,
         prioritization_fee_cache::PrioritizationFeeCache,
+        validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_send_transaction_service::{
         send_transaction_service::{self, SendTransactionService},
@@ -56,19 +55,19 @@ use {
         },
         task::{Context, Poll},
         thread::{self, Builder, JoinHandle},
-        time::{Duration, Instant},
+        time::Duration,
     },
     tokio::runtime::{Builder as TokioBuilder, Handle as RuntimeHandle, Runtime as TokioRuntime},
     tokio_util::{
         bytes::Bytes,
         codec::{BytesCodec, FramedRead},
         sync::CancellationToken,
+        task::AbortOnDropHandle,
     },
 };
 
 const FULL_SNAPSHOT_REQUEST_PATH: &str = "/snapshot.tar.bz2";
 const INCREMENTAL_SNAPSHOT_REQUEST_PATH: &str = "/incremental-snapshot.tar.bz2";
-const LARGEST_ACCOUNTS_CACHE_DURATION: u64 = 60 * 60 * 2;
 /// Default minimum snapshot download speed is 10 MB/s
 /// Full snapshots are ~90 GB, incremental are ~1 GB today but both will increase over time
 /// Full: 120 GB / 10 MB/s = 12,000 seconds -> ~30k slots
@@ -81,34 +80,52 @@ enum SnapshotKind {
     Incremental,
 }
 
-struct TimeoutStream<S> {
-    inner: S,
-    deadline: Instant,
+struct SnapshotStream {
+    receiver: hyper::Body,
+    _sender_task: AbortOnDropHandle<()>,
 }
 
-impl<S> TimeoutStream<S> {
-    fn new(inner: S, timeout: Duration) -> Self {
+impl SnapshotStream {
+    fn new<S>(mut stream: S, timeout: Duration) -> Self
+    where
+        S: Stream<Item = std::io::Result<Bytes>> + Unpin + Send + 'static,
+    {
+        let (mut sender, receiver) = hyper::Body::channel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Hyper stops polling the response body while socket writes are blocked. The task must
+        // own the file stream so its deadline can release the file without another body poll.
+        let sender_task = tokio::spawn(async move {
+            let result = tokio::time::timeout_at(deadline, async {
+                while let Some(chunk) = stream.try_next().await? {
+                    if sender.send_data(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) => warn!("Snapshot transfer failed: {err}"),
+                Err(_) => warn!("Snapshot transfer deadline exceeded after {timeout:?}"),
+            }
+            // Report an incomplete response on a read error or timeout. This does not wait
+            // for the socket to become writable, so the file is dropped when this task exits.
+            sender.abort();
+        });
         Self {
-            inner,
-            deadline: Instant::now() + timeout,
+            receiver,
+            // A client disconnect must also release the file, including during a pending read.
+            _sender_task: AbortOnDropHandle::new(sender_task),
         }
     }
 }
 
-impl<S> Stream for TimeoutStream<S>
-where
-    S: Stream<Item = std::io::Result<Bytes>> + Unpin,
-{
-    type Item = std::io::Result<Bytes>;
+impl Stream for SnapshotStream {
+    type Item = Result<Bytes, hyper::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if Instant::now() >= self.deadline {
-            return Poll::Ready(Some(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "snapshot transfer deadline exceeded",
-            ))));
-        }
-        Pin::new(&mut self.inner).poll_next(cx)
+        Pin::new(&mut self.receiver).poll_next(cx)
     }
 }
 
@@ -320,7 +337,7 @@ impl RpcRequestMiddleware {
                         let stream =
                             FramedRead::new(file, BytesCodec::new()).map_ok(|b| b.freeze());
                         let body = if let Some(timeout) = snapshot_timeout {
-                            hyper::Body::wrap_stream(TimeoutStream::new(stream, timeout))
+                            hyper::Body::wrap_stream(SnapshotStream::new(stream, timeout))
                         } else {
                             hyper::Body::wrap_stream(stream)
                         };
@@ -409,38 +426,13 @@ impl RequestMiddleware for RpcRequestMiddleware {
 
 fn match_supply_path(path: &str) -> Option<&str> {
     match path {
-        "/v0/circulating-supply" | "/v0/total-supply" => Some(path),
+        "/v0/total-supply" => Some(path),
         _ => None,
     }
 }
 
-#[derive(Debug)]
-pub enum SupplyCalcError {
-    Scan(String),
-}
-
-async fn calculate_circulating_supply_async(bank: &Arc<Bank>) -> Result<u64, SupplyCalcError> {
-    let total_supply = bank.capitalization();
-    let bank = Arc::clone(bank);
-    let non_circulating_supply =
-        tokio::task::spawn_blocking(move || calculate_non_circulating_supply(&bank))
-            .await
-            .expect("Failed to spawn blocking task")
-            .map_err(|e| SupplyCalcError::Scan(e.to_string()))?;
-
-    Ok(total_supply.saturating_sub(non_circulating_supply.lamports))
-}
-
 async fn handle_rest(bank_forks: &RwLock<BankForks>, path: &str) -> Option<String> {
     match path {
-        "/v0/circulating-supply" => {
-            let bank = bank_forks.read().unwrap().root_bank();
-            let supply_result = calculate_circulating_supply_async(&bank).await;
-            match supply_result {
-                Ok(supply) => Some(build_balance_message(supply, false, false)),
-                Err(_) => None,
-            }
-        }
         "/v0/total-supply" => {
             let bank = bank_forks.read().unwrap().root_bank();
             let total_supply = bank.capitalization();
@@ -479,17 +471,18 @@ pub struct JsonRpcServiceConfig<'a> {
     pub block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
     pub blockstore: Arc<Blockstore>,
     pub cluster_info: Arc<ClusterInfo>,
-    pub poh_recorder: Option<Arc<RwLock<PohRecorder>>>,
     pub genesis_hash: Hash,
     pub ledger_path: PathBuf,
     pub validator_exit: Arc<RwLock<Exit>>,
     pub exit: Arc<AtomicBool>,
     pub override_health_check: Arc<AtomicBool>,
     pub optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
+    pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
     pub send_transaction_service_config: send_transaction_service::Config,
     pub max_slots: Arc<MaxSlots>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub max_complete_transaction_status_slot: Arc<AtomicU64>,
+    pub max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
     pub prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     pub rpc_tpu_client_args: RpcTpuClientArgs<'a>,
 }
@@ -509,16 +502,11 @@ impl JsonRpcService {
             config.rpc_config.rpc_blocking_threads,
             config.rpc_config.rpc_niceness_adj,
         );
-        let migration_status = config.bank_forks.read().unwrap().migration_status();
-        let leader_info = config.poh_recorder.clone().map(|recorder| {
-            ClusterTpuInfo::new(
-                config.cluster_info.clone(),
-                recorder,
-                config.block_commitment_cache.clone(),
-                config.leader_schedule_cache.clone(),
-                migration_status.clone(),
-            )
-        });
+        let leader_info = Some(ClusterTpuInfo::new(
+            config.cluster_info.clone(),
+            config.block_commitment_cache.clone(),
+            config.leader_schedule_cache.clone(),
+        ));
 
         let RpcTpuClientArgs(identity_keypair, tpu_client_socket, client_runtime, cancel) =
             config.rpc_tpu_client_args;
@@ -558,12 +546,14 @@ impl JsonRpcService {
             config.exit,
             config.override_health_check,
             config.optimistically_confirmed_bank,
+            config.highest_finalized,
             config.send_transaction_service_config,
             config.max_slots,
             config.leader_schedule_cache,
             tpu_sender,
             client,
             config.max_complete_transaction_status_slot,
+            config.max_complete_and_rooted_transaction_status_slot,
             config.prioritization_fee_cache,
             runtime,
         )?;
@@ -585,12 +575,14 @@ impl JsonRpcService {
         exit: Arc<AtomicBool>,
         override_health_check: Arc<AtomicBool>,
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
+        highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
         send_transaction_service_config: send_transaction_service::Config,
         max_slots: Arc<MaxSlots>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         tpu_sender: TpuSender,
         client: TpuClient,
         max_complete_transaction_status_slot: Arc<AtomicU64>,
+        max_complete_and_rooted_transaction_status_slot: Arc<AtomicU64>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         runtime: Arc<TokioRuntime>,
     ) -> Result<Self, String> {
@@ -600,14 +592,10 @@ impl JsonRpcService {
 
         let health = Arc::new(RpcHealth::new(
             Arc::clone(&optimistically_confirmed_bank),
-            Arc::clone(&blockstore),
+            highest_finalized,
             config.health_check_slot_distance,
             override_health_check,
         ));
-
-        let largest_accounts_cache = Arc::new(RwLock::new(LargestAccountsCache::new(
-            LARGEST_ACCOUNTS_CACHE_DURATION,
-        )));
 
         let exit_bigtable_ledger_upload_service = Arc::new(AtomicBool::new(false));
 
@@ -640,8 +628,7 @@ impl JsonRpcService {
                                 runtime.clone(),
                                 bigtable_ledger_storage.clone(),
                                 blockstore.clone(),
-                                block_commitment_cache.clone(),
-                                max_complete_transaction_status_slot.clone(),
+                                max_complete_and_rooted_transaction_status_slot.clone(),
                                 ConfirmedBlockUploadConfig::default(),
                                 exit_bigtable_ledger_upload_service.clone(),
                             )))
@@ -654,10 +641,9 @@ impl JsonRpcService {
                             bigtable_ledger_upload_service,
                         )
                     })
-                    .unwrap_or_else(|err| {
-                        error!("Failed to initialize BigTable ledger storage: {err:?}");
-                        (None, None)
-                    })
+                    .map_err(|err| {
+                        format!("Failed to initialize BigTable ledger storage: {err:?}")
+                    })?
             } else {
                 (None, None)
             };
@@ -678,10 +664,11 @@ impl JsonRpcService {
             genesis_hash,
             bigtable_ledger_storage,
             optimistically_confirmed_bank,
-            largest_accounts_cache,
+            Arc::new(RankMapCache::new(RANK_MAP_CACHE_CAPACITY)),
             max_slots,
             leader_schedule_cache,
             max_complete_transaction_status_slot,
+            max_complete_and_rooted_transaction_status_slot,
             prioritization_fee_cache,
             Arc::clone(&runtime),
         );
@@ -711,7 +698,6 @@ impl JsonRpcService {
                 if full_api {
                     io.extend_with(rpc_bank::BankDataImpl.to_delegate());
                     io.extend_with(rpc_accounts::AccountsDataImpl.to_delegate());
-                    io.extend_with(rpc_accounts_scan::AccountsScanImpl.to_delegate());
                     io.extend_with(rpc_full::FullImpl.to_delegate());
                 }
 
@@ -846,8 +832,297 @@ mod tests {
             io::Write,
             net::{IpAddr, Ipv4Addr},
         },
-        tokio::runtime::Runtime,
+        tokio::{
+            io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+            runtime::Runtime,
+            sync::oneshot,
+            time::{advance, timeout},
+        },
     };
+
+    struct DropTrackedStream<S> {
+        inner: S,
+        dropped: Option<oneshot::Sender<()>>,
+    }
+
+    impl<S> DropTrackedStream<S> {
+        fn new(inner: S) -> (Self, oneshot::Receiver<()>) {
+            let (sender, receiver) = oneshot::channel();
+            (
+                Self {
+                    inner,
+                    dropped: Some(sender),
+                },
+                receiver,
+            )
+        }
+    }
+
+    impl<S: Stream + Unpin> Stream for DropTrackedStream<S> {
+        type Item = S::Item;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+
+    impl<S> Drop for DropTrackedStream<S> {
+        fn drop(&mut self) {
+            let _ = self.dropped.take().unwrap().send(());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_snapshot_stream_deadline_without_body_polls() {
+        let (stream, dropped) = DropTrackedStream::new(stream::repeat_with(|| {
+            Ok(Bytes::from_static(b"snapshot data"))
+        }));
+        let body = SnapshotStream::new(stream, Duration::from_secs(1));
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(1)).await;
+
+        // Keep the response alive without ever polling it. The sender is blocked by backpressure,
+        // but the source must be released at the deadline anyway.
+        timeout(Duration::from_secs(1), dropped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.try_collect::<Vec<_>>().await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_snapshot_stream_deadline_during_read() {
+        let (stream, dropped) = DropTrackedStream::new(stream::pending::<std::io::Result<Bytes>>());
+        let mut body = SnapshotStream::new(stream, Duration::from_secs(1));
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), dropped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.next().await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_snapshot_stream_drop_cancels_pending_read() {
+        let (started, read_started) = oneshot::channel();
+        let mut started = Some(started);
+        let pending = stream::poll_fn(move |_| {
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+            }
+            Poll::Pending::<Option<std::io::Result<Bytes>>>
+        });
+        let (stream, dropped) = DropTrackedStream::new(pending);
+        let body = SnapshotStream::new(stream, Duration::from_secs(3600));
+        read_started.await.unwrap();
+        drop(body);
+        // Cancellation must not wait for either the read or the transfer deadline.
+        timeout(Duration::from_secs(1), dropped)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_stream_closed_receiver_releases_source() {
+        let (stream, dropped) = DropTrackedStream::new(stream::repeat_with(|| {
+            Ok(Bytes::from_static(b"snapshot data"))
+        }));
+        let SnapshotStream {
+            receiver,
+            _sender_task: sender_task,
+        } = SnapshotStream::new(stream, Duration::from_secs(3600));
+        drop(receiver);
+
+        // Keep the task alive so it observes the closed receiver itself.
+        timeout(Duration::from_secs(1), sender_task)
+            .await
+            .unwrap()
+            .unwrap();
+        dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_stream_completion_and_read_error() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"snapshot ")),
+            Ok(Bytes::from_static(b"data")),
+        ];
+        let (stream, dropped) = DropTrackedStream::new(stream::iter(chunks));
+        let body = hyper::Body::wrap_stream(SnapshotStream::new(stream, Duration::from_secs(60)));
+        assert_eq!(hyper::body::to_bytes(body).await.unwrap(), "snapshot data");
+        dropped.await.unwrap();
+
+        let (stream, dropped) = DropTrackedStream::new(stream::iter([
+            Ok(Bytes::from_static(b"partial snapshot")),
+            Err(std::io::Error::other("read failed")),
+        ]));
+        let body = hyper::Body::wrap_stream(SnapshotStream::new(stream, Duration::from_secs(60)));
+        assert!(hyper::body::to_bytes(body).await.is_err());
+        dropped.await.unwrap();
+    }
+
+    struct WriteBlockedIo {
+        inner: DuplexStream,
+        blocked: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for WriteBlockedIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for WriteBlockedIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if result.is_pending()
+                && let Some(blocked) = self.blocked.take()
+            {
+                let _ = blocked.send(());
+            }
+            result
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_stream_completes_http_response() {
+        let (stream, dropped) =
+            DropTrackedStream::new(stream::iter([Ok(Bytes::from_static(b"snapshot data"))]));
+        let mut body = Some(SnapshotStream::new(stream, Duration::from_secs(60)));
+        let (server_io, mut client_io) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            hyper::server::conn::Http::new()
+                .serve_connection(
+                    WriteBlockedIo {
+                        inner: server_io,
+                        blocked: None,
+                    },
+                    hyper::service::service_fn(move |_| {
+                        let response = hyper::Response::builder()
+                            .header(hyper::header::CONTENT_LENGTH, 13)
+                            .header(hyper::header::CONNECTION, "close")
+                            .body(hyper::Body::wrap_stream(body.take().unwrap()))
+                            .unwrap();
+                        async { Ok::<_, std::convert::Infallible>(response) }
+                    }),
+                )
+                .await
+        });
+        client_io
+            .write_all(b"GET /snapshot.tar.zst HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), client_io.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.ends_with(b"\r\n\r\nsnapshot data"));
+        server.await.unwrap().unwrap();
+        dropped.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_stream_releases_file_with_stalled_http_client() {
+        let directory = get_tmp_ledger_path_auto_delete!();
+        let path = directory.path().join("snapshot.tar.zst");
+        let file = std::fs::File::create(&path).unwrap();
+        let file_size = 1024 * 1024;
+        file.set_len(file_size).unwrap();
+        drop(file);
+        let file = RpcRequestMiddleware::open_no_follow(&path).await.unwrap();
+        let (stream, dropped) =
+            DropTrackedStream::new(FramedRead::new(file, BytesCodec::new()).map_ok(|b| b.freeze()));
+        let body = SnapshotStream::new(stream, Duration::from_secs(3600));
+        let body = Arc::new(std::sync::Mutex::new(Some(body)));
+
+        // A small, bounded transport makes socket backpressure deterministic without depending
+        // on platform-specific TCP buffer sizes. Hyper serves the same streaming HTTP response.
+        let (server_io, mut client_io) = tokio::io::duplex(1024);
+        let (blocked, write_blocked) = oneshot::channel();
+        let server_io = WriteBlockedIo {
+            inner: server_io,
+            blocked: Some(blocked),
+        };
+        let server = tokio::spawn(async move {
+            hyper::server::conn::Http::new()
+                .max_buf_size(8192)
+                .serve_connection(
+                    server_io,
+                    hyper::service::service_fn(move |_| {
+                        let response = hyper::Response::builder()
+                            .header(hyper::header::CONTENT_LENGTH, file_size)
+                            .header(hyper::header::CONNECTION, "close")
+                            .body(hyper::Body::wrap_stream(
+                                body.lock().unwrap().take().unwrap(),
+                            ))
+                            .unwrap();
+                        async { Ok::<_, std::convert::Infallible>(response) }
+                    }),
+                )
+                .await
+        });
+        client_io
+            .write_all(b"GET /snapshot.tar.zst HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut headers = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(client_io.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        timeout(Duration::from_secs(5), write_blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!server.is_finished());
+        std::fs::remove_file(path).unwrap();
+
+        // The client remains connected and stops reading. Advance the clock only after real
+        // file I/O has filled the transport, so it cannot auto-advance during file opening.
+        tokio::time::pause();
+        advance(Duration::from_secs(3600)).await;
+        timeout(Duration::from_secs(1), dropped)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Hyper may already have observed the body abort and closed the connection. Whether
+        // it finishes before or after reads resume, the response must be incomplete.
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(5), client_io.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.len() < file_size as usize);
+        assert!(server.await.unwrap().is_err());
+    }
 
     #[test]
     fn test_rpc_new() {
@@ -905,11 +1180,13 @@ mod tests {
             exit,
             Arc::new(AtomicBool::new(false)),
             optimistically_confirmed_bank,
+            Arc::default(),
             send_transaction_service_config,
             Arc::new(MaxSlots::default()),
             Arc::new(LeaderScheduleCache::default()),
             tpu_sender,
             client,
+            Arc::new(AtomicU64::default()),
             Arc::new(AtomicU64::default()),
             Some(Arc::new(PrioritizationFeeCache::default())),
             runtime,
@@ -950,16 +1227,8 @@ mod tests {
                 handle_rest(&bank_forks, "not-a-supported-rest-api").await
             );
 
-            let circulating_supply = handle_rest(&bank_forks, "/v0/circulating-supply").await;
-            assert!(circulating_supply.is_some());
-
             let total_supply = handle_rest(&bank_forks, "/v0/total-supply").await;
             assert!(total_supply.is_some());
-
-            assert_eq!(
-                handle_rest(&bank_forks, "/v0/circulating-supply").await,
-                handle_rest(&bank_forks, "/v0/total-supply").await
-            );
         });
     }
 
@@ -995,11 +1264,10 @@ mod tests {
     #[test]
     fn test_is_file_get_path() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
         let bank_forks = create_bank_forks();
         let optimistically_confirmed_bank =
             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
-        let health = RpcHealth::stub(optimistically_confirmed_bank, blockstore);
+        let health = RpcHealth::stub(optimistically_confirmed_bank);
 
         let bank_forks = create_bank_forks();
         let rrm = RpcRequestMiddleware::new(
@@ -1123,16 +1391,15 @@ mod tests {
         let runtime = Runtime::new().unwrap();
 
         let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
         let genesis_path = ledger_path.path().join(DEFAULT_GENESIS_ARCHIVE);
         let bank_forks = create_bank_forks();
         let optimistically_confirmed_bank =
             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
-        let rrm = RpcRequestMiddleware::new(
+        let mut rrm = RpcRequestMiddleware::new(
             ledger_path.path().to_path_buf(),
             None,
             bank_forks,
-            RpcHealth::stub(optimistically_confirmed_bank, blockstore),
+            RpcHealth::stub(optimistically_confirmed_bank),
         );
 
         // File does not exist => request should fail.
@@ -1156,6 +1423,12 @@ mod tests {
             let response = runtime.block_on(response);
             let response = response.unwrap();
             assert_eq!(response.status(), 200);
+            assert_eq!(
+                runtime
+                    .block_on(hyper::body::to_bytes(response.into_body()))
+                    .unwrap(),
+                "should be ok"
+            );
         } else {
             panic!("Unexpected RequestMiddlewareAction variant");
         }
@@ -1165,7 +1438,7 @@ mod tests {
             let mut file = std::fs::File::create(ledger_path.path().join("wrong")).unwrap();
             file.write_all(b"wrong file").unwrap();
         }
-        symlink::symlink_file("wrong", &genesis_path).unwrap();
+        agave_fs::symlink("wrong", &genesis_path).unwrap();
 
         // File is a symbolic link => request should fail.
         let action = rrm.process_file_get(DEFAULT_GENESIS_DOWNLOAD_PATH);
@@ -1175,6 +1448,35 @@ mod tests {
             assert_ne!(response.status(), 200);
         } else {
             panic!("Unexpected RequestMiddlewareAction variant");
+        }
+
+        rrm.snapshot_config = Some(SnapshotConfig {
+            full_snapshot_archives_dir: ledger_path.path().to_path_buf(),
+            incremental_snapshot_archives_dir: ledger_path.path().to_path_buf(),
+            ..SnapshotConfig::default()
+        });
+        for path in [
+            "/snapshot-100-AvFf9oS8A8U78HdjT9YG2sTTThLHJZmhaMn2g8vkWYnr.tar.zst",
+            "/incremental-snapshot-100-200-AvFf9oS8A8U78HdjT9YG2sTTThLHJZmhaMn2g8vkWYnr.tar.zst",
+        ] {
+            let contents = b"snapshot contents";
+            std::fs::write(ledger_path.path().join(&path[1..]), contents).unwrap();
+            let action = rrm.process_file_get(path);
+            assert!(matches!(action, RequestMiddlewareAction::Respond { .. }));
+            if let RequestMiddlewareAction::Respond { response, .. } = action {
+                runtime.block_on(async {
+                    let response = response.await.unwrap();
+                    assert_eq!(response.status(), 200);
+                    assert_eq!(
+                        response.headers()[hyper::header::CONTENT_LENGTH],
+                        contents.len().to_string()
+                    );
+                    assert_eq!(
+                        hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                        &contents[..]
+                    );
+                });
+            }
         }
     }
 }

@@ -1,12 +1,12 @@
+#[cfg(test)]
+use smallvec::SmallVec;
 use {
     super::{
         committer::{CommitTransactionDetails, Committer},
         leader_slot_timing_metrics::LeaderExecuteAndCommitTimings,
+        qos_service::QosService,
         scheduler_messages::MaxAge,
     },
-    smallvec::SmallVec,
-    solana_cost_model::{cost_model::CostModel, transaction_cost::TransactionCost},
-    solana_hash::Hash,
     solana_measure::measure_us,
     solana_poh::{
         poh_recorder::PohRecorderError,
@@ -14,22 +14,20 @@ use {
     },
     solana_runtime::{
         bank::{
-            Bank, LoadAndExecuteTransactionsOutput, ProcessedTransactionCounts,
-            entry_bytes_budget::EntryBytesReserveError,
+            Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
         },
-        transaction_batch::TransactionBatch,
+        transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
-    solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_runtime_transaction::transaction_with_meta::{
+        StaticMessageWithMeta, TransactionWithMeta,
+    },
     solana_svm::{
-        account_loader::validate_fee_payer,
+        account_loader::{TransactionCheckResult, fee_payer_load_filter, validate_fee_payer},
         transaction_error_metrics::TransactionErrorMetrics,
-        transaction_processing_result::{
-            TransactionProcessingResult, TransactionProcessingResultExtensions,
-        },
+        transaction_processing_result::TransactionProcessingResultExtensions,
         transaction_processor::{ExecutionRecordingConfig, TransactionProcessingConfig},
     },
-    solana_transaction_error::TransactionError,
-    solana_vote::vote_parser,
+    solana_transaction_error::{TransactionError, TransactionResult},
     std::num::Saturating,
 };
 
@@ -42,6 +40,9 @@ const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry>
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
+    /// Execute against the current bank without reserving costs, locking accounts,
+    /// recording entries, or committing results.
+    pub simulate: bool,
     /// Should failing transactions within the batch be dropped (no fee charged
     /// & not committed).
     pub drop_on_failure: bool,
@@ -81,12 +82,7 @@ pub struct ProcessTransactionBatchOutput {
 }
 
 pub struct ExecuteAndCommitTransactionsOutput {
-    // The number of transactions filtered out by the cost model
-    pub(crate) cost_model_throttled_transactions_count: u64,
-    // Amount of time spent running the cost model
-    pub(crate) cost_model_us: u64,
-    // Transactions counts reported to `ConsumeWorkerMetrics` and then
-    // accumulated later for `LeaderSlotMetrics`
+    // Transaction counts reported to `ConsumeWorkerMetrics`.
     pub(crate) transaction_counts: LeaderProcessedTransactionCounts,
     // Transactions that either were not executed, or were executed and failed to be committed due
     // to the block ending.
@@ -129,6 +125,7 @@ impl Consumer {
         }
     }
 
+    #[cfg(test)]
     pub fn process_and_record_transactions(
         &self,
         bank: &Bank,
@@ -137,32 +134,21 @@ impl Consumer {
         let mut error_counters = TransactionErrorMetrics::default();
         let pre_results =
             SmallVec::<[_; TARGET_NUM_TRANSACTIONS_PER_BATCH]>::from_elem(Ok(()), txs.len());
-        let check_results = bank.check_transactions(
+        let check_results = Self::check_transactions_for_scheduling(
+            bank,
             txs,
             &pre_results,
             bank.max_processing_age(),
-            true,
             &mut error_counters,
         );
-        let check_results = check_results
-            .into_iter()
-            .zip(txs.iter())
-            .map(|(result, tx)| match result {
-                Ok(_) => {
-                    if bank.vote_only_bank() && !vote_parser::is_valid_vote_only_transaction(tx) {
-                        Err(TransactionError::SanitizeFailure)
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(err) => Err(err),
-            });
+        let check_results = check_results.into_iter().map(|result| result.map(|_| ()));
 
         let mut output = self.process_and_record_transactions_with_pre_results(
             bank,
             txs,
             check_results,
             &ExecutionFlags {
+                simulate: false,
                 drop_on_failure: false,
                 all_or_nothing: false,
             },
@@ -203,17 +189,64 @@ impl Consumer {
         pre_results: impl Iterator<Item = Result<(), TransactionError>>,
         flags: &ExecutionFlags,
     ) -> ProcessTransactionBatchOutput {
-        // Only lock accounts for transactions that passed pre-lock checks;
+        if flags.simulate {
+            let batch =
+                TransactionBatch::new(pre_results.collect(), bank, OwnedOrBorrowed::Borrowed(txs));
+            // The batch did not acquire account locks.
+            let mut batch = batch;
+            batch.set_needs_unlock(false);
+            return ProcessTransactionBatchOutput {
+                cost_model_throttled_transactions_count: 0,
+                cost_model_us: 0,
+                execute_and_commit_transactions_output: self
+                    .execute_and_commit_transactions_locked(bank, &batch, flags),
+            };
+        }
+
+        let (
+            (transaction_qos_cost_results, cost_model_throttled_transactions_count),
+            cost_model_us,
+        ) = measure_us!(QosService::select_and_accumulate_transaction_costs(
+            bank,
+            txs,
+            pre_results
+        ));
+
+        // Only lock accounts for those transactions are selected for the block;
         // Once accounts are locked, other threads cannot encode transactions that will modify the
         // same account state
-        let (batch, lock_us) =
-            measure_us!(bank.prepare_sanitized_batch_with_results(txs, pre_results));
+        let (batch, lock_us) = measure_us!(bank.prepare_sanitized_batch_with_results(
+            txs,
+            transaction_qos_cost_results.iter().map(|r| match r {
+                Ok(_cost) => Ok(()),
+                Err(err) => Err(err.clone()),
+            })
+        ));
 
+        // retryable_txs includes AccountInUse, WouldExceedMaxBlockCostLimit
+        // WouldExceedMaxAccountCostLimit, WouldExceedMaxVoteCostLimit
+        // and WouldExceedMaxAccountDataCostLimit
         let execute_and_commit_transactions_output =
             self.execute_and_commit_transactions_locked(bank, &batch, flags);
 
         // Once the accounts are new transactions can enter the pipeline to process them
         let (_, unlock_us) = measure_us!(drop(batch));
+
+        let ExecuteAndCommitTransactionsOutput {
+            ref commit_transactions_result,
+            ..
+        } = execute_and_commit_transactions_output;
+
+        // Costs of all transactions are added to the cost_tracker before processing.
+        // To ensure accurate tracking of compute units, transactions that ultimately
+        // were not included in the block should have their cost removed, the rest
+        // should update with their actually consumed units.
+        QosService::remove_or_update_costs(
+            txs.iter(),
+            transaction_qos_cost_results.iter(),
+            commit_transactions_result.as_ref().ok(),
+            bank,
+        );
 
         debug!(
             "bank: {} lock: {}us unlock: {}us txs_len: {}",
@@ -224,9 +257,8 @@ impl Consumer {
         );
 
         ProcessTransactionBatchOutput {
-            cost_model_throttled_transactions_count: execute_and_commit_transactions_output
-                .cost_model_throttled_transactions_count,
-            cost_model_us: execute_and_commit_transactions_output.cost_model_us,
+            cost_model_throttled_transactions_count,
+            cost_model_us,
             execute_and_commit_transactions_output,
         }
     }
@@ -237,7 +269,8 @@ impl Consumer {
         batch: &TransactionBatch<impl TransactionWithMeta>,
         flags: &ExecutionFlags,
     ) -> ExecuteAndCommitTransactionsOutput {
-        let transaction_status_sender_enabled = self.committer.transaction_status_sender_enabled();
+        let transaction_status_sender_enabled =
+            !flags.simulate && self.committer.transaction_status_sender_enabled();
         let mut execute_and_commit_timings = LeaderExecuteAndCommitTimings::default();
 
         let mut error_counters = TransactionErrorMetrics::default();
@@ -246,13 +279,41 @@ impl Consumer {
             .iter()
             .enumerate()
             .filter_map(|(index, res)| match res {
-                // Account lock conflicts are immediately retryable.
+                // following are retryable errors
                 Err(TransactionError::AccountInUse) => {
                     error_counters.account_in_use += 1;
                     // locking failure due to vote conflict or jito - immediately retry.
                     Some(RetryableIndex {
                         index,
                         immediately_retryable: true,
+                    })
+                }
+                Err(TransactionError::WouldExceedMaxBlockCostLimit) => {
+                    error_counters.would_exceed_max_block_cost_limit += 1;
+                    Some(RetryableIndex {
+                        index,
+                        immediately_retryable: false,
+                    })
+                }
+                Err(TransactionError::WouldExceedMaxVoteCostLimit) => {
+                    error_counters.would_exceed_max_vote_cost_limit += 1;
+                    Some(RetryableIndex {
+                        index,
+                        immediately_retryable: false,
+                    })
+                }
+                Err(TransactionError::WouldExceedMaxAccountCostLimit) => {
+                    error_counters.would_exceed_max_account_cost_limit += 1;
+                    Some(RetryableIndex {
+                        index,
+                        immediately_retryable: false,
+                    })
+                }
+                Err(TransactionError::WouldExceedAccountDataBlockLimit) => {
+                    error_counters.would_exceed_account_data_block_limit += 1;
+                    Some(RetryableIndex {
+                        index,
+                        immediately_retryable: false,
                     })
                 }
                 // following are non-retryable errors
@@ -265,15 +326,45 @@ impl Consumer {
             })
             .collect();
 
+        // This guard allows bank retirement to wait for load/execution-side effects before shared
+        // state for the slot is purged.
+        let tx_execution_guard = bank.try_enter_transaction_execution();
+        let Some(tx_execution_guard) = tx_execution_guard else {
+            // This bank is being quiesced! Early exit.
+            retryable_transaction_indexes.extend(
+                batch
+                    .lock_results()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, result)| {
+                        result.is_ok().then_some(RetryableIndex {
+                            index,
+                            immediately_retryable: true,
+                        })
+                    }),
+            );
+            retryable_transaction_indexes.sort_unstable();
+            retryable_transaction_indexes.dedup();
+            return ExecuteAndCommitTransactionsOutput {
+                transaction_counts: LeaderProcessedTransactionCounts {
+                    attempted_processing_count: batch.sanitized_transactions().len() as u64,
+                    ..LeaderProcessedTransactionCounts::default()
+                },
+                retryable_transaction_indexes,
+                commit_transactions_result: Err(PohRecorderError::MaxHeightReached),
+                execute_and_commit_timings,
+                error_counters,
+            };
+        };
+
         let (load_and_execute_transactions_output, load_execute_us) =
-            measure_us!(bank.load_and_execute_transactions(
+            measure_us!(tx_execution_guard.load_and_execute_transactions(
                 batch,
                 bank.max_processing_age(),
                 &mut execute_and_commit_timings.execute_timings,
                 &mut error_counters,
                 TransactionProcessingConfig {
                     account_overrides: None,
-                    check_program_deployment_slot: bank.check_program_deployment_slot(),
                     log_messages_bytes_limit: self.log_messages_bytes_limit,
                     limit_to_load_programs: true,
                     recording_config: ExecutionRecordingConfig::new_single_setting(
@@ -283,67 +374,16 @@ impl Consumer {
                     all_or_nothing: flags.all_or_nothing,
                     strict_nonce_size_check: true,
                     drop_noop_transactions: true,
+                    drop_bail_out_transactions: true,
                 }
             ));
         execute_and_commit_timings.load_execute_us = load_execute_us;
 
         let LoadAndExecuteTransactionsOutput {
-            mut processing_results,
-            mut processed_counts,
+            processing_results,
+            processed_counts,
             balance_collector,
         } = load_and_execute_transactions_output;
-
-        // Calculate actual transaction costs before blocking freeze. Processed
-        // transactions' costs are added to Cost Tracker while holding bank
-        // freeze_lock, ensuring cost_update_service to report finalized stats.
-        let (transaction_costs, mut cost_model_us) =
-            measure_us!(Self::calculate_processed_transaction_costs(
-                bank,
-                batch.sanitized_transactions(),
-                &processing_results,
-            ));
-
-        let (freeze_lock, freeze_lock_us) = measure_us!(bank.freeze_lock());
-        execute_and_commit_timings.freeze_lock_us = freeze_lock_us;
-        let bank_already_frozen = *freeze_lock != Hash::default();
-        if bank_already_frozen {
-            let transaction_counts = LeaderProcessedTransactionCounts {
-                processed_count: processed_counts.processed_transactions_count,
-                processed_with_successful_result_count: processed_counts
-                    .processed_with_successful_result_count,
-                attempted_processing_count: processing_results.len() as u64,
-            };
-            Self::extend_processed_retryable_transaction_indexes(
-                &mut retryable_transaction_indexes,
-                &processing_results,
-            );
-
-            return ExecuteAndCommitTransactionsOutput {
-                cost_model_throttled_transactions_count: 0,
-                cost_model_us,
-                transaction_counts,
-                retryable_transaction_indexes,
-                commit_transactions_result: Err(PohRecorderError::MaxHeightReached),
-                execute_and_commit_timings,
-                error_counters,
-            };
-        }
-
-        let ((transaction_costs, mut actual_cost_retryable_transaction_indexes), cost_add_us) =
-            measure_us!(Self::try_add_processed_transaction_costs(
-                bank,
-                batch.sanitized_transactions(),
-                transaction_costs,
-                &mut processing_results,
-                &mut processed_counts,
-                &mut error_counters,
-                flags.all_or_nothing,
-            ));
-        cost_model_us = cost_model_us.saturating_add(cost_add_us);
-        let cost_model_throttled_transactions_count =
-            actual_cost_retryable_transaction_indexes.len() as u64;
-        retryable_transaction_indexes.append(&mut actual_cost_retryable_transaction_indexes);
-        retryable_transaction_indexes.sort_unstable();
 
         let transaction_counts = LeaderProcessedTransactionCounts {
             processed_count: processed_counts.processed_transactions_count,
@@ -351,6 +391,18 @@ impl Consumer {
                 .processed_with_successful_result_count,
             attempted_processing_count: processing_results.len() as u64,
         };
+
+        if flags.simulate {
+            let commit_results = Bank::create_commit_results(processing_results);
+            let commit_transaction_statuses = Committer::transaction_details(&commit_results);
+            return ExecuteAndCommitTransactionsOutput {
+                transaction_counts,
+                retryable_transaction_indexes,
+                commit_transactions_result: Ok(commit_transaction_statuses),
+                execute_and_commit_timings,
+                error_counters,
+            };
+        }
 
         let mut entry_bytes = SERIALIZED_ENTRIES_OVERHEAD;
         let (processed_transactions, processing_results_to_transactions_us) = measure_us!({
@@ -367,6 +419,13 @@ impl Consumer {
             }
             processed_transactions
         });
+
+        // Handoff from the execution guard to the traditional freeze lock before recording. A
+        // normal freeze only waits for this record/commit section, while bank retirement first
+        // waits for execution guards and then for this lock.
+        let (freeze_lock, freeze_lock_us) = measure_us!(bank.freeze_lock());
+        execute_and_commit_timings.freeze_lock_us = freeze_lock_us;
+        drop(tx_execution_guard);
 
         let reserved_bytes =
             bank.entry_bytes_budget()
@@ -395,16 +454,20 @@ impl Consumer {
         };
 
         if let Err(recorder_err) = recording_result {
-            Self::remove_added_transaction_costs(bank, &transaction_costs);
+            retryable_transaction_indexes.extend(processing_results.iter().enumerate().filter_map(
+                |(index, processing_result)| {
+                    processing_result.was_processed().then_some(RetryableIndex {
+                        index,
+                        immediately_retryable: true, // recording errors are always immediately retryable
+                    })
+                },
+            ));
 
-            Self::extend_processed_retryable_transaction_indexes(
-                &mut retryable_transaction_indexes,
-                &processing_results,
-            );
+            // retryable indexes are expected to be sorted - in this case the
+            // `extend` can cause that assumption to be violated.
+            retryable_transaction_indexes.sort_unstable();
 
             return ExecuteAndCommitTransactionsOutput {
-                cost_model_throttled_transactions_count,
-                cost_model_us,
                 transaction_counts,
                 retryable_transaction_indexes,
                 commit_transactions_result: Err(recorder_err),
@@ -459,8 +522,6 @@ impl Consumer {
         );
 
         ExecuteAndCommitTransactionsOutput {
-            cost_model_throttled_transactions_count,
-            cost_model_us,
             transaction_counts,
             retryable_transaction_indexes,
             commit_transactions_result: Ok(commit_transaction_statuses),
@@ -469,247 +530,20 @@ impl Consumer {
         }
     }
 
-    fn extend_processed_retryable_transaction_indexes(
-        retryable_transaction_indexes: &mut Vec<RetryableIndex>,
-        processing_results: &[TransactionProcessingResult],
-    ) {
-        retryable_transaction_indexes.extend(processing_results.iter().enumerate().filter_map(
-            |(index, processing_result)| {
-                processing_result.was_processed().then_some(RetryableIndex {
-                    index,
-                    immediately_retryable: true, // block-ending errors are immediately retryable
-                })
-            },
-        ));
-
-        // retryable indexes are expected to be sorted - in this case the
-        // `extend` can cause that assumption to be violated.
-        retryable_transaction_indexes.sort_unstable();
-    }
-
-    fn calculate_processed_transaction_costs<'a, Tx: TransactionWithMeta>(
+    pub(crate) fn check_transactions_for_scheduling<Tx: TransactionWithMeta>(
         bank: &Bank,
-        transactions: &'a [Tx],
-        processing_results: &[TransactionProcessingResult],
-    ) -> Vec<Option<TransactionCost<'a, Tx>>> {
-        let mut transaction_costs = Vec::with_capacity(processing_results.len());
-
-        for (tx, processing_result) in transactions.iter().zip(processing_results) {
-            let Some((executed_units, loaded_accounts_data_size)) = processing_result
-                .processed_transaction()
-                .map(|processed_tx| {
-                    (
-                        processed_tx.executed_units(),
-                        processed_tx.loaded_accounts_data_size(),
-                    )
-                })
-            else {
-                transaction_costs.push(None);
-                continue;
-            };
-
-            transaction_costs.push(Some(CostModel::calculate_cost_for_executed_transaction(
-                tx,
-                executed_units,
-                loaded_accounts_data_size,
-                &bank.feature_set,
-            )));
-        }
-
-        transaction_costs
-    }
-
-    /// Returns `(added_transaction_costs, retryable_indexes)`.
-    ///
-    /// `added_transaction_costs` has one entry per input transaction. `Some(cost)` means
-    /// the processed transaction's actual cost was added to the cost tracker.
-    /// `None` means no cost added for that transaction due to: the transaction was
-    /// not processed, its cost was rejected by the cost tracker, a prior
-    /// cost-tracker rejection canceled the rest of the batch, or an
-    /// all-or-nothing cost failure rolled back the batch.
-    fn try_add_processed_transaction_costs<'a, Tx: TransactionWithMeta>(
-        bank: &Bank,
-        transactions: &'a [Tx],
-        mut transaction_costs: Vec<Option<TransactionCost<'a, Tx>>>,
-        processing_results: &mut [TransactionProcessingResult],
-        processed_counts: &mut ProcessedTransactionCounts,
+        txs: &[impl core::borrow::Borrow<Tx>],
+        lock_results: &[TransactionResult<()>],
+        max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
-        all_or_nothing: bool,
-    ) -> (Vec<Option<TransactionCost<'a, Tx>>>, Vec<RetryableIndex>) {
-        let mut retryable_transaction_indexes = Vec::with_capacity(processing_results.len());
-        let mut all_or_nothing_error = None;
-        let mut remaining_batch_error = None;
-        let mut cost_tracker = bank.write_cost_tracker().unwrap();
-
-        for (index, transaction_cost) in transaction_costs.iter_mut().enumerate() {
-            let Some(cost) = transaction_cost.as_ref() else {
-                continue;
-            };
-
-            match cost_tracker.try_add(cost) {
-                Ok(_) => {}
-                Err(err) => {
-                    let transaction_error = TransactionError::from(err);
-                    *transaction_cost = None;
-                    if all_or_nothing {
-                        all_or_nothing_error = Some((index, transaction_error));
-                        break;
-                    } else {
-                        remaining_batch_error = Some((index, transaction_error));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some((failed_index, transaction_error)) = all_or_nothing_error {
-            for transaction_cost in transaction_costs[..failed_index].iter().flatten() {
-                cost_tracker.remove(transaction_cost);
-            }
-            transaction_costs.iter_mut().for_each(|cost| *cost = None);
-            retryable_transaction_indexes.clear();
-
-            Self::cancel_processed_transactions_for_retry(
-                transactions,
-                processing_results,
-                processed_counts,
-                error_counters,
-                &mut retryable_transaction_indexes,
-                failed_index,
-                &transaction_error,
-                0,
-            );
-        } else if let Some((failed_index, transaction_error)) = remaining_batch_error {
-            transaction_costs[failed_index..]
-                .iter_mut()
-                .for_each(|cost| *cost = None);
-
-            Self::cancel_processed_transactions_for_retry(
-                transactions,
-                processing_results,
-                processed_counts,
-                error_counters,
-                &mut retryable_transaction_indexes,
-                failed_index,
-                &transaction_error,
-                failed_index,
-            );
-        }
-
-        (transaction_costs, retryable_transaction_indexes)
-    }
-
-    fn cancel_processed_transactions_for_retry<Tx: TransactionWithMeta>(
-        transactions: &[Tx],
-        processing_results: &mut [TransactionProcessingResult],
-        processed_counts: &mut ProcessedTransactionCounts,
-        error_counters: &mut TransactionErrorMetrics,
-        retryable_transaction_indexes: &mut Vec<RetryableIndex>,
-        failed_index: usize,
-        transaction_error: &TransactionError,
-        start_index: usize,
-    ) {
-        for (index, (tx, processing_result)) in transactions
-            .iter()
-            .zip(processing_results.iter_mut())
-            .enumerate()
-            .skip(start_index)
-        {
-            if processing_result.was_processed() {
-                Self::decrement_processed_counts(tx, processing_result, processed_counts);
-                let retry_error = if index == failed_index {
-                    transaction_error.clone()
-                } else {
-                    TransactionError::CommitCancelled
-                };
-                Self::accumulate_post_execution_transaction_error(
-                    processing_result,
-                    &retry_error,
-                    error_counters,
-                );
-                *processing_result = Err(retry_error);
-                retryable_transaction_indexes.push(RetryableIndex {
-                    index,
-                    // The cost-limit failure should be held until a later retry opportunity.
-                    // Transactions canceled behind it did not fail cost are immediately retryable..
-                    immediately_retryable: index != failed_index,
-                });
-            }
-        }
-    }
-
-    fn accumulate_post_execution_transaction_error(
-        previous_processing_result: &TransactionProcessingResult,
-        transaction_error: &TransactionError,
-        error_counters: &mut TransactionErrorMetrics,
-    ) {
-        // To avoid double counting, only increment `total` by 1 if a successful transaction
-        // is turned into error (eg cost limit error, or CommitCancelled).
-        if previous_processing_result.flattened_result().is_ok() {
-            error_counters.total += 1;
-        }
-        Self::accumulate_cost_limit_error(transaction_error, error_counters);
-    }
-
-    fn remove_added_transaction_costs<Tx: TransactionWithMeta>(
-        bank: &Bank,
-        transaction_costs: &[Option<TransactionCost<'_, Tx>>],
-    ) {
-        let mut cost_tracker = bank.write_cost_tracker().unwrap();
-        for transaction_cost in transaction_costs.iter().flatten() {
-            cost_tracker.remove(transaction_cost);
-        }
-    }
-
-    fn decrement_processed_counts(
-        transaction: &impl TransactionWithMeta,
-        processing_result: &TransactionProcessingResult,
-        processed_counts: &mut ProcessedTransactionCounts,
-    ) {
-        processed_counts.processed_transactions_count = processed_counts
-            .processed_transactions_count
-            .saturating_sub(1);
-        processed_counts.signature_count = processed_counts
-            .signature_count
-            .saturating_sub(transaction.signature_details().num_transaction_signatures());
-
-        if !transaction.is_simple_vote_transaction() {
-            processed_counts.processed_non_vote_transactions_count = processed_counts
-                .processed_non_vote_transactions_count
-                .saturating_sub(1);
-        }
-
-        if processing_result.was_processed_with_successful_result() {
-            processed_counts.processed_with_successful_result_count = processed_counts
-                .processed_with_successful_result_count
-                .saturating_sub(1);
-        }
-    }
-
-    fn accumulate_cost_limit_error(
-        transaction_error: &TransactionError,
-        error_counters: &mut TransactionErrorMetrics,
-    ) {
-        match transaction_error {
-            TransactionError::WouldExceedMaxBlockCostLimit => {
-                error_counters.would_exceed_max_block_cost_limit += 1;
-            }
-            TransactionError::WouldExceedMaxVoteCostLimit => {
-                error_counters.would_exceed_max_vote_cost_limit += 1;
-            }
-            TransactionError::WouldExceedMaxAccountCostLimit => {
-                error_counters.would_exceed_max_account_cost_limit += 1;
-            }
-            TransactionError::WouldExceedAccountDataBlockLimit => {
-                error_counters.would_exceed_account_data_block_limit += 1;
-            }
-            _ => {}
-        }
+    ) -> Vec<TransactionCheckResult> {
+        bank.check_transactions_external(txs, lock_results, max_age, false, error_counters)
+            .0
     }
 
     pub fn check_fee_payer_unlocked(
         bank: &Bank,
-        transaction: &impl TransactionWithMeta,
+        transaction: &impl StaticMessageWithMeta,
         error_counters: &mut TransactionErrorMetrics,
     ) -> Result<(), TransactionError> {
         let fee_payer = transaction.fee_payer();
@@ -720,11 +554,9 @@ impl Consumer {
             transaction_configuration.priority_fee_lamports,
             bank.fee_features(),
         );
-        let (mut fee_payer_account, _slot) = bank
-            .rc
-            .accounts
-            .load_with_fixed_root(&bank.ancestors, fee_payer)
-            .ok_or(TransactionError::AccountNotFound)?;
+        let mut fee_payer_account = bank
+            .get_account_if(fee_payer, fee_payer_load_filter)
+            .ok_or(TransactionError::InvalidAccountForFee)?;
 
         validate_fee_payer(
             &mut fee_payer_account,
@@ -732,9 +564,6 @@ impl Consumer {
             error_counters,
             &bank.rent_collector().rent,
             fee,
-            bank.feature_set
-                .snapshot()
-                .relax_post_exec_min_balance_check,
         )
     }
 }
@@ -746,15 +575,15 @@ mod tests {
         crate::banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
         agave_reserved_account_keys::ReservedAccountKeys,
         crossbeam_channel::bounded,
-        solana_account::{AccountSharedData, state_traits::StateMut},
+        solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
             state::{AddressLookupTable, LookupTableMeta},
         },
-        solana_cost_model::{cost_model::CostModel, cost_tracker::CostTrackerLimits},
+        solana_cost_model::cost_model::CostModel,
         solana_fee_calculator::FeeCalculator,
         solana_hash::Hash,
-        solana_instruction::error::InstructionError,
+        solana_instruction_error::InstructionError,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_ledger::genesis_utils::{
@@ -781,6 +610,7 @@ mod tests {
             Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
         },
         std::{
+            assert_matches,
             borrow::Cow,
             slice,
             sync::{Arc, RwLock},
@@ -797,20 +627,13 @@ mod tests {
     }
 
     fn setup_test(transaction_status_sender: Option<TransactionStatusSender>) -> TestFrame {
-        setup_test_with_lamports(10_000, transaction_status_sender)
-    }
-
-    fn setup_test_with_lamports(
-        lamports: u64,
-        transaction_status_sender: Option<TransactionStatusSender>,
-    ) -> TestFrame {
         agave_logger::setup();
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_leader(
-            lamports,
+            10_000,
             &Pubkey::new_unique(),
             bootstrap_validator_stake_lamports(),
         );
@@ -821,8 +644,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
         record_receiver.restart(bank.bank_id());
 
-        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
-        let committer = Committer::new(transaction_status_sender, replay_vote_sender, None);
+        let committer = Committer::new(transaction_status_sender, None);
         let consumer = Consumer::new(committer, recorder, None);
 
         TestFrame {
@@ -844,8 +666,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
         record_receiver.restart(bank.bank_id());
 
-        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
-        let committer = Committer::new(None, replay_vote_sender, None);
+        let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
         consumer.process_and_record_transactions(&bank, &transactions)
     }
@@ -865,13 +686,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_simulate_executes_without_shared_resource_changes() {
+        let TestFrame {
+            mint_keypair,
+            bank,
+            mut record_receiver,
+            consumer,
+            ..
+        } = setup_test(None);
+        let recipient = Pubkey::new_unique();
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            1,
+            bank.last_blockhash(),
+        )]);
+        bank.write_cost_tracker().unwrap().set_limits(
+            solana_cost_model::cost_tracker::CostTrackerLimits::new(0, 0, 0),
+        );
+        let payer_balance = bank.get_balance(&mint_keypair.pubkey());
+        let block_cost = bank.read_cost_tracker().unwrap().block_cost();
+
+        let output = consumer.process_and_record_transactions_with_pre_results(
+            &bank,
+            &transactions,
+            std::iter::once(Ok(())),
+            &ExecutionFlags {
+                simulate: true,
+                drop_on_failure: false,
+                all_or_nothing: false,
+            },
+        );
+        let details = output
+            .execute_and_commit_transactions_output
+            .commit_transactions_result
+            .unwrap();
+        assert!(matches!(
+            details.as_slice(),
+            [CommitTransactionDetails::Committed { result: Ok(()), .. }]
+        ));
+        assert_eq!(bank.get_balance(&mint_keypair.pubkey()), payer_balance);
+        assert_eq!(bank.get_balance(&recipient), 0);
+        assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), block_cost);
+        record_receiver.shutdown();
+        assert!(record_receiver.drain().next().is_none());
+    }
+
     fn store_nonce_account(
         bank: &Bank,
         account_address: Pubkey,
         nonce_state: nonce::state::State,
     ) -> AccountSharedData {
-        let mut account =
-            AccountSharedData::new(1, nonce::state::State::size(), &system_program::id());
+        let mut account = AccountSharedData::new_with_data(
+            1,
+            vec![0; nonce::state::State::size()],
+            &system_program::id(),
+        );
         account
             .set_state(&nonce::versions::Versions::new(nonce_state))
             .unwrap();
@@ -886,9 +757,8 @@ mod tests {
         address_lookup_table: AddressLookupTable<'static>,
     ) -> AccountSharedData {
         let data = address_lookup_table.serialize_for_tests().unwrap();
-        let mut account =
-            AccountSharedData::new(1, data.len(), &address_lookup_table::program::id());
-        account.set_data(data);
+        let account =
+            AccountSharedData::new_with_data(1, data, &address_lookup_table::program::id());
         bank.store_account(&account_address, &account);
 
         account
@@ -979,64 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bank_process_and_record_transactions_already_frozen() {
-        let TestFrame {
-            mint_keypair,
-            bank,
-            bank_forks: _bank_forks,
-            record_receiver,
-            consumer,
-        } = setup_test(None);
-
-        let pubkey = solana_pubkey::new_rand();
-        let transactions = sanitize_transactions(vec![system_transaction::transfer(
-            &mint_keypair,
-            &pubkey,
-            1,
-            bank.confirmed_last_blockhash(),
-        )]);
-
-        bank.freeze();
-        assert_ne!(bank.hash(), Hash::default());
-
-        let process_transactions_batch_output =
-            consumer.process_and_record_transactions(&bank, &transactions);
-
-        let ExecuteAndCommitTransactionsOutput {
-            transaction_counts,
-            retryable_transaction_indexes,
-            commit_transactions_result,
-            ..
-        } = process_transactions_batch_output.execute_and_commit_transactions_output;
-        assert_eq!(
-            transaction_counts,
-            LeaderProcessedTransactionCounts {
-                attempted_processing_count: 1,
-                processed_count: 1,
-                processed_with_successful_result_count: 1,
-            }
-        );
-        assert_eq!(
-            retryable_transaction_indexes,
-            vec![RetryableIndex {
-                index: 0,
-                immediately_retryable: true,
-            }]
-        );
-        assert_matches!(
-            commit_transactions_result,
-            Err(PohRecorderError::MaxHeightReached)
-        );
-
-        let cost_tracker = bank.read_cost_tracker().unwrap();
-        assert_eq!(cost_tracker.transaction_count(), 0);
-        assert_eq!(cost_tracker.block_cost(), 0);
-        drop(cost_tracker);
-        assert!(record_receiver.try_recv().is_err());
-        assert_eq!(bank.get_balance(&pubkey), 0);
-    }
-
-    #[test]
     fn test_bank_nonce_update_blockhash_queried_before_transaction_record() {
         let TestFrame {
             mint_keypair,
@@ -1114,14 +926,12 @@ mod tests {
             consumer,
         } = setup_test(None);
 
-        let pubkey = solana_pubkey::new_rand();
-        let transactions = {
-            let mut tx =
-                system_transaction::transfer(&mint_keypair, &pubkey, 1, bank.last_blockhash());
-            // Add duplicate account key
-            tx.message.account_keys.push(pubkey);
-            sanitize_transactions(vec![tx])
-        };
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            1,
+            Hash::new_unique(), // Blockhash is not in the bank's recent blockhash queue.
+        )]);
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -1146,7 +956,7 @@ mod tests {
             commit_transactions_result.ok(),
             Some(vec![
                 CommitTransactionDetails::NotCommitted(
-                    TransactionError::AccountLoadedTwice
+                    TransactionError::BlockhashNotFound
                 );
                 1
             ])
@@ -1319,247 +1129,13 @@ mod tests {
         assert_eq!(
             commit_transactions_result.ok(),
             Some(vec![CommitTransactionDetails::NotCommitted(
-                TransactionError::AccountNotFound
+                TransactionError::InvalidAccountForFee
             )])
         );
 
         // and the cost tracker is unchanged after processing it
         assert_eq!(get_block_cost(), 0);
         assert_eq!(get_tx_count(), 0);
-    }
-
-    #[test]
-    fn test_actual_cost_limit_rejects_after_execution_before_record() {
-        const TRANSACTION_COUNT: usize = 32;
-
-        let TestFrame {
-            mint_keypair,
-            bank,
-            bank_forks: _bank_forks,
-            record_receiver,
-            consumer,
-        } = setup_test_with_lamports(1_000_000_000, None);
-
-        let payer_keypairs = (0..TRANSACTION_COUNT)
-            .map(|_| Keypair::new())
-            .collect::<Vec<_>>();
-        for payer in &payer_keypairs {
-            bank.transfer(1_000_000, &mint_keypair, &payer.pubkey())
-                .unwrap();
-        }
-
-        let transactions = sanitize_transactions(
-            payer_keypairs
-                .iter()
-                .map(|payer| {
-                    system_transaction::transfer(
-                        payer,
-                        &Pubkey::new_unique(),
-                        1,
-                        bank.last_blockhash(),
-                    )
-                })
-                .collect(),
-        );
-        let estimated_cost = CostModel::calculate_cost(&transactions[0], &bank.feature_set).sum();
-        let block_limit = estimated_cost.saturating_mul(2);
-        bank.write_cost_tracker()
-            .unwrap()
-            .set_limits(CostTrackerLimits {
-                account_cost: block_limit,
-                block_cost: block_limit,
-                allocated_data_size: u64::MAX,
-            });
-
-        let process_transactions_batch_output =
-            consumer.process_and_record_transactions(&bank, &transactions);
-        let ProcessTransactionBatchOutput {
-            cost_model_throttled_transactions_count,
-            execute_and_commit_transactions_output,
-            ..
-        } = process_transactions_batch_output;
-        let ExecuteAndCommitTransactionsOutput {
-            transaction_counts,
-            retryable_transaction_indexes,
-            commit_transactions_result,
-            error_counters,
-            ..
-        } = execute_and_commit_transactions_output;
-        let commit_transaction_details = commit_transactions_result.unwrap();
-        let committed_count = commit_transaction_details
-            .iter()
-            .filter(|details| matches!(details, CommitTransactionDetails::Committed { .. }))
-            .count();
-        let late_cost_rejected_indexes = commit_transaction_details
-            .iter()
-            .enumerate()
-            .filter_map(|(index, details)| {
-                matches!(
-                    details,
-                    CommitTransactionDetails::NotCommitted(
-                        TransactionError::WouldExceedMaxBlockCostLimit
-                    )
-                )
-                .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let commit_cancelled_count = commit_transaction_details
-            .iter()
-            .filter(|details| {
-                matches!(
-                    details,
-                    CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-                )
-            })
-            .count();
-        let retryable_indexes = (committed_count..TRANSACTION_COUNT)
-            .map(|index| RetryableIndex::new(index, index != committed_count))
-            .collect::<Vec<_>>();
-
-        assert!(committed_count > 0);
-        assert_eq!(late_cost_rejected_indexes, vec![committed_count]);
-        assert_eq!(
-            commit_cancelled_count,
-            TRANSACTION_COUNT - committed_count - late_cost_rejected_indexes.len()
-        );
-        assert_eq!(error_counters.total.0, TRANSACTION_COUNT - committed_count);
-        assert_eq!(
-            error_counters.would_exceed_max_block_cost_limit.0,
-            late_cost_rejected_indexes.len()
-        );
-        assert_eq!(
-            cost_model_throttled_transactions_count,
-            retryable_indexes.len() as u64
-        );
-        assert_eq!(
-            transaction_counts.attempted_processing_count,
-            TRANSACTION_COUNT as u64
-        );
-        assert_eq!(transaction_counts.processed_count, committed_count as u64);
-        assert_eq!(
-            transaction_counts.processed_with_successful_result_count,
-            committed_count as u64
-        );
-        assert_eq!(retryable_transaction_indexes, retryable_indexes);
-
-        let cost_tracker = bank.read_cost_tracker().unwrap();
-        assert_eq!(cost_tracker.transaction_count(), committed_count as u64);
-        assert!(cost_tracker.block_cost() <= block_limit);
-        drop(cost_tracker);
-
-        let record = record_receiver.drain().next().unwrap();
-        assert_eq!(record.transactions.len(), committed_count);
-    }
-
-    #[test]
-    fn test_actual_cost_limit_honors_all_or_nothing() {
-        const TRANSACTION_COUNT: usize = 32;
-
-        let TestFrame {
-            mint_keypair,
-            bank,
-            bank_forks: _bank_forks,
-            record_receiver: _record_receiver,
-            consumer,
-        } = setup_test_with_lamports(1_000_000_000, None);
-
-        let payer_keypairs = (0..TRANSACTION_COUNT)
-            .map(|_| Keypair::new())
-            .collect::<Vec<_>>();
-        for payer in &payer_keypairs {
-            bank.transfer(1_000_000, &mint_keypair, &payer.pubkey())
-                .unwrap();
-        }
-
-        let transactions = sanitize_transactions(
-            payer_keypairs
-                .iter()
-                .map(|payer| {
-                    system_transaction::transfer(
-                        payer,
-                        &Pubkey::new_unique(),
-                        1,
-                        bank.last_blockhash(),
-                    )
-                })
-                .collect(),
-        );
-        let estimated_cost = CostModel::calculate_cost(&transactions[0], &bank.feature_set).sum();
-        let block_limit = estimated_cost.saturating_mul(2);
-        bank.write_cost_tracker()
-            .unwrap()
-            .set_limits(CostTrackerLimits {
-                account_cost: block_limit,
-                block_cost: block_limit,
-                allocated_data_size: u64::MAX,
-            });
-
-        let process_transactions_batch_output = consumer
-            .process_and_record_transactions_with_pre_results(
-                &bank,
-                &transactions,
-                std::iter::repeat(Ok(())),
-                &ExecutionFlags {
-                    drop_on_failure: false,
-                    all_or_nothing: true,
-                },
-            );
-        let ExecuteAndCommitTransactionsOutput {
-            transaction_counts,
-            retryable_transaction_indexes,
-            commit_transactions_result,
-            error_counters,
-            ..
-        } = process_transactions_batch_output.execute_and_commit_transactions_output;
-        let commit_transaction_details = commit_transactions_result.unwrap();
-
-        assert_eq!(
-            process_transactions_batch_output.cost_model_throttled_transactions_count,
-            TRANSACTION_COUNT as u64
-        );
-        assert_eq!(
-            transaction_counts.attempted_processing_count,
-            TRANSACTION_COUNT as u64
-        );
-        assert_eq!(transaction_counts.processed_count, 0);
-        assert_eq!(transaction_counts.processed_with_successful_result_count, 0);
-        let cost_limit_failure_indexes = commit_transaction_details
-            .iter()
-            .enumerate()
-            .filter_map(|(index, details)| {
-                matches!(
-                    details,
-                    CommitTransactionDetails::NotCommitted(
-                        TransactionError::WouldExceedMaxBlockCostLimit
-                    )
-                )
-                .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let commit_cancelled_count = commit_transaction_details
-            .iter()
-            .filter(|details| {
-                matches!(
-                    details,
-                    CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-                )
-            })
-            .count();
-        assert_eq!(cost_limit_failure_indexes.len(), 1);
-        assert_eq!(commit_cancelled_count, TRANSACTION_COUNT - 1);
-        assert_eq!(error_counters.total.0, TRANSACTION_COUNT);
-        assert_eq!(error_counters.would_exceed_max_block_cost_limit.0, 1);
-        let failed_index = cost_limit_failure_indexes[0];
-        assert_eq!(
-            retryable_transaction_indexes,
-            (0..TRANSACTION_COUNT)
-                .map(|index| RetryableIndex::new(index, index != failed_index))
-                .collect::<Vec<_>>()
-        );
-
-        let cost_tracker = bank.read_cost_tracker().unwrap();
-        assert_eq!(cost_tracker.transaction_count(), 0);
-        assert_eq!(cost_tracker.block_cost(), 0);
     }
 
     #[test_case(false; "locked")]
@@ -1956,7 +1532,6 @@ mod tests {
         let sanitized_tx = RuntimeTransaction::try_create(
             tx,
             MessageHash::Compute,
-            Some(false),
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
         )

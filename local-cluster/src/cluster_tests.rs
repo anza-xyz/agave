@@ -5,46 +5,34 @@
 use log::*;
 use {
     crate::local_cluster::LocalCluster,
+    agave_votor::voting_service::votor_rate_limit_pps,
     agave_votor_messages::{
         consensus_message::VoteMessage, unverified_vote_message::DecodedWireConsensusMessage,
         wire::VersionedWireConsensusMessage,
     },
-    crossbeam_channel::bounded,
+    agave_votor_transport::{
+        PeerList,
+        endpoint::{Datagram, QuicDatagramEndpoint},
+    },
+    crossbeam_channel::{Receiver, bounded},
     rand::{Rng, rng},
-    rayon::{ThreadPool, prelude::*},
-    solana_clock::{self as clock, Slot},
+    rayon::prelude::*,
+    solana_bls_signatures::signature::SignatureAffine,
+    solana_clock as clock,
     solana_commitment_config::CommitmentConfig,
-    solana_core::consensus::tower_storage::{
-        FileTowerStorage, SavedTower, SavedTowerVersions, TowerStorage,
-    },
-    solana_entry::entry::{self, Entry, EntrySlice},
     solana_epoch_schedule::MINIMUM_SLOTS_PER_EPOCH,
-    solana_gossip::{
-        cluster_info::{self, ClusterInfo},
-        contact_info::ContactInfo,
-        crds::Cursor,
-        crds_data::{self, CrdsData},
-        crds_value::{CrdsValue, CrdsValueLabel},
-        gossip_error::GossipError,
-        gossip_service::{self, GossipService, discover_validators},
-    },
-    solana_hash::Hash,
+    solana_gossip::{contact_info::ContactInfo, gossip_service::discover_validators},
     solana_keypair::Keypair,
-    solana_ledger::blockstore::Blockstore,
-    solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
-    solana_perf::packet::{PacketRef, packet_config},
+    solana_net_utils::{
+        SocketAddrSpace, quic_socket::QuicSocket, sockets::bind_to_localhost_unique,
+    },
+    solana_perf::packet::packet_config,
     solana_poh_config::PohConfig,
     solana_pubkey::Pubkey,
     solana_rpc_client::rpc_client::RpcClient,
     solana_runtime::bank_forks::BankForks,
     solana_signer::{Signer, signers::Signers},
-    solana_streamer::{
-        nonblocking::simple_qos::SimpleQosConfig,
-        quic::{QuicStreamerConfig, spawn_simple_qos_server},
-        streamer::StakedNodes,
-    },
     solana_system_transaction as system_transaction,
-    solana_time_utils::timestamp,
     solana_tpu_client_next::{
         client_builder::{ClientBuilder, TransactionSender},
         leader_updater::create_pinned_leader_updater,
@@ -52,19 +40,14 @@ use {
     solana_transaction::Transaction,
     solana_transaction_error::TransportError,
     solana_validator_exit::Exit,
-    solana_vote::vote_transaction::{self, VoteTransaction},
-    solana_vote_program::vote_state::TowerSync,
     std::{
-        collections::{HashMap, HashSet, VecDeque},
-        net::{SocketAddr, TcpListener, UdpSocket},
-        path::{Path, PathBuf},
-        sync::{
-            Arc, RwLock,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread::{JoinHandle, sleep},
+        collections::{HashMap, HashSet},
+        net::{SocketAddr, UdpSocket},
+        sync::{Arc, RwLock},
+        thread::sleep,
         time::{Duration, Instant},
     },
+    tokio::runtime::{Builder as TokioBuilder, Runtime},
     tokio_util::sync::CancellationToken,
     wincode,
 };
@@ -81,7 +64,7 @@ impl TpuSender {
     pub fn new() -> Self {
         Self {
             runtime: Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
+                TokioBuilder::new_multi_thread()
                     .worker_threads(4)
                     .enable_all()
                     .build()
@@ -356,40 +339,6 @@ pub fn send_many_transactions(
     })
 }
 
-pub fn verify_ledger_ticks(ledger_path: &Path, ticks_per_slot: usize) {
-    let ledger = Blockstore::open(ledger_path).unwrap();
-    let thread_pool = entry::thread_pool_for_tests();
-
-    let zeroth_slot = ledger.get_slot_entries(0, 0).unwrap();
-    let last_id = zeroth_slot.last().unwrap().hash;
-    let next_slots = ledger.get_slots_since(&[0]).unwrap().remove(&0).unwrap();
-    let mut pending_slots: Vec<_> = next_slots
-        .into_iter()
-        .map(|slot| (slot, 0, last_id))
-        .collect();
-    while let Some((slot, parent_slot, last_id)) = pending_slots.pop() {
-        let next_slots = ledger
-            .get_slots_since(&[slot])
-            .unwrap()
-            .remove(&slot)
-            .unwrap();
-
-        // If you're not the last slot, you should have a full set of ticks
-        let should_verify_ticks = if !next_slots.is_empty() {
-            Some((slot - parent_slot) as usize * ticks_per_slot)
-        } else {
-            None
-        };
-
-        let last_id = verify_slot_ticks(&ledger, &thread_pool, slot, &last_id, should_verify_ticks);
-        pending_slots.extend(
-            next_slots
-                .into_iter()
-                .map(|child_slot| (child_slot, slot, last_id)),
-        );
-    }
-}
-
 pub fn sleep_n_epochs(
     num_epochs: f64,
     config: &PohConfig,
@@ -525,45 +474,6 @@ pub fn kill_entry_and_spend_and_verify_rest(
     }
 }
 
-pub fn apply_votes_to_tower(node_keypair: &Keypair, votes: Vec<(Slot, Hash)>, tower_path: PathBuf) {
-    let tower_storage = FileTowerStorage::new(tower_path);
-    let mut tower = tower_storage.load(&node_keypair.pubkey()).unwrap();
-    for (slot, hash) in votes {
-        tower.record_vote(slot, hash);
-    }
-    let saved_tower = SavedTowerVersions::from(SavedTower::new(&tower, node_keypair).unwrap());
-    tower_storage.store(&saved_tower).unwrap();
-}
-
-pub fn check_min_slot_is_rooted(min_slot: Slot, contact_infos: &[ContactInfo], test_name: &str) {
-    let mut last_print = Instant::now();
-    let loop_start = Instant::now();
-    let loop_timeout = Duration::from_secs(180);
-    for ingress_node in contact_infos.iter() {
-        let rpc_client = RpcClient::new(format!("http://{}", ingress_node.rpc().unwrap()));
-        loop {
-            let root_slot = rpc_client
-                .get_slot_with_commitment(CommitmentConfig::finalized())
-                .unwrap_or(0);
-            if root_slot >= min_slot || last_print.elapsed().as_secs() > 3 {
-                info!(
-                    "{} waiting for node {} to see root >= {}.. observed latest root: {}",
-                    test_name,
-                    ingress_node.pubkey(),
-                    min_slot,
-                    root_slot
-                );
-                last_print = Instant::now();
-                if root_slot >= min_slot {
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(clock::DEFAULT_MS_PER_SLOT / 2));
-            assert!(loop_start.elapsed() < loop_timeout);
-        }
-    }
-}
-
 fn check_for_new_slots_with_commitment(
     num_new_slots: usize,
     contact_infos: &[ContactInfo],
@@ -621,51 +531,60 @@ pub fn check_for_new_processed(
     );
 }
 
-/// Start a QUIC streamer to listen for votes and certificates.
-/// Returns a cancellation token, the server thread handle, and a receiver for packet batches.
-pub fn start_quic_streamer_to_listen_for_votes_and_certs(
+/// Spawn a votor endpoint to sniff vote / cert traffic.
+///
+/// Returned Runtime instance must outlive the QuicDatagramEndpoint.
+pub fn start_datagram_listener_for_alpenglow_votor(
     vote_listener_socket: UdpSocket,
-    validator_keys: &[Arc<Keypair>],
-    node_stakes: &[u64],
-) -> (
-    CancellationToken,
-    JoinHandle<()>,
-    crossbeam_channel::Receiver<solana_streamer::packet::PacketBatch>,
-) {
+    listener_keypair: Keypair,
+    admitted_peers: &[Pubkey],
+) -> (Runtime, Receiver<Datagram>, QuicDatagramEndpoint) {
+    let rt = TokioBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .thread_name("solAlpenglowListen")
+        .build()
+        .expect("tokio runtime");
     let (sender, receiver) = bounded(1024);
-    let cancel = CancellationToken::new();
-    let stakes = validator_keys
+    // Admit every peer from `admitted_peers`. Pushing is off, so the listener's
+    // outbound loop never connects to them.
+    let peers = admitted_peers
         .iter()
-        .zip(node_stakes)
-        .map(|(keypair, stake)| (keypair.pubkey(), *stake))
-        .collect();
-    let staked_nodes: Arc<RwLock<StakedNodes>> = Arc::new(RwLock::new(StakedNodes::new(
-        Arc::new(stakes),
-        HashMap::<Pubkey, u64>::default(), // overrides
-    )));
-    let (result, _banlist) = spawn_simple_qos_server(
-        "solAlpenglowTest",
-        "alpenglow_local_cluster_test",
-        [vote_listener_socket.into()],
-        &Keypair::new(),
+        .map(|pubkey| (*pubkey, None))
+        .collect::<HashMap<_, _>>();
+    let (peer_list_sender, peer_list_receiver) = tokio::sync::watch::channel(Arc::new(PeerList {
+        peers,
+        push_enabled: false,
+    }));
+    // We want the sender to stay alive so the endpoint does not exit prematurely.
+    Box::leak(Box::new(peer_list_sender));
+    let client_socket =
+        QuicSocket::Kernel(bind_to_localhost_unique().expect("bind alpenglow client socket"));
+    let (egress, endpoint) = QuicDatagramEndpoint::spawn(
+        rt.handle(),
+        &listener_keypair,
+        vec![QuicSocket::Kernel(vote_listener_socket)],
+        client_socket,
         sender,
-        staked_nodes,
-        QuicStreamerConfig::default(),
-        SimpleQosConfig::default(),
-        cancel.clone(),
+        peer_list_receiver,
+        SocketAddrSpace::Unspecified,
+        votor_rate_limit_pps(),
+        CancellationToken::new(),
     )
-    .unwrap();
-    (cancel, result.thread, receiver)
+    .expect("alpenglow datagram listener");
+    // Keep the egress sender alive (even though we do not use it) so the channel stays open.
+    Box::leak(Box::new(egress));
+    (rt, receiver, endpoint)
 }
 
-fn convert_packet_to_vote_message(
+fn convert_datagram_to_vote_message(
     bank_forks: &RwLock<BankForks>,
-    packet: PacketRef,
+    datagram: &Datagram,
     my_shred_version: u16,
 ) -> Option<VoteMessage> {
-    let sender = packet.meta().remote_pubkey()?;
+    let sender = datagram.peer_pubkey;
     let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
-        packet.data(..).unwrap_or_default(),
+        &datagram.message[..],
         packet_config(),
         my_shred_version,
     ) else {
@@ -676,11 +595,11 @@ fn convert_packet_to_vote_message(
     };
     let bank = bank_forks.read().unwrap().root_bank();
     let rank_map = bank.get_rank_map(vote_msg.vote.slot())?;
-    let sender_entry = rank_map.node_pubkey_to_stake_entry(&sender)?;
-    let rank = *rank_map.get_rank_for_vote_pubkey(&sender_entry.vote_account_pubkey)?;
+    let (rank, sender_entry) = rank_map.get_ranked_entry_for_node(&sender)?;
+    let signature = SignatureAffine::try_from(vote_msg.signature).ok()?;
     Some(VoteMessage {
         vote: vote_msg.vote,
-        signature: vote_msg.signature,
+        signature,
         rank,
         stake: sender_entry.stake,
     })
@@ -693,8 +612,7 @@ pub fn check_for_new_notarized_votes(
     contact_infos: &[ContactInfo],
     test_name: &str,
     vote_listener_socket: UdpSocket,
-    validator_node_keypairs: &[Arc<Keypair>],
-    node_stakes: &[u64],
+    listener_keypair: Keypair,
     bank_forks: Arc<RwLock<BankForks>>,
 ) {
     let loop_start = Instant::now();
@@ -716,10 +634,11 @@ pub fn check_for_new_notarized_votes(
     let contact_infos_owned: Vec<ContactInfo> = contact_infos.to_vec();
     let test_name_owned = test_name.to_string();
 
-    let (cancel, quic_server_thread, receiver) = start_quic_streamer_to_listen_for_votes_and_certs(
+    let admitted_peers: Vec<Pubkey> = contact_infos.iter().map(|node| *node.pubkey()).collect();
+    let (_rt, receiver, _endpoint) = start_datagram_listener_for_alpenglow_votor(
         vote_listener_socket,
-        validator_node_keypairs,
-        node_stakes,
+        listener_keypair,
+        &admitted_peers,
     );
 
     // Now start vote listener and wait for new notarized votes.
@@ -736,116 +655,44 @@ pub fn check_for_new_notarized_votes(
 
             while !done {
                 assert!(loop_start.elapsed() < loop_timeout);
-                let Ok(packet_batch) = receiver.recv_timeout(Duration::from_millis(100)) else {
+                let Ok(datagram) = receiver.recv_timeout(Duration::from_millis(100)) else {
                     continue;
                 };
-                for packet in packet_batch.iter() {
-                    let Some(vote_message) =
-                        convert_packet_to_vote_message(&bank_forks, packet, my_shred_version)
-                    else {
-                        continue;
-                    };
-                    let vote = vote_message.vote;
-                    if !vote.is_notarization() {
-                        continue;
-                    }
-                    let rank = vote_message.rank;
-                    if rank >= contact_infos_owned.len() as u16 {
-                        warn!(
-                            "Received vote with rank {} which is greater than number of nodes {}",
-                            rank,
-                            contact_infos_owned.len()
-                        );
-                        continue;
-                    }
-                    let slot = vote.slot();
-                    if slot <= last_notarized[rank as usize] {
-                        continue;
-                    }
-                    last_notarized[rank as usize] = slot;
-                    num_new_notarized_votes[rank as usize] += 1;
-                    done = num_new_notarized_votes.iter().all(|&x| x > num_new_votes);
-                    if done || last_print.elapsed().as_secs() > 3 {
-                        info!(
-                            "{test_name_owned} waiting for {num_new_votes} new notarized votes.. \
-                             observed: {num_new_notarized_votes:?}"
-                        );
-                        last_print = Instant::now();
-                    }
+                let Some(vote_message) =
+                    convert_datagram_to_vote_message(&bank_forks, &datagram, my_shred_version)
+                else {
+                    continue;
+                };
+                let vote = vote_message.vote;
+                if !vote.is_notarization() {
+                    continue;
                 }
-                if done {
-                    cancel.cancel();
+                let rank = vote_message.rank;
+                if rank >= contact_infos_owned.len() as u16 {
+                    warn!(
+                        "Received vote with rank {} which is greater than number of nodes {}",
+                        rank,
+                        contact_infos_owned.len()
+                    );
+                    continue;
+                }
+                let slot = vote.slot();
+                if slot <= last_notarized[rank as usize] {
+                    continue;
+                }
+                last_notarized[rank as usize] = slot;
+                num_new_notarized_votes[rank as usize] += 1;
+                done = num_new_notarized_votes.iter().all(|&x| x > num_new_votes);
+                if done || last_print.elapsed().as_secs() > 3 {
+                    info!(
+                        "{test_name_owned} waiting for {num_new_votes} new notarized votes.. \
+                         observed: {num_new_notarized_votes:?}"
+                    );
+                    last_print = Instant::now();
                 }
             }
         });
     });
-    quic_server_thread
-        .join()
-        .expect("QUIC server thread panicked");
-}
-
-pub fn check_no_new_roots(
-    num_slots_to_wait: usize,
-    contact_infos: &[&ContactInfo],
-    test_name: &str,
-) {
-    assert!(!contact_infos.is_empty());
-    let mut roots = vec![0; contact_infos.len()];
-    let max_slot = contact_infos
-        .iter()
-        .enumerate()
-        .map(|(i, ingress_node)| {
-            let rpc_client = RpcClient::new(format!("http://{}", ingress_node.rpc().unwrap()));
-            let initial_root = rpc_client
-                .get_slot()
-                .unwrap_or_else(|_| panic!("get_slot for {} failed", ingress_node.pubkey()));
-            roots[i] = initial_root;
-            rpc_client
-                .get_slot_with_commitment(CommitmentConfig::processed())
-                .unwrap_or_else(|_| panic!("get_slot for {} failed", ingress_node.pubkey()))
-        })
-        .max()
-        .unwrap();
-
-    let end_slot = max_slot + num_slots_to_wait as u64;
-    let mut current_slot;
-    let mut last_print = Instant::now();
-    let mut reached_end_slot = false;
-    loop {
-        for contact_info in contact_infos {
-            let rpc_client = RpcClient::new(format!("http://{}", contact_info.rpc().unwrap()));
-            current_slot = rpc_client
-                .get_slot_with_commitment(CommitmentConfig::processed())
-                .unwrap_or_else(|_| panic!("get_slot for {} failed", contact_infos[0].pubkey()));
-            if current_slot > end_slot {
-                reached_end_slot = true;
-                break;
-            }
-            if last_print.elapsed().as_secs() > 3 {
-                info!(
-                    "{} current slot: {} on validator: {}, waiting for any validator with slot: {}",
-                    test_name,
-                    current_slot,
-                    contact_info.pubkey(),
-                    end_slot
-                );
-                last_print = Instant::now();
-            }
-        }
-        if reached_end_slot {
-            break;
-        }
-    }
-
-    for (i, ingress_node) in contact_infos.iter().enumerate() {
-        let rpc_client = RpcClient::new(format!("http://{}", ingress_node.rpc().unwrap()));
-        assert_eq!(
-            rpc_client
-                .get_slot()
-                .unwrap_or_else(|_| panic!("get_slot for {} failed", ingress_node.pubkey())),
-            roots[i]
-        );
-    }
 }
 
 fn poll_all_nodes_for_signature(
@@ -863,182 +710,4 @@ fn poll_all_nodes_for_signature(
     }
 
     Ok(())
-}
-
-pub struct GossipVoter {
-    pub gossip_service: GossipService,
-    pub tcp_listener: Option<TcpListener>,
-    pub cluster_info: Arc<ClusterInfo>,
-    pub t_voter: JoinHandle<()>,
-    pub exit: Arc<AtomicBool>,
-}
-
-impl GossipVoter {
-    pub fn close(self) {
-        self.exit.store(true, Ordering::Relaxed);
-        self.t_voter.join().unwrap();
-        self.gossip_service.join().unwrap();
-    }
-}
-
-/// Reads votes from gossip and runs them through `vote_filter` to filter votes that then
-/// get passed to `generate_vote_tx` to create votes that are then pushed into gossip as if
-/// sent by a node with identity `node_keypair`.
-pub fn start_gossip_voter(
-    gossip_addr: &SocketAddr,
-    node_keypair: &Keypair,
-    vote_filter: impl Fn((CrdsValueLabel, Transaction)) -> Option<(VoteTransaction, Transaction)>
-    + std::marker::Send
-    + 'static,
-    mut process_vote_tx: impl FnMut(Slot, &Transaction, &VoteTransaction, &ClusterInfo)
-    + std::marker::Send
-    + 'static,
-    sleep_ms: u64,
-    num_expected_peers: usize,
-    refresh_ms: u64,
-    max_votes_to_refresh: usize,
-    shred_version: u16,
-) -> GossipVoter {
-    let exit = Arc::new(AtomicBool::new(false));
-    let (gossip_service, tcp_listener, cluster_info) = gossip_service::make_node(
-        // Need to use our validator's keypair to gossip EpochSlots and votes for our
-        // node later.
-        node_keypair.insecure_clone(),
-        &[*gossip_addr],
-        exit.clone(),
-        None,
-        shred_version,
-        false,
-        SocketAddrSpace::Unspecified,
-    );
-
-    // Wait for peer discovery
-    while cluster_info.gossip_peers().len() < num_expected_peers {
-        sleep(Duration::from_millis(sleep_ms));
-    }
-
-    let mut latest_voted_slot = 0;
-    let mut refreshable_votes: VecDeque<(Transaction, VoteTransaction)> = VecDeque::new();
-    let mut latest_push_attempt = Instant::now();
-
-    let t_voter = {
-        let exit = exit.clone();
-        let cluster_info = cluster_info.clone();
-        std::thread::spawn(move || {
-            let mut cursor = Cursor::default();
-            loop {
-                if exit.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                let (labels, votes) = cluster_info.get_votes_with_labels(&mut cursor);
-                if labels.is_empty() {
-                    if latest_push_attempt.elapsed() > Duration::from_millis(refresh_ms) {
-                        for (leader_vote_tx, parsed_vote) in refreshable_votes.iter().rev() {
-                            let vote_slot = parsed_vote.last_voted_slot().unwrap();
-                            info!("gossip voter refreshing vote {vote_slot}");
-                            process_vote_tx(vote_slot, leader_vote_tx, parsed_vote, &cluster_info);
-                            latest_push_attempt = Instant::now();
-                        }
-                    }
-                    sleep(Duration::from_millis(sleep_ms));
-                    continue;
-                }
-                let mut parsed_vote_iter: Vec<_> = labels
-                    .into_iter()
-                    .zip(votes)
-                    .filter_map(&vote_filter)
-                    .collect();
-
-                parsed_vote_iter.sort_by(|(vote, _), (vote2, _)| {
-                    vote.last_voted_slot()
-                        .unwrap()
-                        .cmp(&vote2.last_voted_slot().unwrap())
-                });
-
-                for (parsed_vote, leader_vote_tx) in &parsed_vote_iter {
-                    if let Some(vote_slot) = parsed_vote.last_voted_slot() {
-                        info!("received vote for {vote_slot}");
-                        if vote_slot > latest_voted_slot {
-                            latest_voted_slot = vote_slot;
-                            refreshable_votes
-                                .push_front((leader_vote_tx.clone(), parsed_vote.clone()));
-                            refreshable_votes.truncate(max_votes_to_refresh);
-                        }
-                        process_vote_tx(vote_slot, leader_vote_tx, parsed_vote, &cluster_info);
-                        latest_push_attempt = Instant::now();
-                    }
-                    // Give vote some time to propagate
-                    sleep(Duration::from_millis(sleep_ms));
-                }
-            }
-        })
-    };
-
-    GossipVoter {
-        gossip_service,
-        tcp_listener,
-        cluster_info,
-        t_voter,
-        exit,
-    }
-}
-
-fn get_and_verify_slot_entries(
-    blockstore: &Blockstore,
-    thread_pool: &ThreadPool,
-    slot: Slot,
-    last_entry: &Hash,
-) -> Vec<Entry> {
-    let entries = blockstore.get_slot_entries(slot, 0).unwrap();
-    assert!(entries.verify(last_entry, thread_pool).status());
-    entries
-}
-
-fn verify_slot_ticks(
-    blockstore: &Blockstore,
-    thread_pool: &ThreadPool,
-    slot: Slot,
-    last_entry: &Hash,
-    expected_num_ticks: Option<usize>,
-) -> Hash {
-    let entries = get_and_verify_slot_entries(blockstore, thread_pool, slot, last_entry);
-    let num_ticks: usize = entries.iter().map(|entry| entry.is_tick() as usize).sum();
-    if let Some(expected_num_ticks) = expected_num_ticks {
-        assert_eq!(num_ticks, expected_num_ticks);
-    }
-    entries.last().unwrap().hash
-}
-
-pub fn submit_vote_to_cluster_gossip(
-    node_keypair: &Keypair,
-    vote_keypair: &Keypair,
-    vote_slot: Slot,
-    vote_hash: Hash,
-    blockhash: Hash,
-    gossip_addr: SocketAddr,
-    socket_addr_space: &SocketAddrSpace,
-) -> Result<(), GossipError> {
-    let tower_sync = TowerSync::new_from_slots(vec![vote_slot], vote_hash, None);
-    let vote_tx = vote_transaction::new_tower_sync_transaction(
-        tower_sync,
-        blockhash,
-        node_keypair,
-        vote_keypair,
-        vote_keypair,
-        None,
-    );
-
-    cluster_info::push_messages_to_peer_for_tests(
-        vec![CrdsValue::new(
-            CrdsData::Vote(
-                0,
-                crds_data::Vote::new(node_keypair.pubkey(), vote_tx, timestamp()).unwrap(),
-            ),
-            node_keypair,
-        )],
-        node_keypair.pubkey(),
-        gossip_addr,
-        socket_addr_space,
-    )
 }

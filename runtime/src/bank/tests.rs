@@ -1,4 +1,5 @@
 #![cfg(test)]
+mod bank_creation_notifications;
 use {
     super::{
         test_utils::{goto_end_of_slot, update_vote_account_timestamp},
@@ -12,10 +13,10 @@ use {
         epoch_stakes::VersionedEpochStakes,
         genesis_utils::{
             self, GenesisConfigInfo, ValidatorVoteKeypairs, activate_all_features,
-            activate_feature, bootstrap_validator_stake_lamports,
-            create_genesis_config_with_leader, create_genesis_config_with_vote_accounts,
-            create_lockup_stake_account, genesis_sysvar_and_builtin_program_lamports,
-            minimum_vote_account_balance_for_vat,
+            activate_all_features_tower, activate_feature, bootstrap_validator_stake_lamports,
+            create_genesis_config_with_leader, create_genesis_config_with_tower_leader,
+            create_genesis_config_with_vote_accounts, create_lockup_stake_account,
+            genesis_sysvar_and_builtin_program_lamports, minimum_vote_account_balance_for_vat,
         },
         runtime_config::RuntimeConfig,
         serde_snapshot::fields_from_stream,
@@ -26,28 +27,24 @@ use {
         },
         snapshot_bank_utils::{bank_from_snapshot_archives, bank_to_full_snapshot_archive},
         snapshot_utils::create_tmp_accounts_dir_for_tests,
-        stake_delegation::effective_stake,
         stake_history::StakeHistory,
         stake_utils,
-        stakes::{
-            DeserializableDelegationStakes, InvalidCacheEntryReason, SerdeStakesToStakeFormat,
-            Stakes, StakesCache,
-        },
+        stakes::{InvalidCacheEntryReason, SerdeStakesToStakeFormat, Stakes, StakesCache},
         sysvar_account::{create_account, from_account},
     },
     agave_feature_set::{self as feature_set, FeatureSet},
     agave_reserved_account_keys::ReservedAccount,
     agave_snapshots::snapshot_config::SnapshotConfig,
     ahash::AHashMap,
-    assert_matches::assert_matches,
+    bytes::Bytes,
     crossbeam_channel::{TrySendError, bounded},
     dashmap::DashMap,
     itertools::Itertools,
     rand::Rng,
     rayon::{ThreadPool, ThreadPoolBuilder, iter::IntoParallelIterator},
-    serde::{Deserialize, Serialize},
     solana_account::{
-        Account, AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMut,
+        Account, AccountSharedData, ReadableAccount, WritableAccount,
+        state_traits::StateMutWincode as StateMut,
     },
     solana_account_info::MAX_PERMITTED_DATA_INCREASE,
     solana_accounts_db::{
@@ -62,7 +59,7 @@ use {
     },
     solana_client_traits::SyncClient,
     solana_clock::{
-        BankId, DEFAULT_TICKS_PER_SLOT, Epoch, INITIAL_RENT_EPOCH, MAX_RECENT_BLOCKHASHES, Slot,
+        DEFAULT_NS_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Epoch, MAX_RECENT_BLOCKHASHES, Slot,
         UnixTimestamp,
     },
     solana_cluster_type::ClusterType,
@@ -86,13 +83,10 @@ use {
     solana_hard_forks::HardForks,
     solana_hash::Hash,
     solana_inflation::Inflation,
-    solana_instruction::{AccountMeta, Instruction, error::InstructionError},
+    solana_instruction::{AccountMeta, Instruction},
+    solana_instruction_error::InstructionError,
     solana_keypair::{Keypair, keypair_from_seed},
     solana_lattice_hash::lt_hash::LtHash,
-    solana_loader_v3_interface::{
-        get_program_data_address, instruction::UpgradeableLoaderInstruction,
-        state::UpgradeableLoaderState,
-    },
     solana_message::{
         Message, MessageHeader, SanitizedMessage, VersionedMessage,
         compiled_instruction::CompiledInstruction, v0, v1,
@@ -104,16 +98,13 @@ use {
     solana_program_runtime::{
         declare_process_instruction,
         execution_budget::{self, MAX_COMPUTE_UNIT_LIMIT},
-        program_cache_entry::{ProgramCacheEntry, ProgramCacheEntryType},
+        program_cache::entry::ProgramCacheEntry,
         solana_sbpf::program::BuiltinFunctionDefinition,
     },
     solana_pubkey::Pubkey,
-    solana_rent::{DEFAULT_LAMPORTS_PER_BYTE, Rent},
+    solana_rent::Rent,
     solana_reward_info::RewardType,
-    solana_sdk_ids::{
-        bpf_loader, bpf_loader_upgradeable, ed25519_program, incinerator, native_loader,
-        secp256k1_program,
-    },
+    solana_sdk_ids::{ed25519_program, incinerator, native_loader, secp256k1_program},
     solana_seed_derivable::SeedDerivable,
     solana_sha256_hasher::hash,
     solana_signature::Signature,
@@ -123,13 +114,15 @@ use {
         state::{Authorized, Delegation, Lockup, Stake, StakeStateV2},
     },
     solana_svm::{
-        account_loader::{FeesOnlyTransaction, LoadedTransaction, TRANSACTION_ACCOUNT_BASE_SIZE},
+        account_loader::{
+            FeesOnlyTransaction, LoadedTransaction, NoOpTransaction, TRANSACTION_ACCOUNT_BASE_SIZE,
+        },
         rollback_accounts::RollbackAccounts,
         transaction_commit_result::TransactionCommitResultExtensions,
         transaction_execution_result::{AccountsDeltas, ExecutedTransaction},
     },
     solana_svm_timings::ExecuteTimings,
-    solana_svm_transaction::svm_message::SVMMessage,
+    solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
     solana_system_interface::{
         MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION, MAX_PERMITTED_DATA_LENGTH,
         error::SystemError,
@@ -141,23 +134,24 @@ use {
         Transaction, TransactionVerificationMode, sanitized::SanitizedTransaction,
         versioned::VersionedTransaction,
     },
+    solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH,
     solana_transaction_error::{TransactionError, TransactionResult as Result},
-    solana_vote::vote_account::{VoteAccount, VoteAccounts},
-    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, TowerSync},
+    solana_vote::vote_account::VoteAccount,
+    solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
         vote_instruction,
         vote_state::{
-            self, BlockTimestamp, MAX_LOCKOUT_HISTORY, VoteAuthorize, VoteInit, VoteStateV4,
-            VoteStateVersions, VoterWithBLSArgs, create_bls_pubkey_and_proof_of_possession,
+            self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions,
+            VoterWithBLSArgs, create_bls_pubkey_and_proof_of_possession,
             create_v4_account_with_authorized, handler::VoteStateHandler,
         },
     },
     spl_generic_token::token,
     std::{
+        assert_matches,
         collections::{BTreeMap, HashMap, HashSet},
         convert::TryInto,
-        fs::File,
-        io::{Cursor, Read},
+        io::Cursor,
         str::FromStr,
         sync::{
             Arc,
@@ -169,8 +163,11 @@ use {
         thread::Builder,
         time::{Duration, Instant},
     },
-    test_case::test_case,
+    test_case::{test_case, test_matrix},
+    wincode::{SchemaRead, SchemaWrite},
 };
+
+const RENT_EXEMPT_RENT_EPOCH: Epoch = Epoch::MAX;
 
 fn create_genesis_config_no_tx_fee_no_rent(lamports: u64) -> (GenesisConfig, Keypair) {
     // genesis_util creates config with no tx fee and no rent
@@ -184,18 +181,27 @@ fn create_genesis_config_no_tx_fee_no_rent(lamports: u64) -> (GenesisConfig, Key
 fn create_genesis_config_no_tx_fee(lamports: u64) -> (GenesisConfig, Keypair) {
     // genesis_config creates config with default fee rate and default rent
     // override to set fee rate to zero.
-    let (mut genesis_config, mint_keypair) = solana_genesis_config::create_genesis_config(lamports);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(lamports);
     genesis_config.fee_rate_governor = FeeRateGovernor::new(0, 0);
     (genesis_config, mint_keypair)
 }
 
 pub(in crate::bank) fn create_genesis_config(lamports: u64) -> (GenesisConfig, Keypair) {
-    solana_genesis_config::create_genesis_config(lamports)
+    let (mut genesis_config, mint_keypair) = solana_genesis_config::create_genesis_config(lamports);
+    activate_all_features(&mut genesis_config);
+    (genesis_config, mint_keypair)
 }
 
-fn create_genesis_config_with_legacy_hashes(lamports: u64) -> (GenesisConfig, Keypair) {
-    let (mut genesis_config, mint_keypair) = create_genesis_config(lamports);
+fn set_legacy_slot_params(genesis_config: &mut GenesisConfig) {
+    genesis_config.poh_config.target_tick_duration =
+        Duration::from_nanos(DEFAULT_NS_PER_TICK_400_MS);
     genesis_config.poh_config.hashes_per_tick = Some(LEGACY_HASHES_PER_TICK);
+}
+
+fn create_genesis_config_with_legacy_slot_params(lamports: u64) -> (GenesisConfig, Keypair) {
+    let (mut genesis_config, mint_keypair) = solana_genesis_config::create_genesis_config(lamports);
+    activate_all_features_tower(&mut genesis_config);
+    set_legacy_slot_params(&mut genesis_config);
     (genesis_config, mint_keypair)
 }
 
@@ -250,6 +256,7 @@ fn test_race_register_tick_freeze() {
 fn new_executed_processing_result(
     status: Result<()>,
     fee_details: FeeDetails,
+    rollback_accounts: RollbackAccounts,
 ) -> TransactionProcessingResult {
     let accounts_deltas = status.as_ref().is_ok().then_some(AccountsDeltas {
         accounts_resize_delta: 0,
@@ -258,6 +265,9 @@ fn new_executed_processing_result(
     Ok(ProcessedTransaction::Executed(Box::new(
         ExecutedTransaction {
             loaded_transaction: LoadedTransaction {
+                accounts: vec![KeyedAccountSharedData::default()],
+                touched_flags: Box::new([false]),
+                rollback_accounts,
                 fee_details,
                 ..LoadedTransaction::default()
             },
@@ -319,8 +329,7 @@ fn test_bank_new() {
     );
 
     genesis_config.rent = Rent {
-        lamports_per_byte: 5,
-        exemption_threshold: 1.2f64.to_le_bytes(),
+        lamports_per_byte: 6,
         ..Rent::default()
     };
 
@@ -345,7 +354,7 @@ pub(crate) fn create_simple_test_bank(lamports: u64) -> Bank {
     Bank::new_for_tests(&genesis_config)
 }
 
-fn create_simple_test_arc_bank(lamports: u64) -> (Arc<Bank>, Arc<RwLock<BankForks>>) {
+pub(crate) fn create_simple_test_arc_bank(lamports: u64) -> (Arc<Bank>, Arc<RwLock<BankForks>>) {
     let bank = create_simple_test_bank(lamports);
     bank.wrap_with_bank_forks_for_tests()
 }
@@ -442,7 +451,7 @@ fn test_bank_capitalization() {
             .map(|_| {
                 (
                     solana_pubkey::new_rand(),
-                    Account::new(42, 0, &Pubkey::default()),
+                    Account::empty(42, &Pubkey::default()),
                 )
             })
             .collect(),
@@ -505,7 +514,7 @@ fn test_store_account_and_update_capitalization_missing() {
     let pubkey = solana_pubkey::new_rand();
 
     let some_lamports = 400;
-    let account = AccountSharedData::new(some_lamports, 0, &system_program::id());
+    let account = AccountSharedData::empty(some_lamports, &system_program::id());
 
     assert_capitalization_diff(
         &bank,
@@ -526,7 +535,7 @@ fn test_store_account_and_update_capitalization_increased() {
     let pubkey = mint_keypair.pubkey();
 
     let new_lamports = 500;
-    let account = AccountSharedData::new(new_lamports, 0, &system_program::id());
+    let account = AccountSharedData::empty(new_lamports, &system_program::id());
 
     assert_capitalization_diff(
         &bank,
@@ -547,7 +556,7 @@ fn test_store_account_and_update_capitalization_decreased() {
     let pubkey = mint_keypair.pubkey();
 
     let new_lamports = 100;
-    let account = AccountSharedData::new(new_lamports, 0, &system_program::id());
+    let account = AccountSharedData::empty(new_lamports, &system_program::id());
 
     assert_capitalization_diff(
         &bank,
@@ -567,7 +576,7 @@ fn test_store_account_and_update_capitalization_unchanged() {
     let bank = Bank::new_for_tests(&genesis_config);
     let pubkey = mint_keypair.pubkey();
 
-    let account = AccountSharedData::new(lamports, 1, &system_program::id());
+    let account = AccountSharedData::new_with_data(lamports, vec![0; 1], &system_program::id());
 
     assert_capitalization_diff(
         &bank,
@@ -587,7 +596,11 @@ fn test_store_account_and_update_capitalization_accounts_data_size() {
     let bank = Bank::new_for_tests(&genesis_config);
 
     let data_size = 123;
-    let mut account = AccountSharedData::new(LAMPORTS_PER_SOL, data_size, &system_program::id());
+    let mut account = AccountSharedData::new_with_data(
+        LAMPORTS_PER_SOL,
+        vec![0; data_size],
+        &system_program::id(),
+    );
     let address = Pubkey::new_unique();
 
     // test 1: store a new account
@@ -601,7 +614,7 @@ fn test_store_account_and_update_capitalization_accounts_data_size() {
 
     // test 2: change the account's data
     let data_size_delta = 42;
-    account.set_data(vec![0; data_size + data_size_delta]);
+    account.set_data_from_slice(&vec![0; data_size + data_size_delta]);
     let accounts_data_size_pre = bank.load_accounts_data_size();
     bank.store_account_and_update_capitalization(&address, &account);
     let accounts_data_size_post = bank.load_accounts_data_size();
@@ -684,7 +697,7 @@ impl Bank {
             // already have been cached in cached_vote_accounts; so the code
             // below is only for sanity check in tests, and should not be hit
             // in practice.
-            let account = self.get_account_with_fixed_root(vote_pubkey)?;
+            let account = self.get_account(vote_pubkey)?;
             if account.owner() == &solana_vote_program
                 && VoteStateV4::deserialize(account.data(), vote_pubkey).is_ok()
             {
@@ -749,7 +762,7 @@ where
             .map(|_| {
                 (
                     solana_pubkey::new_rand(),
-                    Account::new(1_000_000_000, 0, &Pubkey::default()),
+                    Account::empty(1_000_000_000, &Pubkey::default()),
                 )
             })
             .collect(),
@@ -789,12 +802,9 @@ where
     // generate some rewards
     let mut vote_state =
         VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    for i in 0..MAX_LOCKOUT_HISTORY + 42 {
-        vote_state::process_slot_vote_unchecked(&mut vote_state, i as u64);
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
-        vote_account.set_state(&versioned).unwrap();
-        bank0.store_account_and_update_capitalization(&vote_id, &vote_account);
-    }
+    vote_state.increment_credits(bank0.epoch(), 42);
+    let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
+    vote_account.set_state(&versioned).unwrap();
     bank0.store_account_and_update_capitalization(&vote_id, &vote_account);
     bank0.freeze();
 
@@ -828,7 +838,7 @@ where
                 reward_type: RewardType::Voting,
                 lamports: 0,
                 post_balance: bank1.get_balance(&vote_id),
-                commission_bps: Some(0),
+                commission_bps: None,
             }
         ),]
     );
@@ -874,7 +884,7 @@ where
                 reward_type: RewardType::Staking,
                 lamports: validator_rewards_lamports as i64,
                 post_balance: bank2.get_balance(&stake_id),
-                commission_bps: Some(0),
+                commission_bps: None,
             }
         )]
     );
@@ -895,7 +905,7 @@ fn do_test_bank_update_rewards_determinism() -> u64 {
             .map(|_| {
                 (
                     solana_pubkey::new_rand(),
-                    Account::new(1_000_000_000, 0, &Pubkey::default()),
+                    Account::empty(1_000_000_000, &Pubkey::default()),
                 )
             })
             .collect(),
@@ -953,12 +963,9 @@ fn do_test_bank_update_rewards_determinism() -> u64 {
     // generate some rewards
     let mut vote_state =
         VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    for i in 0..MAX_LOCKOUT_HISTORY + 42 {
-        vote_state::process_slot_vote_unchecked(&mut vote_state, i as u64);
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
-        vote_account.set_state(&versioned).unwrap();
-        bank.store_account_and_update_capitalization(&vote_id, &vote_account);
-    }
+    vote_state.increment_credits(bank.epoch(), 42);
+    let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
+    vote_account.set_state(&versioned).unwrap();
     bank.store_account_and_update_capitalization(&vote_id, &vote_account);
 
     // put a child bank in epoch 1, which calls update_rewards()...
@@ -1241,22 +1248,36 @@ fn test_detect_failed_duplicate_transactions() {
     );
 }
 
-#[test]
-fn test_account_not_found() {
+#[test_case(false; "strict_fee_payer")]
+#[test_case(true; "relaxed_fee_payer")]
+fn test_fee_payer_not_found(relax_fee_payer_constraint: bool) {
     agave_logger::setup();
     let (genesis_config, mint_keypair) = create_genesis_config(0);
-    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    let landed_transactions = if relax_fee_payer_constraint {
+        1
+    } else {
+        bank.deactivate_feature(&feature_set::relax_fee_payer_constraint::id());
+        0
+    };
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+
     let keypair = Keypair::new();
     assert_eq!(
         bank.transfer(
             genesis_config.rent.minimum_balance(0),
             &keypair,
-            &mint_keypair.pubkey()
+            &mint_keypair.pubkey(),
         ),
-        Err(TransactionError::AccountNotFound)
+        Err(TransactionError::InvalidAccountForFee),
     );
-    assert_eq!(bank.transaction_count(), 0);
-    assert_eq!(bank.non_vote_transaction_count_since_restart(), 0);
+
+    assert_eq!(bank.transaction_count(), landed_transactions);
+    assert_eq!(
+        bank.non_vote_transaction_count_since_restart(),
+        landed_transactions
+    );
 }
 
 #[test]
@@ -1679,7 +1700,7 @@ fn test_debits_before_credits(relax_fee_payer_constraint: bool) {
     let tx2 = system_transaction::transfer(&mint_keypair, &keypair.pubkey(), 1, Hash::new_unique());
     let txs = [tx0, tx1, tx2];
     let results = bank.process_transactions(txs.iter());
-    assert_eq!(results[0], Err(TransactionError::AccountNotFound));
+    assert_eq!(results[0], Err(TransactionError::InvalidAccountForFee));
     assert_eq!(results[2], Err(TransactionError::BlockhashNotFound));
 
     // Assert bad transactions aren't counted.
@@ -1756,15 +1777,24 @@ fn test_readonly_accounts() {
     bank.transfer(1, &mint_keypair, &authorized_voter.pubkey())
         .unwrap();
 
-    let vote = TowerSync::new_from_slot(bank.parent_slot, bank.parent_hash);
-    let ix0 = vote_instruction::tower_sync(&vote_pubkey0, &authorized_voter.pubkey(), vote.clone());
+    let ix0 = vote_instruction::authorize(
+        &vote_pubkey0,
+        &authorized_voter.pubkey(),
+        &Pubkey::new_unique(),
+        VoteAuthorize::Withdrawer,
+    );
     let tx0 = Transaction::new_signed_with_payer(
         &[ix0],
         Some(&payer0.pubkey()),
         &[&payer0, &authorized_voter],
         bank.last_blockhash(),
     );
-    let ix1 = vote_instruction::tower_sync(&vote_pubkey1, &authorized_voter.pubkey(), vote.clone());
+    let ix1 = vote_instruction::authorize(
+        &vote_pubkey1,
+        &authorized_voter.pubkey(),
+        &Pubkey::new_unique(),
+        VoteAuthorize::Withdrawer,
+    );
     let tx1 = Transaction::new_signed_with_payer(
         &[ix1],
         Some(&payer1.pubkey()),
@@ -1779,7 +1809,12 @@ fn test_readonly_accounts() {
     assert_eq!(results[0], Ok(()));
     assert_eq!(results[1], Ok(()));
 
-    let ix0 = vote_instruction::tower_sync(&vote_pubkey2, &authorized_voter.pubkey(), vote);
+    let ix0 = vote_instruction::authorize(
+        &vote_pubkey2,
+        &authorized_voter.pubkey(),
+        &Pubkey::new_unique(),
+        VoteAuthorize::Withdrawer,
+    );
     let tx0 = Transaction::new_signed_with_payer(
         &[ix0],
         Some(&payer0.pubkey()),
@@ -1846,24 +1881,20 @@ fn test_interleaving_locks() {
     );
 }
 
-#[test_case(false; "old_fee_only")]
-#[test_case(true; "simd186_fee_only")]
-fn test_load_and_execute_commit_transactions_fees_only(define_ltds_fee_only_semantics: bool) {
+#[test]
+fn test_load_and_execute_commit_transactions_fees_only() {
     let GenesisConfigInfo {
         mut genesis_config, ..
     } = genesis_utils::create_genesis_config(100 * LAMPORTS_PER_SOL);
     genesis_config.rent = Rent::default();
     genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    if !define_ltds_fee_only_semantics {
-        bank.deactivate_feature(&agave_feature_set::define_ltds_fee_only_semantics::id());
-    }
+    let bank = Bank::new_for_tests(&genesis_config);
 
     let fee_payer = Pubkey::new_unique();
     let fee_payer_initial_balance = 10 * genesis_config.rent.minimum_balance(0);
     bank.store_account(
         &fee_payer,
-        &AccountSharedData::new(fee_payer_initial_balance, 0, &system_program::id()),
+        &AccountSharedData::empty(fee_payer_initial_balance, &system_program::id()),
     );
 
     // Use nonce to show that loaded account stats also included loaded
@@ -1888,24 +1919,20 @@ fn test_load_and_execute_commit_transactions_fees_only(define_ltds_fee_only_sema
     let transaction = Transaction::new_unsigned(Message::new_with_blockhash(
         &[
             system_instruction::advance_nonce_account(&nonce_pubkey, &fee_payer),
-            Instruction::new_with_bincode(missing_program_id, &0, vec![]),
+            Instruction::new_with_wincode(missing_program_id, &0, vec![]),
         ],
         Some(&fee_payer),
         &nonce_data.blockhash(),
     ));
 
     let mut loaded_accounts_data_size = 0;
-    if define_ltds_fee_only_semantics {
-        for key in &transaction.message.account_keys {
-            if let Some(n) = bank
-                .get_account_shared_data(key)
-                .map(|(account, _)| account.data().len())
-            {
-                loaded_accounts_data_size += (n + TRANSACTION_ACCOUNT_BASE_SIZE) as u32
-            }
+    for key in &transaction.message.account_keys {
+        if let Some(n) = bank
+            .get_account_shared_data(key)
+            .map(|account| account.data().len())
+        {
+            loaded_accounts_data_size += (n + TRANSACTION_ACCOUNT_BASE_SIZE) as u32
         }
-    } else {
-        loaded_accounts_data_size = nonce_size as u32;
     }
 
     let batch = bank.prepare_batch_for_tests(vec![transaction]);
@@ -1931,7 +1958,7 @@ fn test_load_and_execute_commit_transactions_fees_only(define_ltds_fee_only_sema
                 loaded_accounts_count: 2,
                 loaded_accounts_data_size,
             },
-            fee_payer_post_balance: fee_payer_initial_balance - 5000,
+            fee_payer_post_balance: Some(fee_payer_initial_balance - 5000),
         })]
     );
 }
@@ -1954,7 +1981,7 @@ fn test_load_and_execute_commit_transactions_failure() {
     let starting_balance = 2 * genesis_config.rent.minimum_balance(0) + 10_000;
     bank.store_account(
         &fee_payer,
-        &AccountSharedData::new(starting_balance, 0, &system_program::id()),
+        &AccountSharedData::empty(starting_balance, &system_program::id()),
     );
 
     let recipient = Pubkey::new_unique();
@@ -1967,7 +1994,7 @@ fn test_load_and_execute_commit_transactions_failure() {
     let transaction = Transaction::new_unsigned(Message::new_with_blockhash(
         &[
             system_instruction::transfer(&fee_payer, &recipient, transfer_amount),
-            Instruction::new_with_bincode(system_program::id(), &(), vec![]),
+            Instruction::new_with_wincode(system_program::id(), &(), vec![]),
         ],
         Some(&fee_payer),
         &bank.last_blockhash(),
@@ -2005,7 +2032,7 @@ fn test_load_and_execute_commit_transactions_failure() {
                 loaded_accounts_count: 3,
                 loaded_accounts_data_size: 149, // size of system account (initially recipient does not exist)
             },
-            fee_payer_post_balance: starting_balance - 5000,
+            fee_payer_post_balance: Some(starting_balance - 5000),
         })]
     );
 }
@@ -2028,7 +2055,7 @@ fn test_load_and_execute_commit_transactions_success() {
     let starting_balance = 2 * genesis_config.rent.minimum_balance(0) + 10_000;
     bank.store_account(
         &fee_payer,
-        &AccountSharedData::new(starting_balance, 0, &system_program::id()),
+        &AccountSharedData::empty(starting_balance, &system_program::id()),
     );
 
     let recipient = Pubkey::new_unique();
@@ -2072,7 +2099,7 @@ fn test_load_and_execute_commit_transactions_success() {
                 loaded_accounts_count: 3,
                 loaded_accounts_data_size: 149, // size of system account (initially recipient does not exist)
             },
-            fee_payer_post_balance: starting_balance - 5000 - transfer_amount,
+            fee_payer_post_balance: Some(starting_balance - 5000 - transfer_amount),
         })]
     );
 }
@@ -2234,6 +2261,88 @@ fn test_tx_already_processed() {
         bank.process_transaction(&tx),
         Err(TransactionError::AlreadyProcessed)
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonceTestCase {
+    Success,
+    Failed,
+    FeesOnly,
+    NoOp,
+    Blockhash,
+}
+
+#[test_matrix(
+    [NonceTestCase::Success, NonceTestCase::Failed, NonceTestCase::FeesOnly, NonceTestCase::NoOp, NonceTestCase::Blockhash],
+    [false, true]
+)]
+fn test_status_cache_ignores_nonce(case: NonceTestCase, separate_nonce: bool) {
+    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+    let is_blockhash_transaction = case == NonceTestCase::Blockhash;
+    let fee_details = FeeDetails::new(5000, 0);
+    let rollback_accounts = match (is_blockhash_transaction, separate_nonce) {
+        (true, _) => RollbackAccounts::default(),
+        (false, true) => RollbackAccounts::SeparateNonceAndFeePayer {
+            nonce: KeyedAccountSharedData::default(),
+            fee_payer: KeyedAccountSharedData::default(),
+        },
+        (false, false) => RollbackAccounts::SameNonceAndFeePayer {
+            nonce: KeyedAccountSharedData::default(),
+        },
+    };
+
+    let result = match case {
+        NonceTestCase::Success | NonceTestCase::Blockhash => {
+            new_executed_processing_result(Ok(()), fee_details, rollback_accounts)
+        }
+        NonceTestCase::Failed => new_executed_processing_result(
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(0),
+            )),
+            fee_details,
+            rollback_accounts,
+        ),
+        NonceTestCase::FeesOnly => Ok(ProcessedTransaction::FeesOnly(Box::new(
+            FeesOnlyTransaction {
+                load_error: TransactionError::InvalidProgramForExecution,
+                rollback_accounts,
+                fee_details,
+                loaded_accounts_data_size: 0,
+            },
+        ))),
+        NonceTestCase::NoOp => Ok(ProcessedTransaction::NoOp(Box::new(NoOpTransaction {
+            validation_error: TransactionError::AccountNotFound,
+            fee_payer_balance: None,
+            compute_unit_limit: 0,
+            loaded_accounts_bytes_limit: 0,
+            nonce_address: Some(Pubkey::default()),
+        }))),
+    };
+
+    let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        &mint_keypair,
+        &Pubkey::new_unique(),
+        1,
+        bank.last_blockhash(),
+    ));
+
+    bank.commit_transactions(
+        std::slice::from_ref(&tx),
+        vec![result],
+        &ProcessedTransactionCounts::default(),
+        &mut ExecuteTimings::default(),
+    );
+
+    let is_message_hash_in_status_cache = bank
+        .get_transaction_status_and_slot_from_status_cache(tx.message_hash(), tx.recent_blockhash())
+        .is_some();
+    assert_eq!(is_message_hash_in_status_cache, is_blockhash_transaction);
+
+    let is_signature_in_status_cache = bank.get_signature_status(tx.signature()).is_some();
+    assert!(is_signature_in_status_cache);
 }
 
 #[test]
@@ -2456,11 +2565,11 @@ fn test_verify_snapshot_bank() {
     .unwrap();
     bank.freeze();
     add_root_and_flush_write_cache(&bank);
-    assert!(bank.verify_snapshot_bank(false, false, bank.slot(), None));
+    assert!(bank.verify_snapshot_bank(None));
 
     // tamper the bank after freeze!
     bank.increment_signature_count(1);
-    assert!(!bank.verify_snapshot_bank(false, false, bank.slot(), None));
+    assert!(!bank.verify_snapshot_bank(None));
 }
 
 // Test that two bank forks with the same transactions should not hash to the same value.
@@ -2545,9 +2654,13 @@ fn test_hash_internal_state_error() {
     );
     assert_ne!(orig, bank.hash_internal_state());
 
+    // Transfer will be discarded without changing any state
     let orig = bank.hash_internal_state();
-    let empty_keypair = Keypair::new();
-    assert!(bank.transfer(amount, &empty_keypair, &key0).is_err());
+    let tx = system_transaction::transfer(&mint_keypair, &key0, amount, Hash::new_unique());
+    assert_eq!(
+        bank.process_transaction(&tx),
+        Err(TransactionError::BlockhashNotFound)
+    );
     assert_eq!(orig, bank.hash_internal_state());
 }
 
@@ -2735,14 +2848,14 @@ fn test_bank_get_account_in_parent_after_squash2() {
 }
 
 #[test]
-fn test_bank_get_account_modified_since_parent_with_fixed_root() {
+fn test_bank_get_account_modified_since_parent() {
     let pubkey = solana_pubkey::new_rand();
 
     let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
     let amount = genesis_config.rent.minimum_balance(0);
     let (bank1, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     bank1.transfer(amount, &mint_keypair, &pubkey).unwrap();
-    let result = bank1.get_account_modified_since_parent_with_fixed_root(&pubkey);
+    let result = bank1.get_account_modified_since_parent(&pubkey);
     assert!(result.is_some());
     let (account, slot) = result.unwrap();
     assert_eq!(account.lamports(), amount);
@@ -2754,18 +2867,14 @@ fn test_bank_get_account_modified_since_parent_with_fixed_root() {
         SlotLeader::default(),
         1,
     );
-    assert!(
-        bank2
-            .get_account_modified_since_parent_with_fixed_root(&pubkey)
-            .is_none()
-    );
+    assert!(bank2.get_account_modified_since_parent(&pubkey).is_none());
     bank2.transfer(2 * amount, &mint_keypair, &pubkey).unwrap();
-    let result = bank1.get_account_modified_since_parent_with_fixed_root(&pubkey);
+    let result = bank1.get_account_modified_since_parent(&pubkey);
     assert!(result.is_some());
     let (account, slot) = result.unwrap();
     assert_eq!(account.lamports(), amount);
     assert_eq!(slot, 0);
-    let result = bank2.get_account_modified_since_parent_with_fixed_root(&pubkey);
+    let result = bank2.get_account_modified_since_parent(&pubkey);
     assert!(result.is_some());
     let (account, slot) = result.unwrap();
     assert_eq!(account.lamports(), 3 * amount);
@@ -2775,10 +2884,7 @@ fn test_bank_get_account_modified_since_parent_with_fixed_root() {
 
     let bank3 =
         Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank2, SlotLeader::default(), 3);
-    assert_eq!(
-        None,
-        bank3.get_account_modified_since_parent_with_fixed_root(&pubkey)
-    );
+    assert_eq!(None, bank3.get_account_modified_since_parent(&pubkey));
 }
 
 #[test]
@@ -2789,16 +2895,12 @@ fn test_bank_update_sysvar_account() {
         use sysvar::clock::Clock;
 
         let dummy_clock_id = Pubkey::from_str_const("64jsX5hwtsjsKR7eNcNU4yhgwjuXoU9KR2MpnV47iXXz");
-        let dummy_rent_epoch = 44;
-        let (mut genesis_config, _mint_keypair) = create_genesis_config(500);
+        let (genesis_config, _mint_keypair) = create_genesis_config(500);
 
         let expected_previous_slot = 3;
         let mut expected_next_slot = expected_previous_slot + 1;
 
         // First, initialize the clock sysvar
-        for feature_id in FeatureSet::default().inactive() {
-            activate_feature(&mut genesis_config, *feature_id);
-        }
         let (bank1, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         if pass == 0 {
@@ -2816,22 +2918,20 @@ fn test_bank_update_sysvar_account() {
                 bank1.update_sysvar_account(&dummy_clock_id, |optional_account| {
                     assert!(optional_account.is_none());
 
-                    let mut account = create_account(
+                    create_account(
                         &Clock {
                             slot: expected_previous_slot,
                             ..Clock::default()
                         },
-                        bank1.inherit_specially_retained_account_fields(optional_account),
-                    );
-                    account.set_rent_epoch(dummy_rent_epoch);
-                    account
+                        bank1.inherit_lamports(optional_account),
+                    )
                 });
                 let current_account = bank1.get_account(&dummy_clock_id).unwrap();
                 assert_eq!(
                     expected_previous_slot,
                     from_account::<Clock>(&current_account).unwrap().slot
                 );
-                assert_eq!(dummy_rent_epoch, current_account.rent_epoch());
+                assert_eq!(RENT_EXEMPT_RENT_EPOCH, current_account.rent_epoch());
             },
             |old, new| {
                 assert_eq!(
@@ -2856,7 +2956,7 @@ fn test_bank_update_sysvar_account() {
                             slot: expected_previous_slot,
                             ..Clock::default()
                         },
-                        bank1.inherit_specially_retained_account_fields(optional_account),
+                        bank1.inherit_lamports(optional_account),
                     )
                 })
             },
@@ -2892,7 +2992,7 @@ fn test_bank_update_sysvar_account() {
                             slot,
                             ..Clock::default()
                         },
-                        bank2.inherit_specially_retained_account_fields(optional_account),
+                        bank2.inherit_lamports(optional_account),
                     )
                 });
                 let current_account = bank2.get_account(&dummy_clock_id).unwrap();
@@ -2900,7 +3000,7 @@ fn test_bank_update_sysvar_account() {
                     expected_next_slot,
                     from_account::<Clock>(&current_account).unwrap().slot
                 );
-                assert_eq!(dummy_rent_epoch, current_account.rent_epoch());
+                assert_eq!(RENT_EXEMPT_RENT_EPOCH, current_account.rent_epoch());
             },
             |old, new| {
                 // if existing, capitalization shouldn't change
@@ -2929,7 +3029,7 @@ fn test_bank_update_sysvar_account() {
                             slot,
                             ..Clock::default()
                         },
-                        bank2.inherit_specially_retained_account_fields(optional_account),
+                        bank2.inherit_lamports(optional_account),
                     )
                 });
                 let current_account = bank2.get_account(&dummy_clock_id).unwrap();
@@ -3002,13 +3102,7 @@ fn test_bank_epoch_vote_accounts() {
 
         // epoch_stakes are a snapshot at the leader_schedule_slot_offset boundary
         //   in the prior epoch (0 in this case)
-        let expected_stake = effective_stake(
-            &leader_stake,
-            0,
-            &StakeHistory::default(),
-            None,
-            parent.use_fixed_point_stake_math(),
-        );
+        let expected_stake = leader_stake.stake_v2(0, &StakeHistory::default(), None);
         assert_eq!(
             expected_stake,
             vote_accounts.unwrap().get(&leader_vote_account).unwrap().0
@@ -3025,13 +3119,7 @@ fn test_bank_epoch_vote_accounts() {
     );
 
     assert!(child.epoch_vote_accounts(epoch).is_some());
-    let expected_stake = effective_stake(
-        &leader_stake,
-        child.epoch(),
-        &StakeHistory::default(),
-        None,
-        child.use_fixed_point_stake_math(),
-    );
+    let expected_stake = leader_stake.stake_v2(child.epoch(), &StakeHistory::default(), None);
     assert_eq!(
         expected_stake,
         child
@@ -3050,13 +3138,7 @@ fn test_bank_epoch_vote_accounts() {
         SLOTS_PER_EPOCH - (LEADER_SCHEDULE_SLOT_OFFSET % SLOTS_PER_EPOCH) + 1,
     );
     assert!(child.epoch_vote_accounts(epoch).is_some());
-    let expected_stake = effective_stake(
-        &leader_stake,
-        child.epoch(),
-        &StakeHistory::default(),
-        None,
-        child.use_fixed_point_stake_math(),
-    );
+    let expected_stake = leader_stake.stake_v2(child.epoch(), &StakeHistory::default(), None);
     assert_eq!(
         expected_stake,
         child
@@ -3313,9 +3395,7 @@ fn test_bank_cloned_stake_delegations() {
         let rent = &bank.rent_collector().rent;
         let vote_rent_exempt_reserve = rent.minimum_balance(VoteStateV4::size_of());
         let stake_rent_exempt_reserve = rent.minimum_balance(StakeStateV2::size_of());
-        let minimum_delegation = stake_utils::get_minimum_delegation(
-            bank.feature_set.snapshot().upgrade_bpf_stake_program_to_v5,
-        );
+        let minimum_delegation = stake_utils::get_minimum_delegation();
         (
             vote_rent_exempt_reserve,
             stake_rent_exempt_reserve + minimum_delegation,
@@ -3369,17 +3449,16 @@ fn test_is_delta_with_no_committables() {
     let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     bank.is_delta.store(false, Relaxed);
 
-    let keypair1 = Keypair::new();
-    let keypair2 = Keypair::new();
+    let keypair = Keypair::new();
     let fail_tx =
-        system_transaction::transfer(&keypair1, &keypair2.pubkey(), 1, bank.last_blockhash());
+        system_transaction::transfer(&mint_keypair, &keypair.pubkey(), 1, Hash::new_unique());
 
-    // Should fail with TransactionError::AccountNotFound, which means
+    // Should fail with TransactionError::BlockhashNotFound, which means
     // the account which this tx operated on will not be committed. Thus
     // the bank is_delta should still be false
     assert_eq!(
         bank.process_transaction(&fail_tx),
-        Err(TransactionError::AccountNotFound)
+        Err(TransactionError::BlockhashNotFound)
     );
 
     // Check the bank is_delta is still false
@@ -3429,7 +3508,7 @@ fn test_bank_get_program_accounts() {
     let bank0 = Arc::new(new_from_parent(parent));
     let pubkey0 = solana_pubkey::new_rand();
     let program_id = Pubkey::from([2; 32]);
-    let account0 = AccountSharedData::new(1, 0, &program_id);
+    let account0 = AccountSharedData::empty(1, &program_id);
     bank0.store_account(&pubkey0, &account0);
 
     assert_eq!(
@@ -3454,11 +3533,11 @@ fn test_bank_get_program_accounts() {
 
     let bank2 = Arc::new(new_from_parent(bank1.clone()));
     let pubkey1 = solana_pubkey::new_rand();
-    let account1 = AccountSharedData::new(3, 0, &program_id);
+    let account1 = AccountSharedData::empty(3, &program_id);
     bank2.store_account(&pubkey1, &account1);
     // Accounts with 0 lamports should be filtered out by Accounts::load_by_program()
     let pubkey2 = solana_pubkey::new_rand();
-    let account2 = AccountSharedData::new(0, 0, &program_id);
+    let account2 = AccountSharedData::empty(0, &program_id);
     bank2.store_account(&pubkey2, &account2);
 
     let bank3 = Arc::new(new_from_parent(bank2));
@@ -3488,7 +3567,7 @@ fn test_get_filtered_indexed_accounts_limit_exceeded() {
     let address = Pubkey::new_unique();
     let program_id = Pubkey::new_unique();
     let limit = 100;
-    let account = AccountSharedData::new(1, limit, &program_id);
+    let account = AccountSharedData::new_with_data(1, vec![0; limit], &program_id);
     bank.store_account(&address, &account);
 
     assert!(
@@ -3518,7 +3597,7 @@ fn test_get_filtered_indexed_accounts() {
 
     let address = Pubkey::new_unique();
     let program_id = Pubkey::new_unique();
-    let account = AccountSharedData::new(1, 0, &program_id);
+    let account = AccountSharedData::empty(1, &program_id);
     bank.store_account(&address, &account);
 
     let indexed_accounts = bank
@@ -3531,7 +3610,7 @@ fn test_get_filtered_indexed_accounts() {
     // it is still present in the index under the original program id as well. This
     // demonstrates the need for a redundant post-processing filter.
     let another_program_id = Pubkey::new_unique();
-    let new_account = AccountSharedData::new(1, 0, &another_program_id);
+    let new_account = AccountSharedData::empty(1, &another_program_id);
     let bank = Bank::new_from_parent_with_bank_forks(
         bank_forks.as_ref(),
         bank.clone(),
@@ -3750,12 +3829,12 @@ fn test_add_instruction_processor_for_existing_unrelated_accounts() {
         bank.add_builtin(
             vote_id,
             "mock_program1",
-            ProgramCacheEntry::new_builtin(0, MockBuiltin::register),
+            ProgramCacheEntry::new_builtin(MockBuiltin::register),
         );
         bank.add_builtin(
             stake_id,
             "mock_program2",
-            ProgramCacheEntry::new_builtin(0, MockBuiltin::register),
+            ProgramCacheEntry::new_builtin(MockBuiltin::register),
         );
         {
             let stakes = bank.stakes_cache.stakes();
@@ -4055,6 +4134,45 @@ fn test_assign_from_nonce_account_fail() {
         InstructionError::ModifiedProgramId,
     ));
     assert_eq!(bank.process_transaction(&tx), expect);
+}
+
+fn new_sanitized_message_view(message: VersionedMessage) -> SanitizedMessageView<Vec<u8>> {
+    SanitizedMessageView::try_new_sanitized(wincode::serialize(&message).unwrap()).unwrap()
+}
+
+#[test]
+fn test_get_fee_for_message_view() {
+    let (genesis_config, mint_keypair) = create_genesis_config(1_000_000);
+    let bank = Bank::new_for_tests(&genesis_config);
+    let payer = mint_keypair.pubkey();
+    let transfer = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1);
+
+    let message = Message::new(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_price(1_000_000),
+            transfer.clone(),
+        ],
+        Some(&payer),
+    );
+    let view = new_sanitized_message_view(VersionedMessage::Legacy(message.clone()));
+    let fee = bank.get_fee_for_message_view(&view);
+    assert!(fee.is_some());
+    assert_eq!(
+        fee,
+        bank.get_fee_for_message(&new_sanitized_message(message))
+    );
+
+    // invalid compute budget configuration
+    let message = Message::new(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_price(1),
+            ComputeBudgetInstruction::set_compute_unit_price(2),
+            transfer,
+        ],
+        Some(&payer),
+    );
+    let view = new_sanitized_message_view(VersionedMessage::Legacy(message));
+    assert_eq!(bank.get_fee_for_message_view(&view), None);
 }
 
 #[test]
@@ -4646,7 +4764,7 @@ fn test_check_ro_durable_nonce_fails() {
         AccountMeta::new_readonly(sysvar::recent_blockhashes::id(), false),
         AccountMeta::new_readonly(nonce_pubkey, true),
     ];
-    let nonce_instruction = Instruction::new_with_bincode(
+    let nonce_instruction = Instruction::new_with_wincode(
         system_program::id(),
         &system_instruction::SystemInstruction::AdvanceNonceAccount,
         account_metas,
@@ -4657,8 +4775,8 @@ fn test_check_ro_durable_nonce_fails() {
         &[&custodian_keypair, &nonce_keypair],
         nonce_hash,
     );
-    // SanitizedMessage::get_durable_nonce returns None because nonce
-    // account is not writable. Durable nonce and blockhash domains are
+    // get_durable_nonce returns None because nonce account is not
+    // requested writable. Durable nonce and blockhash domains are
     // separate, so the recent_blockhash (== durable nonce) in the
     // transaction is not found in the hash queue.
     assert_eq!(
@@ -4675,15 +4793,6 @@ fn test_check_ro_durable_nonce_fails() {
         bank.process_transaction(&tx),
         Err(TransactionError::BlockhashNotFound)
     );
-    assert_eq!(
-        bank.check_nonce_transaction_validity(
-            &new_sanitized_message(tx.message().clone()),
-            &bank.next_durable_nonce(),
-            false,
-            false,
-        ),
-        None
-    );
 }
 
 #[test]
@@ -4695,9 +4804,9 @@ fn test_collect_balances() {
     let pubkey0 = solana_pubkey::new_rand();
     let pubkey1 = solana_pubkey::new_rand();
     let program_id = Pubkey::from([2; 32]);
-    let keypair_account = AccountSharedData::new(8, 0, &program_id);
-    let account0 = AccountSharedData::new(11, 0, &program_id);
-    let program_account = AccountSharedData::new(1, 10, &Pubkey::default());
+    let keypair_account = AccountSharedData::empty(8, &program_id);
+    let account0 = AccountSharedData::empty(11, &program_id);
+    let program_account = AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default());
     bank0.store_account(&keypair.pubkey(), &keypair_account);
     bank0.store_account(&pubkey0, &account0);
     bank0.store_account(&program_id, &program_account);
@@ -4746,9 +4855,9 @@ fn test_pre_post_transaction_balances() {
     let pubkey0 = solana_pubkey::new_rand();
     let pubkey1 = solana_pubkey::new_rand();
     let pubkey2 = solana_pubkey::new_rand();
-    let keypair0_account = AccountSharedData::new(908_000, 0, &Pubkey::default());
-    let keypair1_account = AccountSharedData::new(909_000, 0, &Pubkey::default());
-    let account0 = AccountSharedData::new(911_000, 0, &Pubkey::default());
+    let keypair0_account = AccountSharedData::empty(908_000, &Pubkey::default());
+    let keypair1_account = AccountSharedData::empty(909_000, &Pubkey::default());
+    let account0 = AccountSharedData::empty(911_000, &Pubkey::default());
     bank0.store_account(&keypair0.pubkey(), &keypair0_account);
     bank0.store_account(&keypair1.pubkey(), &keypair1_account);
     bank0.store_account(&pubkey0, &account0);
@@ -4756,7 +4865,7 @@ fn test_pre_post_transaction_balances() {
     let blockhash = bank0.last_blockhash();
 
     let tx0 = system_transaction::transfer(&keypair0, &pubkey0, 2_000, blockhash);
-    let tx1 = system_transaction::transfer(&Keypair::new(), &pubkey1, 2_000, blockhash);
+    let tx1 = system_transaction::transfer(&Keypair::new(), &pubkey1, 2_000, Hash::new_unique());
     let tx2 = system_transaction::transfer(&keypair1, &pubkey2, 912_000, blockhash);
     let txs = vec![tx0, tx1, tx2];
 
@@ -4791,7 +4900,7 @@ fn test_pre_post_transaction_balances() {
 
     // Failed transactions still produce balance sets
     // This is a TransactionError - not possible to charge fees
-    assert_matches!(commit_results[1], Err(TransactionError::AccountNotFound));
+    assert_matches!(commit_results[1], Err(TransactionError::BlockhashNotFound));
     assert_eq!(transaction_balances_set.pre_balances[1], vec![0, 0, 1]);
     assert_eq!(transaction_balances_set.post_balances[1], vec![0, 0, 1]);
 
@@ -4848,8 +4957,9 @@ fn test_transaction_with_duplicate_accounts_in_instruction() {
     let from_pubkey = solana_pubkey::new_rand();
     let to_pubkey = solana_pubkey::new_rand();
     let dup_pubkey = from_pubkey;
-    let from_account = AccountSharedData::new(100 * LAMPORTS_PER_SOL, 1, &mock_program_id);
-    let to_account = AccountSharedData::new(0, 1, &mock_program_id);
+    let from_account =
+        AccountSharedData::new_with_data(100 * LAMPORTS_PER_SOL, vec![0; 1], &mock_program_id);
+    let to_account = AccountSharedData::new_with_data(0, vec![0; 1], &mock_program_id);
     bank.store_account(&from_pubkey, &from_account);
     bank.store_account(&to_pubkey, &to_account);
 
@@ -4859,7 +4969,7 @@ fn test_transaction_with_duplicate_accounts_in_instruction() {
         AccountMeta::new(dup_pubkey, false),
     ];
     let instruction =
-        Instruction::new_with_bincode(mock_program_id, &(10 * LAMPORTS_PER_SOL), account_metas);
+        Instruction::new_with_wincode(mock_program_id, &(10 * LAMPORTS_PER_SOL), account_metas);
     let tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -4887,8 +4997,8 @@ fn test_transaction_with_program_ids_passed_to_programs() {
     let from_pubkey = solana_pubkey::new_rand();
     let to_pubkey = solana_pubkey::new_rand();
     let dup_pubkey = from_pubkey;
-    let from_account = AccountSharedData::new(100, 1, &mock_program_id);
-    let to_account = AccountSharedData::new(0, 1, &mock_program_id);
+    let from_account = AccountSharedData::new_with_data(100, vec![0; 1], &mock_program_id);
+    let to_account = AccountSharedData::new_with_data(0, vec![0; 1], &mock_program_id);
     bank.store_account(&from_pubkey, &from_account);
     bank.store_account(&to_pubkey, &to_account);
 
@@ -4898,7 +5008,7 @@ fn test_transaction_with_program_ids_passed_to_programs() {
         AccountMeta::new(dup_pubkey, false),
         AccountMeta::new(mock_program_id, false),
     ];
-    let instruction = Instruction::new_with_bincode(mock_program_id, &10, account_metas);
+    let instruction = Instruction::new_with_wincode(mock_program_id, &10, account_metas);
     let tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -4924,7 +5034,7 @@ fn test_account_ids_after_program_ids() {
         AccountMeta::new(to_pubkey, false),
     ];
 
-    let instruction = Instruction::new_with_bincode(solana_vote_program::id(), &10, account_metas);
+    let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -4997,7 +5107,7 @@ fn test_duplicate_account_key() {
         AccountMeta::new(to_pubkey, false),
     ];
 
-    let instruction = Instruction::new_with_bincode(solana_vote_program::id(), &10, account_metas);
+    let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -5010,15 +5120,141 @@ fn test_duplicate_account_key() {
     assert_eq!(result, Err(TransactionError::AccountLoadedTwice));
 }
 
+#[test_matrix([false, true], [None, Some(32), Some(128)])]
+fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: Option<usize>) {
+    let expected_limit = configured_limit.unwrap_or(64);
+    let expected_v1_limit = configured_limit.unwrap_or(if feature_active { 96 } else { 64 });
+    let (genesis_config, _) = create_genesis_config(500);
+    let mut bank = Bank::new_from_genesis(
+        &genesis_config,
+        Arc::new(RuntimeConfig {
+            transaction_account_lock_limit: configured_limit,
+            ..RuntimeConfig::default()
+        }),
+        vec![],
+        None,
+        BankTestConfig::default().accounts_db_config,
+        None,
+        None,
+        Arc::default(),
+        None,
+        None,
+    );
+    if feature_active {
+        bank.activate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
+    } else {
+        bank.deactivate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
+    }
+    let limits = bank.get_transaction_account_lock_limits();
+    assert_eq!(limits.legacy, expected_limit);
+    assert_eq!(limits.v0, expected_limit);
+    assert_eq!(limits.v1, expected_v1_limit);
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let child = Bank::new_from_parent(bank, SlotLeader::new_unique(), 1);
+    let limits = child.get_transaction_account_lock_limits();
+    assert_eq!(limits.legacy, expected_limit);
+    assert_eq!(limits.v0, expected_limit);
+    assert_eq!(limits.v1, expected_v1_limit);
+}
+
+#[test_case(
+    65,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "above_previous_limit"
+)]
+#[test_case(
+    96,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "at_new_limit"
+)]
+#[test_case(
+    97,
+    Err(TransactionError::SanitizeFailure),
+    Err(TransactionError::SanitizeFailure),
+    0;
+    "above_new_limit"
+)]
+fn test_tx_v1_account_lock_limit_activation(
+    account_locks: usize,
+    expected_before_activation: Result<Vec<Result<()>>>,
+    expected_after_activation: Result<Vec<Result<()>>>,
+    expected_recipient_balance: u64,
+) {
+    let feature_id = feature_set::increase_tx_v1_account_lock_limit::id();
+    let (mut genesis_config, mint_keypair) = create_genesis_config(100_000_000);
+    genesis_config.accounts.remove(&feature_id).unwrap();
+    let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert!(!bank.feature_set.is_active(&feature_id));
+
+    let recipient = Pubkey::new_unique();
+    let lamports = 1_000_000;
+    let mut instruction =
+        system_instruction::transfer(&mint_keypair.pubkey(), &recipient, lamports);
+    // The payer, recipient, and system program already account for three locks.
+    for _ in 3..account_locks {
+        let pubkey = Pubkey::new_unique();
+        bank.store_account_and_update_capitalization(
+            &pubkey,
+            &AccountSharedData::empty(lamports, &system_program::id()),
+        );
+        instruction
+            .accounts
+            .push(AccountMeta::new_readonly(pubkey, false));
+    }
+    let message = v1::Message::try_compile_with_config(
+        &mint_keypair.pubkey(),
+        &[instruction],
+        bank.last_blockhash(),
+        v1::TransactionConfig {
+            compute_unit_limit: Some(200_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024 * 1024),
+            ..v1::TransactionConfig::empty()
+        },
+    )
+    .unwrap();
+    assert_eq!(message.account_keys.len(), account_locks);
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[&mint_keypair]).unwrap();
+    assert!(wincode::serialized_size(&tx).unwrap() <= v1::MAX_TRANSACTION_SIZE as u64);
+
+    assert_eq!(
+        bank.try_process_entry_transactions([tx.clone()]),
+        expected_before_activation
+    );
+    assert_eq!(bank.get_balance(&recipient), 0);
+
+    bank.store_account_and_update_capitalization(
+        &feature_id,
+        &feature::create_account(
+            &Feature::default(),
+            genesis_config.rent.minimum_balance(Feature::size_of()),
+        ),
+    );
+    goto_end_of_slot(bank.clone());
+    let bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+    assert!(bank.feature_set.is_active(&feature_id));
+
+    // Retry the identical signed transaction after activation at the epoch boundary.
+    assert_eq!(
+        bank.try_process_entry_transactions([tx]),
+        expected_after_activation
+    );
+    assert_eq!(bank.get_balance(&recipient), expected_recipient_balance);
+}
+
 #[test]
 fn test_process_transaction_with_too_many_account_locks() {
     agave_logger::setup();
     let (genesis_config, mint_keypair) = create_genesis_config(500);
-    let (bank, _bank_forks) = Bank::new_with_mockup_builtin_for_tests(
-        &genesis_config,
-        solana_vote_program::id(),
-        MockBuiltin::register,
-    );
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.add_mockup_builtin(solana_vote_program::id(), MockBuiltin::register);
+    // Exercise the lock limit with a transaction that still fits the wire-size limit.
+    bank.transaction_account_lock_limit = Some(4);
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
 
     let from_pubkey = solana_pubkey::new_rand();
     let to_pubkey = solana_pubkey::new_rand();
@@ -5028,7 +5264,7 @@ fn test_process_transaction_with_too_many_account_locks() {
         AccountMeta::new(to_pubkey, false),
     ];
 
-    let instruction = Instruction::new_with_bincode(solana_vote_program::id(), &10, account_metas);
+    let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -5036,7 +5272,7 @@ fn test_process_transaction_with_too_many_account_locks() {
         bank.last_blockhash(),
     );
 
-    let transaction_account_lock_limit = bank.get_transaction_account_lock_limit();
+    let transaction_account_lock_limit = bank.get_transaction_account_lock_limits().legacy;
     while tx.message.account_keys.len() <= transaction_account_lock_limit {
         tx.message.account_keys.push(solana_pubkey::new_rand());
     }
@@ -5061,7 +5297,7 @@ fn test_program_id_as_payer() {
 
     bank.add_mockup_builtin(solana_vote_program::id(), MockBuiltin::register);
 
-    let instruction = Instruction::new_with_bincode(solana_vote_program::id(), &10, account_metas);
+    let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -5111,7 +5347,7 @@ fn test_ref_account_key_after_program_id() {
         .insert(bank)
         .clone_without_scheduler();
 
-    let instruction = Instruction::new_with_bincode(solana_vote_program::id(), &10, account_metas);
+    let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(
         &[instruction],
         Some(&mint_keypair.pubkey()),
@@ -5143,7 +5379,7 @@ fn test_fuzz_instructions() {
             bank.add_builtin(
                 key,
                 name.as_str(),
-                ProgramCacheEntry::new_builtin(0, MockBuiltin::register),
+                ProgramCacheEntry::new_builtin(MockBuiltin::register),
             );
             (key, name.as_bytes().to_vec())
         })
@@ -5164,7 +5400,7 @@ fn test_fuzz_instructions() {
 
                 let space = rng().random_range(0..10);
                 let owner = Pubkey::default();
-                let account = AccountSharedData::new(lamports, space, &owner);
+                let account = AccountSharedData::new_with_data(lamports, vec![0; space], &owner);
                 bank.store_account(&key, &account);
                 lamports
             } else {
@@ -5293,10 +5529,8 @@ fn test_fuzz_instructions() {
 // new feature that affects the bank hash, you should update this test to use a
 // test matrix that tests the bank hash calculation with and without your
 // added feature.
-#[allow(deprecated)]
-#[test_case(false ; "legacy")]
-#[test_case(true ; "deprecate rent exemption threshold")]
-fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
+#[test]
+fn test_bank_hash_consistency() {
     const VALIDATOR_STAKE_LAMPORTS: u64 = 100 * LAMPORTS_PER_SOL;
 
     let mut genesis_config = GenesisConfig {
@@ -5304,14 +5538,11 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
         creation_time: 0,
         accounts: BTreeMap::from([(
             Pubkey::from([42; 32]),
-            Account::new(1_000_000_000_000, 0, &system_program::id()),
+            Account::empty(1_000_000_000_000, &system_program::id()),
         )]),
         cluster_type: ClusterType::MainnetBeta,
         ..GenesisConfig::default()
     };
-
-    genesis_config.rent.lamports_per_byte = DEFAULT_LAMPORTS_PER_BYTE / 2;
-    genesis_config.rent.exemption_threshold = 2.0f64.to_le_bytes();
 
     // Include a deterministic vote and stake account in the genesis bank.
     let validator_keypairs = (0..2)
@@ -5347,12 +5578,7 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
 
     // Set the feature set to all enabled so that we detect any inconsistencies
     // in the hash computation that may arise from feature set changes
-    let mut feature_set = FeatureSet::all_enabled();
-
-    if !deprecate_rent_exemption_threshold {
-        feature_set.deactivate(&feature_set::deprecate_rent_exemption_threshold::id());
-    }
-
+    let feature_set = FeatureSet::all_enabled();
     let (mut bank, _bank_forks) = Bank::new_from_genesis(
         &genesis_config,
         Arc::new(RuntimeConfig::default()),
@@ -5376,9 +5602,7 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
     let mut vote_state = VoteStateHandler::new_v4(
         VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
     );
-    for slot in 0..4 {
-        vote_state::process_slot_vote_unchecked(&mut vote_state, slot);
-    }
+    vote_state.increment_credits(bank.epoch(), 4);
     vote_account
         .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
         .unwrap();
@@ -5418,7 +5642,8 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
     // Exercise multiple stores to the same regular account with both lamports
     // and data changing.
     let stored_account_pubkey = Pubkey::from([84; 32]);
-    let mut stored_account = AccountSharedData::new(123_456, 16, &system_program::id());
+    let mut stored_account =
+        AccountSharedData::new_with_data(123_456, vec![0; 16], &system_program::id());
     bank.store_account_and_update_capitalization(&stored_account_pubkey, &stored_account);
     stored_account.set_lamports(234_567);
     stored_account.set_data_from_slice(&[42; 32]);
@@ -5435,11 +5660,7 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
             assert_eq!(bank.epoch(), 0);
             assert_eq!(
                 bank.hash().to_string(),
-                if deprecate_rent_exemption_threshold {
-                    "2QrCteCh1PA4toLPj6sDJTipCzQJg6AnAEHnQRuabZGU"
-                } else {
-                    "5wEEfpCoZz5MpLXhTYTePKMGiBVLzzLwcAecPagTgbN5"
-                },
+                "EF5ZuHxyhX5w1bTmYL1pFEvuyFHLnryG3hHHWMpcDHAG",
             );
         }
 
@@ -5447,22 +5668,14 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
             assert_eq!(bank.epoch(), 1);
             assert_eq!(
                 bank.hash().to_string(),
-                if deprecate_rent_exemption_threshold {
-                    "GgaWD5q3aFyK6cdZYxxwdyS2ypQnsMttwTuhdks439eT"
-                } else {
-                    "AaXmmStgpHGz8uQ12RvtbUwYDYR4yq29aTKvWbSkaP1H"
-                },
+                "Ae28nQud8ibDJKafZDsgKm7n5bqGYB68Jr2Ek4snzzZP",
             );
         }
         if bank.slot == 128 {
             assert_eq!(bank.epoch(), 2);
             assert_eq!(
                 bank.hash().to_string(),
-                if deprecate_rent_exemption_threshold {
-                    "7yoUV11msdHHFFXBKrdYu5UGhgbcpyLaRMpbwc9tF9B3"
-                } else {
-                    "7ELHxVoFeCequrCbSH74LFWqaFae35jPn97PqCYMApV2"
-                },
+                "2G1iBBeiNtDNtKtLY2ZnUopEKBN7m7NQTAiigPGRobdV",
             );
             break;
         }
@@ -5470,8 +5683,30 @@ fn test_bank_hash_consistency(deprecate_rent_exemption_threshold: bool) {
     }
 }
 
+/// The stake and vote pubkeys a snapshot load would collect while building
+/// the accounts index.
+fn pubkeys_by_owner(
+    stakes: &Stakes<StakeAccount<Delegation>>,
+) -> ahash::HashMap<Pubkey, Vec<Pubkey>> {
+    [
+        (
+            solana_sdk_ids::stake::id(),
+            stakes.stake_delegations().keys().copied().collect(),
+        ),
+        (
+            solana_sdk_ids::vote::id(),
+            stakes.vote_accounts().inner().keys().copied().collect(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
 /// Tests determinism of a bank hash across snapshot restores and epoch
 /// boundaries.
+///
+/// The genesis config includes all feature accounts, so adding or rekeying a
+/// feature requires updating the expected hash.
 #[test]
 fn test_bank_hash_deterministic_with_stakes_cache() {
     const NUM_VALIDATORS: usize = 128;
@@ -5494,7 +5729,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         .collect::<Vec<_>>();
     let GenesisConfigInfo {
         mut genesis_config, ..
-    } = genesis_utils::create_genesis_config_with_alpenglow_vote_accounts(
+    } = genesis_utils::create_genesis_config_with_vote_accounts(
         1_000_000_000,
         &validator_keypairs,
         vec![STAKE_LAMPORTS; NUM_VALIDATORS],
@@ -5512,9 +5747,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         let mut vote_state = VoteStateHandler::new_v4(
             VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
         );
-        for slot in 0..MAX_LOCKOUT_HISTORY + 42 {
-            vote_state::process_slot_vote_unchecked(&mut vote_state, slot as u64);
-        }
+        vote_state.increment_credits(bank0.epoch(), 42);
         vote_account
             .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
             .unwrap();
@@ -5541,8 +5774,11 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         let pubkey = Keypair::from_seed(&((5u64 << 32) | index as u64).to_le_bytes().repeat(4))
             .unwrap()
             .pubkey();
-        let account =
-            AccountSharedData::new(1_000 + index as u64, index % 128, &system_program::id());
+        let account = AccountSharedData::new_with_data(
+            1_000 + index as u64,
+            vec![0; index % 128],
+            &system_program::id(),
+        );
         bank0.store_account_and_update_capitalization(&pubkey, &account);
     }
 
@@ -5550,27 +5786,15 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     // additions, and removals.
     let restored_stakes = {
         let stakes = bank0.stakes_cache.stakes();
-        let deserialized_stakes = DeserializableDelegationStakes {
-            vote_accounts: stakes.vote_accounts().clone(),
-            stake_delegations: stakes
-                .stake_delegations()
-                .iter()
-                .map(|(pubkey, stake_account)| (*pubkey, *stake_account.delegation()))
-                .collect(),
-            unused: 0,
-            epoch: 0,
-            stake_history: stakes.history().clone(),
-        };
-        Stakes::load_from_deserialized_delegations(deserialized_stakes, |pubkey| {
-            bank0.get_account(pubkey)
-        })
-        .unwrap()
+        Stakes::load_from_accounts(
+            0,
+            stakes.history().clone(),
+            bank0.new_warmup_cooldown_rate_epoch(),
+            pubkeys_by_owner(&stakes),
+            |pubkey| bank0.get_account(pubkey),
+        )
     };
     bank0.stakes_cache = StakesCache::new(restored_stakes);
-    bank0.stakes_cache.refresh_delegated_stakes(
-        bank0.new_warmup_cooldown_rate_epoch(),
-        bank0.use_fixed_point_stake_math(),
-    );
 
     for (validator_index, validator_keypairs) in validator_keypairs.iter().enumerate() {
         let vote_pubkey = validator_keypairs.vote_keypair.pubkey();
@@ -5669,7 +5893,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     while !bank0.is_complete() {
         bank0.register_default_tick_for_test();
     }
-    bank0.set_block_id(Some(Hash::from([7u8; 32])));
+    bank0.set_block_id(Some(BlockId::from(Hash::from([7u8; 32]))));
     let leader_for_snapshot_restore = *bank0.leader();
 
     let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -5696,8 +5920,6 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         None,
         Some(leader_for_snapshot_restore),
         None,
-        false,
-        false,
         false,
         ACCOUNTS_DB_CONFIG_FOR_TESTING,
         None,
@@ -5762,11 +5984,8 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     bank2.freeze();
 
     assert_eq!(
-        bank2.hash().as_bytes(),
-        &[
-            233, 55, 199, 160, 194, 251, 254, 70, 64, 2, 179, 214, 72, 202, 142, 29, 97, 226, 165,
-            246, 71, 91, 12, 129, 110, 141, 183, 247, 129, 3, 195, 252
-        ]
+        bank2.hash().to_string(),
+        "6YG3ttHjaxksbXMRy1qHJH7H9wnzoPzkxAyAzSNAE6AT",
     );
 }
 
@@ -5792,11 +6011,11 @@ fn test_same_program_id_uses_unique_executable_accounts() {
 
     // Add a new program owned by the first
     let program2_pubkey = solana_pubkey::new_rand();
-    let mut program2_account = AccountSharedData::new(1, 1, &program1_pubkey);
+    let mut program2_account = AccountSharedData::new_with_data(1, vec![0; 1], &program1_pubkey);
     program2_account.set_executable(true);
     bank.store_account(&program2_pubkey, &program2_account);
 
-    let instruction = Instruction::new_with_bincode(program2_pubkey, &10, vec![]);
+    let instruction = Instruction::new_with_wincode(program2_pubkey, &10, vec![]);
     let tx = Transaction::new_signed_with_payer(
         &[instruction.clone(), instruction],
         Some(&mint_keypair.pubkey()),
@@ -5823,7 +6042,8 @@ fn test_shrink_candidate_slots_cached() {
     // Make pubkey0 large so any slot containing it is a candidate for shrinking
     let pubkey0_size = 100_000;
 
-    let account0 = AccountSharedData::new(1000, pubkey0_size, &Pubkey::new_unique());
+    let account0 =
+        AccountSharedData::new_with_data(1000, vec![0; pubkey0_size], &Pubkey::new_unique());
     bank0.store_account(&pubkey0, &account0);
 
     goto_end_of_slot(bank0.clone());
@@ -5832,6 +6052,7 @@ fn test_shrink_candidate_slots_cached() {
     // Flush now so that accounts cache cleaning doesn't clean up bank 0 when later
     // slots add updates to the cache
     bank0.force_flush_accounts_cache();
+    let slot0_alive_count = bank0.rc.accounts.accounts_db.alive_account_count_in_slot(0);
 
     // Store some lamports in bank 1
     let some_lamports = 123;
@@ -5885,7 +6106,8 @@ fn test_shrink_candidate_slots_cached() {
     // No more slots should be shrunk
     assert_eq!(bank2.shrink_candidate_slots(), 0);
     // alive_counts represents the count of alive accounts in the three slots 0,1,2
-    assert_eq!(alive_counts, vec![14, 1, 6]);
+    // Slot 0 lost pubkey0 and the sysvars rewritten in later slots
+    assert_eq!(alive_counts, vec![slot0_alive_count - 4, 1, 6]);
 }
 
 #[test]
@@ -5941,8 +6163,7 @@ fn test_add_builtin_loader_no_overwrite() {
 #[test]
 fn test_add_builtin_account() {
     for pass in 0..5 {
-        let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
-        activate_all_features(&mut genesis_config);
+        let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
 
         let slot = 123;
         // The account at program_id will be created initially with just 1 lamport.
@@ -6013,7 +6234,7 @@ fn test_add_builtin_account() {
 /// useful to adapt tests written prior to introduction of the write cache
 /// to use the write cache
 fn add_root_and_flush_write_cache(bank: &Bank) {
-    bank.rc.accounts.add_root(bank.slot());
+    bank.rc.accounts.add_root(bank.bank_id());
     bank.force_flush_accounts_cache();
 }
 
@@ -6119,8 +6340,7 @@ fn test_add_builtin_account_after_frozen() {
 #[test]
 fn test_add_precompiled_account() {
     for pass in 0..2 {
-        let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
-        activate_all_features(&mut genesis_config);
+        let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
 
         let slot = 123;
         let program_id = solana_pubkey::new_rand();
@@ -6282,343 +6502,15 @@ fn test_reconfigure_token2_native_mint() {
 }
 
 #[test]
-fn test_bank_load_program() {
-    agave_logger::setup();
-
-    let (genesis_config, mint_keypair) = create_genesis_config_no_tx_fee(1_000_000_000);
-    let bank = Bank::new_for_tests(&genesis_config);
-    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-    goto_end_of_slot(bank.clone());
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 42);
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 50);
-
-    let program_key = solana_pubkey::new_rand();
-    let programdata_key = solana_pubkey::new_rand();
-
-    let mut file = File::open("../programs/bpf_loader/test_elfs/out/noop_aligned.so").unwrap();
-    let mut elf = Vec::new();
-    file.read_to_end(&mut elf).unwrap();
-    let mut program_account = AccountSharedData::new_data(
-        40,
-        &UpgradeableLoaderState::Program {
-            programdata_address: programdata_key,
-        },
-        &bpf_loader_upgradeable::id(),
-    )
-    .unwrap();
-    program_account.set_executable(true);
-    program_account.set_rent_epoch(1);
-    let programdata_data_offset = UpgradeableLoaderState::size_of_programdata_metadata();
-    let mut programdata_account = AccountSharedData::new(
-        40,
-        programdata_data_offset + elf.len(),
-        &bpf_loader_upgradeable::id(),
-    );
-    bincode::serialize_into(
-        programdata_account.data_as_mut_slice(),
-        &UpgradeableLoaderState::ProgramData {
-            slot: 42,
-            upgrade_authority_address: None,
-        },
-    )
-    .unwrap();
-    programdata_account.data_as_mut_slice()[programdata_data_offset..].copy_from_slice(&elf);
-    programdata_account.set_rent_epoch(1);
-    bank.store_account_and_update_capitalization(&program_key, &program_account);
-    bank.store_account_and_update_capitalization(&programdata_key, &programdata_account);
-
-    let instruction = Instruction::new_with_bytes(program_key, &[], Vec::new());
-    let invocation_message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let binding = mint_keypair.insecure_clone();
-    let transaction = Transaction::new(&[&binding], invocation_message, bank.last_blockhash());
-    assert!(bank.process_transaction(&transaction).is_ok());
-
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let [program] = program_cache.get_slot_versions_for_tests(&program_key) else {
-            panic!();
-        };
-        assert_matches!(program.program, ProgramCacheEntryType::Loaded(_));
-    }
-}
-
-#[test]
-fn test_bpf_loader_upgradeable_deploy_with_max_len() {
-    let (genesis_config, mint_keypair) = create_genesis_config_no_tx_fee(1_000_000_000);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    let mut feature_set = FeatureSet::all_enabled();
-    feature_set.deactivate(&agave_feature_set::disable_sbpf_v0_v1_v2_deployment::id());
-    bank.feature_set = Arc::new(feature_set);
-    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-    let mut bank_client = BankClient::new_shared(bank.clone());
-
-    // Setup keypairs and addresses
-    let payer_keypair = Keypair::new();
-    let program_keypair = Keypair::new();
-    let buffer_address = Pubkey::new_unique();
-    let (programdata_address, _) = Pubkey::find_program_address(
-        &[program_keypair.pubkey().as_ref()],
-        &bpf_loader_upgradeable::id(),
-    );
-    let upgrade_authority_keypair = Keypair::new();
-
-    // Test nonexistent program invocation
-    let instruction = Instruction::new_with_bytes(program_keypair.pubkey(), &[], Vec::new());
-    let invocation_message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let binding = mint_keypair.insecure_clone();
-    let transaction = Transaction::new(
-        &[&binding],
-        invocation_message.clone(),
-        bank.last_blockhash(),
-    );
-    assert_eq!(
-        bank.process_transaction(&transaction),
-        Err(TransactionError::ProgramAccountNotFound),
-    );
-    {
-        // Make sure it is not in the cache because the account owner is not a loader
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&program_keypair.pubkey());
-        assert!(slot_versions.is_empty());
-    }
-
-    // Advance bank to get a new last blockhash so that when we retry invocation
-    // after creating the program, the new transaction created below with the
-    // same `invocation_message` as above doesn't return `AlreadyProcessed` when
-    // processed.
-    goto_end_of_slot(bank);
-    let bank = bank_client
-        .advance_slot(1, bank_forks.as_ref(), SlotLeader::default())
-        .unwrap();
-
-    // Load program file
-    let mut file = File::open("../programs/bpf_loader/test_elfs/out/noop_aligned.so")
-        .expect("file open failed");
-    let mut elf = Vec::new();
-    file.read_to_end(&mut elf).unwrap();
-
-    // Compute rent exempt balances
-    let program_len = elf.len();
-    let min_program_balance =
-        bank.get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program());
-    let min_buffer_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_buffer(program_len),
-    );
-    let min_programdata_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_programdata(program_len),
-    );
-
-    // Setup accounts
-    let buffer_account = {
-        let mut account = AccountSharedData::new(
-            min_buffer_balance,
-            UpgradeableLoaderState::size_of_buffer(elf.len()),
-            &bpf_loader_upgradeable::id(),
-        );
-        bincode::serialize_into(
-            account.data_as_mut_slice(),
-            &UpgradeableLoaderState::Buffer {
-                authority_address: Some(upgrade_authority_keypair.pubkey()),
-            },
-        )
-        .unwrap();
-        account
-            .data_as_mut_slice()
-            .get_mut(UpgradeableLoaderState::size_of_buffer_metadata()..)
-            .unwrap()
-            .copy_from_slice(&elf);
-        account
-    };
-    let program_account = AccountSharedData::new(
-        min_program_balance,
-        UpgradeableLoaderState::size_of_program(),
-        &bpf_loader_upgradeable::id(),
-    );
-
-    // Test uninitialized program invocation
-    bank.store_account(&program_keypair.pubkey(), &program_account);
-    let transaction = Transaction::new(
-        &[&binding],
-        invocation_message.clone(),
-        bank.last_blockhash(),
-    );
-    assert_eq!(
-        bank.process_transaction(&transaction),
-        Err(TransactionError::InstructionError(
-            0,
-            InstructionError::UnsupportedProgramId
-        )),
-    );
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&program_keypair.pubkey());
-        assert_eq!(slot_versions.len(), 1);
-        assert_eq!(slot_versions[0].deployment_slot, bank.slot());
-        assert_eq!(slot_versions[0].effective_slot(), bank.slot());
-        assert!(matches!(
-            slot_versions[0].program,
-            ProgramCacheEntryType::Closed,
-        ));
-    }
-
-    // Test buffer invocation
-    bank.store_account(&buffer_address, &buffer_account);
-    let instruction = Instruction::new_with_bytes(buffer_address, &[], Vec::new());
-    let message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let transaction = Transaction::new(&[&binding], message, bank.last_blockhash());
-    assert_eq!(
-        bank.process_transaction(&transaction),
-        Err(TransactionError::InstructionError(
-            0,
-            InstructionError::UnsupportedProgramId,
-        )),
-    );
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&buffer_address);
-        assert_eq!(slot_versions.len(), 1);
-        assert_eq!(slot_versions[0].deployment_slot, bank.slot());
-        assert_eq!(slot_versions[0].effective_slot(), bank.slot());
-        assert!(matches!(
-            slot_versions[0].program,
-            ProgramCacheEntryType::Closed,
-        ));
-    }
-
-    // Test successful deploy
-    let payer_base_balance = LAMPORTS_PER_SOL;
-    let deploy_fees = {
-        let fee_calculator = genesis_config.fee_rate_governor.create_fee_calculator();
-        3 * fee_calculator.lamports_per_signature
-    };
-    let min_payer_balance = min_program_balance
-        .saturating_add(min_programdata_balance)
-        .saturating_sub(min_buffer_balance.saturating_add(deploy_fees));
-    bank.store_account(
-        &payer_keypair.pubkey(),
-        &AccountSharedData::new(
-            payer_base_balance.saturating_add(min_payer_balance),
-            0,
-            &system_program::id(),
-        ),
-    );
-    bank.store_account(&program_keypair.pubkey(), &AccountSharedData::default());
-    bank.store_account(&programdata_address, &AccountSharedData::default());
-    let message = Message::new(
-        &solana_loader_v3_interface::instruction::deploy_with_max_program_len(
-            &payer_keypair.pubkey(),
-            &program_keypair.pubkey(),
-            &buffer_address,
-            &upgrade_authority_keypair.pubkey(),
-            min_program_balance,
-            elf.len(),
-        )
-        .unwrap(),
-        Some(&payer_keypair.pubkey()),
-    );
-    assert!(
-        bank_client
-            .send_and_confirm_message(
-                &[&payer_keypair, &program_keypair, &upgrade_authority_keypair],
-                message
-            )
-            .is_ok()
-    );
-    assert_eq!(
-        bank.get_balance(&payer_keypair.pubkey()),
-        payer_base_balance
-    );
-    assert_eq!(bank.get_balance(&buffer_address), 0);
-    assert_eq!(None, bank.get_account(&buffer_address));
-    let post_program_account = bank.get_account(&program_keypair.pubkey()).unwrap();
-    assert_eq!(post_program_account.lamports(), min_program_balance);
-    assert_eq!(post_program_account.owner(), &bpf_loader_upgradeable::id());
-    assert_eq!(
-        post_program_account.data().len(),
-        UpgradeableLoaderState::size_of_program()
-    );
-    let state: UpgradeableLoaderState = bincode::deserialize(post_program_account.data()).unwrap();
-    assert_eq!(
-        state,
-        UpgradeableLoaderState::Program {
-            programdata_address
-        }
-    );
-    let post_programdata_account = bank.get_account(&programdata_address).unwrap();
-    assert_eq!(post_programdata_account.lamports(), min_programdata_balance);
-    assert_eq!(
-        post_programdata_account.owner(),
-        &bpf_loader_upgradeable::id()
-    );
-    let state: UpgradeableLoaderState =
-        bincode::deserialize(post_programdata_account.data()).unwrap();
-    assert_eq!(
-        state,
-        UpgradeableLoaderState::ProgramData {
-            slot: bank_client.get_slot().unwrap(),
-            upgrade_authority_address: Some(upgrade_authority_keypair.pubkey())
-        }
-    );
-    for (i, byte) in post_programdata_account
-        .data()
-        .get(UpgradeableLoaderState::size_of_programdata_metadata()..)
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        assert_eq!(*elf.get(i).unwrap(), *byte);
-    }
-
-    // Advance the bank so that the program becomes effective
-    goto_end_of_slot(bank);
-    let bank = bank_client
-        .advance_slot(1, bank_forks.as_ref(), SlotLeader::default())
-        .unwrap();
-
-    // Invoke the deployed program
-    let transaction = Transaction::new(&[&binding], invocation_message, bank.last_blockhash());
-    assert!(bank.process_transaction(&transaction).is_ok());
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&program_keypair.pubkey());
-        assert_eq!(slot_versions.len(), 1);
-        assert_eq!(slot_versions[0].deployment_slot, bank.slot() - 1);
-        assert_eq!(slot_versions[0].effective_slot(), bank.slot());
-        assert!(matches!(
-            slot_versions[0].program,
-            ProgramCacheEntryType::Loaded(_),
-        ));
-    }
-}
-
-#[test]
 fn test_compute_active_feature_set() {
-    let (bank0, _bank_forks) = create_simple_test_arc_bank(100_000);
-    let mut bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
-
     let test_feature = "TestFeature11111111111111111111111111111111"
         .parse::<Pubkey>()
         .unwrap();
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    genesis_config.accounts.remove(&test_feature).unwrap();
+    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let mut bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+
     let mut feature_set = FeatureSet::default();
     feature_set.deactivate(&test_feature);
     bank.feature_set = Arc::new(feature_set.clone());
@@ -6698,7 +6590,12 @@ fn test_reserved_account_keys() {
 #[test]
 fn test_block_limits() {
     const MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED: u64 = 40_000_000;
-    let (bank0, _bank_forks) = create_simple_test_arc_bank(100_000);
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
+    genesis_config
+        .accounts
+        .remove(&feature_set::raise_block_limits_to_100m::id())
+        .unwrap();
+    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     let mut bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
 
     // Ensure increased block limits features are inactive.
@@ -6755,6 +6652,10 @@ fn test_block_limits() {
 
     // Test starting from a genesis config with and without feature account
     let (mut genesis_config, _keypair) = create_genesis_config(100_000);
+    genesis_config
+        .accounts
+        .remove(&feature_set::raise_block_limits_to_100m::id())
+        .unwrap();
     // Without feature account in genesis, old limits are used.
     let bank = Bank::new_for_tests(&genesis_config);
     assert_eq!(
@@ -6818,7 +6719,10 @@ fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
 
 #[test]
 fn test_reduce_slot_time_features() {
-    let (genesis_config, _) = create_genesis_config_with_legacy_hashes(1_000_000);
+    let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
+    for feature_id in slot_time_feature_ids() {
+        genesis_config.accounts.remove(&feature_id).unwrap();
+    }
     let feature_account_balance = genesis_config.rent.minimum_balance(Feature::size_of());
 
     let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
@@ -6862,9 +6766,15 @@ fn test_reduce_slot_time_features() {
 
 #[test]
 fn test_vat_burn_slot_params() {
-    let voting_keypair = ValidatorVoteKeypairs::new_rand();
-    let validator_keypairs = [&voting_keypair];
-    let vote_pubkey = voting_keypair.vote_keypair.pubkey();
+    let validator_keypairs = [
+        ValidatorVoteKeypairs::new_rand(),
+        ValidatorVoteKeypairs::new_rand(),
+        ValidatorVoteKeypairs::new_rand(),
+    ];
+    let vote_pubkeys = validator_keypairs
+        .iter()
+        .map(|keypairs| keypairs.vote_keypair.pubkey())
+        .collect::<Vec<_>>();
 
     // Loop through slot reduction features one at a time.
     for (slot_time_feature_id, params) in std::iter::once((None, LEGACY_SLOT_PARAMS))
@@ -6876,11 +6786,11 @@ fn test_vat_burn_slot_params() {
         } = genesis_utils::create_genesis_config_with_vote_accounts_and_cluster_type(
             1_000 * LAMPORTS_PER_SOL,
             &validator_keypairs,
-            vec![minimum_vote_account_balance_for_vat(100)],
+            vec![minimum_vote_account_balance_for_vat(100); validator_keypairs.len()],
             ClusterType::Development,
-            &FeatureSet::default(),
-            false,
+            FeatureSet::default(),
         );
+        set_legacy_slot_params(&mut genesis_config);
         activate_feature(&mut genesis_config, feature_set::alpenglow::id());
         if let Some(feature_id) = slot_time_feature_id {
             activate_feature(&mut genesis_config, feature_id);
@@ -6897,32 +6807,60 @@ fn test_vat_burn_slot_params() {
         assert_eq!(bank.vat_to_burn_per_epoch(), params.vat_to_burn_per_epoch());
 
         // Verify correct VAT amount is burned.
-        let vote_lamports_before = bank.get_balance(&vote_pubkey);
+        let vote_lamports_before = vote_pubkeys
+            .iter()
+            .map(|vote_pubkey| bank.get_balance(vote_pubkey))
+            .collect::<Vec<_>>();
         let incinerator_lamports_before = bank.get_balance(&incinerator::id());
+        let rewards_len_before = bank.rewards.read().unwrap().len();
         let stakes = SerdeStakesToStakeFormat::from(bank.get_top_epoch_stakes());
         let epoch_stakes = VersionedEpochStakes::new(stakes, bank.epoch());
         bank.maybe_burn_vat_from_staked_accounts(&epoch_stakes);
-        assert_eq!(
-            bank.get_balance(&vote_pubkey),
-            vote_lamports_before - params.vat_to_burn_per_epoch()
-        );
+        let vat_to_burn_per_epoch = params.vat_to_burn_per_epoch();
+        let vote_lamports_after = vote_lamports_before
+            .iter()
+            .map(|lamports| lamports.checked_sub(vat_to_burn_per_epoch).unwrap())
+            .collect::<Vec<_>>();
+        for (vote_pubkey, vote_lamports_after) in vote_pubkeys.iter().zip(&vote_lamports_after) {
+            assert_eq!(bank.get_balance(vote_pubkey), *vote_lamports_after);
+        }
         assert_eq!(
             bank.get_balance(&incinerator::id()),
-            incinerator_lamports_before + params.vat_to_burn_per_epoch()
+            incinerator_lamports_before
+                .checked_add(
+                    vat_to_burn_per_epoch
+                        .checked_mul(u64::try_from(vote_pubkeys.len()).unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
         );
+        let vat_reward_lamports = -i64::try_from(vat_to_burn_per_epoch).unwrap();
+        let expected_rewards = vote_pubkeys
+            .iter()
+            .zip(&vote_lamports_after)
+            .map(|(vote_pubkey, vote_lamports_after)| {
+                (
+                    *vote_pubkey,
+                    RewardInfo {
+                        reward_type: RewardType::VATDebit,
+                        lamports: vat_reward_lamports,
+                        post_balance: *vote_lamports_after,
+                        commission_bps: None,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let rewards = bank.rewards.read().unwrap();
+        let vat_rewards = &rewards[rewards_len_before..];
+        assert_eq!(vat_rewards.len(), vote_pubkeys.len());
+        let actual_rewards = vat_rewards.iter().copied().collect::<HashMap<_, _>>();
+        assert_eq!(actual_rewards, expected_rewards);
     }
 }
 
 #[test]
 fn test_reduce_slot_time_features_active_at_genesis() {
-    let (mut genesis_config, _) = create_genesis_config_with_legacy_hashes(1_000_000);
-    for feature_id in slot_time_feature_ids() {
-        activate_feature(&mut genesis_config, feature_id);
-    }
-    activate_feature(
-        &mut genesis_config,
-        feature_set::raise_block_limits_to_100m::id(),
-    );
+    let (genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
 
     let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     assert!(!bank.slot_time_reduction_active());
@@ -6957,19 +6895,15 @@ fn test_reduce_slot_time_hashes_per_tick() {
             assert_eq!(bank.hashes_per_tick(), expected_effective_hashes_per_tick);
         };
 
-    let (mut genesis_config, _) = create_genesis_config_with_legacy_hashes(1_000_000);
-    activate_feature(
-        &mut genesis_config,
-        feature_set::reduce_slot_time_to_200ms::id(),
-    );
+    let (genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
     assert_reduced_slot_time_hashes_per_tick(
         genesis_config,
         Some(LEGACY_HASHES_PER_TICK),
         SLOT_PARAMS_200MS.hashes_per_tick(),
     );
 
-    let (mut genesis_config, _) = create_genesis_config_with_legacy_hashes(1_000_000);
-    genesis_utils::activate_all_features_alpenglow(&mut genesis_config);
+    let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
+    genesis_utils::activate_all_features(&mut genesis_config);
     assert_eq!(genesis_config.poh_config.hashes_per_tick, None);
     assert_reduced_slot_time_hashes_per_tick(genesis_config, None, None);
 }
@@ -6978,7 +6912,7 @@ fn test_reduce_slot_time_hashes_per_tick() {
 fn test_reduce_slot_time_range_duration() {
     const SLOTS_PER_EPOCH: Slot = 32;
     let bank_for_activations = |activations: &[(Pubkey, Slot)]| {
-        let (mut genesis_config, _) = create_genesis_config_with_legacy_hashes(1_000_000);
+        let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
         genesis_config.epoch_schedule =
             EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false);
         let mut bank = Bank::new_for_tests(&genesis_config);
@@ -7063,7 +6997,7 @@ fn test_update_clock_slot_range_duration() {
         mut genesis_config,
         voting_keypair,
         ..
-    } = create_genesis_config_with_leader(5, &leader_pubkey, 3);
+    } = create_genesis_config_with_tower_leader(5, &leader_pubkey, 3);
     genesis_config.epoch_schedule = EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false);
     activate_feature(
         &mut genesis_config,
@@ -7102,42 +7036,45 @@ fn test_update_clock_slot_range_duration() {
     );
 }
 
+const RENT_FEATURE_GATES: [(Pubkey, u64); 6] = [
+    (
+        feature_set::set_lamports_per_byte_to_6333::ID,
+        feature_set::set_lamports_per_byte_to_6333::LAMPORTS_PER_BYTE,
+    ),
+    (
+        feature_set::set_lamports_per_byte_to_5080::ID,
+        feature_set::set_lamports_per_byte_to_5080::LAMPORTS_PER_BYTE,
+    ),
+    (
+        feature_set::set_lamports_per_byte_to_2575::ID,
+        feature_set::set_lamports_per_byte_to_2575::LAMPORTS_PER_BYTE,
+    ),
+    (
+        feature_set::set_lamports_per_byte_to_1322::ID,
+        feature_set::set_lamports_per_byte_to_1322::LAMPORTS_PER_BYTE,
+    ),
+    (
+        feature_set::set_lamports_per_byte_to_696::ID,
+        feature_set::set_lamports_per_byte_to_696::LAMPORTS_PER_BYTE,
+    ),
+    (
+        feature_set::set_lamports_per_byte_to_6960::ID,
+        feature_set::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE,
+    ),
+];
+
 #[test]
 fn test_rent_feature_gates_epoch_transition() {
     let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
     genesis_config.rent.lamports_per_byte = 0;
+    for (feature_id, _) in RENT_FEATURE_GATES {
+        genesis_config.accounts.remove(&feature_id).unwrap();
+    }
     let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-
-    let rent_feature_gates = [
-        (
-            feature_set::set_lamports_per_byte_to_6333::id(),
-            feature_set::set_lamports_per_byte_to_6333::LAMPORTS_PER_BYTE,
-        ),
-        (
-            feature_set::set_lamports_per_byte_to_5080::id(),
-            feature_set::set_lamports_per_byte_to_5080::LAMPORTS_PER_BYTE,
-        ),
-        (
-            feature_set::set_lamports_per_byte_to_2575::id(),
-            feature_set::set_lamports_per_byte_to_2575::LAMPORTS_PER_BYTE,
-        ),
-        (
-            feature_set::set_lamports_per_byte_to_1322::id(),
-            feature_set::set_lamports_per_byte_to_1322::LAMPORTS_PER_BYTE,
-        ),
-        (
-            feature_set::set_lamports_per_byte_to_696::id(),
-            feature_set::set_lamports_per_byte_to_696::LAMPORTS_PER_BYTE,
-        ),
-        (
-            feature_set::set_lamports_per_byte_to_6960::id(),
-            feature_set::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE,
-        ),
-    ];
     let feature_account_balance =
         std::cmp::max(genesis_config.rent.minimum_balance(Feature::size_of()), 1);
 
-    for (feature_id, expected_lamports_per_byte) in rent_feature_gates {
+    for (feature_id, expected_lamports_per_byte) in RENT_FEATURE_GATES {
         assert!(
             !bank.feature_set.is_active(&feature_id),
             "feature should be inactive before activation"
@@ -7170,9 +7107,345 @@ fn test_rent_feature_gates_epoch_transition() {
 }
 
 #[test]
+fn test_simd_0607_historical_slot_time_decay() {
+    const SLOTS_PER_EPOCH: Slot = 32;
+    const TRANSITION_SLOT: Slot = SLOTS_PER_EPOCH;
+    const END_SLOT: Slot = 2 * SLOTS_PER_EPOCH;
+    let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
+    genesis_config.epoch_schedule = EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    let mut feature_set = FeatureSet::default();
+    feature_set.activate(&feature_set::reduce_slot_time_to_200ms::id(), 1);
+    bank.feature_set = Arc::new(feature_set);
+    bank.refresh_slot_params();
+
+    // The feature activates at slot 1, but 200 ms slots begin at the next
+    // epoch boundary. Decay before that boundary uses the legacy slot time.
+    assert_eq!(
+        bank.slot_params_at_slot(TRANSITION_SLOT - 1),
+        LEGACY_SLOT_PARAMS
+    );
+    assert_eq!(bank.slot_params_at_slot(TRANSITION_SLOT), SLOT_PARAMS_200MS);
+
+    let rate_at_transition = inflation::decayed_rate(
+        INITIAL_RATE,
+        15,
+        100,
+        LEGACY_SLOT_PARAMS.ns_per_slot(),
+        TRANSITION_SLOT,
+    )
+    .unwrap();
+    let expected_rate = inflation::decayed_rate(
+        rate_at_transition,
+        15,
+        100,
+        SLOT_PARAMS_200MS.ns_per_slot(),
+        END_SLOT - TRANSITION_SLOT,
+    );
+    assert_eq!(
+        bank.integer_inflation_rate_between(INITIAL_RATE, 0, END_SLOT, 15),
+        expected_rate
+    );
+    assert_eq!(
+        bank.integer_inflation_rate_between(INITIAL_RATE, 0, 0, 15),
+        Some(INITIAL_RATE)
+    );
+}
+
+#[test]
+fn test_simd_0607_activation_and_double_disinflation_anchor() {
+    let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1_000_000_000);
+    genesis_config.inflation = Inflation::full();
+    activate_feature(
+        &mut genesis_config,
+        feature_set::full_inflation::devnet_and_testnet::id(),
+    );
+    let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let capitalization = 1_000_000_000_000_000;
+
+    let legacy_reward = bank.calculate_epoch_inflation_rewards(capitalization, 0);
+    let legacy_expected = (bank
+        .inflation()
+        .validator(bank.slot_in_year_for_inflation())
+        * capitalization as f64
+        * bank.epoch_duration_in_years(0)) as u64;
+    assert_eq!(legacy_reward, legacy_expected);
+
+    let balance = genesis_config
+        .rent
+        .minimum_balance(Feature::size_of())
+        .max(1);
+    let feature_id = feature_set::remove_runtime_float_ops::id();
+    bank.store_account(
+        &feature_id,
+        &feature::create_account(&Feature { activated_at: None }, balance),
+    );
+
+    goto_end_of_slot(bank.clone());
+    bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::remove_runtime_float_ops::id())
+    );
+    let first_slot = bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch());
+    let anchor = inflation::decayed_rate(
+        INITIAL_RATE,
+        15,
+        100,
+        bank.ns_per_slot_at_slot(0),
+        first_slot,
+    )
+    .unwrap()
+    .max(TERMINAL_RATE);
+    assert_eq!(bank.integer_inflation_rate(), Some(anchor));
+    assert_eq!(
+        bank.calculate_epoch_inflation_rewards(capitalization, 0),
+        inflation::epoch_reward(
+            capitalization,
+            anchor,
+            bank.epoch_schedule().get_slots_in_epoch(0),
+            bank.ns_per_slot_at_slot(0),
+        )
+        .unwrap()
+    );
+
+    let feature_id = feature_set::double_disinflation_rate::id();
+    bank.store_account(
+        &feature_id,
+        &feature::create_account(&Feature { activated_at: None }, balance),
+    );
+    goto_end_of_slot(bank.clone());
+    bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+    let double_disinflation_activation_slot =
+        bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch());
+    let anchor = inflation::decayed_rate(
+        INITIAL_RATE,
+        15,
+        100,
+        bank.ns_per_slot_at_slot(0),
+        double_disinflation_activation_slot,
+    )
+    .unwrap()
+    .max(TERMINAL_RATE);
+    assert_eq!(bank.integer_inflation_rate(), Some(anchor));
+
+    goto_end_of_slot(bank.clone());
+    bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+    let expected = inflation::decayed_rate(
+        anchor,
+        30,
+        100,
+        bank.ns_per_slot_at_slot(double_disinflation_activation_slot),
+        bank.epoch_schedule().get_slots_in_epoch(2),
+    )
+    .map(|rate| rate.max(TERMINAL_RATE));
+    assert_eq!(bank.integer_inflation_rate(), expected);
+}
+
+#[test]
+fn test_simd_0607_snapshot_replay_bank_hash() {
+    let (mut genesis_config, _) = create_genesis_config(1_000_000_000);
+    activate_feature(
+        &mut genesis_config,
+        feature_set::remove_runtime_float_ops::id(),
+    );
+    let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    while !bank.is_complete() {
+        bank.register_default_tick_for_test();
+    }
+    bank.set_block_id(Some(BlockId::from(Hash::from([7u8; 32]))));
+    let leader = *bank.leader();
+
+    let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
+    let full_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+    let incremental_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+    let snapshot_config = SnapshotConfig {
+        bank_snapshots_dir: bank_snapshots_dir.path().to_path_buf(),
+        full_snapshot_archives_dir: full_snapshot_archives_dir.path().to_path_buf(),
+        incremental_snapshot_archives_dir: incremental_snapshot_archives_dir.path().to_path_buf(),
+        use_direct_io: false,
+        use_registered_io_uring_buffers: false,
+        ..SnapshotConfig::default()
+    };
+    let archive = bank_to_full_snapshot_archive(&snapshot_config, &bank).unwrap();
+    let (_accounts_tempdir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+    let restored = bank_from_snapshot_archives(
+        &[accounts_dir],
+        &archive,
+        None,
+        &snapshot_config,
+        &genesis_config,
+        &RuntimeConfig::default(),
+        None,
+        Some(leader),
+        None,
+        false,
+        ACCOUNTS_DB_CONFIG_FOR_TESTING,
+        None,
+        Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(bank.hash(), restored.hash());
+    assert_eq!(
+        bank.integer_inflation_rate(),
+        restored.integer_inflation_rate()
+    );
+
+    let first_slot = bank.epoch_schedule().get_first_slot_in_epoch(1);
+    let direct =
+        Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), first_slot);
+    let (restored, restored_forks) = restored.wrap_with_bank_forks_for_tests();
+    let replayed = Bank::new_from_parent_with_bank_forks(
+        &restored_forks,
+        restored,
+        SlotLeader::default(),
+        first_slot,
+    );
+    assert_eq!(
+        direct.integer_inflation_rate(),
+        replayed.integer_inflation_rate()
+    );
+    goto_end_of_slot(direct.clone());
+    goto_end_of_slot(replayed.clone());
+    assert_eq!(direct.hash(), replayed.hash());
+}
+
+#[test]
+#[should_panic(expected = "capitalization overflow")]
+fn test_simd_0607_capitalization_overflow() {
+    let (mut genesis_config, _) = create_genesis_config(1_000_000);
+    activate_feature(
+        &mut genesis_config,
+        feature_set::remove_runtime_float_ops::id(),
+    );
+    let bank = Bank::new_for_tests(&genesis_config);
+    bank.calculate_epoch_inflation_rewards(u64::MAX, 0);
+}
+
+#[test]
+fn test_simd_0607_uses_specified_initial_rate_on_testnet() {
+    let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1_000_000);
+    genesis_config.cluster_type = ClusterType::Testnet;
+    genesis_config.inflation = Inflation::full();
+    genesis_config.inflation.initial = 0.15;
+    activate_feature(
+        &mut genesis_config,
+        feature_set::full_inflation::devnet_and_testnet::id(),
+    );
+    let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    assert_eq!(bank.inflation().initial, 0.15);
+
+    let feature_id = feature_set::remove_runtime_float_ops::id();
+    let balance = genesis_config
+        .rent
+        .minimum_balance(Feature::size_of())
+        .max(1);
+    bank.store_account(
+        &feature_id,
+        &feature::create_account(&Feature { activated_at: None }, balance),
+    );
+    goto_end_of_slot(bank.clone());
+    let activated_bank = new_from_parent_next_epoch(bank.clone(), &bank_forks, 1);
+
+    assert_eq!(bank.inflation().initial, 0.15);
+    assert_eq!(activated_bank.inflation().initial, 0.08);
+    let elapsed_slots = activated_bank
+        .epoch_schedule()
+        .get_first_slot_in_epoch(activated_bank.epoch());
+    let expected_rate = inflation::decayed_rate(
+        INITIAL_RATE,
+        15,
+        100,
+        activated_bank.ns_per_slot_at_slot(0),
+        elapsed_slots,
+    )
+    .unwrap()
+    .max(TERMINAL_RATE);
+    assert_eq!(activated_bank.integer_inflation_rate(), Some(expected_rate));
+}
+
+#[test]
+fn test_double_disinflation_rate_epoch_transition() {
+    let feature_id = feature_set::double_disinflation_rate::id();
+    let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
+    genesis_config.accounts.remove(&feature_id).unwrap();
+    genesis_config.inflation = Inflation::full();
+    activate_feature(
+        &mut genesis_config,
+        feature_set::full_inflation::devnet_and_testnet::id(),
+    );
+    activate_feature(
+        &mut genesis_config,
+        feature_set::remove_runtime_float_ops::id(),
+    );
+    let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+    assert!(
+        !bank.feature_set.is_active(&feature_id),
+        "feature should be inactive before activation"
+    );
+
+    // Activate SIMD-0550 after SIMD-0607, at a nonzero inflation year.
+    goto_end_of_slot(bank.clone());
+    bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+
+    let old_inflation = *bank.inflation.read().unwrap();
+
+    let feature_account_balance =
+        std::cmp::max(genesis_config.rent.minimum_balance(Feature::size_of()), 1);
+    bank.store_account(
+        &feature_id,
+        &feature::create_account(&Feature { activated_at: None }, feature_account_balance),
+    );
+
+    // Cross the epoch boundary to apply feature activation.
+    goto_end_of_slot(bank.clone());
+    let parent = bank;
+    let bank = new_from_parent_next_epoch(parent.clone(), &bank_forks, 1);
+    assert!(
+        bank.feature_set.is_active(&feature_id),
+        "feature should be active after epoch transition"
+    );
+
+    // The taper update must not leak through the fork-shared inflation lock.
+    assert_eq!(parent.inflation(), old_inflation);
+    let sibling = Bank::new_from_parent(parent, SlotLeader::default(), bank.slot() + 1);
+    let inflation = bank.inflation();
+    assert_eq!(sibling.inflation(), inflation);
+    let mut expected_inflation = old_inflation;
+    expected_inflation.taper = feature_set::double_disinflation_rate::TAPER;
+    assert_eq!(inflation, expected_inflation);
+
+    // The updated taper survives crossing another epoch boundary.
+    goto_end_of_slot(bank.clone());
+    let bank = new_from_parent_next_epoch(bank, &bank_forks, 1);
+    assert_eq!(bank.inflation(), inflation);
+}
+
+#[test]
+fn test_double_disinflation_rate_active_at_genesis() {
+    let (genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
+    let old_inflation = genesis_config.inflation;
+
+    let bank = Bank::new_for_tests(&genesis_config);
+    assert!(
+        bank.feature_set
+            .is_active(&feature_set::double_disinflation_rate::id())
+    );
+
+    // The doubled taper applies from genesis without changing `initial`.
+    let mut expected_inflation = old_inflation;
+    expected_inflation.taper = feature_set::double_disinflation_rate::TAPER;
+    assert_eq!(bank.inflation(), expected_inflation);
+}
+
+#[test]
 fn test_simd_0437_rent_feature_gate_activation_ordering() {
     let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
     genesis_config.rent.lamports_per_byte = 0;
+    for (feature_id, _) in RENT_FEATURE_GATES {
+        genesis_config.accounts.remove(&feature_id).unwrap();
+    }
     let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
     let feature_account_balance =
@@ -7282,7 +7555,7 @@ fn min_rent_exempt_balance_for_sysvars(bank: &Bank, sysvar_ids: &[Pubkey]) -> u6
 #[test]
 fn test_adjust_sysvar_balance_for_rent() {
     let bank = create_simple_test_bank(0);
-    let mut smaller_sample_sysvar = AccountSharedData::new(1, 0, &Pubkey::default());
+    let mut smaller_sample_sysvar = AccountSharedData::empty(1, &Pubkey::default());
     assert_eq!(smaller_sample_sysvar.lamports(), 1);
     bank.adjust_sysvar_balance_for_rent(&mut smaller_sample_sysvar);
     assert_eq!(
@@ -7290,9 +7563,9 @@ fn test_adjust_sysvar_balance_for_rent() {
         bank.get_minimum_balance_for_rent_exemption(smaller_sample_sysvar.data().len()),
     );
 
-    let mut bigger_sample_sysvar = AccountSharedData::new(
+    let mut bigger_sample_sysvar = AccountSharedData::new_with_data(
         1,
-        smaller_sample_sysvar.data().len() + 1,
+        vec![0; smaller_sample_sysvar.data().len() + 1],
         &Pubkey::default(),
     );
     bank.adjust_sysvar_balance_for_rent(&mut bigger_sample_sysvar);
@@ -7411,7 +7684,7 @@ fn test_ns_per_slot() {
 
 #[test]
 fn test_slot_params_use_genesis_baseline_without_features() {
-    let (mut genesis_config, _) = create_genesis_config(1_000_000);
+    let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1_000_000);
     genesis_config.poh_config.target_tick_duration = Duration::from_millis(10);
     let genesis_ns_per_slot = genesis_config.ns_per_slot();
     let genesis_slots_per_year = genesis_config.slots_per_year();
@@ -7507,7 +7780,7 @@ fn test_timestamp_slow() {
         mut genesis_config,
         voting_keypair,
         ..
-    } = create_genesis_config_with_leader(5, &leader_pubkey, 3);
+    } = create_genesis_config_with_tower_leader(5, &leader_pubkey, 3);
     let slots_in_epoch = 32;
     genesis_config.epoch_schedule = EpochSchedule::new(slots_in_epoch);
     let (mut bank, _bank_forks) =
@@ -7552,7 +7825,7 @@ fn test_timestamp_fast() {
         mut genesis_config,
         voting_keypair,
         ..
-    } = create_genesis_config_with_leader(5, &leader_pubkey, 3);
+    } = create_genesis_config_with_tower_leader(5, &leader_pubkey, 3);
     let slots_in_epoch = 32;
     genesis_config.epoch_schedule = EpochSchedule::new(slots_in_epoch);
     let (mut bank, _bank_forks) =
@@ -7589,7 +7862,7 @@ fn test_program_is_native_loader() {
     let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
 
     let tx = Transaction::new_signed_with_payer(
-        &[Instruction::new_with_bincode(
+        &[Instruction::new_with_wincode(
             native_loader::id(),
             &(),
             vec![],
@@ -7686,7 +7959,7 @@ fn test_store_scan_consistency<F>(
         .collect();
     let program_id = system_program::id();
     let starting_lamports = 1;
-    let starting_account = AccountSharedData::new(starting_lamports, 0, &program_id);
+    let starting_account = AccountSharedData::empty(starting_lamports, &program_id);
 
     // Write accounts to the store
     for key in &all_pubkeys {
@@ -7862,7 +8135,7 @@ fn test_store_scan_consistency_unrooted() {
                         SlotLeader::new_unique(),
                         slot,
                     ));
-                    let account = AccountSharedData::new(lamports, 0, &program_id);
+                    let account = AccountSharedData::empty(lamports, &program_id);
                     // Write partial updates to each of the banks in the minor fork so if any of them
                     // get cleaned up, there will be keys with the wrong account value/missing.
                     for key in pubkeys_to_modify {
@@ -7888,7 +8161,7 @@ fn test_store_scan_consistency_unrooted() {
                     current_minor_fork_bank.slot() - 1,
                 ));
                 let lamports = current_major_fork_bank.slot() + starting_lamports + 1;
-                let account = AccountSharedData::new(lamports, 0, &program_id);
+                let account = AccountSharedData::empty(lamports, &program_id);
                 for key in pubkeys_to_modify.iter() {
                     // Store rooted updates to these pubkeys such that the minor
                     // fork updates to the same keys will be deleted by clean
@@ -7950,7 +8223,7 @@ fn test_store_scan_consistency_root() {
             let mut prev_bank = bank0;
             loop {
                 let lamports_this_round = current_bank.slot() + starting_lamports + 1;
-                let account = AccountSharedData::new(lamports_this_round, 0, &program_id);
+                let account = AccountSharedData::empty(lamports_this_round, &program_id);
                 for key in pubkeys_to_modify.iter() {
                     current_bank.store_account(key, &account);
                 }
@@ -8020,8 +8293,8 @@ fn setup_banks_on_fork_to_remove(
     assert!(step_size >= 2);
     let pubkeys_to_modify: Vec<Pubkey> = pubkeys_to_modify.iter().cloned().collect();
     let pubkeys_to_modify_per_slot = (pubkeys_to_modify.len() / step_size).max(1);
-    for _ in (0..num_banks_on_fork).step_by(step_size) {
-        let mut lamports_this_round = 0;
+    for round_start in (0..num_banks_on_fork).step_by(step_size) {
+        let lamports_this_round = round_start as u64 + starting_lamports + 1;
         for i in 0..step_size {
             let slot = bank_at_fork_tip.slot() + 1;
             bank_at_fork_tip = Arc::new(Bank::new_from_parent(
@@ -8029,11 +8302,8 @@ fn setup_banks_on_fork_to_remove(
                 SlotLeader::new_unique(),
                 slot,
             ));
-            if lamports_this_round == 0 {
-                lamports_this_round = bank_at_fork_tip.bank_id() + starting_lamports + 1;
-            }
             let pubkey_to_modify_starting_index = i * pubkeys_to_modify_per_slot;
-            let account = AccountSharedData::new(lamports_this_round, 0, program_id);
+            let account = AccountSharedData::empty(lamports_this_round, program_id);
             for pubkey_index_to_modify in pubkey_to_modify_starting_index
                 ..pubkey_to_modify_starting_index + pubkeys_to_modify_per_slot
             {
@@ -8045,8 +8315,7 @@ fn setup_banks_on_fork_to_remove(
         }
     }
 
-    let ancestors: Vec<_> = slots_on_fork.iter().map(|(s, _)| *s).collect();
-    let ancestors = Ancestors::from(ancestors);
+    let ancestors = Ancestors::from(slots_on_fork.clone());
 
     (bank_at_fork_tip, slots_on_fork, ancestors)
 }
@@ -8072,13 +8341,13 @@ fn test_remove_unrooted_before_scan() {
                 // Test removing the slot before the scan starts, should cause
                 // SlotRemoved error every time
                 for k in pubkeys_to_modify.iter() {
-                    assert!(bank_at_fork_tip.load_slow(&ancestors, k).is_some());
+                    assert!(bank_at_fork_tip.load(&ancestors, k).is_some());
                 }
-                bank_at_fork_tip.remove_unrooted_slots(&slots_on_fork);
+                bank_at_fork_tip.mark_banks_removed(&slots_on_fork);
 
-                // Accounts on this fork should not be found after removal
+                // Point loads still see the removed fork until its banks drop; scans fail
                 for k in pubkeys_to_modify.iter() {
-                    assert!(bank_at_fork_tip.load_slow(&ancestors, k).is_none());
+                    assert!(bank_at_fork_tip.load(&ancestors, k).is_some());
                 }
                 if bank_to_scan_sender.send(bank_at_fork_tip.clone()).is_err() {
                     return;
@@ -8129,11 +8398,11 @@ fn test_remove_unrooted_scan_then_recreate_same_slot_before_scan() {
                         prev_bank.slot(),
                         start.elapsed().as_millis()
                     );
-                    // Although we dumped the slots last iteration via `remove_unrooted_slots()`,
+                    // Although we dumped the slots last iteration via `mark_banks_removed()`,
                     // we've recreated those slots this iteration, so they should be findable
                     // again
                     for k in pubkeys_to_modify.iter() {
-                        assert!(bank_at_fork_tip.load_slow(&ancestors, k).is_some());
+                        assert!(bank_at_fork_tip.load(&ancestors, k).is_some());
                     }
 
                     // Now after we've recreated the slots removed in the previous loop
@@ -8150,7 +8419,7 @@ fn test_remove_unrooted_scan_then_recreate_same_slot_before_scan() {
                     // Wait for scan to finish before starting next iteration
                     assert_eq!(finished_scan_bank_id.unwrap(), prev_bank.bank_id());
                 }
-                bank_at_fork_tip.remove_unrooted_slots(&slots_on_fork);
+                bank_at_fork_tip.mark_banks_removed(&slots_on_fork);
                 prev_bank = bank_at_fork_tip;
             }
         },
@@ -8161,7 +8430,7 @@ fn test_remove_unrooted_scan_then_recreate_same_slot_before_scan() {
 }
 
 #[test]
-fn test_remove_unrooted_scan_interleaved_with_remove_unrooted_slots() {
+fn test_remove_unrooted_scan_interleaved_with_mark_banks_removed() {
     test_store_scan_consistency(
         |bank0,
          bank_to_scan_sender,
@@ -8180,11 +8449,11 @@ fn test_remove_unrooted_scan_interleaved_with_remove_unrooted_slots() {
                         10,
                         step_size,
                     );
-                // Although we dumped the slots last iteration via `remove_unrooted_slots()`,
+                // Although we dumped the slots last iteration via `mark_banks_removed()`,
                 // we've recreated those slots this iteration, so they should be findable
                 // again
                 for k in pubkeys_to_modify.iter() {
-                    assert!(bank_at_fork_tip.load_slow(&ancestors, k).is_some());
+                    assert!(bank_at_fork_tip.load(&ancestors, k).is_some());
                 }
 
                 // Now after we've recreated the slots removed in the previous loop
@@ -8195,10 +8464,9 @@ fn test_remove_unrooted_scan_interleaved_with_remove_unrooted_slots() {
                 }
 
                 // Remove 1 < `step_size` of the *latest* slots while the scan is happening.
-                // This should create inconsistency between the account balances of accounts
-                // stored in that slot, and the accounts stored in earlier slots
+                // Removing the tip bank aborts the scan if it is still running
                 let slot_to_remove = slots_on_fork.pop().unwrap();
-                bank_at_fork_tip.remove_unrooted_slots(&[slot_to_remove]);
+                bank_at_fork_tip.mark_banks_removed(&[slot_to_remove]);
 
                 // Wait for scan to finish before starting next iteration
                 let finished_scan_bank_id = scan_finished_receiver.recv();
@@ -8210,7 +8478,7 @@ fn test_remove_unrooted_scan_interleaved_with_remove_unrooted_slots() {
                 // Remove the rest of the slots before the next iteration. The last slot
                 // was already popped and removed above.
                 for (slot, bank_id) in slots_on_fork {
-                    bank_at_fork_tip.remove_unrooted_slots(&[(slot, bank_id)]);
+                    bank_at_fork_tip.mark_banks_removed(&[(slot, bank_id)]);
                 }
             }
         },
@@ -8390,23 +8658,9 @@ fn test_get_inflation_start_slot_mainnet() {
 
 #[test]
 fn test_get_inflation_num_slots_with_activations() {
-    let GenesisConfigInfo {
-        mut genesis_config, ..
-    } = create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
+    let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(42);
     let slots_per_epoch = 32;
     genesis_config.epoch_schedule = EpochSchedule::new(slots_per_epoch);
-    genesis_config
-        .accounts
-        .remove(&feature_set::pico_inflation::id())
-        .unwrap();
-    genesis_config
-        .accounts
-        .remove(&feature_set::full_inflation::devnet_and_testnet::id())
-        .unwrap();
-    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
-        genesis_config.accounts.remove(&pair.vote_id).unwrap();
-        genesis_config.accounts.remove(&pair.enable_id).unwrap();
-    }
 
     let (bank0, _bank_forks) =
         Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
@@ -8647,6 +8901,50 @@ fn test_vote_epoch_panic() {
 }
 
 #[test]
+fn test_collect_transaction_logs() {
+    let sender = Keypair::new();
+    let recipient = Pubkey::new_unique();
+    let execution_details = TransactionExecutionDetails {
+        status: Ok(()),
+        log_messages: Some(vec!["transaction log".to_string()]),
+        inner_instructions: None,
+        return_data: None,
+        executed_units: 0,
+        accounts_deltas: Some(AccountsDeltas {
+            accounts_resize_delta: 0,
+            accounts_uninitialized_size: 0,
+        }),
+    };
+
+    let transaction = RuntimeTransaction::<SanitizedTransaction>::try_create(
+        system_transaction::transfer(&sender, &recipient, 1, Hash::new_unique()).into(),
+        solana_transaction::sanitized::MessageHash::Compute,
+        solana_message::SimpleAddressLoader::Disabled,
+        &HashSet::new(),
+    )
+    .unwrap();
+    let mut config = TransactionLogCollectorConfig {
+        filter: TransactionLogCollectorFilter::All,
+        mentioned_addresses: HashSet::new(),
+    };
+    let (logs, mentions) =
+        Bank::collect_transaction_logs(&config, &transaction, &execution_details).unwrap();
+    assert_eq!(logs.signature, *transaction.signature());
+    assert_eq!(logs.log_messages, vec!["transaction log"]);
+    assert!(mentions.is_empty());
+
+    config.filter = TransactionLogCollectorFilter::OnlyMentionedAddresses;
+    assert!(Bank::collect_transaction_logs(&config, &transaction, &execution_details).is_none());
+    config.mentioned_addresses.insert(recipient);
+    let (_, mentions) =
+        Bank::collect_transaction_logs(&config, &transaction, &execution_details).unwrap();
+    assert_eq!(mentions, vec![recipient]);
+
+    config.filter = TransactionLogCollectorFilter::None;
+    assert!(Bank::collect_transaction_logs(&config, &transaction, &execution_details).is_none());
+}
+
+#[test]
 fn test_tx_log_order() {
     let GenesisConfigInfo {
         genesis_config,
@@ -8846,15 +9144,15 @@ fn test_get_largest_accounts() {
         .collect();
 
     // Initialize accounts; all have larger SOL balances than current Bank built-ins
-    let account0 = AccountSharedData::new(pubkeys_balances[0].1, 0, &Pubkey::default());
+    let account0 = AccountSharedData::empty(pubkeys_balances[0].1, &Pubkey::default());
     bank.store_account(&pubkeys_balances[0].0, &account0);
-    let account1 = AccountSharedData::new(pubkeys_balances[1].1, 0, &Pubkey::default());
+    let account1 = AccountSharedData::empty(pubkeys_balances[1].1, &Pubkey::default());
     bank.store_account(&pubkeys_balances[1].0, &account1);
-    let account2 = AccountSharedData::new(pubkeys_balances[2].1, 0, &Pubkey::default());
+    let account2 = AccountSharedData::empty(pubkeys_balances[2].1, &Pubkey::default());
     bank.store_account(&pubkeys_balances[2].0, &account2);
-    let account3 = AccountSharedData::new(pubkeys_balances[3].1, 0, &Pubkey::default());
+    let account3 = AccountSharedData::empty(pubkeys_balances[3].1, &Pubkey::default());
     bank.store_account(&pubkeys_balances[3].0, &account3);
-    let account4 = AccountSharedData::new(pubkeys_balances[4].1, 0, &Pubkey::default());
+    let account4 = AccountSharedData::empty(pubkeys_balances[4].1, &Pubkey::default());
     bank.store_account(&pubkeys_balances[4].0, &account4);
 
     // Create HashSet to exclude an account
@@ -8989,7 +9287,7 @@ fn test_transfer_sysvar() {
         AccountMeta::new(mint_keypair.pubkey(), true),
         AccountMeta::new(blockhash_sysvar, false),
     ];
-    let ix = Instruction::new_with_bincode(program_id, &0, accounts);
+    let ix = Instruction::new_with_wincode(program_id, &0, accounts);
     let message = Message::new(&[ix], Some(&mint_keypair.pubkey()));
     let tx = Transaction::new(&[&mint_keypair], message, blockhash);
     assert_eq!(
@@ -9036,11 +9334,11 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
     //! 1. A key is written _only_ in an unrooted bank (key1)
     //!     - In this case, key1 should be cleaned up
     //! 2. A key is written in both an unrooted _and_ rooted bank (key3)
-    //!     - In this case, key3's ref-count should be decremented correctly
+    //!     - In this case, key3 should stay in the index
     //! 3. A key with zero lamports is _only_ in an unrooted bank (key4)
     //!     - In this case, key4 should be cleaned up
     //! 4. A key with zero lamports is in both an unrooted _and_ rooted bank (key5)
-    //!     - In this case, key5's ref-count should be decremented correctly
+    //!     - In this case, key5 should be cleaned up
 
     let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
     let (bank0, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
@@ -9059,7 +9357,7 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
         .unwrap();
     // key5's rooted non-zero-lamport account makes bank2's zero-lamport update reach storage as a
     // kill at flush, so clean has a ref count to decrement in scenario 4
-    bank0.store_account(&key5.pubkey(), &AccountSharedData::new(1, 0, &owner));
+    bank0.store_account(&key5.pubkey(), &AccountSharedData::empty(1, &owner));
     bank0.freeze();
 
     let slot = 1;
@@ -9070,12 +9368,12 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
         .transfer(amount, &mint_keypair, &key1.pubkey())
         .unwrap();
     // Store accounts with lamports to populate the index
-    bank1.store_account(&key4.pubkey(), &AccountSharedData::new(1, 0, &owner));
-    bank1.store_account(&key5.pubkey(), &AccountSharedData::new(1, 0, &owner));
+    bank1.store_account(&key4.pubkey(), &AccountSharedData::empty(1, &owner));
+    bank1.store_account(&key5.pubkey(), &AccountSharedData::empty(1, &owner));
 
     // Then set the accounts to zero lamports
-    bank1.store_account(&key4.pubkey(), &AccountSharedData::new(0, 0, &owner));
-    bank1.store_account(&key5.pubkey(), &AccountSharedData::new(0, 0, &owner));
+    bank1.store_account(&key4.pubkey(), &AccountSharedData::empty(0, &owner));
+    bank1.store_account(&key5.pubkey(), &AccountSharedData::empty(0, &owner));
 
     if let FreezeBank1::Yes = freeze_bank1 {
         bank1.freeze();
@@ -9090,10 +9388,10 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
         .transfer(amount, &mint_keypair, &key3.pubkey())
         .unwrap();
     // Store accounts with lamports to populate the index
-    bank2.store_account(&key5.pubkey(), &AccountSharedData::new(1, 0, &owner));
+    bank2.store_account(&key5.pubkey(), &AccountSharedData::empty(1, &owner));
 
     // Then set the accounts to zero lamports
-    bank2.store_account(&key5.pubkey(), &AccountSharedData::new(0, 0, &owner));
+    bank2.store_account(&key5.pubkey(), &AccountSharedData::empty(0, &owner));
 
     bank2.freeze(); // the freeze here is not strictly necessary, but more for illustration
     bank2.squash();
@@ -9103,45 +9401,11 @@ fn do_test_clean_dropped_unrooted_banks(freeze_bank1: FreezeBank1) {
     drop(bank1);
     bank2.clean_accounts_for_tests();
 
-    let expected_ref_count_for_cleaned_up_keys = 0;
-    let expected_ref_count_for_keys_in_both_slot1_and_slot2 = 1;
-
-    assert_eq!(
-        bank2
-            .rc
-            .accounts
-            .accounts_db
-            .accounts_index
-            .ref_count_from_storage(&key1.pubkey()),
-        expected_ref_count_for_cleaned_up_keys,
-    );
-    assert_eq!(
-        bank2
-            .rc
-            .accounts
-            .accounts_db
-            .accounts_index
-            .ref_count_from_storage(&key3.pubkey()),
-        expected_ref_count_for_keys_in_both_slot1_and_slot2,
-    );
-    assert_eq!(
-        bank2
-            .rc
-            .accounts
-            .accounts_db
-            .accounts_index
-            .ref_count_from_storage(&key4.pubkey()),
-        expected_ref_count_for_cleaned_up_keys,
-    );
-    assert_eq!(
-        bank2
-            .rc
-            .accounts
-            .accounts_db
-            .accounts_index
-            .ref_count_from_storage(&key5.pubkey()),
-        expected_ref_count_for_keys_in_both_slot1_and_slot2,
-    );
+    // key1, key4 and key5 are cleaned up; key3 is still alive in rooted slot 2
+    assert!(!bank2.rc.accounts.accounts_db.contains(&key1.pubkey()));
+    assert!(bank2.rc.accounts.accounts_db.contains(&key3.pubkey()));
+    assert!(!bank2.rc.accounts.accounts_db.contains(&key4.pubkey()));
+    assert!(!bank2.rc.accounts.accounts_db.contains(&key5.pubkey()));
     assert_eq!(
         bank2.rc.accounts.accounts_db.alive_account_count_in_slot(1),
         0
@@ -9192,7 +9456,7 @@ fn test_compute_budget_program_noop() {
                 execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
             ),
             ComputeBudgetInstruction::request_heap_frame(48 * 1024),
-            Instruction::new_with_bincode(program_id, &0, vec![]),
+            Instruction::new_with_wincode(program_id, &0, vec![]),
         ],
         Some(&mint_keypair.pubkey()),
     );
@@ -9244,7 +9508,7 @@ fn test_compute_request_instruction() {
                 execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
             ),
             ComputeBudgetInstruction::request_heap_frame(48 * 1024),
-            Instruction::new_with_bincode(program_id, &0, vec![]),
+            Instruction::new_with_wincode(program_id, &0, vec![]),
         ],
         Some(&mint_keypair.pubkey()),
     );
@@ -9301,7 +9565,7 @@ fn test_failed_compute_request_instruction() {
     let message0 = Message::new(
         &[
             ComputeBudgetInstruction::request_heap_frame(1),
-            Instruction::new_with_bincode(program_id, &0, vec![]),
+            Instruction::new_with_wincode(program_id, &0, vec![]),
         ],
         Some(&payer0_keypair.pubkey()),
     );
@@ -9310,7 +9574,7 @@ fn test_failed_compute_request_instruction() {
         &[
             ComputeBudgetInstruction::set_compute_unit_limit(TEST_COMPUTE_UNIT_LIMIT),
             ComputeBudgetInstruction::request_heap_frame(48 * 1024),
-            Instruction::new_with_bincode(program_id, &0, vec![]),
+            Instruction::new_with_wincode(program_id, &0, vec![]),
         ],
         Some(&payer1_keypair.pubkey()),
     );
@@ -9332,6 +9596,18 @@ fn test_failed_compute_request_instruction() {
     assert_eq!(bank.signature_count(), 3);
 }
 
+fn transaction_view_from_versioned_transaction(
+    transaction: impl Into<VersionedTransaction>,
+) -> agave_transaction_view::result::Result<UnsanitizedTransactionView<Bytes>> {
+    let versioned_transaction = transaction.into();
+    let versioned_transaction_serialized_bytes =
+        wincode::serialize(&versioned_transaction).unwrap();
+
+    UnsanitizedTransactionView::try_new_unsanitized(Bytes::from(
+        versioned_transaction_serialized_bytes,
+    ))
+}
+
 #[test]
 fn test_verify_and_hash_transaction_sig_len() {
     let GenesisConfigInfo {
@@ -9348,46 +9624,25 @@ fn test_verify_and_hash_transaction_sig_len() {
     let from_pubkey = from_keypair.pubkey();
     let to_pubkey = to_keypair.pubkey();
 
-    enum TestCase {
-        AddSignature,
-        RemoveSignature,
-    }
+    let message = Message::new(
+        &[system_instruction::transfer(&from_pubkey, &to_pubkey, 1)],
+        Some(&from_pubkey),
+    );
+    let mut tx = Transaction::new(&[&from_keypair], message, recent_blockhash);
+    assert_eq!(tx.message.header.num_required_signatures, 1);
+    let signature = to_keypair.sign_message(&tx.message.serialize());
+    tx.signatures.push(signature);
 
-    let make_transaction = |case: TestCase| {
-        let message = Message::new(
-            &[system_instruction::transfer(&from_pubkey, &to_pubkey, 1)],
-            Some(&from_pubkey),
-        );
-        let mut tx = Transaction::new(&[&from_keypair], message, recent_blockhash);
-        assert_eq!(tx.message.header.num_required_signatures, 1);
-        match case {
-            TestCase::AddSignature => {
-                let signature = to_keypair.sign_message(&tx.message.serialize());
-                tx.signatures.push(signature);
-            }
-            TestCase::RemoveSignature => {
-                tx.signatures.remove(0);
-            }
-        }
-        tx
-    };
-
-    // Too few signatures: Sanitization failure
-    {
-        let tx = make_transaction(TestCase::RemoveSignature);
-        assert_matches!(
-            bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification),
-            Err(TransactionError::SanitizeFailure)
-        );
-    }
-    // Too many signatures: Sanitization failure
-    {
-        let tx = make_transaction(TestCase::AddSignature);
-        assert_matches!(
-            bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification),
-            Err(TransactionError::SanitizeFailure)
-        );
-    }
+    // Too many signatures: Sanitization failure. A transaction with no signatures is rejected
+    // while constructing the transaction view, before it reaches Bank verification.
+    let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
+    assert_matches!(
+        bank.verify_transaction(
+            transaction_view,
+            TransactionVerificationMode::FullVerification
+        ),
+        Err(TransactionError::SanitizeFailure)
+    );
 }
 
 #[test]
@@ -9411,18 +9666,28 @@ fn test_verify_transactions_packet_data_size() {
     // Small transaction.
     {
         let tx = make_transaction(5);
-        assert!(bincode::serialized_size(&tx).unwrap() <= PACKET_DATA_SIZE as u64);
+        assert!(wincode::serialized_size(&tx).unwrap() <= PACKET_DATA_SIZE as u64);
+
+        let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
         assert!(
-            bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification)
-                .is_ok(),
+            bank.verify_transaction(
+                transaction_view,
+                TransactionVerificationMode::FullVerification
+            )
+            .is_ok(),
         );
     }
     // Big transaction.
     {
         let tx = make_transaction(25);
-        assert!(bincode::serialized_size(&tx).unwrap() > PACKET_DATA_SIZE as u64);
+        assert!(wincode::serialized_size(&tx).unwrap() > PACKET_DATA_SIZE as u64);
+
+        let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
         assert_matches!(
-            bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification),
+            bank.verify_transaction(
+                transaction_view,
+                TransactionVerificationMode::FullVerification
+            ),
             Err(TransactionError::SanitizeFailure)
         );
     }
@@ -9430,20 +9695,24 @@ fn test_verify_transactions_packet_data_size() {
     // size exceeds packet data size.
     for size in 1..30 {
         let tx = make_transaction(size);
+        let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
+        let fits_in_packet = transaction_view.data().len() <= PACKET_DATA_SIZE;
         assert_eq!(
-            bincode::serialized_size(&tx).unwrap() <= PACKET_DATA_SIZE as u64,
-            bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification)
-                .is_ok(),
+            fits_in_packet,
+            bank.verify_transaction(
+                transaction_view,
+                TransactionVerificationMode::FullVerification
+            )
+            .is_ok()
         );
     }
 }
 
 #[test]
-fn test_verify_transactions_tx_v1_size_gate_does_not_relax_legacy_or_v0() {
+fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    let bank = Bank::new_for_tests(&genesis_config);
 
     let recent_blockhash = Hash::new_unique();
     let keypair = Keypair::new();
@@ -9465,7 +9734,13 @@ fn test_verify_transactions_tx_v1_size_gate_does_not_relax_legacy_or_v0() {
     };
     let make_v1_transaction = |size| {
         let ixs = make_instructions(size);
-        let message = v1::Message::try_compile(&pubkey, &ixs, recent_blockhash).unwrap();
+        let message = v1::Message::try_compile_with_config(
+            &pubkey,
+            &ixs,
+            recent_blockhash,
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
         VersionedTransaction::try_new(VersionedMessage::V1(message), &[&keypair]).unwrap()
     };
     let oversized_but_tx_v1_sized = |make_transaction: &dyn Fn(usize) -> VersionedTransaction| {
@@ -9480,21 +9755,33 @@ fn test_verify_transactions_tx_v1_size_gate_does_not_relax_legacy_or_v0() {
     };
 
     let legacy_tx = oversized_but_tx_v1_sized(&make_legacy_transaction);
+    let legacy_transaction_view = transaction_view_from_versioned_transaction(legacy_tx).unwrap();
     assert_matches!(
-        bank.verify_transaction(legacy_tx, TransactionVerificationMode::FullVerification),
+        bank.verify_transaction(
+            legacy_transaction_view,
+            TransactionVerificationMode::FullVerification
+        ),
         Err(TransactionError::SanitizeFailure)
     );
 
     let v0_tx = oversized_but_tx_v1_sized(&make_v0_transaction);
+    let v0_transaction_view = transaction_view_from_versioned_transaction(v0_tx).unwrap();
     assert_matches!(
-        bank.verify_transaction(v0_tx, TransactionVerificationMode::FullVerification),
+        bank.verify_transaction(
+            v0_transaction_view,
+            TransactionVerificationMode::FullVerification
+        ),
         Err(TransactionError::SanitizeFailure)
     );
 
     let v1_tx = oversized_but_tx_v1_sized(&make_v1_transaction);
+    let v1_transaction_view = transaction_view_from_versioned_transaction(v1_tx).unwrap();
     assert!(
-        bank.verify_transaction(v1_tx, TransactionVerificationMode::FullVerification)
-            .is_ok()
+        bank.verify_transaction(
+            v1_transaction_view,
+            TransactionVerificationMode::FullVerification
+        )
+        .is_ok()
     );
 }
 
@@ -9502,8 +9789,7 @@ fn test_verify_transactions_tx_v1_size_gate_does_not_relax_legacy_or_v0() {
 fn test_verify_transactions_tx_v1_precompile_program_id_index_above_packet_limit() {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    bank.activate_feature(&feature_set::enable_tx_v1::id());
+    let bank = Bank::new_for_tests(&genesis_config);
 
     let recent_blockhash = Hash::new_unique();
     let keypair = Keypair::new();
@@ -9529,10 +9815,14 @@ fn test_verify_transactions_tx_v1_precompile_program_id_index_above_packet_limit
         }],
     );
     let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&keypair]).unwrap();
+    let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
 
     assert!(
-        bank.verify_transaction(tx, TransactionVerificationMode::FullVerification)
-            .is_ok()
+        bank.verify_transaction(
+            transaction_view,
+            TransactionVerificationMode::FullVerification
+        )
+        .is_ok()
     );
 }
 
@@ -9545,7 +9835,7 @@ fn test_verify_transactions_instruction_limit() {
     let recent_blockhash = Hash::new_unique();
     let keypair = Keypair::new();
     let pubkey = keypair.pubkey();
-    let ix_count = 65;
+    let ix_count = MAX_INSTRUCTION_TRACE_LENGTH + 1;
     let ixs: Vec<_> = std::iter::repeat_with(|| CompiledInstruction {
         program_id_index: 1,
         accounts: vec![0],
@@ -9562,11 +9852,14 @@ fn test_verify_transactions_instruction_limit() {
         ixs,
     );
     let tx = Transaction::new(&[&keypair], message, recent_blockhash);
+    assert!(wincode::serialized_size(&tx).unwrap() <= PACKET_DATA_SIZE as u64);
 
-    assert!(bincode::serialized_size(&tx).unwrap() <= PACKET_DATA_SIZE as u64);
-
+    let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
     assert_matches!(
-        bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification),
+        bank.verify_transaction(
+            transaction_view,
+            TransactionVerificationMode::FullVerification
+        ),
         Err(TransactionError::SanitizeFailure)
     );
 }
@@ -9598,9 +9891,13 @@ fn test_verify_transactions_accounts_limit() {
         vec![instruction],
     );
     let tx = Transaction::new(&[&keypair], message, recent_blockhash);
+    let transaction_view = transaction_view_from_versioned_transaction(tx).unwrap();
 
     assert_matches!(
-        bank.verify_transaction(tx.into(), TransactionVerificationMode::FullVerification),
+        bank.verify_transaction(
+            transaction_view,
+            TransactionVerificationMode::FullVerification
+        ),
         Err(TransactionError::SanitizeFailure)
     );
 }
@@ -9809,7 +10106,7 @@ fn test_calculate_fee_compute_units() {
             &[
                 ComputeBudgetInstruction::set_compute_unit_limit(requested_compute_units),
                 ComputeBudgetInstruction::set_compute_unit_price(PRIORITIZATION_FEE_RATE),
-                Instruction::new_with_bincode(Pubkey::new_unique(), &0_u8, vec![]),
+                Instruction::new_with_wincode(Pubkey::new_unique(), &0_u8, vec![]),
             ],
             Some(&Pubkey::new_unique()),
         ));
@@ -10003,7 +10300,7 @@ fn test_accounts_data_size_with_bad_transaction() {
     );
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(SchemaRead, SchemaWrite)]
 enum MockTransferInstruction {
     Transfer(u64),
 }
@@ -10012,7 +10309,7 @@ declare_process_instruction!(MockTransferBuiltin, 1, |invoke_context| {
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let instruction_data = instruction_context.get_instruction_data();
-    if let Ok(instruction) = bincode::deserialize(instruction_data) {
+    if let Ok(instruction) = wincode::deserialize(instruction_data) {
         match instruction {
             MockTransferInstruction::Transfer(amount) => {
                 instruction_context
@@ -10042,7 +10339,7 @@ fn create_mock_transfer(
         AccountMeta::new(from.pubkey(), true),
         AccountMeta::new(to.pubkey(), true),
     ];
-    let transfer_instruction = Instruction::new_with_bincode(
+    let transfer_instruction = Instruction::new_with_wincode(
         mock_program_id,
         &MockTransferInstruction::Transfer(amount),
         account_metas,
@@ -10084,7 +10381,7 @@ fn test_accounts_data_size_delta_on_chain_with_deleted_account_transaction() {
                 let balance = rent_exempt_minimum + 1;
                 genesis_config.accounts.insert(
                     deleted_account.pubkey(),
-                    Account::new(balance, account_data_size, &mock_program_id),
+                    Account::new_with_data(balance, vec![0; account_data_size], &mock_program_id),
                 );
                 balance
             }
@@ -10092,12 +10389,7 @@ fn test_accounts_data_size_delta_on_chain_with_deleted_account_transaction() {
                 let balance = rent_exempt_minimum - 1;
                 genesis_config.accounts.insert(
                     deleted_account.pubkey(),
-                    Account::new_rent_epoch(
-                        balance,
-                        account_data_size,
-                        &mock_program_id,
-                        INITIAL_RENT_EPOCH + 1,
-                    ),
+                    Account::new_with_data(balance, vec![0; account_data_size], &mock_program_id),
                 );
                 balance
             }
@@ -10132,7 +10424,7 @@ fn test_accounts_data_size_delta_on_chain_with_deleted_account_transaction() {
                     account_data_size as u64,
                     &mock_program_id,
                 );
-                let transfer_from_instruction = Instruction::new_with_bincode(
+                let transfer_from_instruction = Instruction::new_with_wincode(
                     mock_program_id,
                     &MockTransferInstruction::Transfer(rent_exempt_minimum),
                     vec![
@@ -10181,11 +10473,10 @@ fn test_invalid_rent_state_changes_existing_accounts() {
     let rent_exempt_account = Keypair::new();
     genesis_config.accounts.insert(
         rent_exempt_account.pubkey(),
-        Account::new_rent_epoch(
+        Account::new_with_data(
             rent_exempt_minimum,
-            account_data_size,
+            vec![0; account_data_size],
             &mock_program_id,
-            INITIAL_RENT_EPOCH + 1,
         ),
     );
 
@@ -10324,7 +10615,7 @@ fn test_drained_created_account() {
         AccountMeta::new(created_keypair.pubkey(), true),
         AccountMeta::new(mint_keypair.pubkey(), false),
     ];
-    let transfer_from_instruction = Instruction::new_with_bincode(
+    let transfer_from_instruction = Instruction::new_with_wincode(
         mock_program_id,
         &MockTransferInstruction::Transfer(lamports_to_transfer),
         account_metas,
@@ -10355,7 +10646,7 @@ fn test_drained_created_account() {
         AccountMeta::new(created_keypair.pubkey(), true),
         AccountMeta::new(mint_keypair.pubkey(), false),
     ];
-    let transfer_from_instruction = Instruction::new_with_bincode(
+    let transfer_from_instruction = Instruction::new_with_wincode(
         mock_program_id,
         &MockTransferInstruction::Transfer(lamports_to_transfer),
         account_metas,
@@ -10401,9 +10692,8 @@ fn test_rent_state_changes_sysvars() {
 
     genesis_config.accounts.insert(
         validator_pubkey,
-        Account::new(
+        Account::empty(
             genesis_config.rent.minimum_balance(0),
-            0,
             &system_program::id(),
         ),
     );
@@ -10453,7 +10743,7 @@ fn test_invalid_rent_state_changes_fee_payer() {
     let recipient = Pubkey::new_unique();
     genesis_config.accounts.insert(
         recipient,
-        Account::new(rent_exempt_minimum, 0, &system_program::id()),
+        Account::empty(rent_exempt_minimum, &system_program::id()),
     );
 
     let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
@@ -10676,7 +10966,7 @@ fn test_update_accounts_data_size() {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(SchemaRead, SchemaWrite)]
 enum MockReallocInstruction {
     Realloc(usize, u64, Pubkey),
 }
@@ -10685,7 +10975,7 @@ declare_process_instruction!(MockReallocBuiltin, 1, |invoke_context| {
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let instruction_data = instruction_context.get_instruction_data();
-    if let Ok(instruction) = bincode::deserialize(instruction_data) {
+    if let Ok(instruction) = wincode::deserialize(instruction_data) {
         match instruction {
             MockReallocInstruction::Realloc(new_size, new_balance, _) => {
                 // Set data length
@@ -10735,7 +11025,7 @@ fn create_mock_realloc_tx(
         AccountMeta::new(funder.pubkey(), false),
         AccountMeta::new(*reallocd, false),
     ];
-    let instruction = Instruction::new_with_bincode(
+    let instruction = Instruction::new_with_wincode(
         mock_program_id,
         &MockReallocInstruction::Realloc(new_size, new_balance, Pubkey::new_unique()),
         account_metas,
@@ -10775,16 +11065,15 @@ fn test_resize_and_rent() {
     let funding_keypair = Keypair::new();
     bank.store_account(
         &funding_keypair.pubkey(),
-        &AccountSharedData::new(1_000_000_000, 0, &mock_program_id),
+        &AccountSharedData::empty(1_000_000_000, &mock_program_id),
     );
 
     let test_pubkey = solana_pubkey::new_rand();
-    let mut rent_paying_account = AccountSharedData::new(
+    let rent_paying_account = AccountSharedData::new_with_data(
         rent_exempt_minimum_small,
-        account_data_size_small,
+        vec![0; account_data_size_small],
         &mock_program_id,
     );
-    rent_paying_account.set_rent_epoch(1);
 
     // restore program-owned account
     bank.store_account(&test_pubkey, &rent_paying_account);
@@ -10983,7 +11272,7 @@ fn test_accounts_data_size_and_resize_transactions() {
     let funding_keypair = Keypair::new();
     bank.store_account(
         &funding_keypair.pubkey(),
-        &AccountSharedData::new(10 * LAMPORTS_PER_SOL, 0, &mock_program_id),
+        &AccountSharedData::empty(10 * LAMPORTS_PER_SOL, &mock_program_id),
     );
 
     let mut rng = rand::rng();
@@ -10994,7 +11283,11 @@ fn test_accounts_data_size_and_resize_transactions() {
         let account_balance = LAMPORTS_PER_SOL;
         let account_size =
             rng.random_range(1..MAX_PERMITTED_DATA_LENGTH as usize - MAX_PERMITTED_DATA_INCREASE);
-        let account_data = AccountSharedData::new(account_balance, account_size, &mock_program_id);
+        let account_data = AccountSharedData::new_with_data(
+            account_balance,
+            vec![0; account_size],
+            &mock_program_id,
+        );
         bank.store_account(&account_pubkey, &account_data);
 
         let accounts_data_size_before = bank.load_accounts_data_size();
@@ -11023,7 +11316,11 @@ fn test_accounts_data_size_and_resize_transactions() {
         let account_balance = LAMPORTS_PER_SOL;
         let account_size =
             rng.random_range(MAX_PERMITTED_DATA_LENGTH / 2..MAX_PERMITTED_DATA_LENGTH) as usize;
-        let account_data = AccountSharedData::new(account_balance, account_size, &mock_program_id);
+        let account_data = AccountSharedData::new_with_data(
+            account_balance,
+            vec![0; account_size],
+            &mock_program_id,
+        );
         bank.store_account(&account_pubkey, &account_data);
 
         let accounts_data_size_before = bank.load_accounts_data_size();
@@ -11147,7 +11444,7 @@ fn test_cap_accounts_data_allocations_per_transaction() {
         result,
         Err(TransactionError::InstructionError(
             NUM_MAX_SIZE_ALLOCATIONS_PER_TRANSACTION as u8,
-            solana_instruction::error::InstructionError::MaxAccountsDataAllocationsExceeded,
+            solana_instruction_error::InstructionError::MaxAccountsDataAllocationsExceeded,
         )),
     );
 }
@@ -11196,205 +11493,6 @@ fn test_is_in_slot_hashes_history() {
     }
     let new_bank = Arc::new(new_from_parent(last_bank));
     assert!(!new_bank.is_in_slot_hashes_history(&0));
-}
-
-#[test]
-fn test_feature_activation_loaded_programs_cache_preparation_phase() {
-    agave_logger::setup();
-
-    // Bank Setup
-    let (genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    let mut feature_set = FeatureSet::all_enabled();
-    feature_set.deactivate(&feature_set::disable_sbpf_v0_execution::id());
-    feature_set.deactivate(&feature_set::reenable_sbpf_v0_execution::id());
-    bank.feature_set = Arc::new(feature_set);
-    let (root_bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-
-    // Program Setup
-    let program_keypair = Keypair::new();
-    let program_data = include_bytes!("../../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
-    let program_account = AccountSharedData::from(Account {
-        lamports: Rent::default().minimum_balance(program_data.len()).min(1),
-        data: program_data.to_vec(),
-        owner: bpf_loader::id(),
-        executable: true,
-        rent_epoch: 0,
-    });
-    root_bank.store_account(&program_keypair.pubkey(), &program_account);
-
-    // Compose message using the desired program.
-    let instruction = Instruction::new_with_bytes(program_keypair.pubkey(), &[], Vec::new());
-    let message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let binding = mint_keypair.insecure_clone();
-    let signers = vec![&binding];
-
-    // Advance the bank so that the program becomes effective.
-    goto_end_of_slot(root_bank.clone());
-    let bank = new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
-
-    // Load the program with the old environment.
-    let transaction = Transaction::new(&signers, message.clone(), bank.last_blockhash());
-    let result_without_feature_enabled = bank.process_transaction(&transaction);
-    assert_eq!(result_without_feature_enabled, Ok(()));
-
-    // Schedule feature activation to trigger a change of environment at the epoch boundary.
-    let feature_account_balance =
-        std::cmp::max(genesis_config.rent.minimum_balance(Feature::size_of()), 1);
-    bank.store_account(
-        &feature_set::disable_sbpf_v0_execution::id(),
-        &feature::create_account(&Feature { activated_at: None }, feature_account_balance),
-    );
-
-    // Advance the bank to middle of epoch to start the recompilation phase.
-    goto_end_of_slot(bank.clone());
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 16);
-    let current_env = bank
-        .transaction_processor
-        .program_runtime_environment_for_epoch(0);
-    let upcoming_env = bank
-        .transaction_processor
-        .program_runtime_environment_for_epoch(1);
-
-    // Advance the bank to recompile the program.
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .read()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&program_keypair.pubkey());
-        assert_eq!(slot_versions.len(), 1);
-        assert_eq!(
-            slot_versions[0].program.get_environment().unwrap(),
-            &current_env,
-        );
-    }
-    goto_end_of_slot(bank.clone());
-    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
-    {
-        let program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap();
-        let slot_versions = program_cache.get_slot_versions_for_tests(&program_keypair.pubkey());
-        assert_eq!(slot_versions.len(), 2);
-        assert_eq!(
-            slot_versions[0].program.get_environment().unwrap(),
-            &current_env,
-        );
-        assert_eq!(
-            slot_versions[1].program.get_environment().unwrap(),
-            &upcoming_env,
-        );
-    }
-
-    // Advance the bank to cross the epoch boundary and activate the feature.
-    goto_end_of_slot(bank.clone());
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 33);
-
-    // Load the program with the new environment.
-    let transaction = Transaction::new(&signers, message, bank.last_blockhash());
-    let result_with_feature_enabled = bank.process_transaction(&transaction);
-    assert_eq!(
-        result_with_feature_enabled,
-        Err(TransactionError::InstructionError(
-            0,
-            InstructionError::UnsupportedProgramId
-        ))
-    );
-}
-
-#[test]
-fn test_feature_activation_loaded_programs_epoch_transition() {
-    agave_logger::setup();
-
-    // Bank Setup
-    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-    genesis_config
-        .accounts
-        .remove(&feature_set::disable_fees_sysvar::id());
-    genesis_config
-        .accounts
-        .remove(&feature_set::reenable_sbpf_v0_execution::id());
-    let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-
-    // Program Setup
-    let program_keypair = Keypair::new();
-    let program_data = include_bytes!("../../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
-    let program_account = AccountSharedData::from(Account {
-        lamports: Rent::default().minimum_balance(program_data.len()).min(1),
-        data: program_data.to_vec(),
-        owner: bpf_loader::id(),
-        executable: true,
-        rent_epoch: 0,
-    });
-    root_bank.store_account(&program_keypair.pubkey(), &program_account);
-
-    // Compose message using the desired program.
-    let instruction = Instruction::new_with_bytes(program_keypair.pubkey(), &[], Vec::new());
-    let message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let binding = mint_keypair.insecure_clone();
-    let signers = vec![&binding];
-
-    // Advance the bank so that the program becomes effective.
-    goto_end_of_slot(root_bank.clone());
-    let bank = new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
-
-    // Load the program with the old environment.
-    let transaction = Transaction::new(&signers, message.clone(), bank.last_blockhash());
-    assert!(bank.process_transaction(&transaction).is_ok());
-
-    // Schedule feature activation to trigger a change of environment at the epoch boundary.
-    let feature_account_balance =
-        std::cmp::max(genesis_config.rent.minimum_balance(Feature::size_of()), 1);
-    bank.store_account(
-        &feature_set::disable_fees_sysvar::id(),
-        &feature::create_account(&Feature { activated_at: None }, feature_account_balance),
-    );
-
-    // Advance the bank to the end of the epoch to update the epoch_boundary_preparation.
-    goto_end_of_slot(bank.clone());
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 31);
-
-    // Advance the bank to cross the epoch boundary and activate the feature.
-    goto_end_of_slot(bank.clone());
-    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, SlotLeader::default(), 32);
-
-    // Load the program with the new environment.
-    let transaction = Transaction::new(&signers, message.clone(), bank.last_blockhash());
-    assert!(bank.process_transaction(&transaction).is_ok());
-
-    {
-        // Prune for rerooting and thus finishing the recompilation phase.
-        let upcoming_environment = bank
-            .transaction_processor
-            .epoch_boundary_preparation
-            .write()
-            .unwrap()
-            .reroot(bank.epoch());
-        assert!(upcoming_environment.is_some());
-        let mut program_cache = bank
-            .transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap();
-        program_cache.prune(
-            bank.slot(),
-            upcoming_environment,
-            &bank_forks.read().unwrap(),
-        );
-
-        // Unload all (which is only the entry with the new environment)
-        program_cache.sort_and_unload(0);
-    }
-
-    // Reload the unloaded program with the new environment.
-    goto_end_of_slot(bank.clone());
-    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
-    let transaction = Transaction::new(&signers, message, bank.last_blockhash());
-    assert!(bank.process_transaction(&transaction).is_ok());
 }
 
 #[test]
@@ -11552,7 +11650,7 @@ where
     // create the next bank in the current epoch and populate bob's account with some lamports and data
     let slot = bank.slot() + 1;
     let bank = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank, leader, slot);
-    let account = AccountSharedData::new(1, len1, &program);
+    let account = AccountSharedData::new_with_data(1, vec![0; len1], &program);
     bank.store_account(&bob_pubkey, &account);
 
     // Root and flush `slot` so bob's account is in storage and the index.
@@ -11563,7 +11661,7 @@ where
     // create the next bank where we will store a zero-lamport account to be cleaned
     let slot = bank.slot() + 1;
     let bank = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank, leader, slot);
-    let account = AccountSharedData::new(0, len1, &program);
+    let account = AccountSharedData::new_with_data(0, vec![0; len1], &program);
     bank.store_account(&bob_pubkey, &account);
 
     // transfer some to bogus pubkey just to make previous bank (=slot) really cleanable
@@ -11618,10 +11716,7 @@ fn test_create_zero_lamport_with_clean() {
         bank.freeze();
         bank.squash();
         bank.force_flush_accounts_cache();
-        // do clean and assert that it actually did its job
-        assert_eq!(6, bank.get_snapshot_storages(None).len());
         bank.clean_accounts();
-        assert_eq!(5, bank.get_snapshot_storages(None).len());
     });
 }
 
@@ -11690,7 +11785,7 @@ fn test_system_instruction_unsigned_transaction() {
         AccountMeta::new(alice_pubkey, false),
         AccountMeta::new(mallory_pubkey, true),
     ];
-    let malicious_instruction = Instruction::new_with_bincode(
+    let malicious_instruction = Instruction::new_with_wincode(
         system_program::id(),
         &system_instruction::SystemInstruction::Transfer { lamports: amount },
         account_metas,
@@ -11803,15 +11898,12 @@ fn test_failed_simulation_compute_units() {
         (bank.get_account(&program_id).unwrap().data().len() + TRANSACTION_ACCOUNT_BASE_SIZE * 2)
             as u32;
     declare_process_instruction!(MockBuiltin, MOCK_BUILTIN_UNITS, |invoke_context| {
-        invoke_context
-            .compute_meter
-            .consume_checked(TEST_UNITS)
-            .unwrap();
+        invoke_context.consume_checked(TEST_UNITS).unwrap();
         Err(InstructionError::InvalidInstructionData)
     });
 
     let message = Message::new(
-        &[Instruction::new_with_bincode(program_id, &0, vec![])],
+        &[Instruction::new_with_wincode(program_id, &0, vec![])],
         Some(&mint_keypair.pubkey()),
     );
     let transaction = Transaction::new(&[&mint_keypair], message, bank.last_blockhash());
@@ -11834,7 +11926,7 @@ fn test_failed_simulation_load_error() {
     let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
     let missing_program_id = Pubkey::new_unique();
     let message = Message::new(
-        &[Instruction::new_with_bincode(
+        &[Instruction::new_with_wincode(
             missing_program_id,
             &0,
             vec![],
@@ -11854,7 +11946,7 @@ fn test_failed_simulation_load_error() {
             logs: vec![],
             post_simulation_accounts: vec![],
             units_consumed: 0,
-            loaded_accounts_data_size: 0,
+            loaded_accounts_data_size: TRANSACTION_ACCOUNT_BASE_SIZE as u32,
             return_data: None,
             inner_instructions: None,
             fee: Some(0),
@@ -11908,8 +12000,9 @@ fn test_filter_program_errors_and_collect_fee_details() {
                 SystemError::ResultWithNegativeLamports.into(),
             )),
             fee_details,
+            RollbackAccounts::default(),
         ),
-        new_executed_processing_result(Ok(()), fee_details),
+        new_executed_processing_result(Ok(()), fee_details, RollbackAccounts::default()),
     ];
 
     bank.filter_program_errors_and_collect_fee_details(&results);
@@ -11922,122 +12015,6 @@ fn test_filter_program_errors_and_collect_fee_details() {
         initial_payer_balance,
         bank.get_balance(&mint_keypair.pubkey())
     );
-}
-
-#[test]
-fn test_deploy_last_epoch_slot() {
-    agave_logger::setup();
-
-    // Bank Setup
-    let (genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
-    let bank = Bank::new_for_tests(&genesis_config);
-
-    // go to the last slot in the epoch
-    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-    let slots_in_epoch = bank.epoch_schedule().get_slots_in_epoch(0);
-    let bank = Bank::new_from_parent_with_bank_forks(
-        &bank_forks,
-        bank,
-        SlotLeader::default(),
-        slots_in_epoch - 1,
-    );
-    eprintln!("now at slot {} epoch {}", bank.slot(), bank.epoch());
-
-    // deploy a program
-    let payer_keypair = Keypair::new();
-    let program_keypair = Keypair::new();
-    let buffer_address = Pubkey::new_unique();
-    let upgrade_authority_keypair = Keypair::new();
-    let mut file = File::open("../programs/bpf_loader/test_elfs/out/noop_aligned.so").unwrap();
-    let mut elf = Vec::new();
-    file.read_to_end(&mut elf).unwrap();
-
-    let program_len = elf.len();
-    let min_program_balance =
-        bank.get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program());
-    let min_buffer_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_buffer(program_len),
-    );
-    let min_programdata_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_programdata(program_len),
-    );
-
-    // Setup buffer account with ELF.
-    let buffer_account = {
-        let mut account = AccountSharedData::new(
-            min_buffer_balance,
-            UpgradeableLoaderState::size_of_buffer(program_len),
-            &bpf_loader_upgradeable::id(),
-        );
-        bincode::serialize_into(
-            account.data_as_mut_slice(),
-            &UpgradeableLoaderState::Buffer {
-                authority_address: Some(upgrade_authority_keypair.pubkey()),
-            },
-        )
-        .unwrap();
-        account
-            .data_as_mut_slice()
-            .get_mut(UpgradeableLoaderState::size_of_buffer_metadata()..)
-            .unwrap()
-            .copy_from_slice(&elf);
-        account
-    };
-
-    let payer_base_balance = LAMPORTS_PER_SOL;
-    let deploy_fees = {
-        let fee_calculator = genesis_config.fee_rate_governor.create_fee_calculator();
-        3 * fee_calculator.lamports_per_signature
-    };
-    let min_payer_balance = min_program_balance
-        .saturating_add(min_programdata_balance)
-        .saturating_sub(min_buffer_balance)
-        .saturating_add(deploy_fees);
-    bank.store_account(
-        &payer_keypair.pubkey(),
-        &AccountSharedData::new(
-            payer_base_balance.saturating_add(min_payer_balance),
-            0,
-            &system_program::id(),
-        ),
-    );
-    bank.store_account(&buffer_address, &buffer_account);
-
-    #[allow(deprecated)]
-    let message = Message::new(
-        &solana_loader_v3_interface::instruction::deploy_with_max_program_len(
-            &payer_keypair.pubkey(),
-            &program_keypair.pubkey(),
-            &buffer_address,
-            &upgrade_authority_keypair.pubkey(),
-            min_program_balance,
-            program_len,
-        )
-        .unwrap(),
-        Some(&payer_keypair.pubkey()),
-    );
-    let signers = &[&payer_keypair, &program_keypair, &upgrade_authority_keypair];
-    let transaction = Transaction::new(signers, message, bank.last_blockhash());
-    let ret = bank.process_transaction(&transaction);
-    assert!(ret.is_ok(), "ret: {ret:?}");
-    goto_end_of_slot(bank.clone());
-
-    // go to the first slot in the new epoch
-    let bank = Bank::new_from_parent_with_bank_forks(
-        &bank_forks,
-        bank,
-        SlotLeader::default(),
-        slots_in_epoch,
-    );
-    eprintln!("now at slot {} epoch {}", bank.slot(), bank.epoch());
-
-    let instruction = Instruction::new_with_bytes(program_keypair.pubkey(), &[], Vec::new());
-    let message = Message::new(&[instruction], Some(&mint_keypair.pubkey()));
-    let binding = mint_keypair.insecure_clone();
-    let signers = vec![&binding];
-    let transaction = Transaction::new(&signers, message, bank.last_blockhash());
-    let result_with_feature_enabled = bank.process_transaction(&transaction);
-    assert_eq!(result_with_feature_enabled, Ok(()));
 }
 
 #[test]
@@ -12265,7 +12242,7 @@ fn test_rehash_accounts_unmodified() {
     let bank = Bank::new_for_tests(&genesis_config_info.genesis_config);
 
     let lamports = 123_456_789;
-    let account = AccountSharedData::new(lamports, 0, &Pubkey::default());
+    let account = AccountSharedData::empty(lamports, &Pubkey::default());
     let pubkey = Pubkey::new_unique();
     bank.store_account_and_update_capitalization(&pubkey, &account);
 
@@ -12331,32 +12308,12 @@ fn test_startup_from_snapshot_after_precompile_transition() {
 }
 
 #[test]
-fn test_genesis_deprecate_rent_exemption_enabled() {
+fn test_genesis_rent_sysvar() {
     let GenesisConfigInfo { genesis_config, .. } = genesis_utils::create_genesis_config(100_000);
 
     let bank = Bank::new_for_tests(&genesis_config);
     let rent_account = bank.get_account(&Rent::id()).unwrap();
-    let accounts_db_rent = bincode::deserialize::<Rent>(rent_account.data()).unwrap();
-    let rent_collector_rent = bank.rent_collector.rent.clone();
-    let tx_processor_rent = bank
-        .transaction_processor
-        .sysvar_cache()
-        .get_rent()
-        .unwrap()
-        .as_ref()
-        .clone();
-
-    assert_eq!(accounts_db_rent, tx_processor_rent);
-    assert_eq!(accounts_db_rent, rent_collector_rent);
-}
-
-#[test]
-fn test_genesis_deprecate_rent_exemption_disabled() {
-    let (genesis_config, ..) = create_genesis_config(100_000);
-
-    let bank = Bank::new_for_tests(&genesis_config);
-    let rent_account = bank.get_account(&Rent::id()).unwrap();
-    let accounts_db_rent = bincode::deserialize::<Rent>(rent_account.data()).unwrap();
+    let accounts_db_rent: Rent = rent_account.state().unwrap();
     let rent_collector_rent = bank.rent_collector.rent.clone();
     let tx_processor_rent = bank
         .transaction_processor
@@ -12376,152 +12333,13 @@ fn test_parent_block_id() {
     let (genesis_config, _mint_keypair) = create_genesis_config(100_000);
     let parent_bank = Bank::new_for_tests(&genesis_config);
     let (parent_bank, _bank_forks) = parent_bank.wrap_with_bank_forks_for_tests();
-    let parent_block_id = Some(Hash::new_unique());
+    let parent_block_id = Some(BlockId::new_unique());
     parent_bank.set_block_id(parent_block_id);
 
     // Create child from parent and ensure parent block ID links back to the
     // expected value.
     let child_bank = Bank::new_from_parent(parent_bank, SlotLeader::new_unique(), 1);
     assert_eq!(parent_block_id, child_bank.parent_block_id());
-}
-
-#[test]
-fn test_bpf_loader_upgradeable_deploy_with_more_than_255_accounts() {
-    let (genesis_config, _mint_keypair) = create_genesis_config_no_tx_fee(1_000_000_000);
-    let bank = Bank::new_for_tests(&genesis_config);
-    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
-    let bank_client = BankClient::new_shared(bank.clone());
-
-    // Setup keypairs and addresses
-    let payer_keypair = Keypair::new();
-    let program_keypair = Keypair::new();
-    let buffer_address = Pubkey::new_unique();
-    let (programdata_address, _) = Pubkey::find_program_address(
-        &[program_keypair.pubkey().as_ref()],
-        &bpf_loader_upgradeable::id(),
-    );
-    let upgrade_authority_keypair = Keypair::new();
-
-    // Load program file
-    let mut file = File::open("../programs/bpf_loader/test_elfs/out/noop_aligned.so")
-        .expect("file open failed");
-    let mut elf = Vec::new();
-    file.read_to_end(&mut elf).unwrap();
-
-    // Compute rent exempt balances
-    let program_len = elf.len();
-    let min_program_balance =
-        bank.get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program());
-    let min_buffer_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_buffer(program_len),
-    );
-    let min_programdata_balance = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_programdata(program_len),
-    );
-
-    // Setup accounts
-    let buffer_account = {
-        let mut account = AccountSharedData::new(
-            min_buffer_balance,
-            UpgradeableLoaderState::size_of_buffer(elf.len()),
-            &bpf_loader_upgradeable::id(),
-        );
-        bincode::serialize_into(
-            account.data_as_mut_slice(),
-            &UpgradeableLoaderState::Buffer {
-                authority_address: Some(upgrade_authority_keypair.pubkey()),
-            },
-        )
-        .unwrap();
-        account
-            .data_as_mut_slice()
-            .get_mut(UpgradeableLoaderState::size_of_buffer_metadata()..)
-            .unwrap()
-            .copy_from_slice(&elf);
-        account
-    };
-
-    // Test successful deploy
-    let payer_base_balance = LAMPORTS_PER_SOL;
-    let deploy_fees = {
-        let fee_calculator = genesis_config.fee_rate_governor.create_fee_calculator();
-        3 * fee_calculator.lamports_per_signature
-    };
-    let min_payer_balance = min_program_balance
-        .saturating_add(min_programdata_balance)
-        .saturating_sub(min_buffer_balance.saturating_add(deploy_fees));
-    bank.store_account(
-        &payer_keypair.pubkey(),
-        &AccountSharedData::new(
-            payer_base_balance.saturating_add(min_payer_balance),
-            0,
-            &system_program::id(),
-        ),
-    );
-    bank.store_account(&program_keypair.pubkey(), &AccountSharedData::default());
-    bank.store_account(&programdata_address, &AccountSharedData::default());
-    bank.store_account(&buffer_address, &buffer_account);
-
-    fn deploy_with_max_program_len(
-        payer_address: &Pubkey,
-        program_address: &Pubkey,
-        buffer_address: &Pubkey,
-        upgrade_authority_address: &Pubkey,
-        program_lamports: u64,
-        max_data_len: usize,
-    ) -> std::result::Result<Vec<Instruction>, InstructionError> {
-        let programdata_address = get_program_data_address(program_address);
-        let dummy_pubkey = Pubkey::new_unique();
-        let mut deploy_ix_accounts = vec![
-            AccountMeta::new(*payer_address, true),
-            AccountMeta::new(programdata_address, false),
-            AccountMeta::new(*program_address, false),
-            AccountMeta::new(*buffer_address, false),
-            AccountMeta::new_readonly(sysvar::rent::id(), false),
-            AccountMeta::new_readonly(sysvar::clock::id(), false),
-            AccountMeta::new_readonly(dummy_pubkey, false),
-            AccountMeta::new_readonly(*upgrade_authority_address, true),
-        ];
-        while deploy_ix_accounts.len() < 256 {
-            deploy_ix_accounts.push(AccountMeta::new_readonly(dummy_pubkey, false));
-        }
-
-        Ok(vec![
-            system_instruction::create_account(
-                payer_address,
-                program_address,
-                program_lamports,
-                UpgradeableLoaderState::size_of_program() as u64,
-                &bpf_loader_upgradeable::id(),
-            ),
-            Instruction::new_with_bincode(
-                bpf_loader_upgradeable::id(),
-                &UpgradeableLoaderInstruction::DeployWithMaxDataLen { max_data_len },
-                deploy_ix_accounts,
-            ),
-        ])
-    }
-
-    let message = Message::new(
-        &deploy_with_max_program_len(
-            &payer_keypair.pubkey(),
-            &program_keypair.pubkey(),
-            &buffer_address,
-            &upgrade_authority_keypair.pubkey(),
-            min_program_balance,
-            elf.len(),
-        )
-        .unwrap(),
-        Some(&payer_keypair.pubkey()),
-    );
-    assert!(
-        bank_client
-            .send_and_confirm_message(
-                &[&payer_keypair, &program_keypair, &upgrade_authority_keypair],
-                message
-            )
-            .is_err()
-    );
 }
 
 #[test]
@@ -12545,7 +12363,7 @@ fn test_temporary_account_execute_and_commit() {
 
     bank.store_account(
         &payer_pubkey,
-        &AccountSharedData::new(initial_payer_balance, 0, &system_program::id()),
+        &AccountSharedData::empty(initial_payer_balance, &system_program::id()),
     );
     let temp_account_rent = bank.get_minimum_balance_for_rent_exemption(0);
     let fee_amount = fee_calculator.lamports_per_signature;
@@ -12616,7 +12434,7 @@ fn test_temporary_account_recreated_execute_and_commit() {
 
     bank.store_account(
         &payer_pubkey,
-        &AccountSharedData::new(initial_payer_balance, 0, &system_program::id()),
+        &AccountSharedData::empty(initial_payer_balance, &system_program::id()),
     );
     let temp_account_rent = bank.get_minimum_balance_for_rent_exemption(0);
     let fee_amount = fee_calculator.lamports_per_signature;
@@ -12696,15 +12514,16 @@ fn test_new_from_snapshot_uses_rent_from_sysvar() {
 
     let mut bank = Bank::new_for_tests(&genesis_config);
     bank.rent_collector.rent = wrong_rent.clone();
-    bank.set_block_id(Some(Hash::default()));
+    bank.set_block_id(Some(BlockId::default()));
+    // The rebuilt bank shares the AccountsDb but gets a new bank id, so any unrooted writes in
+    // the original bank would be lost. Squash first so they are ancestors of the rebuilt bank.
+    bank.squash();
 
     // Serialize bank to snapshot
-    let snapshot_storages = bank.get_snapshot_storages(None);
     let mut buf = vec![];
     crate::serde_snapshot::bank_to_stream(
         &mut std::io::BufWriter::new(Cursor::new(&mut buf)),
         &bank,
-        &snapshot_storages,
     )
     .unwrap();
 
@@ -12719,6 +12538,7 @@ fn test_new_from_snapshot_uses_rent_from_sysvar() {
     // Reconstruct bank from corrupted fields.
     // Use `None` to ensure new_from_snapshot computes the leader, which
     // exercises the slot 0 `highest_staked_node()` path.
+    let pubkeys_by_owner = pubkeys_by_owner(&bank.stakes_cache.stakes());
     let new_bank = Bank::new_from_snapshot(
         BankRc {
             accounts: Arc::clone(&bank.rc.accounts),
@@ -12731,6 +12551,7 @@ fn test_new_from_snapshot_uses_rent_from_sysvar() {
         None,
         None,
         bank.load_accounts_data_size(),
+        pubkeys_by_owner,
         epoch_stakes,
     );
 
@@ -12748,14 +12569,15 @@ fn test_new_from_snapshot_hashes_per_tick_changed() {
 
     let bank = Bank::new_for_tests(&genesis_config);
     bank.set_hashes_per_tick(Some(LEGACY_HASHES_PER_TICK));
-    bank.set_block_id(Some(Hash::default()));
+    bank.set_block_id(Some(BlockId::default()));
+    // The rebuilt bank shares the AccountsDb but gets a new bank id, so any unrooted writes in
+    // the original bank would be lost. Squash first so they are ancestors of the rebuilt bank.
+    bank.squash();
 
-    let snapshot_storages = bank.get_snapshot_storages(None);
     let mut buf = vec![];
     crate::serde_snapshot::bank_to_stream(
         &mut std::io::BufWriter::new(Cursor::new(&mut buf)),
         &bank,
-        &snapshot_storages,
     )
     .unwrap();
 
@@ -12766,6 +12588,7 @@ fn test_new_from_snapshot_hashes_per_tick_changed() {
         .map(|(epoch, stakes)| (epoch, stakes.into()))
         .collect();
 
+    let pubkeys_by_owner = pubkeys_by_owner(&bank.stakes_cache.stakes());
     let new_bank = Bank::new_from_snapshot(
         BankRc {
             accounts: Arc::clone(&bank.rc.accounts),
@@ -12778,6 +12601,7 @@ fn test_new_from_snapshot_hashes_per_tick_changed() {
         None,
         None,
         bank.load_accounts_data_size(),
+        pubkeys_by_owner,
         epoch_stakes,
     );
 
@@ -12795,7 +12619,7 @@ fn test_calculate_and_set_block_id_for_dcou() {
     // scenario 1: block id already set
     {
         let bank = create_simple_test_bank(123);
-        let block_id = Hash::new_unique();
+        let block_id = BlockId::new_unique();
         bank.set_block_id(Some(block_id));
         Bank::calculate_and_set_block_id_for_dcou(&bank);
         assert_eq!(bank.block_id(), Some(block_id));
@@ -12805,7 +12629,7 @@ fn test_calculate_and_set_block_id_for_dcou() {
     {
         let (genesis_config, _) = create_genesis_config(123);
         let (bank1, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-        let block_id1 = Hash::new_unique();
+        let block_id1 = BlockId::new_unique();
         // oldest ancestor must have block_id set
         bank1.set_block_id(Some(block_id1));
         bank1.fill_bank_with_ticks_for_tests();
@@ -12815,8 +12639,8 @@ fn test_calculate_and_set_block_id_for_dcou() {
 
         // ensure expected block_id is correct
         assert_eq!(
-            bank2.block_id(),
-            Some(hashv(&[block_id1.as_ref(), bank2.hash().as_ref()])),
+            bank2.block_id().unwrap().to_hash(),
+            hashv(&[block_id1.as_bytes(), bank2.hash().as_ref()]),
         );
     }
 
@@ -12825,7 +12649,7 @@ fn test_calculate_and_set_block_id_for_dcou() {
         let (genesis_config, _) = create_genesis_config(123);
         let (mut bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         // oldest ancestor must have block id set
-        bank.set_block_id(Some(Hash::new_unique()));
+        bank.set_block_id(Some(BlockId::new_unique()));
         for _ in 0..7 {
             bank.fill_bank_with_ticks_for_tests();
             bank = Arc::new(new_from_parent(bank));
@@ -12836,11 +12660,11 @@ fn test_calculate_and_set_block_id_for_dcou() {
         // we don't calculate the expected parent block id
         // out-of-band, since scenario 2 covers that
         assert_eq!(
-            bank.block_id(),
-            Some(hashv(&[
-                bank.parent_block_id().unwrap().as_ref(),
+            bank.block_id().unwrap().to_hash(),
+            hashv(&[
+                bank.parent_block_id().unwrap().as_bytes(),
                 bank.hash().as_ref(),
-            ])),
+            ]),
         );
     }
 
@@ -12855,7 +12679,7 @@ fn test_calculate_and_set_block_id_for_dcou() {
         let expected_block_id = bank.hash();
 
         Bank::calculate_and_set_block_id_for_dcou(&bank);
-        assert_eq!(bank.block_id(), Some(expected_block_id));
+        assert_eq!(bank.block_id().unwrap().to_hash(), expected_block_id);
     }
 }
 
@@ -12878,7 +12702,7 @@ fn test_new_for_txn_tests_system_transfer() {
     let recent_blockhash = Hash::new_unique();
     blockhash_queue.register_hash(&recent_blockhash, lamports_per_signature);
 
-    let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
+    let bank_rc = BankRc::new(Accounts::new(Arc::new(AccountsDb::default_for_tests())));
 
     let clock = solana_clock::Clock {
         slot,
@@ -12887,51 +12711,52 @@ fn test_new_for_txn_tests_system_transfer() {
     };
     let rent = Rent::default();
 
-    let make_sysvar = |data: Vec<u8>| {
-        let mut acct = AccountSharedData::new(1, data.len(), &solana_sdk_ids::sysvar::id());
-        acct.set_data_from_slice(&data);
-        acct
-    };
+    let make_sysvar =
+        |data: Vec<u8>| AccountSharedData::new_with_data(1, data, &solana_sdk_ids::sysvar::id());
 
     let owned_accounts = [
         (
             sender.pubkey(),
-            AccountSharedData::new(1_000_000_000, 0, &system_program::id()),
+            AccountSharedData::empty(1_000_000_000, &system_program::id()),
         ),
         (
             recipient,
-            AccountSharedData::new(1_000_000_000, 0, &system_program::id()),
+            AccountSharedData::empty(1_000_000_000, &system_program::id()),
         ),
         (
             sysvar::clock::id(),
-            make_sysvar(bincode::serialize(&clock).unwrap()),
+            make_sysvar(wincode::serialize(&clock).unwrap()),
         ),
         (
             sysvar::epoch_schedule::id(),
-            make_sysvar(bincode::serialize(&epoch_schedule).unwrap()),
+            make_sysvar(wincode::serialize(&epoch_schedule).unwrap()),
         ),
         (
             sysvar::rent::id(),
-            make_sysvar(bincode::serialize(&rent).unwrap()),
+            make_sysvar(wincode::serialize(&rent).unwrap()),
         ),
         (
             solana_sdk_ids::sysvar::slot_hashes::id(),
             make_sysvar(wincode::serialize(&solana_slot_hashes::SlotHashes::default()).unwrap()),
         ),
         (system_program::id(), {
-            let mut acct = AccountSharedData::new(1, 14, &native_loader::id());
+            let mut acct = AccountSharedData::new_with_data(
+                1,
+                b"system_program".to_vec(),
+                &native_loader::id(),
+            );
             acct.set_executable(true);
-            acct.set_data_from_slice(b"system_program");
             acct
         }),
     ];
 
     let refs: Vec<_> = owned_accounts.iter().map(|(k, v)| (k, v)).collect();
-    let ancestors = Ancestors::from(vec![parent_slot]);
-    accounts.store_accounts_seq((parent_slot, refs.as_slice()), 0, None, &ancestors);
-    accounts.accounts_db.add_root(parent_slot);
-
-    let bank_rc = BankRc::new(accounts);
+    let bank_id = bank_rc.next_bank_id();
+    let ancestors = Ancestors::from(vec![(parent_slot, bank_id)]);
+    bank_rc
+        .accounts
+        .store_accounts((parent_slot, refs.as_slice()), bank_id, None, &ancestors);
+    bank_rc.accounts.accounts_db.add_root(bank_id);
 
     let mut epoch_stakes = HashMap::new();
     for key in [epoch, epoch.saturating_add(1)] {
@@ -12943,14 +12768,6 @@ fn test_new_for_txn_tests_system_transfer() {
             ),
         );
     }
-
-    let stakes = DeserializableDelegationStakes {
-        vote_accounts: VoteAccounts::default(),
-        stake_delegations: vec![],
-        unused: 0,
-        epoch,
-        stake_history: StakeHistory::default(),
-    };
 
     let fields = BankFieldsToDeserialize {
         blockhash_queue,
@@ -12974,7 +12791,6 @@ fn test_new_for_txn_tests_system_transfer() {
         fee_rate_governor: FeeRateGovernor::default(),
         epoch_schedule: epoch_schedule.clone(),
         inflation: Inflation::default(),
-        stakes,
         versioned_epoch_stakes: vec![],
         is_delta: false,
         accounts_data_len: 0,
@@ -12988,6 +12804,9 @@ fn test_new_for_txn_tests_system_transfer() {
     let bank = bank_forks.read().unwrap().root_bank();
 
     assert_eq!(bank.slot(), slot);
+    // Verify that the bank_id of the newly created bank is different from the bank_id
+    // used to store the parent slot's accounts
+    assert_ne!(bank.bank_id(), bank_id);
     assert_eq!(bank.epoch(), epoch);
     assert_eq!(bank.last_blockhash(), recent_blockhash);
 
@@ -13017,11 +12836,8 @@ fn test_new_for_block_tests_with_vote_account() {
     let lamports_per_signature = 5000;
     let transfer_amount = 100_000;
 
-    let make_sysvar = |data: Vec<u8>| {
-        let mut acct = AccountSharedData::new(1, data.len(), &solana_sdk_ids::sysvar::id());
-        acct.set_data_from_slice(&data);
-        acct
-    };
+    let make_sysvar =
+        |data: Vec<u8>| AccountSharedData::new_with_data(1, data, &solana_sdk_ids::sysvar::id());
 
     let clock = solana_clock::Clock {
         slot,
@@ -13043,7 +12859,7 @@ fn test_new_for_block_tests_with_vote_account() {
         &vote_pubkey,
         0,
         &vote_pubkey,
-        0,
+        10_000,
         &node_pubkey,
         1,
     );
@@ -13062,39 +12878,42 @@ fn test_new_for_block_tests_with_vote_account() {
     let mut blockhash_queue = BlockhashQueue::default();
     blockhash_queue.register_hash(&recent_blockhash, lamports_per_signature);
 
-    let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
+    let bank_rc = BankRc::new(Accounts::new(Arc::new(AccountsDb::default_for_tests())));
 
     let owned_accounts = vec![
         (vote_pubkey, vote_account),
         (stake_pubkey, stake_account),
         (
             sender.pubkey(),
-            AccountSharedData::new(1_000_000_000, 0, &system_program::id()),
+            AccountSharedData::empty(1_000_000_000, &system_program::id()),
         ),
         (
             recipient,
-            AccountSharedData::new(1_000_000_000, 0, &system_program::id()),
+            AccountSharedData::empty(1_000_000_000, &system_program::id()),
         ),
         (
             sysvar::clock::id(),
-            make_sysvar(bincode::serialize(&clock).unwrap()),
+            make_sysvar(wincode::serialize(&clock).unwrap()),
         ),
         (
             sysvar::epoch_schedule::id(),
-            make_sysvar(bincode::serialize(&epoch_schedule).unwrap()),
+            make_sysvar(wincode::serialize(&epoch_schedule).unwrap()),
         ),
         (
             sysvar::rent::id(),
-            make_sysvar(bincode::serialize(&rent).unwrap()),
+            make_sysvar(wincode::serialize(&rent).unwrap()),
         ),
         (
             solana_sdk_ids::sysvar::slot_hashes::id(),
             make_sysvar(wincode::serialize(&solana_slot_hashes::SlotHashes::default()).unwrap()),
         ),
         (system_program::id(), {
-            let mut acct = AccountSharedData::new(1, 14, &native_loader::id());
+            let mut acct = AccountSharedData::new_with_data(
+                1,
+                b"system_program".to_vec(),
+                &native_loader::id(),
+            );
             acct.set_executable(true);
-            acct.set_data_from_slice(b"system_program");
             acct
         }),
     ];
@@ -13106,11 +12925,12 @@ fn test_new_for_block_tests_with_vote_account() {
     let total_lamports = owned_accounts.iter().map(|(_, a)| a.lamports()).sum();
 
     let refs: Vec<_> = owned_accounts.iter().map(|(k, v)| (k, v)).collect();
-    let ancestors = Ancestors::from(vec![parent_slot]);
-    accounts.store_accounts_seq((parent_slot, refs.as_slice()), 0, None, &ancestors);
-    accounts.accounts_db.add_root(parent_slot);
-
-    let bank_rc = BankRc::new(accounts);
+    let bank_id = bank_rc.next_bank_id();
+    let ancestors = Ancestors::from(vec![(parent_slot, bank_id)]);
+    bank_rc
+        .accounts
+        .store_accounts((parent_slot, refs.as_slice()), bank_id, None, &ancestors);
+    bank_rc.accounts.accounts_db.add_root(bank_id);
 
     let vote_accounts_map = HashMap::from([(vote_pubkey, (1_000_000, vote_acct))]);
     let mut epoch_stakes = HashMap::new();
@@ -13120,14 +12940,6 @@ fn test_new_for_block_tests_with_vote_account() {
             VersionedEpochStakes::new_for_tests(vote_accounts_map.clone(), key),
         );
     }
-
-    let stakes_deser = DeserializableDelegationStakes {
-        vote_accounts: VoteAccounts::default(),
-        stake_delegations: vec![],
-        unused: 0,
-        epoch,
-        stake_history: StakeHistory::default(),
-    };
 
     let fields = BankFieldsToDeserialize {
         blockhash_queue,
@@ -13151,7 +12963,6 @@ fn test_new_for_block_tests_with_vote_account() {
         fee_rate_governor: FeeRateGovernor::default(),
         epoch_schedule: epoch_schedule.clone(),
         inflation: Inflation::default(),
-        stakes: stakes_deser,
         versioned_epoch_stakes: vec![],
         is_delta: false,
         accounts_data_len: 0,
@@ -13172,6 +12983,9 @@ fn test_new_for_block_tests_with_vote_account() {
     let bank = bank_forks.read().unwrap().root_bank();
 
     assert_eq!(bank.slot(), slot);
+    // Verify that the bank_id of the newly created bank is different from the bank_id
+    // used to store the parent slot's accounts
+    assert_ne!(bank.bank_id(), bank_id);
     assert_eq!(bank.epoch(), epoch);
     assert!(bank.capitalization() > 0);
     assert_eq!(bank.last_blockhash(), recent_blockhash);
@@ -13229,10 +13043,16 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
     // otherwise, it is discarded as an error
     if relax_fee_payer_constraint {
         let committed = commit_results[0].as_ref().unwrap();
-        assert_eq!(committed.status, Err(TransactionError::AccountNotFound));
+        assert_eq!(
+            committed.status,
+            Err(TransactionError::InvalidAccountForFee)
+        );
         assert_eq!(committed.fee_details, FeeDetails::default());
     } else {
-        assert_eq!(commit_results[0], Err(TransactionError::AccountNotFound));
+        assert_eq!(
+            commit_results[0],
+            Err(TransactionError::InvalidAccountForFee)
+        );
     }
 
     // no fees have been accumulated

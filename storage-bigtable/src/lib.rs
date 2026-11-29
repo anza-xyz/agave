@@ -1,17 +1,17 @@
 #![cfg(feature = "agave-unstable-api")]
 #![allow(clippy::arithmetic_side_effects)]
 
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::bigtable::RowKey,
     agave_reserved_account_keys::ReservedAccountKeys,
     log::*,
-    serde::{Deserialize, Serialize},
     solana_clock::{Slot, UnixTimestamp},
     solana_entry::block_component::VersionedBlockMarker,
     solana_message::v0::LoadedAddresses,
     solana_metrics::datapoint_info,
     solana_pubkey::Pubkey,
-    solana_serde::default_on_eof,
     solana_signature::Signature,
     solana_storage_proto::convert::{entries, generated, tx_by_addr},
     solana_time_utils::AtomicInterval,
@@ -37,14 +37,11 @@ use {
     },
     thiserror::Error,
     tokio::task::JoinError,
+    wincode::{SchemaRead, SchemaWrite, adapter::DefaultOnEmptyRead},
 };
 
 #[macro_use]
 extern crate solana_metrics;
-
-#[cfg_attr(feature = "frozen-abi", macro_use)]
-#[cfg(feature = "frozen-abi")]
-extern crate solana_frozen_abi_macro;
 
 mod access_token;
 mod bigtable;
@@ -151,20 +148,21 @@ fn key_to_slot(key: &str) -> Option<Slot> {
 // A serialized `StoredConfirmedBlock` is stored in the `block` table
 //
 // StoredConfirmedBlock holds the same contents as ConfirmedBlock, but is slightly compressed and avoids
-// some serde JSON directives that cause issues with bincode
+// some serde JSON directives that are incompatible with the stored binary format
 //
 // Note: in order to continue to support old bincode-serialized bigtable entries, if new fields are
 // added to ConfirmedBlock, they must either be excluded or set to `default_on_eof` here
 //
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi, StableAbiSample, PartialEq),
     frozen_abi(
-        abi_digest = "AqgEWHGTni7ZV6JGTPkvewggW5YQutUEWv3bMUbN7o3f",
+        abi_digest = "8mtdxbe7kZ8oZi2HP3QFS2nXaT9maB4q2Msdx4AfiDRc",
+        abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
 )]
-#[derive(Serialize, Deserialize)]
+#[derive(SchemaRead, SchemaWrite)]
 struct StoredConfirmedBlock {
     previous_blockhash: String,
     blockhash: String,
@@ -172,7 +170,7 @@ struct StoredConfirmedBlock {
     transactions: Vec<StoredConfirmedBlockTransaction>,
     rewards: StoredConfirmedBlockRewards,
     block_time: Option<UnixTimestamp>,
-    #[serde(deserialize_with = "default_on_eof")]
+    #[wincode(with = "DefaultOnEmptyRead<Option<u64>>")]
     block_height: Option<u64>,
 }
 
@@ -227,23 +225,21 @@ impl From<StoredConfirmedBlock> for ConfirmedBlock {
     }
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample, PartialEq))]
-#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample, PartialEq))]
+#[derive(SchemaRead, SchemaWrite)]
 struct StoredConfirmedBlockTransaction {
     #[cfg_attr(
-        feature = "frozen-abi",
-        stable_abi_sample(with = "sample_bincode_compatible_transaction(rng)")
+        feature = "stable-abi",
+        stable_abi_sample(with = "sample_legacy_or_v0_transaction(rng)")
     )]
     transaction: VersionedTransaction,
     meta: Option<StoredConfirmedBlockTransactionStatusMeta>,
 }
 
-// `VersionedTransaction`'s V1 layout is wincode-only and has no bincode equivalent, so sampling it
-// would make the ABI digest unstable against the future wincode migration. Restrict the sample to
-// the legacy/v0 versions — the only formats present in historical bincode-serialized bigtable
-// blocks — which encode identically under bincode and wincode.
-#[cfg(feature = "frozen-abi")]
-fn sample_bincode_compatible_transaction(
+// Historical bigtable blocks hold only legacy and v0 transactions, so the digest of
+// `StoredConfirmedBlock` samples only those versions.
+#[cfg(feature = "stable-abi")]
+fn sample_legacy_or_v0_transaction(
     rng: &mut (impl solana_frozen_abi::rand::RngCore + ?Sized),
 ) -> VersionedTransaction {
     use solana_frozen_abi::stable_abi::StableAbi;
@@ -291,8 +287,8 @@ impl From<StoredConfirmedBlockTransaction> for TransactionWithStatusMeta {
     }
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample, PartialEq))]
-#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample, PartialEq))]
+#[derive(SchemaRead, SchemaWrite)]
 struct StoredConfirmedBlockTransactionStatusMeta {
     err: Option<TransactionError>,
     fee: u64,
@@ -326,6 +322,7 @@ impl From<StoredConfirmedBlockTransactionStatusMeta> for TransactionStatusMeta {
             return_data: None,
             compute_units_consumed: None,
             cost_units: None,
+            loaded_accounts_data_size: None,
         }
     }
 }
@@ -350,8 +347,8 @@ impl From<TransactionStatusMeta> for StoredConfirmedBlockTransactionStatusMeta {
 
 type StoredConfirmedBlockRewards = Vec<StoredConfirmedBlockReward>;
 
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample, PartialEq))]
-#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample, PartialEq))]
+#[derive(SchemaRead, SchemaWrite)]
 struct StoredConfirmedBlockReward {
     pubkey: String,
     lamports: i64,
@@ -382,14 +379,15 @@ impl From<Reward> for StoredConfirmedBlockReward {
 
 // A serialized `TransactionInfo` is stored in the `tx` table
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "3RJqJCwpbxdqKp5PLDeoE3xkawxtJYBuZmVPEHYFB8bc",
+        abi_digest = "52D8hfqoXUUKceK5LX9U8d2jeFgCPf71rbY64myujjY3",
+        abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
 )]
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(SchemaRead, SchemaWrite, PartialEq, Eq, Debug)]
 struct TransactionInfo {
     slot: Slot, // The slot that contains the block with this transaction in it
     index: u32, // Where the transaction is located in the block
@@ -433,14 +431,15 @@ impl From<TransactionInfo> for TransactionStatus {
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "3j7JBoVWnTHm2vMpZtJUCV2vjbaNdbAHtCrb42UUV3VX",
+        abi_digest = "Arv3gGibvif2UEycMdRBdj4Jid2NaLmg5ZwXYLfBAsRS",
+        abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
 )]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 struct LegacyTransactionByAddrInfo {
     pub signature: Signature,          // The transaction signature
     pub err: Option<TransactionError>, // None if the transaction executed successfully
@@ -697,7 +696,7 @@ impl LedgerStorage {
 
         let row_keys = slots.into_iter().map(slot_to_blocks_key);
         let data = bigtable
-            .get_protobuf_or_bincode_cells(BLOCKS_TABLE_NAME, row_keys)
+            .get_protobuf_or_wincode_cells(BLOCKS_TABLE_NAME, row_keys)
             .await?
             .filter_map(
                 |(row_key, block_cell_data): (
@@ -705,7 +704,7 @@ impl LedgerStorage {
                     bigtable::CellData<StoredConfirmedBlock, generated::ConfirmedBlock>,
                 )| {
                     let block = match block_cell_data {
-                        bigtable::CellData::Bincode(block) => block.into(),
+                        bigtable::CellData::Wincode(block) => block.into(),
                         bigtable::CellData::Protobuf(block) => block.try_into().ok()?,
                     };
                     Some((key_to_slot(&row_key).unwrap(), block))
@@ -721,7 +720,7 @@ impl LedgerStorage {
         let mut bigtable = self.connection.client();
 
         let block_cell_data = bigtable
-            .get_protobuf_or_bincode_cell::<StoredConfirmedBlock, generated::ConfirmedBlock>(
+            .get_protobuf_or_wincode_cell::<StoredConfirmedBlock, generated::ConfirmedBlock>(
                 BLOCKS_TABLE_NAME,
                 slot_to_blocks_key(slot),
             )
@@ -731,7 +730,7 @@ impl LedgerStorage {
                 _ => err.into(),
             })?;
         Ok(match block_cell_data {
-            bigtable::CellData::Bincode(block) => block.into(),
+            bigtable::CellData::Wincode(block) => block.into(),
             bigtable::CellData::Protobuf(block) => block.try_into().map_err(|_err| {
                 bigtable::Error::ObjectCorrupt(format!("blocks/{}", slot_to_blocks_key(slot)))
             })?,
@@ -776,7 +775,7 @@ impl LedgerStorage {
         self.stats.increment_num_block_markers_table_reads();
         let mut bigtable = self.connection.client();
         let block_markers = bigtable
-            .get_bincode_cell::<Vec<Vec<u8>>>(
+            .get_wincode_cell::<Vec<Vec<u8>>>(
                 BLOCK_MARKERS_TABLE_NAME,
                 slot_to_block_markers_key(slot),
             )
@@ -794,7 +793,7 @@ impl LedgerStorage {
         let mut bigtable = self.connection.client();
 
         let transaction_info = bigtable
-            .get_bincode_cell::<TransactionInfo>(TX_TABLE_NAME, signature.to_string())
+            .get_wincode_cell::<TransactionInfo>(TX_TABLE_NAME, signature.to_string())
             .await
             .map_err(|err| match err {
                 bigtable::Error::RowNotFound => Error::SignatureNotFound(*signature),
@@ -815,7 +814,7 @@ impl LedgerStorage {
         // Fetch transactions info
         let keys = signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let cells = bigtable
-            .get_bincode_cells::<TransactionInfo>(TX_TABLE_NAME, &keys)
+            .get_wincode_cells::<TransactionInfo>(TX_TABLE_NAME, &keys)
             .await?;
 
         // Collect by slot
@@ -874,7 +873,7 @@ impl LedgerStorage {
 
         // Figure out which block the transaction is located in
         let TransactionInfo { slot, index, .. } = bigtable
-            .get_bincode_cell(TX_TABLE_NAME, signature.to_string())
+            .get_wincode_cell(TX_TABLE_NAME, signature.to_string())
             .await
             .map_err(|err| match err {
                 bigtable::Error::RowNotFound => Error::SignatureNotFound(*signature),
@@ -923,6 +922,31 @@ impl LedgerStorage {
             u32, /*slot index*/
         )>,
     > {
+        self.get_confirmed_signatures_for_address_with_highest_slot(
+            address,
+            before_signature,
+            until_signature,
+            Slot::MAX,
+            limit,
+        )
+        .await
+    }
+
+    /// Get confirmed signatures no newer than `highest_slot` for the provided address, in
+    /// descending ledger order.
+    pub async fn get_confirmed_signatures_for_address_with_highest_slot(
+        &self,
+        address: &Pubkey,
+        before_signature: Option<&Signature>,
+        until_signature: Option<&Signature>,
+        highest_slot: Slot,
+        limit: usize,
+    ) -> Result<
+        Vec<(
+            ConfirmedTransactionStatusWithSignature,
+            u32, /*slot index*/
+        )>,
+    > {
         trace!("LedgerStorage::get_confirmed_signatures_for_address request received: {address:?}");
         let mut bigtable = self.connection.client();
 
@@ -933,7 +957,7 @@ impl LedgerStorage {
             Some(before_signature) => {
                 self.stats.increment_num_tx_table_reads();
                 let TransactionInfo { slot, index, .. } = bigtable
-                    .get_bincode_cell(TX_TABLE_NAME, before_signature.to_string())
+                    .get_wincode_cell(TX_TABLE_NAME, before_signature.to_string())
                     .await
                     .map_err(|err| match err {
                         bigtable::Error::RowNotFound => Error::SignatureNotFound(*before_signature),
@@ -943,6 +967,11 @@ impl LedgerStorage {
                 (slot, index)
             }
         };
+        let (first_slot, before_transaction_index) = if first_slot > highest_slot {
+            (highest_slot, u32::MAX)
+        } else {
+            (first_slot, before_transaction_index)
+        };
 
         // Figure out where to end listing from based on `until_signature`
         let (last_slot, until_transaction_index) = match until_signature {
@@ -950,7 +979,7 @@ impl LedgerStorage {
             Some(until_signature) => {
                 self.stats.increment_num_tx_table_reads();
                 let TransactionInfo { slot, index, .. } = bigtable
-                    .get_bincode_cell(TX_TABLE_NAME, until_signature.to_string())
+                    .get_wincode_cell(TX_TABLE_NAME, until_signature.to_string())
                     .await
                     .map_err(|err| match err {
                         bigtable::Error::RowNotFound => Error::SignatureNotFound(*until_signature),
@@ -961,18 +990,22 @@ impl LedgerStorage {
             }
         };
 
+        if first_slot < last_slot {
+            return Ok(vec![]);
+        }
+
         let mut infos = vec![];
 
         self.stats.increment_num_tx_by_addr_table_reads();
         let starting_slot_tx_len = bigtable
-            .get_protobuf_or_bincode_cell::<Vec<LegacyTransactionByAddrInfo>, tx_by_addr::TransactionByAddr>(
+            .get_protobuf_or_wincode_cell::<Vec<LegacyTransactionByAddrInfo>, tx_by_addr::TransactionByAddr>(
                 TX_BY_ADDR_TABLE_NAME,
                 format!("{}{}", address_prefix, slot_to_tx_by_addr_key(first_slot)),
             )
             .await
             .map(|cell_data| {
                 match cell_data {
-                    bigtable::CellData::Bincode(tx_by_addr) => tx_by_addr.len(),
+                    bigtable::CellData::Wincode(tx_by_addr) => tx_by_addr.len(),
                     bigtable::CellData::Protobuf(tx_by_addr) => tx_by_addr.tx_by_addrs.len(),
                 }
             })
@@ -1006,13 +1039,13 @@ impl LedgerStorage {
             })?;
 
             let deserialized_cell_data =
-                bigtable::deserialize_protobuf_or_bincode_cell_data::<
+                bigtable::deserialize_protobuf_or_wincode_cell_data::<
                     Vec<LegacyTransactionByAddrInfo>,
                     tx_by_addr::TransactionByAddr,
                 >(&data, TX_BY_ADDR_TABLE_NAME, row_key.clone())?;
 
             let mut cell_data: Vec<TransactionByAddrInfo> = match deserialized_cell_data {
-                bigtable::CellData::Bincode(tx_by_addr) => {
+                bigtable::CellData::Wincode(tx_by_addr) => {
                     tx_by_addr.into_iter().map(|legacy| legacy.into()).collect()
                 }
                 bigtable::CellData::Protobuf(tx_by_addr) => {
@@ -1163,7 +1196,7 @@ impl LedgerStorage {
             let bigtable = self.connection.clone();
             tasks.push(tokio::spawn(async move {
                 bigtable
-                    .put_bincode_cells_with_retry::<TransactionInfo>(TX_TABLE_NAME, &tx_cells)
+                    .put_wincode_cells_with_retry::<TransactionInfo>(TX_TABLE_NAME, &tx_cells)
                     .await
             }));
         }
@@ -1195,7 +1228,7 @@ impl LedgerStorage {
         if num_block_markers > 0 {
             let conn = self.connection.clone();
             tasks.push(tokio::spawn(async move {
-                conn.put_bincode_cells_with_retry::<Vec<Vec<u8>>>(
+                conn.put_wincode_cells_with_retry::<Vec<Vec<u8>>>(
                     BLOCK_MARKERS_TABLE_NAME,
                     &[block_markers_cell],
                 )
@@ -1313,7 +1346,7 @@ impl LedgerStorage {
             let signatures = expected_tx_infos.keys().cloned().collect::<Vec<_>>();
             let fetched_tx_infos: HashMap<String, std::result::Result<UploadedTransaction, _>> =
                 self.connection
-                    .get_bincode_cells_with_retry::<TransactionInfo>(TX_TABLE_NAME, &signatures)
+                    .get_wincode_cells_with_retry::<TransactionInfo>(TX_TABLE_NAME, &signatures)
                     .await?
                     .into_iter()
                     .map(|(signature, tx_info_res)| (signature, tx_info_res.map(Into::into)))
@@ -1416,6 +1449,7 @@ impl LedgerStorage {
 mod test {
     use {
         super::*,
+        agave_votor_messages::consensus_message::BlockId,
         solana_entry::block_component::{BlockFooterV1, BlockHeaderV1},
         solana_hash::Hash,
     };
@@ -1426,7 +1460,7 @@ mod test {
         let block_markers = vec![
             VersionedBlockMarker::from_block_header(BlockHeaderV1 {
                 parent_slot: slot - 1,
-                parent_block_id: Hash::new_unique(),
+                parent_block_id: BlockId::from(Hash::new_unique()),
             }),
             VersionedBlockMarker::from_block_footer(BlockFooterV1 {
                 bank_hash: Hash::new_unique(),

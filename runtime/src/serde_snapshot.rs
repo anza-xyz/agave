@@ -1,5 +1,7 @@
-#[cfg(feature = "frozen-abi")]
+#[cfg(feature = "stable-abi")]
 use solana_frozen_abi::stable_abi;
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::{
     ffi::{CStr, CString},
@@ -10,28 +12,17 @@ use {
         bank::{Bank, BankFieldsToDeserialize, BankFieldsToSerialize, BankHashStats, BankRc},
         epoch_stakes::{DeserializableVersionedEpochStakes, VersionedEpochStakes},
         runtime_config::RuntimeConfig,
-        snapshot_utils::StorageAndNextAccountsFileId,
-        stake_account::StakeAccount,
-        stakes::{
-            DeserializableDelegationStakes, Stakes, serialize_stake_accounts_to_delegation_format,
-        },
     },
     agave_fs::FileInfo,
     agave_snapshots::error::SnapshotError,
-    bincode::{self, Error, config::Options},
+    agave_votor_messages::consensus_message::BlockId,
     log::*,
-    serde::{Deserialize, Serialize},
-    smallvec::{SmallVec, smallvec},
+    smallvec::SmallVec,
     solana_accounts_db::{
-        ObsoleteAccounts,
-        account_storage_entry::AccountStorageEntry,
         accounts::Accounts,
-        accounts_db::{
-            AccountsDb, AccountsDbConfig, AccountsFileId, AtomicAccountsFileId, IndexGenerationInfo,
-        },
+        accounts_db::{AccountsDb, AccountsFileId, AtomicAccountsFileId, IndexGenerationInfo},
         accounts_file::AccountsFile,
         accounts_hash::AccountsLtHash,
-        accounts_update_notifier_interface::AccountsUpdateNotifier,
         blockhash_queue::BlockhashQueue,
     },
     solana_clock::{Epoch, Slot, UnixTimestamp},
@@ -44,112 +35,76 @@ use {
     solana_lattice_hash::lt_hash::LtHash,
     solana_leader_schedule::SlotLeader,
     solana_pubkey::Pubkey,
-    solana_serde::default_on_eof,
-    solana_stake_interface::state::Delegation,
     std::{
-        borrow::Borrow,
         collections::{HashMap, HashSet},
         io::{self, BufReader, Read, Write},
-        path::PathBuf,
         result::Result,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::{Arc, atomic::Ordering},
         thread,
         time::Instant,
     },
-    types::{SerdeAccountsLtHash, UnusedRentCollector},
+    types::{SerdeAccountsLtHash, UnusedRentCollector, UnusedStakes},
     wincode::{
         ReadResult, SchemaRead, SchemaReadOwned, SchemaWrite, WriteResult,
-        containers::FromIntoIterator,
+        adapter::{DefaultOnEmptyRead, DiscardSeq},
+        config::Config,
         io::{Reader, std_write::WriteAdapter},
         len::BincodeLen,
     },
 };
 
 mod obsolete_accounts;
+mod startup_hints;
 mod status_cache;
 mod storage;
 mod storages_list;
 mod tests;
 mod types;
 
+pub use startup_hints::StartupHints;
+#[cfg(feature = "dev-context-only-utils")]
+pub use status_cache::serialize_status_cache_into;
 pub(crate) use {
-    obsolete_accounts::{SerdeObsoleteAccounts, SerdeObsoleteAccountsMap},
+    obsolete_accounts::{
+        LegacyObsoleteAccountsMap, SerdeObsoleteAccounts, SerdeObsoleteAccountsMap,
+    },
     status_cache::{deserialize_status_cache, serialize_status_cache},
     storage::{SerializableAccountStorageEntry, SerializedAccountsFileId},
-    storages_list::{StorageListItem, StoragesList},
+    storages_list::{LegacyStoragesList, StorageListItem, StoragesList},
 };
 
-const MAX_STREAM_SIZE: usize = 32 * 1024 * 1024 * 1024;
-type MaxStreamSizeConfig = wincode::config::Configuration<true, MAX_STREAM_SIZE>;
+type SnapshotConfig<const PREALLOCATION_SIZE_LIMIT: usize> =
+    wincode::config::Configuration<true, PREALLOCATION_SIZE_LIMIT>;
 
-/// wincode read helpers mirroring serde's `default_on_eof` for the snapshot read-path structs.
-mod wincode_compat {
-    use {
-        std::{marker::PhantomData, mem::MaybeUninit},
-        wincode::{
-            ReadError, ReadResult, SchemaRead, SchemaWrite, WriteResult,
-            config::Config,
-            io::{ReadError as IoReadError, Reader, Writer},
-        },
-    };
+// Each limit caps the in-memory size of a single collection. Current sizes come from a mainnet
+// snapshot at slot 452539277.
+/// Stake delegations from older writers are the largest, at 133 MB for 1.39M stake accounts
+/// (96 B each) in the manifest's stakes field, so the limit allows 11M stake accounts. Current
+/// writers leave that field empty.
+pub(crate) const BANK_SNAPSHOT_CONFIG: SnapshotConfig<{ 1 << 30 }> = SnapshotConfig::new();
+/// One blockhash's statuses in one slot are the largest, at 66 KB for 1178 statuses (56 B each),
+/// so the limit allows 19M statuses per slot under a single blockhash.
+pub(crate) const STATUS_CACHE_CONFIG: SnapshotConfig<{ 1 << 30 }> = SnapshotConfig::new();
+/// The list of storages is the largest, at 20.6 MB for 430k storages (48 B each), so the limit
+/// allows 5.6M storages. Each storage's list of obsolete accounts (24 B each) has its own limit
+/// of 11M accounts.
+pub(crate) const OBSOLETE_ACCOUNTS_CONFIG: SnapshotConfig<{ 256 << 20 }> = SnapshotConfig::new();
+/// The list takes 6.9 MB for 430k storages (16 B each), so the limit allows 4.2M storages.
+pub(crate) const STORAGES_LIST_CONFIG: SnapshotConfig<{ 64 << 20 }> = SnapshotConfig::new();
+/// The list takes 16 B for its single hint, so the limit allows 8k hints.
+pub(crate) const STARTUP_HINTS_CONFIG: SnapshotConfig<{ 128 << 10 }> = SnapshotConfig::new();
 
-    /// Deserializes using `T` normally, but returns `T::Dst::default()` if the reader is
-    /// exhausted (EOF), for backward compatibility when new fields are appended to a struct.
-    /// Equivalent to `#[serde(deserialize_with = "default_on_eof")]`.
-    pub(super) struct DefaultOnEmptyRead<T>(PhantomData<T>);
-
-    // Note: TYPE_META is left dynamic, since during reading both 0-size or non-0-size reads are
-    // allowed, so trusted readers can't rely on encoding to be static sized.
-    unsafe impl<'de, C: Config, T> SchemaRead<'de, C> for DefaultOnEmptyRead<T>
-    where
-        T: SchemaRead<'de, C>,
-        T::Dst: Default,
-    {
-        type Dst = T::Dst;
-
-        fn read(reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
-            match <T as SchemaRead<'de, C>>::read(reader, dst) {
-                Ok(()) => Ok(()),
-                Err(ReadError::Io(IoReadError::ReadSizeLimit(_))) => {
-                    dst.write(Self::Dst::default());
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        }
-    }
-
-    unsafe impl<C: Config, T> SchemaWrite<C> for DefaultOnEmptyRead<T>
-    where
-        T: SchemaWrite<C>,
-    {
-        type Src = T::Src;
-
-        const TYPE_META: wincode::TypeMeta = T::TYPE_META;
-
-        fn size_of(src: &Self::Src) -> WriteResult<usize> {
-            <T as SchemaWrite<C>>::size_of(src)
-        }
-
-        fn write(writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
-            <T as SchemaWrite<C>>::write(writer, src)
-        }
-    }
-}
-
-/// A slot paired with its account storage entries, used as the `slot -> [entry]` map item on both
-/// the read path ([`AccountsDbFields`]) and the write ABI type [`SerializableAccountsDbForAbi`].
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+/// A slot paired with its account storage entries; only kept to name the wire shape of the
+/// no-longer-used storage entries map in [`AccountsDbFields`] and [`SerializableAccountsDb`].
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Debug, SchemaRead, SchemaWrite)]
 pub(crate) struct SlotAccountStorageEntries {
     slot: Slot,
-    /// In a real snapshot this always holds exactly one entry; it is sampled as an arbitrary
-    /// (`0..=5`-length) collection only to keep the abi digest compatible with the current one.
+    /// In a real snapshot this always holds exactly one entry; sampling is spelled out because
+    /// `SmallVec` has no `StableAbi` impl (the length range no longer matters, as the map holding
+    /// these entries is itself sampled empty).
     #[cfg_attr(
-        feature = "frozen-abi",
+        feature = "stable-abi",
         stable_abi_sample(with = "solana_frozen_abi::stable_abi::sample_collection_sized(rng, \
                                   solana_frozen_abi::stable_abi::context::SequenceLenRange::new(0.\
                                   .=5))")
@@ -158,29 +113,31 @@ pub(crate) struct SlotAccountStorageEntries {
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, Serialize, SchemaWrite, StableAbi, StableAbiSample)
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
 )]
-#[derive(Debug, Deserialize, SchemaRead)]
+#[derive(Debug, SchemaRead)]
 pub(crate) struct AccountsDbFields(
+    /// unused storage entries map, skipped without allocating a backing `Vec`, as old snapshots
+    /// still carry a populated one; sampled empty, so the abi digests pin its wire shape only
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
+    #[wincode(with = "DiscardSeq<SlotAccountStorageEntries, BincodeLen>")]
     Vec<SlotAccountStorageEntries>,
     u64, // unused, formerly write_version
     Slot,
     BankHashInfo,
     /// all slots that were roots within the last epoch
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<Vec<Slot>>")]
+    #[wincode(with = "DefaultOnEmptyRead<Vec<Slot>>")]
     Vec<Slot>,
     /// slots that were roots within the last epoch for which we care about the hash value
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<Vec<(Slot, Hash)>>")]
+    #[wincode(with = "DefaultOnEmptyRead<Vec<(Slot, Hash)>>")]
     Vec<(Slot, Hash)>,
 );
 
 #[repr(C)]
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[cfg_attr(feature = "dev-context-only-utils", derive(Default, PartialEq))]
-#[derive(Serialize, Deserialize, Clone, Debug, SchemaRead, SchemaWrite)]
+#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
 pub struct UnusedIncrementalSnapshotPersistence {
     pub full_slot: u64,
     pub full_hash: [u8; 32],
@@ -191,23 +148,23 @@ pub struct UnusedIncrementalSnapshotPersistence {
 
 #[repr(C)]
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, StableAbi, StableAbiSample),
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
     frozen_abi(
         abi_digest = "EcPdH21GSyYYTiSZbAN157YfrT3G8rKvDiNh7q1fw8Bc",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
 )]
-#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq, SchemaRead, SchemaWrite)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 struct BankHashInfo {
     unused_accounts_delta_hash: [u8; 32],
     unused_accounts_hash: [u8; 32],
     stats: BankHashStats,
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
-#[derive(Default, Clone, PartialEq, Eq, Debug, Deserialize, Serialize, SchemaRead, SchemaWrite)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Default, Clone, PartialEq, Eq, Debug, SchemaRead, SchemaWrite)]
 struct UnusedAccounts {
     unused1: HashSet<Pubkey>,
     unused2: HashSet<Pubkey>,
@@ -215,13 +172,13 @@ struct UnusedAccounts {
 }
 
 // Deserializable version of Bank; keep fields synced with SerializableVersionedBank.
-// frozen-abi Serialize/SchemaWrite exist only to pin the read-path abi digest (see
+// stable-abi Serialize/SchemaWrite exist only to pin the read-path abi digest (see
 // DeserializableBankSnapshot).
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(Serialize, SchemaWrite, StableAbi, StableAbiSample)
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
 )]
-#[derive(Clone, Deserialize, SchemaRead)]
+#[derive(Clone, SchemaRead)]
 struct DeserializableVersionedBank {
     blockhash_queue: BlockhashQueue,
     _unused_ancestors: HashMap<Slot, usize>,
@@ -251,7 +208,7 @@ struct DeserializableVersionedBank {
     _unused_rent_collector: UnusedRentCollector,
     epoch_schedule: EpochSchedule,
     inflation: Inflation,
-    stakes: DeserializableDelegationStakes,
+    _unused_stakes: UnusedStakes,
     _unused_accounts: UnusedAccounts,
     unused_epoch_stakes: HashMap<Epoch, ()>,
     is_delta: bool,
@@ -288,7 +245,6 @@ impl From<DeserializableVersionedBank> for BankFieldsToDeserialize {
             fee_rate_governor: dvb.fee_rate_governor,
             epoch_schedule: dvb.epoch_schedule,
             inflation: dvb.inflation,
-            stakes: dvb.stakes,
             is_delta: dvb.is_delta,
             versioned_epoch_stakes: vec![], // populated from ExtraFieldsToDeserialize
             accounts_lt_hash: AccountsLtHash(LT_HASH_CANARY), // populated from ExtraFieldsToDeserialize
@@ -301,17 +257,17 @@ impl From<DeserializableVersionedBank> for BankFieldsToDeserialize {
 // Serializable version of Bank, not Deserializable to avoid cloning by using refs.
 // Sync fields with DeserializableVersionedBank!
 #[cfg_attr(
-    feature = "frozen-abi",
+    feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     // Write-only type (its deserialize counterpart is `DeserializableVersionedBank`), so the abi
     // digest only verifies the serialized wire format; there is no roundtrip.
     frozen_abi(
         abi_digest = "7bTCffg34CBt8zAyc1H81TUazqPTUC1Xtkd597FV7wjr",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = "wincode",
         test_roundtrip = "no"
     )
 )]
-#[derive(Serialize, SchemaWrite)]
+#[derive(SchemaWrite)]
 struct SerializableVersionedBank {
     blockhash_queue: BlockhashQueue,
     unused_ancestors: HashMap<Slot, usize>,
@@ -341,8 +297,7 @@ struct SerializableVersionedBank {
     unused_rent_collector: UnusedRentCollector,
     epoch_schedule: EpochSchedule,
     inflation: Inflation,
-    #[serde(serialize_with = "serialize_stake_accounts_to_delegation_format")]
-    stakes: Stakes<StakeAccount<Delegation>>,
+    unused_stakes: UnusedStakes,
     unused_accounts: UnusedAccounts,
     unused_epoch_stakes: HashMap<Epoch, ()>,
     is_delta: bool,
@@ -379,7 +334,7 @@ impl From<BankFieldsToSerialize> for SerializableVersionedBank {
             unused_rent_collector: UnusedRentCollector::zeroed(),
             epoch_schedule: rhs.epoch_schedule,
             inflation: rhs.inflation,
-            stakes: rhs.stakes,
+            unused_stakes: UnusedStakes::default(),
             unused_accounts: UnusedAccounts::default(),
             unused_epoch_stakes: HashMap::default(),
             is_delta: rhs.is_delta,
@@ -454,20 +409,20 @@ impl SnapshotAccountsDbFields {
     }
 }
 
-pub(crate) fn serialize_into<W, T>(writer: W, value: &T) -> WriteResult<()>
+pub(crate) fn serialize_into<T, C>(writer: impl Write, value: &T, config: C) -> WriteResult<()>
 where
-    W: Write,
-    T: SchemaWrite<MaxStreamSizeConfig, Src = T>,
+    T: SchemaWrite<C, Src = T>,
+    C: Config,
 {
-    wincode::config::serialize_into(WriteAdapter::new(writer), value, MaxStreamSizeConfig::new())
+    wincode::config::serialize_into(WriteAdapter::new(writer), value, config)
 }
 
-pub(crate) fn deserialize_wincode_from<'a, R, T>(reader: R) -> ReadResult<T>
+pub(crate) fn deserialize_from<'a, T, C>(reader: impl Reader<'a>, config: C) -> ReadResult<T>
 where
-    R: Reader<'a>,
-    T: SchemaReadOwned<MaxStreamSizeConfig, Dst = T>,
+    T: SchemaReadOwned<C, Dst = T>,
+    C: Config,
 {
-    wincode::config::deserialize_from(reader, MaxStreamSizeConfig::new())
+    wincode::config::deserialize_from(reader, config)
 }
 
 /// Extra fields that are deserialized from the end of snapshots.
@@ -477,39 +432,29 @@ where
 /// added to this struct a minor release before they are added to the serialize
 /// struct.
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, Serialize, SchemaWrite, StableAbi, StableAbiSample)
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
 )]
-#[derive(Clone, Debug, Deserialize, SchemaRead)]
+#[derive(Clone, Debug, SchemaRead)]
 struct ExtraFieldsToDeserialize {
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<u64>")]
+    #[wincode(with = "DefaultOnEmptyRead<u64>")]
     lamports_per_signature: u64,
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(
-        with = "wincode_compat::DefaultOnEmptyRead<Option<UnusedIncrementalSnapshotPersistence>>"
-    )]
+    #[wincode(with = "DefaultOnEmptyRead<Option<UnusedIncrementalSnapshotPersistence>>")]
     _unused_incremental_snapshot_persistence: Option<UnusedIncrementalSnapshotPersistence>,
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<Option<Hash>>")]
+    #[wincode(with = "DefaultOnEmptyRead<Option<Hash>>")]
     _unused_epoch_accounts_hash: Option<Hash>,
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(
-        with = "wincode_compat::DefaultOnEmptyRead<Vec<(u64, DeserializableVersionedEpochStakes)>>"
-    )]
+    #[wincode(with = "DefaultOnEmptyRead<Vec<(u64, DeserializableVersionedEpochStakes)>>")]
     // Match the serialize side's `HashMap<u64, VersionedEpochStakes>`, which samples `0..=1` entries.
     #[cfg_attr(
-        feature = "frozen-abi",
+        feature = "stable-abi",
         stable_abi_sample(with = "stable_abi::sample_collection_sized(rng, \
                                   stable_abi::context::SequenceLenMax(1))")
     )]
     versioned_epoch_stakes: Vec<(u64, DeserializableVersionedEpochStakes)>,
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<Option<SerdeAccountsLtHash>>")]
+    #[wincode(with = "DefaultOnEmptyRead<Option<SerdeAccountsLtHash>>")]
     accounts_lt_hash: Option<SerdeAccountsLtHash>,
-    #[serde(deserialize_with = "default_on_eof")]
-    #[wincode(with = "wincode_compat::DefaultOnEmptyRead<Option<Hash>>")]
-    block_id: Option<Hash>,
+    #[wincode(with = "DefaultOnEmptyRead<Option<BlockId>>")]
+    block_id: Option<BlockId>,
 }
 
 /// Extra fields that are serialized at the end of snapshots.
@@ -519,38 +464,38 @@ struct ExtraFieldsToDeserialize {
 /// be added to the deserialize struct a minor release before they are added to
 /// this one.
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, StableAbi, StableAbiSample),
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
     // Write-only type (its deserialize counterpart is `ExtraFieldsToDeserialize`), so the abi digest
     // only verifies the serialized wire format; there is no roundtrip.
     frozen_abi(
         abi_digest = "A1hmQvmrkwy33dXMpHXTweArYefPfWtsmwXK6EbNV4K6",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = "wincode",
         test_roundtrip = "no"
     )
 )]
 #[cfg_attr(feature = "dev-context-only-utils", derive(Default, PartialEq))]
-#[derive(Debug, Serialize, SchemaWrite)]
+#[derive(Debug, SchemaWrite)]
 pub struct ExtraFieldsToSerialize {
     pub lamports_per_signature: u64,
     pub unused_incremental_snapshot_persistence: Option<UnusedIncrementalSnapshotPersistence>,
     pub unused_epoch_accounts_hash: Option<Hash>,
     pub versioned_epoch_stakes: HashMap<u64, VersionedEpochStakes>,
     pub accounts_lt_hash: Option<SerdeAccountsLtHash>,
-    pub block_id: Option<Hash>,
+    pub block_id: Option<BlockId>,
 }
 
 /// Deserializable counterpart of [`SerializableBankSnapshot`], read as one struct (wincode reads
 /// the parts sequentially, matching separate reads).
 ///
-/// Its frozen-abi digest must equal [`SerializableBankSnapshotForAbi`]'s, so the read and write
+/// Its abi digest must equal [`SerializableBankSnapshot`]'s, so the read and write
 /// wire formats can't diverge.
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(Deserialize, Serialize, SchemaWrite, StableAbi, StableAbiSample),
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "2TVKjhahaEGqUZAJtMmaaagcxWzhMPUsNrVHsSoNboK7",
-        abi_serializer = ["bincode", "wincode"],
+        abi_digest = "EULkWXkHiQJQazbeCQSP6L7ZMDBXZpBg1JntdHZktrEh",
+        abi_serializer = "wincode",
         test_roundtrip = "wire_only"
     )
 )]
@@ -600,7 +545,8 @@ impl DeserializableBankSnapshot {
 pub(crate) fn fields_from_stream<R: Read>(
     snapshot_stream: &mut BufReader<R>,
 ) -> wincode::ReadResult<(BankFieldsToDeserialize, AccountsDbFields)> {
-    deserialize_wincode_from::<_, DeserializableBankSnapshot>(snapshot_stream)?.into_fields()
+    deserialize_from::<DeserializableBankSnapshot, _>(snapshot_stream, BANK_SNAPSHOT_CONFIG)?
+        .into_fields()
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -636,20 +582,15 @@ pub struct BankFromStreamsInfo {
     pub calculated_accounts_lt_hash: AccountsLtHash,
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn bank_from_streams<R>(
     snapshot_streams: &mut SnapshotStreams<R>,
-    account_paths: &[PathBuf],
-    storage_and_next_append_vec_id: StorageAndNextAccountsFileId,
+    accounts_db: AccountsDb,
     genesis_config: &GenesisConfig,
     runtime_config: &RuntimeConfig,
     debug_keys: Option<Arc<HashSet<Pubkey>>>,
     limit_load_slot_count_from_snapshot: Option<usize>,
     verify_index: bool,
-    accounts_db_config: AccountsDbConfig,
-    accounts_update_notifier: Option<AccountsUpdateNotifier>,
-    exit: Arc<AtomicBool>,
 ) -> std::result::Result<(Bank, BankFromStreamsInfo), SnapshotError>
 where
     R: Read,
@@ -660,15 +601,13 @@ where
         accounts_db_fields,
         genesis_config,
         runtime_config,
-        account_paths,
-        storage_and_next_append_vec_id,
+        accounts_db,
+        crate::snapshot_bank_utils::index_generator(
+            limit_load_slot_count_from_snapshot,
+            verify_index,
+        ),
         debug_keys,
         None, // leader_for_tests
-        limit_load_slot_count_from_snapshot,
-        verify_index,
-        accounts_db_config,
-        accounts_update_notifier,
-        exit,
     )?;
     Ok((
         bank,
@@ -682,7 +621,6 @@ where
 pub(crate) fn bank_to_stream<W>(
     stream: &mut io::BufWriter<W>,
     bank: &Bank,
-    snapshot_storages: &[Arc<AccountStorageEntry>],
 ) -> wincode::WriteResult<()>
 where
     W: Write,
@@ -693,11 +631,10 @@ where
     let versioned_epoch_stakes = std::mem::take(&mut bank_fields.versioned_epoch_stakes);
     let accounts_lt_hash = Some(bank_fields.accounts_lt_hash.clone().into());
     let block_id = Some(bank_fields.block_id);
-    serialize_bank_snapshot_into_wincode(
+    serialize_bank_snapshot_into(
         stream,
         bank_fields,
         bank_hash_stats,
-        snapshot_storages,
         ExtraFieldsToSerialize {
             lamports_per_signature,
             unused_incremental_snapshot_persistence: None,
@@ -709,101 +646,62 @@ where
     )
 }
 
-/// Serializes bank snapshot into `stream` with bincode
+// The full serialized form of a bank snapshot: the bank fields, the accounts db fields, and the
+// extra fields, in wire order.
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    // Write-only type (its deserialize counterparts are `DeserializableVersionedBank`,
+    // `AccountsDbFields` and `ExtraFieldsToDeserialize`), so there is no roundtrip.
+    frozen_abi(
+        abi_digest = "EULkWXkHiQJQazbeCQSP6L7ZMDBXZpBg1JntdHZktrEh",
+        abi_serializer = "wincode",
+        test_roundtrip = "no"
+    )
+)]
+#[derive(SchemaWrite)]
+struct SerializableBankSnapshot {
+    bank: SerializableVersionedBank,
+    accounts_db: SerializableAccountsDb,
+    extra_fields: ExtraFieldsToSerialize,
+}
+
+/// Serializes bank snapshot into `stream`.
 pub fn serialize_bank_snapshot_into(
     stream: &mut dyn Write,
     bank_fields: BankFieldsToSerialize,
     bank_hash_stats: BankHashStats,
-    account_storage_entries: &[Arc<AccountStorageEntry>],
-    extra_fields: ExtraFieldsToSerialize,
-) -> Result<(), Error> {
-    let mut serializer = bincode::Serializer::new(
-        stream,
-        bincode::DefaultOptions::new().with_fixint_encoding(),
-    );
-    serialize_bank_snapshot_with(
-        &mut serializer,
-        bank_fields,
-        bank_hash_stats,
-        account_storage_entries,
-        extra_fields,
-    )
-}
-
-// The full serialized form of a bank snapshot: the bank fields, the accounts db fields, and the
-// extra fields, in wire order. Generic over the account-storage-entries serializer `E` so the
-// runtime can stream the storage entries lazily (see `SerializableAccountsDb`).
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
-#[derive(Serialize, SchemaWrite)]
-struct SerializableBankSnapshot<E> {
-    bank: SerializableVersionedBank,
-    accounts_db: SerializableAccountsDb<E>,
-    extra_fields: ExtraFieldsToSerialize,
-}
-
-// Concrete instantiation of `SerializableBankSnapshot` used only to pin the wire ABI; see
-// `SerializableAccountsDbForAbi`. Write-only type (its deserialize counterparts are
-// `DeserializableVersionedBank`, `AccountsDbFields` and `ExtraFieldsToDeserialize`), so there is no
-// roundtrip.
-#[cfg(all(test, feature = "frozen-abi"))]
-#[frozen_abi(
-    abi_digest = "2TVKjhahaEGqUZAJtMmaaagcxWzhMPUsNrVHsSoNboK7",
-    abi_serializer = ["bincode", "wincode"],
-    test_roundtrip = "no"
-)]
-type SerializableBankSnapshotForAbi = SerializableBankSnapshot<Vec<SlotAccountStorageEntries>>;
-
-/// Serializes bank snapshot with `serializer`
-pub fn serialize_bank_snapshot_with<S>(
-    serializer: S,
-    bank_fields: BankFieldsToSerialize,
-    bank_hash_stats: BankHashStats,
-    account_storage_entries: &[Arc<AccountStorageEntry>],
-    extra_fields: ExtraFieldsToSerialize,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let slot = bank_fields.slot;
-    let snapshot = SerializableBankSnapshot {
-        bank: SerializableVersionedBank::from(bank_fields),
-        accounts_db: SerializableAccountsDb::new(slot, account_storage_entries, bank_hash_stats),
-        extra_fields,
-    };
-    // Note: the time spent here is reported by the caller (e.g. as `bank_serialize_us` in the
-    // `snapshot_bank` datapoint).
-    snapshot.serialize(serializer)
-}
-
-/// Serializes bank snapshot into `stream` with wincode.
-///
-/// Produces byte-for-byte the same output as [`serialize_bank_snapshot_into`] (which uses bincode),
-/// just through the wincode serializer.
-pub fn serialize_bank_snapshot_into_wincode(
-    stream: &mut dyn Write,
-    bank_fields: BankFieldsToSerialize,
-    bank_hash_stats: BankHashStats,
-    account_storage_entries: &[Arc<AccountStorageEntry>],
     extra_fields: ExtraFieldsToSerialize,
 ) -> wincode::WriteResult<()> {
     let slot = bank_fields.slot;
     let snapshot = SerializableBankSnapshot {
         bank: SerializableVersionedBank::from(bank_fields),
-        accounts_db: SerializableAccountsDb::new(slot, account_storage_entries, bank_hash_stats),
+        accounts_db: SerializableAccountsDb::new(slot, bank_hash_stats),
         extra_fields,
     };
-    serialize_into(stream, &snapshot)
+    // The caller reports the time spent here, e.g. as `bank_serialize_us` in the
+    // `snapshot_bank` datapoint.
+    serialize_into(stream, &snapshot, BANK_SNAPSHOT_CONFIG)
 }
 
-// Serializable counterpart of `AccountsDbFields`, generic over the type used to serialize the
-// account storage entries so that the runtime can stream them via a lazy map-serializing iterator
-// (see `SerializableAccountsDb::new`) without materializing a collection. Sync fields with
-// `AccountsDbFields`!
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
-#[derive(Serialize, SchemaWrite)]
-struct SerializableAccountsDb<E> {
-    /// account storage entries, serialized as a map of slot to its storage entries
-    accounts_storage_entries: E,
+// Serializable counterpart of `AccountsDbFields`. Sync fields with `AccountsDbFields`!
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    // Write-only type (its deserialize counterpart is `AccountsDbFields`), so there is no
+    // roundtrip.
+    frozen_abi(
+        abi_digest = "6d9LgxwkMTVHRKGtF8QSFFn3rYG8MSmyT9wPrL1HESu1",
+        abi_serializer = "wincode",
+        test_roundtrip = "no"
+    )
+)]
+#[derive(SchemaWrite)]
+struct SerializableAccountsDb {
+    /// unused storage entries map, always written empty; sampled empty, so the abi digests pin its
+    /// wire shape only
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
+    unused_accounts_storage_entries: Vec<SlotAccountStorageEntries>,
     unused_write_version: u64, // unused, formerly write_version
     slot: Slot,
     bank_hash_info: BankHashInfo,
@@ -813,93 +711,15 @@ struct SerializableAccountsDb<E> {
     historical_roots_with_hash: Vec<(Slot, Hash)>,
 }
 
-/// Adapts a cloneable, exact-size iterator into a value that serializes as a length-prefixed
-/// sequence under *both* serde (bincode) and wincode, re-creating the iterator via `Clone` on each
-/// serialization so a locally built iterator can be written without first materializing it into a
-/// collection. serde maps/sequences and bincode/wincode sequences share the same wire encoding, so
-/// this matches the `slot -> [entry]` map shape read back by `AccountsDbFields`.
-struct SerializableExactIteratorView<I>(I);
-
-impl<I: Iterator> IntoIterator for SerializableExactIteratorView<I> {
-    type Item = I::Item;
-    type IntoIter = I;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0
-    }
-}
-
-impl<I: Iterator + Clone> IntoIterator for &SerializableExactIteratorView<I> {
-    type Item = I::Item;
-    type IntoIter = I;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.clone()
-    }
-}
-
-impl<I> Serialize for SerializableExactIteratorView<I>
-where
-    I: ExactSizeIterator + Clone,
-    I::Item: Serialize,
-{
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.collect_seq(self.0.clone())
-    }
-}
-
-// Serialize the wrapped iterator as a length-prefixed sequence via `FromIntoIterator`, byte-for-byte
-// identical to the serde encoding above.
-unsafe impl<I, C: wincode::config::Config> SchemaWrite<C> for SerializableExactIteratorView<I>
-where
-    I: ExactSizeIterator + Clone,
-    I::Item: SchemaWrite<C> + Borrow<<I::Item as SchemaWrite<C>>::Src>,
-{
-    type Src = Self;
-
-    fn size_of(src: &Self::Src) -> WriteResult<usize> {
-        <FromIntoIterator<SerializableExactIteratorView<I>, BincodeLen> as SchemaWrite<C>>::size_of(
-            src,
-        )
-    }
-
-    fn write(writer: impl wincode::io::Writer, src: &Self::Src) -> WriteResult<()> {
-        <FromIntoIterator<SerializableExactIteratorView<I>, BincodeLen> as SchemaWrite<C>>::write(
-            writer, src,
-        )
-    }
-}
-
-impl SerializableAccountsDb<()> {
-    fn new(
-        slot: Slot,
-        account_storage_entries: &[Arc<AccountStorageEntry>],
-        bank_hash_stats: BankHashStats,
-    ) -> SerializableAccountsDb<
-        SerializableExactIteratorView<
-            impl ExactSizeIterator<Item = SlotAccountStorageEntries> + Clone + '_,
-        >,
-    > {
-        // Stream the storage entries as a `slot -> [entry]` map, each slot's single entry kept
-        // inline in a `SmallVec`. `SerializableExactIteratorView` re-creates the iterator on each
-        // serialization, so nothing is materialized.
-        let accounts_storage_entries =
-            SerializableExactIteratorView(account_storage_entries.iter().map(move |entry| {
-                SlotAccountStorageEntries {
-                    slot: entry.slot(),
-                    entries: smallvec![SerializableAccountStorageEntry::new(entry, slot)],
-                }
-            }));
+impl SerializableAccountsDb {
+    fn new(slot: Slot, bank_hash_stats: BankHashStats) -> Self {
         let bank_hash_info = BankHashInfo {
             unused_accounts_delta_hash: [0; 32],
             unused_accounts_hash: [0; 32],
             stats: bank_hash_stats,
         };
         SerializableAccountsDb {
-            accounts_storage_entries,
+            unused_accounts_storage_entries: Vec::default(),
             unused_write_version: 0,
             slot,
             bank_hash_info,
@@ -908,18 +728,6 @@ impl SerializableAccountsDb<()> {
         }
     }
 }
-
-// Concrete instantiation of `SerializableAccountsDb` used only to pin the wire ABI. The runtime
-// serializes the storage entries with a lazy map-serializing iterator; this alias uses a `Vec` of
-// the same `(slot, entries)` shape, which serializes to identical bytes. Write-only type (its
-// deserialize counterpart is `AccountsDbFields`), so there is no roundtrip.
-#[cfg(all(test, feature = "frozen-abi"))]
-#[frozen_abi(
-    abi_digest = "2TpwtsyrverM4ius4ykX3RRCGqeLfXJQbAvYHkxdUVrs",
-    abi_serializer = ["bincode", "wincode"],
-    test_roundtrip = "no"
-)]
-type SerializableAccountsDbForAbi = SerializableAccountsDb<Vec<SlotAccountStorageEntries>>;
 
 /// This struct contains side-info while reconstructing the bank from fields
 #[derive(Debug)]
@@ -931,21 +739,15 @@ pub(crate) struct ReconstructedBankInfo {
     pub(crate) calculated_capitalization: u64,
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_bank_from_fields(
     bank_fields: SnapshotBankFields,
     snapshot_accounts_db_fields: SnapshotAccountsDbFields,
     genesis_config: &GenesisConfig,
     runtime_config: &RuntimeConfig,
-    account_paths: &[PathBuf],
-    storage_and_next_append_vec_id: StorageAndNextAccountsFileId,
+    accounts_db: AccountsDb,
+    generate_index: impl FnOnce(&AccountsDb) -> IndexGenerationInfo,
     debug_keys: Option<Arc<HashSet<Pubkey>>>,
     leader_for_tests: Option<SlotLeader>,
-    limit_load_slot_count_from_snapshot: Option<usize>,
-    verify_index: bool,
-    accounts_db_config: AccountsDbConfig,
-    accounts_update_notifier: Option<AccountsUpdateNotifier>,
-    exit: Arc<AtomicBool>,
 ) -> Result<(Bank, ReconstructedBankInfo), SnapshotError> {
     let mut bank_fields = bank_fields.collapse_into();
     // Epoch stakes take several seconds to reconstruct, do it in parallel with loading accountsdb
@@ -960,13 +762,8 @@ pub(crate) fn reconstruct_bank_from_fields(
         })?;
     let (accounts_db, reconstructed_accounts_db_info) = reconstruct_accountsdb_from_fields(
         snapshot_accounts_db_fields,
-        account_paths,
-        storage_and_next_append_vec_id,
-        limit_load_slot_count_from_snapshot,
-        verify_index,
-        accounts_db_config,
-        accounts_update_notifier,
-        exit,
+        accounts_db,
+        generate_index,
     )?;
     bank_fields.bank_hash_stats = reconstructed_accounts_db_info.bank_hash_stats;
 
@@ -982,6 +779,7 @@ pub(crate) fn reconstruct_bank_from_fields(
         leader_for_tests,
         debug_keys,
         reconstructed_accounts_db_info.accounts_data_len,
+        reconstructed_accounts_db_info.pubkeys_by_owner,
         epoch_stakes,
     );
 
@@ -992,42 +790,6 @@ pub(crate) fn reconstruct_bank_from_fields(
             calculated_capitalization: reconstructed_accounts_db_info.calculated_capitalization,
         },
     ))
-}
-
-pub(crate) fn reconstruct_single_storage(
-    slot: &Slot,
-    append_vec_file_info: FileInfo,
-    id: AccountsFileId,
-    obsolete_accounts: Option<(ObsoleteAccounts, AccountsFileId, usize)>,
-) -> Result<Arc<AccountStorageEntry>, SnapshotError> {
-    // The storage length is taken directly from the on-disk file size (see
-    // `AccountsFile::new_for_startup`). When restoring from an archive the obsolete accounts have
-    // been physically removed during serialization, and when restoring from a snapshot directory
-    // they are still present in the file. In both cases the file size already reflects the exact
-    // number of bytes the storage spans, so there is no need to carry the length separately in the
-    // snapshot fields.
-    //
-    // When restoring from an archive, obsolete accounts will always be `None`.
-    // When restoring from fastboot, obsolete accounts will be 'Some' if the storage contained
-    // accounts marked obsolete at the time the snapshot was taken.
-    let obsolete_accounts =
-        if let Some((obsolete_accounts, obsolete_id, _obsolete_bytes)) = obsolete_accounts {
-            if obsolete_id != id {
-                return Err(SnapshotError::MismatchedAccountsFileId(id, obsolete_id));
-            }
-
-            obsolete_accounts
-        } else {
-            ObsoleteAccounts::default()
-        };
-
-    let accounts_file = AccountsFile::new_for_startup(append_vec_file_info)?;
-    Ok(Arc::new(AccountStorageEntry::new_existing(
-        *slot,
-        id,
-        accounts_file,
-        obsolete_accounts,
-    )))
 }
 
 // Remap the AppendVec ID to handle any duplicate IDs that may previously existed
@@ -1112,29 +874,6 @@ pub(crate) fn remap_append_vec_file(
     ))
 }
 
-pub(crate) fn remap_and_reconstruct_single_storage(
-    slot: Slot,
-    old_append_vec_id: SerializedAccountsFileId,
-    append_vec_file_info: FileInfo,
-    next_append_vec_id: &AtomicAccountsFileId,
-    num_collisions: &mut usize,
-) -> Result<Arc<AccountStorageEntry>, SnapshotError> {
-    let (remapped_append_vec_id, remapped_append_vec_file_info) = remap_append_vec_file(
-        slot,
-        old_append_vec_id,
-        append_vec_file_info,
-        next_append_vec_id,
-        num_collisions,
-    )?;
-    let storage = reconstruct_single_storage(
-        &slot,
-        remapped_append_vec_file_info,
-        remapped_append_vec_id,
-        None,
-    )?;
-    Ok(storage)
-}
-
 /// This struct contains side-info while reconstructing the accounts DB from fields.
 #[derive(Debug)]
 pub struct ReconstructedAccountsDbInfo {
@@ -1144,26 +883,17 @@ pub struct ReconstructedAccountsDbInfo {
     pub calculated_accounts_lt_hash: AccountsLtHash,
     /// The capitalization, in lamports, calculated during index generation.
     pub calculated_capitalization: u64,
+    /// Stake and vote program accounts found while building the index,
+    /// keyed by owner.
+    pub pubkeys_by_owner: ahash::HashMap<Pubkey, Vec<Pubkey>>,
     pub bank_hash_stats: BankHashStats,
 }
 
 fn reconstruct_accountsdb_from_fields(
     snapshot_accounts_db_fields: SnapshotAccountsDbFields,
-    account_paths: &[PathBuf],
-    storage_and_next_append_vec_id: StorageAndNextAccountsFileId,
-    limit_load_slot_count_from_snapshot: Option<usize>,
-    verify_index: bool,
-    accounts_db_config: AccountsDbConfig,
-    accounts_update_notifier: Option<AccountsUpdateNotifier>,
-    exit: Arc<AtomicBool>,
+    accounts_db: AccountsDb,
+    generate_index: impl FnOnce(&AccountsDb) -> IndexGenerationInfo,
 ) -> Result<(AccountsDb, ReconstructedAccountsDbInfo), SnapshotError> {
-    let mut accounts_db = AccountsDb::new_with_config(
-        account_paths.to_vec(),
-        accounts_db_config,
-        accounts_update_notifier,
-        exit,
-    );
-
     let snapshot_bank_hash_info = snapshot_accounts_db_fields.into_bank_hash_info();
 
     // Ensure all account paths exist
@@ -1172,36 +902,14 @@ fn reconstruct_accountsdb_from_fields(
             .unwrap_or_else(|err| panic!("Failed to create directory {}: {}", path.display(), err));
     }
 
-    let StorageAndNextAccountsFileId {
-        storage,
-        next_append_vec_id,
-    } = storage_and_next_append_vec_id;
-
-    assert!(
-        !storage.is_empty(),
-        "At least one storage entry must exist from deserializing stream"
-    );
-
-    let next_append_vec_id = next_append_vec_id.load(Ordering::Acquire);
-    let max_append_vec_id = next_append_vec_id - 1;
-    assert!(
-        max_append_vec_id <= AccountsFileId::MAX / 2,
-        "Storage id {max_append_vec_id} larger than allowed max"
-    );
-
-    // Process deserialized data, set necessary fields in self
-    accounts_db.storage.initialize(storage);
-    accounts_db
-        .next_id
-        .store(next_append_vec_id, Ordering::Release);
-
     info!("Building accounts index...");
     let start = Instant::now();
     let IndexGenerationInfo {
         accounts_data_len,
         calculated_accounts_lt_hash,
         calculated_capitalization,
-    } = accounts_db.generate_index(limit_load_slot_count_from_snapshot, verify_index);
+        pubkeys_by_owner,
+    } = generate_index(&accounts_db);
     info!("Building accounts index... Done in {:?}", start.elapsed());
 
     Ok((
@@ -1210,6 +918,7 @@ fn reconstruct_accountsdb_from_fields(
             accounts_data_len,
             calculated_accounts_lt_hash,
             calculated_capitalization,
+            pubkeys_by_owner,
             bank_hash_stats: snapshot_bank_hash_info.stats,
         },
     ))

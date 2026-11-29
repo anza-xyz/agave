@@ -148,6 +148,11 @@ pub trait StorableAccounts<'a>: Sync {
     }
     // current slot for account at 'index'
     fn slot(&self, index: usize) -> Slot;
+
+    /// (current slot, pubkey) for each account, in index order
+    fn slots_and_pubkeys(&self) -> impl Iterator<Item = (Slot, &Pubkey)> {
+        (0..self.len()).map(|index| (self.slot(index), self.pubkey(index)))
+    }
     /// slot that all accounts are to be written to
     fn target_slot(&self) -> Slot;
     /// true if no accounts to write
@@ -285,7 +290,7 @@ impl<'a> StorableAccountsBySlot<'a> {
         // This happens when we are just shrinking a single slot storage, which happens very often.
         // Note: we check the actual number of entries, not just whether slots differ,
         // because multiple entries can have the same slot value (e.g., when packing
-        // many_refs_newest and one_ref accounts from the same source slot).
+        // newest_duplicate and no_duplicates accounts from the same source slot).
         if self.slots_and_accounts.len() == 1 {
             return (0, index);
         }
@@ -374,6 +379,14 @@ impl<'a> StorableAccounts<'a> for StorableAccountsBySlot<'a> {
         let indexes = self.find_internal_index(index);
         self.slots_and_accounts[indexes.0].0
     }
+    fn slots_and_pubkeys(&self) -> impl Iterator<Item = (Slot, &Pubkey)> {
+        // walk the source slices directly, avoiding a `find_internal_index` search per account
+        self.slots_and_accounts.iter().flat_map(|(slot, accounts)| {
+            accounts
+                .iter()
+                .map(move |account| (*slot, account.pubkey()))
+        })
+    }
     fn target_slot(&self) -> Slot {
         self.target_slot
     }
@@ -382,16 +395,51 @@ impl<'a> StorableAccounts<'a> for StorableAccountsBySlot<'a> {
     }
 }
 
+/// this tuple contains a single different source slot that applies to all accounts
+/// accounts are StoredAccountInfo
+impl<'a> StorableAccounts<'a> for (Slot, &'a [&'a StoredAccountInfo<'a>], Slot) {
+    fn account<Ret>(
+        &self,
+        index: usize,
+        mut callback: impl for<'local> FnMut(AccountForStorage<'local>) -> Ret,
+    ) -> Ret {
+        let stored_account_info = self.1[index];
+        let account_for_storage = AccountForStorage::StoredAccountInfo(stored_account_info);
+        callback(account_for_storage)
+    }
+    fn account_for_geyser<Ret>(
+        &self,
+        _index: usize,
+        _callback: impl for<'local> FnMut(&'local Pubkey, &'local AccountSharedData) -> Ret,
+    ) -> Ret {
+        unimplemented!();
+    }
+    fn is_zero_lamport(&self, index: usize) -> bool {
+        self.1[index].is_zero_lamport()
+    }
+    fn data_len(&self, index: usize) -> usize {
+        self.1[index].data.len()
+    }
+    fn pubkey(&self, index: usize) -> &Pubkey {
+        self.1[index].pubkey()
+    }
+    fn slot(&self, _index: usize) -> Slot {
+        // same other slot for all accounts
+        self.2
+    }
+    fn target_slot(&self) -> Slot {
+        self.0
+    }
+    fn len(&self) -> usize {
+        self.1.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::{
-            account_info::{AccountInfo, StorageLocation},
-            account_storage_entry::AccountStorageEntry,
-            accounts_db::get_temp_accounts_paths,
-            accounts_file::AccountsFileProvider,
-        },
+        crate::account_info::{AccountInfo, StorageLocation},
         rand::Rng,
         solana_account::{AccountSharedData, accounts_equal},
         std::{iter, sync::Arc},
@@ -506,47 +554,6 @@ mod tests {
         }
     }
 
-    /// this is no longer used. It is very tricky to get these right. There are already tests for this. It is likely worth it to leave this here for a while until everything has settled.
-    /// this tuple contains a single different source slot that applies to all accounts
-    /// accounts are StoredAccountInfo
-    impl<'a> StorableAccounts<'a> for (Slot, &'a [&'a StoredAccountInfo<'a>], Slot) {
-        fn account<Ret>(
-            &self,
-            index: usize,
-            mut callback: impl for<'local> FnMut(AccountForStorage<'local>) -> Ret,
-        ) -> Ret {
-            let stored_account_info = self.1[index];
-            let account_for_storage = AccountForStorage::StoredAccountInfo(stored_account_info);
-            callback(account_for_storage)
-        }
-        fn account_for_geyser<Ret>(
-            &self,
-            _index: usize,
-            _callback: impl for<'local> FnMut(&'local Pubkey, &'local AccountSharedData) -> Ret,
-        ) -> Ret {
-            unimplemented!();
-        }
-        fn is_zero_lamport(&self, index: usize) -> bool {
-            self.1[index].is_zero_lamport()
-        }
-        fn data_len(&self, index: usize) -> usize {
-            self.1[index].data.len()
-        }
-        fn pubkey(&self, index: usize) -> &Pubkey {
-            self.1[index].pubkey()
-        }
-        fn slot(&self, _index: usize) -> Slot {
-            // same other slot for all accounts
-            self.2
-        }
-        fn target_slot(&self) -> Slot {
-            self.0
-        }
-        fn len(&self) -> usize {
-            self.1.len()
-        }
-    }
-
     fn compare<'a>(a: &impl StorableAccounts<'a>, b: &impl StorableAccounts<'a>) {
         assert_eq!(a.target_slot(), b.target_slot());
         assert_eq!(a.len(), b.len());
@@ -573,12 +580,9 @@ mod tests {
                     let mut raw4 = Vec::new();
                     for entry in 0..entries {
                         let pk = Pubkey::from([entry; 32]);
-                        let account = AccountSharedData::create_from_existing_shared_data(
+                        let account = AccountSharedData::empty(
                             (entry as u64) * starting_slot,
-                            Arc::new(Vec::default()),
-                            Pubkey::default(),
-                            false,
-                            0,
+                            &Pubkey::default(),
                         );
 
                         raw.push((pk, account.clone(), starting_slot % max_slots));
@@ -602,7 +606,7 @@ mod tests {
                             let offset = 0; // does not matter
                             AccountFromStorage {
                                 index_info: AccountInfo::new(
-                                    StorageLocation::AppendVec(storage_id, offset),
+                                    StorageLocation::AccountsFile(storage_id, offset),
                                     account.is_zero_lamport(),
                                 ),
                                 data_len: account.data.len() as u64,
@@ -631,17 +635,17 @@ mod tests {
 
                     let source_slot = starting_slot % max_slots;
 
-                    let storage = setup_sample_storage(&db, source_slot);
+                    let storage = Arc::new(db.create_store(source_slot, 10_000));
+                    db.storage.insert(storage.clone());
                     // store the accounts so they can be looked up later in `db`
-                    if let Some(offsets) =
-                        storage.accounts.write_accounts(&(source_slot, &three[..]))
+                    if let Ok(offsets) = storage.accounts.write_accounts(&(source_slot, &three[..]))
                     {
                         three_accounts_from_storage_byval
                             .iter_mut()
                             .zip(offsets.offsets.iter())
                             .for_each(|(account, offset)| {
                                 account.index_info = AccountInfo::new(
-                                    StorageLocation::AppendVec(0, *offset),
+                                    StorageLocation::AccountsFile(0, *offset),
                                     account.is_zero_lamport(),
                                 )
                             });
@@ -676,22 +680,6 @@ mod tests {
         }
     }
 
-    fn setup_sample_storage(db: &AccountsDb, slot: Slot) -> Arc<AccountStorageEntry> {
-        let id = 2;
-        let file_size = 10_000;
-        let (_temp_dirs, paths) = get_temp_accounts_paths(1).unwrap();
-        let data = AccountStorageEntry::new(
-            &paths[0],
-            slot,
-            id,
-            file_size,
-            AccountsFileProvider::AppendVec,
-        );
-        let storage = Arc::new(data);
-        db.storage.insert(storage.clone());
-        storage
-    }
-
     #[test]
     fn test_storable_accounts_by_slot() {
         for entries in 0..6 {
@@ -699,13 +687,7 @@ mod tests {
             let mut raw2 = Vec::new();
             for entry in 0..entries {
                 let pk = Pubkey::from([entry; 32]);
-                let account = AccountSharedData::create_from_existing_shared_data(
-                    entry as u64,
-                    Arc::new(Vec::default()),
-                    Pubkey::default(),
-                    false,
-                    0,
-                );
+                let account = AccountSharedData::empty(entry as u64, &Pubkey::default());
                 raw.push((pk, account.clone()));
             }
 
@@ -728,7 +710,7 @@ mod tests {
                     let offset = 0; // does not matter
                     AccountFromStorage {
                         index_info: AccountInfo::new(
-                            StorageLocation::AppendVec(storage_id, offset),
+                            StorageLocation::AccountsFile(storage_id, offset),
                             account.is_zero_lamport(),
                         ),
                         data_len: account.data.len() as u64,
@@ -760,15 +742,16 @@ mod tests {
                                     let mut result =
                                         raw2_accounts_from_storage[range.clone()].to_vec();
                                     // store the accounts so they can be looked up later in `db`
-                                    let storage = setup_sample_storage(&db, slot);
-                                    if let Some(offsets) = storage
+                                    let storage = Arc::new(db.create_store(slot, 10_000));
+                                    db.storage.insert(storage.clone());
+                                    if let Ok(offsets) = storage
                                         .accounts
                                         .write_accounts(&(slot, &raw2_refs[range.clone()]))
                                     {
                                         result.iter_mut().zip(offsets.offsets.iter()).for_each(
                                             |(account, offset)| {
                                                 account.index_info = AccountInfo::new(
-                                                    StorageLocation::AppendVec(0, *offset),
+                                                    StorageLocation::AccountsFile(0, *offset),
                                                     account.is_zero_lamport(),
                                                 )
                                             },
@@ -818,7 +801,7 @@ mod tests {
         let account = AccountSharedData::default();
         let account_from_storage = AccountFromStorage {
             index_info: AccountInfo::new(
-                StorageLocation::AppendVec(storage_id, offset),
+                StorageLocation::AccountsFile(storage_id, offset),
                 account.is_zero_lamport(),
             ),
             data_len: account.data().len() as u64,
@@ -856,7 +839,7 @@ mod tests {
         let accounts_db = AccountsDb::default_for_tests();
         let all_accounts: Vec<_> = iter::repeat_with(|| AccountFromStorage {
             index_info: AccountInfo::new(
-                StorageLocation::AppendVec(0, 0), // id and offset do not matter
+                StorageLocation::AccountsFile(0, 0), // id and offset do not matter
                 false,
             ),
             data_len: 0,
@@ -883,7 +866,7 @@ mod tests {
         let accounts_db = AccountsDb::default_for_tests();
         let all_accounts: Vec<_> = iter::repeat_with(|| AccountFromStorage {
             index_info: AccountInfo::new(
-                StorageLocation::AppendVec(0, 0), // id and offset do not matter
+                StorageLocation::AccountsFile(0, 0), // id and offset do not matter
                 false,
             ),
             data_len: 0,

@@ -1,10 +1,10 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::{cluster_info_metrics::should_report_message_signature, crds_value::CrdsValue},
     indexmap::IndexMap,
     lazy_lru::LruCache,
     rand::{CryptoRng, Rng},
-    serde::{Deserialize, Serialize},
-    serde_big_array::BigArray,
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
     solana_pubkey::Pubkey,
@@ -27,25 +27,24 @@ const DEFERRED_CONTACT_INFO_TTL: Duration = Duration::from_secs(10);
 // For backward compatibility we are using a const generic parameter here.
 // N should always be >= 8 and only the first 8 bytes are used. So the new code
 // should only use N == 8.
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
-#[derive(Debug, Deserialize, PartialEq, Serialize, SchemaRead, SchemaWrite)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
 pub struct Ping<const N: usize> {
     from: Pubkey,
-    #[serde(with = "BigArray")]
     token: [u8; N],
     signature: Signature,
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, StableAbi, StableAbiSample),
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
     frozen_abi(
         abi_digest = "Gab1D5ug6ZAB5sRNmBpoM8JyxsixccLLaWxYZwmueVYA",
-        abi_serializer = ["bincode", "wincode"],
+        abi_serializer = ["wincode"],
         test_roundtrip = "eq_and_wire",
     )
 )]
-#[derive(Debug, Deserialize, PartialEq, Serialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
 // repr(C) makes this struct zero-copy eligible in wincode.
 #[repr(C)]
 pub struct Pong {
@@ -57,7 +56,7 @@ pub struct Pong {
 /// Maintains records of remote nodes which have returned a valid response to a
 /// ping message, and on-the-fly ping messages pending a pong response from the
 /// remote node.
-/// Const generic parameter N corresponds to token size in Ping<N> type.
+/// Const generic parameter N corresponds to token size in [`Ping<N>`] type.
 pub struct PingCache<const N: usize> {
     // Time-to-live of received pong messages.
     ttl: Duration,
@@ -226,24 +225,34 @@ impl<const N: usize> PingCache<N> {
         self.deferred_contact_infos.peek(remote_node).is_some()
     }
 
-    /// Checks if the pong hash matches a ping message sent out previously.
-    /// If so records current timestamp for the remote node and returns true.
-    /// Note: Does not verify the signature.
-    pub fn add(&mut self, pong: &Pong, socket: SocketAddr, now: Instant) -> bool {
+    /// Index into `self.pings` of the outstanding challenge this pong answers.
+    fn matching_ping_index(&self, pong: &Pong, socket: SocketAddr) -> Option<usize> {
         let remote_node = (pong.pubkey(), socket);
         // We can not just pop an entry from self.pings based on remote_node
         // contents - that value is attacker controlled and could invalidate an
         // in-flight ping.
-        let Some((index, _, (_timeout, hash))) = self.pings.get_full(&remote_node) else {
+        let (index, _, (_timeout, hash)) = self.pings.get_full(&remote_node)?;
+        // check only hash, a late Pong is still perfectly valid.
+        (*hash == pong.hash).then_some(index)
+    }
+
+    /// Returns true if this pong answers a ping this node has outstanding.
+    /// Does NOT verify the signature, caller should verify sender signature
+    /// before fully confirming the Pong.
+    pub fn has_matching_ping(&self, pong: &Pong, socket: SocketAddr) -> bool {
+        self.matching_ping_index(pong, socket).is_some()
+    }
+
+    /// Checks if the pong hash matches a ping message sent out previously.
+    /// If found, it marks remote node as verified at current timestamp and returns true.
+    /// Does not verify the signature. Caller MUST have called `pong.verify()` to
+    /// confirm sender's identity first.
+    pub fn add(&mut self, pong: &Pong, socket: SocketAddr, now: Instant) -> bool {
+        let Some(index) = self.matching_ping_index(pong, socket) else {
             return false;
         };
-        // check only hash, a late Pong is still perfectly valid.
-        if *hash != pong.hash {
-            return false;
-        }
-        // at this point we are certain the pong is valid.
         self.pings.swap_remove_index(index);
-        self.pongs.put(remote_node, now);
+        self.pongs.put((pong.pubkey(), socket), now);
         if let Some(sent_time) = self.ping_times.pop(&socket.ip())
             && should_report_message_signature(
                 pong.signature(),
@@ -529,45 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wincode_compatibility_ping() {
-        let mut rng = rand::rng();
-        for _ in 0..1000 {
-            let keypair = Keypair::new();
-            let ping = Ping::<32>::new(rng.random(), &keypair);
-
-            let bincode_bytes = bincode::serialize(&ping).unwrap();
-            let wincode_decoded: Ping<32> = wincode::deserialize(&bincode_bytes).unwrap();
-            assert_eq!(ping, wincode_decoded);
-
-            let wincode_bytes = wincode::serialize(&ping).unwrap();
-            let bincode_decoded: Ping<32> = bincode::deserialize(&wincode_bytes).unwrap();
-            assert_eq!(ping, bincode_decoded);
-
-            assert_eq!(bincode_bytes, wincode_bytes);
-        }
-    }
-
-    #[test]
-    fn test_wincode_compatibility_pong() {
-        let mut rng = rand::rng();
-        for _ in 0..1000 {
-            let keypair = Keypair::new();
-            let ping = Ping::<32>::new(rng.random(), &keypair);
-            let pong = Pong::new(&ping, &keypair);
-
-            let bincode_bytes = bincode::serialize(&pong).unwrap();
-            let wincode_decoded: Pong = wincode::deserialize(&bincode_bytes).unwrap();
-            assert_eq!(pong, wincode_decoded);
-
-            let wincode_bytes = wincode::serialize(&pong).unwrap();
-            let bincode_decoded: Pong = bincode::deserialize(&wincode_bytes).unwrap();
-            assert_eq!(pong, bincode_decoded);
-
-            assert_eq!(bincode_bytes, wincode_bytes);
-        }
-    }
-
-    #[test]
     fn test_ping_cache_full_no_stale() {
         // Verify that when the pings cache is at capacity and all entries are
         // fresh, new pings are declined rather than evicting in-flight ones.
@@ -672,6 +642,69 @@ mod tests {
             cap,
             "Net size unchanged: one evicted, one inserted"
         );
+    }
+
+    #[test]
+    fn test_add_consumes_challenge_but_has_matching_ping_does_not() {
+        let mut rng = rand::rng();
+        let this_node = Keypair::new();
+        let now = Instant::now();
+        let mut cache = PingCache::<32>::new(
+            GOSSIP_PING_CACHE_TTL,
+            GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS,
+            /*cap=*/ 1000,
+        );
+        let socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 10), 8000));
+        let keypair = Keypair::new();
+        let node = (keypair.pubkey(), socket);
+
+        let stray = Pong::new(&Ping::<32>::new(rng.random(), &keypair), &keypair);
+        assert!(!cache.has_matching_ping(&stray, socket));
+        assert!(!cache.add(&stray, socket, now));
+        assert!(
+            cache.pongs.get(&node).is_none(),
+            "a pong answering no issued challenge must not verify the node"
+        );
+
+        let (check, ping) = cache.check(&mut rng, &this_node, now, node);
+        assert!(!check);
+        let pong = Pong::new(&ping.expect("first check must issue a ping"), &keypair);
+        assert_eq!(cache.pings.len(), 1);
+
+        let other_socket = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(12, 12, 12, 12), 8001));
+        assert!(
+            !cache.add(&pong, other_socket, now),
+            "the pong must only match the socket it was challenged on"
+        );
+        assert_eq!(
+            cache.pings.len(),
+            1,
+            "a miss must not consume the challenge"
+        );
+
+        assert!(cache.has_matching_ping(&pong, socket));
+        assert_eq!(
+            cache.pings.len(),
+            1,
+            "a peek must leave the challenge outstanding for the verified pong"
+        );
+        assert!(
+            cache.pongs.get(&node).is_none(),
+            "node must stay unverified until add is called"
+        );
+
+        assert!(cache.add(&pong, socket, now));
+        assert_eq!(cache.pings.len(), 0, "matching ping must be consumed");
+        assert!(
+            cache.check(&mut rng, &this_node, now, node).0,
+            "add must mark the node verified"
+        );
+
+        assert!(
+            !cache.has_matching_ping(&pong, socket),
+            "the consumed challenge must not match a replay"
+        );
+        assert!(!cache.add(&pong, socket, now));
     }
 
     #[test]

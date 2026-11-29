@@ -18,9 +18,6 @@ pub enum SnapshotError {
     #[error("AccountsFile error: {0}")]
     AccountsFileError(#[from] AccountsFileError),
 
-    #[error("serialization error: {0}")]
-    Serialize(#[from] bincode::Error),
-
     #[error("deserialization error: {0}")]
     DeserializeWincode(#[from] wincode::ReadError),
 
@@ -210,6 +207,9 @@ pub enum AddBankSnapshotError {
 
     #[error("failed to write storages list: {0}")]
     WriteStoragesList(#[source] Box<SnapshotError>),
+
+    #[error("failed to write startup hints: {0}")]
+    WriteStartupHints(#[source] Box<SnapshotError>),
 
     #[error("failed to write snapshot version file '{1}': {0}")]
     WriteSnapshotVersionFile(#[source] io::Error, PathBuf),

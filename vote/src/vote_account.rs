@@ -1,18 +1,20 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::field_qualifiers;
-// The rng traits come straight from `rand` when sampling for tests, and from frozen-abi's re-export
-// when sampling for abi digests (which enables `frozen-abi` without the `rand` dependency). Both
+// The rng traits come straight from `rand` when sampling for tests, and from the stable-abi re-export
+// when sampling for abi digests (which enables `stable-abi` without the `rand` dependency). Both
 // resolve to the same `rand` crate, so `sample_vote_account` is shared between the two.
 #[cfg(feature = "dev-context-only-utils")]
 use rand::{Rng, RngCore};
-#[cfg(all(feature = "frozen-abi", not(feature = "dev-context-only-utils")))]
+#[cfg(all(feature = "stable-abi", not(feature = "dev-context-only-utils")))]
 use solana_frozen_abi::rand::{Rng, RngCore};
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample};
 use {
     crate::vote_state_view::VoteStateView,
     log::*,
     serde::{Deserialize, Deserializer, Serialize, ser::Serializer},
     solana_account::{AccountSharedData, ReadableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction::SchemaWrite,
     std::{
@@ -27,8 +29,9 @@ use {
         ReadError, ReadResult, SchemaRead, TypeMeta, WriteResult, config::Config, io::Reader,
     },
 };
-#[cfg(any(feature = "dev-context-only-utils", feature = "frozen-abi"))]
+#[cfg(any(feature = "dev-context-only-utils", feature = "stable-abi"))]
 use {
+    solana_account::{Account, state_traits::StateMutWincode as _},
     solana_bls_signatures::Keypair as BLSKeypair,
     solana_clock::Clock,
     solana_keypair::Keypair,
@@ -38,7 +41,6 @@ use {
     },
 };
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoteAccount(Arc<VoteAccountInner>);
 
@@ -50,7 +52,6 @@ pub enum Error {
     InvalidOwner(/*owner:*/ Pubkey),
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 #[derive(Debug)]
 struct VoteAccountInner {
     account: AccountSharedData,
@@ -58,7 +59,7 @@ struct VoteAccountInner {
 }
 
 pub type VoteAccountsHashMap = HashMap<Pubkey, (/*stake:*/ u64, VoteAccount)>;
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample, StableAbi, StableAbiSample))]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 #[cfg_attr(
     feature = "dev-context-only-utils",
@@ -67,7 +68,7 @@ pub type VoteAccountsHashMap = HashMap<Pubkey, (/*stake:*/ u64, VoteAccount)>;
 pub struct VoteAccounts {
     vote_accounts: Arc<VoteAccountsHashMap>,
     // Inner Arc is meant to implement copy-on-write semantics.
-    #[cfg_attr(feature = "frozen-abi", stable_abi_sample(with = "Default::default()"))]
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
     #[serde(skip)]
     #[wincode(skip)]
     staked_nodes: OnceLock<
@@ -122,8 +123,8 @@ impl VoteAccount {
 
     /// Samples a valid, parseable vote account (owner = vote program, data = a well-formed
     /// `VoteStateV4` with a real BLS keypair derived from `rng`) from `rng`. Shared by `new_random`
-    /// and the frozen-abi `StableAbi` sampler.
-    #[cfg(any(feature = "dev-context-only-utils", feature = "frozen-abi"))]
+    /// and the `StableAbi` sampler.
+    #[cfg(any(feature = "dev-context-only-utils", feature = "stable-abi"))]
     fn sample_vote_account(rng: &mut (impl RngCore + ?Sized)) -> VoteAccount {
         const BLS_KEYPAIR_DERIVE_SEED: &[u8; 9] = b"alpenglow";
 
@@ -153,14 +154,15 @@ impl VoteAccount {
             &Pubkey::from(rng.random::<[u8; 32]>()),
             &clock,
         );
-        let data = wincode::serialize(&VoteStateVersions::new_v4(vote_state)).unwrap();
-        let mut account = AccountSharedData::new(
+        let mut account = Account::new_data(
             rng.random(), // lamports
-            data.len(),
+            &VoteStateVersions::new_v4(vote_state),
             &solana_sdk_ids::vote::id(), // owner
-        );
-        account.set_data_from_slice(&data);
-        VoteAccount::try_from(account).unwrap()
+        )
+        .unwrap();
+        // Pin the sample, so frozen ABI digests don't follow solana-account's default.
+        account.rent_epoch = 0;
+        VoteAccount::try_from(AccountSharedData::from(account)).unwrap()
     }
 }
 
@@ -213,17 +215,25 @@ impl VoteAccounts {
         &self,
         max_vote_accounts: usize,
         minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
     ) -> VoteAccounts {
         assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
         let capacity = max_vote_accounts.min(self.vote_accounts.len());
         let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
         for (pubkey, (stake, vote_account)) in self.vote_accounts.iter() {
-            let has_bls = vote_account
-                .vote_state_view()
-                .bls_pubkey_compressed()
-                .is_some();
+            let vote_state_view = vote_account.vote_state_view();
+            let has_bls = vote_state_view.bls_pubkey_compressed().is_some();
             let has_stake = *stake != 0u64;
-            let has_balance = vote_account.lamports() >= minimum_vote_account_balance;
+            // Pending delegator rewards are deducted at the start of the epoch,
+            // so this operation reflects the actual expected balance
+            let available_balance = if block_revenue_sharing {
+                vote_account
+                    .lamports()
+                    .saturating_sub(vote_state_view.pending_delegator_rewards())
+            } else {
+                vote_account.lamports()
+            };
+            let has_balance = available_balance >= minimum_vote_account_balance;
 
             if !has_bls || !has_stake || !has_balance {
                 continue;
@@ -286,6 +296,13 @@ impl VoteAccounts {
         self.vote_accounts
             .iter()
             .map(|(vote_pubkey, (_stake, vote_account))| (vote_pubkey, vote_account))
+    }
+
+    /// Helper used if some other kind of iterator is needed directly on the
+    /// inner HashMap. In general, prefer using any other getter, such as
+    /// `iter()`, `delegated_starkes()`, `get()`, or `get_delegated_stake()`
+    pub fn inner(&self) -> &VoteAccountsHashMap {
+        &self.vote_accounts
     }
 
     pub fn delegated_stakes(&self) -> impl Iterator<Item = (&Pubkey, u64)> {
@@ -421,7 +438,7 @@ impl VoteAccounts {
     }
 }
 
-#[cfg(feature = "frozen-abi")]
+#[cfg(feature = "stable-abi")]
 impl solana_frozen_abi::stable_abi::StableAbi for VoteAccount {
     fn random_with_context(rng: &mut (impl RngCore + ?Sized), _ctx: ()) -> Self {
         Self::sample_vote_account(rng)

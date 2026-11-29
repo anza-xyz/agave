@@ -1,7 +1,6 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
-    assert_matches::assert_matches,
-    solana_account::state_traits::StateMut,
+    solana_account::state_traits::StateMutWincode as _,
     solana_cli::{
         check_balance,
         cli::{CliCommand, CliConfig, process_command, request_and_confirm_airdrop},
@@ -31,6 +30,7 @@ use {
         state::{Lockup, StakeAuthorize, StakeStateV2},
     },
     solana_test_validator::{TestValidator, TestValidatorGenesis},
+    std::assert_matches,
     test_case::test_case,
 };
 

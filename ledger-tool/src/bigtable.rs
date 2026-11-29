@@ -37,7 +37,7 @@ use {
         bigtable_upload::ConfirmedBlockUploadConfig,
         blockstore::Blockstore,
         blockstore_options::AccessType,
-        shred::{ProcessShredsStats, ReedSolomonCache, Shred, Shredder},
+        shred::{ProcessShredsStats, Shred, Shredder},
     },
     solana_pubkey::Pubkey,
     solana_shred_version::compute_shred_version,
@@ -379,20 +379,16 @@ fn append_component_shreds(
     next_shred_index: &mut u32,
     next_code_index: &mut u32,
     chained_merkle_root: &mut Hash,
-    reed_solomon_cache: &ReedSolomonCache,
 ) {
-    let shreds: Vec<_> = shredder
-        .make_merkle_shreds_from_component(
-            keypair,
-            component,
-            is_last_in_slot,
-            *chained_merkle_root,
-            *next_shred_index,
-            *next_code_index,
-            reed_solomon_cache,
-            &mut ProcessShredsStats::default(),
-        )
-        .collect();
+    let shreds = shredder.make_merkle_shreds_from_component(
+        keypair,
+        component,
+        is_last_in_slot,
+        *chained_merkle_root,
+        *next_shred_index,
+        *next_code_index,
+        &mut ProcessShredsStats::default(),
+    );
     if let Some(last_data_shred) = shreds.iter().filter(|shred| shred.is_data()).last() {
         *next_shred_index = last_data_shred.index() + 1;
         *chained_merkle_root = last_data_shred
@@ -416,7 +412,6 @@ fn make_alpenglow_shreds(
 ) -> Result<Vec<Shred>, Box<dyn Error>> {
     let shredder = Shredder::new(slot, block.parent_slot, 0, shred_config.shred_version)?;
     let mut chained_merkle_root = Hash::default();
-    let reed_solomon_cache = ReedSolomonCache::default();
     let mut data_shreds = Vec::new();
     let mut next_shred_index = 0;
     let mut next_code_index = 0;
@@ -440,7 +435,6 @@ fn make_alpenglow_shreds(
             &mut next_shred_index,
             &mut next_code_index,
             &mut chained_merkle_root,
-            &reed_solomon_cache,
         );
     }
 
@@ -589,9 +583,9 @@ async fn shreds(
                 Hash::default(), // chained_merkle_root
                 0,               // next_shred_index
                 0,               // next_code_index
-                &ReedSolomonCache::default(),
                 &mut ProcessShredsStats::default(),
             )
+            .into_iter()
             .filter(Shred::is_data)
             .collect();
         blockstore.insert_shreds(data_shreds, false)?;
@@ -1847,6 +1841,7 @@ fn missing_blocks(reference: &[Slot], owned: &[Slot]) -> MissingBlocksData {
 mod tests {
     use {
         super::*,
+        agave_votor_messages::consensus_message::BlockId,
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_entry::block_component::{BlockFooterV1, BlockHeaderV1, GenesisCertBlockMarker},
     };
@@ -1887,12 +1882,12 @@ mod tests {
         let markers = BlockMarkers {
             header: VersionedBlockMarker::from_block_header(BlockHeaderV1 {
                 parent_slot,
-                parent_block_id: Hash::default(),
+                parent_block_id: BlockId::default(),
             }),
             genesis: Some(VersionedBlockMarker::from_genesis_cert_block_marker(
                 GenesisCertBlockMarker {
                     slot: 42,
-                    block_id: blockhash,
+                    block_id: BlockId::from(blockhash),
                     bls_signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
                     bitmap: vec![1, 2, 3],
                 },

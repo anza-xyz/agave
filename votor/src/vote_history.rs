@@ -1,10 +1,15 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     super::vote_history_storage::{
         Result, SavedVoteHistory, SavedVoteHistoryVersions, VoteHistoryStorage,
     },
-    agave_votor_messages::{consensus_message::Block, vote::Vote, wire::VotePayloadToSign},
+    agave_votor_messages::{
+        consensus_message::{Block, BlockId},
+        vote::Vote,
+        wire::VotePayloadToSign,
+    },
     solana_clock::Slot,
-    solana_hash::Hash,
     solana_keypair::Keypair,
     solana_pubkey::Pubkey,
     std::collections::{HashMap, HashSet, hash_map::Entry},
@@ -33,8 +38,8 @@ impl VoteHistoryVersions {
 }
 
 #[cfg_attr(
-    feature = "frozen-abi",
-    derive(AbiExample, StableAbi, StableAbiSample),
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
     frozen_abi(
         abi_digest = "MYpTecggZfULsn6SC1bojefNFK1R5kjBZg7wE8H8dHF",
         abi_serializer = "wincode"
@@ -49,12 +54,12 @@ pub struct VoteHistory {
     voted: HashSet<Slot>,
 
     /// The blocks for which this node has cast a notarization vote
-    /// In the format of slot, block_id, bank_hash
-    voted_notar: HashMap<Slot, Hash>,
+    /// In the format of slot, block_id
+    voted_notar: HashMap<Slot, BlockId>,
 
     /// The blocks for which this node has cast a notarization fallback
     /// vote in this slot
-    voted_notar_fallback: HashMap<Slot, HashSet<Hash>>,
+    voted_notar_fallback: HashMap<Slot, HashSet<BlockId>>,
 
     /// The slots for which this node has cast a skip fallback vote
     voted_skip_fallback: HashSet<Slot>,
@@ -72,10 +77,10 @@ pub struct VoteHistory {
     /// All votes cast for a `slot`, for use in refresh
     votes_cast: HashMap<Slot, Vec<VotePayloadToSign>>,
 
-    /// Blocks which have a notarization certificate via the certificate pool
+    /// Blocks which have a notarization certificate via the consensus pool
     notarized_blocks: HashSet<Block>,
 
-    /// Slots which have a parent ready condition via the certificate pool
+    /// Slots which have a parent ready condition via the consensus pool
     parent_ready_slots: HashMap<Slot, HashSet<Block>>,
 
     /// The latest root set by the voting loop. The above structures will not
@@ -98,14 +103,42 @@ impl VoteHistory {
         self.voted.contains(&slot)
     }
 
+    /// Initialize vote history at the Alpenglow genesis block. The genesis vote
+    /// is cast and refreshed outside Votor during migration, so its voted and
+    /// notarized state is initialized without adding it to `votes_cast`.
+    pub fn initialize_genesis(&mut self, genesis_block: Block) {
+        if genesis_block.slot < self.root {
+            return;
+        }
+        if let Some(block_id) = self.voted_notar.get(&genesis_block.slot) {
+            assert_eq!(
+                *block_id, genesis_block.block_id,
+                "genesis block does not match existing notarization vote for slot {}",
+                genesis_block.slot,
+            );
+        }
+        assert!(
+            self.notarized_blocks.iter().all(|block| {
+                block.slot != genesis_block.slot || block.block_id == genesis_block.block_id
+            }),
+            "genesis block does not match existing notarized block for slot {}",
+            genesis_block.slot,
+        );
+        self.set_root(genesis_block.slot);
+        self.voted.insert(genesis_block.slot);
+        self.voted_notar
+            .insert(genesis_block.slot, genesis_block.block_id);
+        self.notarized_blocks.insert(genesis_block);
+    }
+
     /// The block for which we voted notarize in slot `slot`
-    pub fn voted_notar(&self, slot: Slot) -> Option<Hash> {
+    pub fn voted_notar(&self, slot: Slot) -> Option<BlockId> {
         assert!(slot >= self.root);
         self.voted_notar.get(&slot).copied()
     }
 
-    /// Whether we voted notarize fallback in `slot` for block `(block_id, bank_hash)`
-    pub fn voted_notar_fallback(&self, slot: Slot, block_id: Hash) -> bool {
+    /// Whether we voted notarize fallback in `slot` for block `block_id`
+    pub fn voted_notar_fallback(&self, slot: Slot, block_id: BlockId) -> bool {
         assert!(slot >= self.root);
         self.voted_notar_fallback
             .get(&slot)
@@ -124,7 +157,7 @@ impl VoteHistory {
         self.skipped.contains(&slot)
     }
 
-    /// Have we casted a finalization vote for `slot`
+    /// Have we cast a finalization vote for `slot`
     pub fn its_over(&self, slot: Slot) -> bool {
         assert!(slot >= self.root);
         self.its_over.contains(&slot)
@@ -142,7 +175,7 @@ impl VoteHistory {
             .collect()
     }
 
-    /// Have we casted a bad window vote for `slot`:
+    /// Have we cast a bad window vote for `slot`:
     /// - Skip
     /// - Notarize fallback
     /// - Skip fallback
@@ -351,7 +384,7 @@ mod test {
         assert!(vote_history.votes_cast_since(0).is_empty());
 
         // Vote Notarize on slot 1
-        let block_id_1 = Hash::new_unique();
+        let block_id_1 = BlockId::new_unique();
         let vote_notarize_1 = Vote::new_notarization_vote(Block {
             slot: 1,
             block_id: block_id_1,
@@ -388,7 +421,7 @@ mod test {
         assert!(vote_history.bad_window(2));
 
         // Now vote NotarizeFallback on slot 2
-        let block_id_2 = Hash::new_unique();
+        let block_id_2 = BlockId::new_unique();
         let vote_notarize_fallback_2 = Vote::new_notarization_fallback_vote(Block {
             slot: 2,
             block_id: block_id_2,
@@ -412,7 +445,7 @@ mod test {
         assert!(vote_history.bad_window(2));
 
         // Vote Notarize on slot 3
-        let block_id_3 = Hash::new_unique();
+        let block_id_3 = BlockId::new_unique();
         let vote_notarize_3 = Vote::new_notarization_vote(Block {
             slot: 3,
             block_id: block_id_3,
@@ -477,20 +510,65 @@ mod test {
     }
 
     #[test]
+    fn test_initialize_genesis() {
+        let mut vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
+        vote_history.add_vote(Vote::new_skip_vote(1));
+        let genesis_block = Block::new_unique(2);
+        vote_history.initialize_genesis(genesis_block);
+        vote_history.initialize_genesis(genesis_block);
+
+        assert_eq!(vote_history.root(), 2);
+        assert!(vote_history.voted(2));
+        assert_eq!(vote_history.voted_notar(2), Some(genesis_block.block_id));
+        assert!(vote_history.is_block_notarized(&genesis_block));
+        assert!(!vote_history.skipped(2));
+        assert!(vote_history.votes_cast_since(0).is_empty());
+
+        let old_genesis_block = Block::new_unique(1);
+        vote_history.initialize_genesis(old_genesis_block);
+        assert_eq!(vote_history.root(), 2);
+        assert!(vote_history.voted(2));
+        assert_eq!(vote_history.voted_notar(2), Some(genesis_block.block_id));
+        assert!(vote_history.is_block_notarized(&genesis_block));
+        assert!(!vote_history.is_block_notarized(&old_genesis_block));
+    }
+
+    #[test]
+    #[should_panic(expected = "genesis block does not match existing notarization vote")]
+    fn test_initialize_genesis_panics_on_voted_notar_mismatch() {
+        let mut vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
+        let genesis_block = Block::new_unique(2);
+        vote_history
+            .voted_notar
+            .insert(genesis_block.slot, BlockId::new_unique());
+
+        vote_history.initialize_genesis(genesis_block);
+    }
+
+    #[test]
+    #[should_panic(expected = "genesis block does not match existing notarized block")]
+    fn test_initialize_genesis_panics_on_notarized_block_mismatch() {
+        let mut vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
+        let genesis_block = Block::new_unique(2);
+        vote_history
+            .voted_notar
+            .insert(genesis_block.slot, genesis_block.block_id);
+        vote_history
+            .notarized_blocks
+            .insert(Block::new_unique(genesis_block.slot));
+
+        vote_history.initialize_genesis(genesis_block);
+    }
+
+    #[test]
     fn test_add_notarized_blocks() {
         let mut vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
-        let block_1 = Block {
-            slot: 1,
-            block_id: Hash::new_unique(),
-        };
+        let block_1 = Block::new_unique(1);
         assert!(!vote_history.is_block_notarized(&block_1));
         vote_history.add_block_notarized(block_1);
         assert!(vote_history.is_block_notarized(&block_1));
 
-        let block_2 = Block {
-            slot: 2,
-            block_id: Hash::new_unique(),
-        };
+        let block_2 = Block::new_unique(2);
         assert!(!vote_history.is_block_notarized(&block_2));
         vote_history.add_block_notarized(block_2);
         assert!(vote_history.is_block_notarized(&block_2));
@@ -509,10 +587,7 @@ mod test {
     fn test_add_parent_ready() {
         let mut vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
         assert_eq!(vote_history.highest_parent_ready_slot(), None);
-        let block_0 = Block {
-            slot: 0,
-            block_id: Hash::new_unique(),
-        };
+        let block_0 = Block::new_unique(0);
         vote_history.add_parent_ready(1, block_0);
         assert!(vote_history.is_parent_ready(1, &block_0));
         assert_eq!(vote_history.highest_parent_ready_slot(), Some(1));
@@ -523,14 +598,8 @@ mod test {
         assert_eq!(vote_history.highest_parent_ready_slot(), Some(1));
 
         // Add parent ready for slot 2
-        let block_2_0 = Block {
-            slot: 1,
-            block_id: Hash::new_unique(),
-        };
-        let block_2_1 = Block {
-            slot: 1,
-            block_id: Hash::new_unique(),
-        };
+        let block_2_0 = Block::new_unique(1);
+        let block_2_1 = Block::new_unique(1);
         assert!(vote_history.add_parent_ready(2, block_2_0));
         assert!(vote_history.is_parent_ready(2, &block_2_0));
         assert_eq!(vote_history.highest_parent_ready_slot(), Some(2));
@@ -565,10 +634,7 @@ mod test {
         let vote_history_storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
 
         // Add Notarize on 1 and Skip on 2
-        let vote_1 = Vote::new_notarization_vote(Block {
-            slot: 1,
-            block_id: Hash::new_unique(),
-        });
+        let vote_1 = Vote::new_unique_notar(1);
         let vote_2 = Vote::new_skip_vote(2);
         vote_history.add_vote(vote_1);
         vote_history.add_vote(vote_2);

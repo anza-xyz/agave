@@ -21,10 +21,12 @@ name = "solana_entry"
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = []
+dev-context-only-utils = ["agave-votor-messages/dev-context-only-utils"]
 
 [dependencies]
+agave-transaction-view = { workspace = true }
 agave-votor-messages = { workspace = true }
+bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 num_cpus = { workspace = true }
@@ -37,7 +39,6 @@ solana-cost-model = { workspace = true }
 solana-hash = { workspace = true, features = ["wincode"] }
 solana-measure = { workspace = true }
 solana-merkle-tree = { workspace = true }
-solana-message = { workspace = true }
 solana-packet = { workspace = true }
 solana-perf = { workspace = true }
 solana-runtime-transaction = { workspace = true }
@@ -51,9 +52,7 @@ wincode = { workspace = true }
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "../reserved-account-keys", features = ["agave-unstable-api"] }
-assert_matches = { workspace = true }
 criterion = { workspace = true }
-proptest = { workspace = true }
 rand = { workspace = true }
 solana-entry = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-keypair = { workspace = true }
@@ -64,6 +63,7 @@ solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-system-transaction = { workspace = true }
 solana-transaction = { workspace = true, features = ["verify"] }
+test-case = { workspace = true }
 
 [[bench]]
 name = "verify_signatures"

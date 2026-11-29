@@ -24,7 +24,7 @@ agave-unstable-api = []
 
 [dependencies]
 agave-fs = { workspace = true }
-bincode = { workspace = true }
+agave-worker-pool = { workspace = true }
 bzip2 = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
@@ -40,7 +40,6 @@ solana-lattice-hash = { workspace = true }
 solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
-symlink = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -49,7 +48,7 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
-assert_matches = { workspace = true }
+agave-snapshots = { path = ".", features = ["agave-unstable-api"] }
 solana-hash = { workspace = true, features = ["atomic"] }
 
 [lints]

@@ -1,9 +1,9 @@
 //! Defines aggregates used for vote rewards.
 
 use {
+    crate::consensus_message::BlockId,
     solana_bls_signatures::SignatureCompressed as BLSSignatureCompressed,
     solana_clock::Slot,
-    solana_hash::Hash,
     solana_short_vec::ShortU16,
     solana_signer_store::EncodeError,
     thiserror::Error,
@@ -68,6 +68,19 @@ impl SkipRewardCertificate {
     pub fn into_bitmap(self) -> Vec<u8> {
         self.bitmap
     }
+
+    /// Returns every field of the certificate. Callers that must not
+    /// silently ignore new fields (e.g. the geyser boundary conversion)
+    /// bind this tuple exhaustively, so growing it breaks them at compile
+    /// time.
+    pub fn as_parts(&self) -> (Slot, &BLSSignatureCompressed, &[u8]) {
+        let Self {
+            slot,
+            signature,
+            bitmap,
+        } = self;
+        (*slot, signature, bitmap)
+    }
 }
 
 /// Reward certificate for the validators that voted notar.
@@ -76,7 +89,7 @@ pub struct NotarRewardCertificate {
     /// The slot the certificate is for.
     pub slot: Slot,
     /// The block id the certificate is for.
-    pub block_id: Hash,
+    pub block_id: BlockId,
     /// The signature.
     #[wincode(with = "PodBLSSignatureCompressed")]
     pub signature: BLSSignatureCompressed,
@@ -89,7 +102,7 @@ impl NotarRewardCertificate {
     /// Returns a new instance of [`NotarRewardCertificate`].
     pub fn try_new(
         slot: Slot,
-        block_id: Hash,
+        block_id: BlockId,
         signature: BLSSignatureCompressed,
         bitmap: Vec<u8>,
     ) -> Result<Self, RewardCertError> {
@@ -107,6 +120,20 @@ impl NotarRewardCertificate {
     /// Returns a reference to the bitmap.
     pub fn bitmap(&self) -> &[u8] {
         &self.bitmap
+    }
+
+    /// Returns every field of the certificate. Callers that must not
+    /// silently ignore new fields (e.g. the geyser boundary conversion)
+    /// bind this tuple exhaustively, so growing it breaks them at compile
+    /// time.
+    pub fn as_parts(&self) -> (Slot, &BlockId, &BLSSignatureCompressed, &[u8]) {
+        let Self {
+            slot,
+            block_id,
+            signature,
+            bitmap,
+        } = self;
+        (*slot, block_id, signature, bitmap)
     }
 
     /// Returns the bitmap consuming self.

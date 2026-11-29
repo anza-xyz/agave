@@ -2,8 +2,8 @@ use {
     super::{
         Field, Result, VoteStateViewError,
         field_frames::{
-            AuthorizedVotersListFrame, EpochCreditsListFrame, LandedVotesListFrame, ListFrame,
-            PriorVotersFrame, RootSlotFrame,
+            AccumulatedLamportsListFrame, AuthorizedVotersListFrame, LandedVotesListFrame,
+            ListFrame, PriorVotersFrame, RootSlotFrame,
         },
     },
     solana_pubkey::Pubkey,
@@ -12,12 +12,11 @@ use {
 };
 
 #[derive(Debug, PartialEq, Clone)]
-#[cfg_attr(feature = "frozen-abi", derive(AbiExample))]
 pub(super) struct VoteStateFrameV3 {
     pub(super) votes_frame: LandedVotesListFrame,
     pub(super) root_slot_frame: RootSlotFrame,
     pub(super) authorized_voters_frame: AuthorizedVotersListFrame,
-    pub(super) epoch_credits_frame: EpochCreditsListFrame,
+    pub(super) epoch_credits_frame: AccumulatedLamportsListFrame,
 }
 
 impl VoteStateFrameV3 {
@@ -30,7 +29,7 @@ impl VoteStateFrameV3 {
         let root_slot_frame = RootSlotFrame::read(&mut cursor)?;
         let authorized_voters_frame = AuthorizedVotersListFrame::read(&mut cursor)?;
         PriorVotersFrame::read(&mut cursor);
-        let epoch_credits_frame = EpochCreditsListFrame::read(&mut cursor)?;
+        let epoch_credits_frame = AccumulatedLamportsListFrame::read(&mut cursor)?;
         cursor.consume(core::mem::size_of::<BlockTimestamp>());
         // trailing bytes are allowed. consistent with default behavior of
         // function bincode::deserialize
@@ -109,7 +108,7 @@ mod tests {
     fn test_try_new_zeroed() {
         let target_vote_state = VoteStateV3::default();
         let target_vote_state_versions = VoteStateVersions::V3(Box::new(target_vote_state));
-        let mut bytes = bincode::serialize(&target_vote_state_versions).unwrap();
+        let mut bytes = wincode::serialize(&target_vote_state_versions).unwrap();
 
         for i in 0..bytes.len() {
             let vote_state_frame = VoteStateFrameV3::try_new(&bytes[..i]);
@@ -131,7 +130,7 @@ mod tests {
                         has_root_slot: false,
                     },
                     authorized_voters_frame: AuthorizedVotersListFrame { len: 0 },
-                    epoch_credits_frame: EpochCreditsListFrame { len: 0 },
+                    epoch_credits_frame: AccumulatedLamportsListFrame { len: 0 },
                 })
             );
         }
@@ -148,7 +147,7 @@ mod tests {
         });
 
         let target_vote_state_versions = VoteStateVersions::V3(Box::new(target_vote_state));
-        let mut bytes = bincode::serialize(&target_vote_state_versions).unwrap();
+        let mut bytes = wincode::serialize(&target_vote_state_versions).unwrap();
 
         for i in 0..bytes.len() {
             let vote_state_frame = VoteStateFrameV3::try_new(&bytes[..i]);
@@ -170,7 +169,7 @@ mod tests {
                         has_root_slot: true,
                     },
                     authorized_voters_frame: AuthorizedVotersListFrame { len: 1 },
-                    epoch_credits_frame: EpochCreditsListFrame { len: 1 },
+                    epoch_credits_frame: AccumulatedLamportsListFrame { len: 1 },
                 })
             );
         }

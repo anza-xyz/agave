@@ -2,18 +2,23 @@
 #![cfg(feature = "dev-context-only-utils")]
 
 use {
-    crate::{bank::Bank, static_ids},
+    crate::{
+        alpenglow_epoch_type::REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT, bank::Bank,
+        block_component_processor::vote_reward::epoch_inflation_account_state::VOTE_REWARD_ACCOUNT_ADDR,
+        static_ids,
+    },
     agave_reserved_account_keys::ReservedAccountKeys,
+    agave_votor_messages::migration::GENESIS_CERTIFICATE_ACCOUNT,
     dashmap::DashSet,
     log::info,
     rayon::{
         iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator},
         prelude::ParallelSlice,
     },
-    solana_account::ReadableAccount,
+    solana_account::{ReadableAccount, state_traits::StateMutWincode as _},
     solana_accounts_db::{
         account_storage_entry::AccountStorageEntry,
-        accounts_db::{AccountsDb, GetUniqueAccountsResult, UpdateIndexThreadSelection},
+        accounts_db::{AccountsDb, GetUniqueAccountsResult},
         storable_accounts::StorableAccountsBySlot,
     },
     solana_clock::Slot,
@@ -65,6 +70,13 @@ impl<'a> SnapshotMinimizer<'a> {
         minimizer.add_accounts(Self::get_stake_accounts, "stake accounts");
         minimizer.add_accounts(Self::get_owner_accounts, "owner accounts");
         minimizer.add_accounts(Self::get_programdata_accounts, "programdata accounts");
+
+        // The minimized output is the next full snapshot: no incremental snapshot will
+        // build on an earlier one, so zero-lamport and tombstone retention is measured
+        // against this bank's slot
+        minimizer
+            .accounts_db()
+            .set_latest_full_snapshot_slot(minimizer.bank.slot());
 
         minimizer.minimize_accounts_db();
 
@@ -122,6 +134,11 @@ impl<'a> SnapshotMinimizer<'a> {
         static_ids::STATIC_IDS.iter().for_each(|pubkey| {
             self.minimized_account_set.insert(*pubkey);
         });
+        self.minimized_account_set
+            .insert(*GENESIS_CERTIFICATE_ACCOUNT);
+        self.minimized_account_set.insert(*VOTE_REWARD_ACCOUNT_ADDR);
+        self.minimized_account_set
+            .insert(*REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT);
     }
 
     /// Used to get reserved accounts in `minimize`
@@ -176,7 +193,7 @@ impl<'a> SnapshotMinimizer<'a> {
             .filter_map(|account| {
                 if let Ok(UpgradeableLoaderState::Program {
                     programdata_address,
-                }) = bincode::deserialize(account.data())
+                }) = account.state()
                 {
                     Some(programdata_address)
                 } else {
@@ -317,21 +334,16 @@ impl<'a> SnapshotMinimizer<'a> {
             let storable_accounts =
                 StorableAccountsBySlot::new(slot, &accounts, self.accounts_db());
 
-            self.accounts_db().store_accounts_for_shrink(
-                storable_accounts,
-                new_storage,
-                UpdateIndexThreadSelection::Inline,
-            );
+            self.accounts_db()
+                .store_accounts_for_shrink(&storable_accounts, new_storage);
 
+            new_storage.disable_remove_on_drop();
             new_storage.flush().unwrap();
         }
 
-        let mut dead_storages_this_time = self.accounts_db().mark_dirty_dead_stores(
-            slot,
-            true, // add_dirty_stores
-            shrink_in_progress,
-            false,
-        );
+        let mut dead_storages_this_time =
+            self.accounts_db()
+                .mark_dirty_dead_stores(slot, shrink_in_progress, false);
         dead_storages
             .lock()
             .unwrap()
@@ -359,11 +371,13 @@ mod tests {
             snapshot_minimizer::SnapshotMinimizer, snapshot_utils,
         },
         agave_snapshots::snapshot_config::SnapshotConfig,
+        agave_votor_messages::consensus_message::BlockId,
         dashmap::DashSet,
-        solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
+        solana_account::{
+            AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
+        },
         solana_accounts_db::accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
         solana_genesis_config::create_genesis_config,
-        solana_hash::Hash,
         solana_loader_v3_interface::state::UpgradeableLoaderState,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
@@ -456,7 +470,7 @@ mod tests {
 
         let pubkey = solana_pubkey::new_rand();
         let owner_pubkey = solana_pubkey::new_rand();
-        bank.store_account(&pubkey, &AccountSharedData::new(1, 0, &owner_pubkey));
+        bank.store_account(&pubkey, &AccountSharedData::empty(1, &owner_pubkey));
 
         let owner_accounts = DashSet::new();
         owner_accounts.insert(pubkey);
@@ -486,7 +500,7 @@ mod tests {
             programdata_address,
         };
 
-        let non_program_account = AccountSharedData::new(1, 0, &non_program_id);
+        let non_program_account = AccountSharedData::empty(1, &non_program_id);
         let mut program_account =
             AccountSharedData::new_data(40, &program, &bpf_loader_upgradeable::id()).unwrap();
         program_account.set_executable(true);
@@ -538,9 +552,8 @@ mod tests {
                 .collect();
 
             let some_lamport = 223;
-            let no_data = 0;
             let owner = *AccountSharedData::default().owner();
-            let account = AccountSharedData::new(some_lamport, no_data, &owner);
+            let account = AccountSharedData::empty(some_lamport, &owner);
 
             current_slot += 1;
 
@@ -581,7 +594,7 @@ mod tests {
         ); // snapshot slot is untouched, so still has all 300 accounts
     }
 
-    /// Purging an account from a filtered storage must decrement its ref count when the
+    /// Purging an account from a filtered storage must remove its slot list entry when the
     /// account is still alive in a later slot.
     #[test]
     fn test_minimize_accounts_db_unrefs_multi_ref_accounts() {
@@ -591,7 +604,7 @@ mod tests {
 
         let pubkey_keep = Pubkey::new_unique();
         let pubkey_multi = Pubkey::new_unique();
-        let account = AccountSharedData::new(223, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(223, &Pubkey::default());
 
         // pubkey_multi is stored in both slot 1 and slot 2; pubkey_keep keeps slot 1's
         // storage out of the dead slot set
@@ -599,18 +612,13 @@ mod tests {
             1,
             [(&pubkey_keep, &account), (&pubkey_multi, &account)].as_slice(),
         ));
-        accounts.add_root(1);
+        accounts.add_root_for_tests(1);
         accounts.store_for_tests((2, [(&pubkey_multi, &account)].as_slice()));
-        accounts.add_root(2);
+        accounts.add_root_for_tests(2);
         // Flush without clean so pubkey_multi keeps both slot list entries
         accounts.flush_rooted_accounts_cache_without_clean();
 
-        assert_eq!(
-            accounts
-                .accounts_index
-                .ref_count_from_storage(&pubkey_multi),
-            2
-        );
+        assert_eq!(accounts.accounts_index.slot_list_len(&pubkey_multi), 2);
 
         let minimized_account_set = DashSet::new();
         minimized_account_set.insert(pubkey_keep);
@@ -621,13 +629,152 @@ mod tests {
         };
         minimizer.minimize_accounts_db();
 
-        // filter_storage purged (pubkey_multi, slot 1) from the index, decrementing its
-        // ref count; the other entry keeps it alive
+        // filter_storage purged (pubkey_multi, slot 1) from the index; the slot 2 entry
+        // keeps it alive
+        assert_eq!(accounts.accounts_index.slot_list_len(&pubkey_multi), 1);
+    }
+
+    /// A dead slot whose storage carries a shrink-produced tombstone must still purge
+    /// cleanly: `minimize` declares the minimized bank's slot as the latest full snapshot
+    /// slot, so `purge_slot_storage` marks the tombstone-only remainder dead instead of
+    /// panicking.
+    #[test]
+    fn test_minimize_purges_dead_slot_with_tombstone() {
+        let (genesis_config, _) = create_genesis_config(1_000_000);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let accounts = &bank.accounts().accounts_db;
+
+        let zero_lamport_pubkey = Pubkey::new_unique();
+        let rewritten_pubkey = Pubkey::new_unique();
+        let open_account = AccountSharedData::empty(223, &Pubkey::default());
+        let closed_account = AccountSharedData::empty(0, &Pubkey::default());
+
+        // zero_lamport_pubkey is live in the first slot and zeroed out in tombstone_slot;
+        // rewritten_pubkey's tombstone_slot copy becomes dead bytes that make the storage
+        // worth shrinking; the filler accounts keep each storage alive
+        let mut slot = 1;
+        accounts.store_for_tests((slot, [(&zero_lamport_pubkey, &open_account)].as_slice()));
+        accounts.add_root_and_flush_write_cache(slot);
+        slot += 1;
+        let tombstone_slot = slot;
+        accounts.store_for_tests((
+            tombstone_slot,
+            [
+                (&zero_lamport_pubkey, &closed_account),
+                (&rewritten_pubkey, &open_account),
+                (&Pubkey::new_unique(), &open_account),
+            ]
+            .as_slice(),
+        ));
+        accounts.add_root_and_flush_write_cache(tombstone_slot);
+        slot += 1;
+        accounts.store_for_tests((slot, [(&rewritten_pubkey, &open_account)].as_slice()));
+        accounts.add_root_and_flush_write_cache(slot);
+
+        // With the latest full snapshot behind tombstone_slot, clean retains the
+        // zero-lamport single-ref account and shrink carries it forward as a tombstone:
+        // its bytes stay in tombstone_slot's storage while its index entry is removed
+        accounts.set_latest_full_snapshot_slot(tombstone_slot - 1);
+        accounts.clean_accounts_for_tests();
+        assert!(!accounts.contains(&zero_lamport_pubkey));
         assert_eq!(
             accounts
-                .accounts_index
-                .ref_count_from_storage(&pubkey_multi),
+                .storage
+                .get_slot_storage_entry(tombstone_slot)
+                .unwrap()
+                .num_alive_accounts(),
+            2
+        );
+
+        // No slot holds a minimized account, so all three are purged as dead slots;
+        // tombstone_slot's storage still carries the tombstone
+        let child_bank = Bank::new_from_parent(bank.clone(), *bank.leader(), slot + 1);
+        let child_bank = bank_forks
+            .write()
+            .unwrap()
+            .insert(child_bank)
+            .clone_without_scheduler();
+        SnapshotMinimizer::minimize(&child_bank, slot + 1, DashSet::new(), false);
+
+        assert!(
+            accounts
+                .get_storages(tombstone_slot - 1..=slot)
+                .0
+                .is_empty()
+        );
+    }
+
+    /// A storage that is already tombstone-only when `minimize` starts has no live index
+    /// entries, so `purge_slot_storage` finds nothing to reclaim; it must still remove
+    /// the storage rather than panicking.
+    #[test]
+    fn test_minimize_purges_tombstone_only_storage() {
+        let (genesis_config, _) = create_genesis_config(1_000_000);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let accounts = &bank.accounts().accounts_db;
+
+        let zero_lamport_pubkey = Pubkey::new_unique();
+        let rewritten_pubkey = Pubkey::new_unique();
+        let open_account = AccountSharedData::empty(223, &Pubkey::default());
+        let closed_account = AccountSharedData::empty(0, &Pubkey::default());
+
+        // zero_lamport_pubkey starts out live
+        let mut slot = 1;
+        accounts.store_for_tests((slot, [(&zero_lamport_pubkey, &open_account)].as_slice()));
+        accounts.add_root_and_flush_write_cache(slot);
+
+        // Zero out zero_lamport_pubkey; rewritten_pubkey's copy here becomes dead bytes
+        // that make the storage worth shrinking; no other account keeps it alive
+        slot += 1;
+        let tombstone_slot = slot;
+        // Keep the latest full snapshot behind tombstone_slot so its tombstone is retained
+        accounts.set_latest_full_snapshot_slot(tombstone_slot - 1);
+        accounts.store_for_tests((
+            tombstone_slot,
+            [
+                (&zero_lamport_pubkey, &closed_account),
+                (&rewritten_pubkey, &open_account),
+            ]
+            .as_slice(),
+        ));
+        accounts.add_root_and_flush_write_cache(tombstone_slot);
+
+        // Rewrite rewritten_pubkey, stranding its copy in tombstone_slot
+        slot += 1;
+        accounts.store_for_tests((slot, [(&rewritten_pubkey, &open_account)].as_slice()));
+        accounts.add_root_and_flush_write_cache(slot);
+
+        // The flushes above left tombstone_slot's storage holding only a tombstone
+        // not covered by the full snapshot so clean and shrink leave it untouched.
+        // When minimize is called, it is a tombstone-only storage which should be
+        // removed as a dead slot
+        accounts.clean_accounts_for_tests();
+        assert!(!accounts.contains(&zero_lamport_pubkey));
+        assert_eq!(
+            accounts
+                .storage
+                .get_slot_storage_entry(tombstone_slot)
+                .unwrap()
+                .num_alive_accounts(),
             1
+        );
+
+        // Minimize at the next slot: no stored slot holds a minimized account, so all are
+        // purged as dead slots; tombstone_slot's tombstone-only storage produces no index
+        // reclaims at all
+        let child_bank = Bank::new_from_parent(bank.clone(), *bank.leader(), slot + 1);
+        let child_bank = bank_forks
+            .write()
+            .unwrap()
+            .insert(child_bank)
+            .clone_without_scheduler();
+        SnapshotMinimizer::minimize(&child_bank, slot + 1, DashSet::new(), false);
+
+        assert!(
+            accounts
+                .get_storages(tombstone_slot - 1..=slot)
+                .0
+                .is_empty()
         );
     }
 
@@ -670,7 +817,7 @@ mod tests {
         )
         .unwrap();
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
         bank.squash();
         bank.force_flush_accounts_cache();
 
@@ -709,8 +856,6 @@ mod tests {
             None,
             None, // leader_for_tests
             None,
-            false,
-            false,
             false,
             accounts_db_config,
             None,

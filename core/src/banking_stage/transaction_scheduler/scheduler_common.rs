@@ -14,6 +14,7 @@ use {
     },
     crossbeam_channel::{Receiver, Sender, TryRecvError},
     itertools::izip,
+    solana_clock::Slot,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
 };
 
@@ -196,7 +197,7 @@ impl<Tx> SchedulingCommon<Tx> {
 
     /// Send a batch of transactions to the given thread's `ConsumeWork` channel.
     /// Returns the number of transactions sent.
-    pub fn send_batch(&mut self, thread_index: usize) -> Result<usize, SchedulerError> {
+    pub fn send_batch(&mut self, thread_index: usize, slot: Slot) -> Result<usize, SchedulerError> {
         if self.batches.ids[thread_index].is_empty() {
             return Ok(0);
         }
@@ -209,6 +210,7 @@ impl<Tx> SchedulingCommon<Tx> {
 
         let num_scheduled = ids.len();
         let work = ConsumeWork {
+            target_slot: slot,
             batch_id,
             ids,
             transactions,
@@ -223,9 +225,9 @@ impl<Tx> SchedulingCommon<Tx> {
 
     /// Send all batches of transactions to the worker threads.
     /// Returns the number of transactions sent.
-    pub fn send_batches(&mut self) -> Result<usize, SchedulerError> {
+    pub fn send_batches(&mut self, slot: Slot) -> Result<usize, SchedulerError> {
         (0..self.consume_work_senders.len())
-            .map(|thread_index| self.send_batch(thread_index))
+            .map(|thread_index| self.send_batch(thread_index, slot))
             .sum()
     }
 }
@@ -241,6 +243,7 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
             Ok(FinishedConsumeWork {
                 work:
                     ConsumeWork {
+                        target_slot: _,
                         batch_id,
                         mut ids,
                         mut transactions,
@@ -304,16 +307,17 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
         let thread_id = self.in_flight_tracker.complete_batch(batch_id);
         for transaction in transactions {
             let account_keys = transaction.account_keys();
-            let write_account_locks = account_keys
+            let account_locks = account_keys
                 .iter()
                 .enumerate()
-                .filter_map(|(index, key)| transaction.is_writable(index).then_some(key));
-            let read_account_locks = account_keys
-                .iter()
-                .enumerate()
-                .filter_map(|(index, key)| (!transaction.is_writable(index)).then_some(key));
-            self.account_locks
-                .unlock_accounts(write_account_locks, read_account_locks, thread_id);
+                .map(|(index, key)| (key, transaction.is_writable(index)))
+                .chain(
+                    transaction
+                        .implicit_read_locks()
+                        .iter()
+                        .map(|key| (key, false)),
+                );
+            self.account_locks.unlock_accounts(account_locks, thread_id);
         }
     }
 }
@@ -338,6 +342,7 @@ mod tests {
 
     const NUM_WORKERS: usize = 4;
     const DUMMY_COST: u64 = 1;
+    const TEST_SLOT: Slot = 42;
 
     fn simple_transaction() -> RuntimeTransaction<SanitizedTransaction> {
         RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
@@ -374,23 +379,22 @@ mod tests {
             .take_transaction_for_scheduling();
 
         let account_keys = transaction.account_keys();
-        let write_account_locks = account_keys
+        let account_locks = account_keys
             .iter()
             .enumerate()
-            .filter_map(|(index, key)| transaction.is_writable(index).then_some(key));
-        let read_account_locks = account_keys
-            .iter()
-            .enumerate()
-            .filter_map(|(index, key)| (!transaction.is_writable(index)).then_some(key));
+            .map(|(index, key)| (key, transaction.is_writable(index)))
+            .chain(
+                transaction
+                    .implicit_read_locks()
+                    .iter()
+                    .map(|key| (key, false)),
+            );
 
         common
             .account_locks
-            .try_lock_accounts(
-                write_account_locks,
-                read_account_locks,
-                ThreadSet::any(NUM_WORKERS),
-                |_thread_set| thread_id,
-            )
+            .try_lock_accounts(account_locks, ThreadSet::any(NUM_WORKERS), |_thread_set| {
+                thread_id
+            })
             .unwrap();
         let transaction_bytes = transaction.serialized_size() as u64;
         common.batches.add_transaction_to_batch(
@@ -493,7 +497,7 @@ mod tests {
 
         pop_and_add_transaction(&mut container, &mut common, 0);
         assert!(common.batches.entry_bytes()[0] > ENTRY_OVERHEAD_BYTES);
-        let num_scheduled = common.send_batch(0).unwrap();
+        let num_scheduled = common.send_batch(0, TEST_SLOT).unwrap();
         assert_eq!(num_scheduled, 1);
         assert_eq!(common.batches.entry_bytes()[0], ENTRY_OVERHEAD_BYTES);
         assert_eq!(work_receivers[0].len(), 1);
@@ -506,17 +510,18 @@ mod tests {
             &[DUMMY_COST, 0, 0, 0]
         );
 
-        let num_scheduled = common.send_batch(1).unwrap();
+        let num_scheduled = common.send_batch(1, TEST_SLOT).unwrap();
         assert_eq!(num_scheduled, 0);
         assert_eq!(work_receivers[1].len(), 0); // not actually sent since no transactions.
 
-        work_receivers[0].recv().unwrap();
+        let work = work_receivers[0].recv().unwrap();
+        assert_eq!(work.target_slot, TEST_SLOT);
 
         // Multiple batches.
         pop_and_add_transaction(&mut container, &mut common, 0);
         pop_and_add_transaction(&mut container, &mut common, 2);
 
-        common.send_batches().unwrap();
+        common.send_batches(TEST_SLOT).unwrap();
         assert_eq!(work_receivers[0].len(), 1);
         assert_eq!(work_receivers[1].len(), 0);
         assert_eq!(work_receivers[2].len(), 1);
@@ -543,7 +548,7 @@ mod tests {
 
         // Send a batch. Return completed work.
         pop_and_add_transaction(&mut container, &mut common, 0);
-        let num_scheduled = common.send_batch(0).unwrap();
+        let num_scheduled = common.send_batch(0, TEST_SLOT).unwrap();
 
         let work = work_receivers[0].try_recv().unwrap();
         assert_eq!(work.ids.len(), num_scheduled);
@@ -565,7 +570,7 @@ mod tests {
         pop_and_add_transaction(&mut container, &mut common, 0);
         pop_and_add_transaction(&mut container, &mut common, 0);
         pop_and_add_transaction(&mut container, &mut common, 0);
-        let num_scheduled = common.send_batch(0).unwrap();
+        let num_scheduled = common.send_batch(0, TEST_SLOT).unwrap();
         let work = work_receivers[0].try_recv().unwrap();
         assert_eq!(work.ids.len(), num_scheduled);
         let retryable_indexes = vec![
@@ -599,7 +604,7 @@ mod tests {
         add_transactions_to_container(&mut container, 2);
         pop_and_add_transaction(&mut container, &mut common, 0);
         pop_and_add_transaction(&mut container, &mut common, 0);
-        let num_scheduled = common.send_batch(0).unwrap();
+        let num_scheduled = common.send_batch(0, TEST_SLOT).unwrap();
         let work = work_receivers[0].try_recv().unwrap();
         assert_eq!(work.ids.len(), num_scheduled);
         let retryable_indexes = vec![RetryableIndex::new(1, true), RetryableIndex::new(0, true)];
