@@ -31,6 +31,8 @@ const ORDER_8_POINT: [u8; 32] = [
 ///
 /// The strict (cofactorless) rules always reject such a signature, since
 /// `S*B - h*A = R' - T != R'`, while the SIMD-0376 (cofactored) rules accept it.
+// Curve and scalar arithmetic is modular, it cannot overflow.
+#[allow(clippy::arithmetic_side_effects)]
 pub fn sign_with_torsion_r(keypair: &Keypair, message: &[u8]) -> Signature {
     let expanded = solana_sha512_hasher::hash(keypair.secret_bytes());
     let expanded = expanded.as_ref();

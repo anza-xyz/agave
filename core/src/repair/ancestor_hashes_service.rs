@@ -325,6 +325,7 @@ impl AncestorHashesService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_packet_batch(
         ancestor_hashes_request_statuses: &DashMap<Slot, AncestorRequestStatus>,
         packet_batch: PacketBatch,
