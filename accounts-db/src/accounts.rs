@@ -290,28 +290,6 @@ impl Accounts {
             .map(|_| collector)
     }
 
-    pub fn load_by_program_with_filter<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        program_id: &Pubkey,
-        filter: F,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        let mut collector = Vec::new();
-        self.accounts_db
-            .scan_accounts(
-                ancestors,
-                bank_id,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        account.owner() == program_id && filter(account)
-                    })
-                },
-                &ScanConfig::default(),
-            )
-            .map(|_| collector)
-    }
-
     fn calc_scan_result_size(account: &AccountSharedData) -> usize {
         account.data().len()
             + std::mem::size_of::<AccountSharedData>()
