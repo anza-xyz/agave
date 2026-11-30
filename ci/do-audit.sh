@@ -339,6 +339,10 @@ xtask_cargo_audit_extra_args=(
   # Agave Ok:  only octocrab and reqwest use url in xtask, and neither calls `Url::origin`
   # or `url::quirks::origin`. xtask doesn't call them either.
   --ignore RUSTSEC-2026-0592
+
+  # The curve25519-dalek advisory documented above also affects xtask, via octocrab's
+  # jsonwebtoken. xtask builds with the same pinned stable toolchain.
+  --ignore RUSTSEC-2026-0620
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
