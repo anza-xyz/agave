@@ -89,6 +89,9 @@ ARGS+=(
   --env CI_JOB_ID
   --env CI_PULL_REQUEST
   --env CI_REPO_SLUG
+  --env GIT_TERMINAL_PROMPT
+  --env GH_TOKEN
+  --env GITHUB_TOKEN
 )
 
 CODECOV_ENVS=
