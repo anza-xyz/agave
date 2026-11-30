@@ -2093,8 +2093,7 @@ fn main() {
                         .default_value(DEFAULT_ARCHIVE_COMPRESSION)
                         .value_name("ARCHIVE_TYPE")
                         .takes_value(true)
-                        .help("Snapshot archive format to use.")
-                        .conflicts_with("no_snapshot"),
+                        .help("Snapshot archive format to use."),
                 )
                 .arg(
                     Arg::with_name("snapshot_zstd_compression_level")

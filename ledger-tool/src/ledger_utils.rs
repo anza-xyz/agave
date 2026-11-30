@@ -157,8 +157,16 @@ pub fn load_and_process_ledger(
             .value_of("incremental_snapshot_archive_path")
             .map(PathBuf::from)
             .unwrap_or_else(|| snapshots_dir.clone());
-        if let Some(full_snapshot_slot) =
-            snapshot_paths::get_highest_full_snapshot_archive_slot(&full_snapshot_archives_dir)
+        let usage = if arg_matches.is_present("no_snapshot") {
+            SnapshotUsage::Disabled
+        } else if arg_matches.is_present("snapshot_slot") {
+            SnapshotUsage::LoadAndGenerate
+        } else {
+            SnapshotUsage::LoadOnly
+        };
+        if usage != SnapshotUsage::Disabled
+            && let Some(full_snapshot_slot) =
+                snapshot_paths::get_highest_full_snapshot_archive_slot(&full_snapshot_archives_dir)
         {
             let incremental_snapshot_slot =
                 snapshot_paths::get_highest_incremental_snapshot_archive_slot(
@@ -168,13 +176,6 @@ pub fn load_and_process_ledger(
                 .unwrap_or_default();
             starting_slot = std::cmp::max(full_snapshot_slot, incremental_snapshot_slot);
         }
-        let usage = if arg_matches.is_present("no_snapshot") {
-            SnapshotUsage::Disabled
-        } else if arg_matches.is_present("snapshot_slot") {
-            SnapshotUsage::LoadAndGenerate
-        } else {
-            SnapshotUsage::LoadOnly
-        };
 
         SnapshotConfig {
             usage,
@@ -619,6 +620,7 @@ mod tests {
         super::*,
         agave_snapshots::{paths::BANK_SNAPSHOTS_DIR, snapshot_config::SnapshotConfig},
         clap::{App, Arg},
+        solana_hash::Hash,
         solana_ledger::{
             blockstore::Blockstore, blockstore_processor::ProcessOptions,
             genesis_utils::create_genesis_config,
@@ -688,5 +690,41 @@ mod tests {
                 .latest_full_snapshot_slot()
                 .is_some()
         );
+    }
+
+    /// Process the ledger from genesis when the `--no-snapshot` flag is provided.
+    #[test]
+    fn test_load_and_process_ledger_starts_at_genesis_with_no_snapshot_flag() {
+        const HALT_SLOT: Slot = 1;
+
+        let ledger_tmp = TempDir::new().unwrap();
+        let ledger_path = ledger_tmp.path();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+
+        fs::File::create(ledger_path.join(format!("snapshot-5-{}.tar.zst", Hash::default())))
+            .unwrap();
+
+        let blockstore = Arc::new(Blockstore::open(ledger_path).unwrap());
+        let arg_matches = App::new("test")
+            .arg(Arg::with_name("no_snapshot").long("no-snapshot"))
+            .get_matches_from(vec!["test", "--no-snapshot"]);
+
+        // The blockstore won't reach HALT_SLOT since it's empty,
+        // but we can use the slot range from the Err value to verify the start slot.
+        let result = load_and_process_ledger(
+            &arg_matches,
+            &genesis_config,
+            blockstore,
+            ProcessOptions {
+                halt_at_slot: Some(HALT_SLOT),
+                ..ProcessOptions::default()
+            },
+            None,
+        );
+        // The start slot should be 0, and not 5 as it would be if the snapshot were loaded.
+        assert!(matches!(
+            result,
+            Err(LoadAndProcessLedgerError::EndingSlotNotReachableFromStartingSlot(0, HALT_SLOT, _))
+        ));
     }
 }
