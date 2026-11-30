@@ -64,9 +64,7 @@ use {
     solana_compute_budget_instruction::instructions_processor::process_compute_budget_instructions,
     solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_cost_model::{
-        block_cost_limits::{
-            MAX_BLOCK_UNITS, MAX_BLOCK_UNITS_SIMD_0286, MAX_WRITABLE_ACCOUNT_UNITS,
-        },
+        cost_tracker::CostTrackerLimits,
         shred_limit::{DEFAULT_MAX_CODE_SHREDS_PER_SLOT, DEFAULT_MAX_DATA_SHREDS_PER_SLOT},
     },
     solana_cpi::MAX_RETURN_DATA,
@@ -5877,7 +5875,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "6YG3ttHjaxksbXMRy1qHJH7H9wnzoPzkxAyAzSNAE6AT",
+        "B8N6A5pkE1oawyY2szmbFkScurzXSK3uD49pQaosT6yu",
     );
 }
 
@@ -6481,104 +6479,99 @@ fn test_reserved_account_keys() {
 
 #[test]
 fn test_block_limits() {
-    const MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED: u64 = 40_000_000;
-    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
-    genesis_config
-        .accounts
-        .remove(&feature_set::raise_block_limits_to_100m::id())
-        .unwrap();
-    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-    let mut bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
-
-    // Ensure increased block limits features are inactive.
-    assert!(!bank.feature_set.snapshot().raise_block_limits_to_100m);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
+    let feature_gates = [
+        (feature_set::raise_block_limit_200ms_60m::id(), 60_000_000),
+        (feature_set::raise_block_limit_200ms_70m::id(), 70_000_000),
+        (feature_set::raise_block_limit_200ms_80m::id(), 80_000_000),
+        (feature_set::raise_block_limit_200ms_90m::id(), 90_000_000),
+        (feature_set::raise_block_limit_200ms_100m::id(), 100_000_000),
+    ];
+    let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
+    for (feature_id, _) in feature_gates {
+        genesis_config.accounts.remove(&feature_id).unwrap();
+    }
+    let feature_account = feature::create_account(
+        &Feature::default(),
+        genesis_config
+            .rent
+            .minimum_balance(Feature::size_of())
+            .max(1),
     );
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    // The slot-time features activated at genesis take effect one epoch later.
+    let effective_slot = bank.epoch_schedule().get_first_slot_in_epoch(1);
+    let baseline = Arc::new(Bank::new_from_parent(
+        bank,
+        SlotLeader::default(),
+        effective_slot,
+    ));
+    let baseline_limits = CostTrackerLimits::new(20_000_000, 50_000_000, 50_000_000);
+    assert_eq!(baseline.ns_per_slot, 200_000_000);
     assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-
-    // Activate `raise_block_limits_to_100m` feature
-    bank.store_account(
-        &feature_set::raise_block_limits_to_100m::id(),
-        &feature::create_account(&Feature::default(), 42),
-    );
-    // compute_and_apply_features_after_snapshot_restore will not cause the block limit to be updated
-    bank.compute_and_apply_features_after_snapshot_restore();
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
+        baseline.read_cost_tracker().unwrap().get_limits(),
+        baseline_limits
     );
 
-    // compute_and_apply_new_feature_activations will cause feature to be activated
-    bank.compute_and_apply_new_feature_activations();
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "after activating the feature, bank should have new limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "after activating the feature, bank should have new limit"
-    );
+    // Each gate must work independently of the earlier stages.
+    for (feature_id, block_limit) in feature_gates {
+        let bank =
+            Bank::new_from_parent(baseline.clone(), SlotLeader::default(), baseline.slot() + 1);
+        bank.store_account(&feature_id, &feature_account);
+        let activation_slot = bank
+            .epoch_schedule()
+            .get_first_slot_in_epoch(bank.epoch() + 1);
+        let before_activation = Arc::new(Bank::new_from_parent(
+            Arc::new(bank),
+            SlotLeader::default(),
+            activation_slot - 1,
+        ));
+        assert!(!before_activation.feature_set.is_active(&feature_id));
+        assert_eq!(
+            before_activation.read_cost_tracker().unwrap().get_limits(),
+            baseline_limits
+        );
 
-    // Make sure the limits propagate to the child-bank.
-    let bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), 2);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "child bank should have new limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "after activating the feature, bank should have new limit"
-    );
+        let bank = Bank::new_from_parent(before_activation, SlotLeader::default(), activation_slot);
+        let expected_limits = CostTrackerLimits {
+            block_cost: block_limit,
+            ..baseline_limits
+        };
+        // The new limit applies in the activation bank without any delay.
+        assert_eq!(
+            bank.feature_set.activated_slot(&feature_id),
+            Some(activation_slot)
+        );
+        assert_eq!(
+            bank.read_cost_tracker().unwrap().get_limits(),
+            expected_limits
+        );
+        assert_eq!(bank.current_slot_params(), baseline.current_slot_params());
+        let bank =
+            Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), activation_slot + 1);
+        assert_eq!(
+            bank.read_cost_tracker().unwrap().get_limits(),
+            expected_limits
+        );
 
-    // Test starting from a genesis config with and without feature account
-    let (mut genesis_config, _keypair) = create_genesis_config(100_000);
-    genesis_config
-        .accounts
-        .remove(&feature_set::raise_block_limits_to_100m::id())
-        .unwrap();
-    // Without feature account in genesis, old limits are used.
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-
-    activate_feature(
-        &mut genesis_config,
-        feature_set::raise_block_limits_to_100m::id(),
-    );
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert!(bank.feature_set.snapshot().raise_block_limits_to_100m);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "bank created from genesis config should have new limit"
-    );
-
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "bank created from genesis config should have new limit"
-    );
+        if block_limit == 100_000_000 {
+            // Activating lower stages later must preserve the largest active limit.
+            for (lower_feature_id, _) in feature_gates.into_iter().take(4) {
+                bank.store_account_and_update_capitalization(&lower_feature_id, &feature_account);
+            }
+            let activation_slot = bank
+                .epoch_schedule()
+                .get_first_slot_in_epoch(bank.epoch() + 1);
+            let bank =
+                Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), activation_slot);
+            for (feature_id, _) in feature_gates {
+                assert!(bank.feature_set.is_active(&feature_id));
+            }
+            assert_eq!(
+                bank.read_cost_tracker().unwrap().get_limits(),
+                expected_limits
+            );
+        }
+    }
 }
 
 fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
@@ -6602,10 +6595,7 @@ fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
         params.max_entry_bytes_per_slot()
     );
     let cost_tracker = bank.read_cost_tracker().unwrap();
-    let cost_limits = params.cost_limits(
-        bank.feature_set
-            .is_active(&feature_set::raise_block_limits_to_100m::id()),
-    );
+    let cost_limits = params.cost_limits(&bank.feature_set);
     assert_eq!(cost_tracker.get_limits(), cost_limits);
 }
 
