@@ -7504,7 +7504,6 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "serde",
- "solana-clock",
  "solana-hash",
  "solana-keypair",
  "solana-message",
@@ -7518,7 +7517,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-time-utils",
  "solana-transaction",
- "solana-transaction-context",
  "solana-vote-program",
  "wincode",
 ]
@@ -9962,7 +9960,6 @@ dependencies = [
  "solana-account",
  "solana-bls-signatures",
  "solana-clock",
- "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-keypair",
