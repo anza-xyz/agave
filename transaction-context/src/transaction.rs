@@ -5,6 +5,7 @@ use {
     crate::{
         DropOnBailOut, IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION,
         MAX_ACCOUNT_DATA_LEN, MAX_ACCOUNTS_PER_INSTRUCTION, MAX_ACCOUNTS_PER_TRANSACTION,
+        MAX_CALL_DEPTH,
         instruction::{InstructionContext, InstructionFrame},
         transaction_accounts::{KeyedAccountSharedData, TransactionAccounts},
         vm_addresses::{
@@ -17,6 +18,7 @@ use {
     solana_instructions_sysvar as instructions,
     solana_rent::Rent,
     solana_sbpf::{
+        ebpf::MM_STACK_START,
         memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
         vm::ContextObject,
     },
@@ -687,24 +689,38 @@ impl<'ix_data> TransactionContext<'ix_data> {
         Box::new(
             move |_context_object: &mut dyn ContextObject,
                   region: &mut MemoryRegion,
-                  address_space_reserved_for_account: u64,
+                  address_space_reserved_for_region: u64,
                   access_type: AccessType,
                   vm_addr: u64,
                   len: u64| {
-                if access_type == AccessType::Load {
+                let region_vm_addr_start = region.vm_addr_range().start;
+                let vm_end_addr = vm_addr.saturating_add(len);
+                let requested_length = vm_end_addr.saturating_sub(region_vm_addr_start) as usize;
+                if requested_length > address_space_reserved_for_region as usize {
+                    // Requested access goes further than the region could possibly grow.
                     return;
                 }
                 let Some(index_in_transaction) = region.access_violation_handler_payload else {
                     // This region is not a writable account.
+                    let max_stack_size = 0x40000;
+                    debug_assert_eq!(
+                        max_stack_size,
+                        solana_sbpf::vm::get_stack_frame_size().saturating_mul(MAX_CALL_DEPTH)
+                    );
+                    if region_vm_addr_start == MM_STACK_START && requested_length <= max_stack_size
+                    {
+                        let data_ptr = region.host_buffer().ptr() as *mut u8;
+                        let new_buffer = std::ptr::slice_from_raw_parts_mut(
+                            data_ptr,
+                            region.len().max(requested_length),
+                        );
+                        unsafe {
+                            region.redirect(new_buffer);
+                        }
+                    }
                     return;
                 };
-                let region_vm_addr_start = region.vm_addr_range().start;
-                let requested_length = vm_addr
-                    .saturating_add(len)
-                    .saturating_sub(region_vm_addr_start)
-                    as usize;
-                if requested_length > address_space_reserved_for_account as usize {
-                    // Requested access goes further than the account region.
+                if access_type == AccessType::Load {
                     return;
                 }
 
@@ -725,7 +741,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
                     // then later in CPI or deserialization realloc again to the
                     // account length the program stored in AccountInfo.
                     let old_len = account.data().len();
-                    let new_len = (address_space_reserved_for_account as usize)
+                    let new_len = (address_space_reserved_for_region as usize)
                         .min(MAX_ACCOUNT_DATA_LEN as usize)
                         .min(old_len.saturating_add(remaining_allowed_growth));
                     // The last two min operations ensure the following:

@@ -45,6 +45,8 @@ static_assertions::const_assert_eq!(
     DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
     solana_transaction_context::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
 );
+#[cfg(test)]
+static_assertions::const_assert_eq!(MAX_CALL_DEPTH, solana_transaction_context::MAX_CALL_DEPTH,);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SVMTransactionExecutionBudget {

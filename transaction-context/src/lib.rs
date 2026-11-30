@@ -25,6 +25,7 @@ pub const MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION: usize = 10 * 1_024;
 // Maximum cross-program invocation and instructions per transaction
 pub const MAX_INSTRUCTION_TRACE_LENGTH: usize = 64;
 pub const DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT: u32 = 200_000;
+pub const MAX_CALL_DEPTH: usize = 64;
 
 #[cfg(test)]
 static_assertions::const_assert_eq!(
