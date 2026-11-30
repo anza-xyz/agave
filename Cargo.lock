@@ -569,6 +569,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.9.4",
  "smallvec",
+ "solana-account",
  "solana-bls-signatures",
  "solana-clock",
  "solana-epoch-schedule",
@@ -579,20 +580,27 @@ dependencies = [
  "solana-keypair",
  "solana-leader-schedule",
  "solana-ledger",
+ "solana-loader-v3-interface",
  "solana-measure",
  "solana-metrics",
  "solana-net-utils",
  "solana-perf",
+ "solana-program-binaries",
  "solana-pubkey 4.4.0",
+ "solana-rent",
  "solana-rpc",
  "solana-runtime",
+ "solana-runtime-transaction",
  "solana-signature",
  "solana-signer",
  "solana-signer-store",
  "solana-streamer",
+ "solana-svm",
+ "solana-svm-timings",
  "solana-time-utils",
  "solana-tls-utils",
  "solana-transaction",
+ "solana-transaction-error",
  "solana-validator-exit",
  "tempfile",
  "test-case",
@@ -7341,9 +7349,9 @@ dependencies = [
 
 [[package]]
 name = "solana-bls-signatures"
-version = "4.0.2"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a38a9005b7cdc84aa3caaf03babfc4b48901549a1c7867d12bc9cfde38da6de4"
+checksum = "a82c2ea456c8117cef22e9e985a42ca60f7a2e38511ae6ca653b37941db0d7f4"
 dependencies = [
  "anza-blstrs",
  "base64 0.22.1",
