@@ -17,6 +17,7 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
+dev-context-only-utils = []
 
 [dependencies]
 agave-geyser-plugin-interface = { workspace = true }
@@ -27,7 +28,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-agave-geyser-plugin-host-test-plugin = { path = "test-plugin" }
+agave-geyser-plugin-host = { path = ".", features = ["dev-context-only-utils"] }
 tempfile = { workspace = true }
 
 [lints]
