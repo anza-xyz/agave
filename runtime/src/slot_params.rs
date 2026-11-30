@@ -96,15 +96,15 @@ impl SlotParams {
         let cost_tracker_limits = self.cost_tracker_limits;
 
         // The largest active stage wins regardless of activation order.
-        let block_cost = if features.raise_block_limit_to_100m {
+        let block_cost = if features.raise_block_limit_200ms_100m {
             100_000_000
-        } else if features.raise_block_limit_to_90m {
+        } else if features.raise_block_limit_200ms_90m {
             90_000_000
-        } else if features.raise_block_limit_to_80m {
+        } else if features.raise_block_limit_200ms_80m {
             80_000_000
-        } else if features.raise_block_limit_to_70m {
+        } else if features.raise_block_limit_200ms_70m {
             70_000_000
-        } else if features.raise_block_limit_to_60m {
+        } else if features.raise_block_limit_200ms_60m {
             60_000_000
         } else {
             cost_tracker_limits.block_cost

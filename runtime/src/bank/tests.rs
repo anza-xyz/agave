@@ -6480,11 +6480,11 @@ fn test_reserved_account_keys() {
 #[test]
 fn test_block_limits() {
     let feature_gates = [
-        (feature_set::raise_block_limit_to_60m::id(), 60_000_000),
-        (feature_set::raise_block_limit_to_70m::id(), 70_000_000),
-        (feature_set::raise_block_limit_to_80m::id(), 80_000_000),
-        (feature_set::raise_block_limit_to_90m::id(), 90_000_000),
-        (feature_set::raise_block_limit_to_100m::id(), 100_000_000),
+        (feature_set::raise_block_limit_200ms_60m::id(), 60_000_000),
+        (feature_set::raise_block_limit_200ms_70m::id(), 70_000_000),
+        (feature_set::raise_block_limit_200ms_80m::id(), 80_000_000),
+        (feature_set::raise_block_limit_200ms_90m::id(), 90_000_000),
+        (feature_set::raise_block_limit_200ms_100m::id(), 100_000_000),
     ];
     let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
     for (feature_id, _) in feature_gates {
