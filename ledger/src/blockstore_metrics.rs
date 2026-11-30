@@ -47,6 +47,11 @@ pub struct BlockstoreInsertionMetrics {
     /// FEC set checks dropped because the slot was purged and the set
     /// inserted again from another block while it was checked.
     pub num_fec_set_checks_stale: usize,
+    /// First data shreds of erasure sets held in memory until the set is
+    /// accepted.
+    pub num_data_shreds_held: usize,
+    /// Held data shreds written once their erasure set was accepted.
+    pub num_held_data_shreds_inserted: usize,
     pub num_repaired_data_shreds_exists: usize,
     pub num_turbine_data_shreds_exists: usize,
     pub num_data_shreds_invalid: usize,
@@ -177,6 +182,12 @@ impl BlockstoreInsertionMetrics {
             (
                 "num_fec_set_checks_stale",
                 self.num_fec_set_checks_stale,
+                i64
+            ),
+            ("num_data_shreds_held", self.num_data_shreds_held, i64),
+            (
+                "num_held_data_shreds_inserted",
+                self.num_held_data_shreds_inserted,
                 i64
             ),
             (

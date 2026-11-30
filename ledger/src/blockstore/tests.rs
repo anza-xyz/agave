@@ -5170,7 +5170,7 @@ impl RecoveryTestBlockstore {
     fn insert_without_checks(&mut self, shreds: Vec<Shred>) {
         let is_repaired = false;
         let is_trusted = false;
-        let defer_consumed = true;
+        let hold_first_data_shreds = true;
         let precomputed_merkle_root = None; // gets computed on demand
         let shreds = shreds.into_iter().map(|shred| {
             (
@@ -5187,7 +5187,7 @@ impl RecoveryTestBlockstore {
                 shreds,
                 is_trusted,
                 self.shred_recovery_context.stricter_shred_validation_from(),
-                defer_consumed,
+                hold_first_data_shreds,
                 &mut self.blockstore.new_pinnable_slice(),
                 &mut self.blockstore.get_write_batch(),
                 &mut BlockstoreInsertionMetrics::default(),
@@ -5816,8 +5816,8 @@ fn test_stale_fec_set_verdict_after_block_replacement() {
             .unwrap()
             .unwrap()
             .merkle_root(),
-        erasure_meta: blockstore.erasure_meta_cf.get((slot, 0)).unwrap(),
-        rejected: true,
+        recovered_data_shreds: vec![recovered_a.clone()],
+        outcome: FecSetOutcome::Rejected,
     };
 
     // The slot is purged and the erasure set inserted from block B while
@@ -5834,7 +5834,6 @@ fn test_stale_fec_set_verdict_after_block_replacement() {
             .accept_fec_sets_locked(
                 &lock,
                 vec![verdict_a],
-                vec![recovered_a.clone()],
                 blockstore
                     .shred_recovery_context
                     .stricter_shred_validation_from(),
