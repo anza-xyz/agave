@@ -378,11 +378,16 @@ impl BroadcastTopology {
     }
 }
 
-fn new_cluster_nodes_from_topology<T>(
+fn new_cluster_nodes_from_topology<T: 'static>(
     topology: &BroadcastTopology,
     cluster_info: &ClusterInfo,
     cluster_type: ClusterType,
 ) -> ClusterNodes<T> {
+    // Retransmit needs the reverse index, which this path leaves empty.
+    assert!(
+        TypeId::of::<T>() == TypeId::of::<BroadcastStage>(),
+        "broadcast topology is only valid for BroadcastStage"
+    );
     let gossip = cluster_info.tvu_peers(|node| ContactInfo::from(node));
     let num_staked = topology.nodes.len();
     let mut nodes = Vec::with_capacity(num_staked.saturating_add(gossip.len()).saturating_add(1));
