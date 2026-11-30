@@ -1282,7 +1282,6 @@ fn test_same_type_certs_try_next_candidate_after_failure() {
     }
     let invalid_cert = Certificate {
         cert_type,
-        // Neither compression nor sort flags are set, so this sender is not exempt.
         signature: Signature([0; BLS_SIGNATURE_AFFINE_SIZE]),
         bitmap: encode_base2(&bitmap).unwrap(),
     };
@@ -1420,10 +1419,9 @@ fn test_banlist_updates_for_invalid_votes() {
 fn test_banlist_updates_for_invalid_certificates() {
     let mut ctx = TestContext::new();
 
-    // Either compression or sort flags cause the certificate to be skipped without banning.
+    // Either compression or sort flags cause the certificate fail verification and get banned.
     let invalid_signature_bytes = [0x00, 0x01, 0x20, 0x80, 0xA0, 0xA1];
     let invalid_indexes = 0..11;
-    let exempt_indexes = [2, 3, 4, 5, 8, 9, 10];
     let messages: Vec<_> = (0..12)
         .map(|i| {
             let slot = 10 + i as u64;
@@ -1444,7 +1442,7 @@ fn test_banlist_updates_for_invalid_certificates() {
                 cert.signature = Signature([0; BLS_SIGNATURE_AFFINE_SIZE]);
                 cert.bitmap.clear();
             } else if (8..11).contains(&i) {
-                // Certificates with either flag or both set are skipped even with bitmap errors.
+                // Certificates with either or both flags set are banned.
                 let byte = [0x20, 0x80, 0xA0][i - 8];
                 cert.signature = Signature([byte; BLS_SIGNATURE_AFFINE_SIZE]);
                 cert.bitmap.clear();
@@ -1483,12 +1481,7 @@ fn test_banlist_updates_for_invalid_certificates() {
 
     let banned = ctx.banned_pubkeys();
     for (i, (_, sender)) in messages.iter().enumerate() {
-        if exempt_indexes.contains(&i) {
-            assert!(
-                !banned.contains(sender),
-                "rollout-exempt sender {i} should not be banned"
-            );
-        } else if invalid_indexes.contains(&i) {
+        if invalid_indexes.contains(&i) {
             assert!(
                 banned.contains(sender),
                 "invalid sender {i} should be banned"

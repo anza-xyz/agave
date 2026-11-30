@@ -2788,6 +2788,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "anza-xtask",
+ "base64 0.22.1",
  "clap",
  "env_logger",
  "futures-util",
