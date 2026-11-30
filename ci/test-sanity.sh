@@ -39,8 +39,6 @@ fi
 if [[ -n "$remote" ]]; then
   echo "Checking remote \`$remote\` for updates to target branch \`$branch\`"
   (
-    # Never block on a credential prompt (the docker step runs with a tty)
-    export GIT_TERMINAL_PROMPT=0
     # Authenticate via GIT_CONFIG_* env so the token stays out of argv and
     # on-disk git config; anonymous HTTPS fetches can be refused by GitHub.
     token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"

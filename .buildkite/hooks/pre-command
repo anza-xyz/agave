@@ -6,6 +6,9 @@ set -e
 # Ref: https://buildkite.com/docs/pipelines/managing-log-output
 export PS4="++"
 
+# CI has no one to answer a git credential prompt; fail fast instead of hanging.
+export GIT_TERMINAL_PROMPT=0
+
 source ci/env.sh
 
 eval "$(ci/platform-tools-info.sh)"
