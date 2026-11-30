@@ -1,7 +1,10 @@
 //! A command-line executable for monitoring the health of a cluster
 #![allow(clippy::arithmetic_side_effects)]
 
+mod failure;
+
 use {
+    crate::failure::Failure,
     clap::{App, Arg, crate_description, crate_name, value_t, value_t_or_exit, values_t},
     log::*,
     solana_clap_utils::{
@@ -393,7 +396,7 @@ fn get_minimum_vat_vote_account_balance(
 fn query_endpoint(
     config: &Config,
     endpoint: &mut EndpointData,
-) -> client_error::Result<Option<(&'static str, String)>> {
+) -> client_error::Result<Option<Failure>> {
     info!("Querying {}", endpoint.rpc_client.url());
 
     match get_cluster_info(config, &endpoint.rpc_client) {
@@ -432,7 +435,7 @@ fn query_endpoint(
             if transaction_count > endpoint.last_transaction_count {
                 endpoint.last_transaction_count = transaction_count;
             } else {
-                failures.push((
+                failures.push(Failure::new(
                     "transaction-count",
                     format!(
                         "Transaction count is not advancing: {transaction_count} <= {0}",
@@ -444,7 +447,7 @@ fn query_endpoint(
             if recent_blockhash != endpoint.last_recent_blockhash {
                 endpoint.last_recent_blockhash = recent_blockhash;
             } else {
-                failures.push((
+                failures.push(Failure::new(
                     "recent-blockhash",
                     format!("Unable to get new blockhash: {recent_blockhash}"),
                 ));
@@ -453,7 +456,7 @@ fn query_endpoint(
             if config.monitor_active_stake
                 && current_stake_percent < config.active_stake_alert_threshold as f64
             {
-                failures.push((
+                failures.push(Failure::new(
                     "current-stake",
                     format!("Current stake is {current_stake_percent:.2}%"),
                 ));
@@ -486,8 +489,10 @@ fn query_endpoint(
                 if let Some(balance) = validator_balances.get(validator_identity)
                     && *balance < config.minimum_validator_identity_balance
                 {
-                    failures.push((
+                    failures.push(Failure::low_balance(
                         "balance",
+                        *validator_identity,
+                        config.minimum_validator_identity_balance,
                         format!("{} has {}", formatted_validator_identity, Sol(*balance)),
                     ));
                 }
@@ -502,7 +507,7 @@ fn query_endpoint(
                         .filter(|vai| vai.node_pubkey == validator_identity_string.as_str())
                     {
                         let Ok(vote_pubkey) = vote_account.vote_pubkey.parse::<Pubkey>() else {
-                            failures.push((
+                            failures.push(Failure::new(
                                 "vat-vote-account-balance",
                                 format!(
                                     "{} vote account {} is not a valid pubkey",
@@ -517,15 +522,14 @@ fn query_endpoint(
                             minimum_vat_vote_account_balance
                             && balance < minimum_vat_vote_account_balance
                         {
-                            failures.push((
+                            failures.push(Failure::low_balance(
                                 "vat-vote-account-balance",
+                                vote_pubkey,
+                                minimum_vat_vote_account_balance,
                                 format!(
-                                    "{} vote account {} has {}, below required VAT balance \
-                                     threshold of {}",
-                                    formatted_validator_identity,
-                                    vote_pubkey,
-                                    Sol(balance),
-                                    Sol(minimum_vat_vote_account_balance)
+                                    "{formatted_validator_identity} vote account {vote_pubkey} has {}, \
+                                     below required VAT balance threshold of {}",
+                                    Sol(balance), Sol(minimum_vat_vote_account_balance)
                                 ),
                             ));
                         }
@@ -533,14 +537,14 @@ fn query_endpoint(
                             config.minimum_vote_account_balance
                             && balance < minimum_vote_account_balance
                         {
-                            failures.push((
+                            failures.push(Failure::low_balance(
                                 "vote-account-balance",
+                                vote_pubkey,
+                                minimum_vote_account_balance,
                                 format!(
-                                    "{} vote account {} has {}, below the configured minimum of {}",
-                                    formatted_validator_identity,
-                                    vote_pubkey,
-                                    Sol(balance),
-                                    Sol(minimum_vote_account_balance)
+                                    "{formatted_validator_identity} vote account {vote_pubkey} has {}, \
+                                     below the configured minimum of {}",
+                                    Sol(balance), Sol(minimum_vote_account_balance)
                                 ),
                             ));
                         }
@@ -549,11 +553,11 @@ fn query_endpoint(
             }
 
             if !validator_errors.is_empty() {
-                failures.push(("delinquent", validator_errors.join(",")));
+                failures.push(Failure::new("delinquent", validator_errors.join(",")));
             }
 
             for failure in &failures {
-                error!("{} sanity failure: {}", failure.0, failure.1);
+                error!("{} sanity failure: {}", failure.check, failure.message);
             }
 
             Ok(failures.into_iter().next()) // Only report the first failure if any
@@ -642,13 +646,13 @@ fn main() -> Result<(), Box<dyn error::Error>> {
 
     let notifier = Notifier::default();
 
-    let mut last_notification_msg = "".into();
+    let mut last_notification = None;
     let mut num_consecutive_failures = 0;
     let mut last_success = Instant::now();
     let mut incident = Hash::new_unique();
 
     loop {
-        let mut failures = HashMap::new(); // test_name -> message
+        let mut failures = HashMap::new();
 
         let mut num_healthy = 0;
         let mut num_reachable = 0;
@@ -659,56 +663,50 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                     num_healthy += 1;
                     num_reachable += 1;
                 }
-                Ok(Some((failure_test_name, failure_error_message))) => {
+                Ok(Some(failure)) => {
                     num_reachable += 1;
 
                     // Collecting only one failure of each type
-                    failures
-                        .entry(failure_test_name)
-                        .or_insert(failure_error_message.clone());
+                    failures.entry(failure.check).or_insert(failure);
                 }
                 Err(_) => {}
             }
         }
 
-        if num_reachable < min_agreeing_endpoints {
-            failures.clear(); // Ignoring other failures when watchtower is unreliable
-
-            let watchtower_unreliable_msg = format!(
-                "Watchtower is unreliable, {} of {} RPC endpoints are reachable",
-                num_reachable,
-                endpoints.len()
-            );
-            failures.insert("watchtower-reliability", watchtower_unreliable_msg);
-        }
-
         if num_healthy < min_agreeing_endpoints {
-            if failures.len() > 1 {
-                failures.clear(); // Ignoring other failures when watchtower is unreliable
-
-                let watchtower_unreliable_msg = "Watchtower is unreliable, RPC endpoints provide \
-                                                 inconsistent information"
-                    .into();
-                failures.insert("watchtower-reliability", watchtower_unreliable_msg);
-            }
-
-            let (failure_test_name, failure_error_message) = failures.iter().next().unwrap();
+            let failure = if num_reachable < min_agreeing_endpoints {
+                Failure::new(
+                    "watchtower-reliability",
+                    format!(
+                        "Watchtower is unreliable, {} of {} RPC endpoints are reachable",
+                        num_reachable,
+                        endpoints.len()
+                    ),
+                )
+            } else if failures.len() > 1 {
+                Failure::new(
+                    "watchtower-reliability",
+                    "Watchtower is unreliable, RPC endpoints provide inconsistent information"
+                        .into(),
+                )
+            } else {
+                failures.into_values().next().unwrap()
+            };
             let notification_msg = format!(
                 "agave-watchtower{}: Error: {}: {}",
-                config.name_suffix, failure_test_name, failure_error_message
+                config.name_suffix, failure.check, failure.message
             );
             num_consecutive_failures += 1;
             if num_consecutive_failures > config.unhealthy_threshold {
                 datapoint_info!("watchtower-sanity", ("ok", false, bool));
-                if last_notification_msg != notification_msg {
-                    notifier.send(&notification_msg, &NotificationType::Trigger { incident });
-                }
                 datapoint_error!(
                     "watchtower-sanity-failure",
-                    ("test", failure_test_name, String),
-                    ("err", failure_error_message, String)
+                    ("test", failure.check, String),
+                    ("err", failure.message, String)
                 );
-                last_notification_msg = notification_msg;
+                if failure.record_notification(&mut last_notification) {
+                    notifier.send(&notification_msg, &NotificationType::Trigger { incident });
+                }
             } else {
                 info!(
                     "Failure {} of {}: {}",
@@ -717,7 +715,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
             }
         } else {
             datapoint_info!("watchtower-sanity", ("ok", true, bool));
-            if !last_notification_msg.is_empty() {
+            if last_notification.take().is_some() {
                 let alarm_duration = Instant::now().duration_since(last_success);
                 let alarm_duration = alarm_duration - config.interval; // Subtract the period before the first error
                 let alarm_duration = Duration::from_secs(alarm_duration.as_secs()); // Drop milliseconds in message
@@ -732,7 +730,6 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                     &NotificationType::Resolve { incident },
                 );
             }
-            last_notification_msg = "".into();
             last_success = Instant::now();
             num_consecutive_failures = 0;
             incident = Hash::new_unique();

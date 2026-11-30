@@ -57,6 +57,8 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* `agave-watchtower` now suppresses repeat low-balance notifications while the same account
+  and threshold are reported. A new drop after recovery triggers another notification.
 
 ### solana-client
 
