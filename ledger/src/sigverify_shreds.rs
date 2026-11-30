@@ -7,7 +7,7 @@ use {
     solana_clock::Slot,
     solana_hash::Hash,
     solana_nohash_hasher::BuildNoHashHasher,
-    solana_perf::packet::BytesPacket,
+    solana_perf::{packet::BytesPacket, sigverify::verify_signature},
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     std::{collections::HashMap, sync::RwLock},
@@ -49,7 +49,7 @@ pub fn verify_shred_cpu(
     let key = (signature, *pubkey, merkle_root);
     if cache.read().unwrap().get(&key).is_some() {
         Some(merkle_root)
-    } else if key.0.verify(key.1.as_ref(), key.2.as_ref()) {
+    } else if verify_signature(&key.0, key.1.as_ref(), key.2.as_ref()) {
         cache.write().unwrap().put(key, ());
         Some(merkle_root)
     } else {

@@ -8,6 +8,7 @@ use {
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
     solana_packet::PACKET_DATA_SIZE,
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
     solana_signature::Signature,
@@ -70,9 +71,9 @@ impl Signable for CrdsValue {
             compute_crds_value_hash(&signature, &self.data).expect("failed to serialize CrdsData");
     }
 
+    // override Signable::verify default
     fn verify(&self) -> bool {
-        self.get_signature()
-            .verify(self.pubkey().as_ref(), self.signable_data().borrow())
+        CrdsValue::verify(self)
     }
 }
 
@@ -94,6 +95,19 @@ impl CrdsValueLabel {
 }
 
 impl CrdsValue {
+    /// Returns true if the signature verifies, see [`verify_signature`].
+    ///
+    /// This shadows [`Signable::verify`], so that every caller goes through
+    /// [`verify_signature`].
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        verify_signature(
+            &self.signature,
+            self.pubkey().as_ref(),
+            self.signable_data().borrow(),
+        )
+    }
+
     /// Verify the signature, short-circuiting on a previously-verified value
     /// hash and otherwise reusing a cached decompressed verifying key. Both
     /// caches are populated only after `verify_dalek` succeeds, so neither can
@@ -380,10 +394,16 @@ mod test {
     ) {
         let cache = SigVerifyCache::new();
         assert!(!value.verify_with_cache(&cache));
+        assert!(!value.verify());
+        assert!(!Signable::verify(value));
         value.sign(correct_keypair);
         assert!(value.verify_with_cache(&cache));
+        assert!(value.verify());
+        assert!(Signable::verify(value));
         value.sign(wrong_keypair);
         assert!(!value.verify_with_cache(&cache));
+        assert!(!value.verify());
+        assert!(!Signable::verify(value));
         serialize_deserialize_value(value, correct_keypair, &cache);
     }
 

@@ -72,6 +72,7 @@ use {
     },
     solana_entry::entry::{Entry, create_ticks},
     solana_hash::Hash,
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_sha256_hasher::Hasher,
     solana_signature::Signature,
@@ -732,7 +733,7 @@ impl Shred {
     #[must_use]
     pub fn verify(&self, pubkey: &Pubkey) -> bool {
         match self.signed_data() {
-            Ok(data) => self.signature().verify(pubkey.as_ref(), data.as_ref()),
+            Ok(data) => verify_signature(self.signature(), pubkey.as_ref(), data.as_ref()),
             Err(_) => false,
         }
     }

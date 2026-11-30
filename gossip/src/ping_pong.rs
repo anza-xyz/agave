@@ -7,6 +7,7 @@ use {
     rand::{CryptoRng, Rng},
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
     solana_signature::Signature,
@@ -79,6 +80,16 @@ pub struct PingCache<const N: usize> {
 const MAX_PING_PROBES: usize = 8;
 
 impl<const N: usize> Ping<N> {
+    /// Returns true if the signature over the ping token verifies, see
+    /// [`verify_signature`].
+    ///
+    /// This shadows [`Signable::verify`], so that every caller goes through
+    /// [`verify_signature`].
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        verify_signature(&self.signature, self.from.as_ref(), &self.token)
+    }
+
     pub fn new(token: [u8; N], keypair: &Keypair) -> Self {
         let signature = keypair.sign_message(&token);
         Ping {
@@ -117,9 +128,24 @@ impl<const N: usize> Signable for Ping<N> {
     fn set_signature(&mut self, signature: Signature) {
         self.signature = signature;
     }
+
+    // override Signable::verify default
+    fn verify(&self) -> bool {
+        Ping::<N>::verify(self)
+    }
 }
 
 impl Pong {
+    /// Returns true if the signature over the ping token hash verifies, see
+    /// [`verify_signature`].
+    ///
+    /// This shadows [`Signable::verify`], so that every caller goes through
+    /// [`verify_signature`].
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        verify_signature(&self.signature, self.from.as_ref(), self.hash.as_ref())
+    }
+
     pub fn new<const N: usize>(ping: &Ping<N>, keypair: &Keypair) -> Self {
         let hash = hash_ping_token(&ping.token);
         Pong {
@@ -161,6 +187,11 @@ impl Signable for Pong {
 
     fn set_signature(&mut self, signature: Signature) {
         self.signature = signature;
+    }
+
+    // override Signable::verify default
+    fn verify(&self) -> bool {
+        Pong::verify(self)
     }
 }
 
@@ -369,6 +400,25 @@ mod tests {
             solana_sha256_hasher::hashv(&[PING_PONG_HASH_PREFIX, &ping.token]),
             pong.hash
         );
+    }
+
+    #[test]
+    fn test_ping_pong_verify_matches_signable_verify() {
+        let mut rng = rand::rng();
+        let keypair = Keypair::new();
+        let mut ping = Ping::<32>::new(rng.random(), &keypair);
+        let mut pong = Pong::new(&ping, &keypair);
+        assert!(ping.verify());
+        assert!(Signable::verify(&ping));
+        assert!(pong.verify());
+        assert!(Signable::verify(&pong));
+
+        ping.set_signature(Signature::default());
+        pong.set_signature(Signature::default());
+        assert!(!ping.verify());
+        assert!(!Signable::verify(&ping));
+        assert!(!pong.verify());
+        assert!(!Signable::verify(&pong));
     }
 
     #[test]

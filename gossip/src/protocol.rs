@@ -12,7 +12,7 @@ use {
         sigverify_cache::SigVerifyCache,
     },
     solana_keypair::signable::Signable,
-    solana_perf::packet::PACKET_DATA_SIZE,
+    solana_perf::{packet::PACKET_DATA_SIZE, sigverify::verify_signature},
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
     solana_signature::Signature,
@@ -204,8 +204,17 @@ impl PruneData {
         } else {
             self.signable_data_without_prefix()
         };
-        self.get_signature()
-            .verify(self.pubkey().as_ref(), data.borrow())
+        verify_signature(&self.signature, self.pubkey.as_ref(), data.borrow())
+    }
+
+    /// Returns true if the signature verifies over either the prefixed or the
+    /// non-prefixed data, see [`verify_signature`].
+    ///
+    /// This shadows [`Signable::verify`], so that every caller goes through
+    /// [`verify_signature`].
+    #[must_use]
+    pub(crate) fn verify(&self) -> bool {
+        self.verify_data(true) || self.verify_data(false)
     }
 }
 
@@ -262,8 +271,7 @@ impl Signable for PruneData {
 
     // override Signable::verify default
     fn verify(&self) -> bool {
-        // Try to verify PruneData with both prefixed and non-prefixed data
-        self.verify_data(true) || self.verify_data(false)
+        PruneData::verify(self)
     }
 }
 
@@ -680,6 +688,7 @@ pub(crate) mod tests {
 
         let is_valid = prune_data.verify();
         assert!(is_valid, "Signature should be valid without prefix");
+        assert!(Signable::verify(&prune_data));
     }
 
     #[test]
@@ -696,6 +705,7 @@ pub(crate) mod tests {
 
         let is_valid = prune_data.verify();
         assert!(is_valid, "Signature should be valid with prefix");
+        assert!(Signable::verify(&prune_data));
     }
 
     // The signable bytes of PruneData are a field subset (plus, in one case, a
