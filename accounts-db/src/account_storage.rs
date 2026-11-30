@@ -29,54 +29,6 @@ pub mod stored_account_info;
 
 pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>>;
 
-#[derive(Debug)]
-pub struct LoadedAccountAccessor {
-    // StoredAccountInfo can't be held directly here due to its lifetime dependency on
-    // AccountStorageEntry
-    storage_entry: Arc<AccountStorageEntry>,
-    offset: Offset,
-}
-
-impl LoadedAccountAccessor {
-    pub(crate) fn get_account_shared_data_if(
-        &mut self,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<AccountSharedData> {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
-                load_filter
-                    .as_ref()
-                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
-            })
-            .expect("a held storage is readable")
-    }
-
-    pub(crate) fn get_loaded_account<T>(
-        &mut self,
-        mut callback: impl for<'local> FnMut(LoadedAccount<'local>) -> T,
-    ) -> T {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_stored_account_callback(self.offset, |account| {
-                callback(LoadedAccount::Stored(account))
-            })
-            .inspect_err(|err| {
-                trace!(
-                    "get_loaded_account() failed! storage slot: {}, id: {}, offset: {}, err: {err}",
-                    self.storage_entry.slot(),
-                    self.storage_entry.id(),
-                    self.offset,
-                );
-            })
-            .expect("a held storage is readable")
-    }
-}
-
 #[derive(Default, Debug)]
 pub struct AccountStorage {
     /// map from Slot -> the single append vec for the slot
@@ -592,6 +544,54 @@ fn select_from_range_with_start_end_rates(
         range_len - end_index - 1
     };
     range.start + index
+}
+
+#[derive(Debug)]
+pub struct LoadedAccountAccessor {
+    // StoredAccountInfo can't be held directly here due to its lifetime dependency on
+    // AccountStorageEntry
+    storage_entry: Arc<AccountStorageEntry>,
+    offset: Offset,
+}
+
+impl LoadedAccountAccessor {
+    pub(crate) fn get_account_shared_data_if(
+        &mut self,
+        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
+    ) -> Option<AccountSharedData> {
+        // The storage was taken from the storage map under the index entry's lock, and holding it
+        // keeps it readable even after it is removed from the map.
+        self.storage_entry
+            .accounts
+            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
+                load_filter
+                    .as_ref()
+                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
+            })
+            .expect("a held storage is readable")
+    }
+
+    pub(crate) fn get_loaded_account<T>(
+        &mut self,
+        mut callback: impl for<'local> FnMut(LoadedAccount<'local>) -> T,
+    ) -> T {
+        // The storage was taken from the storage map under the index entry's lock, and holding it
+        // keeps it readable even after it is removed from the map.
+        self.storage_entry
+            .accounts
+            .get_stored_account_callback(self.offset, |account| {
+                callback(LoadedAccount::Stored(account))
+            })
+            .inspect_err(|err| {
+                trace!(
+                    "get_loaded_account() failed! storage slot: {}, id: {}, offset: {}, err: {err}",
+                    self.storage_entry.slot(),
+                    self.storage_entry.id(),
+                    self.offset,
+                );
+            })
+            .expect("a held storage is readable")
+    }
 }
 
 #[cfg(test)]

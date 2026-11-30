@@ -276,16 +276,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         self.get_and_then(pubkey, |entry| {
-            let mut result = None;
-            if let Some(entry) = entry {
+            let result = entry.and_then(|entry| {
                 let slot_list = entry.slot_list_read_lock();
-                if self
-                    .latest_slot(None, &slot_list, None)
+                self.latest_slot(None, &slot_list, None)
                     .is_some_and(|newest| slot_list[newest].0 == slot)
-                {
-                    result = Some(f());
-                }
-            }
+                    .then(f)
+            });
             (false, result)
         })
     }
