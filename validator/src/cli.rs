@@ -129,6 +129,46 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
     }
 
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_exclude_key")
+            .long("account-index-exclude-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .multiple(true)
+            .value_name("KEY")
+            .help("When account indexes are enabled, exclude this key from the index."),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_include_key")
+            .long("account-index-include-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .conflicts_with("account_index_exclude_key")
+            .multiple(true)
+            .value_name("KEY")
+            .help(
+                "When account indexes are enabled, only include specific keys in the index. This \
+                 overrides --account-index-exclude-key.",
+            ),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_indexes")
+            .long("account-index")
+            .takes_value(true)
+            .multiple(true)
+            .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
+            .value_name("INDEX")
+            .help("Enable an accounts index, indexed by the selected account field"),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("banking_trace_dir_byte_limit")
             .long("enable-banking-trace")
