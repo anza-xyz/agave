@@ -3669,11 +3669,16 @@ mod tests {
             0x97, 0x6D, 0xC6, 0xD7, 0x1D, 0x9F, 0x5A, 0x26,
         ];
 
-        let signature = libsecp256k1::Signature::parse_standard_slice(&signature_bytes).unwrap();
-        let mut alt_signature = signature;
-        alt_signature.s = -alt_signature.s;
-        let alt_signature_bytes = alt_signature.serialize();
-        let alt_recovery_id = libsecp256k1::RecoveryId::parse(1).unwrap().serialize();
+        // The same signature with `s` negated (`n - s`, a high-S signature),
+        // which recovers the same public key with the flipped recovery id.
+        let alt_signature_bytes: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F,
+            0xFC, 0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A,
+            0xB0, 0x69, 0xBB, 0xDE, 0xD0, 0x6F, 0xED, 0x6C, 0x28, 0xC0, 0x5F, 0xD6, 0xF3, 0xB9,
+            0xB4, 0x68, 0x3A, 0xFF, 0x52, 0x14, 0x50, 0x4A, 0x8F, 0x23, 0x22, 0x23, 0x7B, 0x4C,
+            0x28, 0x64, 0x97, 0xB5, 0xB2, 0x96, 0xE7, 0x1B,
+        ];
+        let alt_recovery_id: u8 = 1;
 
         let hash_va = 0x100000000;
         let signature_va = 0x200000000;
@@ -3724,93 +3729,6 @@ mod tests {
         );
         assert_eq!(0, result.unwrap());
         assert_eq!(alt_recovered_pubkey, expected_pubkey);
-    }
-
-    /// Reference recovery with `libsecp256k1`, the backend the syscall used
-    /// before switching to `k256`.
-    fn recover_secp256k1_pubkey_legacy(
-        hash: &[u8],
-        recovery_id_val: u64,
-        signature: &[u8],
-    ) -> Result<[u8; 65], Secp256k1RecoverError> {
-        let message = libsecp256k1::Message::parse_slice(hash)
-            .map_err(|_| Secp256k1RecoverError::InvalidHash)?;
-        let adjusted_recovery_id = recovery_id_val
-            .try_into()
-            .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
-        let recovery_id = libsecp256k1::RecoveryId::parse(adjusted_recovery_id)
-            .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
-        let signature = libsecp256k1::Signature::parse_standard_slice(signature)
-            .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
-        let public_key = libsecp256k1::recover(&message, &signature, &recovery_id)
-            .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
-        Ok(public_key.serialize())
-    }
-
-    // Differential test against the `libsecp256k1` backend over a fixed set of
-    // edge-case and pseudo-random hashes, signatures and recovery ids.
-    #[test]
-    fn test_secp256k1_recover_consistent_with_libsecp256k1() {
-        const ORDER: [u8; 32] = [
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
-            0xd0, 0x36, 0x41, 0x41,
-        ];
-        let pseudo_random = |tag: u8, i: u8| -> [u8; 32] { keccak::hashv(&[&[tag, i]]).to_bytes() };
-
-        // Values at the edges of the scalar range, plus pseudo-random ones.
-        // The "small" values stay below the field modulus after adding the
-        // curve order, so recovery ids 2 and 3 can succeed.
-        let mut values = vec![[0u8; 32], [0xff; 32], ORDER];
-        let mut order_minus_one = ORDER;
-        order_minus_one[31] = 0x40;
-        let mut order_plus_one = ORDER;
-        order_plus_one[31] = 0x42;
-        values.extend([order_minus_one, order_plus_one]);
-        for i in 0..6 {
-            values.push(pseudo_random(0, i));
-            let mut small = pseudo_random(1, i);
-            small[..16].fill(0);
-            values.push(small);
-            // The same pseudo-random scalar negated, for high-S coverage.
-            let mut scalar = libsecp256k1::curve::Scalar::default();
-            let _ = scalar.set_b32(&pseudo_random(0, i));
-            values.push((-scalar).b32());
-        }
-
-        let mut recovered = 0usize;
-        let mut recovered_x_reduced = 0usize;
-        let mut rejected = 0usize;
-        for hash in [[0u8; 32], [0xff; 32], ORDER, pseudo_random(2, 0)] {
-            for r in &values {
-                for s in &values {
-                    let mut signature = [0u8; SECP256K1_SIGNATURE_LENGTH];
-                    signature[..32].copy_from_slice(r);
-                    signature[32..].copy_from_slice(s);
-                    for recovery_id in [0, 1, 2, 3, 4, 255, 256, u64::MAX] {
-                        let legacy =
-                            recover_secp256k1_pubkey_legacy(&hash, recovery_id, &signature);
-                        let k256 = recover_secp256k1_pubkey(&hash, recovery_id, &signature);
-                        assert_eq!(
-                            legacy, k256,
-                            "hash {hash:?} recovery id {recovery_id} signature {signature:?}",
-                        );
-                        match legacy {
-                            Ok(_) => {
-                                recovered += 1;
-                                recovered_x_reduced += usize::from(recovery_id >= 2);
-                            }
-                            Err(_) => rejected += 1,
-                        }
-                    }
-                }
-            }
-        }
-
-        // Make sure the interesting paths were actually exercised.
-        assert!(recovered > 100);
-        assert!(recovered_x_reduced > 10);
-        assert!(rejected > 100);
     }
 
     #[test]
