@@ -3875,16 +3875,12 @@ impl Bank {
         let sanitized_txs = txs
             .into_iter()
             .map(|tx| {
-                let mut tx = RuntimeTransaction::try_create(
+                RuntimeTransaction::try_create(
                     tx,
                     MessageHash::Compute,
                     self,
                     self.get_reserved_account_keys(),
-                )?;
-                if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-                    tx.load_implicit_read_locks();
-                }
-                Ok(tx)
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(TransactionBatch::new(
@@ -5644,7 +5640,7 @@ impl Bank {
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
-        let mut sanitized_tx = {
+        {
             let size = tx.data().len();
             if size > max_transaction_size {
                 return Err(TransactionError::SanitizeFailure);
@@ -5672,12 +5668,7 @@ impl Bank {
                 loaded_addresses,
                 self.get_reserved_account_keys(),
             )
-        }?;
-
-        if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-            sanitized_tx.load_implicit_read_locks();
         }
-        Ok(sanitized_tx)
     }
 
     /// Load addresses from ALTs (if necessary) and return the

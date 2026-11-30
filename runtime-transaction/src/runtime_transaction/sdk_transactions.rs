@@ -66,7 +66,6 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
             )?;
 
         Ok(Self {
-            implicit_read_locks: Vec::new(),
             transaction: sanitized_versioned_tx,
             meta: CachedTransactionMeta {
                 message_hash,
@@ -129,7 +128,6 @@ impl RuntimeTransaction<SanitizedTransaction> {
         )?;
 
         Ok(Self {
-            implicit_read_locks: statically_loaded_runtime_tx.implicit_read_locks,
             transaction: sanitized_transaction,
             meta: statically_loaded_runtime_tx.meta,
         })
@@ -167,8 +165,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                 .map(|(program_id, ix)| (program_id, SVMInstruction::from(ix))),
         )
         .expect("failed to extract test transaction instruction metadata");
-        let mut tx = Self {
-            implicit_read_locks: Vec::new(),
+        Self {
             meta: CachedTransactionMeta {
                 message_hash: *transaction.message_hash(),
                 signature_details: transaction.message().get_signature_details(),
@@ -180,9 +177,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                 instruction_data_len: instruction_meta.instruction_data_len,
             },
             transaction,
-        };
-        tx.load_implicit_read_locks();
-        tx
+        }
     }
 }
 
