@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
+<<<<<<< HEAD
 source ci/upload-ci-artifact.sh
 
 #shellcheck source=ci/common/shared-functions.sh
@@ -15,8 +16,10 @@ source ci/common/shared-functions.sh
   done
 )
 
+=======
+>>>>>>> 786e00a (Do not call channel-info on every buildkite job (#17154))
 if [[ -n $BUILDKITE ]]; then
-  if need_to_upload_test_result; then
+  if [[ -z $CI_PULL_REQUEST ]]; then
     if [[ -f "results.json" ]]; then
       # extract lines which start with '{'
       awk '/{.*/' results.json >sanitized-results.json
