@@ -19,7 +19,7 @@ stable-abi = []
 integration-tests = []
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"] }
 env_logger = "0.11.11"
