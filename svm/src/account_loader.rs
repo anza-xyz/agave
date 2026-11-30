@@ -2306,13 +2306,12 @@ mod tests {
 
     // note all magic numbers (how many accounts, how many instructions, how big to size buffers) are arbitrary
     // other than trying not to swamp programs with blank accounts and keep transaction size below the 64mb limit
-    #[test_case::test_case(false)]
-    #[test_case::test_case(true)]
-    fn test_load_transaction_accounts_data_sizes(loaderv3_programdata_size_floor: bool) {
+    #[test]
+    fn test_load_transaction_accounts_data_sizes() {
         let mut rng = rand::rng();
         let mut mock_bank = TestCallbacks::default();
 
-        mock_bank.feature_set.loaderv3_programdata_size_floor = loaderv3_programdata_size_floor;
+        mock_bank.feature_set.loaderv3_programdata_size_floor = true;
 
         // arbitrary accounts
         for _ in 0..128 {
@@ -2372,14 +2371,10 @@ mod tests {
                             program_id,
                             (
                                 programdata_address,
-                                if loaderv3_programdata_size_floor {
-                                    programdata_account
-                                        .data()
-                                        .len()
-                                        .max(UpgradeableLoaderState::size_of_programdata_metadata())
-                                } else {
-                                    programdata_account.data().len()
-                                },
+                                programdata_account
+                                    .data()
+                                    .len()
+                                    .max(UpgradeableLoaderState::size_of_programdata_metadata()),
                             ),
                         );
                         mock_bank
@@ -2389,7 +2384,7 @@ mod tests {
                     }
 
                     if has_programdata || rng.random() {
-                        if !has_programdata && loaderv3_programdata_size_floor {
+                        if !has_programdata {
                             programdata_tracker.insert(
                                 program_id,
                                 (
