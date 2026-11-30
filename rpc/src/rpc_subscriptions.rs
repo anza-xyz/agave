@@ -113,7 +113,7 @@ pub enum NotificationEntry {
     Gossip(Slot, NotificationBankChain),
     TransactionHistoryComplete(Slot),
     SignaturesReceived((Slot, Vec<Signature>)),
-    Subscribed(SubscriptionParams, SubscriptionId),
+    Subscribed(SubscriptionParams, SubscriptionId, Option<Slot>),
     Unsubscribed(SubscriptionParams, SubscriptionId),
 }
 
@@ -135,7 +135,7 @@ impl std::fmt::Debug for NotificationEntry {
             NotificationEntry::TransactionHistoryComplete(slot) => {
                 write!(f, "TransactionHistoryComplete({slot})")
             }
-            NotificationEntry::Subscribed(params, id) => {
+            NotificationEntry::Subscribed(params, id, _) => {
                 write!(f, "Subscribed({params:?}, {id:?})")
             }
             NotificationEntry::Unsubscribed(params, id) => {
@@ -893,6 +893,35 @@ impl RpcSubscriptions {
             )),
         };
 
+        let control = SubscriptionControl::new_with_initial_slot(
+            config.max_active_subscriptions,
+            notification_sender.clone(),
+            broadcast_sender,
+            {
+                let bank_forks = bank_forks.clone();
+                let block_commitment_cache = block_commitment_cache.clone();
+                let optimistically_confirmed_bank = optimistically_confirmed_bank.clone();
+                move |params| {
+                    // Capture delta subscriptions' starting slot before queueing them.
+                    // Reading it in the worker can skip updates queued after registration
+                    // if commitment has advanced while the worker was busy.
+                    if matches!(
+                        params,
+                        SubscriptionParams::Program(_) | SubscriptionParams::Logs(_)
+                    ) {
+                        initial_last_notified_slot(
+                            params,
+                            &bank_forks,
+                            &block_commitment_cache,
+                            &optimistically_confirmed_bank,
+                        )
+                    } else {
+                        None
+                    }
+                }
+            },
+        );
+
         let t_cleanup = config.notification_threads.map(|notification_threads| {
             let exit = exit.clone();
             let bank_forks = bank_forks.clone();
@@ -924,12 +953,6 @@ impl RpcSubscriptions {
                 })
                 .unwrap()
         });
-
-        let control = SubscriptionControl::new(
-            config.max_active_subscriptions,
-            notification_sender.clone(),
-            broadcast_sender,
-        );
 
         Self {
             notification_sender: config.notification_threads.map(|_| notification_sender),
@@ -1087,15 +1110,18 @@ impl RpcSubscriptions {
                 Ok(notification_entry) => {
                     let TimestampedNotificationEntry { entry, queued_at } = notification_entry;
                     match entry {
-                        NotificationEntry::Subscribed(params, id) => {
+                        NotificationEntry::Subscribed(params, id, initial_slot) => {
                             subscriptions.subscribe(params.clone(), id, || {
-                                initial_last_notified_slot(
-                                    &params,
-                                    &bank_forks,
-                                    &block_commitment_cache,
-                                    &optimistically_confirmed_bank,
-                                )
-                                .unwrap_or(0)
+                                initial_slot
+                                    .or_else(|| {
+                                        initial_last_notified_slot(
+                                            &params,
+                                            &bank_forks,
+                                            &block_commitment_cache,
+                                            &optimistically_confirmed_bank,
+                                        )
+                                    })
+                                    .unwrap_or(0)
                             });
                         }
                         NotificationEntry::Unsubscribed(params, id) => {
@@ -3199,14 +3225,27 @@ pub(crate) mod tests {
 
         let mut pending_optimistically_confirmed_banks = HashSet::new();
         let max_complete_transaction_status_slot = Arc::new(AtomicU64::default());
-        let subscriptions = Arc::new(RpcSubscriptions::new_for_tests(
+        // Hold the notifier's input until confirmation advances to slot 3. The
+        // subscription must keep its starting slot from registration time.
+        let (notification_sender, pending_notifications) = crossbeam_channel::unbounded();
+        let (forward_sender, notification_receiver) = crossbeam_channel::unbounded();
+        let ledger = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger.path()).unwrap());
+        let subscriptions = Arc::new(RpcSubscriptions::new_with_config(
             exit,
+            max_complete_transaction_status_slot.clone(),
             max_complete_transaction_status_slot,
+            blockstore,
             bank_forks.clone(),
             Arc::new(RwLock::new(BlockCommitmentCache::new_for_tests_with_slots(
                 1, 1,
             ))),
             optimistically_confirmed_bank.clone(),
+            &PubSubConfig::default_for_tests(),
+            RpcNotificationConfig {
+                channel: Some((notification_sender, notification_receiver)),
+                ..RpcNotificationConfig::default()
+            },
         ));
         let (rpc, mut receiver) = rpc_pubsub_service::test_connection(&subscriptions);
         let sub_id = rpc
@@ -3301,6 +3340,10 @@ pub(crate) mod tests {
             prioritization_fee_cache,
             &None, // no dependency tracker
         );
+
+        for notification in pending_notifications.try_iter() {
+            forward_sender.send(notification).unwrap();
+        }
 
         let response = receiver.recv();
         let expected = build_expected_resp(1, 1, &alice.pubkey().to_string(), 0);
