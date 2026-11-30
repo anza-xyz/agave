@@ -37,8 +37,6 @@ use {
     },
 };
 
-pub type PubkeyAccountSlot = (Pubkey, AccountSharedData, Slot);
-
 struct TransactionAccountLocksIterator<'a, T: TransactionWithMeta> {
     transaction: &'a T,
 }
