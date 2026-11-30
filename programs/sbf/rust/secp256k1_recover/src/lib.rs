@@ -59,15 +59,17 @@ fn test_secp256k1_recover_malleability() {
     ];
     let recovery_id: u8 = 0;
 
-    let signature = libsecp256k1::Signature::parse_standard_slice(&signature_bytes).unwrap();
-
-    // Flip the S value in the signature to make a different but valid signature.
-    let mut alt_signature = signature;
-    alt_signature.s = -alt_signature.s;
-    let alt_recovery_id = libsecp256k1::RecoveryId::parse(recovery_id ^ 1).unwrap();
-
-    let alt_signature_bytes = alt_signature.serialize();
-    let alt_recovery_id = alt_recovery_id.serialize();
+    // The same signature with the S value flipped (`n - s`): a different but
+    // valid signature, recovering the same public key with the flipped
+    // recovery id.
+    let alt_signature_bytes: [u8; 64] = [
+        0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F, 0xFC,
+        0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A, 0xB0, 0x69,
+        0xBB, 0xDE, 0xD0, 0x6F, 0xED, 0x6C, 0x28, 0xC0, 0x5F, 0xD6, 0xF3, 0xB9, 0xB4, 0x68, 0x3A,
+        0xFF, 0x52, 0x14, 0x50, 0x4A, 0x8F, 0x23, 0x22, 0x23, 0x7B, 0x4C, 0x28, 0x64, 0x97, 0xB5,
+        0xB2, 0x96, 0xE7, 0x1B,
+    ];
+    let alt_recovery_id = recovery_id ^ 1;
 
     let recovered_pubkey =
         secp256k1_recover(message_hash.as_bytes(), recovery_id, &signature_bytes[..]).unwrap();

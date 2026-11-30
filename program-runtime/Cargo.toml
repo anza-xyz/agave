@@ -76,7 +76,7 @@ thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-libsecp256k1 = { workspace = true }
+k256 = { workspace = true }
 openssl = { workspace = true }
 solana-account-info = { workspace = true }
 solana-ed25519-program = { workspace = true }

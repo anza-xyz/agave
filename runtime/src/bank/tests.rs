@@ -9938,29 +9938,16 @@ fn test_call_precomiled_program() {
     activate_all_features(&mut genesis_config);
     let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
-    // libsecp256k1
-    // Since libsecp256k1 is still using the old version of rand, this test
-    // copies the `random` implementation at:
-    // https://docs.rs/libsecp256k1/latest/src/libsecp256k1/lib.rs.html#430
-    let secp_privkey = {
-        use rand::RngCore;
-        let mut rng = rand::rng();
-        loop {
-            let mut ret = [0u8; libsecp256k1::util::SECRET_KEY_SIZE];
-            rng.fill_bytes(&mut ret);
-            if let Ok(key) = libsecp256k1::SecretKey::parse(&ret) {
-                break key;
-            }
-        }
-    };
+    // secp256k1
+    let secp_secret_bytes: [u8; 32] = rand::random();
+    let secp_privkey = k256::ecdsa::SigningKey::from_slice(&secp_secret_bytes).unwrap();
     let message_arr = b"hello";
-    let pubkey = libsecp256k1::PublicKey::from_secret_key(&secp_privkey);
+    let pubkey = secp_privkey.verifying_key().to_sec1_point(false);
     let eth_address = solana_secp256k1_program::eth_address_from_pubkey(
-        &pubkey.serialize()[1..].try_into().unwrap(),
+        &pubkey.as_bytes()[1..].try_into().unwrap(),
     );
     let (signature, recovery_id) =
-        solana_secp256k1_program::sign_message(&secp_privkey.serialize(), &message_arr[..])
-            .unwrap();
+        solana_secp256k1_program::sign_message(&secp_secret_bytes, &message_arr[..]).unwrap();
     let instruction = solana_secp256k1_program::new_secp256k1_instruction_with_signature(
         &message_arr[..],
         &signature,

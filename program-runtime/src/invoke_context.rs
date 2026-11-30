@@ -2558,11 +2558,12 @@ mod tests {
     fn secp256k1_instruction_for_test() -> Instruction {
         let message = b"hello";
         let bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&bytes).unwrap();
-        let pubkey = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&pubkey.serialize()[1..].try_into().unwrap());
+        let secret_key = k256::ecdsa::SigningKey::from_slice(&bytes).unwrap();
+        let pubkey = secret_key.verifying_key().to_sec1_point(false);
+        let eth_address =
+            eth_address_from_pubkey(&pubkey.as_bytes().get(1..).unwrap().try_into().unwrap());
         let (signature, recovery_id) =
-            solana_secp256k1_program::sign_message(&secret_key.serialize(), &message[..]).unwrap();
+            solana_secp256k1_program::sign_message(&bytes, &message[..]).unwrap();
         new_secp256k1_instruction_with_signature(
             &message[..],
             &signature,

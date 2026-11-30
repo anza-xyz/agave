@@ -171,8 +171,8 @@ pub mod tests {
     use {
         super::*,
         crate::test_verify_with_alignment,
-        rand::{Rng, RngCore, SeedableRng, rngs::StdRng},
-        solana_keccak_hasher as keccak,
+        k256::ecdsa::SigningKey,
+        rand::Rng,
         solana_secp256k1_program::{
             DATA_START, new_secp256k1_instruction_with_signature, sign_message,
         },
@@ -184,184 +184,36 @@ pub mod tests {
         0x41, 0x41,
     ];
 
-    /// Reference recovery with `libsecp256k1`, the backend the precompile
-    /// used before switching to `k256`.
-    fn recover_pubkey_legacy(
-        message_hash: &[u8; 32],
-        recovery_id: u8,
-        signature: &[u8],
-    ) -> Result<[u8; 64], PrecompileError> {
-        let signature = libsecp256k1::Signature::parse_standard_slice(signature)
-            .map_err(|_| PrecompileError::InvalidSignature)?;
-        let recovery_id = libsecp256k1::RecoveryId::parse(recovery_id)
-            .map_err(|_| PrecompileError::InvalidRecoveryId)?;
-        let pubkey = libsecp256k1::recover(
-            &libsecp256k1::Message::parse(message_hash),
-            &signature,
-            &recovery_id,
-        )
-        .map_err(|_| PrecompileError::InvalidSignature)?;
-        Ok(pubkey.serialize()[1..65].try_into().unwrap())
-    }
-
-    fn recover_pubkey_k256(
-        message_hash: &[u8; 32],
-        recovery_id: u8,
-        signature: &[u8],
-    ) -> Result<[u8; 64], PrecompileError> {
-        ParsedSignature::parse(signature, recovery_id)?.recover(message_hash)
-    }
-
-    // The `k256` recovery must agree with the `libsecp256k1` backend it replaced.
-    #[test]
-    fn test_recovery_consistent_with_libsecp256k1() {
+    /// A random secp256k1 signing key.
+    fn new_signing_key() -> SigningKey {
         let secret_bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
-        let message = b"hello";
-        let message_hash = {
-            let mut hasher = keccak::Hasher::default();
-            hasher.hash(message);
-            hasher.result()
-        };
-
-        let secp_message = libsecp256k1::Message::parse(message_hash.as_bytes());
-        let (signature, recovery_id) = libsecp256k1::sign(&secp_message, &secret_key);
-
-        let signature_bytes = signature.serialize();
-        let legacy_pubkey = recover_pubkey_legacy(
-            message_hash.as_bytes(),
-            recovery_id.serialize(),
-            &signature_bytes,
-        );
-        let k256_pubkey = recover_pubkey_k256(
-            message_hash.as_bytes(),
-            recovery_id.serialize(),
-            &signature_bytes,
-        );
-        assert_eq!(legacy_pubkey, k256_pubkey);
-
-        // Flip the S value in the signature to create another valid signature.
-        let mut alt_signature = signature;
-        alt_signature.s = -alt_signature.s;
-        let alt_recovery_id = libsecp256k1::RecoveryId::parse(recovery_id.serialize() ^ 1).unwrap();
-
-        let alt_signature_bytes = alt_signature.serialize();
-        let legacy_pubkey = recover_pubkey_legacy(
-            message_hash.as_bytes(),
-            alt_recovery_id.serialize(),
-            &alt_signature_bytes,
-        );
-        let k256_pubkey = recover_pubkey_k256(
-            message_hash.as_bytes(),
-            alt_recovery_id.serialize(),
-            &alt_signature_bytes,
-        );
-        assert!(legacy_pubkey.is_ok());
-        assert_eq!(legacy_pubkey, k256_pubkey);
-
-        let invalid_recovery_id = 4;
-        assert_eq!(
-            recover_pubkey_legacy(
-                message_hash.as_bytes(),
-                invalid_recovery_id,
-                &signature_bytes
-            ),
-            Err(PrecompileError::InvalidRecoveryId)
-        );
-        assert_eq!(
-            recover_pubkey_k256(
-                message_hash.as_bytes(),
-                invalid_recovery_id,
-                &signature_bytes
-            ),
-            Err(PrecompileError::InvalidRecoveryId)
-        );
+        SigningKey::from_slice(&secret_bytes).unwrap()
     }
 
-    /// Returns a 32-byte value biased towards the edges of the scalar range.
-    fn edge_biased_bytes(rng: &mut StdRng) -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        match rng.random_range(0..10) {
-            0 => {}
-            1 => bytes = [0xff; 32],
-            2 => bytes = SECP256K1_ORDER,
-            3 => {
-                bytes = SECP256K1_ORDER;
-                bytes[31] = bytes[31].checked_sub(1).unwrap();
-            }
-            4 => {
-                bytes = SECP256K1_ORDER;
-                bytes[31] = bytes[31].checked_add(1).unwrap();
-            }
-            // Small enough that adding the curve order stays below the field
-            // modulus, so recovery ids 2 and 3 can succeed.
-            5 => rng.fill_bytes(&mut bytes[16..]),
-            6 => bytes[31] = rng.random_range(1..8),
-            _ => rng.fill_bytes(&mut bytes),
-        }
-        bytes
+    fn eth_address_from_signing_key(
+        signing_key: &SigningKey,
+    ) -> [u8; HASHED_PUBKEY_SERIALIZED_SIZE] {
+        let pubkey = signing_key.verifying_key().to_sec1_point(false);
+        eth_address_from_pubkey(&pubkey.as_bytes()[1..].try_into().unwrap())
     }
 
-    // Differential test against the `libsecp256k1` backend over a fixed-seed
-    // set of valid, malleated and malformed inputs.
-    #[test]
-    fn test_recovery_consistent_with_libsecp256k1_randomized() {
-        let mut rng = StdRng::seed_from_u64(0x5ec9_256b);
-        let mut recovered = 0usize;
-        let mut recovered_x_reduced = 0usize;
-        let mut recovered_high_s = 0usize;
-        let mut rejected = 0usize;
+    /// Signs the keccak hash of `message`, returning the serialized signature
+    /// and its recovery id.
+    fn sign_recoverable(
+        signing_key: &SigningKey,
+        message: &[u8],
+    ) -> ([u8; SIGNATURE_SERIALIZED_SIZE], u8) {
+        sign_message(&signing_key.to_bytes().into(), message).unwrap()
+    }
 
-        for i in 0..3_000 {
-            let message_hash = edge_biased_bytes(&mut rng);
-            let mut signature = [0u8; SIGNATURE_SERIALIZED_SIZE];
-            let recovery_id;
-            let mut high_s = false;
-            if i % 3 == 0 {
-                // A genuine signature, sometimes with `s` negated and with or
-                // without the matching recovery id flip.
-                let mut secret_bytes = [0u8; 32];
-                rng.fill_bytes(&mut secret_bytes);
-                let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
-                let (mut sig, rec_id) =
-                    libsecp256k1::sign(&libsecp256k1::Message::parse(&message_hash), &secret_key);
-                let mut rec_id = rec_id.serialize();
-                if rng.random() {
-                    sig.s = -sig.s;
-                    high_s = true;
-                    if rng.random() {
-                        rec_id ^= 1;
-                    }
-                }
-                signature = sig.serialize();
-                recovery_id = rec_id;
-            } else {
-                signature[..32].copy_from_slice(&edge_biased_bytes(&mut rng));
-                signature[32..].copy_from_slice(&edge_biased_bytes(&mut rng));
-                recovery_id = rng.random_range(0..6);
-            }
-
-            let legacy = recover_pubkey_legacy(&message_hash, recovery_id, &signature);
-            let k256 = recover_pubkey_k256(&message_hash, recovery_id, &signature);
-            assert_eq!(
-                legacy, k256,
-                "hash {message_hash:?} recovery id {recovery_id} signature {signature:?}",
-            );
-            match legacy {
-                Ok(_) => {
-                    recovered += 1;
-                    recovered_x_reduced += usize::from(recovery_id >= 2);
-                    recovered_high_s += usize::from(high_s);
-                }
-                Err(_) => rejected += 1,
-            }
-        }
-
-        // Make sure the interesting paths were actually exercised.
-        assert!(recovered > 500, "{recovered}");
-        assert!(recovered_x_reduced > 10, "{recovered_x_reduced}");
-        assert!(recovered_high_s > 100, "{recovered_high_s}");
-        assert!(rejected > 500, "{rejected}");
+    /// Returns the signature with `s` negated (`n - s`), which recovers the
+    /// same public key with the flipped recovery id.
+    fn negate_s(signature: &[u8; SIGNATURE_SERIALIZED_SIZE]) -> [u8; SIGNATURE_SERIALIZED_SIZE] {
+        let signature = Signature::from_slice(signature).unwrap();
+        Signature::from_scalars(signature.r(), Scalar::from(signature.s()).negate())
+            .unwrap()
+            .to_bytes()
+            .into()
     }
 
     fn test_case(
@@ -529,14 +381,10 @@ pub mod tests {
             SIGNATURE_OFFSETS_SERIALIZED_SIZE
         );
 
-        let secret_bytes: [u8; 32] = rand::random();
-        let secp_privkey = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
+        let signing_key = new_signing_key();
         let message_arr = b"hello";
-        let secp_pubkey = libsecp256k1::PublicKey::from_secret_key(&secp_privkey);
-        let eth_address =
-            eth_address_from_pubkey(&secp_pubkey.serialize()[1..].try_into().unwrap());
-        let (signature, recovery_id) =
-            sign_message(&secp_privkey.serialize(), message_arr).unwrap();
+        let eth_address = eth_address_from_signing_key(&signing_key);
+        let (signature, recovery_id) = sign_recoverable(&signing_key, message_arr);
         let mut instruction = new_secp256k1_instruction_with_signature(
             message_arr,
             &signature,
@@ -572,25 +420,15 @@ pub mod tests {
     fn test_malleability() {
         agave_logger::setup();
 
-        let secret_bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
-        let public_key = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&public_key.serialize()[1..].try_into().unwrap());
+        let signing_key = new_signing_key();
+        let eth_address = eth_address_from_signing_key(&signing_key);
 
         let message = b"hello";
-        let message_hash = {
-            let mut hasher = keccak::Hasher::default();
-            hasher.hash(message);
-            hasher.result()
-        };
-
-        let secp_message = libsecp256k1::Message::parse(message_hash.as_bytes());
-        let (signature, recovery_id) = libsecp256k1::sign(&secp_message, &secret_key);
+        let (signature, recovery_id) = sign_recoverable(&signing_key, message);
 
         // Flip the S value in the signature to make a different but valid signature.
-        let mut alt_signature = signature;
-        alt_signature.s = -alt_signature.s;
-        let alt_recovery_id = libsecp256k1::RecoveryId::parse(recovery_id.serialize() ^ 1).unwrap();
+        let alt_signature = negate_s(&signature);
+        let alt_recovery_id = recovery_id ^ 1;
 
         let mut data: Vec<u8> = vec![];
         let mut both_offsets = vec![];
@@ -599,8 +437,8 @@ pub mod tests {
         let sigs = [(signature, recovery_id), (alt_signature, alt_recovery_id)];
         for (signature, recovery_id) in sigs.iter() {
             let signature_offset = data.len();
-            data.extend(signature.serialize());
-            data.push(recovery_id.serialize());
+            data.extend(signature);
+            data.push(*recovery_id);
             let eth_address_offset = data.len();
             data.extend(eth_address);
             let message_data_offset = data.len();
@@ -643,62 +481,52 @@ pub mod tests {
     fn test_high_s_malleability_and_invalid_signatures() {
         agave_logger::setup();
 
-        let secret_bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
-        let public_key = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&public_key.serialize()[1..].try_into().unwrap());
+        let signing_key = new_signing_key();
+        let eth_address = eth_address_from_signing_key(&signing_key);
 
         let message = b"hello";
-        let message_hash = {
-            let mut hasher = keccak::Hasher::default();
-            hasher.hash(message);
-            hasher.result()
-        };
+        let (signature, recovery_id) = sign_recoverable(&signing_key, message);
 
-        let secp_message = libsecp256k1::Message::parse(message_hash.as_bytes());
-        let (signature, recovery_id) = libsecp256k1::sign(&secp_message, &secret_key);
-
-        let mut alt_signature = signature;
-        alt_signature.s = -alt_signature.s;
-        let alt_recovery_id = libsecp256k1::RecoveryId::parse(recovery_id.serialize() ^ 1).unwrap();
+        let alt_signature = negate_s(&signature);
+        let alt_recovery_id = recovery_id ^ 1;
 
         let valid_instruction = new_secp256k1_instruction_with_signature(
             message,
-            &alt_signature.serialize(),
-            alt_recovery_id.serialize(),
+            &alt_signature,
+            alt_recovery_id,
             &eth_address,
         )
         .data;
         assert_verify_result(&valid_instruction, Ok(()));
 
-        let mut zero_r_signature = signature.serialize();
+        let mut zero_r_signature = signature;
         zero_r_signature[..32].fill(0);
         let zero_r_instruction = new_secp256k1_instruction_with_signature(
             message,
             &zero_r_signature,
-            recovery_id.serialize(),
+            recovery_id,
             &eth_address,
         )
         .data;
         assert_verify_result(&zero_r_instruction, Err(PrecompileError::InvalidSignature));
 
-        let mut zero_s_signature = signature.serialize();
+        let mut zero_s_signature = signature;
         zero_s_signature[32..].fill(0);
         let zero_s_instruction = new_secp256k1_instruction_with_signature(
             message,
             &zero_s_signature,
-            recovery_id.serialize(),
+            recovery_id,
             &eth_address,
         )
         .data;
         assert_verify_result(&zero_s_instruction, Err(PrecompileError::InvalidSignature));
 
-        let mut overflow_r_signature = signature.serialize();
+        let mut overflow_r_signature = signature;
         overflow_r_signature[..32].copy_from_slice(&SECP256K1_ORDER);
         let overflow_r_instruction = new_secp256k1_instruction_with_signature(
             message,
             &overflow_r_signature,
-            recovery_id.serialize(),
+            recovery_id,
             &eth_address,
         )
         .data;
@@ -707,12 +535,12 @@ pub mod tests {
             Err(PrecompileError::InvalidSignature),
         );
 
-        let mut overflow_s_signature = signature.serialize();
+        let mut overflow_s_signature = signature;
         overflow_s_signature[32..].copy_from_slice(&SECP256K1_ORDER);
         let overflow_s_instruction = new_secp256k1_instruction_with_signature(
             message,
             &overflow_s_signature,
-            recovery_id.serialize(),
+            recovery_id,
             &eth_address,
         )
         .data;
@@ -721,25 +549,15 @@ pub mod tests {
             Err(PrecompileError::InvalidSignature),
         );
 
-        let x_reduced_even_instruction = new_secp256k1_instruction_with_signature(
-            message,
-            &signature.serialize(),
-            2,
-            &eth_address,
-        )
-        .data;
+        let x_reduced_even_instruction =
+            new_secp256k1_instruction_with_signature(message, &signature, 2, &eth_address).data;
         assert_verify_result(
             &x_reduced_even_instruction,
             Err(PrecompileError::InvalidSignature),
         );
 
-        let x_reduced_odd_instruction = new_secp256k1_instruction_with_signature(
-            message,
-            &signature.serialize(),
-            3,
-            &eth_address,
-        )
-        .data;
+        let x_reduced_odd_instruction =
+            new_secp256k1_instruction_with_signature(message, &signature, 3, &eth_address).data;
         assert_verify_result(
             &x_reduced_odd_instruction,
             Err(PrecompileError::InvalidSignature),
@@ -748,19 +566,11 @@ pub mod tests {
 
     #[test]
     fn test_signature_parse_errors_take_priority_over_offset_errors() {
-        let secret_bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
-        let public_key = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&public_key.serialize()[1..].try_into().unwrap());
+        let signing_key = new_signing_key();
+        let eth_address = eth_address_from_signing_key(&signing_key);
 
         let message = b"hello";
-        let message_hash = {
-            let mut hasher = keccak::Hasher::default();
-            hasher.hash(message);
-            hasher.result()
-        };
-        let secp_message = libsecp256k1::Message::parse(message_hash.as_bytes());
-        let (signature, recovery_id) = libsecp256k1::sign(&secp_message, &secret_key);
+        let (signature, recovery_id) = sign_recoverable(&signing_key, message);
 
         // Point the eth address at a non-existent instruction so the offset
         // check fails whenever it is reached.
@@ -779,8 +589,8 @@ pub mod tests {
         let valid_instruction = with_bad_eth_address_offset(
             new_secp256k1_instruction_with_signature(
                 message,
-                &signature.serialize(),
-                recovery_id.serialize(),
+                &signature,
+                recovery_id,
                 &eth_address,
             )
             .data,
@@ -789,13 +599,7 @@ pub mod tests {
 
         // An out-of-range recovery id is rejected before the offset check.
         let invalid_recovery_id_instruction = with_bad_eth_address_offset(
-            new_secp256k1_instruction_with_signature(
-                message,
-                &signature.serialize(),
-                4,
-                &eth_address,
-            )
-            .data,
+            new_secp256k1_instruction_with_signature(message, &signature, 4, &eth_address).data,
         );
         assert_verify_result(
             &invalid_recovery_id_instruction,
@@ -803,13 +607,13 @@ pub mod tests {
         );
 
         // A scalar at or above the curve order is rejected before the offset check.
-        let mut overflow_s_signature = signature.serialize();
+        let mut overflow_s_signature = signature;
         overflow_s_signature[32..].copy_from_slice(&SECP256K1_ORDER);
         let overflow_s_instruction = with_bad_eth_address_offset(
             new_secp256k1_instruction_with_signature(
                 message,
                 &overflow_s_signature,
-                recovery_id.serialize(),
+                recovery_id,
                 &eth_address,
             )
             .data,
@@ -820,13 +624,13 @@ pub mod tests {
         );
 
         // A zero scalar is only rejected during recovery, after the offset check.
-        let mut zero_s_signature = signature.serialize();
+        let mut zero_s_signature = signature;
         zero_s_signature[32..].fill(0);
         let zero_s_instruction = with_bad_eth_address_offset(
             new_secp256k1_instruction_with_signature(
                 message,
                 &zero_s_signature,
-                recovery_id.serialize(),
+                recovery_id,
                 &eth_address,
             )
             .data,
