@@ -48,7 +48,7 @@ use {
     },
     solana_account_info::MAX_PERMITTED_DATA_INCREASE,
     solana_accounts_db::{
-        accounts::{AccountAddressFilter, Accounts},
+        accounts::Accounts,
         accounts_db::AccountsDb,
         accounts_hash::AccountsLtHash,
         accounts_index::{AccountIndex, AccountSecondaryIndexes, IndexKey},
@@ -9119,124 +9119,6 @@ fn test_tx_return_data() {
             assert!(return_data.is_none());
         }
     }
-}
-
-#[test]
-fn test_get_largest_accounts() {
-    let GenesisConfigInfo { genesis_config, .. } =
-        create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let bank = Bank::new_for_tests(&genesis_config);
-
-    let pubkeys: Vec<_> = (0..5).map(|_| Pubkey::new_unique()).collect();
-    let pubkeys_hashset: HashSet<_> = pubkeys.iter().cloned().collect();
-    let exclude_hashset: HashSet<_> = [*bank.leader_id()].into_iter().collect(); // exclude leader account when querying
-
-    let pubkeys_balances: Vec<_> = pubkeys
-        .iter()
-        .cloned()
-        .zip(vec![
-            200 * LAMPORTS_PER_SOL,
-            300 * LAMPORTS_PER_SOL,
-            300 * LAMPORTS_PER_SOL,
-            400 * LAMPORTS_PER_SOL,
-            500 * LAMPORTS_PER_SOL,
-        ])
-        .collect();
-
-    // Initialize accounts; all have larger SOL balances than current Bank built-ins
-    let account0 = AccountSharedData::empty(pubkeys_balances[0].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[0].0, &account0);
-    let account1 = AccountSharedData::empty(pubkeys_balances[1].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[1].0, &account1);
-    let account2 = AccountSharedData::empty(pubkeys_balances[2].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[2].0, &account2);
-    let account3 = AccountSharedData::empty(pubkeys_balances[3].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[3].0, &account3);
-    let account4 = AccountSharedData::empty(pubkeys_balances[4].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[4].0, &account4);
-
-    // Create HashSet to exclude an account
-    let exclude4 = pubkeys[4..]
-        .iter()
-        .cloned()
-        .chain(exclude_hashset.iter().cloned())
-        .collect();
-
-    let mut sorted_accounts = pubkeys_balances.clone();
-    sorted_accounts.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-
-    // Return only one largest account
-    assert_eq!(
-        bank.get_largest_accounts(1, &pubkeys_hashset, AccountAddressFilter::Include)
-            .unwrap(),
-        vec![(pubkeys[4], 500 * LAMPORTS_PER_SOL)]
-    );
-    assert_eq!(
-        bank.get_largest_accounts(1, &exclude_hashset, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![(pubkeys[4], 500 * LAMPORTS_PER_SOL)]
-    );
-    assert_eq!(
-        bank.get_largest_accounts(1, &exclude4, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![(pubkeys[3], 400 * LAMPORTS_PER_SOL)]
-    );
-
-    // Return all added accounts
-    let results = bank
-        .get_largest_accounts(10, &pubkeys_hashset, AccountAddressFilter::Include)
-        .unwrap();
-    assert_eq!(results.len(), sorted_accounts.len());
-    for pubkey_balance in sorted_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-    let mut sorted_results = results.clone();
-    sorted_results.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-    assert_eq!(sorted_results, results);
-
-    let expected_accounts = sorted_accounts[1..].to_vec();
-    let results = bank
-        .get_largest_accounts(10, &exclude4, AccountAddressFilter::Exclude)
-        .unwrap();
-    // results include 5 Bank builtins
-    assert_eq!(results.len(), 10);
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-    let mut sorted_results = results.clone();
-    sorted_results.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-    assert_eq!(sorted_results, results);
-
-    // Return 3 added accounts
-    let expected_accounts = sorted_accounts[0..4].to_vec();
-    let results = bank
-        .get_largest_accounts(4, &pubkeys_hashset, AccountAddressFilter::Include)
-        .unwrap();
-    assert_eq!(results.len(), expected_accounts.len());
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-
-    let expected_accounts = expected_accounts[1..4].to_vec();
-    let results = bank
-        .get_largest_accounts(3, &exclude4, AccountAddressFilter::Exclude)
-        .unwrap();
-    assert_eq!(results.len(), expected_accounts.len());
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-
-    // Exclude more, and non-sequential, accounts
-    let exclude: HashSet<_> = [pubkeys[0], pubkeys[2], pubkeys[4]]
-        .iter()
-        .cloned()
-        .chain(exclude_hashset.iter().cloned())
-        .collect();
-    assert_eq!(
-        bank.get_largest_accounts(2, &exclude, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![pubkeys_balances[3], pubkeys_balances[1]]
-    );
 }
 
 #[test]
