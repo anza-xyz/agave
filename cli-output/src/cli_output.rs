@@ -30,8 +30,8 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_rpc_client_api::response::{
-        RpcAccountBalance, RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount,
-        RpcSupply, RpcVoteAccountInfo,
+        RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount, RpcSupply,
+        RpcVoteAccountInfo,
     },
     solana_signature::Signature,
     solana_stake_history::StakeHistoryItem,
@@ -2291,34 +2291,6 @@ impl fmt::Display for CliSignature {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f)?;
         writeln_name_value(f, "Signature:", &self.signature)?;
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliAccountBalances {
-    pub accounts: Vec<RpcAccountBalance>,
-}
-
-impl QuietDisplay for CliAccountBalances {}
-impl VerboseDisplay for CliAccountBalances {}
-
-impl fmt::Display for CliAccountBalances {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(
-            f,
-            "{}",
-            style(format!("{:<44}  {}", "Address", "Balance")).bold()
-        )?;
-        for account in &self.accounts {
-            writeln!(
-                f,
-                "{:<44}  {} SOL",
-                account.address,
-                build_balance_message(account.lamports, false, false)
-            )?;
-        }
         Ok(())
     }
 }

@@ -22,7 +22,7 @@ use {
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::{
         client_error::{Error as ClientError, Result as ClientResult},
-        config::{RpcLargestAccountsFilter, RpcSendTransactionConfig, RpcTransactionLogsFilter},
+        config::{RpcSendTransactionConfig, RpcTransactionLogsFilter},
     },
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_signature::Signature,
@@ -92,9 +92,6 @@ pub enum CliCommand {
     GetSlot,
     GetBlockHeight,
     GetTransactionCount,
-    LargestAccounts {
-        filter: Option<RpcLargestAccountsFilter>,
-    },
     LeaderSchedule {
         epoch: Option<Epoch>,
         key_by_vote_account: bool,
@@ -681,7 +678,6 @@ pub fn parse_command(
         ("inflation", Some(matches)) => {
             parse_inflation_subcommand(matches, default_signer, wallet_manager)
         }
-        ("largest-accounts", Some(matches)) => parse_largest_accounts(matches),
         ("leader-schedule", Some(matches)) => parse_leader_schedule(matches),
         ("live-slots", Some(_matches)) => {
             Ok(CliCommandInfo::without_signers(CliCommand::LiveSlots))
@@ -959,9 +955,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         CliCommand::GetGenesisHash => process_get_genesis_hash(&rpc_client).await,
         CliCommand::GetSlot => process_get_slot(&rpc_client, config).await,
         CliCommand::GetBlockHeight => process_get_block_height(&rpc_client, config).await,
-        CliCommand::LargestAccounts { filter } => {
-            process_largest_accounts(&rpc_client, config, filter.clone()).await
-        }
         CliCommand::GetTransactionCount => process_get_transaction_count(&rpc_client, config).await,
         CliCommand::Inflation(inflation_subcommand) => {
             process_inflation_subcommand(&rpc_client, config, inflation_subcommand).await

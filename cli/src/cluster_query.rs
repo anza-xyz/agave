@@ -34,9 +34,8 @@ use {
         client_error::ErrorKind as ClientErrorKind,
         config::{
             RpcAccountInfoConfig, RpcBlockConfig, RpcGetVoteAccountsConfig,
-            RpcLargestAccountsConfig, RpcLargestAccountsFilter, RpcLeaderScheduleConfig,
-            RpcProgramAccountsConfig, RpcTransactionConfig, RpcTransactionLogsConfig,
-            RpcTransactionLogsFilter,
+            RpcLeaderScheduleConfig, RpcProgramAccountsConfig, RpcTransactionConfig,
+            RpcTransactionLogsConfig, RpcTransactionLogsFilter,
         },
         filter::{Memcmp, RpcFilterType},
         request::DELINQUENT_VALIDATOR_SLOT_DISTANCE,
@@ -227,23 +226,6 @@ impl ClusterQuerySubCommands for App<'_, '_> {
         )
         .subcommand(SubCommand::with_name("block-height").about("Get current block height"))
         .subcommand(SubCommand::with_name("epoch").about("Get current epoch"))
-        .subcommand(
-            SubCommand::with_name("largest-accounts")
-                .about("Get addresses of largest cluster accounts")
-                .arg(
-                    Arg::with_name("circulating")
-                        .long("circulating")
-                        .takes_value(false)
-                        .help("Filter address list to only circulating accounts"),
-                )
-                .arg(
-                    Arg::with_name("non_circulating")
-                        .long("non-circulating")
-                        .takes_value(false)
-                        .conflicts_with("circulating")
-                        .help("Filter address list to only non-circulating accounts"),
-                ),
-        )
         .subcommand(
             SubCommand::with_name("supply")
                 .about("Get information about the cluster supply of SOL")
@@ -542,19 +524,6 @@ pub fn parse_get_slot(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliEr
 
 pub fn parse_get_block_height(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
     Ok(CliCommandInfo::without_signers(CliCommand::GetBlockHeight))
-}
-
-pub fn parse_largest_accounts(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
-    let filter = if matches.is_present("circulating") {
-        Some(RpcLargestAccountsFilter::Circulating)
-    } else if matches.is_present("non_circulating") {
-        Some(RpcLargestAccountsFilter::NonCirculating)
-    } else {
-        None
-    };
-    Ok(CliCommandInfo::without_signers(
-        CliCommand::LargestAccounts { filter },
-    ))
 }
 
 pub fn parse_supply(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
@@ -1425,23 +1394,6 @@ pub async fn process_show_block_production(
         verbose: config.verbose,
     };
     Ok(config.output_format.formatted_string(&block_production))
-}
-
-pub async fn process_largest_accounts(
-    rpc_client: &RpcClient,
-    config: &CliConfig<'_>,
-    filter: Option<RpcLargestAccountsFilter>,
-) -> ProcessResult {
-    let accounts = rpc_client
-        .get_largest_accounts_with_config(RpcLargestAccountsConfig {
-            commitment: Some(config.commitment),
-            filter,
-            sort_results: None,
-        })
-        .await?
-        .value;
-    let largest_accounts = CliAccountBalances { accounts };
-    Ok(config.output_format.formatted_string(&largest_accounts))
 }
 
 pub async fn process_supply(
