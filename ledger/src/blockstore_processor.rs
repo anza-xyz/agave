@@ -1966,11 +1966,6 @@ pub fn set_alpenglow_ticks(bank: &Bank, migration_status: &MigrationStatus) {
     bank.set_tick_height(bank.max_tick_height() - 1);
 }
 
-/// Starting with the root slot corresponding to `start_slot_meta`, iteratively
-/// find and process children slots from the blockstore.
-///
-/// Returns a tuple (a, b) where a is the number of slots processed and b is
-/// the number of newly found cluster roots.
 /// Removes a bank that failed startup replay, after its replay has quiesced.
 ///
 /// Returns the error if replay should stop, which only happens for an invalid
@@ -2026,6 +2021,11 @@ fn handle_failed_startup_slot(
     Ok(())
 }
 
+/// Starting with the root slot corresponding to `start_slot_meta`, iteratively
+/// find and process children slots from the blockstore.
+///
+/// Returns a tuple (a, b) where a is the number of slots processed and b is
+/// the number of newly found cluster roots.
 #[allow(clippy::too_many_arguments)]
 fn load_frozen_forks(
     bank_forks: &RwLock<BankForks>,
@@ -2125,12 +2125,13 @@ fn load_frozen_forks(
                 progress.num_shreds = u64::from(meta.replay_fec_set_index);
             }
             let mut m = Measure::start("process_single_slot");
-            // Announce the bank only once it is replayed: pending banks can be
-            // pruned by a new root or rebuilt for Alpenglow without replay.
+            let bank = bank_forks.write().unwrap().insert(bank);
+            // Announce the bank only once it is taken up for replay and in bank_forks:
+            // pending banks can be pruned by a new root or rebuilt for Alpenglow
+            // without replay.
             if let Some(new_bank_callback) = &opts.new_bank_callback {
                 new_bank_callback(&bank);
             }
-            let bank = bank_forks.write().unwrap().insert(bank);
             if let Err(error) = process_single_slot(
                 blockstore,
                 &bank,
