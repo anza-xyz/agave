@@ -125,7 +125,7 @@ macro_rules! create_vm {
                 $invoke_context,
                 stack
                     .as_slice_mut()
-                    .get_mut(..stack_size)
+                    .get_mut(..0)
                     .expect("invalid stack size"),
                 heap.as_slice_mut()
                     .get_mut(..heap_size as usize)
