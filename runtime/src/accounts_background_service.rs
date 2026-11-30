@@ -44,6 +44,10 @@ const MIN_LOOP_INTERVAL: Duration = Duration::from_millis(100);
 // 200 slots, which ends up being 50 seconds plus buffer.
 const CLEAN_INTERVAL: Duration = Duration::from_secs(60);
 const SHRINK_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum number of slots to prune/clean in a single AccountsBackgroundService pass under catchup load.
+/// Chunking clean passes bounds accounts-db and storage lock hold times, preventing lock contention
+/// and starvation with the unified scheduler during catchup replay.
+pub const MAX_CLEAN_SLOT_CHUNK: Slot = 1000;
 // Roots newer than this stay in the write cache, so recently written accounts load from the
 // cache instead of storage. Both the background flush and snapshot requests stop here.
 pub const ROOTED_SLOTS_TO_KEEP_IN_CACHE: Slot = 32;
@@ -436,7 +440,6 @@ impl AccountsBackgroundService {
     ) -> Self {
         let is_running = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut last_cleaned_slot = 0;
         let mut removed_slots_count = 0;
         let mut total_remove_slots_time = 0;
         let t_background = Builder::new()
@@ -451,9 +454,11 @@ impl AccountsBackgroundService {
                     let mut last_snapshot_end_time = None;
                     let mut previous_clean_time = Instant::now();
                     let mut previous_shrink_time = Instant::now();
+                    let mut is_cleaning_backlog = false;
 
                     let bank = bank_forks.read().unwrap().root_bank();
                     bank.rc.accounts.accounts_db.finish_startup();
+                    let mut last_cleaned_slot = bank.rc.accounts.accounts_db.max_cleaned_root();
 
                     loop {
                         if exit.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
@@ -524,6 +529,7 @@ impl AccountsBackgroundService {
                                             .collect::<Vec<_>>(),
                                     );
                                     last_cleaned_slot = snapshot_slot;
+                                    is_cleaning_backlog = false;
                                     previous_clean_time = Instant::now();
                                     previous_shrink_time = Instant::now();
                                 }
@@ -553,30 +559,60 @@ impl AccountsBackgroundService {
                             .saturating_sub(1);
 
                             let duration_since_previous_clean = previous_clean_time.elapsed();
-                            let should_clean = duration_since_previous_clean > CLEAN_INTERVAL;
+                            let should_clean = (duration_since_previous_clean > CLEAN_INTERVAL
+                                || is_cleaning_backlog)
+                                && max_clean_slot_inclusive > last_cleaned_slot;
 
-                            // if we're cleaning, then force flush, otherwise be lazy
+                            // Under catchup load, chunk cleaning into bounded slot batches of at most
+                            // MAX_CLEAN_SLOT_CHUNK slots. This prevents massive, tens-of-seconds lock holds
+                            // in clean_accounts() that starve the unified scheduler and stall replay.
+                            let clean_target_slot = if should_clean {
+                                cmp::min(
+                                    last_cleaned_slot.saturating_add(MAX_CLEAN_SLOT_CHUNK),
+                                    max_clean_slot_inclusive,
+                                )
+                            } else {
+                                max_clean_slot_inclusive
+                            };
+
+                            // if we're cleaning, then force flush up to the chunked clean target, otherwise be lazy
                             let force_flush = should_clean;
                             bank.rc
                                 .accounts
                                 .accounts_db
-                                .flush_accounts_cache(force_flush, Some(max_clean_slot_inclusive));
+                                .flush_accounts_cache(force_flush, Some(clean_target_slot));
 
                             if should_clean {
                                 bank.rc
                                     .accounts
                                     .accounts_db
-                                    .clean_accounts(max_clean_slot_inclusive);
-                                last_cleaned_slot = max_clean_slot_inclusive;
-                                previous_clean_time = Instant::now();
+                                    .clean_accounts(clean_target_slot);
+                                last_cleaned_slot = clean_target_slot;
+
+                                if last_cleaned_slot < max_clean_slot_inclusive {
+                                    // Backlog remaining: continue cleaning chunks in subsequent loop
+                                    // iterations after yielding/sleeping MIN_LOOP_INTERVAL, so replay
+                                    // threads can acquire accounts-db locks without starvation.
+                                    is_cleaning_backlog = true;
+                                } else {
+                                    is_cleaning_backlog = false;
+                                    previous_clean_time = Instant::now();
+                                }
+                            } else if !is_cleaning_backlog {
+                                // If not cleaning and no backlog, keep tracking the last clean time
+                                if max_clean_slot_inclusive <= last_cleaned_slot {
+                                    previous_clean_time = Instant::now();
+                                }
                             }
 
                             let duration_since_previous_shrink = previous_shrink_time.elapsed();
                             let should_shrink = duration_since_previous_shrink > SHRINK_INTERVAL;
+                            let is_clean_caught_up =
+                                should_clean && last_cleaned_slot >= max_clean_slot_inclusive;
                             // To avoid pathological interactions between the clean and shrink
-                            // timers, call shrink for either should_shrink or should_clean.
-                            if should_shrink || should_clean {
-                                if should_clean {
+                            // timers, call shrink for either should_shrink or when clean has caught up.
+                            if should_shrink || is_clean_caught_up {
+                                if is_clean_caught_up {
                                     // We used to only squash (aka shrink ancients) when we also
                                     // cleaned, so keep that same behavior here for now.
                                     bank.shrink_ancient_slots();
@@ -1142,5 +1178,48 @@ mod test {
             );
             assert_eq!(expected_result, actual_result);
         }
+    }
+
+    #[test]
+    fn test_chunked_clean_calculation_under_catchup_load() {
+        // Under catchup load, the node has fallen far behind (e.g. 3,500 slots behind).
+        // Verify that clean progresses in bounded chunks of MAX_CLEAN_SLOT_CHUNK slots,
+        // maintaining is_cleaning_backlog until caught up.
+        let mut last_cleaned_slot: Slot = 100;
+        let max_clean_slot_inclusive: Slot = 3500;
+        let mut is_cleaning_backlog = false;
+
+        let mut chunks = Vec::new();
+        while last_cleaned_slot < max_clean_slot_inclusive {
+            let should_clean = true;
+            let clean_target_slot = if should_clean {
+                cmp::min(
+                    last_cleaned_slot.saturating_add(MAX_CLEAN_SLOT_CHUNK),
+                    max_clean_slot_inclusive,
+                )
+            } else {
+                max_clean_slot_inclusive
+            };
+            chunks.push((last_cleaned_slot, clean_target_slot));
+            last_cleaned_slot = clean_target_slot;
+
+            if last_cleaned_slot < max_clean_slot_inclusive {
+                is_cleaning_backlog = true;
+            } else {
+                is_cleaning_backlog = false;
+            }
+        }
+
+        assert_eq!(
+            chunks,
+            vec![
+                (100, 1100),
+                (1100, 2100),
+                (2100, 3100),
+                (3100, 3500),
+            ]
+        );
+        assert!(!is_cleaning_backlog);
+        assert_eq!(last_cleaned_slot, max_clean_slot_inclusive);
     }
 }

@@ -6132,6 +6132,29 @@ fn test_max_cleaned_root_advances_with_clean() {
 
     db.clean_accounts(3);
     assert_eq!(db.max_cleaned_root.load(Ordering::Relaxed), 3);
+    assert_eq!(db.max_cleaned_root(), 3);
+}
+
+#[test]
+fn test_clean_accounts_high_dirty_slots() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    assert_eq!(db.max_cleaned_root(), 0);
+
+    // Simulate high dirty slot load (catchup scenario with multiple rooted dirty slots)
+    let key = Pubkey::new_unique();
+    for slot in 1..=50 {
+        store_rooted_nonzero_accounts(&db, slot, [&key]);
+    }
+
+    // Clean in chunks
+    db.clean_accounts(20);
+    assert_eq!(db.max_cleaned_root(), 20);
+
+    db.clean_accounts(40);
+    assert_eq!(db.max_cleaned_root(), 40);
+
+    db.clean_accounts(50);
+    assert_eq!(db.max_cleaned_root(), 50);
 }
 
 #[test]

@@ -965,15 +965,21 @@ impl AccountsDb {
             // entry. A reclaim carrying its own slot is the newest entry itself, already
             // removed from the index, and is created as a tombstone instead
             self.thread_pool_background.install(|| {
-                reclaims
-                    .par_iter()
-                    .for_each(|(reclaimed_item, newest_slot)| {
-                        self.handle_reclaims(
-                            iter::once(reclaimed_item),
-                            &self.clean_accounts_stats.purge_stats,
-                            MarkAccountsObsolete::Yes(*newest_slot),
-                        );
-                    });
+                const RECLAIMS_CHUNK_SIZE: usize = 4096;
+                for chunk in reclaims.chunks(RECLAIMS_CHUNK_SIZE) {
+                    chunk
+                        .par_iter()
+                        .for_each(|(reclaimed_item, newest_slot)| {
+                            self.handle_reclaims(
+                                iter::once(reclaimed_item),
+                                &self.clean_accounts_stats.purge_stats,
+                                MarkAccountsObsolete::Yes(*newest_slot),
+                            );
+                        });
+                    // Periodically yield thread execution to allow replay and scheduler threads
+                    // competing on storage locks to make progress without lock starvation.
+                    std::thread::yield_now();
+                }
             });
             // Queue the slots of the reclaims for shrinking if their storage is now worth shrinking
             self.queue_shrink_candidates(reclaims.iter().map(|((slot, _), _)| *slot));
@@ -1441,7 +1447,12 @@ impl AccountsDb {
                 let mut reclaims_local =
                     ReclaimsWithNewestSlot::with_capacity(candidates_bin.len());
 
-                for candidate_pubkey in candidates_bin {
+                for (candidate_idx, candidate_pubkey) in candidates_bin.into_iter().enumerate() {
+                    if candidate_idx % 1024 == 0 && candidate_idx > 0 {
+                        // Periodically yield thread execution to allow concurrent scheduler and
+                        // replay threads to acquire accounts index locks without starvation.
+                        std::thread::yield_now();
+                    }
                     let mut should_collect_reclaims = false;
                     self.accounts_index.scan(
                         iter::once(&candidate_pubkey),
@@ -1650,6 +1661,11 @@ impl AccountsDb {
             ),
             ("next_store_id", self.next_id.load(Ordering::Relaxed), i64),
         );
+    }
+
+    /// Return the highest root slot cleaned so far.
+    pub fn max_cleaned_root(&self) -> Slot {
+        self.max_cleaned_root.load(Ordering::Relaxed)
     }
 
     /// Removes the accounts in the input `reclaims` from the tracked "count" of
