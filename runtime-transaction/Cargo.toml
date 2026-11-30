@@ -31,8 +31,6 @@ agave-feature-set = { workspace = true }
 agave-transaction-view = { workspace = true }
 ahash = { workspace = true }
 bytes = { workspace = true }
-lazy-lru = { workspace = true }
-rand = { workspace = true }
 solana-compute-budget = { workspace = true }
 solana-compute-budget-instruction = { workspace = true }
 solana-hash = { workspace = true }
