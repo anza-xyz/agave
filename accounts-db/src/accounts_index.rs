@@ -1880,6 +1880,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_if_newest_and_then_newest_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
+
+        // slot 2 is the newest version, so `f` runs
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 2, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, Some(42));
+        assert!(called);
+    }
+
+    #[test]
+    fn test_if_newest_and_then_older_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
+
+        // slot 1 is older than slot 2, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
+    }
+
+    #[test]
+    fn test_if_newest_and_then_absent_pubkey() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+
+        // `key` is not in the index, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
+    }
+
     fn make_empty_token_account_data() -> Vec<u8> {
         const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
         let mut data = vec![0; spl_generic_token::token::Account::get_packed_len()];
