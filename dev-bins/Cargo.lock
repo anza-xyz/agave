@@ -402,7 +402,7 @@ dependencies = [
  "agave-feature-set",
  "libsecp256k1",
  "openssl",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-ed25519-program",
  "solana-keccak-hasher",
  "solana-message",
@@ -6667,11 +6667,15 @@ dependencies = [
  "cfg-if 1.0.5",
  "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
+ "digest 0.11.3",
  "ed25519",
  "hashbrown 0.15.5",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
  "rustc_version",
  "sha2 0.11.0",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -6958,7 +6962,7 @@ dependencies = [
  "rayon",
  "solana-bloom",
  "solana-clock",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-hash",
  "solana-keypair",
  "solana-measure",
@@ -7482,12 +7486,14 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "serde",
+ "solana-ed25519 0.3.0",
  "solana-hash",
  "solana-keypair",
  "solana-message",
  "solana-packet",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
+ "solana-sha512-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",
@@ -8068,8 +8074,7 @@ dependencies = [
 [[package]]
 name = "solana-sanitize"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 
 [[package]]
 name = "solana-sbpf"
@@ -8281,14 +8286,13 @@ dependencies = [
 [[package]]
 name = "solana-signature"
 version = "3.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ea8b3e375e6191ceafca9ca916c395d445caa9c42f13d83d8ee0419944896b0"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
 dependencies = [
  "five8",
  "serde",
  "serde-big-array",
  "serde_derive",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-sanitize",
  "wincode",
 ]
@@ -10953,3 +10957,13 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "solana-frozen-abi"
+version = "3.9.1"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"
+
+[[patch.unused]]
+name = "solana-frozen-abi-macro"
+version = "3.7.0"
+source = "git+https://github.com/zz-sol/solana-sdk.git?branch=zz%2Fverify_simd0376#bf3afecbb15a2a53c0f77d4e7bd4fcdb3bc07e85"

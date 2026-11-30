@@ -7,6 +7,7 @@ use {
     rand::{CryptoRng, Rng},
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
     solana_signature::Signature,
@@ -21,6 +22,18 @@ use {
 };
 
 const PING_PONG_HASH_PREFIX: &[u8] = "SOLANA_PING_PONG".as_bytes();
+
+/// Like [`Signable::verify`], but verifies under the SIMD-0376 rules if
+/// `use_simd0376` is true and the strict rules otherwise.
+#[must_use]
+pub fn verify_signable<T: Signable + ?Sized>(value: &T, use_simd0376: bool) -> bool {
+    verify_signature(
+        &value.get_signature(),
+        value.pubkey().as_ref(),
+        &value.signable_data(),
+        use_simd0376,
+    )
+}
 const PONG_SIGNATURE_SAMPLE_LEADING_ZEROS: u32 = 5;
 
 // For backward compatibility we are using a const generic parameter here.
@@ -79,6 +92,12 @@ pub struct PingCache<const N: usize> {
 const MAX_PING_PROBES: usize = 8;
 
 impl<const N: usize> Ping<N> {
+    /// Verifies the signature, see [`verify_signable`].
+    #[must_use]
+    pub fn verify_with_rules(&self, use_simd0376: bool) -> bool {
+        verify_signable(self, use_simd0376)
+    }
+
     pub fn new(token: [u8; N], keypair: &Keypair) -> Self {
         let signature = keypair.sign_message(&token);
         Ping {
@@ -120,6 +139,12 @@ impl<const N: usize> Signable for Ping<N> {
 }
 
 impl Pong {
+    /// Verifies the signature, see [`verify_signable`].
+    #[must_use]
+    pub fn verify_with_rules(&self, use_simd0376: bool) -> bool {
+        verify_signable(self, use_simd0376)
+    }
+
     pub fn new<const N: usize>(ping: &Ping<N>, keypair: &Keypair) -> Self {
         let hash = hash_ping_token(&ping.token);
         Pong {
@@ -699,5 +724,34 @@ mod tests {
             ping.is_some(),
             "Should generate ping to re-verify expired node"
         );
+    }
+
+    #[test]
+    fn test_ping_pong_verify_with_rules() {
+        let keypair = Keypair::new();
+        let token: [u8; 32] = rand::random();
+        let mut ping = Ping::new(token, &keypair);
+        let mut pong = Pong::new(&ping, &keypair);
+        for use_simd0376 in [false, true] {
+            assert!(ping.verify_with_rules(use_simd0376));
+            assert!(pong.verify_with_rules(use_simd0376));
+        }
+
+        // A signature with a torsion component in `R` is rejected by the
+        // strict rules and accepted by the SIMD-0376 rules.
+        ping.set_signature(solana_perf::test_tx::sign_with_torsion_r(
+            &keypair,
+            &ping.signable_data(),
+        ));
+        pong.set_signature(solana_perf::test_tx::sign_with_torsion_r(
+            &keypair,
+            &pong.signable_data(),
+        ));
+        assert!(!ping.verify());
+        assert!(!ping.verify_with_rules(false));
+        assert!(ping.verify_with_rules(true));
+        assert!(!pong.verify());
+        assert!(!pong.verify_with_rules(false));
+        assert!(pong.verify_with_rules(true));
     }
 }

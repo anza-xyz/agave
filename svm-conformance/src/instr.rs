@@ -5,6 +5,7 @@ use {
     protosol::protos::{InstrContext as ProtoInstrContext, InstrEffects as ProtoInstrEffects},
     solana_svm::conformance::{
         callback::ConformanceCallback,
+        feature_set::feature_set_from_proto,
         instr::{
             context::InstrContext, effects::apply_firedancer_transformations,
             harness::execute_instr_with_callback,
@@ -14,8 +15,16 @@ use {
 };
 
 pub fn execute_instr_proto(input: ProtoInstrContext) -> ProtoInstrEffects {
+    let callback = ConformanceCallback {
+        feature_set: input
+            .features
+            .as_ref()
+            .map(feature_set_from_proto)
+            .unwrap_or_default(),
+        ..ConformanceCallback::default()
+    };
     let instr_context = InstrContext::from(input);
-    let effects = execute_instr_with_callback(&instr_context, &ConformanceCallback::default());
+    let effects = execute_instr_with_callback(&instr_context, &callback);
     apply_firedancer_transformations(&instr_context, &effects)
 }
 

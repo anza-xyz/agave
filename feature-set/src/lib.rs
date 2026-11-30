@@ -1236,6 +1236,12 @@ pub mod ed25519_precompile_verify_strict {
     solana_pubkey::declare_id!("ed9tNscbWLYBooxWA7FE2B5KHWs8A6sxfY8EzezEcoo");
 }
 
+// Placeholder off-curve key (no private key exists): replace with the real
+// SIMD-0376 feature key before merging.
+pub mod verify_signatures_simd0376 {
+    solana_pubkey::declare_id!("Simd376P1aceho1derFeature211111111111111111");
+}
+
 pub mod vote_only_retransmitter_signed_fec_sets {
     solana_pubkey::declare_id!("RfEcA95xnhuwooVAhUUksEJLZBF7xKCLuqrJoqk4Zph");
 }
@@ -2421,6 +2427,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             ed25519_precompile_verify_strict::id(),
             "SIMD-0152: Use strict verification in ed25519 precompile",
+        ),
+        (
+            verify_signatures_simd0376::id(),
+            "SIMD-0376: relax Ed25519 signature verification",
         ),
         (
             vote_only_retransmitter_signed_fec_sets::id(),

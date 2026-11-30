@@ -5985,7 +5985,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "6YG3ttHjaxksbXMRy1qHJH7H9wnzoPzkxAyAzSNAE6AT",
+        "Eh1XbRiQnkiAJ1ECKeJarHtFkAGYsBVD6KCrjwwTgug4",
     );
 }
 
@@ -9643,6 +9643,32 @@ fn test_verify_and_hash_transaction_sig_len() {
         ),
         Err(TransactionError::SanitizeFailure)
     );
+}
+
+#[test]
+fn test_verify_transaction_simd0376() {
+    let GenesisConfigInfo { genesis_config, .. } =
+        create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    bank.deactivate_feature(&feature_set::verify_signatures_simd0376::id());
+
+    // A signature with a torsion component in `R` is rejected by the strict
+    // rules and accepted by the SIMD-0376 rules.
+    let tx = solana_perf::test_tx::test_tx_with_torsion_signature();
+    let verify = |bank: &Bank| {
+        let transaction_view = transaction_view_from_versioned_transaction(tx.clone()).unwrap();
+        bank.verify_transaction(
+            transaction_view,
+            TransactionVerificationMode::FullVerification,
+        )
+        .map(|_| ())
+    };
+    assert!(!bank.use_simd0376_signature_verification());
+    assert_eq!(verify(&bank), Err(TransactionError::SignatureFailure));
+
+    bank.activate_feature(&feature_set::verify_signatures_simd0376::id());
+    assert!(bank.use_simd0376_signature_verification());
+    assert_eq!(verify(&bank), Ok(()));
 }
 
 #[test]

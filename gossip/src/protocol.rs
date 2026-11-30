@@ -12,7 +12,7 @@ use {
         sigverify_cache::SigVerifyCache,
     },
     solana_keypair::signable::Signable,
-    solana_perf::packet::PACKET_DATA_SIZE,
+    solana_perf::{packet::PACKET_DATA_SIZE, sigverify::verify_signature},
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
     solana_signature::Signature,
@@ -147,16 +147,21 @@ impl Protocol {
             .unwrap()
     }
 
-    // Returns true if all signatures verify.
+    // Returns true if all signatures verify, under the SIMD-0376 rules if
+    // `use_simd0376` is true and the strict rules otherwise.
     #[must_use]
-    pub(crate) fn verify(&self, cache: &SigVerifyCache) -> bool {
+    pub(crate) fn verify(&self, cache: &SigVerifyCache, use_simd0376: bool) -> bool {
         match self {
-            Self::PullRequest(_, caller) => caller.verify_with_cache(cache),
-            Self::PullResponse(_, data) => data.iter().all(|value| value.verify_with_cache(cache)),
-            Self::PushMessage(_, data) => data.iter().all(|value| value.verify_with_cache(cache)),
-            Self::PruneMessage(_, data) => data.verify(),
-            Self::PingMessage(ping) => ping.verify(),
-            Self::PongMessage(pong) => pong.verify(),
+            Self::PullRequest(_, caller) => caller.verify_with_cache(cache, use_simd0376),
+            Self::PullResponse(_, data) => data
+                .iter()
+                .all(|value| value.verify_with_cache(cache, use_simd0376)),
+            Self::PushMessage(_, data) => data
+                .iter()
+                .all(|value| value.verify_with_cache(cache, use_simd0376)),
+            Self::PruneMessage(_, data) => data.verify_with_rules(use_simd0376),
+            Self::PingMessage(ping) => ping.verify_with_rules(use_simd0376),
+            Self::PongMessage(pong) => pong.verify_with_rules(use_simd0376),
         }
     }
 }
@@ -198,14 +203,26 @@ impl PruneData {
         Cow::Owned(wincode::serialize(&data).expect("should serialize PruneDataWithPrefix"))
     }
 
-    fn verify_data(&self, use_prefix: bool) -> bool {
+    fn verify_data(&self, use_prefix: bool, use_simd0376: bool) -> bool {
         let data = if use_prefix {
             self.signable_data_with_prefix()
         } else {
             self.signable_data_without_prefix()
         };
-        self.get_signature()
-            .verify(self.pubkey().as_ref(), data.borrow())
+        verify_signature(
+            &self.get_signature(),
+            self.pubkey().as_ref(),
+            data.borrow(),
+            use_simd0376,
+        )
+    }
+
+    /// Verifies the signature over either the prefixed or the non-prefixed
+    /// data, under the SIMD-0376 rules if `use_simd0376` is true and the
+    /// strict rules otherwise.
+    #[must_use]
+    pub(crate) fn verify_with_rules(&self, use_simd0376: bool) -> bool {
+        self.verify_data(true, use_simd0376) || self.verify_data(false, use_simd0376)
     }
 }
 
@@ -263,7 +280,7 @@ impl Signable for PruneData {
     // override Signable::verify default
     fn verify(&self) -> bool {
         // Try to verify PruneData with both prefixed and non-prefixed data
-        self.verify_data(true) || self.verify_data(false)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 }
 

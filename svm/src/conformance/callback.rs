@@ -14,11 +14,25 @@ pub struct DefaultCallback;
 
 impl InvokeContextCallback for DefaultCallback {}
 
-/// Conformance callback. Full precompile support across all features.
+/// Conformance callback. Full precompile support, verified under
+/// `feature_set`.
 #[cfg(feature = "conformance")]
-#[derive(Default)]
 pub struct ConformanceCallback {
     pub epoch_total_stake: u64,
+    /// Features the precompiles verify under. Harnesses set this to the
+    /// fixture's feature set, since precompile behavior can depend on features
+    /// that `SVMFeatureSet` does not carry.
+    pub feature_set: FeatureSet,
+}
+
+#[cfg(feature = "conformance")]
+impl Default for ConformanceCallback {
+    fn default() -> Self {
+        Self {
+            epoch_total_stake: 0,
+            feature_set: FeatureSet::all_enabled(),
+        }
+    }
 }
 
 #[cfg(feature = "conformance")]
@@ -38,7 +52,7 @@ impl InvokeContextCallback for ConformanceCallback {
         instruction_datas: Vec<&[u8]>,
     ) -> Result<(), PrecompileError> {
         if let Some(precompile) = get_precompile(program_id, |_| true) {
-            precompile.verify(data, &instruction_datas, &FeatureSet::all_enabled())
+            precompile.verify(data, &instruction_datas, &self.feature_set)
         } else {
             Err(PrecompileError::InvalidPublicKey)
         }

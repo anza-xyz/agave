@@ -35,7 +35,7 @@ solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
 solana-runtime-transaction = { workspace = true }
 solana-send-transaction-service = { workspace = true }
-solana-signature = { workspace = true }
+solana-signature = { workspace = true, features = ["verify"] }
 solana-transaction = { workspace = true, features = ["wincode"] }
 solana-transaction-error = { workspace = true }
 tarpc = { workspace = true, features = ["tokio1"] }

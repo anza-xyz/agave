@@ -1867,6 +1867,7 @@ impl ClusterInfo {
         receiver: &PacketBatchReceiver,
         sender: &impl ChannelSend<Vec<(/*from:*/ SocketAddr, Protocol)>>,
         packet_buf: &mut Vec<PacketBatch>,
+        use_simd0376: bool,
     ) -> Result<(), GossipError> {
         let mut num_packets = 0;
         for packet_batch in receiver
@@ -1887,6 +1888,7 @@ impl ClusterInfo {
             packet: &BytesPacket,
             stats: &GossipStats,
             sigverify_cache: &SigVerifyCache,
+            use_simd0376: bool,
         ) -> Option<(SocketAddr, Protocol)> {
             let result: wincode::ReadResult<Protocol> = packet
                 .data(..)
@@ -1902,7 +1904,7 @@ impl ClusterInfo {
                     return None;
                 }
             }
-            protocol.verify(sigverify_cache).then(|| {
+            protocol.verify(sigverify_cache, use_simd0376).then(|| {
                 stats.packets_received_verified_count.add_relaxed(1);
                 (packet.meta().socket_addr(), protocol)
             })
@@ -1913,7 +1915,9 @@ impl ClusterInfo {
                 packet_buf
                     .iter()
                     .flatten()
-                    .filter_map(|packet| verify_packet(packet, &self.stats, &self.sigverify_cache))
+                    .filter_map(|packet| {
+                        verify_packet(packet, &self.stats, &self.sigverify_cache, use_simd0376)
+                    })
                     .collect()
             } else {
                 thread_pool.install(|| {
@@ -1925,7 +1929,7 @@ impl ClusterInfo {
                                 .with_min_len(MIN_SIGVERIFY_PACKETS_PER_TASK)
                         })
                         .filter_map(|packet| {
-                            verify_packet(packet, &self.stats, &self.sigverify_cache)
+                            verify_packet(packet, &self.stats, &self.sigverify_cache, use_simd0376)
                         })
                         .collect()
                 })
@@ -1985,6 +1989,7 @@ impl ClusterInfo {
 
     pub(crate) fn start_socket_consume_thread(
         self: Arc<Self>,
+        epoch_specs: Option<Box<dyn EpochSpecs>>,
         receiver: PacketBatchReceiver,
         sender: impl ChannelSend<Vec<(/*from:*/ SocketAddr, Protocol)>>,
         exit: Arc<AtomicBool>,
@@ -1997,8 +2002,18 @@ impl ClusterInfo {
         let mut packet_buf = Vec::with_capacity(SIGVERIFY_BATCH_CAPACITY);
         let run_consume = move || {
             while !exit.load(Ordering::Relaxed) {
-                let result =
-                    self.run_socket_consume(&thread_pool, &receiver, &sender, &mut packet_buf);
+                // SIMD-0376: gossip signatures switch once the root bank
+                // reflects the activation.
+                let use_simd0376 = epoch_specs
+                    .as_ref()
+                    .is_some_and(|es| es.use_simd0376_signature_verification());
+                let result = self.run_socket_consume(
+                    &thread_pool,
+                    &receiver,
+                    &sender,
+                    &mut packet_buf,
+                    use_simd0376,
+                );
                 match result {
                     // A recv operation can only fail if the sending end of a
                     // channel is disconnected.
@@ -2796,7 +2811,7 @@ mod tests {
         let sigverify_cache = SigVerifyCache::new();
         push_messages.values().for_each(|v| {
             v.par_iter()
-                .for_each(|v| assert!(v.verify_with_cache(&sigverify_cache)))
+                .for_each(|v| assert!(v.verify_with_cache(&sigverify_cache, false)))
         });
 
         let mut pings = Vec::new();
@@ -2837,7 +2852,7 @@ mod tests {
             assert_eq!(addr, entrypoint.gossip().unwrap());
             match msg {
                 Protocol::PullRequest(_, value) => {
-                    assert!(value.verify_with_cache(&SigVerifyCache::new()));
+                    assert!(value.verify_with_cache(&SigVerifyCache::new(), false));
                     assert_eq!(value.pubkey(), cluster_info.id())
                 }
                 _ => panic!("wrong protocol"),

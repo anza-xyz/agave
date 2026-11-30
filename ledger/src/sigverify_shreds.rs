@@ -2,13 +2,15 @@
 use {
     crate::{
         blockstore_meta::BlockLocation,
-        shred::{self, Shred},
+        shred::{self, Shred, filter::feature_first_effective_slot},
     },
+    agave_feature_set::verify_signatures_simd0376,
     solana_clock::Slot,
     solana_hash::Hash,
     solana_nohash_hasher::BuildNoHashHasher,
-    solana_perf::packet::BytesPacket,
+    solana_perf::{packet::BytesPacket, sigverify::verify_signature},
     solana_pubkey::Pubkey,
+    solana_runtime::bank::Bank,
     solana_signature::Signature,
     std::{collections::HashMap, sync::RwLock},
 };
@@ -18,6 +20,26 @@ use {solana_keypair::Keypair, solana_signer::Signer};
 pub type LruCache = lazy_lru::LruCache<(Signature, Pubkey, /*merkle root:*/ Hash), ()>;
 
 pub type SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>;
+
+/// Returns the first shred slot whose signature is verified under the
+/// SIMD-0376 rules, or `None` if SIMD-0376 is not yet active in `root_bank`.
+///
+/// Like other shred feature flags, SIMD-0376 takes effect for shreds one epoch
+/// after activation: if activated in epoch `E`, shreds of slots in epoch `E + 1`
+/// and later use the SIMD-0376 rules, whether obtained via turbine or repair.
+#[must_use]
+pub fn simd0376_first_effective_shred_slot(root_bank: &Bank) -> Option<Slot> {
+    feature_first_effective_slot(&verify_signatures_simd0376::id(), root_bank)
+}
+
+/// Returns true if the signature of a shred of `slot` is verified under the
+/// SIMD-0376 rules, given the first effective slot returned by
+/// [`simd0376_first_effective_shred_slot`].
+#[inline]
+#[must_use]
+pub fn use_simd0376_for_shred(slot: Slot, simd0376_first_slot: Option<Slot>) -> bool {
+    simd0376_first_slot.is_some_and(|first_slot| slot >= first_slot)
+}
 
 /// A sigverified shred sent to window service for insertion into blockstore.
 pub struct VerifiedShred {
@@ -29,11 +51,15 @@ pub struct VerifiedShred {
 
 /// Verifies the leader signature of the shred in `packet` and returns its
 /// Merkle root if the signature is valid.
+///
+/// `simd0376_first_slot` is the first shred slot verified under the SIMD-0376
+/// rules, see [`simd0376_first_effective_shred_slot`].
 #[must_use]
 pub fn verify_shred_cpu(
     packet: &BytesPacket,
     slot_leaders: &SlotPubkeys,
     cache: &RwLock<LruCache>,
+    simd0376_first_slot: Option<Slot>,
 ) -> Option<Hash> {
     if packet.meta().discard() {
         return None;
@@ -46,10 +72,17 @@ pub fn verify_shred_cpu(
     trace!("signature {signature}");
     let merkle_root = shred::layout::get_merkle_root(shred)?;
 
+    // The Merkle root commits to the shred's slot, so the verification rules
+    // are the same for every shred matching a cached key.
     let key = (signature, *pubkey, merkle_root);
     if cache.read().unwrap().get(&key).is_some() {
         Some(merkle_root)
-    } else if key.0.verify(key.1.as_ref(), key.2.as_ref()) {
+    } else if verify_signature(
+        &key.0,
+        key.1.as_ref(),
+        key.2.as_ref(),
+        use_simd0376_for_shred(slot, simd0376_first_slot),
+    ) {
         cache.write().unwrap().put(key, ());
         Some(merkle_root)
     } else {
@@ -110,7 +143,7 @@ mod tests {
         for batch in batches {
             for packet in batch.iter_mut() {
                 if !packet.meta().discard()
-                    && verify_shred_cpu(packet, slot_leaders, cache).is_none()
+                    && verify_shred_cpu(packet, slot_leaders, cache, None).is_none()
                 {
                     packet.meta_mut().set_discard(true);
                 }
@@ -146,19 +179,71 @@ mod tests {
         let packet = shred.payload().to_bytes_packet(None);
 
         let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
-        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_some());
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_some());
 
         let wrong_keypair = Keypair::new();
         let leader_slots: SlotPubkeys = [(slot, wrong_keypair.pubkey())].into_iter().collect();
-        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_none());
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_none());
 
         let leader_slots: SlotPubkeys = HashMap::default();
-        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_none());
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache, None).is_none());
     }
 
     #[test]
     fn test_sigverify_shred_cpu() {
         run_test_sigverify_shred_cpu(0xdead_c0de);
+    }
+
+    #[test]
+    fn test_use_simd0376_for_shred() {
+        assert!(!use_simd0376_for_shred(0, None));
+        assert!(!use_simd0376_for_shred(Slot::MAX, None));
+        assert!(!use_simd0376_for_shred(99, Some(100)));
+        assert!(use_simd0376_for_shred(100, Some(100)));
+        assert!(use_simd0376_for_shred(101, Some(100)));
+    }
+
+    #[test]
+    fn test_sigverify_shred_cpu_simd0376() {
+        let slot = 0xdead_c0de;
+        let shredder = Shredder::new(slot, slot - 1, 0, 0).unwrap();
+        let keypair = Keypair::new();
+        let (shreds, _) = shredder.entries_to_merkle_shreds_for_tests(
+            &keypair,
+            &[],
+            true,
+            Hash::default(),
+            0,
+            0,
+            &mut ProcessShredsStats::default(),
+        );
+        let shred = shreds.last().unwrap();
+        let mut packet = shred.payload().to_bytes_packet(None);
+
+        // Re-sign the shred with a torsion component in `R`.
+        let merkle_root = shred::layout::get_shred(&packet)
+            .and_then(shred::layout::get_merkle_root)
+            .unwrap();
+        let signature = solana_perf::test_tx::sign_with_torsion_r(&keypair, merkle_root.as_ref());
+        let mut buffer = packet.data(..).unwrap().to_vec();
+        buffer[shred::layout::SIGNATURE_RANGE].copy_from_slice(signature.as_ref());
+        packet.copy_from_slice(&buffer);
+
+        let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
+        // Not active, or effective only from a later slot: strict rules reject.
+        for simd0376_first_slot in [None, Some(slot + 1)] {
+            let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
+            assert!(
+                verify_shred_cpu(&packet, &leader_slots, &cache, simd0376_first_slot).is_none()
+            );
+        }
+        // Effective for the shred's slot: SIMD-0376 rules accept.
+        for simd0376_first_slot in [Some(slot), Some(slot - 1)] {
+            let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
+            assert!(
+                verify_shred_cpu(&packet, &leader_slots, &cache, simd0376_first_slot).is_some()
+            );
+        }
     }
 
     fn make_packet_batch(keypair: &Keypair, slot: Slot) -> PacketBatch {
