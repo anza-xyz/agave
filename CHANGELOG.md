@@ -111,6 +111,11 @@ Release channels have their own copy of this changelog:
   metadata again for a previously observed slot. Bank IDs are unique only within one validator
   run. These callbacks run synchronously during startup replay. Slow callbacks delay startup,
   and plugins loaded later receive no backfill.
+
+### solana-ledger
+
+#### Breaking
+
 * The unstable `solana-ledger` API adds a replayed entry count to `ProcessSlotCallback` and
   `new_bank_callback` and `dead_bank_callback` fields to `ProcessOptions`.
 
