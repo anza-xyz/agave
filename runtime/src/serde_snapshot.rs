@@ -123,15 +123,11 @@ struct AccountsDbFields(
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
     #[wincode(with = "DiscardSeq<SlotAccountStorageEntries, BincodeLen>")]
     Vec<SlotAccountStorageEntries>,
-    u64, // unused, formerly write_version
-    Slot,
+    u64,  // unused, formerly write_version
+    Slot, // unused
     BankHashInfo,
-    /// all slots that were roots within the last epoch
-    #[wincode(with = "DefaultOnEmptyRead<Vec<Slot>>")]
-    Vec<Slot>,
-    /// slots that were roots within the last epoch for which we care about the hash value
-    #[wincode(with = "DefaultOnEmptyRead<Vec<(Slot, Hash)>>")]
-    Vec<(Slot, Hash)>,
+    #[wincode(with = "DefaultOnEmptyRead<Vec<Slot>>")] Vec<Slot>, // unused
+    #[wincode(with = "DefaultOnEmptyRead<Vec<(Slot, Hash)>>")] Vec<(Slot, Hash)>, // unused
 );
 
 #[repr(C)]
@@ -627,10 +623,9 @@ pub fn serialize_bank_snapshot_into(
     bank_hash_stats: BankHashStats,
     extra_fields: ExtraFieldsToSerialize,
 ) -> wincode::WriteResult<()> {
-    let slot = bank_fields.slot;
     let snapshot = SerializableBankSnapshot {
         bank: SerializableVersionedBank::from(bank_fields),
-        accounts_db: SerializableAccountsDb::new(slot, bank_hash_stats),
+        accounts_db: SerializableAccountsDb::new(bank_hash_stats),
         extra_fields,
     };
     // The caller reports the time spent here, e.g. as `bank_serialize_us` in the
@@ -656,17 +651,15 @@ struct SerializableAccountsDb {
     /// wire shape only
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
     unused_accounts_storage_entries: Vec<SlotAccountStorageEntries>,
-    unused_write_version: u64, // unused, formerly write_version
-    slot: Slot,
+    unused_write_version: u64,
+    unused_slot: Slot,
     bank_hash_info: BankHashInfo,
-    /// all slots that were roots within the last epoch
-    historical_roots: Vec<Slot>,
-    /// slots that were roots within the last epoch for which we care about the hash value
-    historical_roots_with_hash: Vec<(Slot, Hash)>,
+    unused_collection1: Vec<Slot>,
+    unused_collection2: Vec<(Slot, Hash)>,
 }
 
 impl SerializableAccountsDb {
-    fn new(slot: Slot, bank_hash_stats: BankHashStats) -> Self {
+    fn new(bank_hash_stats: BankHashStats) -> Self {
         let bank_hash_info = BankHashInfo {
             unused_accounts_delta_hash: [0; 32],
             unused_accounts_hash: [0; 32],
@@ -675,10 +668,10 @@ impl SerializableAccountsDb {
         SerializableAccountsDb {
             unused_accounts_storage_entries: Vec::default(),
             unused_write_version: 0,
-            slot,
+            unused_slot: 0,
             bank_hash_info,
-            historical_roots: Vec::default(),
-            historical_roots_with_hash: Vec::default(),
+            unused_collection1: Vec::default(),
+            unused_collection2: Vec::default(),
         }
     }
 }
