@@ -48,13 +48,8 @@ use {
     },
     solana_account_info::MAX_PERMITTED_DATA_INCREASE,
     solana_accounts_db::{
-        accounts::Accounts,
-        accounts_db::AccountsDb,
-        accounts_hash::AccountsLtHash,
-        accounts_index::{AccountIndex, AccountSecondaryIndexes, IndexKey},
-        accounts_scan::ScanError,
-        ancestors::Ancestors,
-        blockhash_queue::BlockhashQueue,
+        accounts::Accounts, accounts_db::AccountsDb, accounts_hash::AccountsLtHash,
+        accounts_scan::ScanError, ancestors::Ancestors, blockhash_queue::BlockhashQueue,
         partitioned_rewards::PartitionedEpochRewardsConfig,
     },
     solana_client_traits::SyncClient,
@@ -3544,109 +3539,6 @@ fn test_bank_get_program_accounts() {
     bank3.squash();
     assert_eq!(bank1.get_program_accounts(&program_id).unwrap().len(), 2);
     assert_eq!(bank3.get_program_accounts(&program_id).unwrap().len(), 2);
-}
-
-#[test]
-fn test_get_filtered_indexed_accounts_limit_exceeded() {
-    let (genesis_config, _mint_keypair) = create_genesis_config(500);
-    let mut account_indexes = AccountSecondaryIndexes::default();
-    account_indexes.indexes.insert(AccountIndex::ProgramId);
-    let bank_config = BankTestConfig {
-        accounts_db_config: AccountsDbConfig {
-            account_indexes: Some(account_indexes),
-            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-        },
-    };
-    let bank = Arc::new(Bank::new_with_paths_for_tests(
-        &genesis_config,
-        Some(bank_config),
-        vec![],
-        None,
-    ));
-
-    let address = Pubkey::new_unique();
-    let program_id = Pubkey::new_unique();
-    let limit = 100;
-    let account = AccountSharedData::new_with_data(1, vec![0; limit], &program_id);
-    bank.store_account(&address, &account);
-
-    assert!(
-        bank.get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(program_id),
-            |_| true,
-            Some(limit), // limit here will be exceeded, resulting in aborted scan
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn test_get_filtered_indexed_accounts() {
-    let (genesis_config, _mint_keypair) = create_genesis_config(500);
-    let mut account_indexes = AccountSecondaryIndexes::default();
-    account_indexes.indexes.insert(AccountIndex::ProgramId);
-    let bank_config = BankTestConfig {
-        accounts_db_config: AccountsDbConfig {
-            account_indexes: Some(account_indexes),
-            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-        },
-    };
-    let (bank, bank_forks) =
-        Bank::new_with_paths_for_tests(&genesis_config, Some(bank_config), vec![], None)
-            .wrap_with_bank_forks_for_tests();
-
-    let address = Pubkey::new_unique();
-    let program_id = Pubkey::new_unique();
-    let account = AccountSharedData::empty(1, &program_id);
-    bank.store_account(&address, &account);
-
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, account));
-
-    // Even though the account is re-stored in the bank (and the index) under a new program id,
-    // it is still present in the index under the original program id as well. This
-    // demonstrates the need for a redundant post-processing filter.
-    let another_program_id = Pubkey::new_unique();
-    let new_account = AccountSharedData::empty(1, &another_program_id);
-    let bank = Bank::new_from_parent_with_bank_forks(
-        bank_forks.as_ref(),
-        bank.clone(),
-        SlotLeader::default(),
-        bank.slot() + 1,
-    );
-    bank.store_account(&address, &new_account);
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account.clone()));
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(another_program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account.clone()));
-
-    // Post-processing filter
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(program_id),
-            |account| account.owner() == &program_id,
-            None,
-        )
-        .unwrap();
-    assert!(indexed_accounts.is_empty());
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(another_program_id),
-            |account| account.owner() == &another_program_id,
-            None,
-        )
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account));
 }
 
 #[test]
