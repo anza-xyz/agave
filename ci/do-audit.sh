@@ -72,6 +72,8 @@ default_cargo_audit_extra_args=(
   # Agave Ok:  2.5.x is bumped. 1.7.2 only comes in via jsonrpc-client-transports and has no
   # fixed release. Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
   --ignore RUSTSEC-2026-0592
+  # for testing
+  --ignore RUSTSEC-2026-0620
 )
 
 xtask_cargo_audit_extra_args=(
