@@ -618,7 +618,7 @@ mod tests {
             .take(MAX_PLUGIN_DEPTH)
             .map(|dir| dir.join(&library_name))
             .find(|path| path.is_file())
-            .expect("missing test plugin");
+            .expect("missing test plugin, build it as a root as ci/stable/run-partition.sh does");
 
         for relative in [false, true] {
             let dir = tempfile::tempdir().unwrap();

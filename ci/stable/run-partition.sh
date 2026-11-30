@@ -23,15 +23,24 @@ export JOBS
 #shellcheck source=ci/stable/common.sh
 source "$here"/common.sh
 
-ARGS=(
+BUILD_ARGS=(
   --profile ci
-  --cargo-profile ci
   --workspace
   --tests
+  --exclude solana-local-cluster
+)
+
+# Build the libraries as roots too, so cargo copies the geyser test plugin library into
+# target/<profile>/, where the host test looks for it. BUILD_ARGS keeps the units of the run.
+_ cargo build "${BUILD_ARGS[@]}" --lib
+
+ARGS=(
+  "${BUILD_ARGS[@]}"
+  # Nextest redefines `--profile`, so pass the profile for the cargo build using a dedicated flag.
+  --cargo-profile ci
   --jobs "$JOBS"
   --partition hash:"$CURRENT/$TOTAL"
   --verbose
-  --exclude solana-local-cluster
   --no-tests=warn
 )
 
