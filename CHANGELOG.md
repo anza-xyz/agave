@@ -87,12 +87,18 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
-* Startup replay now emits `SlotStatus::CreatedBank` after constructing each child bank from the
-  local ledger, before replaying its entries. A plugin handling both `notify_bank_creation` and
-  `CreatedBank` can receive both, in that order, for the same bank ID.
+* Validator startup replay now emits `SlotStatus::CreatedBank` for each child bank it replays
+  from the local ledger, before replaying its entries. A plugin handling both
+  `notify_bank_creation` and `CreatedBank` can receive both, in that order, for the same bank ID.
   Startup replay also emits block metadata after the bank freezes and passes its bank-hash check.
-  A bank that fails verification receives no metadata. Both new notifications exclude bank 0 and
-  the restored snapshot root.
+  A bank that fails replay receives `SlotStatus::Dead` instead of metadata, as in live replay.
+  This includes the first Alpenglow block when startup replay crosses the migration: its TowerBFT
+  bank receives `Dead`, then the slot is replayed under Alpenglow rules and announced again with
+  a new bank ID (`CreatedBank(N, old)`, `Dead(N, old)`, `CreatedBank(N, new)`). Unlike live
+  replay, the slot is not marked dead in the blockstore. Plugins that ignore bank IDs see the slot
+  twice.
+  These notifications exclude bank 0 and the restored snapshot root. `agave-ledger-tool` does
+  not emit them.
 * Startup block metadata can arrive before queued transaction or entry callbacks for the same
   bank finish. Plugins reconstructing a block should wait until they have processed the
   advertised transaction and entry counts for that bank.
@@ -100,8 +106,8 @@ Release channels have their own copy of this changelog:
   metadata again for a previously observed slot. Bank IDs are unique only within one validator
   run. These callbacks run synchronously during startup replay. Slow callbacks delay startup,
   and plugins loaded later receive no backfill.
-* The unstable `solana-ledger` API adds a replayed entry count to `ProcessSlotCallback` and a
-  `new_bank_callback` field to `ProcessOptions`.
+* The unstable `solana-ledger` API adds a replayed entry count to `ProcessSlotCallback` and
+  `new_bank_callback` and `dead_bank_callback` fields to `ProcessOptions`.
 
 ### solana-client
 
