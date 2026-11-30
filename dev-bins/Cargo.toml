@@ -39,8 +39,8 @@ new_without_default = "allow"
 [workspace.dependencies]
 agave-feature-set = { path = "../feature-set", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-logger = { path = "../logger", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-agave-precompiles = { path = "../precompiles", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "../reserved-account-keys", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
+agave-shred-wire-format = { path = "../shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "../snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-transaction-view = "10.0.0"
 agave-votor-messages = { path = "../votor-messages", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -63,7 +63,7 @@ pretty-hex = "0.4.2"
 prost = "0.14.6"
 protosol = "=17.0.0"
 rayon = "1.12.0"
-regex = "1.13.1"
+regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.154"

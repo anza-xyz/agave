@@ -19,6 +19,15 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* The `/v0/circulating-supply` endpoint has been removed.
+* The `rpc_accounts_scan` RPC methods have been removed.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+
 #### Changes
 
 ### Validator
@@ -46,6 +55,9 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* `solana-keygen verify` now returns an error instead of panicking when the public key isn't
+  valid base58
+
 ### solana-client
 
 #### Breaking
@@ -69,6 +81,17 @@ Release channels have their own copy of this changelog:
 * `getBlockTime` now requires `--enable-rpc-transaction-history` to serve results. Previously, RPC
   nodes without the flag could serve `getBlockTime` for blocks newer than the latest finalized
   block.
+
+#### Deprecations
+
+* The `rpc_accounts_scan` RPC methods are deprecated.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* The `/v0/circulating-supply` endpoint is deprecated.
 
 #### Changes
 

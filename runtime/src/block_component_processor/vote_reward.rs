@@ -7,12 +7,10 @@ use {
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote::vote_account::VoteAccount,
-    solana_vote_interface::state::{
-        BlockTimestamp, LandedVote, Lockout, MAX_EPOCH_CREDITS_HISTORY,
-    },
+    solana_vote_interface::state::{BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY},
     solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
-        collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+        collections::{HashMap, HashSet, hash_map::Entry},
         num::NonZero,
     },
     thiserror::Error,
@@ -130,12 +128,9 @@ impl VoteState {
     /// Updates `votes` and `last_timestamp` in the vote state.
     fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
         let latest_voted_slot = slot
-            .max(self.handler.last_voted_slot().unwrap_or(0))
+            .max(self.handler.latest_vote_slot().unwrap_or(0))
             .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_votes(VecDeque::from([LandedVote {
-            lockout: Lockout::new(latest_voted_slot),
-            latency: 0,
-        }]));
+        self.handler.set_latest_vote_slot(latest_voted_slot);
 
         let timestamp = slot_timestamp_ns / 1_000_000_000;
         if timestamp > self.handler.last_timestamp().timestamp {
@@ -904,9 +899,8 @@ mod tests {
 
         let handle = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(handle.root_slot(), Some(final_cert.slot().slot()));
-        assert_eq!(handle.votes().len(), 1);
         assert_eq!(
-            handle.votes().front().unwrap().lockout.slot(),
+            handle.latest_vote_slot().unwrap(),
             final_cert.slot().slot().max(reward_slot)
         );
     }
@@ -976,11 +970,7 @@ mod tests {
 
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(vote_state.root_slot(), None);
-        assert_eq!(vote_state.votes().len(), 1);
-        assert_eq!(
-            vote_state.votes().front().unwrap().lockout.slot(),
-            reward_slot
-        );
+        assert_eq!(vote_state.latest_vote_slot().unwrap(), reward_slot);
     }
 
     #[test]
