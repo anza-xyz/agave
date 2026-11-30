@@ -343,14 +343,18 @@ pub fn execute<'a, 'b: 'a>(
         let (compute_units_consumed, result) =
             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
         let register_trace = std::mem::take(&mut vm.register_trace);
+        drop(vm);
+        let mapping = invoke_context.memory_contexts.memory_mapping()?;
+        let [_ro_area, stack_area, _heap_area, ..] = mapping.get_regions() else {
+            panic!("the regions vector must have at least three entries")
+        };
         MEMORY_POOL.with_borrow_mut(|memory_pool| {
-            memory_pool.put_stack(stack);
+            memory_pool.put_stack(stack, stack_area.len());
             memory_pool.put_heap(heap, mapped_heap_len);
             memory_pool.put_call_frames(call_frames);
             debug_assert!(memory_pool.stack_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
             debug_assert!(memory_pool.heap_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
         });
-        drop(vm);
         invoke_context.insert_register_trace(register_trace);
 
         // This section is a little convoluted due to the nested and sibling (CPI) invocations.
