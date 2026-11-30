@@ -23,37 +23,21 @@ impl Default for LogCollector {
 }
 
 impl LogCollector {
-    pub fn log(&mut self, message: &str) {
-        if self.accepts(message.len()) {
-            self.messages.push(message.to_string());
-        }
-    }
-
-    /// Like [`LogCollector::log`], but takes an owned message so it doesn't
-    /// have to be copied.
-    pub fn log_owned(&mut self, message: String) {
-        if self.accepts(message.len()) {
-            self.messages.push(message);
-        }
-    }
-
-    /// Whether a message of `len` bytes fits within the limit. If it doesn't,
-    /// records the truncation warning instead.
-    fn accepts(&mut self, len: usize) -> bool {
+    pub fn log(&mut self, message: String) {
         let Some(limit) = self.bytes_limit else {
-            return true;
+            self.messages.push(message);
+            return;
         };
 
-        let bytes_written = self.bytes_written.saturating_add(len);
+        let bytes_written = self.bytes_written.saturating_add(message.len());
         if bytes_written >= limit {
             if !self.limit_warning {
                 self.limit_warning = true;
                 self.messages.push(String::from("Log truncated"));
             }
-            false
         } else {
             self.bytes_written = bytes_written;
-            true
+            self.messages.push(message);
         }
     }
 
@@ -88,7 +72,7 @@ macro_rules! ic_logger_msg {
         );
         if let Some(log_collector) = $log_collector.as_ref() {
             if let Ok(mut log_collector) = log_collector.try_borrow_mut() {
-                log_collector.log($message);
+                log_collector.log($message.to_string());
             }
         }
     };
@@ -100,7 +84,7 @@ macro_rules! ic_logger_msg {
         );
         if let Some(log_collector) = $log_collector.as_ref() {
             if let Ok(mut log_collector) = log_collector.try_borrow_mut() {
-                log_collector.log_owned(format!($fmt, $($arg)*));
+                log_collector.log(format!($fmt, $($arg)*));
             }
         }
     };
@@ -126,7 +110,7 @@ pub(crate) mod tests {
         let mut lc = LogCollector::default();
 
         for _i in 0..LOG_MESSAGES_BYTES_LIMIT * 2 {
-            lc.log("x");
+            lc.log("x".to_string());
         }
 
         let logs: Vec<_> = lc.into_messages();
@@ -138,34 +122,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_log_owned_matches_log() {
-        let messages = ["hello", "", "a longer message", "x"];
-        for bytes_limit in [None, Some(0), Some(6), Some(22), Some(100)] {
-            let mut borrowed = LogCollector {
-                bytes_limit,
-                ..LogCollector::default()
-            };
-            let mut owned = LogCollector {
-                bytes_limit,
-                ..LogCollector::default()
-            };
-            for message in messages {
-                borrowed.log(message);
-                owned.log_owned(message.to_string());
-            }
-            assert_eq!(borrowed.messages, owned.messages);
-            assert_eq!(borrowed.bytes_written, owned.bytes_written);
-            assert_eq!(borrowed.limit_warning, owned.limit_warning);
-        }
-    }
-
-    #[test]
     fn test_ic_logger_msg_respects_limit() {
         // The first message is 22 bytes, so the second doesn't fit in 30.
         let log_collector = LogCollector::new_ref_with_limit(Some(30));
         let maybe_log_collector = Some(log_collector.clone());
         ic_logger_msg!(&maybe_log_collector, "Program {} invoke [{}]", "abc", 1);
-        ic_logger_msg!(&maybe_log_collector, "Program {} success", "abc");
+        ic_logger_msg!(&maybe_log_collector, "Program abc success");
         assert_eq!(
             log_collector.borrow().get_recorded_content(),
             ["Program abc invoke [1]", "Log truncated"]
