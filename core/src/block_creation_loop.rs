@@ -56,7 +56,7 @@ use {
     stats::{LoopMetrics, SlotMetrics},
     std::{
         sync::{
-            Arc, Condvar, Mutex, RwLock,
+            Arc, Condvar, LazyLock, Mutex, RwLock,
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
@@ -154,6 +154,8 @@ pub struct BlockCreationLoopConfig {
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    /// Overrides the user agent written into the footer of each block we produce.
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
 
     pub record_receiver: RecordReceiver,
     pub optimistic_parent_receiver: Receiver<LeaderWindowInfo>,
@@ -172,6 +174,7 @@ struct LeaderContext {
     /// Highest ParentReady event observed by Votor, used to abandon stale windows.
     highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
 
     blockstore: Arc<Blockstore>,
     record_receiver: RecordReceiver,
@@ -272,6 +275,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         highest_parent_ready,
         optimistic_parent_receiver,
         highest_finalized,
+        block_user_agent_override,
         banking_stage_sender,
         sharable_banks,
         alpenglow_slot_clock,
@@ -308,6 +312,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         banking_stage_sender,
         metrics: LoopMetrics::default(),
         highest_finalized,
+        block_user_agent_override,
     };
 
     // Configure PoH before any Alpenglow leader calls `set_bank()`. At this point,
@@ -551,10 +556,14 @@ fn skew_block_producer_time_nanos(
         .min(max_working_bank_time)
 }
 
-/// Produces a block footer with the current timestamp; version; reward certs; and finalization cert.
+static DEFAULT_BLOCK_USER_AGENT: LazyLock<Vec<u8>> =
+    LazyLock::new(|| format!("agave/{}", version!()).into_bytes());
+
+/// Produces a block footer with the current timestamp; user agent; reward certs; and finalization cert.
 /// The bank_hash field is left as default and will be filled in after the bank freezes.
 fn produce_block_footer(
     bank: &Bank,
+    block_user_agent: Vec<u8>,
     skip_reward_cert: Option<SkipRewardCertificate>,
     notar_reward_cert: Option<NotarRewardCertificate>,
     highest_finalized: Option<&ValidatedBlockFinalizationCert>,
@@ -589,7 +598,7 @@ fn produce_block_footer(
     BlockFooterV1 {
         bank_hash: Hash::default(),
         block_producer_time_nanos: block_producer_time_nanos as u64,
-        block_user_agent: format!("agave/{}", version!()).into_bytes(),
+        block_user_agent,
         block_final_cert,
         skip_reward_cert,
         notar_reward_cert,
@@ -883,6 +892,13 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
 
+    let block_user_agent = ctx
+        .block_user_agent_override
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BLOCK_USER_AGENT.clone());
+
     // Alpentick, produce the footer, and clear bank
     let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
     let bank = w_poh_recorder
@@ -922,7 +938,7 @@ fn record_and_complete_block(
             None => (None, None, None),
         };
         let guard = ctx.highest_finalized.read().unwrap();
-        let footer = produce_block_footer(&bank, skip, notar, guard.as_ref());
+        let footer = produce_block_footer(&bank, block_user_agent, skip, notar, guard.as_ref());
         let final_cert_input = guard.as_ref().map(|c| c.vote_rewards_input());
 
         // BankingStage may still be executing batches that were already recorded.
@@ -1641,6 +1657,7 @@ mod tests {
                 reward_certs_requestor,
                 banking_stage_sender,
                 metrics: LoopMetrics::default(),
+                block_user_agent_override: Arc::default(),
             };
 
             Self {
@@ -1697,6 +1714,14 @@ mod tests {
             parent_block: Block::new_unique(parent_slot),
             block_timer: Instant::now(),
         }
+    }
+
+    #[test]
+    fn test_default_block_user_agent_fits_footer() {
+        assert!(
+            DEFAULT_BLOCK_USER_AGENT.len()
+                <= solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN
+        );
     }
 
     #[test]
