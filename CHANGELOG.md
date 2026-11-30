@@ -19,6 +19,16 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* The `/v0/circulating-supply` endpoint has been removed.
+* The `rpc_accounts_scan` RPC methods have been removed.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* Geyser account update notifications use `ReplicaAccountInfoV5`.
+
 #### Changes
 
 ### Validator
@@ -45,6 +55,9 @@ Release channels have their own copy of this changelog:
 #### Breaking
 
 #### Changes
+
+* `solana-keygen verify` now returns an error instead of panicking when the public key isn't
+  valid base58
 
 ### solana-client
 
