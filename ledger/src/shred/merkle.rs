@@ -963,14 +963,13 @@ pub(super) fn rebuild_erasure_batch(
                 return Err(Error::InvalidMerkleRoot);
             }
 
-            // SAFETY: Gf2p8_11d is a transparent u8 and shard_len is given in the common shred header.
-            let src: &[Gf2p8_11d] = unsafe {
-                std::slice::from_raw_parts(
-                    shred.erasure_shard()?.as_ptr() as *const Gf2p8_11d,
-                    shard_len,
-                )
-            };
-            rec[i * shard_len..(i + 1) * shard_len].copy_from_slice(src);
+            let shard = shred.erasure_shard()?;
+            // All shards in a FEC set should be of the same length.
+            if shard.len() != shard_len {
+                return Err(Error::InvalidShardSize(shard.len()));
+            }
+            rec[i * shard_len..(i + 1) * shard_len]
+                .copy_from_slice(Gf2p8_11d::slice_from_bytes(shard));
         }
 
         // Clobber recovery overwrites every slot, so keep the shards being checked.
@@ -1005,18 +1004,11 @@ pub(super) fn rebuild_erasure_batch(
         // Collect, verify and sanitize the recovered shreds. Re-compute the Merkle tree and set the
         // Merkle proof on the recovered shreds.
         let mut recovered = Vec::with_capacity(CODING_SHREDS_PER_FEC_BLOCK);
-        for shard_index in (!mask).iter_ones() {
-            let mut shred = make_stub_shred(shard_index)?;
-            // SAFETY: Gf2p8_11d is a transparent u8 and shard_len is given in the common shred header.
-            let src: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    rec[shard_index * shard_len..(shard_index + 1) * shard_len].as_ptr()
-                        as *const u8,
-                    shard_len,
-                )
-            };
+        for i in (!mask).iter_ones() {
+            let mut shred = make_stub_shred(i)?;
+            let src = Gf2p8_11d::slice_as_bytes(&rec[i * shard_len..(i + 1) * shard_len]);
             shred.erasure_shard_mut()?.copy_from_slice(src);
-            if shard_index < DATA_SHREDS_PER_FEC_BLOCK {
+            if i < DATA_SHREDS_PER_FEC_BLOCK {
                 let Shred::ShredData(shred) = &mut shred else {
                     return Err(Error::InvalidRecoveredShred);
                 };
@@ -1029,8 +1021,8 @@ pub(super) fn rebuild_erasure_batch(
                 return Err(Error::InvalidRecoveredShred);
             }
             shred.sanitize()?;
-            nodes[shard_index] = Some(shred.merkle_node()?);
-            recovered.push((shard_index, shred));
+            nodes[i] = Some(shred.merkle_node()?);
+            recovered.push((i, shred));
         }
 
         Ok(recovered)
@@ -1404,12 +1396,9 @@ fn finish_erasure_batch(
             .take(DATA_SHREDS_PER_FEC_BLOCK)
             .enumerate()
         {
-            let shard = shred.erasure_shard_mut()?;
-            // SAFETY: Gf2p8_11d is a transparent u8 and shard_len is given in the common shred header.
-            let src: &[Gf2p8_11d] = unsafe {
-                std::slice::from_raw_parts(shard.as_ptr() as *const Gf2p8_11d, shard_len)
-            };
-            msg[i * shard_len..(i + 1) * shard_len].copy_from_slice(src);
+            let shard = shred.erasure_shard()?;
+            msg[i * shard_len..(i + 1) * shard_len]
+                .copy_from_slice(Gf2p8_11d::slice_from_bytes(shard));
         }
 
         RS_PARITY.with_borrow_mut(|mut par| {
@@ -1424,12 +1413,9 @@ fn finish_erasure_batch(
             // Due to the scatter-gather payload, the parity shards need to be copied back. By the
             // existing Agave convention, parity shards are appended after the message shards.
             for i in 0..CODING_SHREDS_PER_FEC_BLOCK {
-                let shard = &par[i * shard_len..(i + 1) * shard_len];
-                // SAFETY: Gf2p8_11d is a transparent u8 and shard_len is given in the common shred header.
-                let src: &[u8] =
-                    unsafe { std::slice::from_raw_parts(shard.as_ptr() as *const u8, shard_len) };
+                let src = &par[i * shard_len..(i + 1) * shard_len];
                 let mut dst = shreds[DATA_SHREDS_PER_FEC_BLOCK + i].erasure_shard_mut()?;
-                dst.copy_from_slice(src);
+                dst.copy_from_slice(Gf2p8_11d::slice_as_bytes(src));
             }
 
             Ok::<(), Error>(())
@@ -1877,10 +1863,7 @@ mod test {
 
         let mut message: Vec<Gf2p8_11d> = Vec::with_capacity(DATA_SHREDS_PER_FEC_BLOCK * shard_len);
         for shard in data {
-            let src: &[Gf2p8_11d] = unsafe {
-                std::slice::from_raw_parts(shard.as_ptr() as *const Gf2p8_11d, shard_len)
-            };
-            message.extend_from_slice(src);
+            message.extend_from_slice(Gf2p8_11d::slice_from_bytes(&shard));
         }
         // Zero any remaining message shards.
         message.resize(DATA_SHREDS_PER_FEC_BLOCK * shard_len, Gf2p8_11d(0));
@@ -1894,9 +1877,7 @@ mod test {
         });
 
         for (i, shard) in parity.chunks(shard_len).take(num_coding_shreds).enumerate() {
-            let code: &[u8] =
-                unsafe { std::slice::from_raw_parts(shard.as_ptr() as *const u8, shard_len) };
-
+            let code = Gf2p8_11d::slice_as_bytes(shard);
             let common_header = ShredCommonHeader {
                 shred_variant: ShredVariant::MerkleCode {
                     proof_size,
