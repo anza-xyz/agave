@@ -98,6 +98,9 @@ Release channels have their own copy of this changelog:
   Startup replay also emits block metadata after the bank freezes and passes its bank-hash check.
   A bank that fails verification receives no metadata. Both new notifications exclude bank 0 and
   the restored snapshot root.
+* Startup block metadata can arrive before queued transaction or entry callbacks for the same
+  bank finish. Plugins reconstructing a block should wait until they have processed the
+  advertised transaction and entry counts for that bank.
 * Plugins that persist state across validator restarts can receive `CreatedBank` and block
   metadata again for a previously observed slot. Bank IDs are unique only within one validator
   run. These callbacks run synchronously during startup replay. Slow callbacks delay startup,
