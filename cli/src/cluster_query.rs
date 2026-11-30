@@ -227,16 +227,6 @@ impl ClusterQuerySubCommands for App<'_, '_> {
         .subcommand(SubCommand::with_name("block-height").about("Get current block height"))
         .subcommand(SubCommand::with_name("epoch").about("Get current epoch"))
         .subcommand(
-            SubCommand::with_name("supply")
-                .about("Get information about the cluster supply of SOL")
-                .arg(
-                    Arg::with_name("print_accounts")
-                        .long("print-accounts")
-                        .takes_value(false)
-                        .help("Print list of non-circulating account addresses"),
-                ),
-        )
-        .subcommand(
             SubCommand::with_name("total-supply")
                 .about("Get total number of SOL")
                 .setting(AppSettings::Hidden),
@@ -524,13 +514,6 @@ pub fn parse_get_slot(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliEr
 
 pub fn parse_get_block_height(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
     Ok(CliCommandInfo::without_signers(CliCommand::GetBlockHeight))
-}
-
-pub fn parse_supply(matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
-    let print_accounts = matches.is_present("print_accounts");
-    Ok(CliCommandInfo::without_signers(CliCommand::Supply {
-        print_accounts,
-    }))
 }
 
 pub fn parse_total_supply(_matches: &ArgMatches<'_>) -> Result<CliCommandInfo, CliError> {
@@ -1394,17 +1377,6 @@ pub async fn process_show_block_production(
         verbose: config.verbose,
     };
     Ok(config.output_format.formatted_string(&block_production))
-}
-
-pub async fn process_supply(
-    rpc_client: &RpcClient,
-    config: &CliConfig<'_>,
-    print_accounts: bool,
-) -> ProcessResult {
-    let supply_response = rpc_client.supply().await?;
-    let mut supply: CliSupply = supply_response.value.into();
-    supply.print_accounts = print_accounts;
-    Ok(config.output_format.formatted_string(&supply))
 }
 
 pub async fn process_total_supply(

@@ -59,6 +59,7 @@ Release channels have their own copy of this changelog:
 
 * The following `solana` subcommands have been removed:
   * `solana largest-accounts`
+  * `solana supply`
 
 #### Changes
 
