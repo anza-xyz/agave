@@ -1,9 +1,11 @@
 use {
     super::resolve::{BranchVersion, ChannelPins},
     anyhow::{Result, anyhow, bail},
+    base64::{Engine, engine::general_purpose::STANDARD},
     semver::Version,
     serde::Deserialize,
     std::{
+        env,
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     },
@@ -12,9 +14,42 @@ use {
 const REMOTE: &str = "https://github.com/anza-xyz/agave.git";
 const RAW_BASE: &str = "https://raw.githubusercontent.com/anza-xyz/agave";
 
-fn ls_remote(flag: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["ls-remote", flag, REMOTE])
+/// HTTP client that sends `token` as a bearer token when given.
+pub fn http_client(token: Option<&str>) -> Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = token {
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow!("GitHub token is not a valid header value"))?;
+        value.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?)
+}
+
+fn ls_remote(flag: &str, token: Option<&str>) -> Result<Vec<String>> {
+    let mut cmd = Command::new("git");
+    cmd.args(["ls-remote", flag, REMOTE]);
+    if let Some(token) = token {
+        // Pass the token as an extra header through GIT_CONFIG_* env vars so it
+        // never shows up in the remote URL, argv, or git's error output.
+        let auth = STANDARD.encode(format!("x-access-token:{token}"));
+        let n: usize = env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        cmd.env("GIT_CONFIG_COUNT", n.saturating_add(1).to_string())
+            .env(
+                format!("GIT_CONFIG_KEY_{n}"),
+                "http.https://github.com/.extraheader",
+            )
+            .env(
+                format!("GIT_CONFIG_VALUE_{n}"),
+                format!("AUTHORIZATION: basic {auth}"),
+            );
+    }
+    let output = cmd
         .output()
         .map_err(|e| anyhow!("failed to invoke `git ls-remote`: {e}"))?;
     if !output.status.success() {
@@ -33,8 +68,8 @@ fn strip_ref(line: &str, prefix: &str) -> Option<String> {
     refname.strip_prefix(prefix).map(str::to_owned)
 }
 
-pub fn release_heads() -> Result<Vec<BranchVersion>> {
-    let lines = ls_remote("--heads")?;
+pub fn release_heads(token: Option<&str>) -> Result<Vec<BranchVersion>> {
+    let lines = ls_remote("--heads", token)?;
     Ok(lines
         .iter()
         .filter_map(|l| strip_ref(l, "refs/heads/"))
@@ -42,8 +77,8 @@ pub fn release_heads() -> Result<Vec<BranchVersion>> {
         .collect())
 }
 
-pub fn release_tags() -> Result<Vec<Version>> {
-    let lines = ls_remote("--tags")?;
+pub fn release_tags(token: Option<&str>) -> Result<Vec<Version>> {
+    let lines = ls_remote("--tags", token)?;
     Ok(lines
         .iter()
         .filter_map(|l| strip_ref(l, "refs/tags/"))
