@@ -56,7 +56,7 @@ use {
     stats::{LoopMetrics, SlotMetrics},
     std::{
         sync::{
-            Arc, Condvar, Mutex, RwLock,
+            Arc, Condvar, LazyLock, Mutex, RwLock,
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
@@ -556,9 +556,8 @@ fn skew_block_producer_time_nanos(
         .min(max_working_bank_time)
 }
 
-fn default_block_user_agent() -> Vec<u8> {
-    format!("agave/{}", version!()).into_bytes()
-}
+static DEFAULT_BLOCK_USER_AGENT: LazyLock<Vec<u8>> =
+    LazyLock::new(|| format!("agave/{}", version!()).into_bytes());
 
 /// Produces a block footer with the current timestamp; user agent; reward certs; and finalization cert.
 /// The bank_hash field is left as default and will be filled in after the bank freezes.
@@ -893,6 +892,13 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
 
+    let block_user_agent = ctx
+        .block_user_agent_override
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BLOCK_USER_AGENT.clone());
+
     // Alpentick, produce the footer, and clear bank
     let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
     let bank = w_poh_recorder
@@ -932,12 +938,6 @@ fn record_and_complete_block(
             None => (None, None, None),
         };
         let guard = ctx.highest_finalized.read().unwrap();
-        let block_user_agent = ctx
-            .block_user_agent_override
-            .read()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(default_block_user_agent);
         let footer = produce_block_footer(&bank, block_user_agent, skip, notar, guard.as_ref());
         let final_cert_input = guard.as_ref().map(|c| c.vote_rewards_input());
 
@@ -1719,7 +1719,7 @@ mod tests {
     #[test]
     fn test_default_block_user_agent_fits_footer() {
         assert!(
-            default_block_user_agent().len()
+            DEFAULT_BLOCK_USER_AGENT.len()
                 <= solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN
         );
     }

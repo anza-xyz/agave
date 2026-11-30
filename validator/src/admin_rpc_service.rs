@@ -226,6 +226,7 @@ pub trait AdminRpc {
     fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()>;
 
     /// Sets the user agent written into the footer of blocks this node produces.
+    /// Must be at most 255 bytes (`MAX_BLOCK_USER_AGENT_LEN`).
     #[rpc(meta, name = "setBlockUserAgent")]
     fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()>;
 
