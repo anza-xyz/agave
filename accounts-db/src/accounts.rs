@@ -3,8 +3,7 @@ use {
         account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
-            AccountsAddRootTiming, AccountsDb, LoadedAccount, PopulateReadCache,
-            ScanAccountStorageData, ScanStorageResult,
+            AccountsDb, LoadedAccount, PopulateReadCache, ScanAccountStorageData, ScanStorageResult,
         },
         accounts_index::IndexKey,
         accounts_scan::{ScanConfig, ScanError, ScanResult},
@@ -458,11 +457,6 @@ impl Accounts {
         }
 
         accounts_db.store_accounts_unfrozen(accounts, bank_id, ancestors);
-    }
-
-    /// Root a bank.  Rooted banks cannot be purged
-    pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
-        self.accounts_db.add_root(bank_id)
     }
 }
 

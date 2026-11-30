@@ -6234,7 +6234,7 @@ fn test_add_builtin_account() {
 /// useful to adapt tests written prior to introduction of the write cache
 /// to use the write cache
 fn add_root_and_flush_write_cache(bank: &Bank) {
-    bank.rc.accounts.add_root(bank.bank_id());
+    bank.rc.accounts.accounts_db.add_root(bank.bank_id());
     bank.force_flush_accounts_cache();
 }
 

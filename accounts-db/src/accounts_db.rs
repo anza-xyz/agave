@@ -4337,6 +4337,7 @@ impl AccountsDb {
         }
     }
 
+    /// Root a bank.  Rooted banks cannot be purged.
     pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
         let mut cache_time = Measure::start("cache_add_root");
         let slot = self.accounts_cache.add_root(bank_id);

@@ -3345,7 +3345,7 @@ impl Bank {
         let mut squash_accounts_time = Measure::start("squash_accounts_time");
         for (bank_id, _) in roots.iter().rev() {
             // root forks cannot be purged
-            let add_root_timing = self.rc.accounts.add_root(*bank_id);
+            let add_root_timing = self.rc.accounts.accounts_db.add_root(*bank_id);
             total_cache_us += add_root_timing.cache_us;
         }
         squash_accounts_time.stop();
