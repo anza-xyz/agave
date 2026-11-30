@@ -2214,13 +2214,27 @@ fn set_startup_replay_geyser_callbacks(
     block_metadata_notifier: Option<BlockMetadataNotifierArc>,
 ) {
     if let Some(slot_status_notifier) = slot_status_notifier {
-        process_options.new_bank_callback = Some(Arc::new(move |bank: &Bank| {
-            slot_status_notifier.read().unwrap().notify_created_bank(
-                bank.slot(),
-                bank.parent_slot(),
-                bank.bank_id(),
-            );
+        process_options.new_bank_callback = Some(Arc::new({
+            let slot_status_notifier = slot_status_notifier.clone();
+            move |bank: &Bank| {
+                slot_status_notifier.read().unwrap().notify_created_bank(
+                    bank.slot(),
+                    bank.parent_slot(),
+                    bank.bank_id(),
+                );
+            }
         }));
+        // Same message live replay sends for a bank that fails replay.
+        process_options.dead_bank_callback = Some(Arc::new(
+            move |bank: &Bank, err: &blockstore_processor::BlockstoreProcessorError| {
+                slot_status_notifier.read().unwrap().notify_dead_bank(
+                    bank.slot(),
+                    bank.parent_slot(),
+                    bank.bank_id(),
+                    format!("error: {err:?}"),
+                );
+            },
+        ));
     }
     if let Some(block_metadata_notifier) = block_metadata_notifier {
         process_options.slot_callback = Some(Arc::new(move |bank: &Bank, entry_count: u64| {
