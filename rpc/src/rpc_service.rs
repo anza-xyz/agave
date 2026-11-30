@@ -284,11 +284,7 @@ impl RpcRequestMiddleware {
                 }
             }
         };
-        let file_length = std::fs::metadata(&filename)
-            .map(|m| m.len())
-            .unwrap_or(0)
-            .to_string();
-        info!("get {path} -> {filename:?} ({file_length} bytes)");
+        info!("get {path} -> {filename:?}");
 
         if cfg!(not(test)) {
             assert!(
@@ -334,6 +330,10 @@ impl RpcRequestMiddleware {
                         Self::internal_server_error()
                     }),
                     Ok(file) => {
+                        let file_length = match file.metadata().await {
+                            Ok(metadata) => metadata.len(),
+                            Err(_) => return Ok(Self::internal_server_error()),
+                        };
                         let stream =
                             FramedRead::new(file, BytesCodec::new()).map_ok(|b| b.freeze());
                         let body = if let Some(timeout) = snapshot_timeout {
@@ -1460,8 +1460,13 @@ mod tests {
             "/incremental-snapshot-100-200-AvFf9oS8A8U78HdjT9YG2sTTThLHJZmhaMn2g8vkWYnr.tar.zst",
         ] {
             let contents = b"snapshot contents";
-            std::fs::write(ledger_path.path().join(&path[1..]), contents).unwrap();
+            let archive = ledger_path.path().join(&path[1..]);
+            std::fs::write(&archive, b"old").unwrap();
             let action = rrm.process_file_get(path);
+            // Replace the archive before polling the response that opens and streams it.
+            let replacement = ledger_path.path().join("replacement");
+            std::fs::write(&replacement, contents).unwrap();
+            std::fs::rename(replacement, archive).unwrap();
             assert!(matches!(action, RequestMiddlewareAction::Respond { .. }));
             if let RequestMiddlewareAction::Respond { response, .. } = action {
                 runtime.block_on(async {
