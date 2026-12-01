@@ -3604,20 +3604,15 @@ impl Blockstore {
         let hold =
             *hold_first_data_shreds && !is_trusted && matches!(location, BlockLocation::Original);
         let is_first_data_shred = shred.index() == erasure_set.fec_set_index();
-        // Stands in for the Merkle root meta of a set none of whose shreds is
-        // written yet. Only looked up when needed, as it takes a lock.
-        let held_merkle_root_meta = (hold
-            && (is_first_data_shred || !merkle_root_metas.contains_key(&(location, erasure_set))))
-        .then(|| self.held_merkle_root_meta(erasure_set))
-        .flatten();
-        let is_held = is_first_data_shred && held_merkle_root_meta.is_some();
+        // Only looked up when needed, as it takes a lock.
+        let is_held =
+            hold && is_first_data_shred && self.held_data_shred_payload(shred.id()).is_some();
 
         if !is_trusted {
             let merkle_root = precomputed_merkle_root.or_else(|| shred.merkle_root().ok());
             let merkle_root_meta = merkle_root_metas
                 .get(&(location, erasure_set))
-                .map(|merkle_root_meta| merkle_root_meta.as_ref())
-                .or(held_merkle_root_meta.as_ref());
+                .map(|merkle_root_meta| merkle_root_meta.as_ref());
             if is_held || Self::is_data_shred_present(&shred, slot_meta, index_meta.data()) {
                 if let Some(merkle_root_meta) = merkle_root_meta {
                     if !self.check_existing_shred_consistency(
@@ -3672,9 +3667,9 @@ impl Blockstore {
             }
 
             if let Some(merkle_root_meta) = merkle_root_meta {
-                // A previous shred has been inserted in this batch or in blockstore,
-                // or is held. Compare our current shred against the previous shred
-                // for potential conflicts
+                // A previous shred has been inserted in this batch or in blockstore
+                // Compare our current shred against the previous shred for potential
+                // conflicts
                 if !self.check_merkle_root_consistency(
                     just_inserted_shreds,
                     slot,
@@ -3696,8 +3691,14 @@ impl Blockstore {
         }
 
         if hold && is_first_data_shred {
-            // Nothing of the shred is written, including its parent info and
-            // its Merkle root meta, until its erasure set is accepted.
+            // Only the Merkle root meta of the shred is written, for duplicate
+            // checks. Nothing else, including its parent info, is written
+            // until its erasure set is accepted.
+            merkle_root_metas
+                .entry((location, erasure_set))
+                .or_insert_with(|| {
+                    WorkingEntry::Dirty(MerkleRootMeta::from_shred(&shred, precomputed_merkle_root))
+                });
             self.pending_fec_sets
                 .lock()
                 .unwrap()
@@ -3821,17 +3822,6 @@ impl Blockstore {
             .first_data_shred
             .as_ref()?;
         (held.shred.id() == shred_id).then(|| held.shred.payload().clone())
-    }
-
-    /// Returns a Merkle root meta for the held first data shred of
-    /// `erasure_set`, if any.
-    fn held_merkle_root_meta(&self, erasure_set: ErasureSetId) -> Option<MerkleRootMeta> {
-        let pending_fec_sets = self.pending_fec_sets.lock().unwrap();
-        let held = pending_fec_sets
-            .get(&erasure_set)?
-            .first_data_shred
-            .as_ref()?;
-        Some(MerkleRootMeta::from_shred(&held.shred, held.merkle_root))
     }
 
     /// Finds the corresponding shred at `shred_id` in the just inserted
