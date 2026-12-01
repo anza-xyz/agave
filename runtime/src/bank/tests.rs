@@ -9762,6 +9762,27 @@ fn test_call_precomiled_program() {
     // calling the program should be successful when called from the bank
     // even if the program itself is not called
     bank.process_transaction(&tx).unwrap();
+
+    let mut instruction = solana_ed25519_program::new_ed25519_instruction_with_signature(
+        message_arr,
+        signature.as_array(),
+        &pubkey,
+    );
+    // claim a second signature that the instruction data does not hold
+    instruction.data[0] += 1;
+    let tx = Transaction::new_signed_with_payer(
+        &[instruction],
+        Some(&mint_keypair.pubkey()),
+        &[&mint_keypair],
+        bank.last_blockhash(),
+    );
+    assert_eq!(
+        bank.process_transaction(&tx),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(PrecompileError::InvalidDataOffsets as u32)
+        ))
+    );
 }
 
 fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -> u64 {

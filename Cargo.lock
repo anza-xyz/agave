@@ -8266,22 +8266,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-ed25519-program-tests"
-version = "5.0.0-alpha.1"
-dependencies = [
- "rand 0.9.4",
- "solana-ed25519-program",
- "solana-instruction 4.0.0",
- "solana-instruction-error 3.1.0",
- "solana-keypair",
- "solana-precompile-error",
- "solana-program-test",
- "solana-signer",
- "solana-transaction",
- "solana-transaction-error",
-]
-
-[[package]]
 name = "solana-entry"
 version = "5.0.0-alpha.1"
 dependencies = [
