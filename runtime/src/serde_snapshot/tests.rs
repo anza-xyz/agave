@@ -12,9 +12,8 @@ mod serde_snapshot_tests {
             runtime_config::RuntimeConfig,
             serde_snapshot::{
                 self, AccountsDbFields, BANK_SNAPSHOT_CONFIG, ExtraFieldsToSerialize,
-                SerializableAccountsDb, SnapshotAccountsDbFields, SnapshotStreams,
-                deserialize_from, reconstruct_accountsdb_from_fields, remap_append_vec_file,
-                serialize_into,
+                SerializableAccountsDb, SnapshotStreams, deserialize_from,
+                reconstruct_accountsdb_from_fields, remap_append_vec_file, serialize_into,
             },
             snapshot_bank_utils,
             snapshot_utils::create_tmp_accounts_dir_for_tests,
@@ -71,14 +70,8 @@ mod serde_snapshot_tests {
         R: Read,
     {
         // read and deserialise the accounts database directly from the stream
-        let accounts_db_fields: AccountsDbFields =
-            deserialize_from(&mut *stream, BANK_SNAPSHOT_CONFIG)?;
-        let snapshot_accounts_db_fields = SnapshotAccountsDbFields {
-            full_snapshot_accounts_db_fields: accounts_db_fields,
-            incremental_snapshot_accounts_db_fields: None,
-        };
+        let _: AccountsDbFields = deserialize_from(&mut *stream, BANK_SNAPSHOT_CONFIG)?;
         let (accounts_db, _) = reconstruct_accountsdb_from_fields(
-            snapshot_accounts_db_fields,
             accounts_db,
             snapshot_bank_utils::index_generator(None, false),
         )?;

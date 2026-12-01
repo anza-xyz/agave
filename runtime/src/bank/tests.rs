@@ -12293,7 +12293,7 @@ fn test_new_from_snapshot_uses_rent_from_sysvar() {
 
     // Deserialize fields and corrupt the rent
     let mut reader = std::io::BufReader::new(Cursor::new(&buf));
-    let (mut fields, _accounts_db_fields) = fields_from_stream(&mut reader).unwrap();
+    let mut fields = fields_from_stream(&mut reader).unwrap();
     let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
         .into_iter()
         .map(|(epoch, stakes)| (epoch, stakes.into()))
@@ -12346,7 +12346,7 @@ fn test_new_from_snapshot_hashes_per_tick_changed() {
     .unwrap();
 
     let mut reader = std::io::BufReader::new(Cursor::new(&buf));
-    let (mut fields, _accounts_db_fields) = fields_from_stream(&mut reader).unwrap();
+    let mut fields = fields_from_stream(&mut reader).unwrap();
     let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
         .into_iter()
         .map(|(epoch, stakes)| (epoch, stakes.into()))
