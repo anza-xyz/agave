@@ -2268,11 +2268,9 @@ impl Blockstore {
     }
 
     /// Writes the recovered data shreds of a checked erasure set, and its held
-    /// first data shred if the set is accepted.
-    ///
-    /// The first data shred, held or recovered, is only written if the set
-    /// is accepted, last, and only if all the others are in blockstore, so
-    /// `SlotMeta::consumed` advances over the whole set or stops at its start.
+    /// first data shred if the set is accepted. The first data shred, held or
+    /// recovered, is only written if the set is accepted, so
+    /// `SlotMeta::consumed` stops at the start of a set which is not.
     fn insert_fec_set_data_shreds<'db>(
         &'db self,
         erasure_set: ErasureSetId,
@@ -2286,41 +2284,17 @@ impl Blockstore {
             FecSetOutcome::Accepted { first_data_shred } => (true, first_data_shred),
             FecSetOutcome::Rejected | FecSetOutcome::Unrecovered => (false, None),
         };
-        let mut first_data_shred = first_data_shred.map(
-            |HeldShred {
-                 shred,
-                 is_repaired,
-                 merkle_root,
-             }| {
-                let shred_source = if is_repaired {
-                    ShredSource::Repaired
-                } else {
-                    ShredSource::Turbine
-                };
-                (shred, shred_source, merkle_root)
-            },
-        );
-        let mut all_inserted = true;
-        for shred in recovered_data_shreds {
-            if shred.index() == erasure_set.fec_set_index() {
-                if is_accepted {
-                    // Recovered shreds compute their Merkle root inline.
-                    first_data_shred = Some((shred, ShredSource::Recovered, None));
-                }
-                continue;
-            }
-            all_inserted &= self.insert_accepted_data_shred(
-                shred,
-                ShredSource::Recovered,
-                None,
-                shred_insertion_tracker,
-                pinnable_slice,
-                metrics,
-            );
-        }
-        if let Some((shred, shred_source, merkle_root)) = first_data_shred
-            && all_inserted
+        if let Some(HeldShred {
+            shred,
+            is_repaired,
+            merkle_root,
+        }) = first_data_shred
         {
+            let shred_source = if is_repaired {
+                ShredSource::Repaired
+            } else {
+                ShredSource::Turbine
+            };
             self.insert_accepted_data_shred(
                 shred,
                 shred_source,
@@ -2330,10 +2304,22 @@ impl Blockstore {
                 metrics,
             );
         }
+        for shred in recovered_data_shreds {
+            if !is_accepted && shred.index() == erasure_set.fec_set_index() {
+                continue;
+            }
+            self.insert_accepted_data_shred(
+                shred,
+                ShredSource::Recovered,
+                None,
+                shred_insertion_tracker,
+                pinnable_slice,
+                metrics,
+            );
+        }
     }
 
     /// Writes a held or recovered data shred of a checked erasure set.
-    /// Returns true if the shred is in blockstore afterwards.
     fn insert_accepted_data_shred<'db>(
         &'db self,
         shred: Shred,
@@ -2342,7 +2328,7 @@ impl Blockstore {
         shred_insertion_tracker: &mut ShredInsertionTracker,
         pinnable_slice: &mut DBPinnableSlice<'db>,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> bool {
+    ) {
         let location = BlockLocation::Original;
         let slot = shred.slot();
         let is_recovered = matches!(shred_source, ShredSource::Recovered);
@@ -2362,13 +2348,11 @@ impl Blockstore {
                 } else {
                     &mut metrics.num_held_data_shreds_inserted
                 } += 1;
-                true
             }
             Err(InsertDataShredError::Exists) => {
                 if is_recovered {
                     metrics.num_recovered_exists += 1;
                 }
-                true
             }
             Err(InsertDataShredError::InvalidShred) => {
                 self.mark_slot_dead_if_not_full(slot, location, shred_insertion_tracker);
@@ -2377,7 +2361,6 @@ impl Blockstore {
                 } else {
                     &mut metrics.num_data_shreds_invalid
                 } += 1;
-                false
             }
             Err(InsertDataShredError::BlockstoreError(err)) => {
                 error!("blockstore error: {err}");
@@ -2386,7 +2369,6 @@ impl Blockstore {
                 } else {
                     &mut metrics.num_data_shreds_blockstore_error
                 } += 1;
-                false
             }
             Err(InsertDataShredError::Held) => {
                 panic!("shreds of checked erasure sets should not be held")
