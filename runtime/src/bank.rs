@@ -3974,6 +3974,8 @@ impl Bank {
         sanitized_epoch: Epoch,
         alt_invalidation_slot: Slot,
     ) -> Result<()> {
+        self.check_v0_disabled(transaction)?;
+
         // If the transaction was sanitized before this bank's epoch,
         // additional checks are necessary.
         if self.epoch() != sanitized_epoch {
@@ -5624,6 +5626,10 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
+        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
+        if remove_transaction_v0 && matches!(tx.version(), TransactionVersion::V0) {
+            return Err(TransactionError::UnsupportedVersion);
+        }
         let max_transaction_size = match tx.version() {
             TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
             _ => PACKET_DATA_SIZE,
