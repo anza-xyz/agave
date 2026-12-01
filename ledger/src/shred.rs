@@ -733,7 +733,7 @@ impl Shred {
     #[must_use]
     pub fn verify(&self, pubkey: &Pubkey) -> bool {
         match self.signed_data() {
-            Ok(data) => verify_signature(self.signature(), pubkey.as_ref(), data.as_ref()),
+            Ok(data) => verify_signature(self.signature(), pubkey.as_ref(), data.as_ref(), false),
             Err(_) => false,
         }
     }

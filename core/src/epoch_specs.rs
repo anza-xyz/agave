@@ -27,6 +27,12 @@ impl EpochSpecsTrait for EpochSpecs {
         Arc::clone(&cache.current_epoch_staked_nodes)
     }
 
+    fn use_simd0376_signature_verification(&self) -> bool {
+        self.sharable_banks
+            .root()
+            .use_simd0376_signature_verification()
+    }
+
     fn clone_box(&self) -> Box<dyn EpochSpecsTrait> {
         Box::new(self.clone())
     }

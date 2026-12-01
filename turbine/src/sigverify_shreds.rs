@@ -14,7 +14,10 @@ use {
             filter::{RETRANSMIT_SHRED_BATCH_SIZE, RetransmitSender},
             layout::{is_retransmitter_signed_variant, set_retransmitter_signature},
         },
-        sigverify_shreds::{LruCache, SlotPubkeys, VerifiedShred, verify_shred_cpu},
+        sigverify_shreds::{
+            LruCache, SlotPubkeys, VerifiedShred, simd0376_first_effective_shred_slot,
+            verify_shred_cpu,
+        },
     },
     solana_perf::{
         deduper::Deduper,
@@ -23,7 +26,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
-        bank_forks::{BankForks, SharableBanks},
+        bank_forks::{BankForks, BankPair, SharableBanks},
     },
     solana_signature::Signature,
     solana_signer::Signer,
@@ -142,7 +145,11 @@ fn verify_batch(
         }
     }
 
-    let working_bank = ctx.sharable_banks.load().working_bank;
+    let BankPair {
+        root_bank,
+        working_bank,
+    } = ctx.sharable_banks.load();
+    let simd0376_first_slot = simd0376_first_effective_shred_slot(&root_bank);
 
     let slot_leaders = get_slot_leaders(
         self_pubkey,
@@ -160,9 +167,12 @@ fn verify_batch(
             continue;
         }
 
-        let Some(merkle_root) =
-            verify_shred_cpu(packet, &slot_leaders, ctx.sigverify_cache.as_ref())
-        else {
+        let Some(merkle_root) = verify_shred_cpu(
+            packet,
+            &slot_leaders,
+            ctx.sigverify_cache.as_ref(),
+            simd0376_first_slot,
+        ) else {
             counters.num_discards_post += 1;
             continue;
         };

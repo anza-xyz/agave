@@ -635,16 +635,19 @@ impl PendingRepairPingRingBuffer {
     }
 
     /// Verifies and answers the oldest pending ping, if any.
+    ///
+    /// `use_simd0376` selects the SIMD-0376 rules for the ping's signature.
     pub(crate) fn maybe_handle_oldest_ping(
         &mut self,
         repair_socket: &UdpSocket,
         keypair: &Keypair,
         stats: &mut ShredFetchStats,
+        use_simd0376: bool,
     ) {
         let Some((ping, addr)) = self.pings.pop_front() else {
             return;
         };
-        if !ping.verify() {
+        if !ping.verify_with_rules(use_simd0376) {
             stats.ping_err_verify_count += 1;
             return;
         }
@@ -818,6 +821,14 @@ struct RepairRequestWithMeta {
 }
 
 impl ServeRepair {
+    /// Returns true if repair signatures are verified under the SIMD-0376
+    /// rules, i.e. SIMD-0376 is active in the root bank.
+    pub(crate) fn use_simd0376_signature_verification(&self) -> bool {
+        self.sharable_banks
+            .root()
+            .use_simd0376_signature_verification()
+    }
+
     pub fn new(
         cluster_info: Arc<ClusterInfo>,
         sharable_banks: SharableBanks,
@@ -1078,6 +1089,7 @@ impl ServeRepair {
         socket_addr_space: &SocketAddrSpace,
         ping_cache: &mut PingCache,
         remaining_pong_budget: &mut usize,
+        use_simd0376: bool,
     ) -> Result<RepairRequestWithMeta> {
         let from_addr = remote_request.meta().socket_addr();
         if !ContactInfo::is_valid_address(&from_addr, socket_addr_space) {
@@ -1093,12 +1105,14 @@ impl ServeRepair {
                     return Err(Error::from(RepairVerifyError::PongBudgetExhausted));
                 }
                 *remaining_pong_budget -= 1;
-                if !pong.verify() {
+                if !pong.verify_with_rules(use_simd0376) {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 }
                 ping_cache.add(pong, from_addr, Instant::now());
             }
-            _ => Self::verify_signed_packet(my_id, remote_request.buffer(), &request)?,
+            _ => {
+                Self::verify_signed_packet(my_id, remote_request.buffer(), &request, use_simd0376)?
+            }
         }
         if request.sender() == Some(my_id) {
             error!("self repair: from_addr={from_addr} my_id={my_id} request={request:?}");
@@ -1166,6 +1180,7 @@ impl ServeRepair {
         mut remaining_budget_estimate: usize,
         ping_cache: &mut PingCache,
         stats: &mut ServeRepairStats,
+        use_simd0376: bool,
     ) -> Vec<RepairRequestWithMeta> {
         let mut remaining_pong_budget = MAX_PONGS_PER_ITERATION;
         let decode_request = |remote_request: BytesPacket| {
@@ -1190,6 +1205,7 @@ impl ServeRepair {
                 socket_addr_space,
                 ping_cache,
                 &mut remaining_pong_budget,
+                use_simd0376,
             );
             match &result {
                 Ok(req) => {
@@ -1232,6 +1248,9 @@ impl ServeRepair {
         let socket_addr_space = *self.cluster_info.socket_addr_space();
         let root_bank = self.sharable_banks.root();
         let epoch_staked_nodes = root_bank.epoch_staked_nodes(root_bank.epoch());
+        // SIMD-0376: repair signatures switch once the root bank reflects the
+        // activation.
+        let use_simd0376 = root_bank.use_simd0376_signature_verification();
         let identity_keypair = self.cluster_info.keypair();
         let my_id = identity_keypair.pubkey();
 
@@ -1298,6 +1317,7 @@ impl ServeRepair {
                 effective_data_budget_estimate,
                 ping_cache,
                 stats,
+                use_simd0376,
             )
         };
         let whitelisted_request_count = decoded_requests.iter().filter(|r| r.whitelisted).count();
@@ -1488,7 +1508,12 @@ impl ServeRepair {
             .unwrap()
     }
 
-    fn verify_signed_packet(my_id: &Pubkey, bytes: &[u8], request: &RepairProtocol) -> Result<()> {
+    fn verify_signed_packet(
+        my_id: &Pubkey,
+        bytes: &[u8],
+        request: &RepairProtocol,
+        use_simd0376: bool,
+    ) -> Result<()> {
         match request {
             RepairProtocol::LegacyWindowIndex
             | RepairProtocol::LegacyHighestWindowIndex
@@ -1540,7 +1565,12 @@ impl ServeRepair {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 };
                 let signed_data = [leading_buf, trailing_buf].concat();
-                if !verify_signature(&header.signature, from_id.as_ref(), &signed_data) {
+                if !verify_signature(
+                    &header.signature,
+                    from_id.as_ref(),
+                    &signed_data,
+                    use_simd0376,
+                ) {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 }
             }
@@ -2033,7 +2063,7 @@ mod tests {
         pending_pings.take_pings_from_batch(&mut packet_batch, &mut stats);
 
         while !pending_pings.is_empty() {
-            pending_pings.maybe_handle_oldest_ping(&repair_socket, &keypair, &mut stats);
+            pending_pings.maybe_handle_oldest_ping(&repair_socket, &keypair, &mut stats, false);
         }
         assert_eq!(stats.ping_err_verify_count, 1);
         assert_eq!(stats.ping_count, 4);
@@ -2340,7 +2370,8 @@ mod tests {
             ServeRepair::verify_signed_packet(
                 &other_keypair.pubkey(),
                 packet.data(..).unwrap(),
-                &request
+                &request,
+                false,
             ),
             Ok(())
         );
@@ -2364,7 +2395,8 @@ mod tests {
             ServeRepair::verify_signed_packet(
                 &my_keypair.pubkey(),
                 packet.data(..).unwrap(),
-                &request
+                &request,
+                false,
             ),
             Err(Error::RepairVerify(RepairVerifyError::IdMismatch))
         );
@@ -2390,7 +2422,8 @@ mod tests {
             ServeRepair::verify_signed_packet(
                 &other_keypair.pubkey(),
                 packet.data(..).unwrap(),
-                &request
+                &request,
+                false,
             ),
             Err(Error::RepairVerify(RepairVerifyError::TimeSkew))
         );
@@ -2414,7 +2447,8 @@ mod tests {
             ServeRepair::verify_signed_packet(
                 &other_keypair.pubkey(),
                 packet.data(..).unwrap(),
-                &request
+                &request,
+                false,
             ),
             Err(Error::RepairVerify(RepairVerifyError::SigVerify))
         );
@@ -3350,6 +3384,7 @@ mod tests {
             usize::MAX,
             &mut ping_cache,
             &mut stats,
+            false,
         );
 
         assert!(decoded.is_empty());
@@ -3394,6 +3429,7 @@ mod tests {
             usize::MAX,
             &mut ping_cache,
             &mut stats,
+            false,
         );
         assert!(decoded.is_empty(), "unmatched pong must not be handled");
         assert_eq!(stats.err_unmatched_pong, 1);
@@ -3431,6 +3467,7 @@ mod tests {
                 usize::MAX,
                 ping_cache,
                 stats,
+                false,
             )
         };
 
@@ -3492,6 +3529,7 @@ mod tests {
             usize::MAX,
             &mut ping_cache,
             &mut stats,
+            false,
         );
         assert_eq!(decoded.len(), 1);
         assert!(matches!(decoded[0].request, RepairProtocol::Pong(_)));
@@ -3539,6 +3577,7 @@ mod tests {
             usize::MAX,
             &mut ping_cache,
             &mut stats,
+            false,
         );
         assert_eq!(
             decoded.len(),
@@ -3580,6 +3619,7 @@ mod tests {
             MIN_RESPONSE_SIZE,
             &mut ping_cache,
             &mut stats,
+            false,
         );
         assert_eq!(decoded.len(), 2);
         assert!(matches!(

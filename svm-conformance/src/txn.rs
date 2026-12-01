@@ -45,7 +45,10 @@ pub fn execute_txn_proto(input: ProtoTxnContext) -> ProtoTxnResult {
         cache
     };
 
-    let callback = ConformanceCallback { epoch_total_stake };
+    let callback = ConformanceCallback {
+        epoch_total_stake,
+        feature_set: context.feature_set.clone(),
+    };
     let mut effects =
         execute_txn_with_callback(&context, &callback, &mut program_cache, &sysvar_cache);
 

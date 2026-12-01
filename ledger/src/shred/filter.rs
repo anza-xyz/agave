@@ -479,7 +479,7 @@ pub fn check_feature_activation(
 /// Note: unlike normal feature flags, shred feature flags take effect 1 epoch after
 /// activation.
 #[must_use]
-fn feature_first_effective_slot(feature: &Pubkey, root_bank: &Bank) -> Option<Slot> {
+pub fn feature_first_effective_slot(feature: &Pubkey, root_bank: &Bank) -> Option<Slot> {
     let feature_slot = root_bank.feature_set.activated_slot(feature)?;
     Some(first_effective_shred_slot(
         feature_slot,

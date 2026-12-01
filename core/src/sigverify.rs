@@ -200,9 +200,13 @@ impl SigVerifyWorkerPool {
             }
         }
 
+        // SIMD-0376: transactions take the rules of the slot that includes
+        // them, so select by the working bank rather than the root bank.
+        let use_simd0376 = working_bank.use_simd0376_signature_verification();
         let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(
             &mut batch,
             reject_non_vote,
+            use_simd0376,
         ));
         let num_valid_packets = sigverify::count_valid_packets(std::iter::once(&batch));
         state

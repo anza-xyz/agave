@@ -190,7 +190,7 @@ fn schedule_entries_for_tests(
         transaction_hash_verify_thread_pool(),
         validate_and_hash_transaction,
     )?;
-    unverified_signatures.verify()?;
+    unverified_signatures.verify(bank.use_simd0376_signature_verification())?;
 
     let mut entry_starting_index: usize = bank.transaction_count().try_into().unwrap();
     let replay_entries = entries.into_iter().map(|entry| {
@@ -1089,6 +1089,7 @@ impl PohVerificationJob {
 struct SignaturesVerificationJob {
     signatures: Arc<VerificationBatch<UnverifiedSignatures<Bytes>>>,
     range: Range<usize>,
+    use_simd0376: bool,
     slot: Slot,
     result_sender: Sender<AsyncVerificationResult>,
 }
@@ -1098,10 +1099,11 @@ impl SignaturesVerificationJob {
         let Self {
             signatures,
             mut range,
+            use_simd0376,
             slot,
             result_sender,
         } = self;
-        let verified = range.all(|index| signatures.data.verify_signatures(index));
+        let verified = range.all(|index| signatures.data.verify_signatures(index, use_simd0376));
         let elapsed_us = signatures.finish_job();
         let error = (!verified).then_some(BlockstoreProcessorError::InvalidTransaction(
             TransactionError::SignatureFailure,
@@ -1223,6 +1225,7 @@ impl AsyncVerificationProgress {
         &mut self,
         worker_pool: &ReplayVerificationWorkerPool,
         signatures: UnverifiedSignatures<Bytes>,
+        use_simd0376: bool,
         slot: Slot,
     ) -> result::Result<(), BlockstoreProcessorError> {
         let item_count = signatures.len();
@@ -1238,6 +1241,7 @@ impl AsyncVerificationProgress {
                 VerificationJob::Signatures(SignaturesVerificationJob {
                     signatures,
                     range,
+                    use_simd0376,
                     slot,
                     result_sender: sender.clone(),
                 })
@@ -1686,6 +1690,7 @@ fn confirm_slot_entries(
             .spawn_signature_verification(
                 replay_verification_worker_pool,
                 unverified_signatures,
+                bank.use_simd0376_signature_verification(),
                 slot,
             )?;
     }
@@ -5041,7 +5046,7 @@ pub mod tests {
                 .unwrap()
                 .unverified_signatures;
                 progress
-                    .spawn_signature_verification(&worker_pool, unverified_signatures, slot)
+                    .spawn_signature_verification(&worker_pool, unverified_signatures, false, slot)
                     .unwrap();
             }
         }

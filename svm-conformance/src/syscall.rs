@@ -28,6 +28,7 @@ use {
         callback::ConformanceCallback,
         err::{UnpackedResult, unpack_stable_result},
         fd_hash::fd_hash_or_zero,
+        feature_set::feature_set_from_proto,
         instr::context::InstrContext,
         programs::{fill_program_cache_from_accounts, new_program_cache_with_builtins},
         serialization::{SerializedParameters, push_and_serialize_parameters},
@@ -46,7 +47,13 @@ const STACK_SIZE: usize = 64 * STACK_GAP_SIZE as usize;
 const HEAP_MAX: usize = 256 * 1024;
 
 pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
-    let instr_context = InstrContext::from(input.instr_ctx.expect("missing instr context"));
+    let proto_instr_context = input.instr_ctx.expect("missing instr context");
+    let precompile_feature_set = proto_instr_context
+        .features
+        .as_ref()
+        .map(feature_set_from_proto)
+        .unwrap_or_default();
+    let instr_context = InstrContext::from(proto_instr_context);
     let mut vm_context = input.vm_ctx.expect("missing vm context");
     let syscall_invocation = input.syscall_invocation.unwrap_or_default();
     let registers = get_registers(&vm_context);
@@ -93,7 +100,10 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         ProgramCacheForTxBatch::default()
     };
 
-    let callback = ConformanceCallback::default();
+    let callback = ConformanceCallback {
+        feature_set: precompile_feature_set,
+        ..ConformanceCallback::default()
+    };
     let InvokeContextFields {
         sanitized_message,
         mut transaction_context,

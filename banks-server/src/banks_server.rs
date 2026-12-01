@@ -21,6 +21,7 @@ use {
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
     solana_signature::Signature,
     solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction},
+    solana_transaction_error::TransactionError,
     std::{
         sync::{Arc, RwLock},
         thread::Builder,
@@ -301,6 +302,7 @@ impl Banks for BanksServer {
     ) -> Option<transaction::Result<()>> {
         let blockhash = *transaction.message.recent_blockhash();
         let wire_transaction = wincode::serialize(&transaction).unwrap();
+        let message_data = transaction.message.serialize();
 
         let bank = self.bank(commitment);
         let sanitized_transaction = match RuntimeTransaction::try_create(
@@ -313,8 +315,22 @@ impl Banks for BanksServer {
             Err(err) => return Some(Err(err)),
         };
 
-        if let Err(err) = sanitized_transaction.verify() {
-            return Some(Err(err));
+        // Equivalent to `SanitizedTransaction::verify`, but with the
+        // SIMD-0376 rules once they are active in `bank`.
+        let use_simd0376 = bank.use_simd0376_signature_verification();
+        if !sanitized_transaction
+            .signatures()
+            .iter()
+            .zip(sanitized_transaction.message().static_account_keys())
+            .all(|(signature, pubkey)| {
+                if use_simd0376 {
+                    signature.verify_simd0376(pubkey.as_ref(), &message_data)
+                } else {
+                    signature.verify(pubkey.as_ref(), &message_data)
+                }
+            })
+        {
+            return Some(Err(TransactionError::SignatureFailure));
         }
 
         let message_hash = sanitized_transaction.message_hash();
