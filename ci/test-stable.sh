@@ -48,12 +48,6 @@ source scripts/ulimit-n.sh
 JOBS="$(cargo xtask jobs)"
 export JOBS
 
-# get channel info
-channel_info="$(cargo xtask channel-info --json)"
-EDGE_CHANNEL="$(jq -r '.EDGE_CHANNEL' <<<"$channel_info")"
-BETA_CHANNEL="$(jq -r '.BETA_CHANNEL' <<<"$channel_info")"
-STABLE_CHANNEL="$(jq -r '.STABLE_CHANNEL' <<<"$channel_info")"
-
 #shellcheck source=ci/common/shared-functions.sh
 source ci/common/shared-functions.sh
 

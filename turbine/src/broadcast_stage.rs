@@ -1,11 +1,7 @@
 //! A stage to broadcast data from a leader node to validators
 #![allow(clippy::rc_buffer)]
 use {
-    self::{
-        broadcast_duplicates_run::{BroadcastDuplicatesConfig, BroadcastDuplicatesRun},
-        broadcast_metrics::*,
-        standard_broadcast_run::StandardBroadcastRun,
-    },
+    self::{broadcast_metrics::*, standard_broadcast_run::StandardBroadcastRun},
     crate::{
         XdpSender,
         cluster_nodes::{ClusterNodes, ClusterNodesCache},
@@ -20,7 +16,6 @@ use {
         cluster_info::{ClusterInfo, ClusterInfoError},
         contact_info::Protocol,
     },
-    solana_keypair::Keypair,
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_ledger::{
         blockstore::Blockstore,
@@ -49,7 +44,6 @@ use {
     thiserror::Error,
 };
 
-pub mod broadcast_duplicates_run;
 pub mod broadcast_metrics;
 pub(crate) mod broadcast_utils;
 pub(crate) mod standard_broadcast_run;
@@ -149,80 +143,6 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Debug)]
-pub enum BroadcastStageType {
-    Standard,
-    BroadcastDuplicates(BroadcastDuplicatesConfig),
-}
-
-impl BroadcastStageType {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_broadcast_stage(
-        &self,
-        sock: Vec<UdpSocket>,
-        cluster_info: Arc<ClusterInfo>,
-        receiver: Receiver<WorkingBankMessage>,
-        exit_sender: Arc<AtomicBool>,
-        blockstore: Arc<Blockstore>,
-        bank_forks: Arc<RwLock<BankForks>>,
-        leader_schedule_cache: Arc<LeaderScheduleCache>,
-        shred_version: u16,
-        xdp_sender: Option<XdpSender>,
-        votor_event_sender: VotorEventSender,
-    ) -> BroadcastStage {
-        match self {
-            BroadcastStageType::Standard => BroadcastStage::new(
-                sock,
-                cluster_info,
-                receiver,
-                exit_sender,
-                blockstore,
-                bank_forks,
-                StandardBroadcastRun::new(shred_version, votor_event_sender, leader_schedule_cache),
-                xdp_sender,
-            ),
-
-            BroadcastStageType::BroadcastDuplicates(config) => BroadcastStage::new(
-                sock,
-                cluster_info,
-                receiver,
-                exit_sender,
-                blockstore,
-                bank_forks,
-                BroadcastDuplicatesRun::new(shred_version, config.clone(), votor_event_sender),
-                xdp_sender,
-            ),
-        }
-    }
-}
-
-trait BroadcastRun {
-    fn run<'db>(
-        &mut self,
-        keypair: &Keypair,
-        blockstore: &'db Blockstore,
-        pinnable_slice: &mut DBPinnableSlice<'db>,
-        write_batch: &mut WriteBatch,
-        receiver: &Receiver<WorkingBankMessage>,
-        socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-        blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-    ) -> Result<()>;
-    fn transmit(
-        &mut self,
-        receiver: &TransmitReceiver,
-        cluster_info: &ClusterInfo,
-        sock: BroadcastSocket,
-        bank_forks: &RwLock<BankForks>,
-    ) -> Result<()>;
-    fn record<'db>(
-        &mut self,
-        receiver: &RecordReceiver,
-        blockstore: &'db Blockstore,
-        pinnable_slice: &mut DBPinnableSlice<'db>,
-        write_batch: &mut WriteBatch,
-    ) -> Result<()>;
-}
-
 // Implement a destructor for the BroadcastStage thread to signal it exited
 // even on panics
 struct Finalizer {
@@ -253,7 +173,7 @@ impl BroadcastStage {
         receiver: &Receiver<WorkingBankMessage>,
         socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-        mut broadcast_stage_run: impl BroadcastRun,
+        mut broadcast_stage_run: StandardBroadcastRun,
     ) {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
@@ -311,16 +231,20 @@ impl BroadcastStage {
     /// which will then close FetchStage in the Tpu, and then the rest of the Tpu,
     /// completing the cycle.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         socks: Vec<UdpSocket>,
         cluster_info: Arc<ClusterInfo>,
         receiver: Receiver<WorkingBankMessage>,
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
         bank_forks: Arc<RwLock<BankForks>>,
-        mut broadcast_stage_run: impl BroadcastRun + Send + 'static + Clone,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
+        shred_version: u16,
         xdp_sender: Option<XdpSender>,
+        votor_event_sender: VotorEventSender,
     ) -> Self {
+        let mut broadcast_stage_run =
+            StandardBroadcastRun::new(shred_version, votor_event_sender, leader_schedule_cache);
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let bs_run = broadcast_stage_run.clone();
@@ -664,6 +588,7 @@ pub mod test {
         ));
 
         // Start up the broadcast stage
+        let shred_version = 0;
         let broadcast_service = BroadcastStage::new(
             leader_info.sockets.broadcast,
             cluster_info,
@@ -671,8 +596,10 @@ pub mod test {
             exit_sender,
             blockstore.clone(),
             bank_forks,
-            StandardBroadcastRun::new(0, votor_event_sender, leader_schedule_cache),
+            leader_schedule_cache,
+            shred_version,
             None,
+            votor_event_sender,
         );
 
         MockBroadcastStage {

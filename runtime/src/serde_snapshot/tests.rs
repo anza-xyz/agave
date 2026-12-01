@@ -12,9 +12,8 @@ mod serde_snapshot_tests {
             runtime_config::RuntimeConfig,
             serde_snapshot::{
                 self, AccountsDbFields, BANK_SNAPSHOT_CONFIG, ExtraFieldsToSerialize,
-                SerializableAccountsDb, SnapshotAccountsDbFields, SnapshotStreams,
-                deserialize_from, reconstruct_accountsdb_from_fields, remap_append_vec_file,
-                serialize_into,
+                SerializableAccountsDb, SnapshotStreams, deserialize_from,
+                reconstruct_accountsdb_from_fields, remap_append_vec_file, serialize_into,
             },
             snapshot_bank_utils,
             snapshot_utils::create_tmp_accounts_dir_for_tests,
@@ -39,7 +38,6 @@ mod serde_snapshot_tests {
             accounts_file::{AccountsFile, AccountsFileError},
             ancestors::Ancestors,
         },
-        solana_clock::Slot,
         solana_epoch_schedule::EpochSchedule,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
@@ -71,14 +69,8 @@ mod serde_snapshot_tests {
         R: Read,
     {
         // read and deserialise the accounts database directly from the stream
-        let accounts_db_fields: AccountsDbFields =
-            deserialize_from(&mut *stream, BANK_SNAPSHOT_CONFIG)?;
-        let snapshot_accounts_db_fields = SnapshotAccountsDbFields {
-            full_snapshot_accounts_db_fields: accounts_db_fields,
-            incremental_snapshot_accounts_db_fields: None,
-        };
+        let _: AccountsDbFields = deserialize_from(&mut *stream, BANK_SNAPSHOT_CONFIG)?;
         let (accounts_db, _) = reconstruct_accountsdb_from_fields(
-            snapshot_accounts_db_fields,
             accounts_db,
             snapshot_bank_utils::index_generator(None, false),
         )?;
@@ -95,14 +87,14 @@ mod serde_snapshot_tests {
         context_accountsdb_from_stream::<R>(stream, accounts_db)
     }
 
-    fn accounts_db_fields_to_stream<W>(stream: &mut W, slot: Slot) -> wincode::WriteResult<()>
+    fn accounts_db_fields_to_stream<W>(stream: &mut W) -> wincode::WriteResult<()>
     where
         W: Write,
     {
         let bank_hash_stats = BankHashStats::default();
         serialize_into(
             stream,
-            &SerializableAccountsDb::new(slot, bank_hash_stats),
+            &SerializableAccountsDb::new(bank_hash_stats),
             BANK_SNAPSHOT_CONFIG,
         )
     }
@@ -158,11 +150,10 @@ mod serde_snapshot_tests {
 
     fn reconstruct_accounts_db_via_serialization(
         accounts: &AccountsDb,
-        slot: Slot,
         accounts_db_config: AccountsDbConfig,
     ) -> AccountsDb {
         let mut writer = Cursor::new(vec![]);
-        accounts_db_fields_to_stream(&mut writer, slot).unwrap();
+        accounts_db_fields_to_stream(&mut writer).unwrap();
 
         let buf = writer.into_inner();
         let mut reader = BufReader::new(&buf[..]);
@@ -228,7 +219,7 @@ mod serde_snapshot_tests {
             .calculate_accounts_lt_hash_at_startup_from_index(&Ancestors::default());
 
         let mut writer = Cursor::new(vec![]);
-        accounts_db_fields_to_stream(&mut writer, slot).unwrap();
+        accounts_db_fields_to_stream(&mut writer).unwrap();
 
         let copied_accounts = TempDir::new().unwrap();
 
@@ -279,11 +270,7 @@ mod serde_snapshot_tests {
         db.add_root_and_flush_write_cache(new_root);
 
         // Simulate reconstruction from snapshot
-        let db = reconstruct_accounts_db_via_serialization(
-            &db,
-            new_root,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let db = reconstruct_accounts_db_via_serialization(&db, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         // Check root account exists
         db.assert_load_account(new_root, key2, 1);
@@ -368,7 +355,6 @@ mod serde_snapshot_tests {
 
             let daccounts = reconstruct_accounts_db_via_serialization(
                 &accounts,
-                latest_slot,
                 ACCOUNTS_DB_CONFIG_FOR_TESTING,
             );
 
@@ -430,11 +416,8 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("accounts_post_purge");
 
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         accounts.print_accounts_stats("reconstructed");
 
@@ -443,7 +426,7 @@ mod serde_snapshot_tests {
 
     fn with_chained_zero_lamport_accounts<F>(f: F)
     where
-        F: Fn(AccountsDb, Slot) -> AccountsDb,
+        F: Fn(AccountsDb) -> AccountsDb,
     {
         let some_lamport = 223;
         let zero_lamport = 0;
@@ -490,7 +473,7 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("pre_f");
 
-        let accounts = f(accounts, current_slot);
+        let accounts = f(accounts);
 
         accounts.print_accounts_stats("post_f");
 
@@ -511,37 +494,28 @@ mod serde_snapshot_tests {
     #[test]
     fn test_accounts_purge_chained_purge_before_snapshot_restore() {
         agave_logger::setup();
-        with_chained_zero_lamport_accounts(|accounts, current_slot| {
+        with_chained_zero_lamport_accounts(|accounts| {
             // If there is no latest full snapshot, zero lamport accounts can be cleaned and
             // removed immediately. Set latest full snapshot slot to zero to avoid cleaning
             // zero lamport accounts
             accounts.set_latest_full_snapshot_slot(0);
             accounts.clean_accounts_for_tests();
-            reconstruct_accounts_db_via_serialization(
-                &accounts,
-                current_slot,
-                ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            )
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
 
     #[test]
     fn test_accounts_purge_chained_purge_after_snapshot_restore() {
         agave_logger::setup();
-        with_chained_zero_lamport_accounts(|accounts, current_slot| {
+        with_chained_zero_lamport_accounts(|accounts| {
             let accounts = reconstruct_accounts_db_via_serialization(
                 &accounts,
-                current_slot,
                 ACCOUNTS_DB_CONFIG_FOR_TESTING,
             );
             accounts.print_accounts_stats("after_reconstruct");
             accounts.set_latest_full_snapshot_slot(0);
             accounts.clean_accounts_for_tests();
-            reconstruct_accounts_db_via_serialization(
-                &accounts,
-                current_slot,
-                ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            )
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
 
@@ -601,11 +575,8 @@ mod serde_snapshot_tests {
         accounts.add_root_and_flush_write_cache(current_slot);
 
         accounts.print_count_and_status("before reconstruct");
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
         accounts.set_latest_full_snapshot_slot(0);
         accounts.print_count_and_status("before purge zero");
         accounts.clean_accounts_for_tests();
@@ -694,11 +665,8 @@ mod serde_snapshot_tests {
         accounts.clean_accounts_for_tests();
 
         // Reconstruct the database from the snapshot to simulate a restore
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         // At this point pubkey 1 has been restored as a zero lamport account
         accounts.assert_load_account(current_slot, pubkey1, zero_lamport);
@@ -770,11 +738,8 @@ mod serde_snapshot_tests {
 
         let accounts_lt_hash_pre =
             accounts.calculate_accounts_lt_hash_at_startup_from_index(&no_ancestors);
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
         let accounts_lt_hash_post =
             accounts.calculate_accounts_lt_hash_at_startup_from_index(&no_ancestors);
         assert_eq!(accounts_lt_hash_pre, accounts_lt_hash_post);
