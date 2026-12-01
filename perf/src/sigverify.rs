@@ -26,7 +26,7 @@ fn verify_packet(packet: &mut BytesPacket) -> bool {
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
         return false;
     };
-    !view.signatures().is_empty() && verify_transaction_view_signatures(&view)
+    verify_transaction_view_signatures(&view)
 }
 
 /// Returns true if every signature on the sanitized transaction verifies
