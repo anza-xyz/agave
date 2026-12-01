@@ -122,19 +122,21 @@ impl FetchStage {
         }
 
         let leader_state = shared_leader_state.load();
-        let would_be_leader = leader_state.working_bank().is_some()
-            || leader_state.next_leader_slot_range().is_some_and(
-                |(first_leader_slot, last_leader_slot)| {
-                    alpenglow_slot_clock
-                        .load()
-                        .map(|slot_info| slot_info.slot)
-                        .is_some_and(|current_slot| {
-                            current_slot <= last_leader_slot
-                                && current_slot.saturating_add(HOLD_TRANSACTIONS_SLOT_OFFSET)
-                                    >= first_leader_slot
-                        })
-                },
-            );
+        let near_leader_window = || {
+            let Some((first_leader_slot, last_leader_slot)) = leader_state.next_leader_slot_range()
+            else {
+                return false;
+            };
+            let Some(slot_info) = alpenglow_slot_clock.load() else {
+                return false;
+            };
+            let current_slot = slot_info.slot;
+            let leader_window_not_over = current_slot <= last_leader_slot;
+            let leader_window_within_hold_offset =
+                current_slot.saturating_add(HOLD_TRANSACTIONS_SLOT_OFFSET) >= first_leader_slot;
+            leader_window_not_over && leader_window_within_hold_offset
+        };
+        let would_be_leader = leader_state.working_bank().is_some() || near_leader_window();
         if would_be_leader {
             for packet_batch in packet_batches {
                 let packets_in_batch = packet_batch.len();
