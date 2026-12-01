@@ -614,11 +614,6 @@ fn count_fec_set_shreds(
     (num_data, num_coding)
 }
 
-/// Data shred index of the first shred of the erasure set of data shred `index`.
-fn fec_set_index_of(index: u64) -> u64 {
-    index - index % DATA_SHREDS_PER_FEC_BLOCK as u64
-}
-
 impl SlotMetaWorkingSetEntry {
     /// Construct a new SlotMetaWorkingSetEntry with the specified `new_slot_meta`
     /// and `old_slot_meta`.  `did_insert_occur` is set to false.
@@ -1910,39 +1905,6 @@ impl Blockstore {
         erasure_sets
     }
 
-    /// Returns the erasure sets of unrooted slots which may hold shreds above
-    /// `SlotMeta::consumed` that were never checked, e.g. because the node
-    /// restarted after the shreds were inserted but before
-    /// [`Self::check_fec_sets`] ran on them.
-    pub fn fec_sets_pending_checks(&self) -> Result<Vec<ErasureSetId>> {
-        let mut erasure_sets = Vec::new();
-        for (slot, slot_meta) in self.slot_meta_iterator(self.max_root().saturating_add(1))? {
-            if slot_meta.is_full() {
-                continue;
-            }
-            let data_fec_sets = (fec_set_index_of(slot_meta.consumed)..slot_meta.received)
-                .step_by(DATA_SHREDS_PER_FEC_BLOCK)
-                .filter_map(|fec_set_index| u32::try_from(fec_set_index).ok());
-            // Erasure sets with coding shreds only are not covered by `received`.
-            let coding_fec_sets = self
-                .erasure_meta_cf
-                .iter(IteratorMode::From((slot, 0), IteratorDirection::Forward))?
-                .take_while(|((erasure_meta_slot, _), _)| *erasure_meta_slot == slot)
-                .filter(|((_, fec_set_index), _)| {
-                    *fec_set_index >= fec_set_index_of(slot_meta.consumed)
-                })
-                .filter_map(|((_, fec_set_index), _)| u32::try_from(fec_set_index).ok());
-            erasure_sets.extend(
-                data_fec_sets
-                    .chain(coding_fec_sets)
-                    .map(|fec_set_index| ErasureSetId::new(slot, fec_set_index)),
-            );
-        }
-        erasure_sets.sort_unstable();
-        erasure_sets.dedup();
-        Ok(erasure_sets)
-    }
-
     /// Rebuilds the given erasure sets from the shreds in blockstore and their
     /// held first data shreds, checks them against the SIMD-0504 per-FEC-set
     /// rules, retransmits the recovered shreds, and writes the held and
@@ -2922,8 +2884,8 @@ impl Blockstore {
     }
 
     /// Recovers and checks the given erasure sets, e.g. the ones returned by
-    /// [`Self::insert_shreds_at_location_handle_duplicate`] or
-    /// [`Self::fec_sets_pending_checks`], see [`Self::check_fec_sets`], and
+    /// [`Self::insert_shreds_at_location_handle_duplicate`], see
+    /// [`Self::check_fec_sets`], and
     /// handles the duplicate shreds found while inserting the recovered
     /// shreds.
     pub fn check_fec_sets_handle_duplicate<'db, F>(

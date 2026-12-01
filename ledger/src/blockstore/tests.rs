@@ -5122,6 +5122,8 @@ fn test_skip_alt_recovery() {
 struct RecoveryTestBlockstore {
     blockstore: Blockstore,
     shred_recovery_context: ShredRecoveryContext,
+    /// Erasure sets returned by `insert_without_checks`, not checked yet.
+    unchecked_fec_sets: Vec<ErasureSetId>,
 }
 
 impl RecoveryTestBlockstore {
@@ -5137,6 +5139,7 @@ impl RecoveryTestBlockstore {
                 root_bank,
                 shred_version,
             ),
+            unchecked_fec_sets: Vec::new(),
         }
     }
 
@@ -5165,8 +5168,9 @@ impl RecoveryTestBlockstore {
         metrics
     }
 
-    /// Inserts `shreds` into the Original columns like `insert`, but does not
-    /// check the erasure sets, as if the node stopped before the checks ran.
+    /// Inserts `shreds` into the Original columns like `insert`, but defers
+    /// the checks of the erasure sets to `check_pending_fec_sets`, as if they
+    /// were queued for the check thread.
     fn insert_without_checks(&mut self, shreds: Vec<Shred>) {
         let is_repaired = false;
         let is_trusted = false;
@@ -5181,7 +5185,8 @@ impl RecoveryTestBlockstore {
             )
         });
         let lock = self.blockstore.insert_shreds_lock.lock().unwrap();
-        self.blockstore
+        let results = self
+            .blockstore
             .do_insert_shreds_locked(
                 &lock,
                 shreds,
@@ -5193,13 +5198,14 @@ impl RecoveryTestBlockstore {
                 &mut BlockstoreInsertionMetrics::default(),
             )
             .unwrap();
+        self.unchecked_fec_sets.extend(results.fec_sets_to_check);
     }
 
-    /// Checks the erasure sets returned by `fec_sets_pending_checks`, as on
-    /// startup, and returns the metrics of the checks.
+    /// Checks the erasure sets deferred by `insert_without_checks`, and
+    /// returns the metrics of the checks.
     fn check_pending_fec_sets(&mut self) -> BlockstoreInsertionMetrics {
         let mut metrics = BlockstoreInsertionMetrics::default();
-        let fec_sets = self.blockstore.fec_sets_pending_checks().unwrap();
+        let fec_sets = std::mem::take(&mut self.unchecked_fec_sets);
         self.blockstore
             .check_fec_sets(
                 fec_sets,
@@ -5717,13 +5723,14 @@ fn test_consumed_waits_for_fec_set_checks(slot: Slot, gate_active: bool) {
     }
 }
 
-/// Shreds inserted but not checked before a restart are checked on startup: the erasure
-/// sets above `consumed`, including the ones with coding shreds only, are recovered and
-/// checked, and `consumed` advances over them. The held first data shreds are lost on
-/// restart and recovered from the coding shreds.
+/// Erasure sets inserted but not checked before a restart are checked once repair fetches
+/// their missing shreds: the held first data shreds are lost on restart, which leaves a hole
+/// at the start of each unchecked set for repair to fill, and the erasure set with coding
+/// shreds only is checked once any of its data shreds arrives.
 #[test]
-fn test_fec_sets_pending_checks_after_restart() {
+fn test_unchecked_fec_sets_checked_on_repair_after_restart() {
     let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let original = BlockLocation::Original;
     let slot = 1;
     let (data_shreds, coding_shreds) = setup_erasure_shreds(slot, 0, 500);
     let last_fec_set_index = data_shreds.last().unwrap().fec_set_index();
@@ -5748,22 +5755,37 @@ fn test_fec_sets_pending_checks_after_restart() {
     }
 
     let mut blockstore = RecoveryTestBlockstore::new(ledger_path.path());
-    let pending_fec_sets: Vec<_> = (0..=last_fec_set_index)
+    let first_data_shred_indices: Vec<_> = (0..last_fec_set_index)
         .step_by(DATA_SHREDS_PER_FEC_BLOCK)
-        .map(|fec_set_index| ErasureSetId::new(slot, fec_set_index))
+        .map(u64::from)
         .collect();
+    let slot_meta = blockstore.meta(slot).unwrap().unwrap();
     assert_eq!(
-        blockstore.fec_sets_pending_checks().unwrap(),
-        pending_fec_sets
+        blockstore.find_missing_data_indexes(
+            slot,
+            slot_meta.consumed,
+            slot_meta.received,
+            usize::MAX
+        ),
+        first_data_shred_indices,
+        "repair should request the lost held first data shreds"
     );
-    let metrics = blockstore.check_pending_fec_sets();
-    assert_eq!(metrics.num_fec_set_checks_passed, pending_fec_sets.len());
+    let repaired_shreds: Vec<_> = data_shreds
+        .iter()
+        .filter(|shred| {
+            first_data_shred_indices.contains(&u64::from(shred.index()))
+                || shred.index() == last_fec_set_index
+        })
+        .cloned()
+        .collect();
+    let metrics = blockstore.insert(repaired_shreds, original);
+    let num_fec_sets = first_data_shred_indices.len() + 1;
+    assert_eq!(metrics.num_fec_set_checks_passed, num_fec_sets);
     assert_eq!(metrics.num_fec_set_checks_failed, 0);
     assert_eq!(
         metrics.num_recovered_data_shreds,
-        pending_fec_sets.len() - 1 + DATA_SHREDS_PER_FEC_BLOCK,
-        "the lost held first data shreds, and the data shreds of the erasure set with coding \
-         shreds only, should be recovered"
+        DATA_SHREDS_PER_FEC_BLOCK - 1,
+        "the data shreds of the erasure set with coding shreds only should be recovered"
     );
     assert!(blockstore.meta(slot).unwrap().unwrap().is_full());
     for shred in &data_shreds {
@@ -5775,10 +5797,6 @@ fn test_fec_sets_pending_checks_after_restart() {
             Some(shred.payload().as_ref()),
         );
     }
-    assert!(
-        blockstore.fec_sets_pending_checks().unwrap().is_empty(),
-        "a full slot should have no erasure sets pending checks"
-    );
 }
 
 /// Returns the shreds of the first erasure set of a new block, split into data and coding.
