@@ -52,7 +52,6 @@ impl From<SendPktsError> for TransportError {
 /// problem with one destination or transient backpressure. Those are expected in
 /// normal operation and only cost us this one packet. On non-unix platforms we can not
 /// tell the two apart, so we swallow everything.
-#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
 fn check_fatal(err: io::Error) -> Result<(), SendPktsError> {
     #[cfg(unix)]
     match err.raw_os_error() {
@@ -163,28 +162,19 @@ fn sendmmsg_retry(
     sock: &UdpSocket,
     hdrs: &mut [mmsghdr],
 ) -> Result</*num_sent:*/ usize, SendPktsError> {
-    let mut total_sent = 0;
-    let mut erropt = None;
+    let mut num_sent = 0;
 
     for hdr in hdrs.iter_mut() {
         match single_sendmsg_retry(sock.as_fd(), &hdr.msg_hdr) {
             Ok((n, _retries)) => {
                 hdr.msg_len = n as isize;
-                total_sent += 1;
+                num_sent += 1;
             }
-            Err(err) => {
-                if erropt.is_none() {
-                    erropt = Some(err)
-                }
-            }
+            Err(err) => check_fatal(err)?,
         }
     }
 
-    if let Some(err) = erropt {
-        return Err(SendPktsError::IoError(err));
-    }
-
-    Ok(total_sent)
+    Ok(num_sent)
 }
 
 #[cfg(target_os = "linux")]
