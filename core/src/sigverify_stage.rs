@@ -137,7 +137,7 @@ impl SigVerifyStage {
         transaction_sender: BankingPacketSender,
         forward_stage_sender: Sender<BankingPacketBatch>,
         num_workers: NonZeroUsize,
-        forward_transactions: bool,
+        should_forward: bool,
         sharable_banks: SharableBanks,
         scheduler_priority_floor: Option<Arc<SchedulerPriorityFloor>>,
     ) -> Self {
@@ -149,7 +149,7 @@ impl SigVerifyStage {
             num_workers,
             packet_receiver,
             forward_stage_sender,
-            forward_transactions,
+            should_forward,
             sharable_banks,
             SigVerifyWorkerState::new(
                 transaction_sender,

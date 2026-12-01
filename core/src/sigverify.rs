@@ -97,7 +97,7 @@ impl SigVerifyWorkerPool {
         num_workers: NonZeroUsize,
         packet_receiver: Receiver<PacketBatch>,
         forward_stage_sender: Sender<BankingPacketBatch>,
-        forward_transactions: bool,
+        should_forward: bool,
         sharable_banks: SharableBanks,
         worker_state: SigVerifyWorkerState,
     ) -> Self {
@@ -113,24 +113,24 @@ impl SigVerifyWorkerPool {
 
                 std::thread::Builder::new()
                     .name(format!("solSigVerify{idx:02}"))
-                    .spawn(move || Self::worker(channels, forward_transactions))
+                    .spawn(move || Self::worker(channels, should_forward))
                     .expect("failed to spawn sigverify worker thread")
             })
             .collect();
         Self { worker_hdls }
     }
 
-    fn worker(channels: WorkerPoolChannels, forward_transactions: bool) {
-        while Self::worker_iteration(&channels, forward_transactions) {}
+    fn worker(channels: WorkerPoolChannels, should_forward: bool) {
+        while Self::worker_iteration(&channels, should_forward) {}
     }
 
     /// Returns false if some channel connection is disconnected.
-    fn worker_iteration(channels: &WorkerPoolChannels, forward_transactions: bool) -> bool {
+    fn worker_iteration(channels: &WorkerPoolChannels, should_forward: bool) -> bool {
         match channels.packet_receiver.recv() {
             Ok(batch) => Self::run_transaction_task(
                 batch,
                 &channels.forward_stage_sender,
-                forward_transactions,
+                should_forward,
                 &channels.sharable_banks,
                 &channels.worker_state,
             ),
