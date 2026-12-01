@@ -332,6 +332,26 @@ fn validate_data_entry(
     Ok(())
 }
 
+/// Checks a read of `expected_data_len` bytes of data followed by the fixed portion of the data
+/// entry, into `data_entry_fixed`
+pub fn validate_data_entry_bytes(
+    data_entry_fixed: &[u8],
+    expected_address: &Pubkey,
+    expected_data_len: DataLen,
+    num_bytes_read: usize,
+) -> Result<(), ReadDataEntryError> {
+    let expected_num_bytes_read = expected_data_len.0 as usize + DATA_ENTRY_FIXED_SIZE;
+    if num_bytes_read != expected_num_bytes_read {
+        return Err(ReadDataEntryError::ShortRead {
+            expected: expected_num_bytes_read,
+            actual: num_bytes_read,
+        });
+    }
+    let mut data_entry = DataEntrySerde::default();
+    as_bytes_mut(&mut data_entry).copy_from_slice(data_entry_fixed);
+    validate_data_entry(&data_entry, expected_address, expected_data_len)
+}
+
 /// Parses a complete data entry from a buffered-reader slice and returns the account data without
 /// copying it.
 pub fn parse_data_entry<'a>(
@@ -417,7 +437,7 @@ pub struct DataHeader {
 /// Used for writing to/reading from disk.
 /// The account data directly precedes.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DataEntrySerde {
     data_len: u32,
     address: Pubkey,
