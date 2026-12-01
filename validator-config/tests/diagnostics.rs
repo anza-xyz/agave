@@ -2,7 +2,7 @@ use {
     agave_validator_config::{
         ConfigDocument, Diagnostic, DiagnosticKind, FieldPathSegment, load, parse,
     },
-    std::{fs, io},
+    std::{collections::BTreeSet, fs, io},
 };
 
 fn assert_field_path(diagnostic: &Diagnostic, keys: &[&str]) {
@@ -134,7 +134,7 @@ fn test_inherited_fields_have_no_span_in_user_toml() {
 }
 
 #[test]
-fn test_inactive_queue_warning_points_to_worker_count() {
+fn test_warning_and_resolution_diagnostics() {
     let text = r#"
 schema_version = 1
 gossip.xdp.tx.queues = [0]
@@ -145,11 +145,15 @@ votor.xdp.tx.queues = [0]
 interfaces.primary.xdp.workers.auto.count = 2
 "#;
     let worker_count_path = ["interfaces", "primary", "xdp", "workers", "auto", "count"];
-    let (_, warnings) = parse(text).unwrap();
+    let (config, warnings) = parse(text).unwrap();
     let [warning] = warnings.as_slice() else {
         panic!("expected one warning, got {warnings:?}");
     };
     assert_eq!(warning.kind(), DiagnosticKind::InactiveXdpQueue);
     assert_field_path(warning, &worker_count_path);
     assert_eq!(&text[warning.source_span().unwrap()], "2");
+
+    let diagnostic = config.resolve_xdp(&BTreeSet::from([0])).unwrap_err();
+    assert_eq!(diagnostic.kind(), DiagnosticKind::CpuResolution);
+    assert_field_path(&diagnostic, &worker_count_path);
 }

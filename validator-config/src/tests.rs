@@ -4,10 +4,11 @@ use {
         test_utils::{parse_test_config, parse_worker_config},
         xdp::{MAX_XDP_WORKERS, XdpWorkerPool},
     },
+    std::collections::BTreeSet,
 };
 
 #[test]
-fn test_embedded_default_selects_one_shared_queue() {
+fn test_embedded_default_resolves_to_one_shared_worker() {
     let (config, warnings) = load(None).expect("embedded default config should validate");
     let interface = &config.interfaces()["primary"];
     assert_eq!(
@@ -20,18 +21,27 @@ fn test_embedded_default_selects_one_shared_queue() {
         XdpWorkerPool::Auto { count: 1 },
         "embedded default should request one automatically assigned worker"
     );
+    let allowed = BTreeSet::from([1, 3, 5]);
     assert!(
         warnings.is_empty(),
         "embedded default should validate without warnings: {warnings:?}"
     );
-    let queues = config
-        .xdp_queue_ids()
+    let runtime = config
+        .resolve_xdp(&allowed)
+        .expect("default worker should resolve using the highest allowed CPU")
         .expect("embedded default should enable XDP");
-    assert!(
-        !interface.xdp.zero_copy,
-        "zero-copy should be off by default"
+    assert_eq!(
+        runtime.interface_label(),
+        "primary",
+        "embedded default should transmit on the primary interface"
     );
-    for &component in queues.get_values() {
+    assert_eq!(
+        runtime.workers(),
+        [XdpWorkerBinding { queue: 0, cpu: 5 }],
+        "default worker should use queue 0 and the highest allowed CPU"
+    );
+    assert!(!runtime.zero_copy(), "zero-copy should be off by default");
+    for &component in runtime.sender_positions().get_values() {
         assert_eq!(
             component,
             &[0],
@@ -225,20 +235,20 @@ tx.queues = [3, 0]
         );
         let (config, _) =
             parse(&contents).expect("explicit bindings should accept either selector");
-        let interface = &config.interfaces()["primary"];
-        assert_eq!(interface.device, expected_device);
-        assert!(
-            interface.xdp.zero_copy,
-            "the zero-copy request should persist"
-        );
+        let runtime = config
+            .resolve_xdp(&BTreeSet::from([8, 9, 10]))
+            .expect("sparse queue bindings should resolve")
+            .expect("XDP should be enabled");
+        assert_eq!(runtime.device(), &expected_device);
+        assert!(runtime.zero_copy(), "the zero-copy request should persist");
         assert_eq!(
-            interface.xdp.workers,
-            XdpWorkerPool::Bindings(vec![
+            runtime.workers(),
+            [
                 XdpWorkerBinding { queue: 0, cpu: 8 },
                 XdpWorkerBinding { queue: 3, cpu: 9 },
-            ])
+            ]
         );
-        assert_eq!(config.xdp_queue_ids().unwrap().tpu, &[3, 0]);
+        assert_eq!(runtime.sender_positions().tpu, &[1, 0]);
     }
 }
 
@@ -282,7 +292,7 @@ fn test_xdp_references_are_only_checked_when_enabled() {
         let disabled = format!("schema_version = 1\nxdp.enabled = false\n{references}\n");
         let (config, warnings) = parse(&disabled)
             .expect("disabled XDP should accept undeclared interface and queue references");
-        assert!(config.xdp_queue_ids().is_none());
+        assert!(config.resolve_xdp(&BTreeSet::new()).unwrap().is_none());
         assert!(warnings.is_empty(), "{disabled}: {warnings:?}");
 
         let enabled = format!("schema_version = 1\nxdp.enabled = true\n{references}\n");
@@ -310,6 +320,7 @@ xdp.workers.cpus = [8]
     ))
     .expect("disabled XDP should accept more than one interface");
     assert!(config.xdp_queue_ids().is_none());
+    assert!(config.resolve_xdp(&BTreeSet::new()).unwrap().is_none());
     assert!(warnings.is_empty(), "{warnings:?}");
     let error = parse(&format!("schema_version = 1\n{TWO_INTERFACES}"))
         .expect_err("enabled XDP must reject more than one interface");
@@ -388,10 +399,16 @@ tx.interface = "fast"
 tx.interface = "fast"
 "#
     ));
-    let queues = updated_references
-        .xdp_queue_ids()
-        .expect("updated component references should select queues on the renamed interface");
-    for &component in queues.get_values() {
+    let runtime = updated_references
+        .resolve_xdp(&BTreeSet::from([8, 9]))
+        .expect("updated component references should resolve on the renamed interface")
+        .unwrap();
+    assert_eq!(
+        runtime.interface_label(),
+        "fast",
+        "runtime should retain the renamed interface label"
+    );
+    for &component in runtime.sender_positions().get_values() {
         assert_eq!(
             component,
             &[0],

@@ -1,6 +1,8 @@
 #![cfg(feature = "agave-unstable-api")]
 
 //! Validator configuration schema, TOML parsing, and policy validation.
+//! XDP policy resolution uses supplied CPU information; device lookup and
+//! transmitter setup belong to the validator.
 
 mod diagnostic;
 mod file;
@@ -11,7 +13,9 @@ pub use {
     diagnostic::{Diagnostic, DiagnosticKind, FieldPathSegment},
     file::{ConfigDocument, DEFAULT_CONFIG, load, parse},
     interface::{NetworkDeviceSelector, NetworkInterface, RouteSelector},
-    xdp::{EndpointTx, QueueSelection, XdpEndpoints, XdpWorkerBinding, XdpWorkerPool},
+    xdp::{
+        EndpointTx, QueueSelection, XdpEndpoints, XdpRuntimeConfig, XdpWorkerBinding, XdpWorkerPool,
+    },
 };
 use {
     serde::Deserialize,

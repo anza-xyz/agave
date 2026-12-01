@@ -1,5 +1,8 @@
 //! XDP worker pools, queue selections, and their validation.
 
+mod runtime;
+
+pub use runtime::XdpRuntimeConfig;
 use {
     crate::{
         Diagnostic, DiagnosticKind, EffectiveConfig, ValidatedConfig,
@@ -189,8 +192,8 @@ fn collect_worker_queue_ids(workers: &XdpWorkerPool) -> Vec<u32> {
 }
 
 /// One value per validator network endpoint that uses XDP. Generic over what each
-/// endpoint holds, such as its transmit settings ([`EndpointTx`]) or its selected
-/// queue IDs ([`ValidatedConfig::xdp_queue_ids`]).
+/// endpoint holds: its transmit settings ([`EndpointTx`]), its selected queue
+/// ids ([`ValidatedConfig::xdp_queue_ids`]), or its sender positions ([`XdpRuntimeConfig`]).
 #[derive(Clone, Debug)]
 pub struct XdpEndpoints<T> {
     pub gossip: T,

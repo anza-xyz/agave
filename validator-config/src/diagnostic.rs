@@ -1,4 +1,4 @@
-//! Structured diagnostics for validator configuration.
+//! Structured diagnostics for validator configuration and policy resolution.
 
 use {
     crate::interface::format_field_key,
@@ -21,6 +21,8 @@ pub enum DiagnosticKind {
     InvalidValue,
     /// A field refers to an undeclared interface or queue.
     InvalidReference,
+    /// A host CPU constraint prevented XDP policy resolution.
+    CpuResolution,
     /// A declared worker queue is unused.
     InactiveXdpQueue,
     /// A document could not be serialized to TOML.
