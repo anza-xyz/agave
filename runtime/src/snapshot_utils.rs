@@ -4,11 +4,10 @@ use {
     crate::{
         bank::BankFieldsToDeserialize,
         serde_snapshot::{
-            self, AccountsDbFields, ExtraFieldsToSerialize, LegacyObsoleteAccountsMap,
-            LegacyStoragesList, OBSOLETE_ACCOUNTS_CONFIG, STARTUP_HINTS_CONFIG,
-            STORAGES_LIST_CONFIG, SerdeObsoleteAccountsMap, SnapshotAccountsDbFields,
-            SnapshotBankFields, SnapshotStreams, StartupHints, StorageListItem, StoragesList,
-            deserialize_from, serialize_into,
+            self, ExtraFieldsToSerialize, LegacyObsoleteAccountsMap, LegacyStoragesList,
+            OBSOLETE_ACCOUNTS_CONFIG, STARTUP_HINTS_CONFIG, STORAGES_LIST_CONFIG,
+            SerdeObsoleteAccountsMap, SnapshotBankFields, SnapshotStreams, StartupHints,
+            StorageListItem, StoragesList, deserialize_from, serialize_into,
         },
         snapshot_package::BankSnapshotPackage,
         snapshot_utils::snapshot_storage_rebuilder::{
@@ -218,7 +217,6 @@ pub struct UnarchivedSnapshot {
     unpack_dir: TempDir,
     pub storage: AccountStorageMap,
     pub bank_fields: BankFieldsToDeserialize,
-    pub(crate) accounts_db_fields: AccountsDbFields,
     pub unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion,
     pub measure_untar: Measure,
 }
@@ -229,7 +227,6 @@ pub struct UnarchivedSnapshots {
     pub full_storage: AccountStorageMap,
     pub incremental_storage: Option<AccountStorageMap>,
     pub bank_fields: SnapshotBankFields,
-    pub accounts_db_fields: SnapshotAccountsDbFields,
     pub full_unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion,
     pub incremental_unpacked_snapshots_dir_and_version: Option<UnpackedSnapshotsDirAndVersion>,
     pub full_measure_untar: Measure,
@@ -1062,7 +1059,6 @@ pub fn verify_and_unarchive_snapshots(
         unpack_dir: full_unpack_dir,
         storage: full_storage,
         bank_fields: full_bank_fields,
-        accounts_db_fields: full_accounts_db_fields,
         unpacked_snapshots_dir_and_version: full_unpacked_snapshots_dir_and_version,
         measure_untar: full_measure_untar,
     } = unarchive_snapshot(
@@ -1080,7 +1076,6 @@ pub fn verify_and_unarchive_snapshots(
         incremental_unpack_dir,
         incremental_storage,
         incremental_bank_fields,
-        incremental_accounts_db_fields,
         incremental_unpacked_snapshots_dir_and_version,
         incremental_measure_untar,
     ) = if let Some(incremental_snapshot_archive_info) = incremental_snapshot_archive_info {
@@ -1088,7 +1083,6 @@ pub fn verify_and_unarchive_snapshots(
             unpack_dir,
             storage,
             bank_fields,
-            accounts_db_fields,
             unpacked_snapshots_dir_and_version,
             measure_untar,
         } = unarchive_snapshot(
@@ -1105,17 +1099,14 @@ pub fn verify_and_unarchive_snapshots(
             Some(unpack_dir),
             Some(storage),
             Some(bank_fields),
-            Some(accounts_db_fields),
             Some(unpacked_snapshots_dir_and_version),
             Some(measure_untar),
         )
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None)
     };
 
     let bank_fields = SnapshotBankFields::new(full_bank_fields, incremental_bank_fields);
-    let accounts_db_fields =
-        SnapshotAccountsDbFields::new(full_accounts_db_fields, incremental_accounts_db_fields);
     let next_append_vec_id = Arc::try_unwrap(next_append_vec_id).unwrap();
 
     Ok((
@@ -1123,7 +1114,6 @@ pub fn verify_and_unarchive_snapshots(
             full_storage,
             incremental_storage,
             bank_fields,
-            accounts_db_fields,
             full_unpacked_snapshots_dir_and_version,
             incremental_unpacked_snapshots_dir_and_version,
             full_measure_untar,
@@ -1214,7 +1204,6 @@ fn get_version_and_snapshot_files(
 struct SnapshotFieldsBundle {
     snapshot_version: SnapshotVersion,
     bank_fields: BankFieldsToDeserialize,
-    accounts_db_fields: AccountsDbFields,
     append_vec_files: Vec<FileInfo>,
 }
 
@@ -1223,13 +1212,12 @@ struct SnapshotFieldsBundle {
 fn snapshot_fields_from_files(file_receiver: &Receiver<FileInfo>) -> Result<SnapshotFieldsBundle> {
     let (snapshot_version, snapshot_bank, append_vec_files) =
         get_version_and_snapshot_files(file_receiver)?;
-    let (snapshot_version, bank_fields, accounts_db_fields) =
+    let (snapshot_version, bank_fields) =
         snapshot_fields_from_version_and_bank_files(snapshot_version, snapshot_bank)?;
 
     Ok(SnapshotFieldsBundle {
         snapshot_version,
         bank_fields,
-        accounts_db_fields,
         append_vec_files,
     })
 }
@@ -1237,7 +1225,7 @@ fn snapshot_fields_from_files(file_receiver: &Receiver<FileInfo>) -> Result<Snap
 fn snapshot_fields_from_version_and_bank_files(
     snapshot_version: FileInfo,
     snapshot_bank: FileInfo,
-) -> Result<(SnapshotVersion, BankFieldsToDeserialize, AccountsDbFields)> {
+) -> Result<(SnapshotVersion, BankFieldsToDeserialize)> {
     let snapshot_version_str = snapshot_version_from_file(snapshot_version)?;
     let snapshot_version = snapshot_version_str.parse().map_err(|err| {
         IoError::other(format!(
@@ -1246,10 +1234,10 @@ fn snapshot_fields_from_version_and_bank_files(
     })?;
 
     let mut snapshot_stream = BufReader::new(snapshot_bank.file);
-    let (bank_fields, accounts_db_fields) = match snapshot_version {
+    let bank_fields = match snapshot_version {
         SnapshotVersion::V1_2_0 => serde_snapshot::fields_from_stream(&mut snapshot_stream)?,
     };
-    Ok((snapshot_version, bank_fields, accounts_db_fields))
+    Ok((snapshot_version, bank_fields))
 }
 
 /// BankSnapshotInfo::new_from_dir() requires a few meta files to accept a snapshot dir
@@ -1322,7 +1310,6 @@ fn unarchive_snapshot(
             |SnapshotFieldsBundle {
                  snapshot_version,
                  bank_fields,
-                 accounts_db_fields,
                  append_vec_files,
                  ..
              }| {
@@ -1340,7 +1327,6 @@ fn unarchive_snapshot(
                     unpack_dir,
                     storage,
                     bank_fields,
-                    accounts_db_fields,
                     unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion {
                         unpacked_snapshots_dir,
                         snapshot_version,
@@ -1427,11 +1413,7 @@ fn collect_storages_and_prune_stale(
 }
 
 /// The storages for index generation to open and the fields of a bank snapshot
-type SnapshotDirContents = (
-    Vec<StorageToOpen>,
-    BankFieldsToDeserialize,
-    AccountsDbFields,
-);
+type SnapshotDirContents = (Vec<StorageToOpen>, BankFieldsToDeserialize);
 
 /// Spawns a thread in `scope` that reads the snapshot dir and lists its storages.
 ///
@@ -1507,14 +1489,11 @@ fn read_snapshot_dir(
         })
         .collect();
 
-    let (_snapshot_version, bank_fields, accounts_db_fields) =
-        snapshot_fields_from_version_and_bank_files(
-            FileInfo::new_from_path(
-                bank_snapshot_dir.join(snapshot_paths::SNAPSHOT_VERSION_FILENAME),
-            )?,
-            FileInfo::new_from_path(snapshot_info.snapshot_path())?,
-        )?;
-    Ok((storages, bank_fields, accounts_db_fields))
+    let (_snapshot_version, bank_fields) = snapshot_fields_from_version_and_bank_files(
+        FileInfo::new_from_path(bank_snapshot_dir.join(snapshot_paths::SNAPSHOT_VERSION_FILENAME))?,
+        FileInfo::new_from_path(snapshot_info.snapshot_path())?,
+    )?;
+    Ok((storages, bank_fields))
 }
 
 /// Reads the `snapshot_version` from a file. Before opening the file, its size

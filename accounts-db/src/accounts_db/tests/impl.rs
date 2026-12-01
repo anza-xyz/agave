@@ -5382,7 +5382,7 @@ fn test_load_account_and_shrink_race() {
             (
                 slot_list_item.slot(),
                 slot_list_item.info().storage_location(),
-                db.get_account_accessor(slot_list_item),
+                db.storage.get_account_accessor(slot_list_item),
             )
         })
         .unwrap();

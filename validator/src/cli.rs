@@ -129,6 +129,46 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
     }
 
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_exclude_key")
+            .long("account-index-exclude-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .multiple(true)
+            .value_name("KEY")
+            .help("When account indexes are enabled, exclude this key from the index."),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_include_key")
+            .long("account-index-include-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .conflicts_with("account_index_exclude_key")
+            .multiple(true)
+            .value_name("KEY")
+            .help(
+                "When account indexes are enabled, only include specific keys in the index. This \
+                 overrides --account-index-exclude-key.",
+            ),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_indexes")
+            .long("account-index")
+            .takes_value(true)
+            .multiple(true)
+            .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
+            .value_name("INDEX")
+            .help("Enable an accounts index, indexed by the selected account field"),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("banking_trace_dir_byte_limit")
             .long("enable-banking-trace")
@@ -161,15 +201,6 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
     );
     add_arg!(
         // deprecated in v4.5.0
-        Arg::with_name("require_tower")
-            .long("require-tower")
-            .takes_value(false)
-            .help("Refuse to start if saved tower state is not found"),
-        usage_warning: "The --require-tower flag has been deprecated and will be removed in the \
-            future. The flag is only relevant to TowerBFT and setting it is now a no-op.",
-    );
-    add_arg!(
-        // deprecated in v4.5.0
         Arg::with_name("tpu_max_connections_per_peer")
             .long("tpu-max-connections-per-peer")
             .takes_value(true)
@@ -181,16 +212,6 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         usage_warning: "It still overrides --tpu-max-connections-per-unstaked-peer and \
                         --tpu-max-connections-per-staked-peer, but will be removed in a future \
                         release. Set both of those instead.",
-    );
-    add_arg!(
-        // deprecated in v4.5.0
-        Arg::with_name("tpu_vote_transaction_receive_threads")
-            .long("tpu-vote-transaction-receive-threads")
-            .value_name("NUMBER")
-            .takes_value(true)
-            .validator(is_parsable::<usize>)
-            .help("No-op; the TPU vote QUIC server has been removed"),
-        usage_warning: "Votes are no longer received over QUIC on the TPU vote port.",
     );
     res
 }
@@ -820,12 +841,6 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 .long("enable-scheduler-bindings")
                 .takes_value(false)
                 .help("Enables external processes to connect and manage block production"),
-        )
-        .arg(
-            Arg::with_name("alpenglow")
-                .long("alpenglow")
-                .takes_value(false)
-                .help("Activate Alpenglow at genesis"),
         )
         .arg(
             Arg::with_name("deactivate_feature")

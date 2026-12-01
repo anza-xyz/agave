@@ -115,10 +115,9 @@ use {
             DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
         },
         account_storage_entry::AccountStorageEntry,
-        accounts::{AccountAddressFilter, Accounts},
+        accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
-        accounts_index::IndexKey,
         accounts_scan::ScanResult,
         accounts_update_notifier_interface::AccountsUpdateNotifier,
         ancestors::Ancestors,
@@ -3345,7 +3344,7 @@ impl Bank {
         let mut squash_accounts_time = Measure::start("squash_accounts_time");
         for (bank_id, _) in roots.iter().rev() {
             // root forks cannot be purged
-            let add_root_timing = self.rc.accounts.add_root(*bank_id);
+            let add_root_timing = self.rc.accounts.accounts_db.add_root(*bank_id);
             total_cache_us += add_root_timing.cache_us;
         }
         squash_accounts_time.stop();
@@ -3876,16 +3875,12 @@ impl Bank {
         let sanitized_txs = txs
             .into_iter()
             .map(|tx| {
-                let mut tx = RuntimeTransaction::try_create(
+                RuntimeTransaction::try_create(
                     tx,
                     MessageHash::Compute,
                     self,
                     self.get_reserved_account_keys(),
-                )?;
-                if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-                    tx.load_implicit_read_locks();
-                }
-                Ok(tx)
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(TransactionBatch::new(
@@ -5089,8 +5084,7 @@ impl Bank {
     /// Recomputes cost tracker limits from active feature state.
     fn apply_cost_tracker_limits_for_active_features(&mut self) {
         let params = self.current_slot_params();
-        let cost_limits =
-            params.cost_limits(self.feature_set.snapshot().raise_block_limits_to_100m);
+        let cost_limits = params.cost_limits(&self.feature_set);
 
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
@@ -5315,34 +5309,6 @@ impl Bank {
             .load_by_program(&self.ancestors, self.bank_id, program_id)
     }
 
-    pub fn get_filtered_program_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        program_id: &Pubkey,
-        filter: F,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_program_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            program_id,
-            filter,
-        )
-    }
-
-    pub fn get_filtered_indexed_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        index_key: &IndexKey,
-        filter: F,
-        byte_limit_for_scan: Option<usize>,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_index_key_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            index_key,
-            filter,
-            byte_limit_for_scan,
-        )
-    }
-
     pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
         self.rc.accounts.account_indexes_include_key(key)
     }
@@ -5394,21 +5360,6 @@ impl Bank {
             return Some((account, slot));
         }
         None
-    }
-
-    pub fn get_largest_accounts(
-        &self,
-        num: usize,
-        filter_by_address: &HashSet<Pubkey>,
-        filter: AccountAddressFilter,
-    ) -> ScanResult<Vec<(Pubkey, u64)>> {
-        self.rc.accounts.load_largest_accounts(
-            &self.ancestors,
-            self.bank_id,
-            num,
-            filter_by_address,
-            filter,
-        )
     }
 
     /// Return the accumulated executed transaction count
@@ -5689,7 +5640,7 @@ impl Bank {
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
-        let mut sanitized_tx = {
+        {
             let size = tx.data().len();
             if size > max_transaction_size {
                 return Err(TransactionError::SanitizeFailure);
@@ -5717,12 +5668,7 @@ impl Bank {
                 loaded_addresses,
                 self.get_reserved_account_keys(),
             )
-        }?;
-
-        if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-            sanitized_tx.load_implicit_read_locks();
         }
-        Ok(sanitized_tx)
     }
 
     /// Load addresses from ALTs (if necessary) and return the

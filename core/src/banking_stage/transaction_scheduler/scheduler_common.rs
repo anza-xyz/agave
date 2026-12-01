@@ -310,13 +310,7 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
             let account_locks = account_keys
                 .iter()
                 .enumerate()
-                .map(|(index, key)| (key, transaction.is_writable(index)))
-                .chain(
-                    transaction
-                        .implicit_read_locks()
-                        .iter()
-                        .map(|key| (key, false)),
-                );
+                .map(|(index, key)| (key, transaction.is_writable(index)));
             self.account_locks.unlock_accounts(account_locks, thread_id);
         }
     }
@@ -382,13 +376,7 @@ mod tests {
         let account_locks = account_keys
             .iter()
             .enumerate()
-            .map(|(index, key)| (key, transaction.is_writable(index)))
-            .chain(
-                transaction
-                    .implicit_read_locks()
-                    .iter()
-                    .map(|key| (key, false)),
-            );
+            .map(|(index, key)| (key, transaction.is_writable(index)));
 
         common
             .account_locks

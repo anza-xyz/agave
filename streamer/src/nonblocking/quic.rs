@@ -1156,30 +1156,6 @@ pub mod test {
         tokio::time::sleep,
     };
 
-    pub async fn check_timeout(receiver: Receiver<PacketBatch>, server_address: SocketAddr) {
-        let conn1 = make_client_endpoint(&server_address, None).await;
-        let total = 30;
-        for i in 0..total {
-            let mut s1 = conn1.open_uni().await.unwrap();
-            s1.write_all(&[0u8]).await.unwrap();
-            s1.finish().unwrap();
-            info!("done {i}");
-            sleep(Duration::from_millis(1000)).await;
-        }
-        let mut received = 0;
-        loop {
-            if let Ok(_x) = receiver.try_recv() {
-                received += 1;
-                info!("got {received}");
-            } else {
-                sleep(Duration::from_millis(500)).await;
-            }
-            if received >= total {
-                break;
-            }
-        }
-    }
-
     pub async fn check_block_multiple_connections(server_address: SocketAddr) {
         let conn1 = make_client_endpoint(&server_address, None).await;
         let conn2 = make_client_endpoint(&server_address, None).await;
@@ -1313,26 +1289,6 @@ pub mod test {
         // test that it is stopped by cancel, not due to receiver
         // dropped.
         drop(receiver);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_quic_timeout() {
-        agave_logger::setup();
-        let SpawnTestServerResult {
-            join_handle,
-            receiver,
-            server_address,
-            stats: _,
-            cancel,
-        } = setup_quic_server(
-            None,
-            QuicStreamerConfig::default_for_tests(),
-            SwQosConfig::default(),
-        );
-
-        check_timeout(receiver, server_address).await;
-        cancel.cancel();
-        join_handle.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

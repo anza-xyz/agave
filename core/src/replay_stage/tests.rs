@@ -2017,13 +2017,21 @@ fn invoke_program(bank: &Bank, payer: &Keypair, program_id: &Pubkey) {
 /// Builds `0 - 1 - 2 - 3`, deploying a program in slots 1 and 2. Each program
 /// is invoked in the slot after its deployment, so the cache holds a loaded
 /// entry for both. Returns the program ids alongside their deployment slots.
-fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(Pubkey, Slot); 2]) {
+fn setup_program_cache_purge_test() -> (AlpenglowReplayComponents, [(Pubkey, Slot); 2]) {
+    let components = alpenglow_replay_components(tr(0));
     let AlpenglowReplayComponents {
+        blockstore,
         bank_forks,
-        progress,
         mint_keypair,
         ..
-    } = alpenglow_replay_components(tr(0));
+    } = &components;
+    blockstore.add_tree(
+        tr(0) / (tr(1) / (tr(2) / tr(3))),
+        false,
+        true,
+        2,
+        Hash::default(),
+    );
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
 
     // Deploy the first program in 1.
@@ -2034,14 +2042,14 @@ fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(P
     // Invoke it in 2, loading it into the cache, and deploy the second program.
     let bank1 = bank_forks.read().unwrap().get(1).unwrap();
     let bank2 = Bank::new_from_parent(bank1, SlotLeader::default(), 2);
-    invoke_program(&bank2, &mint_keypair, &first_program);
+    invoke_program(&bank2, mint_keypair, &first_program);
     let second_program = store_program_with_bank_slot(&bank2);
     bank_forks.write().unwrap().insert(bank2);
 
     // Invoke the second program in 3, loading it into the cache.
     let bank2 = bank_forks.read().unwrap().get(2).unwrap();
     let bank3 = Bank::new_from_parent(bank2, SlotLeader::default(), 3);
-    invoke_program(&bank3, &mint_keypair, &second_program);
+    invoke_program(&bank3, mint_keypair, &second_program);
     bank_forks.write().unwrap().insert(bank3);
 
     let deployments = [(first_program, 1), (second_program, 2)];
@@ -2057,7 +2065,7 @@ fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(P
             }],
         );
     }
-    (bank_forks, progress, deployments)
+    (components, deployments)
 }
 
 #[test]
@@ -2071,7 +2079,14 @@ fn test_clear_slots_purges_program_cache_for_removed_banks() {
     //
     // The banks are removed from the forks before the clear, so the cache
     // entries must be purged even though their banks are gone.
-    let (bank_forks, mut progress, deployments) = setup_program_cache_purge_test();
+    let (
+        AlpenglowReplayComponents {
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
     // Drop the banks from the fork graph first.
@@ -2098,11 +2113,77 @@ fn test_clear_slots_purges_descendant_program_cache() {
     //
     // Clearing a slot takes its descendants with it, including their
     // deployments.
-    let (bank_forks, mut progress, deployments) = setup_program_cache_purge_test();
+    let (
+        AlpenglowReplayComponents {
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
     ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
 
+    for slot in [1, 2, 3] {
+        assert!(bank_forks.read().unwrap().get(slot).is_none());
+    }
+    for (program_id, _) in deployments {
+        assert_cache_contents(&bank0, &program_id, &[]);
+    }
+}
+
+#[test]
+fn test_switch_bank_purges_equivocated_program_cache() {
+    // Fork graph created for the test
+    //
+    //     0 - 1(A) - 2 - 3   <- replayed, deploys in 1 and 2
+    //       \
+    //         1(B)           <- wins the equivocation, switched to
+    //
+    // Switching to 1(B) clears 1(A) and its descendants, including their
+    // deployments.
+    let (
+        AlpenglowReplayComponents {
+            blockstore,
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
+    let bank0 = bank_forks.read().unwrap().root_bank();
+
+    // Repair has already replaced slot 1 in the blockstore with 1(B), and the
+    // stale replay of 1(A) is marked dead.
+    let block_id = Hash::new_unique();
+    blockstore
+        .set_double_merkle_root(1, BlockLocation::Original, block_id)
+        .unwrap();
+    blockstore.set_dead_slot(1).unwrap();
+
+    let latest_switch_request = LatestSwitchRequest::default();
+    latest_switch_request.try_advance(SwitchBankEvent::Switch {
+        block: Block {
+            slot: 1,
+            block_id: block_id.into(),
+        },
+    });
+    let mut pending_switch = None;
+
+    ReplayStage::process_switch_bank_events(
+        &Pubkey::new_unique(),
+        &latest_switch_request,
+        &mut pending_switch,
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+
+    assert!(pending_switch.is_none());
     for slot in [1, 2, 3] {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
     }

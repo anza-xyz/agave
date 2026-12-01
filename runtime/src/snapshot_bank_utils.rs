@@ -16,9 +16,7 @@ use {
         bank::{Bank, BankSlotDelta},
         epoch_stakes::VersionedEpochStakes,
         runtime_config::RuntimeConfig,
-        serde_snapshot::{
-            self, SnapshotAccountsDbFields, SnapshotBankFields, reconstruct_bank_from_fields,
-        },
+        serde_snapshot::{self, SnapshotBankFields, reconstruct_bank_from_fields},
         snapshot_package::SnapshotPackage,
         snapshot_utils::{
             self, BankSnapshotInfo, UnarchivedSnapshots, snapshot_storage_rebuilder::StorageToOpen,
@@ -132,8 +130,9 @@ fn bank_fields_from_snapshots(
 
     deserialize_snapshot_data_files(&snapshot_root_paths, |snapshot_streams| {
         Ok(match snapshot_version {
-            SnapshotVersion::V1_2_0 => fields_from_streams(snapshot_streams)
-                .map(|(bank_fields, _accountsdb_fields)| bank_fields.collapse_into()),
+            SnapshotVersion::V1_2_0 => {
+                fields_from_streams(snapshot_streams).map(|bank_fields| bank_fields.collapse_into())
+            }
         }?)
     })
 }
@@ -178,7 +177,6 @@ pub fn bank_from_snapshot_archives(
             full_storage: mut storage,
             incremental_storage,
             bank_fields,
-            accounts_db_fields,
             full_unpacked_snapshots_dir_and_version,
             incremental_unpacked_snapshots_dir_and_version,
             full_measure_untar,
@@ -209,7 +207,6 @@ pub fn bank_from_snapshot_archives(
     accounts_db.initialize_storages(storage, next_append_vec_id.into_inner());
     let (bank, info) = reconstruct_bank_from_fields(
         bank_fields,
-        accounts_db_fields,
         genesis_config,
         runtime_config,
         accounts_db,
@@ -400,14 +397,12 @@ pub fn bank_from_snapshot_dir(
         "read snapshot dir"
     );
     info!("{measure_read_dir}, ok: {}", snapshot_dir.is_ok());
-    let (storages_to_open, bank_fields, accounts_db_fields) = snapshot_dir?;
+    let (storages_to_open, bank_fields) = snapshot_dir?;
 
     let snapshot_bank_fields = SnapshotBankFields::new(bank_fields, None);
-    let snapshot_accounts_db_fields = SnapshotAccountsDbFields::new(accounts_db_fields, None);
     let ((bank, info), measure_rebuild_bank) = measure_time!(
         reconstruct_bank_from_fields(
             snapshot_bank_fields,
-            snapshot_accounts_db_fields,
             genesis_config,
             runtime_config,
             accounts_db,
@@ -1960,6 +1955,7 @@ mod tests {
         let bank_fields = bank_fields_from_snapshot_archives(&snapshot_config).unwrap();
         assert_eq!(bank_fields.slot, bank2.slot());
         assert_eq!(bank_fields.parent_slot, bank2.parent_slot());
+        assert_eq!(bank_fields.bank_hash_stats, bank2.get_bank_hash_stats());
     }
 
     #[test]
