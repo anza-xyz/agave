@@ -5575,7 +5575,11 @@ fn test_fec_set_rebuild_failure_mixed_resigned(slot: Slot, gate_active: bool, fl
     batch.truncate(num_shreds);
 
     let metrics = blockstore.insert(batch, BlockLocation::Original);
-    assert_eq!(metrics.num_inserted, num_shreds as u64);
+    assert_eq!(
+        metrics.num_data_shreds_held, 1,
+        "the first data shred should be held until the erasure set is checked"
+    );
+    assert_eq!(metrics.num_inserted, num_shreds as u64 - 1);
     assert_eq!(
         metrics.num_fec_set_checks_rebuild_failed,
         usize::from(!flip_coding)
@@ -5715,7 +5719,8 @@ fn test_consumed_waits_for_fec_set_checks(slot: Slot, gate_active: bool) {
 
 /// Shreds inserted but not checked before a restart are checked on startup: the erasure
 /// sets above `consumed`, including the ones with coding shreds only, are recovered and
-/// checked, and `consumed` advances over them.
+/// checked, and `consumed` advances over them. The held first data shreds are lost on
+/// restart and recovered from the coding shreds.
 #[test]
 fn test_fec_sets_pending_checks_after_restart() {
     let ledger_path = get_tmp_ledger_path_auto_delete!();
@@ -5726,16 +5731,12 @@ fn test_fec_sets_pending_checks_after_restart() {
         last_fec_set_index > 0,
         "the slot should span several erasure sets"
     );
-    // The data shreds of all but the last erasure set, and the coding shreds of
-    // the last one.
+    // All shreds of all but the last erasure set, and the coding shreds of the
+    // last one.
     let shreds: Vec<_> = data_shreds
         .iter()
         .filter(|shred| shred.fec_set_index() != last_fec_set_index)
-        .chain(
-            coding_shreds
-                .iter()
-                .filter(|shred| shred.fec_set_index() == last_fec_set_index),
-        )
+        .chain(coding_shreds.iter())
         .cloned()
         .collect();
     {
@@ -5759,8 +5760,10 @@ fn test_fec_sets_pending_checks_after_restart() {
     assert_eq!(metrics.num_fec_set_checks_passed, pending_fec_sets.len());
     assert_eq!(metrics.num_fec_set_checks_failed, 0);
     assert_eq!(
-        metrics.num_recovered_data_shreds, DATA_SHREDS_PER_FEC_BLOCK,
-        "the data shreds of the erasure set with coding shreds only should be recovered"
+        metrics.num_recovered_data_shreds,
+        pending_fec_sets.len() - 1 + DATA_SHREDS_PER_FEC_BLOCK,
+        "the lost held first data shreds, and the data shreds of the erasure set with coding \
+         shreds only, should be recovered"
     );
     assert!(blockstore.meta(slot).unwrap().unwrap().is_full());
     for shred in &data_shreds {
