@@ -563,7 +563,6 @@ impl<'batch> ShredInsertionTracker<'batch> {
 struct HeldShred {
     shred: Shred,
     is_repaired: bool,
-    merkle_root: Option<Hash>,
 }
 
 /// In-memory state of an erasure set of an unrooted slot which is not
@@ -2284,12 +2283,7 @@ impl Blockstore {
             FecSetOutcome::Accepted { first_data_shred } => (true, first_data_shred),
             FecSetOutcome::Rejected | FecSetOutcome::Unrecovered => (false, None),
         };
-        if let Some(HeldShred {
-            shred,
-            is_repaired,
-            merkle_root,
-        }) = first_data_shred
-        {
+        if let Some(HeldShred { shred, is_repaired }) = first_data_shred {
             let shred_source = if is_repaired {
                 ShredSource::Repaired
             } else {
@@ -2298,7 +2292,6 @@ impl Blockstore {
             self.insert_accepted_data_shred(
                 shred,
                 shred_source,
-                merkle_root,
                 shred_insertion_tracker,
                 pinnable_slice,
                 metrics,
@@ -2311,7 +2304,6 @@ impl Blockstore {
             self.insert_accepted_data_shred(
                 shred,
                 ShredSource::Recovered,
-                None,
                 shred_insertion_tracker,
                 pinnable_slice,
                 metrics,
@@ -2324,7 +2316,6 @@ impl Blockstore {
         &'db self,
         shred: Shred,
         shred_source: ShredSource,
-        precomputed_merkle_root: Option<Hash>,
         shred_insertion_tracker: &mut ShredInsertionTracker,
         pinnable_slice: &mut DBPinnableSlice<'db>,
         metrics: &mut BlockstoreInsertionMetrics,
@@ -2333,6 +2324,8 @@ impl Blockstore {
         let slot = shred.slot();
         let is_recovered = matches!(shred_source, ShredSource::Recovered);
         let is_trusted = false;
+        // The Merkle root of held and recovered shreds is computed inline.
+        let precomputed_merkle_root = None;
         match self.check_insert_data_shred(
             shred,
             location,
@@ -3707,7 +3700,6 @@ impl Blockstore {
                 .first_data_shred = Some(HeldShred {
                 shred,
                 is_repaired: matches!(shred_source, ShredSource::Repaired),
-                merkle_root: precomputed_merkle_root,
             });
             held_fec_sets.push(erasure_set);
             // For counting the shreds of the set, see `fec_sets_to_check`.
