@@ -22,7 +22,7 @@ integration-tests = []
 anyhow = "1.0.105"
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"] }
-env_logger = "0.11.11"
+env_logger = "0.11.12"
 futures-util = "0.3.34"
 log = "0.4.28"
 object_store = { version = "0.14", default-features = false, features = ["gcp"] }
