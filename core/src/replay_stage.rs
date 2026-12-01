@@ -287,7 +287,7 @@ pub struct ReplaySenders {
 }
 
 pub struct ReplayReceivers {
-    pub ledger_signal_receiver: Receiver<bool>,
+    pub replay_wakeup_receiver: Receiver<()>,
     pub update_parent_receiver: UpdateParentReceiver,
     pub optimistic_parent_receiver: Receiver<LeaderWindowInfo>,
     pub bank_forks_controller_receiver: BankForksCommandReceiver,
@@ -445,7 +445,7 @@ impl ReplayStage {
         } = senders;
 
         let ReplayReceivers {
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             optimistic_parent_receiver,
             bank_forks_controller_receiver,
@@ -666,9 +666,9 @@ impl ReplayStage {
                     let set_root_signal_receiver =
                         bank_forks_controller_receiver.set_root_signal_receiver();
                     select! {
-                        recv(ledger_signal_receiver) -> result => match result {
+                        recv(replay_wakeup_receiver) -> result => match result {
                             Err(_) => break,
-                            Ok(_) => trace!("blockstore signal"),
+                            Ok(()) => trace!("replay wake-up signal"),
                         },
                         recv(bank_forks_command_receiver) -> result => match result {
                             Err(_) => break,
@@ -1869,14 +1869,21 @@ impl ReplayStage {
         my_pubkey: &Pubkey,
         progress: &mut ProgressMap,
     ) {
-        if !command.matches_frozen_bank(&context.bank_forks.read().unwrap()) {
-            warn!(
-                "{my_pubkey}: Ignoring stale SetRoot for slot {} block_id {}; the matching frozen \
-                 bank is no longer newer than the applied root",
-                command.new_root.slot, command.new_root.block_id,
-            );
-            return;
-        }
+        let bank_id = {
+            let bank_forks = context.bank_forks.read().unwrap();
+            if !command.matches_frozen_bank(&bank_forks) {
+                warn!(
+                    "{my_pubkey}: Ignoring stale SetRoot for slot {} block_id {}; the matching \
+                     frozen bank is no longer newer than the applied root",
+                    command.new_root.slot, command.new_root.block_id,
+                );
+                return;
+            }
+            bank_forks
+                .get(command.new_root.slot)
+                .expect("matching frozen bank must exist")
+                .bank_id()
+        };
 
         let new_root = command.new_root.slot;
         root_utils::check_and_handle_new_root(
@@ -1902,6 +1909,7 @@ impl ReplayStage {
             my_pubkey,
             CommitmentType::Rooted,
             new_root,
+            bank_id,
             &context.votor_commitment_sender,
         );
     }

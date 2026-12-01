@@ -607,10 +607,8 @@ impl StandardBroadcastRun {
         self.process_shreds_stats
             .submit(name, self.slot, slot_broadcast_time);
     }
-}
 
-impl BroadcastRun for StandardBroadcastRun {
-    fn run<'db>(
+    pub(super) fn run<'db>(
         &mut self,
         keypair: &Keypair,
         blockstore: &'db Blockstore,
@@ -639,7 +637,8 @@ impl BroadcastRun for StandardBroadcastRun {
             &mut process_stats,
         )
     }
-    fn transmit(
+
+    pub(super) fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
@@ -649,7 +648,8 @@ impl BroadcastRun for StandardBroadcastRun {
         let (shreds, batch_info) = receiver.recv()?;
         self.broadcast(sock, cluster_info, shreds, batch_info, bank_forks)
     }
-    fn record<'db>(
+
+    pub(super) fn record<'db>(
         &mut self,
         receiver: &RecordReceiver,
         blockstore: &'db Blockstore,
@@ -672,6 +672,7 @@ impl BroadcastRun for StandardBroadcastRun {
 mod test {
     use {
         super::*,
+        agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
         rand::Rng,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,
         solana_entry::entry::create_ticks,
@@ -684,7 +685,7 @@ mod test {
             blockstore_meta::SlotMeta,
             genesis_utils::create_genesis_config,
             get_tmp_ledger_path,
-            shred::{DATA_SHREDS_PER_FEC_BLOCK, ShredFlags, layout, max_ticks_per_n_shreds},
+            shred::{ShredFlags, layout, max_ticks_per_n_shreds},
         },
         solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
         solana_pubkey::Pubkey,

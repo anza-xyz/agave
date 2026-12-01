@@ -3,12 +3,12 @@
 
 use {
     super::{
-        DATA_SHREDS_PER_FEC_BLOCK, Error, Payload, Shred, ShredFetchStats, ShredFlags, ShredType,
-        ShredVariant, layout,
+        Error, Payload, Shred, ShredFetchStats, ShredFlags, ShredType, ShredVariant, layout,
         merkle::{self, ErasureBatch},
     },
     crate::blockstore,
     agave_feature_set as feature_set,
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     agave_worker_pool::WorkerPool,
     itertools::Itertools,
     solana_clock::Slot,
@@ -24,6 +24,14 @@ use {
         time::{Duration, Instant},
     },
 };
+
+/// Shreds further ahead of root than this are dropped.
+///
+/// A node lagging further behind the cluster than this cannot catch up via repair and has to
+/// restart from a fresh snapshot. Also used as the cert admission bound in bls-sigverify so
+/// that blocks with admitted certs can always be repaired.
+/// At time of writing, this is 100 minutes.
+pub const MAX_SHRED_SLOT_DISTANCE_FROM_ROOT: Slot = 30_000;
 
 /// Per-slot shred index limits used by bank-aware shred filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,7 +208,7 @@ impl ShredFilterContext {
         turbine_mode: Option<TurbineMode>,
     ) -> Self {
         let root = root_bank.slot();
-        let max_slot = max_shred_slot(root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+        let max_slot = max_shred_slot(root);
         let cached_turbine_mode = turbine_mode
             .as_ref()
             .map(TurbineMode::get)
@@ -237,8 +245,7 @@ impl ShredFilterContext {
         if self.last_updated.elapsed().as_nanos() > root_bank.ns_per_slot {
             self.last_updated = Instant::now();
             self.root = root_bank.slot();
-            self.max_slot =
-                max_shred_slot(self.root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+            self.max_slot = max_shred_slot(self.root);
             debug_assert!(self.root < self.max_slot);
 
             self.enforce_correct_proof_size_from = feature_first_effective_slot(
@@ -500,15 +507,8 @@ fn first_effective_shred_slot(feature_slot: Slot, epoch_schedule: &EpochSchedule
 }
 
 /// The maximum shred slot we allow for ingest given a current `root` slot.
-fn max_shred_slot(root: Slot, slots_per_epoch: Slot) -> Slot {
-    // When running with very short epochs (e.g. for testing), we want to avoid
-    // filtering out shreds that we actually need. This value was chosen empirically
-    // because it's large enough to protect against observed short epoch problems
-    // while being small enough to keep the overhead small on deduper, blockstore,
-    // etc.
-    const MAX_SHRED_DISTANCE_MINIMUM: Slot = 500;
-    // Allow shreds up to half an epoch into the future to support catching up to the tip of the cluster.
-    root.saturating_add(MAX_SHRED_DISTANCE_MINIMUM.max(slots_per_epoch / 2))
+fn max_shred_slot(root: Slot) -> Slot {
+    root.saturating_add(MAX_SHRED_SLOT_DISTANCE_FROM_ROOT)
 }
 
 /// Returns true if `index` and `fec_set_index` are valid under the assumption that
@@ -581,8 +581,8 @@ impl ShredRecoveryContext {
     }
 
     /// Periodically (no more than once per slot) update the context used for filtering
-    /// recovered shreds. This is not latency sensitive as feature flags and slot filtering windows
-    /// have an epoch order tolerance
+    /// recovered shreds. This is not latency sensitive as feature flags have an epoch order
+    /// tolerance and the slot filtering window spans [`MAX_SHRED_SLOT_DISTANCE_FROM_ROOT`] slots.
     pub fn maybe_update(&mut self, root_bank: Arc<Bank>) {
         self.shred_filter_ctx.maybe_update(root_bank);
     }
@@ -720,8 +720,8 @@ mod tests {
     use {
         super::{
             super::{
-                CODING_SHREDS_PER_FEC_BLOCK, PROOF_ENTRIES_FOR_32_32_BATCH, Shred,
-                make_merkle_shreds_for_tests, override_proof_size,
+                PROOF_ENTRIES_FOR_32_32_BATCH, Shred, make_merkle_shreds_for_tests,
+                override_proof_size,
             },
             *,
         },
@@ -730,8 +730,8 @@ mod tests {
             shred::{MAX_CODE_SHREDS_PER_SLOT, tests::*},
         },
         agave_shred_wire_format::constants::{
-            OFFSET_OF_DATA_SIZE, OFFSET_OF_FEC_SET_INDEX, OFFSET_OF_FLAGS, OFFSET_OF_INDEX,
-            OFFSET_OF_NUM_DATA_SHREDS, OFFSET_OF_VARIANT,
+            CODING_SHREDS_PER_FEC_BLOCK, OFFSET_OF_DATA_SIZE, OFFSET_OF_FEC_SET_INDEX,
+            OFFSET_OF_FLAGS, OFFSET_OF_INDEX, OFFSET_OF_NUM_DATA_SHREDS, OFFSET_OF_VARIANT,
         },
         itertools::Itertools,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,

@@ -40,7 +40,6 @@ fn benchmark(c: &mut Criterion) {
         let view = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
             SanitizedTransactionView::try_new_sanitized(bytes.as_slice()).unwrap(),
             MessageHash::Compute,
-            None,
         )
         .unwrap();
         for count in [1, 64] {

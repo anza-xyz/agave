@@ -30,7 +30,10 @@ use {
     rayon::{ThreadPool, ThreadPoolBuilder},
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
+    solana_ledger::{
+        leader_schedule_cache::LeaderScheduleCache,
+        shred::filter::MAX_SHRED_SLOT_DISTANCE_FROM_ROOT,
+    },
     solana_measure::measure_us,
     solana_perf::packet::packet_config,
     solana_pubkey::Pubkey,
@@ -51,9 +54,9 @@ use {
 /// If a certificate is so many slots in the future relative to the root slot, it is considered
 /// invalid and discarded.
 ///
-/// At 200ms slot times, 30K slots is 100mins.  We do not expect a node to catch up if it has
-/// fallen so far behind.
-pub const NUM_SLOTS_FOR_VERIFY: Slot = 30_000;
+/// Matches the shred filter window so shreds of blocks with admitted certs pass the filter.
+/// We do not expect a node to catch up if it has fallen so far behind.
+pub const NUM_SLOTS_FOR_VERIFY: Slot = MAX_SHRED_SLOT_DISTANCE_FROM_ROOT;
 
 /// Votes further ahead of the highest ParentReady slot are discarded to bound vote tracking
 /// memory while still allowing enough lookahead to maintain liveness.

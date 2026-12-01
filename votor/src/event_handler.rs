@@ -26,13 +26,14 @@ use {
         migration::MigrationStatus,
         vote::Vote,
     },
-    crossbeam_channel::select,
+    crossbeam_channel::select_biased,
     parking_lot::RwLock,
     solana_clock::Slot,
+    solana_ledger::blockstore::FirstShredReceiver,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        bank::{Bank, bank_hash_details},
+        bank::{Bank, BankId, bank_hash_details},
         leader_schedule_utils::{
             first_of_consecutive_leader_slots, last_of_consecutive_leader_slots, leader_slot_index,
         },
@@ -54,8 +55,8 @@ use {
 mod stats;
 
 /// Banks that have completed replay, but are yet to be voted on
-/// in the form of (block, parent block)
-pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block)>>;
+/// in the form of (block, parent block, bank id)
+pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block, BankId)>>;
 
 /// Inputs for the event handler thread
 pub(crate) struct EventHandlerContext {
@@ -64,6 +65,7 @@ pub(crate) struct EventHandlerContext {
     pub(crate) migration_status: Arc<MigrationStatus>,
 
     pub(crate) event_receiver: VotorEventReceiver,
+    pub(crate) first_shred_receiver: FirstShredReceiver,
     pub(crate) timer_manager: Arc<RwLock<TimerManager>>,
 
     // Contexts
@@ -84,6 +86,15 @@ enum EventLoopError {
 
 pub(crate) struct EventHandler {
     t_event_handler: JoinHandle<()>,
+}
+
+/// Converts a first-shred notification from Blockstore into a Votor event.
+///
+/// Only the first slot of a leader window needs the event. Blockstore may report
+/// a slot more than once, which is fine because handling `FirstShred` is
+/// idempotent. Slots at or below root are dropped by `VotorEvent::should_ignore`.
+fn first_shred_event(slot: Slot) -> Option<VotorEvent> {
+    (first_of_consecutive_leader_slots(slot) == slot).then_some(VotorEvent::FirstShred(slot))
 }
 
 struct LocalContext {
@@ -120,6 +131,7 @@ impl EventHandler {
             validator_exit,
             migration_status,
             event_receiver,
+            first_shred_receiver,
             timer_manager,
             shared_context: ctx,
             voting_context: mut vctx,
@@ -166,7 +178,16 @@ impl EventHandler {
 
             while !exit.load(Ordering::Relaxed) {
                 let mut receive_event_time = Measure::start("receive_event");
-                let event = select! {
+                let event = select_biased! {
+                    recv(first_shred_receiver) -> msg => {
+                        let slot = msg.map_err(|_| {
+                            EventLoopError::ChannelDisconnected("first_shred_receiver")
+                        })?;
+                        match first_shred_event(slot) {
+                            Some(event) => Ok(event),
+                            None => continue,
+                        }
+                    },
                     recv(event_receiver) -> msg => {
                         msg
                     },
@@ -300,6 +321,7 @@ impl EventHandler {
                 )
                 .map_err(EventLoopError::ChannelDisconnected)?;
                 let (block, parent_block) = Self::get_block_parent_block(&bank);
+                let bank_id = bank.bank_id();
                 info!(
                     "{}: Block {block:?} parent {parent_block:?}",
                     local_context.my_pubkey
@@ -308,6 +330,7 @@ impl EventHandler {
                     &local_context.my_pubkey,
                     block,
                     parent_block,
+                    bank_id,
                     &mut local_context.pending_blocks,
                     vctx,
                     &mut votes,
@@ -319,11 +342,11 @@ impl EventHandler {
                         &mut votes,
                     )?;
                 } else if !vctx.vote_history.voted(slot) {
-                    local_context
-                        .pending_blocks
-                        .entry(slot)
-                        .or_default()
-                        .push((block, parent_block));
+                    local_context.pending_blocks.entry(slot).or_default().push((
+                        block,
+                        parent_block,
+                        bank_id,
+                    ));
                 }
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
                     &local_context.my_pubkey,
@@ -772,6 +795,7 @@ impl EventHandler {
         my_pubkey: &Pubkey,
         Block { slot, block_id }: Block,
         parent_block: Block,
+        bank_id: BankId,
         pending_blocks: &mut PendingBlocks,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -812,6 +836,7 @@ impl EventHandler {
             my_pubkey,
             CommitmentType::Notarize,
             slot,
+            bank_id,
             &voting_context.commitment_sender,
         );
         pending_blocks.remove(&slot);
@@ -829,17 +854,18 @@ impl EventHandler {
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
-        let blocks_to_check: Vec<(Block, Block)> = pending_blocks
+        let blocks_to_check: Vec<(Block, Block, BankId)> = pending_blocks
             .values()
             .flat_map(|blocks| blocks.iter())
             .copied()
             .collect();
 
-        for (block, parent_block) in blocks_to_check {
+        for (block, parent_block, bank_id) in blocks_to_check {
             Self::try_notar(
                 my_pubkey,
                 block,
                 parent_block,
+                bank_id,
                 pending_blocks,
                 voting_context,
                 votes,
@@ -1588,6 +1614,15 @@ mod tests {
             let commitment = self.commitment_receiver.try_recv().unwrap();
             assert_eq!(commitment.commitment_type, expected_type);
             assert_eq!(commitment.slot, expected_slot);
+            assert_eq!(
+                commitment.bank_id,
+                self.bank_forks
+                    .read()
+                    .unwrap()
+                    .get(expected_slot)
+                    .unwrap()
+                    .bank_id()
+            );
         }
 
         fn check_no_vote_or_commitment(&mut self) {
@@ -2474,10 +2509,10 @@ mod tests {
             restored_root + 1,
             voted_slot,
         ] {
-            test_context
-                .local_context
-                .pending_blocks
-                .insert(slot, vec![(Block::new_unique(slot), parent_block)]);
+            test_context.local_context.pending_blocks.insert(
+                slot,
+                vec![(Block::new_unique(slot), parent_block, BankId::default())],
+            );
         }
         test_context.local_context.standstill_slot = Some(restored_root - 1);
 
@@ -2564,10 +2599,10 @@ mod tests {
             effective_root + 1,
             voted_slot,
         ] {
-            test_context
-                .local_context
-                .pending_blocks
-                .insert(slot, vec![(Block::new_unique(slot), parent_block)]);
+            test_context.local_context.pending_blocks.insert(
+                slot,
+                vec![(Block::new_unique(slot), parent_block, BankId::default())],
+            );
         }
 
         test_context

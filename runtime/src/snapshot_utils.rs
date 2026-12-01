@@ -4,14 +4,15 @@ use {
     crate::{
         bank::BankFieldsToDeserialize,
         serde_snapshot::{
-            self, AccountsDbFields, ExtraFieldsToSerialize, LegacyObsoleteAccountsMap,
-            LegacyStoragesList, SerdeObsoleteAccountsMap, SnapshotAccountsDbFields,
-            SnapshotBankFields, SnapshotStreams, StartupHints, StorageListItem, StoragesList,
+            self, ExtraFieldsToSerialize, LegacyObsoleteAccountsMap, LegacyStoragesList,
+            OBSOLETE_ACCOUNTS_CONFIG, STARTUP_HINTS_CONFIG, STORAGES_LIST_CONFIG,
+            SerdeObsoleteAccountsMap, SnapshotBankFields, SnapshotStreams, StartupHints,
+            StorageListItem, StoragesList, deserialize_from, serialize_into,
         },
         snapshot_package::BankSnapshotPackage,
         snapshot_utils::snapshot_storage_rebuilder::{
             ParsedSplit, ParsedStorageFilename, ParsedStorageFormat, SnapshotStorageRebuilder,
-            parse_storage_filename, storages_list_to_map,
+            StorageToOpen, parse_storage_filename, storages_list_to_map,
         },
     },
     agave_fs::{
@@ -41,7 +42,7 @@ use {
     solana_accounts_db::{
         account_storage::AccountStorageMap,
         account_storage_entry::AccountStorageEntry,
-        accounts_db::{AccountsDb, AccountsFileId, AtomicAccountsFileId},
+        accounts_db::{AccountsFileId, AtomicAccountsFileId},
         utils::{ACCOUNTS_SNAPSHOT_DIR, move_and_async_delete_path},
     },
     solana_clock::Slot,
@@ -75,7 +76,10 @@ pub const MAX_OBSOLETE_ACCOUNTS_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 12; // 12 
 pub const MAX_STORAGES_LIST_FILE_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB
 /// The file holds a handful of scalars; this conservative bound limits the impact of bad state.
 pub const MAX_STARTUP_HINTS_FILE_SIZE: u64 = 4096;
-pub const MAX_SNAPSHOT_DATA_FILE_SIZE: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB
+/// Limit the size of the bank snapshot and status cache files.
+/// A mainnet snapshot at slot 452539277 has a 15 MB status cache and a 173 MB bank file, mostly
+/// legacy stakes, without which (from v5.0) it takes 14 MB.
+pub const MAX_SNAPSHOT_DATA_FILE_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_SNAPSHOT_VERSION_FILE_SIZE: u64 = 8; // byte
 /// Buffer size for reading auxiliary per-snapshot files (obsolete accounts, storages list).
 /// Sized to allow several concurrent reads at the default io-uring reader read size (1MiB).
@@ -213,7 +217,6 @@ pub struct UnarchivedSnapshot {
     unpack_dir: TempDir,
     pub storage: AccountStorageMap,
     pub bank_fields: BankFieldsToDeserialize,
-    pub(crate) accounts_db_fields: AccountsDbFields,
     pub unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion,
     pub measure_untar: Measure,
 }
@@ -224,7 +227,6 @@ pub struct UnarchivedSnapshots {
     pub full_storage: AccountStorageMap,
     pub incremental_storage: Option<AccountStorageMap>,
     pub bank_fields: SnapshotBankFields,
-    pub accounts_db_fields: SnapshotAccountsDbFields,
     pub full_unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion,
     pub incremental_unpacked_snapshots_dir_and_version: Option<UnpackedSnapshotsDirAndVersion>,
     pub full_measure_untar: Measure,
@@ -709,7 +711,12 @@ fn serialize_obsolete_accounts(
         maximum_obsolete_accounts_file_size,
     );
 
-    serde_snapshot::serialize_into(&mut file_stream, obsolete_accounts_map).map_err(|err| {
+    serialize_into(
+        &mut file_stream,
+        obsolete_accounts_map,
+        OBSOLETE_ACCOUNTS_CONFIG,
+    )
+    .map_err(|err| {
         IoError::other(format!(
             "unable to serialize obsolete accounts to file '{}': {err}",
             obsolete_accounts_path.display(),
@@ -745,10 +752,10 @@ fn deserialize_obsolete_accounts(
     }
 
     let obsolete_accounts = if fastboot_version.major >= 4 {
-        serde_snapshot::deserialize_wincode_from(obsolete_accounts_reader)?
+        deserialize_from(obsolete_accounts_reader, OBSOLETE_ACCOUNTS_CONFIG)?
     } else {
         let legacy: LegacyObsoleteAccountsMap =
-            serde_snapshot::deserialize_wincode_from(obsolete_accounts_reader)?;
+            deserialize_from(obsolete_accounts_reader, OBSOLETE_ACCOUNTS_CONFIG)?;
         SerdeObsoleteAccountsMap::try_from(legacy)?
     };
     Ok(obsolete_accounts)
@@ -775,7 +782,7 @@ fn serialize_storages_list_to_snapshot(
         large_file_buf_writer(&storages_list_path, io_setup)?,
         MAX_STORAGES_LIST_FILE_SIZE,
     );
-    serde_snapshot::serialize_into(&mut file_stream, &storages_list).map_err(|err| {
+    serialize_into(&mut file_stream, &storages_list, STORAGES_LIST_CONFIG).map_err(|err| {
         IoError::other(format!(
             "unable to serialize storages list to file '{}': {err}",
             storages_list_path.display(),
@@ -807,10 +814,10 @@ fn deserialize_storages_list(
     }
 
     let storages_list = if fastboot_version.major >= 5 {
-        serde_snapshot::deserialize_wincode_from(storages_list_reader)?
+        deserialize_from(storages_list_reader, STORAGES_LIST_CONFIG)?
     } else {
         let legacy: LegacyStoragesList =
-            serde_snapshot::deserialize_wincode_from(storages_list_reader)?;
+            deserialize_from(storages_list_reader, STORAGES_LIST_CONFIG)?;
         StoragesList::from(legacy)
     };
     Ok(storages_list)
@@ -828,7 +835,7 @@ pub fn write_startup_hints_to_snapshot(
         large_file_buf_writer(&startup_hints_path, io_setup)?,
         MAX_STARTUP_HINTS_FILE_SIZE,
     );
-    serde_snapshot::serialize_into(&mut file_stream, startup_hints).map_err(|err| {
+    serialize_into(&mut file_stream, startup_hints, STARTUP_HINTS_CONFIG).map_err(|err| {
         IoError::other(format!(
             "unable to serialize startup hints to file '{}': {err}",
             startup_hints_path.display(),
@@ -1052,7 +1059,6 @@ pub fn verify_and_unarchive_snapshots(
         unpack_dir: full_unpack_dir,
         storage: full_storage,
         bank_fields: full_bank_fields,
-        accounts_db_fields: full_accounts_db_fields,
         unpacked_snapshots_dir_and_version: full_unpacked_snapshots_dir_and_version,
         measure_untar: full_measure_untar,
     } = unarchive_snapshot(
@@ -1070,7 +1076,6 @@ pub fn verify_and_unarchive_snapshots(
         incremental_unpack_dir,
         incremental_storage,
         incremental_bank_fields,
-        incremental_accounts_db_fields,
         incremental_unpacked_snapshots_dir_and_version,
         incremental_measure_untar,
     ) = if let Some(incremental_snapshot_archive_info) = incremental_snapshot_archive_info {
@@ -1078,7 +1083,6 @@ pub fn verify_and_unarchive_snapshots(
             unpack_dir,
             storage,
             bank_fields,
-            accounts_db_fields,
             unpacked_snapshots_dir_and_version,
             measure_untar,
         } = unarchive_snapshot(
@@ -1095,17 +1099,14 @@ pub fn verify_and_unarchive_snapshots(
             Some(unpack_dir),
             Some(storage),
             Some(bank_fields),
-            Some(accounts_db_fields),
             Some(unpacked_snapshots_dir_and_version),
             Some(measure_untar),
         )
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None)
     };
 
     let bank_fields = SnapshotBankFields::new(full_bank_fields, incremental_bank_fields);
-    let accounts_db_fields =
-        SnapshotAccountsDbFields::new(full_accounts_db_fields, incremental_accounts_db_fields);
     let next_append_vec_id = Arc::try_unwrap(next_append_vec_id).unwrap();
 
     Ok((
@@ -1113,7 +1114,6 @@ pub fn verify_and_unarchive_snapshots(
             full_storage,
             incremental_storage,
             bank_fields,
-            accounts_db_fields,
             full_unpacked_snapshots_dir_and_version,
             incremental_unpacked_snapshots_dir_and_version,
             full_measure_untar,
@@ -1204,7 +1204,6 @@ fn get_version_and_snapshot_files(
 struct SnapshotFieldsBundle {
     snapshot_version: SnapshotVersion,
     bank_fields: BankFieldsToDeserialize,
-    accounts_db_fields: AccountsDbFields,
     append_vec_files: Vec<FileInfo>,
 }
 
@@ -1213,6 +1212,20 @@ struct SnapshotFieldsBundle {
 fn snapshot_fields_from_files(file_receiver: &Receiver<FileInfo>) -> Result<SnapshotFieldsBundle> {
     let (snapshot_version, snapshot_bank, append_vec_files) =
         get_version_and_snapshot_files(file_receiver)?;
+    let (snapshot_version, bank_fields) =
+        snapshot_fields_from_version_and_bank_files(snapshot_version, snapshot_bank)?;
+
+    Ok(SnapshotFieldsBundle {
+        snapshot_version,
+        bank_fields,
+        append_vec_files,
+    })
+}
+
+fn snapshot_fields_from_version_and_bank_files(
+    snapshot_version: FileInfo,
+    snapshot_bank: FileInfo,
+) -> Result<(SnapshotVersion, BankFieldsToDeserialize)> {
     let snapshot_version_str = snapshot_version_from_file(snapshot_version)?;
     let snapshot_version = snapshot_version_str.parse().map_err(|err| {
         IoError::other(format!(
@@ -1221,16 +1234,10 @@ fn snapshot_fields_from_files(file_receiver: &Receiver<FileInfo>) -> Result<Snap
     })?;
 
     let mut snapshot_stream = BufReader::new(snapshot_bank.file);
-    let (bank_fields, accounts_db_fields) = match snapshot_version {
+    let bank_fields = match snapshot_version {
         SnapshotVersion::V1_2_0 => serde_snapshot::fields_from_stream(&mut snapshot_stream)?,
     };
-
-    Ok(SnapshotFieldsBundle {
-        snapshot_version,
-        bank_fields,
-        accounts_db_fields,
-        append_vec_files,
-    })
+    Ok((snapshot_version, bank_fields))
 }
 
 /// BankSnapshotInfo::new_from_dir() requires a few meta files to accept a snapshot dir
@@ -1303,7 +1310,6 @@ fn unarchive_snapshot(
             |SnapshotFieldsBundle {
                  snapshot_version,
                  bank_fields,
-                 accounts_db_fields,
                  append_vec_files,
                  ..
              }| {
@@ -1321,7 +1327,6 @@ fn unarchive_snapshot(
                     unpack_dir,
                     storage,
                     bank_fields,
-                    accounts_db_fields,
                     unpacked_snapshots_dir_and_version: UnpackedSnapshotsDirAndVersion {
                         unpacked_snapshots_dir,
                         snapshot_version,
@@ -1342,47 +1347,15 @@ fn unarchive_snapshot(
     })
 }
 
-/// Spawn thread that streams snapshot dir files across channel
-///
-/// Follow the flow of streaming_unarchive_snapshot(), but handle the from_dir case.
-fn spawn_streaming_snapshot_dir_files(
-    snapshot_file_path: PathBuf,
-    snapshot_version_path: PathBuf,
-    account_paths: &[PathBuf],
-) -> (Receiver<FileInfo>, thread::JoinHandle<Result<()>>) {
-    let (file_sender, file_receiver) = crossbeam_channel::unbounded();
-    let account_paths = account_paths.to_vec();
-
-    let handle = thread::Builder::new()
-        .name("solSnapDirFiles".to_string())
-        .spawn(move || {
-            let snapshot_bank_file_info = FileInfo::new_from_path(snapshot_file_path)?;
-            file_sender.send(snapshot_bank_file_info)?;
-            let snapshot_version_file_info = FileInfo::new_from_path(snapshot_version_path)?;
-            file_sender.send(snapshot_version_file_info)?;
-
-            for account_path in account_paths {
-                for dir_entry_result in fs::read_dir(account_path)? {
-                    let dir_entry = dir_entry_result?;
-                    let path = dir_entry.path();
-                    let file_info = FileInfo::new_from_path(path)?;
-                    file_sender.send(file_info)?;
-                }
-            }
-            Ok::<_, SnapshotError>(())
-        })
-        .expect("should spawn thread");
-
-    (file_receiver, handle)
-}
-
-/// Removes storage files from `account_paths` that are not in `expected_storages`.
+/// Returns the AppendVec file or SplitFile meta file of each storage in `expected_storages`, and
+/// removes the storage files in `account_paths` that are not in `expected_storages`.
 ///
 /// Files whose names do not parse as a storage are left alone.
-fn prune_stale_storages(
+fn collect_storages_and_prune_stale(
     account_paths: &[PathBuf],
     expected_storages: &HashMap<(Slot, AccountsFileId), StorageListItem>,
-) -> Result<()> {
+) -> Result<Vec<(PathBuf, StorageListItem)>> {
+    let mut storages = Vec::with_capacity(expected_storages.len());
     for account_path in account_paths {
         let read_dir = fs::read_dir(account_path).map_err(|err| {
             IoError::other(format!(
@@ -1405,7 +1378,7 @@ fn prune_stale_storages(
             let matched =
                 expected_storages
                     .get(&(slot, id))
-                    .is_some_and(|expected_storage| match (format, expected_storage) {
+                    .is_some_and(|expected_storage| match (&format, expected_storage) {
                         (ParsedStorageFormat::AppendVec, StorageListItem::AppendVec { .. }) => true,
                         (
                             ParsedStorageFormat::Split(split_format),
@@ -1423,30 +1396,57 @@ fn prune_stale_storages(
                     path.display(),
                 );
                 fs::remove_file(&path)?;
+            } else if format != ParsedStorageFormat::Split(ParsedSplit::Data) {
+                storages.push((path, expected_storages[&(slot, id)]));
             }
         }
     }
-    Ok(())
+
+    if storages.len() != expected_storages.len() {
+        return Err(SnapshotError::RebuildStorages(format!(
+            "found {} of {} expected storages in the account paths",
+            storages.len(),
+            expected_storages.len(),
+        )));
+    }
+    Ok(storages)
 }
 
-/// Performs the common tasks when deserializing a snapshot
+/// The storages for index generation to open and the fields of a bank snapshot
+type SnapshotDirContents = (Vec<StorageToOpen>, BankFieldsToDeserialize);
+
+/// Spawns a thread in `scope` that reads the snapshot dir and lists its storages.
 ///
-/// Handles reading the snapshot file and version file, then returning those fields plus the
-/// accounts db from `new_accounts_db` with the rebuilt storages.  `new_accounts_db` runs while
-/// another thread opens the storage files.
-pub(crate) fn rebuild_storages_from_snapshot_dir(
-    snapshot_info: &BankSnapshotInfo,
-    account_paths: &[PathBuf],
-    new_accounts_db: impl FnOnce() -> AccountsDb,
-) -> Result<(AccountsDb, BankFieldsToDeserialize, AccountsDbFields)> {
-    let bank_snapshot_dir = &snapshot_info.snapshot_dir;
+/// The thread reads the bank snapshot in `snapshot_info` and lists its storages in `account_paths`,
+/// pruning the storage files of other snapshots.
+///
+/// Returns the thread handle, which yields the storages to open and the snapshot fields.
+pub(crate) fn spawn_read_snapshot_dir<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    snapshot_info: &'env BankSnapshotInfo,
+    account_paths: &'env [PathBuf],
+) -> thread::ScopedJoinHandle<'scope, Result<SnapshotDirContents>> {
     // it is a programmer error if `snapshot_info` is incompatible
     debug_assert!(is_bank_snapshot_loadable(snapshot_info.fastboot_version.as_ref()).unwrap());
+
+    thread::Builder::new()
+        .name("solSnapDirRead".to_string())
+        .spawn_scoped(scope, || read_snapshot_dir(snapshot_info, account_paths))
+        .expect("must spawn the snapshot dir reader")
+}
+
+/// Reads the bank snapshot in `snapshot_info` and lists its storages in `account_paths`, pruning
+/// the storage files of other snapshots.
+fn read_snapshot_dir(
+    snapshot_info: &BankSnapshotInfo,
+    account_paths: &[PathBuf],
+) -> Result<SnapshotDirContents> {
+    let bank_snapshot_dir = &snapshot_info.snapshot_dir;
 
     // With fastboot_version >= 2, obsolete accounts are tracked and stored in the snapshot
     // Even if obsolete accounts are not enabled, the snapshot may still contain obsolete accounts
     // as the feature may have been enabled in previous validator runs.
-    let obsolete_accounts = snapshot_info
+    let mut obsolete_accounts = snapshot_info
         .fastboot_version
         .as_ref()
         .map(|fastboot_version| {
@@ -1462,7 +1462,9 @@ pub(crate) fn rebuild_storages_from_snapshot_dir(
                 "failed to read obsolete accounts file '{}': {err}",
                 bank_snapshot_dir.display()
             ))
-        })?;
+        })?
+        .map(|accounts| accounts.into_hashmap())
+        .unwrap_or_default();
 
     // The bank snapshot lists the storage files belonging to it. Anything else in the account
     // paths is from a later (post-snapshot) slot and must be removed before we load — the
@@ -1478,50 +1480,20 @@ pub(crate) fn rebuild_storages_from_snapshot_dir(
             .expect("fastboot requires a version"),
     )?;
     let storages_map = storages_list_to_map(&storages_list);
-    prune_stale_storages(account_paths, &storages_map)?;
+    let storages = collect_storages_and_prune_stale(account_paths, &storages_map)?
+        .into_iter()
+        .map(|(path, item)| StorageToOpen {
+            path,
+            item,
+            obsolete_accounts: obsolete_accounts.remove(&item.slot_and_id().0),
+        })
+        .collect();
 
-    let snapshot_file_path = snapshot_info.snapshot_path();
-    let snapshot_version_path = bank_snapshot_dir.join(snapshot_paths::SNAPSHOT_VERSION_FILENAME);
-    let (file_receiver, stream_files_handle) = spawn_streaming_snapshot_dir_files(
-        snapshot_file_path,
-        snapshot_version_path,
-        account_paths,
-    );
-
-    let mut accounts_db = new_accounts_db();
-    let next_append_vec_id = Arc::new(AtomicAccountsFileId::new(0));
-    let snapshot_result = snapshot_fields_from_files(&file_receiver).and_then(
-        |SnapshotFieldsBundle {
-             bank_fields,
-             accounts_db_fields,
-             append_vec_files,
-             ..
-         }| {
-            let storage = SnapshotStorageRebuilder::rebuild_storages_from_local_state(
-                append_vec_files.into_iter().chain(file_receiver),
-                next_append_vec_id.clone(),
-                obsolete_accounts
-                    .map(|accounts| accounts.into_hashmap())
-                    .unwrap_or_default(),
-                storages_map,
-            )?;
-            let next_append_vec_id = Arc::try_unwrap(next_append_vec_id)
-                .expect("rebuilder should have dropped its next id handle")
-                .into_inner();
-            accounts_db.initialize_storages(storage, next_append_vec_id);
-            Ok((accounts_db, bank_fields, accounts_db_fields))
-        },
-    );
-
-    // Producer errors are usually the root cause (no files -> no reception).
-    let stream_files_result = stream_files_handle.join().expect("must join dir thread");
-    match (stream_files_result, snapshot_result) {
-        // Rebuilder closed the receiver early; the producer's send failure is just the
-        // downstream symptom — surface the rebuilder's error instead.
-        (Err(SnapshotError::CrossbeamSend(_)), snap @ Err(_)) => snap,
-        (Err(err), _) => Err(err),
-        (Ok(()), snap) => snap,
-    }
+    let (_snapshot_version, bank_fields) = snapshot_fields_from_version_and_bank_files(
+        FileInfo::new_from_path(bank_snapshot_dir.join(snapshot_paths::SNAPSHOT_VERSION_FILENAME))?,
+        FileInfo::new_from_path(snapshot_info.snapshot_path())?,
+    )?;
+    Ok((storages, bank_fields))
 }
 
 /// Reads the `snapshot_version` from a file. Before opening the file, its size
@@ -1827,7 +1799,7 @@ pub fn create_tmp_accounts_dir_for_tests() -> (TempDir, PathBuf) {
 mod tests {
     use {
         super::*,
-        crate::serde_snapshot::{StorageListItem, deserialize_wincode_from, serialize_into},
+        crate::serde_snapshot::BANK_SNAPSHOT_CONFIG,
         agave_snapshots::{
             paths::{
                 full_snapshot_archives_iter, get_highest_full_snapshot_archive_slot,
@@ -1854,7 +1826,7 @@ mod tests {
             expected_consumed_size,
             &IoSetupState::default(),
             |stream| {
-                serialize_into(stream, &2323_u32)?;
+                serialize_into(stream, &2323_u32, BANK_SNAPSHOT_CONFIG)?;
                 Ok(())
             },
         )
@@ -1871,7 +1843,7 @@ mod tests {
             expected_consumed_size - 1,
             &IoSetupState::default(),
             |stream| {
-                serialize_into(stream, &2323_u32)?;
+                serialize_into(stream, &2323_u32, BANK_SNAPSHOT_CONFIG)?;
                 Ok(())
             },
         );
@@ -1889,7 +1861,7 @@ mod tests {
             expected_consumed_size,
             &IoSetupState::default(),
             |stream| {
-                serialize_into(stream, &expected_data)?;
+                serialize_into(stream, &expected_data, BANK_SNAPSHOT_CONFIG)?;
                 Ok(())
             },
         )
@@ -1904,8 +1876,9 @@ mod tests {
             &snapshot_root_paths,
             expected_consumed_size,
             |stream| {
-                Ok(deserialize_wincode_from::<_, u32>(
+                Ok(deserialize_from::<u32, _>(
                     &mut *stream.full_snapshot_stream,
+                    BANK_SNAPSHOT_CONFIG,
                 )?)
             },
         )
@@ -1924,7 +1897,7 @@ mod tests {
             expected_consumed_size,
             &IoSetupState::default(),
             |stream| {
-                serialize_into(stream, &expected_data)?;
+                serialize_into(stream, &expected_data, BANK_SNAPSHOT_CONFIG)?;
                 Ok(())
             },
         )
@@ -1939,8 +1912,9 @@ mod tests {
             &snapshot_root_paths,
             expected_consumed_size - 1,
             |stream| {
-                Ok(deserialize_wincode_from::<_, u32>(
+                Ok(deserialize_from::<u32, _>(
                     &mut *stream.full_snapshot_stream,
+                    BANK_SNAPSHOT_CONFIG,
                 )?)
             },
         );
@@ -1960,7 +1934,11 @@ mod tests {
             |stream| {
                 // Write two u32s (in one call, since the wincode writer finalizes on finish) so
                 // the file has trailing bytes left over after a single-u32 deserialize.
-                serialize_into(&mut *stream, &(expected_data, expected_data))?;
+                serialize_into(
+                    &mut *stream,
+                    &(expected_data, expected_data),
+                    BANK_SNAPSHOT_CONFIG,
+                )?;
                 Ok(())
             },
         )
@@ -1975,8 +1953,9 @@ mod tests {
             &snapshot_root_paths,
             expected_consumed_size * 2,
             |stream| {
-                Ok(deserialize_wincode_from::<_, u32>(
+                Ok(deserialize_from::<u32, _>(
                     &mut *stream.full_snapshot_stream,
+                    BANK_SNAPSHOT_CONFIG,
                 )?)
             },
         );
@@ -2832,7 +2811,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_stale_storages() {
+    fn test_collect_storages_and_prune_stale() {
         let account_path = tempfile::TempDir::new().unwrap();
         // Files that belong to the snapshot.
         let append_vec_1_keep = account_path.path().join("101.1");
@@ -2874,11 +2853,21 @@ mod tests {
             ],
         };
         let storages_map = storages_list_to_map(&storages_list);
-        prune_stale_storages(
+        let mut storages = collect_storages_and_prune_stale(
             slice::from_ref(&account_path.path().to_path_buf()),
             &storages_map,
         )
         .unwrap();
+        storages.sort_by(|a, b| a.0.cmp(&b.0));
+        let storage_paths: Vec<_> = storages.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            storage_paths,
+            [
+                append_vec_1_keep.clone(),
+                split_3_meta_keep.clone(),
+                split_4_meta_only_keep.clone(),
+            ],
+        );
 
         assert!(append_vec_1_keep.exists());
         assert!(!append_vec_2_prune.exists());
@@ -2889,5 +2878,25 @@ mod tests {
         assert!(!split_5_meta_prune.exists());
         assert!(!split_5_data_prune.exists());
         assert!(non_storage_keep.exists());
+    }
+
+    #[test]
+    fn test_collect_storages_and_prune_stale_missing_files() {
+        let account_path = tempfile::TempDir::new().unwrap();
+        let account_paths = [account_path.path().to_path_buf()];
+        let storages_map = HashMap::from([(
+            (123, 456),
+            StorageListItem::Split {
+                slot: 123,
+                id: 456,
+                has_data_file: true,
+            },
+        )]);
+        let err = collect_storages_and_prune_stale(&account_paths, &storages_map).unwrap_err();
+        assert!(err.to_string().contains("found 0 of 1 expected storages"));
+
+        fs::write(account_path.path().join("123.456.data"), b"x").unwrap();
+        let err = collect_storages_and_prune_stale(&account_paths, &storages_map).unwrap_err();
+        assert!(err.to_string().contains("found 0 of 1 expected storages"));
     }
 }

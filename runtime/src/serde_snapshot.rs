@@ -47,6 +47,7 @@ use {
     wincode::{
         ReadResult, SchemaRead, SchemaReadOwned, SchemaWrite, WriteResult,
         adapter::{DefaultOnEmptyRead, DiscardSeq},
+        config::Config,
         io::{Reader, std_write::WriteAdapter},
         len::BincodeLen,
     },
@@ -72,8 +73,26 @@ pub(crate) use {
     storages_list::{LegacyStoragesList, StorageListItem, StoragesList},
 };
 
-const MAX_STREAM_SIZE: usize = 32 * 1024 * 1024 * 1024;
-type MaxStreamSizeConfig = wincode::config::Configuration<true, MAX_STREAM_SIZE>;
+type SnapshotConfig<const PREALLOCATION_SIZE_LIMIT: usize> =
+    wincode::config::Configuration<true, PREALLOCATION_SIZE_LIMIT>;
+
+// Each limit caps the in-memory size of a single collection. Current sizes come from a mainnet
+// snapshot at slot 452539277.
+/// Stake delegations from older writers are the largest, at 133 MB for 1.39M stake accounts
+/// (96 B each) in the manifest's stakes field, so the limit allows 11M stake accounts. Current
+/// writers leave that field empty.
+pub(crate) const BANK_SNAPSHOT_CONFIG: SnapshotConfig<{ 1 << 30 }> = SnapshotConfig::new();
+/// One blockhash's statuses in one slot are the largest, at 66 KB for 1178 statuses (56 B each),
+/// so the limit allows 19M statuses per slot under a single blockhash.
+pub(crate) const STATUS_CACHE_CONFIG: SnapshotConfig<{ 1 << 30 }> = SnapshotConfig::new();
+/// The list of storages is the largest, at 20.6 MB for 430k storages (48 B each), so the limit
+/// allows 5.6M storages. Each storage's list of obsolete accounts (24 B each) has its own limit
+/// of 11M accounts.
+pub(crate) const OBSOLETE_ACCOUNTS_CONFIG: SnapshotConfig<{ 256 << 20 }> = SnapshotConfig::new();
+/// The list takes 6.9 MB for 430k storages (16 B each), so the limit allows 4.2M storages.
+pub(crate) const STORAGES_LIST_CONFIG: SnapshotConfig<{ 64 << 20 }> = SnapshotConfig::new();
+/// The list takes 16 B for its single hint, so the limit allows 8k hints.
+pub(crate) const STARTUP_HINTS_CONFIG: SnapshotConfig<{ 128 << 10 }> = SnapshotConfig::new();
 
 /// A slot paired with its account storage entries; only kept to name the wire shape of the
 /// no-longer-used storage entries map in [`AccountsDbFields`] and [`SerializableAccountsDb`].
@@ -98,21 +117,17 @@ pub(crate) struct SlotAccountStorageEntries {
     derive(SchemaWrite, StableAbi, StableAbiSample)
 )]
 #[derive(Debug, SchemaRead)]
-pub(crate) struct AccountsDbFields(
+struct AccountsDbFields(
     /// unused storage entries map, skipped without allocating a backing `Vec`, as old snapshots
     /// still carry a populated one; sampled empty, so the abi digests pin its wire shape only
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
     #[wincode(with = "DiscardSeq<SlotAccountStorageEntries, BincodeLen>")]
     Vec<SlotAccountStorageEntries>,
-    u64, // unused, formerly write_version
-    Slot,
+    u64,  // unused, formerly write_version
+    Slot, // unused
     BankHashInfo,
-    /// all slots that were roots within the last epoch
-    #[wincode(with = "DefaultOnEmptyRead<Vec<Slot>>")]
-    Vec<Slot>,
-    /// slots that were roots within the last epoch for which we care about the hash value
-    #[wincode(with = "DefaultOnEmptyRead<Vec<(Slot, Hash)>>")]
-    Vec<(Slot, Hash)>,
+    #[wincode(with = "DefaultOnEmptyRead<Vec<Slot>>")] Vec<Slot>, // unused
+    #[wincode(with = "DefaultOnEmptyRead<Vec<(Slot, Hash)>>")] Vec<(Slot, Hash)>, // unused
 );
 
 #[repr(C)]
@@ -352,58 +367,20 @@ impl SnapshotBankFields {
     }
 }
 
-/// Helper type to wrap AccountsDbFields when reconstructing AccountsDb from either just a full
-/// snapshot, or both a full and incremental snapshot
-#[derive(Debug)]
-pub struct SnapshotAccountsDbFields {
-    full_snapshot_accounts_db_fields: AccountsDbFields,
-    incremental_snapshot_accounts_db_fields: Option<AccountsDbFields>,
-}
-
-impl SnapshotAccountsDbFields {
-    pub(crate) fn new(
-        full_snapshot_accounts_db_fields: AccountsDbFields,
-        incremental_snapshot_accounts_db_fields: Option<AccountsDbFields>,
-    ) -> Self {
-        Self {
-            full_snapshot_accounts_db_fields,
-            incremental_snapshot_accounts_db_fields,
-        }
-    }
-
-    /// Extract final bank hash info from full and incremental accounts db fields.
-    ///
-    /// If there is no incremental snapshot, this returns the field from the full snapshot.
-    /// Otherwise, gets it from the incremental snapshot.
-    fn into_bank_hash_info(self) -> BankHashInfo {
-        let AccountsDbFields(
-            _snapshot_storages,
-            _snapshot_write_version,
-            _snapshot_slot,
-            snapshot_bank_hash_info,
-            _snapshot_historical_roots,
-            _snapshot_historical_roots_with_hash,
-        ) = self
-            .incremental_snapshot_accounts_db_fields
-            .unwrap_or(self.full_snapshot_accounts_db_fields);
-        snapshot_bank_hash_info
-    }
-}
-
-pub(crate) fn serialize_into<W, T>(writer: W, value: &T) -> WriteResult<()>
+pub(crate) fn serialize_into<T, C>(writer: impl Write, value: &T, config: C) -> WriteResult<()>
 where
-    W: Write,
-    T: SchemaWrite<MaxStreamSizeConfig, Src = T>,
+    T: SchemaWrite<C, Src = T>,
+    C: Config,
 {
-    wincode::config::serialize_into(WriteAdapter::new(writer), value, MaxStreamSizeConfig::new())
+    wincode::config::serialize_into(WriteAdapter::new(writer), value, config)
 }
 
-pub(crate) fn deserialize_wincode_from<'a, R, T>(reader: R) -> ReadResult<T>
+pub(crate) fn deserialize_from<'a, T, C>(reader: impl Reader<'a>, config: C) -> ReadResult<T>
 where
-    R: Reader<'a>,
-    T: SchemaReadOwned<MaxStreamSizeConfig, Dst = T>,
+    T: SchemaReadOwned<C, Dst = T>,
+    C: Config,
 {
-    wincode::config::deserialize_from(reader, MaxStreamSizeConfig::new())
+    wincode::config::deserialize_from(reader, config)
 }
 
 /// Extra fields that are deserialized from the end of snapshots.
@@ -489,7 +466,7 @@ struct DeserializableBankSnapshot {
 
 impl DeserializableBankSnapshot {
     /// Folds the extra fields into the bank fields; errors if `unused_epoch_stakes` is non-empty.
-    fn into_fields(self) -> wincode::ReadResult<(BankFieldsToDeserialize, AccountsDbFields)> {
+    fn into_fields(self) -> wincode::ReadResult<BankFieldsToDeserialize> {
         let Self {
             bank,
             accounts_db,
@@ -510,6 +487,7 @@ impl DeserializableBankSnapshot {
             block_id,
         } = extra_fields;
 
+        bank_fields.bank_hash_stats = accounts_db.3.stats;
         bank_fields.fee_rate_governor = bank_fields
             .fee_rate_governor
             .clone_with_lamports_per_signature(lamports_per_signature);
@@ -519,39 +497,32 @@ impl DeserializableBankSnapshot {
             .into();
         bank_fields.block_id = block_id;
 
-        Ok((bank_fields, accounts_db))
+        Ok(bank_fields)
     }
 }
 
 pub(crate) fn fields_from_stream<R: Read>(
     snapshot_stream: &mut BufReader<R>,
-) -> wincode::ReadResult<(BankFieldsToDeserialize, AccountsDbFields)> {
-    deserialize_wincode_from::<_, DeserializableBankSnapshot>(snapshot_stream)?.into_fields()
+) -> wincode::ReadResult<BankFieldsToDeserialize> {
+    deserialize_from::<DeserializableBankSnapshot, _>(snapshot_stream, BANK_SNAPSHOT_CONFIG)?
+        .into_fields()
 }
 
 #[cfg(feature = "dev-context-only-utils")]
 pub(crate) fn fields_from_streams(
     snapshot_streams: &mut SnapshotStreams<impl Read>,
-) -> wincode::ReadResult<(SnapshotBankFields, SnapshotAccountsDbFields)> {
-    let (full_snapshot_bank_fields, full_snapshot_accounts_db_fields) =
-        fields_from_stream(snapshot_streams.full_snapshot_stream)?;
-    let (incremental_snapshot_bank_fields, incremental_snapshot_accounts_db_fields) =
-        snapshot_streams
-            .incremental_snapshot_stream
-            .as_mut()
-            .map(|stream| fields_from_stream(stream))
-            .transpose()?
-            .unzip();
+) -> wincode::ReadResult<SnapshotBankFields> {
+    let full_snapshot_bank_fields = fields_from_stream(snapshot_streams.full_snapshot_stream)?;
+    let incremental_snapshot_bank_fields = snapshot_streams
+        .incremental_snapshot_stream
+        .as_mut()
+        .map(|stream| fields_from_stream(stream))
+        .transpose()?;
 
-    let snapshot_bank_fields = SnapshotBankFields {
+    Ok(SnapshotBankFields {
         full: full_snapshot_bank_fields,
         incremental: incremental_snapshot_bank_fields,
-    };
-    let snapshot_accounts_db_fields = SnapshotAccountsDbFields {
-        full_snapshot_accounts_db_fields,
-        incremental_snapshot_accounts_db_fields,
-    };
-    Ok((snapshot_bank_fields, snapshot_accounts_db_fields))
+    })
 }
 
 /// This struct contains side-info while reconstructing the bank from streams
@@ -575,17 +546,18 @@ pub(crate) fn bank_from_streams<R>(
 where
     R: Read,
 {
-    let (bank_fields, accounts_db_fields) = fields_from_streams(snapshot_streams)?;
+    let bank_fields = fields_from_streams(snapshot_streams)?;
     let (bank, info) = reconstruct_bank_from_fields(
         bank_fields,
-        accounts_db_fields,
         genesis_config,
         runtime_config,
         accounts_db,
+        crate::snapshot_bank_utils::index_generator(
+            limit_load_slot_count_from_snapshot,
+            verify_index,
+        ),
         debug_keys,
         None, // leader_for_tests
-        limit_load_slot_count_from_snapshot,
-        verify_index,
     )?;
     Ok((
         bank,
@@ -651,15 +623,14 @@ pub fn serialize_bank_snapshot_into(
     bank_hash_stats: BankHashStats,
     extra_fields: ExtraFieldsToSerialize,
 ) -> wincode::WriteResult<()> {
-    let slot = bank_fields.slot;
     let snapshot = SerializableBankSnapshot {
         bank: SerializableVersionedBank::from(bank_fields),
-        accounts_db: SerializableAccountsDb::new(slot, bank_hash_stats),
+        accounts_db: SerializableAccountsDb::new(bank_hash_stats),
         extra_fields,
     };
     // The caller reports the time spent here, e.g. as `bank_serialize_us` in the
     // `snapshot_bank` datapoint.
-    serialize_into(stream, &snapshot)
+    serialize_into(stream, &snapshot, BANK_SNAPSHOT_CONFIG)
 }
 
 // Serializable counterpart of `AccountsDbFields`. Sync fields with `AccountsDbFields`!
@@ -680,17 +651,15 @@ struct SerializableAccountsDb {
     /// wire shape only
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Vec::new()"))]
     unused_accounts_storage_entries: Vec<SlotAccountStorageEntries>,
-    unused_write_version: u64, // unused, formerly write_version
-    slot: Slot,
+    unused_write_version: u64,
+    unused_slot: Slot,
     bank_hash_info: BankHashInfo,
-    /// all slots that were roots within the last epoch
-    historical_roots: Vec<Slot>,
-    /// slots that were roots within the last epoch for which we care about the hash value
-    historical_roots_with_hash: Vec<(Slot, Hash)>,
+    unused_collection1: Vec<Slot>,
+    unused_collection2: Vec<(Slot, Hash)>,
 }
 
 impl SerializableAccountsDb {
-    fn new(slot: Slot, bank_hash_stats: BankHashStats) -> Self {
+    fn new(bank_hash_stats: BankHashStats) -> Self {
         let bank_hash_info = BankHashInfo {
             unused_accounts_delta_hash: [0; 32],
             unused_accounts_hash: [0; 32],
@@ -699,10 +668,10 @@ impl SerializableAccountsDb {
         SerializableAccountsDb {
             unused_accounts_storage_entries: Vec::default(),
             unused_write_version: 0,
-            slot,
+            unused_slot: 0,
             bank_hash_info,
-            historical_roots: Vec::default(),
-            historical_roots_with_hash: Vec::default(),
+            unused_collection1: Vec::default(),
+            unused_collection2: Vec::default(),
         }
     }
 }
@@ -719,14 +688,12 @@ pub(crate) struct ReconstructedBankInfo {
 
 pub(crate) fn reconstruct_bank_from_fields(
     bank_fields: SnapshotBankFields,
-    snapshot_accounts_db_fields: SnapshotAccountsDbFields,
     genesis_config: &GenesisConfig,
     runtime_config: &RuntimeConfig,
     accounts_db: AccountsDb,
+    generate_index: impl FnOnce(&AccountsDb) -> IndexGenerationInfo,
     debug_keys: Option<Arc<HashSet<Pubkey>>>,
     leader_for_tests: Option<SlotLeader>,
-    limit_load_slot_count_from_snapshot: Option<usize>,
-    verify_index: bool,
 ) -> Result<(Bank, ReconstructedBankInfo), SnapshotError> {
     let mut bank_fields = bank_fields.collapse_into();
     // Epoch stakes take several seconds to reconstruct, do it in parallel with loading accountsdb
@@ -739,13 +706,8 @@ pub(crate) fn reconstruct_bank_from_fields(
                 .map(|(epoch, stakes)| (epoch, stakes.into()))
                 .collect()
         })?;
-    let (accounts_db, reconstructed_accounts_db_info) = reconstruct_accountsdb_from_fields(
-        snapshot_accounts_db_fields,
-        accounts_db,
-        limit_load_slot_count_from_snapshot,
-        verify_index,
-    )?;
-    bank_fields.bank_hash_stats = reconstructed_accounts_db_info.bank_hash_stats;
+    let (accounts_db, reconstructed_accounts_db_info) =
+        reconstruct_accountsdb_from_fields(accounts_db, generate_index)?;
 
     let bank_rc = BankRc::new(Accounts::new(Arc::new(accounts_db)));
     let runtime_config = Arc::new(runtime_config.clone());
@@ -866,17 +828,12 @@ pub struct ReconstructedAccountsDbInfo {
     /// Stake and vote program accounts found while building the index,
     /// keyed by owner.
     pub pubkeys_by_owner: ahash::HashMap<Pubkey, Vec<Pubkey>>,
-    pub bank_hash_stats: BankHashStats,
 }
 
 fn reconstruct_accountsdb_from_fields(
-    snapshot_accounts_db_fields: SnapshotAccountsDbFields,
     accounts_db: AccountsDb,
-    limit_load_slot_count_from_snapshot: Option<usize>,
-    verify_index: bool,
+    generate_index: impl FnOnce(&AccountsDb) -> IndexGenerationInfo,
 ) -> Result<(AccountsDb, ReconstructedAccountsDbInfo), SnapshotError> {
-    let snapshot_bank_hash_info = snapshot_accounts_db_fields.into_bank_hash_info();
-
     // Ensure all account paths exist
     for path in &accounts_db.paths {
         std::fs::create_dir_all(path)
@@ -890,17 +847,7 @@ fn reconstruct_accountsdb_from_fields(
         calculated_accounts_lt_hash,
         calculated_capitalization,
         pubkeys_by_owner,
-    } = rayon::ThreadPoolBuilder::new()
-        .thread_name(|i| format!("rayonGenIndex{i:02}"))
-        .build()
-        .expect("new rayon threadpool")
-        .install(|| {
-            accounts_db.generate_index(
-                limit_load_slot_count_from_snapshot,
-                verify_index,
-                &[solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()],
-            )
-        });
+    } = generate_index(&accounts_db);
     info!("Building accounts index... Done in {:?}", start.elapsed());
 
     Ok((
@@ -910,7 +857,6 @@ fn reconstruct_accountsdb_from_fields(
             calculated_accounts_lt_hash,
             calculated_capitalization,
             pubkeys_by_owner,
-            bank_hash_stats: snapshot_bank_hash_info.stats,
         },
     ))
 }

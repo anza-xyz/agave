@@ -114,7 +114,6 @@ members = [
     "transaction-status",
     "transaction-status-client-types",
     "turbine",
-    "udp-client",
     "unified-scheduler-logic",
     "unified-scheduler-pool",
     "validator",
@@ -229,7 +228,7 @@ agave-xdp = { path = "xdp", version = "=5.0.0-alpha.1", features = ["agave-unsta
 agave-xdp-ebpf = { path = "xdp-ebpf", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 ahash = "0.8.12"
 allocator-api2 = "0.2.16"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arbitrary = "1.5.0"
 arc-swap = "1.9.5"
 arrayref = "0.3.9"
@@ -251,7 +250,7 @@ bs58 = { version = "0.5.1", default-features = false }
 bv = "0.11.1"
 bytemuck = "1.25.2"
 bytemuck_derive = "1.12.1"
-bytes = "1.12.1"
+bytes = "1.12.2"
 bytesize = "2.7.0"
 bzip2 = "0.6.1"
 caps = "0.5.6"
@@ -264,14 +263,14 @@ crossbeam-channel = "0.5.17"
 crossbeam-queue = "0.3.14"
 crossbeam-utils = "0.8.23"
 csv = "1.4.0"
-ctrlc = "3.5.2"
+ctrlc = "3.5.3"
 dashmap = "6.2.1"
 derive_more = { version = "2.1.1", features = ["full"] }
 dialoguer = "0.12.0"
 dirs-next = "2.0.0"
 eager = "0.1.0"
 enum-iterator = "2.3.0"
-env_logger = "0.11.11"
+env_logger = "0.11.12"
 fd-lock = "4.0.4"
 five8 = "1.0.0"
 flate2 = "1.1.11"
@@ -294,16 +293,17 @@ itertools = "0.15.0"
 jemalloc-ctl = { package = "tikv-jemalloc-ctl", version = "0.6.0", features = ["stats"] }
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.6.0" }
 jemallocator = { package = "tikv-jemallocator", version = "0.6.0", features = ["unprefixed_malloc_on_supported_platforms", "stats"] }
-json5 = "1.3.7"
+json5 = "1.3.8"
 jsonrpc-core = "18.0.0"
 jsonrpc-core-client = "18.0.0"
 jsonrpc-derive = "18.0.0"
 jsonrpc-http-server = "18.0.0"
 jsonrpc-ipc-server = "18.0.0"
 jsonrpc-pubsub = "18.0.0"
+k256 = "0.14.0"
 lazy-lru = "0.1.3"
 libc = "0.2.191"
-libloading = "0.9.0"
+libloading = "0.9.1"
 libsecp256k1 = { version = "0.7.2", default-features = false, features = ["std", "static-context"] }
 log = "0.4.35"
 lru = "0.19.0"
@@ -312,7 +312,7 @@ memmap2 = "0.9.12"
 min-max-heap = "1.3.0"
 mockall = "0.15.0"
 modular-bitfield = "0.13.1"
-nix = "0.31.3"
+nix = "0.32.0"
 num-derive = "0.5"
 num-traits = "0.2.19"
 num_cpus = "1.17.0"
@@ -324,18 +324,18 @@ predicates = "3.1"
 pretty-hex = "0.4.2"
 pretty_assertions = "1.4.1"
 proptest = "1.11"
-prost = "0.14.4"
-prost-types = "0.14.4"
+prost = "0.14.6"
+prost-types = "0.14.6"
 protobuf-src = "1.1.0"
 protosol = "=17.0.0"
 qualifier_attr = { version = "0.2.2", default-features = false }
-quinn = { package = "anza-quinn", version = "=0.11.12-vendor.1" }
-quinn-proto = { package = "anza-quinn-proto", version = "=0.11.19-vendor.1" }
+quinn = { package = "anza-quinn", version = "=0.11.12-vendor.2" }
+quinn-proto = { package = "anza-quinn-proto", version = "=0.11.19-vendor.2" }
 rand = "0.9.4"
 rand_chacha = "0.9.0"
 rayon = "1.12.0"
 reed-solomon-erasure = "6.0.0"
-regex = "1.13.1"
+regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false }
 reqwest-middleware = "0.4.2"
 rpassword = "7.5.5"
@@ -355,17 +355,17 @@ shaq = { version = "5.1.1" }
 shuttle = "0.9.3"
 signal-hook = "0.4.6"
 slab = "0.4.12"
-smallvec = { version = "1.16.5", default-features = false, features = ["union"] }
+smallvec = { version = "1.16.6", default-features = false, features = ["union"] }
 smpl_jwt = "0.9.0"
 socket2 = "0.6.5"
 soketto = "0.8"
 solana-account = "5.4.0"
 solana-account-decoder = { path = "account-decoder", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-account-decoder-client-types = { path = "account-decoder-client-types", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-account-info = "3.1.1"
+solana-account-info = "3.2.0"
 solana-account-view = "3.0.0"
 solana-accounts-db = { path = "accounts-db", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-address = "2.9.0"
+solana-address = "2.9.1"
 solana-address-lookup-table-interface = "4.0.0"
 solana-banks-client = { path = "banks-client", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-banks-interface = { path = "banks-interface", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -373,7 +373,7 @@ solana-banks-server = { path = "banks-server", version = "=5.0.0-alpha.1", featu
 solana-big-mod-exp = "4.0.0"
 solana-blake3-hasher = "3.1.0"
 solana-bloom = { path = "bloom", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-bls-signatures = { version = "4.0.2", features = ["serde"] }
+solana-bls-signatures = { version = "4.1.0", features = ["portable", "serde"] }
 solana-bls12-381-syscall = "0.1.1"
 solana-bn254 = "3.2.1"
 solana-borsh = "3.0.2"
@@ -450,14 +450,14 @@ solana-nonce = "3.4.0"
 solana-nonce-account = { version = "5.0.0", default-features = false }
 solana-notifier = { path = "notifier", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-offchain-message = "4.0.0"
-solana-packet = "4.4.1"
+solana-packet = "4.5.0"
 solana-perf = { path = "perf", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-poh = { path = "poh", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-poh-config = "3.1.1"
 solana-poseidon = "5.0.1"
 solana-precompile-error = "3.0.0"
 solana-presigner = "4.0.0"
-solana-program = { version = "5.2.0", default-features = false }
+solana-program = { version = "6.0.0", default-features = false, features = ["wincode"] }
 solana-program-binaries = { path = "program-binaries", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-program-entrypoint = "3.1.1"
 solana-program-error = "3.0.1"
@@ -531,13 +531,12 @@ solana-transaction-error = "4.1.0"
 solana-transaction-status = { path = "transaction-status", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-transaction-status-client-types = { path = "transaction-status-client-types", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-turbine = { path = "turbine", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-udp-client = { path = "udp-client", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-unified-scheduler-logic = { path = "unified-scheduler-logic", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-unified-scheduler-pool = { path = "unified-scheduler-pool", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-validator-exit = "3.0.0"
 solana-version = { path = "version", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-vote = { path = "vote", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-vote-interface = "7.3.0"
+solana-vote-interface = "7.4.0"
 solana-vote-program = { path = "programs/vote", version = "=5.0.0-alpha.1", default-features = false, features = ["agave-unstable-api"] }
 solana-wincode-varint = "1.1.0"
 solana-zk-elgamal-proof-interface = "1.0.0"
@@ -578,12 +577,12 @@ tungstenite = "0.28.0"
 ur-parse-lib = { version = "1.0.9", default-features = false, features = ["std"] }
 ur-registry = { version = "1.0.9", default-features = false, features = ["std"] }
 uriparse = "0.6.4"
-url = "2.5.8"
+url = "2.5.9"
 winapi = "0.3.8"
 wincode = { version = "0.6.3", features = ["derive"] }
 winreg = "0.55"
 xxhash-rust = "0.8.5"
-zstd = "0.14.3"
+zstd = "0.14.4"
 
 [profile.dev]
 debug = "line-tables-only"

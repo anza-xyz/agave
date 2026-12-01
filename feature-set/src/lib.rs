@@ -47,7 +47,6 @@ pub struct FeatureSnapshot {
     pub alpenglow_fast_leader_handover: bool,
     pub disable_zk_elgamal_proof_program: bool,
     pub reenable_zk_elgamal_proof_program: bool,
-    pub raise_block_limits_to_100m: bool,
     pub raise_cpi_nesting_limit_to_8: bool,
     pub provide_instruction_data_offset_in_vm_r2: bool,
     pub create_account_allow_prefund: bool,
@@ -81,7 +80,11 @@ pub struct FeatureSnapshot {
     pub replace_ata_with_p_ata: bool,
     pub increase_tx_v1_account_lock_limit: bool,
     pub invoke_signed_v2: bool,
-    pub loaderv3_programdata_size_floor: bool,
+    pub raise_block_limit_200ms_60m: bool,
+    pub raise_block_limit_200ms_70m: bool,
+    pub raise_block_limit_200ms_80m: bool,
+    pub raise_block_limit_200ms_90m: bool,
+    pub raise_block_limit_200ms_100m: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -138,7 +141,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             alpenglow_fast_leader_handover: is_active(&alpenglow_fast_leader_handover::ID),
             disable_zk_elgamal_proof_program: is_active(&disable_zk_elgamal_proof_program::ID),
             reenable_zk_elgamal_proof_program: is_active(&reenable_zk_elgamal_proof_program::ID),
-            raise_block_limits_to_100m: is_active(&raise_block_limits_to_100m::ID),
             raise_cpi_nesting_limit_to_8: is_active(&raise_cpi_nesting_limit_to_8::ID),
             provide_instruction_data_offset_in_vm_r2: is_active(
                 &provide_instruction_data_offset_in_vm_r2::ID,
@@ -186,7 +188,11 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
             increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
             invoke_signed_v2: is_active(&invoke_signed_v2::ID),
-            loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
+            raise_block_limit_200ms_60m: is_active(&raise_block_limit_200ms_60m::ID),
+            raise_block_limit_200ms_70m: is_active(&raise_block_limit_200ms_70m::ID),
+            raise_block_limit_200ms_80m: is_active(&raise_block_limit_200ms_80m::ID),
+            raise_block_limit_200ms_90m: is_active(&raise_block_limit_200ms_90m::ID),
+            raise_block_limit_200ms_100m: is_active(&raise_block_limit_200ms_100m::ID),
         }
     }
 }
@@ -346,7 +352,76 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
-            loaderv3_programdata_size_floor: snapshot.loaderv3_programdata_size_floor,
+        }
+    }
+
+    // WARNING: Lossy conversion
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn from_runtime_features(runtime_features: &SVMFeatureSet) -> Self {
+        macro_rules! from_fields {
+            ($($field:ident),* $(,)?) => {{
+                // These two share their first 8 bytes, which is how conformance
+                // fixtures identify a feature, so leave both inactive.
+                let SVMFeatureSet {
+                    disable_sbpf_v0_execution: _,
+                    reenable_sbpf_v0_execution: _,
+                    $($field),*
+                } = *runtime_features;
+                let mut feature_set = Self::default();
+                $(
+                    if $field {
+                        feature_set.activate(&$field::id(), 0);
+                    }
+                )*
+                feature_set
+            }};
+        }
+        from_fields! {
+            move_precompile_verification_to_svm,
+            virtual_address_space_adjustments,
+            account_data_direct_mapping,
+            enable_bpf_loader_set_authority_checked_ix,
+            deplete_cu_meter_on_vm_failure,
+            blake3_syscall_enabled,
+            disable_fees_sysvar,
+            enable_alt_bn128_compression_syscall,
+            enable_alt_bn128_syscall,
+            enable_big_mod_exp_syscall,
+            enable_get_epoch_stake_syscall,
+            enable_poseidon_syscall,
+            disable_sbpf_v0_v1_v2_deployment,
+            get_sysvar_syscall_enabled,
+            last_restart_slot_sysvar,
+            remaining_compute_units_syscall_enabled,
+            remove_bpf_loader_incorrect_program_id,
+            move_stake_and_move_lamports_ixs,
+            deprecate_legacy_vote_ixs,
+            simplify_alt_bn128_syscall_error_codes,
+            fix_alt_bn128_multiplication_input_length,
+            formalize_loaded_transaction_data_size,
+            disable_zk_elgamal_proof_program,
+            reenable_zk_elgamal_proof_program,
+            raise_cpi_nesting_limit_to_8,
+            increase_cpi_account_info_limit,
+            poseidon_enforce_padding,
+            fix_alt_bn128_pairing_length_check,
+            alt_bn128_little_endian,
+            create_account_allow_prefund,
+            bls_pubkey_management_in_vote_account,
+            enable_alt_bn128_g2_syscalls,
+            block_revenue_sharing,
+            vote_account_initialize_v2,
+            direct_account_pointers_in_program_input,
+            enable_sha512_syscall,
+            relax_fee_payer_constraint,
+            loader_v3_set_program_data_to_elf_length,
+            early_instruction_trace_overflow_detection,
+            unbound_loader_v3_instruction_data,
+            pass_input_metadata_in_vm_r3_r5,
+            secp256r1_syscall_enabled,
+            loader_v3_allow_prefunded_programdata,
+            loader_v3_remove_extend_program,
+            invoke_signed_v2,
         }
     }
 }
@@ -1607,6 +1682,26 @@ pub mod loaderv3_programdata_size_floor {
     solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
 }
 
+pub mod raise_block_limit_200ms_60m {
+    solana_pubkey::declare_id!("iBRL9Qs3HzfcseQX3qveEVdSeWebqW9AT4UEoiTis1A");
+}
+
+pub mod raise_block_limit_200ms_70m {
+    solana_pubkey::declare_id!("iBRLacTyPUjZT3FbojPK8wVJmnaWzu3SiMktZxk4szT");
+}
+
+pub mod raise_block_limit_200ms_80m {
+    solana_pubkey::declare_id!("iBRLJsQJEcYfkvGkwUQMNGZNq32FmKEJcSgPHRygwtc");
+}
+
+pub mod raise_block_limit_200ms_90m {
+    solana_pubkey::declare_id!("iBRLLdADRxQBWUjSKf2tSStb4H3JDckTNCBtp5ohh4i");
+}
+
+pub mod raise_block_limit_200ms_100m {
+    solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2752,6 +2847,26 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             loaderv3_programdata_size_floor::id(),
             "Apply a minimum loaded data size to loader-v3 ProgramData accounts",
+        ),
+        (
+            raise_block_limit_200ms_60m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 60M CUs",
+        ),
+        (
+            raise_block_limit_200ms_70m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 70M CUs",
+        ),
+        (
+            raise_block_limit_200ms_80m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 80M CUs",
+        ),
+        (
+            raise_block_limit_200ms_90m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 90M CUs",
+        ),
+        (
+            raise_block_limit_200ms_100m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 100M CUs",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
