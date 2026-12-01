@@ -81,14 +81,18 @@ pub struct AccountsPrefetcher {
 }
 
 impl AccountsPrefetcher {
-    /// Starts the prefetch thread if its io_uring can be set up. Without it every pubkey is dropped
-    /// as disconnected.
+    /// Starts the prefetch thread if `enabled` and its io_uring can be set up. Without it every
+    /// pubkey is dropped as disconnected.
     ///
     /// Dropping this stops the thread and waits for it to finish its reads.
-    pub fn new(db: PrefetchDb) -> Self {
+    pub fn new(db: PrefetchDb, enabled: bool) -> Self {
         let exit = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(PrefetchAccountsStats::default());
-        let thread = start_prefetch_thread(db, Arc::clone(&stats), Arc::clone(&exit));
+        let thread = if enabled {
+            start_prefetch_thread(db, Arc::clone(&stats), Arc::clone(&exit))
+        } else {
+            None
+        };
         Self {
             thread,
             exit,
