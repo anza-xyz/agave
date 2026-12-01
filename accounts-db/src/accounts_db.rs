@@ -633,7 +633,7 @@ type AccountInfoAccountsIndex = AccountsIndex<AccountInfo, AccountInfo>;
 #[derive(Debug)]
 pub struct AccountsDb {
     /// Keeps tracks of index into AppendVec on a per slot basis
-    pub accounts_index: AccountInfoAccountsIndex,
+    pub accounts_index: Arc<AccountInfoAccountsIndex>,
 
     /// Some(offset) iff we want to squash old append vecs together into 'ancient append vecs'
     /// Some(offset) means for slots up to (max_slot - (slots_per_epoch - 'offset')), put them in ancient append vecs
@@ -643,13 +643,13 @@ pub struct AccountsDb {
     /// true iff we want to skip the initial hash calculation on startup
     pub skip_initial_hash_calc: bool,
 
-    pub storage: AccountStorage,
+    pub storage: Arc<AccountStorage>,
 
-    pub accounts_cache: AccountsCache,
+    pub accounts_cache: Arc<AccountsCache>,
 
     write_cache_limit_bytes: Option<u64>,
 
-    read_only_accounts_cache: ReadOnlyAccountsCache,
+    read_only_accounts_cache: Arc<ReadOnlyAccountsCache>,
 
     /// distribute the accounts across storage lists
     pub next_id: AtomicAccountsFileId,
@@ -788,7 +788,7 @@ impl AccountsDb {
         exit: Arc<AtomicBool>,
     ) -> Self {
         let accounts_index_config = accounts_db_config.index.unwrap_or_default();
-        let accounts_index = AccountsIndex::new(&accounts_index_config, exit);
+        let accounts_index = Arc::new(AccountsIndex::new(&accounts_index_config, exit));
 
         let (paths, temp_paths) = if paths.is_empty() {
             // Create a temporary set of accounts directories, used primarily
@@ -839,20 +839,20 @@ impl AccountsDb {
             account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
-            read_only_accounts_cache: ReadOnlyAccountsCache::new(
+            read_only_accounts_cache: Arc::new(ReadOnlyAccountsCache::new(
                 read_cache_size.0,
                 read_cache_size.1,
                 read_cache_evict_sample_size,
                 read_cache_num_shards,
-            ),
+            )),
             write_cache_limit_bytes: accounts_db_config.write_cache_limit_bytes,
             partitioned_epoch_rewards_config: accounts_db_config.partitioned_epoch_rewards_config,
             verify_index: accounts_db_config.verify_index,
             scan_filter_for_shrinking: accounts_db_config.scan_filter_for_shrinking,
             thread_pool_background,
             active_stats: ActiveStats::default(),
-            storage: AccountStorage::default(),
-            accounts_cache: AccountsCache::default(),
+            storage: Arc::default(),
+            accounts_cache: Arc::default(),
             uncleaned_pubkeys: DashMap::default(),
             next_id: AtomicAccountsFileId::new(0),
             shrink_candidate_slots: Mutex::new(ShrinkCandidates::default()),
