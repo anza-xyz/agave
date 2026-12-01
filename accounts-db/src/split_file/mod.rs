@@ -10,7 +10,8 @@ use {
         common::{DataLen, DataRef, ExternalDataOffset, FileOffset},
         data::{
             calculate_data_entry_stored_size, create_data_file, parse_data_entry, read_data_entry,
-            read_data_header, validate_data_entry_offset, write_data_entry,
+            read_data_header, validate_data_entry_bytes, validate_data_entry_offset,
+            write_data_entry,
         },
         meta::{
             META_ENTRY_FIXED_SIZE, META_ENTRY_OFFSET_ALIGNMENT, META_HEADER_SIZE, MetaEntryRef,
@@ -19,7 +20,7 @@ use {
             read_meta_entry_bytes, read_meta_header, should_store_account_data_in_meta_file,
             write_meta_entry,
         },
-        utils::{file_offset_from_logical, logical_offset_from_file},
+        utils::logical_offset_from_file,
     },
     crate::{
         account_storage::{
@@ -49,7 +50,10 @@ use {
         },
     },
 };
-pub use {common::LogicalOffset, error::Error as SplitFileError};
+pub use {
+    common::LogicalOffset, data::DATA_ENTRY_FIXED_SIZE, error::Error as SplitFileError,
+    utils::file_offset_from_logical,
+};
 
 pub static SPLIT_FILE_STATS: SplitFileStats = SplitFileStats {
     num_open: AtomicU64::new(0),
@@ -466,8 +470,9 @@ impl SplitFile {
     }
 
     /// Parses the account from `bytes`, as read by `read_meta_entry_bytes()`: the account, or the
-    /// read of its data entry from the data file
-    fn account_from_meta_entry<'a>(
+    /// read of its data entry from the data file. Errors if that data entry runs past the end of
+    /// the data file.
+    pub fn account_from_meta_entry<'a>(
         &self,
         bytes: &'a [u8],
     ) -> Result<AccountFromMetaEntry<'a>, SplitFileError> {
@@ -484,13 +489,39 @@ impl SplitFile {
                 data: &[],
             },
             DataRef::Inline(data) => AccountFromMetaEntry::Complete { account_meta, data },
-            DataRef::External(external_data_offset) => AccountFromMetaEntry::Partial {
-                address: *meta_entry.address,
-                account_meta,
-                data_offset: external_data_offset.0.0,
-                data_len: meta_entry.data_len.0 as usize,
-            },
+            DataRef::External(external_data_offset) => {
+                validate_data_entry_offset(
+                    self.data_len(),
+                    external_data_offset.0,
+                    meta_entry.data_len,
+                )?;
+                AccountFromMetaEntry::Partial {
+                    address: *meta_entry.address,
+                    account_meta,
+                    data_offset: external_data_offset.0.0,
+                    data_len: meta_entry.data_len.0 as usize,
+                }
+            }
         })
+    }
+
+    /// Checks a data entry read: `data_len` bytes of data, then the fixed portion into
+    /// `data_entry_fixed`
+    pub fn validate_data_entry_read(
+        &self,
+        address: &Pubkey,
+        data_len: usize,
+        num_bytes_read: usize,
+        data_entry_fixed: &[u8],
+    ) -> Result<(), SplitFileError> {
+        // the data length came from the meta entry's DataLen
+        let data_len = DataLen(data_len as u32);
+        Ok(validate_data_entry_bytes(
+            data_entry_fixed,
+            address,
+            data_len,
+            num_bytes_read,
+        )?)
     }
 
     /// Reads the data entry at `data_offset` from the data file, checks it is `address`'s, and

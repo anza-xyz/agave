@@ -5,8 +5,10 @@ use {
         account_info::{AccountInfo, Offset, StorageLocation},
         account_storage_entry::AccountStorageEntry,
         accounts_db::{AccountsFileId, LoadedAccount},
+        accounts_file::AccountsFile,
         accounts_index::account_map_entry::LockedSlotListItem,
     },
+    agave_fs::FileSize,
     dashmap::DashMap,
     log::trace,
     rand::seq::SliceRandom,
@@ -552,6 +554,22 @@ pub struct LoadedAccountAccessor {
     // AccountStorageEntry
     storage_entry: Arc<AccountStorageEntry>,
     offset: Offset,
+}
+
+/// What reading the account on a ring needs
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl LoadedAccountAccessor {
+    /// The offset of the account's meta entry in `meta_entry_file()`
+    pub(crate) fn meta_entry_file_offset(&self) -> FileSize {
+        self.storage_entry
+            .accounts
+            .meta_entry_file_offset(self.offset)
+    }
+
+    /// The file the account is stored in
+    pub(crate) fn accounts_file(&self) -> &AccountsFile {
+        &self.storage_entry.accounts
+    }
 }
 
 impl LoadedAccountAccessor {
