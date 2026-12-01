@@ -2,8 +2,6 @@
 //!   blockstore and retransmitting where required
 //!
 
-#[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 use {
     crate::{
         completed_data_sets_service::CompletedDataSetsSender,
@@ -113,13 +111,11 @@ const FEC_CHECK_CHANNEL_BUFFER_MS: u64 = 100;
 /// erasure set, so this holds `FEC_CHECK_CHANNEL_BUFFER_MS` of full slots.
 /// The insert thread blocks when the channel is full: a dropped message would
 /// leave its erasure sets unchecked and stall `consumed` of their slots.
-#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 const FEC_CHECK_CHANNEL_CAPACITY: usize =
     (MAX_FEC_SETS_PER_SLOT as u64 * FEC_CHECK_CHANNEL_BUFFER_MS / DEFAULT_MS_PER_SLOT) as usize;
 
 /// Erasure sets which received shreds in one inserted batch, sent from the
 /// insert thread to the FEC set check thread.
-#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 struct FecSetsToCheck {
     fec_sets: Vec<ErasureSetId>,
     inserted_at: Instant,
@@ -306,7 +302,6 @@ impl WindowServiceChannels {
     }
 }
 
-#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 pub(crate) struct WindowService {
     t_insert: JoinHandle<()>,
     t_check_fec_sets: JoinHandle<()>,
@@ -418,7 +413,6 @@ impl WindowService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     fn start_window_insert_thread(
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
@@ -482,7 +476,6 @@ impl WindowService {
     /// Recovers and checks the erasure sets inserted by the insert thread, and
     /// advances `SlotMeta::consumed` over the accepted ones.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     fn start_check_fec_sets_thread(
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
