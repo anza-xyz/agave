@@ -43,10 +43,7 @@ use {
         quic::{SpawnServerResult, SwQosQuicStreamerConfig, spawn_stake_weighted_qos_server},
         streamer::StakedNodes,
     },
-    solana_turbine::{
-        XdpSender as TurbineXdpSender,
-        broadcast_stage::{BroadcastStage, BroadcastStageType},
-    },
+    solana_turbine::{XdpSender as TurbineXdpSender, broadcast_stage::BroadcastStage},
     std::{
         collections::{HashMap, HashSet},
         net::{Ipv4Addr, UdpSocket},
@@ -282,7 +279,7 @@ impl Tpu {
                 (entry_receiver, None)
             };
 
-        let broadcast_stage = BroadcastStageType::Standard.new_broadcast_stage(
+        let broadcast_stage = BroadcastStage::new(
             broadcast_sockets,
             cluster_info.clone(),
             entry_receiver,

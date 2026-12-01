@@ -268,6 +268,24 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.get_bin(pubkey).get_internal_inner(pubkey, callback)
     }
 
+    /// Calls `f` under `pubkey`'s slot list lock if `slot` is its newest version
+    pub(crate) fn if_newest_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        slot: Slot,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.get_and_then(pubkey, |entry| {
+            let result = entry.and_then(|entry| {
+                let slot_list = entry.slot_list_read_lock();
+                self.latest_slot(None, &slot_list, None)
+                    .is_some_and(|newest| slot_list[newest].0 == slot)
+                    .then(f)
+            });
+            (false, result)
+        })
+    }
+
     /// Gets the index's entry for `pubkey`, with `ancestors`,
     /// and applies `callback` to it
     pub(crate) fn get_with_and_then<R>(
@@ -1860,6 +1878,55 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn test_if_newest_and_then_newest_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
+
+        // slot 2 is the newest version, so `f` runs
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 2, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, Some(42));
+        assert!(called);
+    }
+
+    #[test]
+    fn test_if_newest_and_then_older_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
+
+        // slot 1 is older than slot 2, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
+    }
+
+    #[test]
+    fn test_if_newest_and_then_absent_pubkey() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+
+        // `key` is not in the index, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
     }
 
     fn make_empty_token_account_data() -> Vec<u8> {
