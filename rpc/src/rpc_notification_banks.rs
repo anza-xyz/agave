@@ -169,6 +169,23 @@ impl NotificationBanks {
         }
     }
 
+    pub fn processed_chain(
+        &mut self,
+        slot: Slot,
+        bank_id: BankId,
+        forks: &BankForks,
+    ) -> NotificationBankChain {
+        // A queued commitment can outlive its bank. Do not capture a replacement
+        // that happens to have the same slot under that stale commitment.
+        if !forks
+            .get(slot)
+            .is_some_and(|bank| bank.bank_id() == bank_id)
+        {
+            return NotificationBankChain::default();
+        }
+        self.chain(slot, forks)
+    }
+
     pub fn chain(&mut self, slot: Slot, forks: &BankForks) -> NotificationBankChain {
         let Some(bank) = forks.get(slot).or_else(|| {
             self.roots

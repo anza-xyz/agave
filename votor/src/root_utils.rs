@@ -754,8 +754,10 @@ mod tests {
         assert!(forks.read().unwrap().get(1).is_none());
         assert!(blockstore.is_root(1));
         assert!(receiver.try_recv().is_err());
+        let bank_id = forks.read().unwrap().get(2).unwrap().bank_id();
         subscriptions.notify_subscribers(CommitmentSlots {
             slot: 2,
+            bank_id,
             root: 2,
             highest_confirmed_slot: 2,
             highest_super_majority_root: 2,
