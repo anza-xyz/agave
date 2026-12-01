@@ -89,7 +89,6 @@ pub enum VoteStateTargetVersion {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq)]
 enum TargetVoteState {
     V4(VoteStateV4),
     // New vote state versions will be added here...
@@ -100,12 +99,12 @@ enum TargetVoteState {
 /// * Converting vote state in-memory to target version
 /// * Operating on the vote state data agnostically
 /// * Serializing the resulting state to the vote account
-#[derive(Clone, Debug, PartialEq)]
-pub struct VoteStateHandler {
+pub struct VoteStateHandler<'borrow, 'context, 'ix_data> {
+    vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
     target_state: TargetVoteState,
 }
 
-impl VoteStateHandler {
+impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> {
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
@@ -316,17 +315,17 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn set_vote_account_state(
-        &self,
-        vote_account: &mut BorrowedInstructionAccount,
-    ) -> Result<(), InstructionError> {
-        match &self.target_state {
+    pub(crate) fn finish(self) -> Result<(), InstructionError> {
+        match self.target_state {
             TargetVoteState::V4(v4) => {
                 // If the account is not large enough to store the vote state, then attempt a realloc to make it large enough.
                 // The realloc can only proceed if the vote account has balance sufficient for rent exemption at the new size.
-                if (vote_account.get_data().len() < VoteStateV4::size_of())
-                    && (!vote_account.is_rent_exempt_at_data_length(VoteStateV4::size_of())
-                        || vote_account
+                if (self.vote_account.get_data().len() < VoteStateV4::size_of())
+                    && (!self
+                        .vote_account
+                        .is_rent_exempt_at_data_length(VoteStateV4::size_of())
+                        || self
+                            .vote_account
                             .set_data_length(VoteStateV4::size_of())
                             .is_err())
                 {
@@ -335,7 +334,7 @@ impl VoteStateHandler {
                     return Err(InstructionError::AccountNotRentExempt);
                 }
                 // Vote account is large enough to store the newest version of vote state
-                vote_account.set_state(&VoteStateVersionsRef::V4(v4))
+                self.vote_account.set_state(&VoteStateVersionsRef::V4(&v4))
             }
         }
     }
@@ -347,7 +346,7 @@ impl VoteStateHandler {
     }
 
     pub fn init_vote_account_state(
-        vote_account: &mut BorrowedInstructionAccount,
+        vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
         vote_init: &VoteInit,
         clock: &Clock,
         target_version: VoteStateTargetVersion,
@@ -356,14 +355,14 @@ impl VoteStateHandler {
             VoteStateTargetVersion::V4 => {
                 let vote_state =
                     VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
-                Self::new_v4(vote_state)
+                Self::new_v4(vote_state, vote_account)
             }
         };
-        handler.set_vote_account_state(vote_account)
+        handler.finish()
     }
 
     pub fn init_vote_account_state_v2(
-        vote_account: &mut BorrowedInstructionAccount,
+        vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
         vote_init: &VoteInitV2,
         inflation_rewards_collector: &Pubkey,
         block_revenue_collector: &Pubkey,
@@ -378,10 +377,10 @@ impl VoteStateHandler {
                     block_revenue_collector,
                     clock,
                 );
-                Self::new_v4(vote_state)
+                Self::new_v4(vote_state, vote_account)
             }
         };
-        handler.set_vote_account_state(vote_account)
+        handler.finish()
     }
 
     pub fn deinitialize_vote_account_state(
@@ -484,8 +483,12 @@ impl VoteStateHandler {
     }
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
+    pub(crate) fn new_v4(
+        vote_state: VoteStateV4,
+        vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
+    ) -> Self {
         Self {
+            vote_account,
             target_state: TargetVoteState::V4(vote_state),
         }
     }

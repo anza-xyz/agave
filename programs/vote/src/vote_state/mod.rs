@@ -25,24 +25,32 @@ use {
     std::collections::HashSet,
 };
 
-fn get_vote_state_handler_checked(
-    vote_account: &BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
-) -> Result<VoteStateHandler, InstructionError> {
-    match target_version {
-        VoteStateTargetVersion::V4 => {
+fn get_vote_state_handler_checked<'borrow, 'context, 'ix_data>(
+    vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
+) -> Result<VoteStateHandler<'borrow, 'context, 'ix_data>, InstructionError> {
+    let data = vote_account.get_data();
+    let version_bytes = data
+        .first_chunk::<4>()
+        .ok_or(InstructionError::InvalidInstructionData)?;
+    let version = u32::from_le_bytes(*version_bytes);
+    match version {
+        // version 0 is uninitialized.
+        0 => Err(InstructionError::InvalidAccountData),
+        // these versions are converted to VoteStateV4.
+        1..=3 => {
             // New flow after v4 feature gate activation:
             // 1. Deserialize as `VoteStateVersions`
             // 2. Check for uninitialized
             // 3. Convert
-            let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
+            let versioned = VoteStateVersionsInline::deserialize(data)?;
             if versioned.is_uninitialized() {
                 return Err(InstructionError::UninitializedAccount);
             }
             let vote_state =
                 handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
-            Ok(VoteStateHandler::new_v4(vote_state))
+            Ok(VoteStateHandler::new_v4(vote_state, vote_account))
         }
+        _ => Err(InstructionError::InvalidAccountData),
     }
 }
 
@@ -51,7 +59,6 @@ fn get_vote_state_handler_checked(
 /// key
 pub fn authorize<S: std::hash::BuildHasher, F>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     authorized: &Pubkey,
     vote_authorize: VoteAuthorize,
     signers: &HashSet<Pubkey, S>,
@@ -61,7 +68,8 @@ pub fn authorize<S: std::hash::BuildHasher, F>(
 where
     F: FnOnce() -> Result<(), InstructionError>,
 {
-    let mut vote_state = get_vote_state_handler_checked(vote_account, target_version)?;
+    let vote_account_pubkey = vote_account.get_key().clone();
+    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
 
     match vote_authorize {
         VoteAuthorize::Voter => {
@@ -99,7 +107,7 @@ where
                 verify_authorized_signer(vote_state.authorized_withdrawer(), signers).is_ok();
 
             verify_bls_proof_of_possession(
-                vote_account.get_key(),
+                &vote_account_pubkey,
                 &args.bls_pubkey,
                 &args.bls_proof_of_possession,
                 consume_pop_compute_units,
@@ -125,17 +133,16 @@ where
         }
     }
 
-    vote_state.set_vote_account_state(vote_account)
+    vote_state.finish()
 }
 
 /// Update the node_pubkey, requires signature of the authorized voter
 pub fn update_validator_identity<S: std::hash::BuildHasher>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     node_pubkey: &Pubkey,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let mut vote_state = get_vote_state_handler_checked(vote_account, target_version)?;
+    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
 
     // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
@@ -145,17 +152,16 @@ pub fn update_validator_identity<S: std::hash::BuildHasher>(
 
     vote_state.set_node_pubkey(*node_pubkey);
 
-    vote_state.set_vote_account_state(vote_account)
+    vote_state.finish()
 }
 
 /// Update the vote account's commission
 pub fn update_commission<S: std::hash::BuildHasher>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     commission: u8,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let vote_state_result = get_vote_state_handler_checked(vote_account, target_version);
+    let vote_state_result = get_vote_state_handler_checked(vote_account);
     let mut vote_state = vote_state_result?;
 
     // current authorized withdrawer must say "yay"
@@ -163,13 +169,12 @@ pub fn update_commission<S: std::hash::BuildHasher>(
 
     vote_state.set_commission(commission);
 
-    vote_state.set_vote_account_state(vote_account)
+    vote_state.finish()
 }
 
 /// Update the vote account's commission in basis points (SIMD-0291, SIMD-0123).
 pub fn update_commission_bps<S: std::hash::BuildHasher>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     commission_bps: u16,
     kind: CommissionKind,
     signers: &HashSet<Pubkey, S>,
@@ -181,7 +186,7 @@ pub fn update_commission_bps<S: std::hash::BuildHasher>(
         return Err(InstructionError::InvalidInstructionData);
     }
 
-    let mut vote_state = get_vote_state_handler_checked(vote_account, target_version)?;
+    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
 
     // No commission update rule, per SIMD-0249 and SIMD-0291.
 
@@ -197,7 +202,7 @@ pub fn update_commission_bps<S: std::hash::BuildHasher>(
         }
     }
 
-    vote_state.set_vote_account_state(vote_account)
+    vote_state.finish()
 }
 
 /// Validates the collector per SIMD-0232 and returns its pubkey.
@@ -210,14 +215,13 @@ pub fn update_commission_bps<S: std::hash::BuildHasher>(
 /// 3. Must not be a reserved account (checked via writable flag).
 fn validate_and_resolve_collector_key(
     instruction_context: &InstructionContext,
-    vote_account: &BorrowedInstructionAccount,
+    vote_account_pubkey: Pubkey,
     collector_index: IndexOfAccount,
     rent: &Rent,
 ) -> Result<Pubkey, InstructionError> {
-    if instruction_context.get_key_of_instruction_account(collector_index)?
-        == vote_account.get_key()
+    if instruction_context.get_key_of_instruction_account(collector_index)? == &vote_account_pubkey
     {
-        return Ok(*vote_account.get_key());
+        return Ok(vote_account_pubkey);
     }
 
     let collector_account = instruction_context.try_borrow_instruction_account(collector_index)?;
@@ -247,7 +251,6 @@ fn validate_and_resolve_collector_key(
 pub fn update_commission_collector<S: std::hash::BuildHasher>(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
-    target_version: VoteStateTargetVersion,
     new_collector_index: IndexOfAccount,
     kind: CommissionKind,
     signers: &HashSet<Pubkey, S>,
@@ -255,14 +258,15 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let mut vote_state = get_vote_state_handler_checked(&vote_account, target_version)?;
+    let vote_account_pubkey = *vote_account.get_key();
+    let mut vote_state = get_vote_state_handler_checked(&mut vote_account)?;
 
     // Require authorized withdrawer to sign.
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
     let new_collector_key = validate_and_resolve_collector_key(
         instruction_context,
-        &vote_account,
+        vote_account_pubkey,
         new_collector_index,
         rent,
     )?;
@@ -276,7 +280,7 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
         }
     }
 
-    vote_state.set_vote_account_state(&mut vote_account)
+    vote_state.finish()
 }
 
 /// Deposit delegator rewards into a vote account (SIMD-0123).
@@ -303,20 +307,14 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
     // We can deserialize it, and hold onto the deserialized payload in-memory.
     // This way, we can drop the account borrow but avoid re-deserializing
     // later, since we know only lamports will change.
-    let mut vote_state = {
+    let versioned = {
         let vote_account =
             instruction_context.try_borrow_instruction_account(vote_account_index)?;
-
-        // Can't use `get_vote_state_handler_checked`, since it will convert
-        // the underlying vote state to v4.
-        // SIMD-0123 requires an *initialized v4*.
-        let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-        if let VoteStateVersionsInline::V4(vote_state_v4) = versioned {
-            Ok(VoteStateHandler::new_v4(vote_state_v4))
-        } else {
-            Err(InstructionError::InvalidAccountData)
-        }
-    }?;
+        VoteStateVersionsInline::deserialize(vote_account.get_data())?
+    };
+    let VoteStateVersionsInline::V4(vote_state_v4) = versioned else {
+        return Err(InstructionError::InvalidAccountData);
+    };
 
     // CPI to System: Transfer from sender to vote account.
     invoke_context.native_invoke_signed(
@@ -325,13 +323,14 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
     )?;
 
     // Update `pending_delegator_rewards`.
-    let transaction_context = &invoke_context.transaction_context;
-    let instruction_context = transaction_context.get_current_instruction_context()?;
+    let instruction_context = invoke_context
+        .transaction_context
+        .get_current_instruction_context()?;
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-
+    let mut vote_state = VoteStateHandler::new_v4(vote_state_v4, &mut vote_account);
     vote_state.add_pending_delegator_rewards(deposit)?;
-    vote_state.set_vote_account_state(&mut vote_account)
+    vote_state.finish()
 }
 
 /// Given the current slot and epoch schedule, determine if a commission change
@@ -419,14 +418,13 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let vote_state = get_vote_state_handler_checked(&vote_account, target_version)?;
-
-    verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
     let remaining_balance = vote_account
         .get_lamports()
         .checked_sub(lamports)
         .ok_or(InstructionError::InsufficientFunds)?;
+    let vote_state = get_vote_state_handler_checked(&mut vote_account)?;
+
+    verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
     // Always zero until SIMD-0123 is activated.
     let pending_delegator_rewards = vote_state.pending_delegator_rewards();
@@ -515,13 +513,13 @@ where
     // `UpdateCommissionCollector` (SIMD-0232).
     let inflation_rewards_collector_key = validate_and_resolve_collector_key(
         instruction_context,
-        &vote_account,
+        *vote_account.get_key(),
         inflation_rewards_collector_index,
         rent,
     )?;
     let block_revenue_collector_key = validate_and_resolve_collector_key(
         instruction_context,
-        &vote_account,
+        *vote_account.get_key(),
         block_revenue_collector_index,
         rent,
     )?;
@@ -850,8 +848,7 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V1_14_11(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            get_vote_state_handler_checked(&borrowed_account, target_version).unwrap();
+        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -873,8 +870,7 @@ mod tests {
         }
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            get_vote_state_handler_checked(&borrowed_account, target_version).unwrap();
+        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -905,8 +901,7 @@ mod tests {
         }
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            get_vote_state_handler_checked(&borrowed_account, target_version).unwrap();
+        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
@@ -956,17 +951,17 @@ mod tests {
 
         // Increase commission
         assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account, target_version,)
+            get_vote_state_handler_checked(&borrowed_account,)
                 .unwrap()
                 .commission(),
             10
         );
         assert_matches!(
-            update_commission(&mut borrowed_account, target_version, 11, &signers,),
+            update_commission(&mut borrowed_account, 11, &signers,),
             Ok(())
         );
         assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account, target_version,)
+            get_vote_state_handler_checked(&borrowed_account,)
                 .unwrap()
                 .commission(),
             11
@@ -974,11 +969,11 @@ mod tests {
 
         // Decrease commission
         assert_matches!(
-            update_commission(&mut borrowed_account, target_version, 10, &signers,),
+            update_commission(&mut borrowed_account, 10, &signers,),
             Ok(())
         );
         assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account, target_version,)
+            get_vote_state_handler_checked(&borrowed_account,)
                 .unwrap()
                 .commission(),
             10
@@ -1034,7 +1029,6 @@ mod tests {
         assert_eq!(
             update_commission_bps(
                 &mut borrowed_account,
-                target_version,
                 500,
                 CommissionKind::BlockRevenue,
                 &signers,
@@ -1047,7 +1041,6 @@ mod tests {
         assert_eq!(
             update_commission_bps(
                 &mut borrowed_account,
-                target_version,
                 500,
                 CommissionKind::InflationRewards,
                 &non_signers,
@@ -1061,7 +1054,6 @@ mod tests {
         assert_eq!(
             update_commission_bps(
                 &mut borrowed_account,
-                target_version,
                 500,
                 CommissionKind::InflationRewards,
                 &wrong_signers,
@@ -1073,7 +1065,6 @@ mod tests {
         let mut commission_bps_roundtrip = |new_commission_bps: u16| {
             update_commission_bps(
                 &mut borrowed_account,
-                target_version,
                 new_commission_bps,
                 CommissionKind::InflationRewards,
                 &signers,
@@ -1082,15 +1073,13 @@ mod tests {
             .unwrap();
             update_commission_bps(
                 &mut borrowed_account,
-                target_version,
                 new_commission_bps,
                 CommissionKind::BlockRevenue,
                 &signers,
                 true,
             )
             .unwrap();
-            let handler =
-                get_vote_state_handler_checked(&borrowed_account, target_version).unwrap();
+            let handler = get_vote_state_handler_checked(&borrowed_account).unwrap();
             assert_eq!(
                 handler.as_ref_v4().inflation_rewards_commission_bps,
                 new_commission_bps
@@ -1235,13 +1224,7 @@ mod tests {
             .into_iter()
             .collect();
 
-        update_validator_identity(
-            &mut borrowed_account,
-            VoteStateTargetVersion::V4,
-            &new_node_pubkey,
-            &signers,
-        )
-        .unwrap();
+        update_validator_identity(&mut borrowed_account, &new_node_pubkey, &signers).unwrap();
 
         // node_pubkey updated, but block_revenue_collector preserved.
         let vote_state =
@@ -1309,7 +1292,6 @@ mod tests {
         assert!(
             authorize(
                 &mut borrowed_account,
-                VoteStateTargetVersion::V4,
                 &new_node_pubkey,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey,
@@ -1344,7 +1326,6 @@ mod tests {
         assert_eq!(
             authorize(
                 &mut borrowed_account,
-                VoteStateTargetVersion::V4,
                 &new_node_pubkey,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: others_bls_pubkey,
@@ -1371,7 +1352,6 @@ mod tests {
         assert_eq!(
             authorize(
                 &mut borrowed_account,
-                VoteStateTargetVersion::V4,
                 &new_authorized_voter,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: new_bls_pubkey,
@@ -1587,8 +1567,7 @@ mod tests {
                 let vote_account = instruction_context
                     .try_borrow_instruction_account(0)
                     .unwrap();
-                let handler =
-                    get_vote_state_handler_checked(&vote_account, target_version).unwrap();
+                let handler = get_vote_state_handler_checked(&vote_account).unwrap();
                 let vote_state = handler.as_ref_v4();
                 match kind {
                     CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
@@ -1625,7 +1604,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::InflationRewards,
                 &signers,
@@ -1645,7 +1623,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::BlockRevenue,
                 &signers,
@@ -1680,7 +1657,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::InflationRewards,
                 &signers,
@@ -1700,7 +1676,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::BlockRevenue,
                 &signers,
@@ -1755,7 +1730,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::InflationRewards,
                 &v3_signers,
@@ -1800,7 +1774,6 @@ mod tests {
             update_commission_collector(
                 &instruction_context,
                 0,
-                target_version,
                 1,
                 CommissionKind::InflationRewards,
                 &signers,
@@ -1857,7 +1830,6 @@ mod tests {
                 update_commission_collector(
                     &instruction_context,
                     0,
-                    target_version,
                     1,
                     CommissionKind::InflationRewards,
                     &non_signers,
@@ -1895,7 +1867,6 @@ mod tests {
                 update_commission_collector(
                     &instruction_context,
                     0,
-                    target_version,
                     1,
                     CommissionKind::InflationRewards,
                     &wrong_signers,
@@ -1936,7 +1907,6 @@ mod tests {
                 update_commission_collector(
                     &instruction_context,
                     0,
-                    target_version,
                     1,
                     CommissionKind::InflationRewards,
                     &signers,
@@ -1975,7 +1945,6 @@ mod tests {
                 update_commission_collector(
                     &instruction_context,
                     0,
-                    target_version,
                     1,
                     CommissionKind::InflationRewards,
                     &signers,
@@ -2015,7 +1984,6 @@ mod tests {
                 update_commission_collector(
                     &instruction_context,
                     0,
-                    target_version,
                     1,
                     CommissionKind::InflationRewards,
                     &signers,
@@ -2418,8 +2386,7 @@ mod tests {
             let borrowed_vote_account = instruction_context
                 .try_borrow_instruction_account(0)
                 .unwrap();
-            let handler =
-                get_vote_state_handler_checked(&borrowed_vote_account, target_version).unwrap();
+            let handler = get_vote_state_handler_checked(&borrowed_vote_account).unwrap();
             assert_eq!(*handler.as_ref_v4(), preexisting_state);
         }
 
@@ -2918,8 +2885,7 @@ mod tests {
 
         // `get_vote_state_handler_checked` with V4 target triggers the full
         // deser -> conversion path; `set_vote_account_state` writes it back.
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         // Inspect raw account data written by the handler.
@@ -2952,8 +2918,7 @@ mod tests {
         // through the handler again to verify the program handles it.
         borrowed.get_data_mut().unwrap()[v4_serialized_len..].fill(0xDE);
 
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3016,8 +2981,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Step 2: V3 -> V4 conversion via the handler.
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4_after_convert = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3076,8 +3040,7 @@ mod tests {
         );
 
         // Round-trip through the handler with the stale bytes.
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3092,8 +3055,7 @@ mod tests {
         // the handler is not sensitive to arbitrary trailing content.
         borrowed.get_data_mut().unwrap()[v4_empty_serialized_len..].fill(0xCD);
 
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3134,8 +3096,7 @@ mod tests {
             }
 
             // Round-trip through the handler to verify.
-            let vote_state =
-                get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+            let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
             vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
             let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3192,8 +3153,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Drive conversion through the handler.
-        let vote_state =
-            get_vote_state_handler_checked(&borrowed, VoteStateTargetVersion::V4).unwrap();
+        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4 = VoteStateHandler::new_v4(
@@ -3232,7 +3192,6 @@ mod tests {
         // Set BLS A.
         authorize(
             &mut borrowed,
-            VoteStateTargetVersion::V4,
             &Pubkey::new_unique(),
             VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                 bls_pubkey: bls_a,
@@ -3254,7 +3213,6 @@ mod tests {
         };
         authorize(
             &mut borrowed,
-            VoteStateTargetVersion::V4,
             &Pubkey::new_unique(),
             VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                 bls_pubkey: bls_b,
@@ -3296,7 +3254,6 @@ mod tests {
         assert_eq!(
             authorize(
                 &mut borrowed,
-                VoteStateTargetVersion::V4,
                 &Pubkey::new_unique(),
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
@@ -3313,7 +3270,6 @@ mod tests {
         assert_eq!(
             authorize(
                 &mut borrowed,
-                VoteStateTargetVersion::V4,
                 &Pubkey::new_unique(),
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: [0xAB; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
@@ -3332,7 +3288,6 @@ mod tests {
         assert_eq!(
             authorize(
                 &mut borrowed,
-                VoteStateTargetVersion::V4,
                 &Pubkey::new_unique(),
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: bls_for_other,
@@ -3377,7 +3332,6 @@ mod tests {
         // Authorize: should not change collectors.
         authorize(
             &mut borrowed,
-            VoteStateTargetVersion::V4,
             &solana_pubkey::new_rand(),
             VoteAuthorize::Voter,
             &signers,
@@ -3392,7 +3346,7 @@ mod tests {
         assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
 
         // UpdateCommission: should not change collectors.
-        update_commission(&mut borrowed, VoteStateTargetVersion::V4, 50, &signers).unwrap();
+        update_commission(&mut borrowed, 50, &signers).unwrap();
 
         let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
             .unwrap();
@@ -3434,7 +3388,6 @@ mod tests {
         let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
         authorize(
             &mut borrowed,
-            VoteStateTargetVersion::V4,
             &solana_pubkey::new_rand(),
             VoteAuthorize::Voter,
             &signers,
