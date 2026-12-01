@@ -42,3 +42,15 @@ impl AccountsDb {
             })
     }
 }
+
+#[test]
+fn test_lt_hash_input_len_matches_written_input() {
+    let pubkey = Pubkey::new_unique();
+    for data_len in [0, 1, 1000] {
+        let account = AccountSharedData::new_with_data(1, vec![0; data_len], &pubkey);
+        let sink = blake3::Hasher::new();
+        let hasher = AccountsDb::write_account_hash_input(&account, &pubkey, sink);
+        let input_len = AccountsDb::lt_hash_input_len(&account);
+        assert_eq!(input_len, hasher.count() as usize);
+    }
+}

@@ -19,9 +19,11 @@
 #[cfg(target_arch = "x86_64")]
 mod arch;
 
+/// The longest message (one BLAKE3 chunk) hashed with a SIMD lane; longer ones use the serial hasher.
+pub use blake3::CHUNK_LEN;
 use {
     crate::lt_hash::{BufferingHasher, LtHash, SingleLtHashUpdater},
-    blake3::{BLOCK_LEN, CHUNK_LEN},
+    blake3::BLOCK_LEN,
 };
 
 /// `u32` words in one chunk-sized lane buffer (`CHUNK_LEN / 4` = 256).
@@ -31,6 +33,26 @@ use {
 const NUM_CHUNK_WORDS: usize = CHUNK_LEN / 4;
 /// Widest SIMD lane count (AVX512 width) = max messages staged per batch.
 const MAX_LANES: usize = 16;
+
+/// Returns the number of messages in a full batch on this CPU.
+pub fn num_lanes() -> usize {
+    select_mix_in_fn().0
+}
+
+/// Pick the widest lane count + mix-in function this CPU supports, falling back to a
+/// single lane (the `blake3`-crate fallback) when there is no SIMD backend.
+fn select_mix_in_fn() -> (usize, Option<BatchMixInFn>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+            return (16, Some(arch::mix_in_avx512));
+        }
+        if is_x86_feature_detected!("avx2") {
+            return (8, Some(arch::mix_in_avx2));
+        }
+    }
+    (1, None)
+}
 
 /// One lane's staging buffer: a whole BLAKE3 chunk of `u32` words, zero-padded
 /// past the message. Fixed size so a batch of them is contiguous, fixed-stride
@@ -246,21 +268,6 @@ impl core::fmt::Debug for Accumulator {
 
 impl Accumulator {
     pub fn new() -> Self {
-        /// Pick the widest lane count + mix-in function this CPU supports, falling
-        /// back to a single lane (the `blake3`-crate fallback) when there is no
-        /// SIMD backend.
-        fn select_mix_in_fn() -> (usize, Option<BatchMixInFn>) {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
-                    return (16, Some(arch::mix_in_avx512));
-                }
-                if is_x86_feature_detected!("avx2") {
-                    return (8, Some(arch::mix_in_avx2));
-                }
-            }
-            (1, None)
-        }
         let (num_available_lanes, batch_mix_in_fn) = select_mix_in_fn();
         Self {
             acc: LtHash::identity(),
@@ -548,6 +555,11 @@ mod tests {
                 assert_matches_oracle(&msgs, &format!("len={len} count={count}"));
             }
         }
+    }
+
+    #[test]
+    fn num_lanes_matches_accumulator() {
+        assert_eq!(num_lanes(), Accumulator::new().staging.lanes.len());
     }
 
     /// Counts bracketing both the 8- and 16-lane batch boundaries, plus several
