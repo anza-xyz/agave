@@ -2722,7 +2722,6 @@ mod tests {
 
         let _progress = sleepless_testing::setup(&[
             &TestCheckPoint::BeforeTimeoutListenerTriggered,
-            &CheckPoint::TimeoutListenerTriggered(0),
             &CheckPoint::TimeoutListenerTriggered(1),
             &TestCheckPoint::AfterTimeoutListenerTriggered,
             &CheckPoint::IdleSchedulerCleaned(1),
@@ -2766,7 +2765,6 @@ mod tests {
 
         let _progress = sleepless_testing::setup(&[
             &TestCheckPoint::BeforeTimeoutListenerTriggered,
-            &CheckPoint::TimeoutListenerTriggered(0),
             &CheckPoint::TimeoutListenerTriggered(1),
             &TestCheckPoint::AfterTimeoutListenerTriggered,
         ]);
@@ -2794,9 +2792,15 @@ mod tests {
         sleepless_testing::at(TestCheckPoint::BeforeTimeoutListenerTriggered);
 
         sleepless_testing::at(TestCheckPoint::AfterTimeoutListenerTriggered);
-        // One notification from the scheduler thread when the session ended while the timeout
-        // listener held the scheduler lock, and one from the cleaner after the lock was released.
-        assert_eq!(notification_receiver.len(), 2);
+        // We expect 2 notifications: one notification from the scheduler thread when the session
+        // ended while the timeout listener held the scheduler lock, and one from the cleaner after
+        // the lock was released. The scheduler thread notifies after sending the session result, so
+        // its notification may arrive after the cleaner's checkpoint.
+        for _ in 0..2 {
+            notification_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("notification should be sent");
+        }
         assert!(bank.poll_scheduler_session_ending().is_ready());
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
     }
