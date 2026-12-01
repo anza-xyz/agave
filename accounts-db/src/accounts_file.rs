@@ -523,7 +523,11 @@ mod tests {
     fn test_new_split_from_append_vec() {
         let temp_dir = TempDir::new().unwrap();
         let append_vec_path = temp_dir.path().join("12.34");
-        let append_vec = AppendVec::new(&append_vec_path, 50_000);
+        let file_size = [0, 0, 10_000, 222]
+            .into_iter()
+            .map(AppendVec::calculate_stored_size)
+            .sum();
+        let append_vec = AppendVec::new(&append_vec_path, file_size);
 
         let owner = Pubkey::default();
         let accounts = [
