@@ -9925,9 +9925,9 @@ dependencies = [
 
 [[package]]
 name = "solana-vote-interface"
-version = "7.4.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7c23ddb8428acee504c610e66d9352e4ab249ef0440fc3007336aa824c1a80b"
+checksum = "5d10d8cf3f1cd47e696035c28a8878375867a75326aa3ed9c6efe98ceb7ee8c6"
 dependencies = [
  "cfg_eval",
  "num-derive 0.4.2",
@@ -9936,16 +9936,12 @@ dependencies = [
  "serde_derive",
  "serde_with",
  "solana-clock",
- "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
- "solana-serde-varint",
  "solana-serialize-utils 4.0.0",
- "solana-short-vec",
  "solana-system-interface",
- "solana-wincode-varint",
  "wincode",
 ]
 

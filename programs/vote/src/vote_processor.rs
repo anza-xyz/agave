@@ -161,15 +161,14 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         VoteInstruction::UpdateCommission(commission) => {
             vote_state::update_commission(&mut me, target_version, commission, &signers)
         }
-        #[allow(deprecated)]
-        VoteInstruction::Vote(_)
-        | VoteInstruction::VoteSwitch(_, _)
-        | VoteInstruction::UpdateVoteState(_)
-        | VoteInstruction::UpdateVoteStateSwitch(_, _)
-        | VoteInstruction::CompactUpdateVoteState(_)
-        | VoteInstruction::CompactUpdateVoteStateSwitch(_, _)
-        | VoteInstruction::TowerSync(_)
-        | VoteInstruction::TowerSyncSwitch(_, _) => Err(InstructionError::InvalidInstructionData),
+        VoteInstruction::RemovedVote
+        | VoteInstruction::RemovedVoteSwitch
+        | VoteInstruction::RemovedUpdateVoteState
+        | VoteInstruction::RemovedUpdateVoteStateSwitch
+        | VoteInstruction::RemovedCompactUpdateVoteState
+        | VoteInstruction::RemovedCompactUpdateVoteStateSwitch
+        | VoteInstruction::RemovedTowerSync
+        | VoteInstruction::RemovedTowerSyncSwitch => Err(InstructionError::InvalidInstructionData),
         VoteInstruction::Withdraw(lamports) => {
             instruction_context.check_number_of_instruction_accounts(2)?;
             let rent_sysvar = invoke_context
