@@ -837,12 +837,15 @@ impl AccountsDb {
             read_cache_evict_sample_size,
             read_cache_num_shards,
         ));
-        let prefetcher = AccountsPrefetcher::new(PrefetchDb {
-            accounts_index: Arc::clone(&accounts_index),
-            storage: Arc::clone(&storage),
-            accounts_cache: Arc::clone(&accounts_cache),
-            read_only_accounts_cache: Arc::clone(&read_only_accounts_cache),
-        });
+        let prefetcher = AccountsPrefetcher::new(
+            PrefetchDb {
+                accounts_index: Arc::clone(&accounts_index),
+                storage: Arc::clone(&storage),
+                accounts_cache: Arc::clone(&accounts_cache),
+                read_only_accounts_cache: Arc::clone(&read_only_accounts_cache),
+            },
+            accounts_db_config.enable_accounts_prefetch,
+        );
 
         let new = Self {
             prefetcher,

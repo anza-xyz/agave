@@ -190,6 +190,7 @@ pub(crate) fn new_config(
         num_background_threads: Some(num_threads.accounts_db_background_threads),
         accounts_file_provider,
         use_direct_io,
+        enable_accounts_prefetch: false,
     })
 }
 

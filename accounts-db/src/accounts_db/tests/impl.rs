@@ -3975,7 +3975,13 @@ fn test_load_with_read_only_accounts_cache() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_prefetch_accounts_populates_read_cache() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
 
     let account_key = Pubkey::new_unique();
     let account = AccountSharedData::new_with_data(42, vec![0; 1], &Pubkey::default());
@@ -4003,7 +4009,13 @@ fn test_prefetch_accounts_populates_read_cache() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_prefetch_accounts_large_account() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
 
     // too large for the meta entry read, so the prefetch also reads its data entry
     let account_key = Pubkey::new_unique();
@@ -4033,7 +4045,13 @@ fn test_prefetch_accounts_large_account() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_prefetch_accounts_skips_cached() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
 
     let read_cached_key = Pubkey::new_unique();
     let write_cached_key = Pubkey::new_unique();
