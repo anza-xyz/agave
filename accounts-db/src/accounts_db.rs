@@ -47,9 +47,8 @@ use {
         accounts_file::{self, AccountsFileProvider},
         accounts_hash::{AccountLtHash, AccountsLtHash, ZERO_LAMPORT_ACCOUNT_LT_HASH},
         accounts_index::{
-            AccountSecondaryIndexes, AccountsIndex, IndexKey, ReclaimsSlotList,
-            ReclaimsWithNewestSlot, ScanFilter, Startup, UpsertReclaim,
-            in_mem_accounts_index::StartupStats,
+            AccountSecondaryIndexes, AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot,
+            ScanFilter, Startup, UpsertReclaim, in_mem_accounts_index::StartupStats,
         },
         accounts_scan::{ScanConfig, ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
@@ -2433,71 +2432,6 @@ impl AccountsDb {
             });
         }
         Ok(())
-    }
-
-    pub(crate) fn index_scan_accounts<F>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        index_key: IndexKey,
-        mut scan_func: F,
-        config: &ScanConfig,
-    ) -> ScanResult<bool>
-    where
-        F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
-    {
-        let key = match &index_key {
-            IndexKey::ProgramId(key) => key,
-            IndexKey::SplTokenMint(key) => key,
-            IndexKey::SplTokenOwner(key) => key,
-        };
-        if !self.account_indexes.include_key(key) {
-            // the requested key was not indexed in the secondary index, so do a normal scan
-            let used_index = false;
-            self.scan_accounts(ancestors, bank_id, scan_func, config)?;
-            return Ok(used_index);
-        }
-
-        // Register this scan so that slots needed by the scan are not cleaned out from under us.
-        let mut scan_guard = ScanGuard::try_new(&self.scan_tracker, bank_id, || self.max_root())
-            .ok_or(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            })?;
-
-        // If the scan's ancestors are all rooted, drop them and scan roots only
-        // Scan Guard max root must be used as the scan guard guarantees that
-        // the account state as of max root is persisted in the database
-        let max_root_ancestors = self.root_as_ancestors(scan_guard.max_root());
-        let ancestors = if scan_guard.should_use_ancestors(ancestors) {
-            ancestors
-        } else {
-            &max_root_ancestors
-        };
-
-        for pubkey in self.accounts_index.get_index_key_pubkeys(&index_key) {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
-                break;
-            }
-            if let Some((account, slot)) = self.do_load(
-                ancestors,
-                &pubkey,
-                PopulateReadCache::False,
-                None::<fn(_, &_, _) -> _>,
-            ) {
-                scan_func(Some((&pubkey, account, slot)));
-            }
-        }
-
-        // Check whether the bank was removed while the scan was in progress.
-        if scan_guard.was_scan_corrupted() {
-            return Err(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            });
-        }
-        let used_index = true;
-        Ok(used_index)
     }
 
     /// Scan a specific slot through all the account storage

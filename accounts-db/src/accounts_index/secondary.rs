@@ -65,6 +65,7 @@ pub trait SecondaryIndexEntry: Debug {
     // Removes a value from the set. Returns whether the value was present in the set.
     fn remove_inner_key(&self, key: &Pubkey) -> bool;
     fn is_empty(&self) -> bool;
+    #[cfg(test)]
     fn keys(&self) -> Vec<Pubkey>;
     fn len(&self) -> usize;
 }
@@ -101,6 +102,7 @@ impl SecondaryIndexEntry for RwLockSecondaryIndexEntry {
         self.account_keys.read().unwrap().is_empty()
     }
 
+    #[cfg(test)]
     fn keys(&self) -> Vec<Pubkey> {
         self.account_keys.read().unwrap().iter().cloned().collect()
     }
@@ -249,6 +251,7 @@ impl<SecondaryIndexEntryType: SecondaryIndexEntry + Default + Sync + Send>
             .fetch_sub(num_removed, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: &Pubkey) -> Vec<Pubkey> {
         if let Some(inner_keys_map) = self.index.get(key) {
             inner_keys_map.keys()
