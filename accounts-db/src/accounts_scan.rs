@@ -4,8 +4,8 @@ use {
     std::{
         collections::{HashSet, btree_map::BTreeMap},
         sync::{
-            Arc, Mutex, RwLock,
-            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            Mutex, RwLock,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
     },
     thiserror::Error,
@@ -22,37 +22,6 @@ pub enum ScanError {
     SlotRemoved { slot: Slot, bank_id: BankId },
     #[error("scan aborted: {0}")]
     Aborted(String),
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ScanConfig {
-    /// checked by the scan. When true, abort scan.
-    pub(crate) abort: Option<Arc<AtomicBool>>,
-}
-
-impl ScanConfig {
-    /// mark the scan as aborted
-    pub(crate) fn abort(&self) {
-        if let Some(abort) = self.abort.as_ref() {
-            abort.store(true, Ordering::Relaxed)
-        }
-    }
-
-    /// use existing 'abort' if available, otherwise allocate one
-    pub(crate) fn recreate_with_abort(&self) -> Self {
-        ScanConfig {
-            abort: Some(self.abort.clone().unwrap_or_default()),
-        }
-    }
-
-    /// true if scan should abort
-    pub(crate) fn is_aborted(&self) -> bool {
-        if let Some(abort) = self.abort.as_ref() {
-            abort.load(Ordering::Relaxed)
-        } else {
-            false
-        }
-    }
 }
 
 /// Runtime state for tracking in-progress account scans.
@@ -299,24 +268,6 @@ impl Drop for ScanGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_scan_config() {
-        let config = ScanConfig::default();
-        assert!(config.abort.is_none()); // not allocated
-        assert!(!config.is_aborted());
-        config.abort(); // has no effect
-        assert!(!config.is_aborted());
-
-        let config = config.recreate_with_abort();
-        assert!(config.abort.is_some());
-        assert!(!config.is_aborted());
-        config.abort();
-        assert!(config.is_aborted());
-
-        let config = config.recreate_with_abort();
-        assert!(config.is_aborted());
-    }
 
     #[test]
     fn test_scan_guard_pins_and_unpins_root() {
