@@ -1641,16 +1641,14 @@ impl JsonRpcRequestProcessor {
             } else if search_transaction_history {
                 if let Some(status) = self
                     .blockstore
-                    .get_rooted_transaction_status(signature)
+                    .get_rooted_transaction_result(signature)
                     .map_err(|_| Error::internal_error())?
-                    .filter(|(slot, _status_meta)| {
-                        *slot <= highest_complete_transaction_history_root
-                    })
-                    .map(|(slot, status_meta)| {
-                        let err = status_meta.status.clone().err();
+                    .filter(|(slot, _status)| *slot <= highest_complete_transaction_history_root)
+                    .map(|(slot, status)| {
+                        let err = status.clone().err();
                         TransactionStatus {
                             slot,
-                            status: status_meta.status,
+                            status,
                             confirmations: None,
                             err,
                             confirmation_status: Some(TransactionConfirmationStatus::Finalized),
@@ -7112,6 +7110,91 @@ pub mod tests {
             parse_failure_response(rpc.handle_request_sync(request)).0,
             ErrorCode::InvalidParams.code()
         );
+    }
+
+    #[test]
+    fn test_rpc_get_signature_statuses_from_blockstore() {
+        let rpc = RpcHandler::start();
+        let slot = 1;
+
+        rpc.add_roots_to_blockstore(vec![slot]);
+        let bank = rpc
+            .bank_forks
+            .read()
+            .unwrap()
+            .get(slot)
+            .expect("rooted test bank should exist");
+        bank.freeze();
+
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_all_slots(slot, bank.bank_id(), slot);
+
+        let signatures = [
+            Signature::from([41; 64]),
+            Signature::from([42; 64]),
+            Signature::from([43; 64]), // Missing from storage.
+        ];
+        let expected_statuses = [
+            Ok(()),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(42),
+            )),
+        ];
+
+        for (index, status) in expected_statuses.iter().enumerate() {
+            rpc.blockstore
+                .write_transaction_status(
+                    slot,
+                    signatures[index],
+                    std::iter::empty(),
+                    TransactionStatusMeta {
+                        status: status.clone(),
+                        log_messages: Some(vec!["x".repeat(8192)]),
+                        ..TransactionStatusMeta::default()
+                    },
+                    index,
+                )
+                .unwrap();
+        }
+
+        let get_statuses = |search_history: bool| -> Vec<Option<TransactionStatus>> {
+            let response: Value =
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    "getSignatureStatuses",
+                    Some(json!([
+                        signatures.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        {"searchTransactionHistory": search_history},
+                    ])),
+                )));
+            serde_json::from_value(response["value"].clone()).unwrap()
+        };
+
+        // These signatures were never processed by a bank. Without a history
+        // lookup, none should be found.
+        let cached = get_statuses(false);
+        assert_eq!(cached.len(), signatures.len());
+        assert!(cached.iter().all(Option::is_none));
+
+        // Enabling history must retrieve the two stored transaction results.
+        let historical = get_statuses(true);
+        assert_eq!(historical.len(), signatures.len());
+
+        for (actual, expected) in historical.iter().zip(expected_statuses.iter()) {
+            let actual = actual.as_ref().expect("stored status should be returned");
+            assert_eq!(actual.slot, slot);
+            assert_eq!(&actual.status, expected);
+            assert_eq!(actual.err, expected.clone().err());
+            assert_eq!(actual.confirmations, None);
+            assert_eq!(
+                actual.confirmation_status,
+                Some(TransactionConfirmationStatus::Finalized),
+            );
+        }
+
+        assert!(historical[2].is_none());
     }
 
     #[test]

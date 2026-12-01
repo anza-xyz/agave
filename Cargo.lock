@@ -10772,6 +10772,7 @@ name = "solana-storage-proto"
 version = "5.0.0-alpha.1"
 dependencies = [
  "bs58",
+ "criterion",
  "enum-iterator",
  "prost 0.14.6",
  "protobuf-src",
