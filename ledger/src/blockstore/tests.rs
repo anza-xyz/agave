@@ -5585,7 +5585,11 @@ fn test_fec_set_rebuild_failure_mixed_resigned(slot: Slot, gate_active: bool, fl
         metrics.num_data_shreds_held, 1,
         "the first data shred should be held until the erasure set is checked"
     );
-    assert_eq!(metrics.num_inserted, num_shreds as u64 - 1);
+    assert_eq!(
+        metrics.num_inserted,
+        num_shreds as u64 - u64::from(gate_active),
+        "the held first data shred should be inserted only if the erasure set is accepted"
+    );
     assert_eq!(
         metrics.num_fec_set_checks_rebuild_failed,
         usize::from(!flip_coding)
@@ -5935,7 +5939,11 @@ fn test_fec_set_rebuild_failure_invalid_parity() {
     // Nothing is missing anymore, so nothing is recovered, and the set
     // fails to rebuild again.
     let metrics = blockstore.insert(vec![last_data_shred.clone()], original);
-    assert_eq!(metrics.num_inserted, 1);
+    assert_eq!(
+        metrics.num_inserted, 2,
+        "the last data shred and the held first data shred of the accepted erasure set should be \
+         inserted"
+    );
     assert_eq!(metrics.num_fec_set_checks_rebuild_failed, 1);
     assert_eq!(metrics.num_fec_set_checks_failed, 1);
     assert_eq!(metrics.num_fec_set_checks_passed, 0);
