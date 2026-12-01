@@ -165,7 +165,11 @@ fn test_generate_index_with_direct_io() {
                 })
                 .collect();
             let accounts: Vec<_> = accounts.iter().map(|(k, a)| (k, a)).collect();
-            let store = db.create_store(slot, 8 * 1024 * 1024);
+            let store_size: usize = data_sizes
+                .iter()
+                .map(|data_size| AppendVec::calculate_stored_size(*data_size))
+                .sum();
+            let store = db.create_store(slot, store_size as u64);
             store.write_accounts(&(slot, &accounts[..])).unwrap();
             db.storage.insert(Arc::new(store));
         }
