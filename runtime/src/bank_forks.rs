@@ -297,10 +297,6 @@ impl BankForks {
         self.sharable_banks.root()
     }
 
-    pub fn scheduler_pool(&self) -> Option<&InstalledSchedulerPoolArc> {
-        self.scheduler_pool.as_ref()
-    }
-
     pub fn install_scheduler_pool(&mut self, pool: InstalledSchedulerPoolArc) {
         info!("Installed new scheduler_pool into bank_forks: {pool:?}");
         pool.register_session_completion_notifier(self.session_completion_sender.clone());
