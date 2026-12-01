@@ -63,7 +63,6 @@ members = [
     "precompiles",
     "program-binaries",
     "program-runtime",
-    "program-test",
     "programs/bpf_loader",
     "programs/compute-budget",
     "programs/compute-budget-bench",
@@ -462,7 +461,6 @@ solana-program-error = "3.0.1"
 solana-program-option = "3.1.0"
 solana-program-pack = "3.1.0"
 solana-program-runtime = { path = "program-runtime", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-program-test = { path = "program-test", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-pubkey = { version = "4.4.0", default-features = false }
 solana-pubsub-client = { path = "pubsub-client", version = "=5.0.0-alpha.1" }
 solana-quic-client = { path = "quic-client", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
