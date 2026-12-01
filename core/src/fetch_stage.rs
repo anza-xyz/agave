@@ -63,7 +63,7 @@ pub struct FetchStage {
 }
 
 impl FetchStage {
-    pub fn new_with_sender(
+    pub fn new(
         sender: &impl ChannelSend<PacketBatch>,
         forward_receiver: PacketBatchReceiver,
         shared_leader_state: SharedLeaderState,

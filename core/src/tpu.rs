@@ -135,7 +135,7 @@ impl Tpu {
         let (forwarded_packet_sender, forwarded_packet_receiver) =
             bounded(TPU_FORWARD_CHANNEL_SIZE);
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
-        let fetch_stage = FetchStage::new_with_sender(
+        let fetch_stage = FetchStage::new(
             &packet_sender,
             forwarded_packet_receiver,
             shared_leader_state,
