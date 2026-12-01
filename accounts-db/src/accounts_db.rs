@@ -20,6 +20,8 @@
 
 mod accounts_db_config;
 mod geyser_plugin_utils;
+mod prefetch;
+mod ring_account_read;
 pub(crate) mod stats;
 pub(crate) mod tests;
 
@@ -38,11 +40,14 @@ use {
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
         accounts_cache::{AccountsCache, CachedAccount, SlotCache},
-        accounts_db::stats::{
-            AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
-            ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
-            StoreAccountsForFlushStats, StoreAccountsForShrinkStats, StoreAccountsForSquashStats,
-            StoreAccountsUnfrozenStats, WriteAccountsToCacheStats,
+        accounts_db::{
+            prefetch::{AccountsPrefetcher, PrefetchDb},
+            stats::{
+                AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
+                ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
+                StoreAccountsForFlushStats, StoreAccountsForShrinkStats,
+                StoreAccountsForSquashStats, StoreAccountsUnfrozenStats, WriteAccountsToCacheStats,
+            },
         },
         accounts_file::{self, AccountsFileProvider},
         accounts_hash::{AccountLtHash, AccountsLtHash, ZERO_LAMPORT_ACCOUNT_LT_HASH},
@@ -632,6 +637,10 @@ type AccountInfoAccountsIndex = AccountsIndex<AccountInfo, AccountInfo>;
 // This structure handles the load/store of the accounts
 #[derive(Debug)]
 pub struct AccountsDb {
+    /// Loads accounts into the read cache in the background. See `prefetch_accounts`. Declared
+    /// first so its thread stops before the rest of the db drops.
+    prefetcher: AccountsPrefetcher,
+
     /// Keeps tracks of index into AppendVec on a per slot basis
     pub accounts_index: Arc<AccountInfoAccountsIndex>,
 
@@ -820,7 +829,23 @@ impl AccountsDb {
             .build()
             .expect("new rayon threadpool");
 
+        let storage = Arc::default();
+        let accounts_cache = Arc::default();
+        let read_only_accounts_cache = Arc::new(ReadOnlyAccountsCache::new(
+            read_cache_size.0,
+            read_cache_size.1,
+            read_cache_evict_sample_size,
+            read_cache_num_shards,
+        ));
+        let prefetcher = AccountsPrefetcher::new(PrefetchDb {
+            accounts_index: Arc::clone(&accounts_index),
+            storage: Arc::clone(&storage),
+            accounts_cache: Arc::clone(&accounts_cache),
+            read_only_accounts_cache: Arc::clone(&read_only_accounts_cache),
+        });
+
         let new = Self {
+            prefetcher,
             accounts_index,
             paths,
             bank_hash_details_dir: accounts_db_config.bank_hash_details_dir,
@@ -839,20 +864,15 @@ impl AccountsDb {
             account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
-            read_only_accounts_cache: Arc::new(ReadOnlyAccountsCache::new(
-                read_cache_size.0,
-                read_cache_size.1,
-                read_cache_evict_sample_size,
-                read_cache_num_shards,
-            )),
+            read_only_accounts_cache,
             write_cache_limit_bytes: accounts_db_config.write_cache_limit_bytes,
             partitioned_epoch_rewards_config: accounts_db_config.partitioned_epoch_rewards_config,
             verify_index: accounts_db_config.verify_index,
             scan_filter_for_shrinking: accounts_db_config.scan_filter_for_shrinking,
             thread_pool_background,
             active_stats: ActiveStats::default(),
-            storage: Arc::default(),
-            accounts_cache: Arc::default(),
+            storage,
+            accounts_cache,
             uncleaned_pubkeys: DashMap::default(),
             next_id: AtomicAccountsFileId::new(0),
             shrink_candidate_slots: Mutex::new(ShrinkCandidates::default()),
@@ -4334,6 +4354,7 @@ impl AccountsDb {
             );
 
             self.load_account_stats.report();
+            self.prefetcher.report_stats();
         }
     }
 
