@@ -401,7 +401,7 @@ pub unsafe extern "C" fn sol_compat_txn_execute_v1(
 mod tests {
     use {
         super::{ProtoTxnResult, execute_txn_proto},
-        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution},
+        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution, remove_transaction_v0},
         protosol::protos::{
             BlockhashQueueEntry as ProtoBlockhashQueueEntry,
             CompiledInstruction as ProtoCompiledInstruction, FeatureSet as ProtoFeatureSet,
@@ -448,7 +448,8 @@ mod tests {
     }
 
     /// Every feature except `disable_sbpf_v0_execution`, so the v0
-    /// `complex-transfer` program loads. `set_exempt_rent_epoch_max` is among
+    /// `complex-transfer` program loads, and `remove_transaction_v0`, so v0
+    /// transactions execute. `set_exempt_rent_epoch_max` is among
     /// them, matching the accounts' `u64::MAX` rent epoch.
     ///
     /// Filtering happens in fixture-id space, not pubkey space:
@@ -456,12 +457,15 @@ mod tests {
     /// `disable_sbpf_v0_execution`, so leaving it in would re-add the same id
     /// and `feature_set_from_proto` would resolve it to either feature.
     fn proto_feature_set() -> ProtoFeatureSet {
-        let disabled = feature_id(&disable_sbpf_v0_execution::id());
+        let disabled = [
+            feature_id(&disable_sbpf_v0_execution::id()),
+            feature_id(&remove_transaction_v0::id()),
+        ];
         ProtoFeatureSet {
             features: FEATURE_NAMES
                 .keys()
                 .map(feature_id)
-                .filter(|id| *id != disabled)
+                .filter(|id| !disabled.contains(id))
                 .collect(),
         }
     }

@@ -15,7 +15,7 @@ use {
     agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
     agave_transaction_view::{
         resolved_transaction_view::ResolvedTransactionView,
-        transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
+        transaction_view::SanitizedTransactionView,
     },
     core::time::Duration,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
@@ -36,7 +36,7 @@ use {
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
     solana_transaction::sanitized::MessageHash,
-    solana_transaction_error::TransactionError,
+    solana_transaction_error::{AddressLoaderError, TransactionError},
     std::{collections::HashSet, time::Instant},
 };
 
@@ -54,6 +54,7 @@ pub(crate) enum PacketHandlingError {
     ComputeBudget,
     ALTResolution,
     FilterKey,
+    UnsupportedVersion,
 }
 
 /// Check that each precompile instruction can hold the claimed signature offset table.
@@ -202,15 +203,10 @@ fn load_addresses_for_view<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
     bank: &Bank,
 ) -> Result<(Option<LoadedAddresses>, Slot), PacketHandlingError> {
-    match view.version() {
-        TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
-        TransactionVersion::V0 => bank
-            .load_addresses_from_ref(view.address_table_lookup_iter())
-            .map(|(loaded_addresses, deactivation_slot)| {
-                (Some(loaded_addresses), deactivation_slot)
-            })
-            .map_err(|_| PacketHandlingError::ALTResolution),
-    }
+    bank.load_addresses_for_view(view).map_err(|err| match err {
+        AddressLoaderError::Disabled => PacketHandlingError::UnsupportedVersion,
+        _ => PacketHandlingError::ALTResolution,
+    })
 }
 
 fn calculate_max_age(
@@ -269,7 +265,9 @@ impl ReceivingStats {
 
     fn add_packet_handling_error(&mut self, err: &PacketHandlingError) {
         match err {
-            PacketHandlingError::Sanitization | PacketHandlingError::ALTResolution => {
+            PacketHandlingError::Sanitization
+            | PacketHandlingError::ALTResolution
+            | PacketHandlingError::UnsupportedVersion => {
                 self.num_dropped_on_parsing_and_sanitization += 1;
             }
             PacketHandlingError::LockValidation => {

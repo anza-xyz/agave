@@ -675,6 +675,9 @@ pub(crate) mod external {
                 PacketHandlingError::ALTResolution => {
                     not_included_reasons::ADDRESS_LOOKUP_TABLE_NOT_FOUND
                 }
+                PacketHandlingError::UnsupportedVersion => {
+                    not_included_reasons::UNSUPPORTED_VERSION
+                }
                 _ => not_included_reasons::SANITIZE_FAILURE,
             }
         }
@@ -1237,6 +1240,12 @@ pub(crate) mod external {
                     &PacketHandlingError::ALTResolution
                 ),
                 not_included_reasons::ADDRESS_LOOKUP_TABLE_NOT_FOUND
+            );
+            assert_eq!(
+                ExternalWorker::reason_from_packet_handling_error(
+                    &PacketHandlingError::UnsupportedVersion
+                ),
+                not_included_reasons::UNSUPPORTED_VERSION
             );
         }
 
@@ -2354,6 +2363,7 @@ mod tests {
             collections::HashSet,
             sync::{RwLock, atomic::AtomicBool},
         },
+        test_case::test_case,
     };
 
     // Helper struct to create tests that hold channels, files, etc.
@@ -2374,11 +2384,23 @@ mod tests {
         TestFrame,
         ConsumeWorker<RuntimeTransaction<SanitizedTransaction>>,
     ) {
+        setup_test_frame_disable_features(&[])
+    }
+
+    fn setup_test_frame_disable_features(
+        feature_ids: &[Pubkey],
+    ) -> (
+        TestFrame,
+        ConsumeWorker<RuntimeTransaction<SanitizedTransaction>>,
+    ) {
         let GenesisConfigInfo {
-            genesis_config,
+            mut genesis_config,
             mint_keypair,
             ..
         } = create_slow_genesis_config(10_000);
+        for feature_id in feature_ids {
+            genesis_config.accounts.remove(feature_id);
+        }
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         // Warp to next epoch for MaxAge tests.
         let bank = Bank::new_from_parent(
@@ -2772,9 +2794,14 @@ mod tests {
         let _ = worker_thread.join().unwrap();
     }
 
-    #[test]
-    fn test_worker_ttl() {
-        let (mut test_frame, worker) = setup_test_frame();
+    #[test_case(false; "allow_tx_v0")]
+    #[test_case(true; "remove_tx_v0")]
+    fn test_worker_ttl(remove_transaction_v0: bool) {
+        let (mut test_frame, worker) = if remove_transaction_v0 {
+            setup_test_frame()
+        } else {
+            setup_test_frame_disable_features(&[agave_feature_set::remove_transaction_v0::id()])
+        };
         let TestFrame {
             mint_keypair,
             genesis_config,
@@ -2901,6 +2928,15 @@ mod tests {
 
         let consumed = consumed_receiver.recv().unwrap();
         assert_eq!(consumed.retryable_indexes, Vec::new());
+
+        if remove_transaction_v0 {
+            // no v0 transactions are committed. 6 for initial funding
+            assert_eq!(bank.transaction_count(), 6 + 3);
+            drop(test_frame);
+            let _ = worker_thread.join().unwrap();
+            return;
+        }
+
         // all but one succeed. 6 for initial funding
         assert_eq!(bank.transaction_count(), 6 + 5);
 

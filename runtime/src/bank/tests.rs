@@ -5947,7 +5947,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "9f3U1RDhJVFbZeTAn6UvE6KsaJBmLfnN1LSmDDcszNfq",
+        "9csLPN7HxQXorzs4NWF4HfLCrmM6RJC37pdtz7FNGact",
     );
 }
 
@@ -9544,11 +9544,17 @@ fn test_verify_transactions_packet_data_size() {
     }
 }
 
-#[test]
-fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
+#[test_case(false; "allow_tx_v0")]
+#[test_case(true; "remove_tx_v0")]
+fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0(
+    remove_transaction_v0: bool,
+) {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let bank = Bank::new_for_tests(&genesis_config);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    if !remove_transaction_v0 {
+        bank.deactivate_feature(&feature_set::remove_transaction_v0::id());
+    }
 
     let recent_blockhash = Hash::new_unique();
     let keypair = Keypair::new();
@@ -9602,12 +9608,18 @@ fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
 
     let v0_tx = oversized_but_tx_v1_sized(&make_v0_transaction);
     let v0_transaction_view = transaction_view_from_versioned_transaction(v0_tx).unwrap();
-    assert_matches!(
+    let expected_v0_error = if remove_transaction_v0 {
+        TransactionError::UnsupportedVersion
+    } else {
+        TransactionError::SanitizeFailure
+    };
+    assert_eq!(
         bank.verify_transaction(
             v0_transaction_view,
             TransactionVerificationMode::FullVerification
-        ),
-        Err(TransactionError::SanitizeFailure)
+        )
+        .unwrap_err(),
+        expected_v0_error
     );
 
     let v1_tx = oversized_but_tx_v1_sized(&make_v1_transaction);
