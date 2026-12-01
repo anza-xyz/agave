@@ -3,8 +3,8 @@ use {
     crate::{
         accounts_file::{self, AccountsFileProvider},
         accounts_index::{
-            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountIndex, AccountsIndexConfig, IndexKey, IndexLimit,
-            IndexLimitThreshold, test_utils::*,
+            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountIndex, AccountsIndexConfig, IndexKey,
+            IndexLimit, IndexLimitThreshold, test_utils::*,
         },
         append_vec::MAXIMUM_APPEND_VEC_FILE_SIZE,
     },
@@ -337,15 +337,11 @@ fn test_accountsdb_latest_ancestor() {
     );
 
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-    )
+    db.scan_accounts(&ancestors, BankId::new(0), |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    })
     .expect("should scan accounts");
     assert_eq!(accounts, vec![account1]);
 }
@@ -852,19 +848,15 @@ fn test_mark_banks_removed_aborts_ongoing_scan(
     );
 
     let mut visited = 0;
-    let result = db.scan_accounts(
-        &Ancestors::from(vec![slot, 0]),
-        bank_id,
-        |scan_result| {
-            if scan_result.is_some() {
-                visited += 1;
-                if visited == 1 {
-                    // dump the fork mid-scan, as ReplayStage does for a duplicate fork
-                    db.mark_banks_removed(&[(slot, removed_bank_id)]);
-                }
+    let result = db.scan_accounts(&Ancestors::from(vec![slot, 0]), bank_id, |scan_result| {
+        if scan_result.is_some() {
+            visited += 1;
+            if visited == 1 {
+                // dump the fork mid-scan, as ReplayStage does for a duplicate fork
+                db.mark_banks_removed(&[(slot, removed_bank_id)]);
             }
-        },
-    );
+        }
+    });
     assert_eq!(result, expected_result);
     assert_eq!(visited, expected_visits);
 }
@@ -885,18 +877,14 @@ fn test_scan_accounts_stays_aborted_across_steps() {
 
     let bank_id = BankId::new(2);
     let mut visited = 0;
-    let result = db.scan_accounts(
-        &Ancestors::from(vec![2, 1]),
-        bank_id,
-        |scan_result| {
-            if scan_result.is_some() {
-                visited += 1;
-                if visited == 1 {
-                    db.scan_tracker.mark_banks_removed([bank_id]);
-                }
+    let result = db.scan_accounts(&Ancestors::from(vec![2, 1]), bank_id, |scan_result| {
+        if scan_result.is_some() {
+            visited += 1;
+            if visited == 1 {
+                db.scan_tracker.mark_banks_removed([bank_id]);
             }
-        },
-    );
+        }
+    });
     assert_eq!(result, Err(ScanError::SlotRemoved { slot: 2, bank_id }));
     assert_eq!(visited, 1);
 }
@@ -2196,29 +2184,21 @@ fn test_accountsdb_scan_accounts() {
 
     let ancestors = Ancestors::from(vec![0]);
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-    )
+    db.scan_accounts(&ancestors, BankId::new(0), |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    })
     .expect("should scan accounts");
     assert_eq!(accounts, vec![account0]);
 
     let ancestors = Ancestors::from(vec![1, 0]);
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-    )
+    db.scan_accounts(&ancestors, BankId::new(0), |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    })
     .expect("should scan accounts");
     assert_eq!(accounts.len(), 2);
 }
@@ -4119,24 +4099,20 @@ fn setup_scan(
     let t_scan = Builder::new()
         .name("scan".to_string())
         .spawn(move || {
-            db.scan_accounts(
-                &scan_ancestors,
-                bank_id,
-                |maybe_account| {
-                    ready_.store(true, Ordering::Relaxed);
-                    if let Some((pubkey, _, _)) = maybe_account
-                        && *pubkey == stall_key
-                    {
-                        loop {
-                            if exit_.load(Ordering::Relaxed) {
-                                break;
-                            } else {
-                                sleep(Duration::from_millis(10));
-                            }
+            db.scan_accounts(&scan_ancestors, bank_id, |maybe_account| {
+                ready_.store(true, Ordering::Relaxed);
+                if let Some((pubkey, _, _)) = maybe_account
+                    && *pubkey == stall_key
+                {
+                    loop {
+                        if exit_.load(Ordering::Relaxed) {
+                            break;
+                        } else {
+                            sleep(Duration::from_millis(10));
                         }
                     }
-                },
-            )
+                }
+            })
             .unwrap();
         })
         .unwrap();
