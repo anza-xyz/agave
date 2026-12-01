@@ -345,7 +345,6 @@ fn test_accountsdb_latest_ancestor() {
                 accounts.push(account);
             }
         },
-        &ScanConfig::default(),
     )
     .expect("should scan accounts");
     assert_eq!(accounts, vec![account1]);
@@ -865,7 +864,6 @@ fn test_mark_banks_removed_aborts_ongoing_scan(
                 }
             }
         },
-        &ScanConfig::default(),
     );
     assert_eq!(result, expected_result);
     assert_eq!(visited, expected_visits);
@@ -898,7 +896,6 @@ fn test_scan_accounts_stays_aborted_across_steps() {
                 }
             }
         },
-        &ScanConfig::default(),
     );
     assert_eq!(result, Err(ScanError::SlotRemoved { slot: 2, bank_id }));
     assert_eq!(visited, 1);
@@ -2207,7 +2204,6 @@ fn test_accountsdb_scan_accounts() {
                 accounts.push(account);
             }
         },
-        &ScanConfig::default(),
     )
     .expect("should scan accounts");
     assert_eq!(accounts, vec![account0]);
@@ -2222,7 +2218,6 @@ fn test_accountsdb_scan_accounts() {
                 accounts.push(account);
             }
         },
-        &ScanConfig::default(),
     )
     .expect("should scan accounts");
     assert_eq!(accounts.len(), 2);
@@ -4141,7 +4136,6 @@ fn setup_scan(
                         }
                     }
                 },
-                &ScanConfig::default(),
             )
             .unwrap();
         })

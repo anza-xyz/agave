@@ -6,7 +6,7 @@ use {
             AccountsAddRootTiming, AccountsDb, LoadedAccount, PopulateReadCache,
             ScanAccountStorageData, ScanStorageResult,
         },
-        accounts_scan::{ScanConfig, ScanResult},
+        accounts_scan::ScanResult,
         ancestors::Ancestors,
         bank_id::BankId,
         is_loadable::IsLoadable as _,
@@ -273,7 +273,6 @@ impl Accounts {
                         account.owner() == program_id
                     })
                 },
-                &ScanConfig::default(),
             )
             .map(|_| collector)
     }
@@ -292,7 +291,7 @@ impl Accounts {
         F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
     {
         self.accounts_db
-            .scan_accounts(ancestors, bank_id, scan_func, &ScanConfig::default())
+            .scan_accounts(ancestors, bank_id, scan_func)
     }
 
     /// This function will prevent multiple threads from modifying the same account state at the

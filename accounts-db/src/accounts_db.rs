@@ -50,7 +50,7 @@ use {
             AccountSecondaryIndexes, AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot,
             ScanFilter, Startup, UpsertReclaim, in_mem_accounts_index::StartupStats,
         },
-        accounts_scan::{ScanConfig, ScanError, ScanGuard, ScanResult, ScanTracker},
+        accounts_scan::{ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
         active_stats::{ActiveStatItem, ActiveStats},
         ancestors::Ancestors,
@@ -2345,7 +2345,6 @@ impl AccountsDb {
         ancestors: &Ancestors,
         bank_id: BankId,
         mut scan_func: F,
-        config: &ScanConfig,
     ) -> ScanResult<()>
     where
         F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
@@ -2373,7 +2372,7 @@ impl AccountsDb {
         let cached_pubkeys = self.accounts_cache.cached_pubkeys();
         let mut cached_versions = ahash::HashMap::with_capacity(cached_pubkeys.len());
         for pubkey in cached_pubkeys {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
+            if scan_guard.is_bank_removed() {
                 break;
             }
 
@@ -2412,13 +2411,13 @@ impl AccountsDb {
                 });
                 scan_func(Some(account_slot))
             },
-            || config.is_aborted() || scan_guard.is_bank_removed(),
+            || scan_guard.is_bank_removed(),
         );
 
         // Step 3: Call scan_func on cache-only entries — pubkeys that exist in the cache but not
         // in the accounts index at all.
         for (pubkey, (cached_account, slot)) in cached_versions {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
+            if scan_guard.is_bank_removed() {
                 break;
             }
             scan_func(Some((&pubkey, cached_account.account.clone(), slot)));
