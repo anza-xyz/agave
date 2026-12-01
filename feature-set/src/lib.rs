@@ -78,13 +78,14 @@ pub struct FeatureSnapshot {
     pub loader_v3_remove_extend_program: bool,
     pub remove_runtime_float_ops: bool,
     pub replace_ata_with_p_ata: bool,
-    pub increase_tx_v1_account_lock_limit: bool,
+    pub increase_tx_v1_account_lock_limit_96: bool,
     pub invoke_signed_v2: bool,
     pub raise_block_limit_200ms_60m: bool,
     pub raise_block_limit_200ms_70m: bool,
     pub raise_block_limit_200ms_80m: bool,
     pub raise_block_limit_200ms_90m: bool,
     pub raise_block_limit_200ms_100m: bool,
+    pub increase_tx_v1_account_lock_limit_128: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -186,13 +187,18 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             loader_v3_remove_extend_program: is_active(&loader_v3_remove_extend_program::ID),
             remove_runtime_float_ops: is_active(&remove_runtime_float_ops::ID),
             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
-            increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
+            increase_tx_v1_account_lock_limit_96: is_active(
+                &increase_tx_v1_account_lock_limit_96::ID,
+            ),
             invoke_signed_v2: is_active(&invoke_signed_v2::ID),
             raise_block_limit_200ms_60m: is_active(&raise_block_limit_200ms_60m::ID),
             raise_block_limit_200ms_70m: is_active(&raise_block_limit_200ms_70m::ID),
             raise_block_limit_200ms_80m: is_active(&raise_block_limit_200ms_80m::ID),
             raise_block_limit_200ms_90m: is_active(&raise_block_limit_200ms_90m::ID),
             raise_block_limit_200ms_100m: is_active(&raise_block_limit_200ms_100m::ID),
+            increase_tx_v1_account_lock_limit_128: is_active(
+                &increase_tx_v1_account_lock_limit_128::ID,
+            ),
         }
     }
 }
@@ -1670,7 +1676,7 @@ pub mod replace_ata_with_p_ata {
     ]);
 }
 
-pub mod increase_tx_v1_account_lock_limit {
+pub mod increase_tx_v1_account_lock_limit_96 {
     solana_pubkey::declare_id!("8ZVMrzG6pPBREHMbHNyrErKJsXA7b1vg9e1iycSooCeY");
 }
 
@@ -1700,6 +1706,10 @@ pub mod raise_block_limit_200ms_90m {
 
 pub mod raise_block_limit_200ms_100m {
     solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
+}
+
+pub mod increase_tx_v1_account_lock_limit_128 {
+    solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
@@ -2837,7 +2847,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0567: CU-optimized ATA program",
         ),
         (
-            increase_tx_v1_account_lock_limit::id(),
+            increase_tx_v1_account_lock_limit_96::id(),
             "SIMD-0596: Increase transaction v1 account lock limit to 96",
         ),
         (
@@ -2867,6 +2877,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             raise_block_limit_200ms_100m::id(),
             "SIMD-0698: Raise the 200ms block limit to 100M CUs",
+        ),
+        (
+            increase_tx_v1_account_lock_limit_128::id(),
+            "SIMD-0743: Increase transaction v1 account lock limit to 128",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
