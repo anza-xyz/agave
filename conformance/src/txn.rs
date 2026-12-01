@@ -375,7 +375,7 @@ pub unsafe extern "C" fn sol_compat_txn_execute_v1(
 mod tests {
     use {
         super::{ProtoTxnResult, execute_txn_proto},
-        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution},
+        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution, remove_transaction_v0},
         protosol::protos::{
             BlockhashQueueEntry as ProtoBlockhashQueueEntry,
             CompiledInstruction as ProtoCompiledInstruction, FeatureSet as ProtoFeatureSet,
@@ -422,13 +422,15 @@ mod tests {
     }
 
     /// Every feature except `disable_sbpf_v0_execution`, so the v0
-    /// `complex-transfer` program loads. `set_exempt_rent_epoch_max` is among
+    /// `complex-transfer` program loads, and `remove_transaction_v0`, so v0
+    /// transactions execute. `set_exempt_rent_epoch_max` is among
     /// them, matching the accounts' `u64::MAX` rent epoch.
     fn proto_feature_set() -> ProtoFeatureSet {
+        let disabled = [disable_sbpf_v0_execution::id(), remove_transaction_v0::id()];
         ProtoFeatureSet {
             features: FEATURE_NAMES
                 .keys()
-                .filter(|pubkey| **pubkey != disable_sbpf_v0_execution::id())
+                .filter(|pubkey| !disabled.contains(pubkey))
                 .map(feature_id)
                 .collect(),
         }
