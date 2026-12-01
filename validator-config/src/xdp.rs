@@ -1,5 +1,8 @@
 //! XDP worker pools, queue selections, and their validation.
 
+mod runtime;
+
+pub use runtime::XdpRuntimeConfig;
 use {
     crate::{
         Diagnostic, EffectiveConfig, ValidatedConfig,
@@ -28,7 +31,7 @@ pub(crate) enum XdpWorkerPool {
 /// An XDP worker's hardware queue and the CPU it runs on.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct XdpWorkerBinding {
+pub struct XdpWorkerBinding {
     pub queue: u32,
     pub cpu: usize,
 }
@@ -135,7 +138,7 @@ impl EffectiveConfig {
 
 /// One value per validator network endpoint that uses XDP.
 #[derive(Debug)]
-pub(crate) struct XdpEndpoints<T> {
+pub struct XdpEndpoints<T> {
     pub gossip: T,
     pub repair: T,
     pub tpu: T,
@@ -284,8 +287,9 @@ pub(crate) fn validate(
     let config = ValidatedConfig {
         effective,
         worker_queue_ids,
+        inactive_queue_ids: inactive,
     };
-    if inactive.is_empty() {
+    if config.inactive_queue_ids.is_empty() {
         return Ok((config, Vec::new()));
     }
     let (label, _) = config
@@ -297,7 +301,7 @@ pub(crate) fn validate(
     let warnings = config
         .worker_queue_ids
         .iter()
-        .filter(|id| inactive.contains(id))
+        .filter(|id| config.inactive_queue_ids.contains(id))
         .map(|queue| {
             Diagnostic(format!(
                 "worker queue {queue} on interface {label} is inactive (unreferenced)"

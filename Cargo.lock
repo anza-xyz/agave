@@ -573,6 +573,7 @@ dependencies = [
 name = "agave-validator-config"
 version = "5.1.0-alpha.0"
 dependencies = [
+ "agave-cpu-utils",
  "agave-validator-config",
  "serde",
  "serde_path_to_error",

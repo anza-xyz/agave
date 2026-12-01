@@ -5,6 +5,7 @@ use {
         test_utils::{parse_test_config, parse_worker_config},
         xdp::{InterfaceXdp, MAX_XDP_WORKERS, XdpWorkerBinding, XdpWorkerPool},
     },
+    std::collections::BTreeSet,
 };
 
 #[test]
@@ -19,11 +20,14 @@ fn test_embedded_default_selects_one_shared_queue() {
     assert!(!interface.xdp.zero_copy);
     assert!(config.xdp_enabled());
     assert!(warnings.is_empty(), "{warnings:?}");
-    for &queues in config
-        .effective
-        .selected_queues(&config.worker_queue_ids)
-        .get_values()
-    {
+    let runtime = config
+        .resolve_xdp(&BTreeSet::from([1, 3, 5]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.interface_label(), "primary");
+    assert_eq!(runtime.workers(), [XdpWorkerBinding { queue: 0, cpu: 5 }]);
+    assert!(!runtime.zero_copy());
+    for &queues in runtime.sender_positions().get_values() {
         assert_eq!(queues, &[0]);
     }
 }
@@ -70,6 +74,12 @@ fn test_partial_interface_overrides_inherit_unspecified_fields() {
         let config = parse_test_config(&format!(
             "schema_version = 1\n[interfaces.primary]\n{overrides}"
         ));
+        let runtime = config
+            .resolve_xdp(&BTreeSet::from([1, 2, 3]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(runtime.device(), &device);
+        assert_eq!(runtime.zero_copy(), zero_copy);
         let interface = &config.effective.interfaces["primary"];
         assert_eq!(
             interface.device, device,
@@ -174,6 +184,11 @@ repair.xdp.tx.queues = [3]
 "#,
     )
     .unwrap();
+    let runtime = config
+        .resolve_xdp(&BTreeSet::from([8, 9, 10]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.sender_positions().tpu, &[1, 0]);
     let queues = config.effective.selected_queues(&config.worker_queue_ids);
     assert_eq!(queues.tpu, &[3, 7]);
     assert_eq!(queues.repair, &[3]);
@@ -237,6 +252,7 @@ fn test_xdp_references_are_only_checked_when_enabled() {
         let (config, warnings) = parse(&disabled)
             .expect("disabled XDP should accept undeclared interface and queue references");
         assert!(!config.xdp_enabled());
+        assert!(config.resolve_xdp(&BTreeSet::new()).unwrap().is_none());
         assert!(warnings.is_empty(), "{disabled}: {warnings:?}");
 
         let enabled = format!("schema_version = 1\nxdp.enabled = true\n{references}\n");
@@ -263,6 +279,7 @@ xdp.workers.cpus = [8]
     ))
     .expect("disabled XDP should accept more than one interface");
     assert!(!config.xdp_enabled());
+    assert!(config.resolve_xdp(&BTreeSet::new()).unwrap().is_none());
     assert!(warnings.is_empty(), "{warnings:?}");
     let error = parse(&format!("schema_version = 1\n{TWO_INTERFACES}"))
         .expect_err("enabled XDP must reject more than one interface");
@@ -338,11 +355,12 @@ gossip.xdp.tx.interface = "fast"
 votor.xdp.tx.interface = "fast"
 "#
     ));
-    for &queues in config
-        .effective
-        .selected_queues(&config.worker_queue_ids)
-        .get_values()
-    {
+    let runtime = config
+        .resolve_xdp(&BTreeSet::from([8, 9]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.interface_label(), "fast");
+    for &queues in runtime.sender_positions().get_values() {
         assert_eq!(queues, &[0]);
     }
 }

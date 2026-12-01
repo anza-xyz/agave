@@ -1,6 +1,8 @@
 #![cfg(feature = "agave-unstable-api")]
 
 //! Validator configuration schema, TOML parsing, and policy validation.
+//! XDP policy resolution uses supplied CPU information; device lookup and
+//! transmitter setup belong to the validator.
 
 mod diagnostic;
 mod file;
@@ -10,12 +12,14 @@ mod xdp;
 pub use {
     diagnostic::Diagnostic,
     file::{load, parse},
+    interface::{NetworkDeviceSelector, RouteSelector},
+    xdp::{XdpEndpoints, XdpRuntimeConfig, XdpWorkerBinding},
 };
 use {
     interface::NetworkInterface,
     serde::Deserialize,
-    std::collections::BTreeMap,
-    xdp::{ConfigXdp, EndpointXdp, XdpEndpoints},
+    std::collections::{BTreeMap, BTreeSet},
+    xdp::{ConfigXdp, EndpointXdp},
 };
 
 /// An endpoint's section, such as `[tpu]`, after merging the user config file over
@@ -45,6 +49,7 @@ pub struct ValidatedConfig {
     effective: EffectiveConfig,
     // In declaration order. Empty when XDP is disabled.
     worker_queue_ids: Vec<u32>,
+    inactive_queue_ids: BTreeSet<u32>,
 }
 
 impl ValidatedConfig {

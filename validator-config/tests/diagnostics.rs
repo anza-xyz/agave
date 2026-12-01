@@ -1,6 +1,6 @@
 use {
     agave_validator_config::{load, parse},
-    std::fs,
+    std::{collections::BTreeSet, fs},
 };
 
 #[test]
@@ -77,7 +77,7 @@ xdp.workers.auto.count = 1
 
 #[test]
 fn test_inactive_queue_warnings_follow_worker_order() {
-    let (_, warnings) = parse(
+    let (config, warnings) = parse(
         r#"
 schema_version = 1
 gossip.xdp.tx.queues = [3]
@@ -97,5 +97,10 @@ interfaces.primary.xdp.workers.bindings = [
             r#"worker queue 7 on interface "primary" is inactive (unreferenced)"#,
             r#"worker queue 1 on interface "primary" is inactive (unreferenced)"#,
         ]
+    );
+    let error = config.resolve_xdp(&BTreeSet::new()).unwrap_err();
+    assert!(
+        error.to_string().contains("CPU affinity is empty"),
+        "{error}"
     );
 }

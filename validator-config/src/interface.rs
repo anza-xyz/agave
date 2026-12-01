@@ -7,7 +7,7 @@ use {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum NetworkDeviceSelector {
+pub enum NetworkDeviceSelector {
     Route(RouteSelector),
     Name(String),
 }
@@ -27,7 +27,7 @@ impl NetworkDeviceSelector {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum RouteSelector {
+pub enum RouteSelector {
     Default,
 }
 
