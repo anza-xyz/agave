@@ -8462,6 +8462,7 @@ dependencies = [
  "rand 0.9.4",
  "rustls",
  "smallvec",
+ "socket2 0.6.5",
  "solana-keypair",
  "solana-measure",
  "solana-metrics",
