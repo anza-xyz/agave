@@ -11,6 +11,7 @@ use {
     solana_commitment_config::CommitmentLevel,
     solana_hash::Hash,
     solana_message::{Message, SanitizedMessage},
+    solana_perf::sigverify::verify_signature,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, TransactionSimulationResult},
@@ -323,11 +324,7 @@ impl Banks for BanksServer {
             .iter()
             .zip(sanitized_transaction.message().static_account_keys())
             .all(|(signature, pubkey)| {
-                if use_simd0376 {
-                    signature.verify_simd0376(pubkey.as_ref(), &message_data)
-                } else {
-                    signature.verify(pubkey.as_ref(), &message_data)
-                }
+                verify_signature(signature, pubkey.as_ref(), &message_data, use_simd0376)
             })
         {
             return Some(Err(TransactionError::SignatureFailure));

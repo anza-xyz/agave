@@ -6019,6 +6019,7 @@ dependencies = [
  "solana-commitment-config",
  "solana-hash",
  "solana-message",
+ "solana-perf",
  "solana-pubkey 4.4.0",
  "solana-runtime",
  "solana-runtime-transaction",

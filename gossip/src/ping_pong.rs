@@ -92,14 +92,14 @@ pub struct PingCache<const N: usize> {
 const MAX_PING_PROBES: usize = 8;
 
 impl<const N: usize> Ping<N> {
-    /// Returns true if the signature over the ping token verifies, see
-    /// [`verify_signature`].
+    /// Verifies the signature under the strict rules. Test-only: production
+    /// code must use [`Self::verify_with_rules`] with the active rules.
     ///
-    /// This shadows [`Signable::verify`], so that every caller goes through
-    /// [`verify_signature`].
+    /// This shadows [`Signable::verify`].
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify_signature(&self.signature, self.from.as_ref(), &self.token, false)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 
     /// Verifies the signature, see [`verify_signable`].
@@ -147,21 +147,22 @@ impl<const N: usize> Signable for Ping<N> {
         self.signature = signature;
     }
 
-    // override Signable::verify default
+    // Override the Signable::verify default so that it goes through
+    // `verify_signature`. Production code must use `verify_with_rules`.
     fn verify(&self) -> bool {
-        Ping::<N>::verify(self)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 }
 
 impl Pong {
-    /// Returns true if the signature over the ping token hash verifies, see
-    /// [`verify_signature`].
+    /// Verifies the signature under the strict rules. Test-only: production
+    /// code must use [`Self::verify_with_rules`] with the active rules.
     ///
-    /// This shadows [`Signable::verify`], so that every caller goes through
-    /// [`verify_signature`].
+    /// This shadows [`Signable::verify`].
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify_signature(&self.signature, self.from.as_ref(), self.hash.as_ref(), false)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 
     /// Verifies the signature, see [`verify_signable`].
@@ -213,9 +214,10 @@ impl Signable for Pong {
         self.signature = signature;
     }
 
-    // override Signable::verify default
+    // Override the Signable::verify default so that it goes through
+    // `verify_signature`. Production code must use `verify_with_rules`.
     fn verify(&self) -> bool {
-        Pong::verify(self)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 }
 
@@ -260,7 +262,7 @@ impl<const N: usize> PingCache<N> {
 
     /// Checks if the pong hash matches a ping message sent out previously.
     /// If found, it marks remote node as verified at current timestamp and returns true.
-    /// Does not verify the signature. Caller MUST have called `pong.verify()` to
+    /// Does not verify the signature. Caller MUST have called `pong.verify_with_rules()` to
     /// confirm sender's identity first.
     pub fn add(&mut self, pong: &Pong, socket: SocketAddr, now: Instant) -> bool {
         let Some(index) = self.matching_ping_index(pong, socket) else {

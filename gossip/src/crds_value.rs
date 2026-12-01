@@ -71,9 +71,15 @@ impl Signable for CrdsValue {
             compute_crds_value_hash(&signature, &self.data).expect("failed to serialize CrdsData");
     }
 
-    // override Signable::verify default
+    // Override the Signable::verify default so that it goes through
+    // `verify_signature`. Production code must use `verify_with_cache`.
     fn verify(&self) -> bool {
-        CrdsValue::verify(self)
+        verify_signature(
+            &self.signature,
+            self.pubkey().as_ref(),
+            self.signable_data().borrow(),
+            /*use_simd0376:*/ false,
+        )
     }
 }
 
@@ -95,18 +101,15 @@ impl CrdsValueLabel {
 }
 
 impl CrdsValue {
-    /// Returns true if the signature verifies, see [`verify_signature`].
+    /// Verifies the signature under the strict rules, see
+    /// [`verify_signature`]. Test-only: production code must use
+    /// [`Self::verify_with_cache`] with the active rules.
     ///
-    /// This shadows [`Signable::verify`], so that every caller goes through
-    /// [`verify_signature`].
+    /// This shadows [`Signable::verify`].
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify_signature(
-            &self.signature,
-            self.pubkey().as_ref(),
-            self.signable_data().borrow(),
-            false,
-        )
+        Signable::verify(self)
     }
 
     /// Verify the signature, short-circuiting on a previously-verified value

@@ -266,7 +266,10 @@ impl RequestResponse for BlockIdRepairType {
 
     fn verify_response(&self, response: &Self::Response) -> bool {
         match (self, response) {
-            (_, Self::Response::Ping { ping }) => ping.verify(),
+            // Pings are handled, and verified under the active rules, before
+            // responses are matched against outstanding requests, see
+            // `BlockIdRepairService::process_block_id_repair_ping_response`.
+            (_, Self::Response::Ping { .. }) => false,
             (
                 Self::ParentAndFecSetCount {
                     slot: _slot,

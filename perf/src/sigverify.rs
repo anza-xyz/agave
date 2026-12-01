@@ -125,7 +125,8 @@ fn verify_ingest_transaction_view_signatures<D: AsRef<[u8]>>(
         .iter()
         .zip(view.static_account_keys())
         .all(|(signature, pubkey)| {
-            is_canonical_y(pubkey.as_array()) && signature.verify(pubkey.as_ref(), message)
+            is_canonical_y(pubkey.as_array())
+                && verify_signature(signature, pubkey.as_ref(), message, false)
         })
 }
 

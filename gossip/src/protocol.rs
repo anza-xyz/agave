@@ -225,11 +225,11 @@ impl PruneData {
         self.verify_data(true, use_simd0376) || self.verify_data(false, use_simd0376)
     }
 
-    /// Returns true if the signature verifies over either the prefixed or the
-    /// non-prefixed data under the strict rules, see [`verify_signature`].
+    /// Verifies the signature under the strict rules. Test-only: production
+    /// code must use [`Self::verify_with_rules`] with the active rules.
     ///
-    /// This shadows [`Signable::verify`], so that every caller goes through
-    /// [`verify_signature`].
+    /// This shadows [`Signable::verify`].
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn verify(&self) -> bool {
         self.verify_with_rules(/*use_simd0376:*/ false)
@@ -287,9 +287,10 @@ impl Signable for PruneData {
         self.signature = signature
     }
 
-    // override Signable::verify default
+    // Override the Signable::verify default so that it goes through
+    // `verify_signature`. Production code must use `verify_with_rules`.
     fn verify(&self) -> bool {
-        PruneData::verify(self)
+        self.verify_with_rules(/*use_simd0376:*/ false)
     }
 }
 
