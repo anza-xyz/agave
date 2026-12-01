@@ -402,7 +402,7 @@ dependencies = [
  "agave-feature-set",
  "libsecp256k1",
  "openssl",
- "solana-ed25519",
+ "solana-ed25519 0.2.4",
  "solana-ed25519-program",
  "solana-keccak-hasher",
  "solana-message",
@@ -479,6 +479,7 @@ name = "agave-snapshots"
 version = "5.0.0-alpha.1"
 dependencies = [
  "agave-fs",
+ "agave-worker-pool",
  "bzip2",
  "crossbeam-channel",
  "log",
@@ -583,7 +584,7 @@ dependencies = [
  "agave-feature-set",
  "log",
  "serde",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-bls-signatures",
  "solana-clock",
  "solana-epoch-schedule",
@@ -794,9 +795,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn"
-version = "0.11.12-vendor.1"
+version = "0.11.12-vendor.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2995b1182fcfcc8fe8cd8f5a48b867442db5bd6a306393a2cbf6eeab4f69c1d"
+checksum = "1e7b9bc1172ad60155504b1cb1d1bb12cd81bef5954a1e6cf9d48494caa0a926"
 dependencies = [
  "anza-quinn-proto",
  "bytes",
@@ -814,9 +815,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn-proto"
-version = "0.11.19-vendor.1"
+version = "0.11.19-vendor.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da740799e2d83bbca540e98735389d9b77113ca1180e39c6b22cf775563638f3"
+checksum = "7875802f6f47d4918cf7cd8d1d57aee54c9c329772e4169886b7cafb73e0a01c"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -3688,9 +3689,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if 1.0.5",
  "windows-link",
@@ -4455,7 +4456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cababcb62a2e739c7078ae16eda02789a6e3edd21bbdded864e85c38a7914d"
 dependencies = [
  "solana-account-view 2.1.0",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-define-syscall 5.4.0",
  "solana-instruction-view",
  "solana-program-error",
@@ -5060,9 +5061,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -5072,9 +5073,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.16"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fcfdb36bda0c880c5931cdc7a2bcdc8ba4556847b9d912bca70bc94708711ad"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -5083,9 +5084,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
@@ -5910,7 +5911,7 @@ version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57ad0fe88ccbdba196bb7657534e9caf69397e9b503371261eebd9ad1d7a9ed7"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-program-error",
  "solana-program-memory",
 ]
@@ -5921,7 +5922,7 @@ version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1acd7ff34cf7f09e238921b5aa64d9e517b2e92642c153a5dc15d99c8e25af3d"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-program-error",
 ]
 
@@ -5931,7 +5932,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d648359fbdc962a6d4435b8a05b6f4920fa9ea2c12bb92d0284c7eefb81551f"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-program-error",
 ]
 
@@ -5997,19 +5998,18 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2ecac8e1b7f74c2baa9e774c42817e3e75b20787134b76cc4d45e8a604488f5"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
 ]
 
 [[package]]
 name = "solana-address"
-version = "2.9.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "451294fdd4dde59ae27213695e2333eaaa39035e1f099f68644d2aa3ca0e2edd"
+checksum = "be0593f366326b960d2ec7b1a3d21608e59e2aa85a95211ea5413294affe5af4"
 dependencies = [
  "borsh",
  "bytemuck",
  "bytemuck_derive",
- "curve25519-dalek",
  "five8",
  "five8_const",
  "rand 0.9.4",
@@ -6018,6 +6018,7 @@ dependencies = [
  "sha2-const-stable",
  "solana-atomic-u64",
  "solana-define-syscall 5.4.0",
+ "solana-ed25519 0.3.0",
  "solana-nullable",
  "solana-program-error",
  "solana-sanitize",
@@ -6085,9 +6086,9 @@ dependencies = [
 
 [[package]]
 name = "solana-bls-signatures"
-version = "4.0.2"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a38a9005b7cdc84aa3caaf03babfc4b48901549a1c7867d12bc9cfde38da6de4"
+checksum = "a82c2ea456c8117cef22e9e985a42ca60f7a2e38511ae6ca653b37941db0d7f4"
 dependencies = [
  "anza-blstrs",
  "base64 0.22.1",
@@ -6658,6 +6659,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-ed25519"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60c3b53755a74abeaa7f53be4a2c0711b066fef5432d04791bf4066e96c6998a"
+dependencies = [
+ "cfg-if 1.0.5",
+ "cpufeatures 0.3.0",
+ "curve25519-dalek-derive",
+ "ed25519",
+ "hashbrown 0.15.5",
+ "rustc_version",
+ "sha2 0.11.0",
+ "subtle",
+]
+
+[[package]]
 name = "solana-ed25519-program"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6681,7 +6698,7 @@ dependencies = [
  "num_cpus",
  "rayon",
  "smallvec",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-bls-signatures",
  "solana-clock",
  "solana-cost-model",
@@ -6730,7 +6747,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ee8beac9bff4db9225e57d532d169b0be5e447f1e6601a2f50f27a01bf5518f"
 dependencies = [
  "siphasher 0.3.11",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-hash",
 ]
 
@@ -6881,7 +6898,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef3bc859fc036ed490146793557386cbfae614ebba4adc704c37d94350824ed4"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-define-syscall 5.4.0",
  "solana-program-error",
 ]
@@ -6941,7 +6958,7 @@ dependencies = [
  "rayon",
  "solana-bloom",
  "solana-clock",
- "solana-ed25519",
+ "solana-ed25519 0.2.4",
  "solana-hash",
  "solana-keypair",
  "solana-measure",
@@ -7062,7 +7079,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ab7a27d0c4214b9f7389c3dd00b68c93093a67f1dcc5b7893aebe299bbcbb47"
 dependencies = [
  "solana-account-view 2.1.0",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-define-syscall 5.4.0",
  "solana-program-error",
 ]
@@ -7121,9 +7138,9 @@ dependencies = [
  "five8",
  "five8_core",
  "rand 0.9.4",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-derivation-path",
- "solana-ed25519",
+ "solana-ed25519 0.2.4",
  "solana-seed-derivable",
  "solana-seed-phrase",
  "solana-signature",
@@ -7320,7 +7337,7 @@ dependencies = [
  "blake3",
  "serde",
  "serde_derive",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-sanitize",
@@ -7465,7 +7482,6 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "serde",
- "solana-clock",
  "solana-hash",
  "solana-keypair",
  "solana-message",
@@ -7479,8 +7495,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-time-utils",
  "solana-transaction",
- "solana-transaction-context",
- "solana-vote",
  "solana-vote-program",
  "wincode",
 ]
@@ -7669,7 +7683,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2b8ba5d677d77a76d557b59ce7ecf9a8578743089cb25c73990752c5f005885"
 dependencies = [
  "rand 0.9.4",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
 ]
 
 [[package]]
@@ -7795,7 +7809,6 @@ dependencies = [
  "solana-time-utils",
  "solana-tls-utils",
  "solana-transaction",
- "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-unified-scheduler-pool",
@@ -7880,7 +7893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-account-decoder-client-types",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-clock",
  "solana-commitment-config",
  "solana-fee-calculator",
@@ -8082,7 +8095,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "def234c1956ff616d46c9dd953f251fa7096ddbaa6d52b165218de97882b7280"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
 ]
 
 [[package]]
@@ -8275,7 +8288,7 @@ dependencies = [
  "serde",
  "serde-big-array",
  "serde_derive",
- "solana-ed25519",
+ "solana-ed25519 0.2.4",
  "solana-sanitize",
  "wincode",
 ]
@@ -8667,7 +8680,7 @@ dependencies = [
  "num-traits",
  "serde",
  "serde_derive",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-instruction 3.5.1",
  "solana-msg",
  "solana-program-error",
@@ -8750,7 +8763,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17358d1e9a13e5b9c2264d301102126cf11a47fd394cdf3dec174fe7bc96e1de"
 dependencies = [
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-sdk-ids",
 ]
 
@@ -8811,7 +8824,7 @@ checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
 dependencies = [
  "serde",
  "serde_derive",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
@@ -9033,16 +9046,13 @@ dependencies = [
  "solana-account",
  "solana-bls-signatures",
  "solana-clock",
- "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-keypair",
- "solana-packet",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "solana-serialize-utils 4.0.0",
  "solana-signer",
- "solana-svm-transaction",
  "solana-transaction",
  "solana-vote-interface",
  "thiserror 2.0.21",
@@ -9051,9 +9061,9 @@ dependencies = [
 
 [[package]]
 name = "solana-vote-interface"
-version = "7.3.0"
+version = "7.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91bf90031e7387f9a57f8c4203d433a3ca08b9c1f24d95424e9bab38d5b2620"
+checksum = "e7c23ddb8428acee504c610e66d9352e4ab249ef0440fc3007336aa824c1a80b"
 dependencies = [
  "cfg_eval",
  "num-derive 0.4.2",
@@ -9126,7 +9136,7 @@ dependencies = [
  "bytemuck_derive",
  "num-derive 0.5.1",
  "num-traits",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-sdk-ids",
@@ -9168,7 +9178,7 @@ dependencies = [
  "sha2 0.11.0",
  "sha3",
  "shake",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-derivation-path",
  "solana-seed-derivable",
  "solana-seed-phrase",
@@ -9298,7 +9308,7 @@ dependencies = [
  "num_enum",
  "pinocchio",
  "solana-account-info",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-instruction 3.5.1",
  "solana-nullable",
  "solana-program-error",
@@ -9325,7 +9335,7 @@ dependencies = [
  "pinocchio",
  "solana-account-info",
  "solana-account-view 2.1.0",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-curve25519",
  "solana-instruction 3.5.1",
  "solana-instructions-sysvar 4.0.0",
@@ -9347,7 +9357,7 @@ dependencies = [
  "num-derive 0.4.2",
  "num-traits",
  "num_enum",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-instruction 3.5.1",
  "solana-nullable",
  "solana-program-error",
@@ -9386,7 +9396,7 @@ dependencies = [
  "num-derive 0.4.2",
  "num-traits",
  "num_enum",
- "solana-address 2.9.0",
+ "solana-address 2.9.1",
  "solana-borsh",
  "solana-instruction 3.5.1",
  "solana-nullable",
@@ -10783,9 +10793,9 @@ dependencies = [
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.19"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

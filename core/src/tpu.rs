@@ -45,7 +45,7 @@ use {
     },
     solana_turbine::{
         XdpSender as TurbineXdpSender,
-        broadcast_stage::{BroadcastStage, BroadcastStageType, ShredReceivers},
+        broadcast_stage::{BroadcastStage, ShredReceivers},
     },
     std::{
         collections::{HashMap, HashSet},
@@ -283,7 +283,7 @@ impl Tpu {
                 (entry_receiver, None)
             };
 
-        let broadcast_stage = BroadcastStageType::Standard.new_broadcast_stage(
+        let broadcast_stage = BroadcastStage::new(
             broadcast_sockets,
             cluster_info.clone(),
             entry_receiver,

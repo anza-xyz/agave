@@ -151,6 +151,7 @@ pub struct TestValidatorGenesis {
     pub start_progress: Arc<RwLock<ValidatorStartProgress>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub blockstore_cleanup_strategy: BlockstoreCleanupStrategy,
     pub max_genesis_archive_unpacked_size: Option<u64>,
     pub geyser_plugin_config_files: Option<Vec<PathBuf>>,
@@ -183,6 +184,7 @@ impl Default for TestValidatorGenesis {
             start_progress: Arc::<RwLock<ValidatorStartProgress>>::default(),
             authorized_voter_keypairs: Arc::<RwLock<Vec<Arc<Keypair>>>>::default(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             max_genesis_archive_unpacked_size: Option::<u64>::default(),
             geyser_plugin_config_files: Option::<Vec<PathBuf>>::default(),
@@ -629,17 +631,15 @@ impl TestValidatorGenesis {
     ) -> &mut Self {
         self.add_account(
             address,
-            AccountSharedData::from(Account {
+            AccountSharedData::new_with_data(
                 lamports,
-                data: solana_program_test::read_file(
+                solana_program_test::read_file(
                     solana_program_test::find_file(filename).unwrap_or_else(|| {
                         panic!("Unable to locate {filename}");
                     }),
                 ),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            }),
+                &owner,
+            ),
         )
     }
 
@@ -654,15 +654,13 @@ impl TestValidatorGenesis {
     ) -> &mut Self {
         self.add_account(
             address,
-            AccountSharedData::from(Account {
+            AccountSharedData::new_with_data(
                 lamports,
-                data: BASE64_STANDARD
+                BASE64_STANDARD
                     .decode(data_base64)
                     .unwrap_or_else(|err| panic!("Failed to base64 decode: {err}")),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            }),
+                &owner,
+            ),
         )
     }
 
@@ -941,13 +939,11 @@ impl TestValidator {
             program_data.extend_from_slice(&data);
             accounts.insert(
                 programdata_address,
-                AccountSharedData::from(Account {
-                    lamports: Rent::default().minimum_balance(program_data.len()).max(1),
-                    data: program_data,
-                    owner: upgradeable_program.loader,
-                    executable: false,
-                    rent_epoch: 0,
-                }),
+                AccountSharedData::new_with_data(
+                    Rent::default().minimum_balance(program_data.len()).max(1),
+                    program_data,
+                    &upgradeable_program.loader,
+                ),
             );
 
             let data = wincode::serialize(&UpgradeableLoaderState::Program {
@@ -961,7 +957,7 @@ impl TestValidator {
                     data,
                     owner: upgradeable_program.loader,
                     executable: true,
-                    rent_epoch: 0,
+                    ..Account::default()
                 }),
             );
         }
@@ -1174,6 +1170,7 @@ impl TestValidator {
             validator_exit: config.validator_exit.clone(),
             blockstore_cleanup_strategy: config.blockstore_cleanup_strategy,
             staked_nodes_overrides: config.staked_nodes_overrides.clone(),
+            block_user_agent_override: config.block_user_agent_override.clone(),
             accounts_db_config,
             runtime_config,
             enable_scheduler_bindings: config.enable_scheduler_bindings,
