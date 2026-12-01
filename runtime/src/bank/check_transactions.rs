@@ -20,6 +20,7 @@ use {
         transaction_error_metrics::TransactionErrorMetrics,
     },
     solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
 };
 
@@ -32,6 +33,8 @@ impl Bank {
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> TransactionResult<Option<Pubkey>> {
+        self.check_v0_disabled(tx)?;
+
         let hash_queue = self.blockhash_queue.read().unwrap();
         let next_durable_nonce = hash_queue.next_durable_nonce();
         let strict_nonce_checks = true;
@@ -100,6 +103,7 @@ impl Bank {
     }
 
     // The heart of runtime transaction checking. We perform these operations, in sequence:
+    // * Reject V0 transactions once the feature is active.
     // * Parse and validate the compute budget and limits, producing the struct for SVM,
     //   or reject the transaction if the compute budget is malformed.
     // * Check the transaction lifetime specifier, in this order:
@@ -134,6 +138,8 @@ impl Bank {
                     let tx = tx.borrow();
                     lock_result.clone()?;
 
+                    self.check_v0_disabled(tx)?;
+
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;
 
@@ -163,6 +169,16 @@ impl Bank {
         };
 
         self.check_status_cache(txs, check_results, collect_processed_slots, error_counters)
+    }
+
+    pub fn check_v0_disabled(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
+        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
+
+        if remove_transaction_v0 && tx.version() == TransactionVersion::Number(0) {
+            Err(TransactionError::UnsupportedVersion)
+        } else {
+            Ok(())
+        }
     }
 
     fn check_compute_budget_and_limits(
@@ -345,7 +361,7 @@ mod tests {
         },
         solana_transaction::{
             sanitized::{MessageHash, SanitizedTransaction},
-            versioned::{TransactionVersion, VersionedTransaction},
+            versioned::VersionedTransaction,
         },
         std::collections::HashSet,
     };
@@ -785,6 +801,34 @@ mod tests {
                 &mut TransactionErrorMetrics::default(),
             ),
             Ok(None),
+        );
+    }
+
+    #[test]
+    fn test_check_transactions_rejects_v0_when_feature_enabled() {
+        let (genesis_config, _mint_keypair) = solana_genesis_config::create_genesis_config(1);
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        bank.activate_feature(&agave_feature_set::remove_transaction_v0::id());
+        let txs = vec![make_test_tx_with_blockhash(
+            TransactionVersion::Number(0),
+            bank.last_blockhash(),
+        )];
+        let lock_results = vec![Ok(())];
+
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+
+        assert_eq!(filtered, [Err(TransactionError::UnsupportedVersion)]);
+        assert_eq!(
+            bank.check_transaction_without_status_cache(
+                &txs[0],
+                bank.max_processing_age(),
+                &mut TransactionErrorMetrics::default(),
+            ),
+            Err(TransactionError::UnsupportedVersion),
+        );
+        assert_eq!(
+            bank.resanitize_transaction_minimally(&txs[0], bank.epoch(), u64::MAX),
+            Err(TransactionError::UnsupportedVersion),
         );
     }
 
