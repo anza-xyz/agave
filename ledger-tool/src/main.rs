@@ -2537,14 +2537,17 @@ fn main() {
                         arg_matches,
                         get_access_type(&process_options),
                     );
-                    let LoadAndProcessLedgerOutput { bank_forks, .. } =
-                        load_and_process_ledger_or_exit(
-                            arg_matches,
-                            &genesis_config,
-                            Arc::new(blockstore),
-                            process_options,
-                            None,
-                        );
+                    let LoadAndProcessLedgerOutput {
+                        bank_forks,
+                        accounts_background_service,
+                        ..
+                    } = load_and_process_ledger_or_exit(
+                        arg_matches,
+                        &genesis_config,
+                        Arc::new(blockstore),
+                        process_options,
+                        None,
+                    );
                     let bank = bank_forks.read().unwrap().working_bank();
 
                     let include_sysvars = arg_matches.is_present("include_sysvars");
@@ -2572,6 +2575,8 @@ fn main() {
                     let output_format =
                         OutputFormat::from_matches(arg_matches, "output_format", false);
 
+                    // Ensure ABS has finished before scanning.
+                    accounts_background_service.join().unwrap();
                     let accounts_streamer =
                         AccountsOutputStreamer::new(bank, output_format, config);
                     let (_, scan_time) = measure_time!(
