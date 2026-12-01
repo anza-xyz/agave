@@ -259,7 +259,7 @@ pub fn deploy_transaction(
         buffer,
         &payer.pubkey(),
         rent.minimum_balance(UpgradeableLoaderState::size_of_program()),
-        UpgradeableLoaderState::size_of_programdata(64 * 1024),
+        64 * 1024,
     )
     .unwrap();
     Transaction::new(
