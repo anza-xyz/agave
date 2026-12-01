@@ -45,6 +45,9 @@ Release channels have their own copy of this changelog:
   * `--accounts-db-foreground-threads`
   * `--enable-accounts-disk-index`
   * `--no-skip-initial-accounts-db-clean`
+  * `--require-tower` (also removed from `agave-validator set-identity`)
+  * `--tpu-vote-transaction-receive-threads`
+* `solana-test-validator` no longer accepts the deprecated `--alpenglow` flag.
 
 #### Changes
 
@@ -53,6 +56,10 @@ Release channels have their own copy of this changelog:
 ### CLI
 
 #### Breaking
+
+* The following `solana` subcommands have been removed:
+  * `solana largest-accounts`
+  * `solana supply`
 
 #### Changes
 

@@ -22,7 +22,7 @@ use {
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::{
         client_error::{Error as ClientError, Result as ClientResult},
-        config::{RpcLargestAccountsFilter, RpcSendTransactionConfig, RpcTransactionLogsFilter},
+        config::{RpcSendTransactionConfig, RpcTransactionLogsFilter},
     },
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_signature::Signature,
@@ -92,9 +92,6 @@ pub enum CliCommand {
     GetSlot,
     GetBlockHeight,
     GetTransactionCount,
-    LargestAccounts {
-        filter: Option<RpcLargestAccountsFilter>,
-    },
     LeaderSchedule {
         epoch: Option<Epoch>,
         key_by_vote_account: bool,
@@ -124,9 +121,6 @@ pub enum CliCommand {
         number_validators: bool,
         keep_unstaked_delinquents: bool,
         delinquent_slot_distance: Option<Slot>,
-    },
-    Supply {
-        print_accounts: bool,
     },
     TotalSupply,
     TransactionHistory {
@@ -681,7 +675,6 @@ pub fn parse_command(
         ("inflation", Some(matches)) => {
             parse_inflation_subcommand(matches, default_signer, wallet_manager)
         }
-        ("largest-accounts", Some(matches)) => parse_largest_accounts(matches),
         ("leader-schedule", Some(matches)) => parse_leader_schedule(matches),
         ("live-slots", Some(_matches)) => {
             Ok(CliCommandInfo::without_signers(CliCommand::LiveSlots))
@@ -699,7 +692,6 @@ pub fn parse_command(
         }
         ("slot", Some(matches)) => parse_get_slot(matches),
         ("stakes", Some(matches)) => parse_show_stakes(matches, wallet_manager),
-        ("supply", Some(matches)) => parse_supply(matches),
         ("total-supply", Some(matches)) => parse_total_supply(matches),
         ("transaction-count", Some(matches)) => parse_get_transaction_count(matches),
         ("transaction-history", Some(matches)) => {
@@ -959,9 +951,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         CliCommand::GetGenesisHash => process_get_genesis_hash(&rpc_client).await,
         CliCommand::GetSlot => process_get_slot(&rpc_client, config).await,
         CliCommand::GetBlockHeight => process_get_block_height(&rpc_client, config).await,
-        CliCommand::LargestAccounts { filter } => {
-            process_largest_accounts(&rpc_client, config, filter.clone()).await
-        }
         CliCommand::GetTransactionCount => process_get_transaction_count(&rpc_client, config).await,
         CliCommand::Inflation(inflation_subcommand) => {
             process_inflation_subcommand(&rpc_client, config, inflation_subcommand).await
@@ -1013,9 +1002,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 *delinquent_slot_distance,
             )
             .await
-        }
-        CliCommand::Supply { print_accounts } => {
-            process_supply(&rpc_client, config, *print_accounts).await
         }
         CliCommand::TotalSupply => process_total_supply(&rpc_client, config).await,
         CliCommand::TransactionHistory {
