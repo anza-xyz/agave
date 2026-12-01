@@ -35,7 +35,7 @@ use {
         ping_pong::{self, Pong},
     },
     solana_hash::{HASH_BYTES, Hash},
-    solana_keypair::{Keypair, signable::Signable},
+    solana_keypair::Keypair,
     solana_ledger::{
         blockstore_meta::BlockLocation,
         shred::{
@@ -45,8 +45,11 @@ use {
     },
     solana_net_utils::{SocketAddrSpace, token_bucket::TokenBucket},
     solana_packet::PACKET_DATA_SIZE,
-    solana_perf::packet::{
-        BytesPacket, BytesPacketBatch, PacketBatch, PacketConfig, bytes_packet_from_data,
+    solana_perf::{
+        packet::{
+            BytesPacket, BytesPacketBatch, PacketBatch, PacketConfig, bytes_packet_from_data,
+        },
+        sigverify::verify_signature,
     },
     solana_poh::poh_recorder::SharedLeaderState,
     solana_pubkey::{PUBKEY_BYTES, Pubkey},
@@ -1537,7 +1540,7 @@ impl ServeRepair {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 };
                 let signed_data = [leading_buf, trailing_buf].concat();
-                if !header.signature.verify(from_id.as_ref(), &signed_data) {
+                if !verify_signature(&header.signature, from_id.as_ref(), &signed_data) {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 }
             }

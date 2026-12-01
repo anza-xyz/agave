@@ -7,10 +7,22 @@ use {
         transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
     },
     rayon::prelude::*,
+    solana_signature::Signature,
 };
 
 // Empirically derived to constrain max verify latency to ~8ms at lower packet counts
 pub const VERIFY_PACKET_CHUNK_SIZE: usize = 128;
+
+/// Verifies the Ed25519 `signature` over `message` against `pubkey`.
+///
+/// This is the single entry point for Ed25519 signature verification of
+/// transactions, shreds, repair and gossip messages, so that a change to the
+/// verification rules applies to all of them at once.
+#[inline]
+#[must_use]
+pub fn verify_signature(signature: &Signature, pubkey: &[u8], message: &[u8]) -> bool {
+    signature.verify(pubkey, message)
+}
 
 /// Returns true if the signature on the packet verifies.
 /// Caller must do packet.set_discard(true) if this returns false.
@@ -54,7 +66,7 @@ pub fn verify_transaction_view_signatures<D: AsRef<[u8]>>(
     view.signatures()
         .iter()
         .zip(view.static_account_keys())
-        .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+        .all(|(signature, pubkey)| verify_signature(signature, pubkey.as_ref(), message))
 }
 
 pub fn count_packets_in_batches(batches: &[PacketBatch]) -> usize {
