@@ -122,9 +122,6 @@ pub enum CliCommand {
         keep_unstaked_delinquents: bool,
         delinquent_slot_distance: Option<Slot>,
     },
-    Supply {
-        print_accounts: bool,
-    },
     TotalSupply,
     TransactionHistory {
         address: Pubkey,
@@ -695,7 +692,6 @@ pub fn parse_command(
         }
         ("slot", Some(matches)) => parse_get_slot(matches),
         ("stakes", Some(matches)) => parse_show_stakes(matches, wallet_manager),
-        ("supply", Some(matches)) => parse_supply(matches),
         ("total-supply", Some(matches)) => parse_total_supply(matches),
         ("transaction-count", Some(matches)) => parse_get_transaction_count(matches),
         ("transaction-history", Some(matches)) => {
@@ -1006,9 +1002,6 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
                 *delinquent_slot_distance,
             )
             .await
-        }
-        CliCommand::Supply { print_accounts } => {
-            process_supply(&rpc_client, config, *print_accounts).await
         }
         CliCommand::TotalSupply => process_total_supply(&rpc_client, config).await,
         CliCommand::TransactionHistory {
