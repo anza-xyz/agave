@@ -226,7 +226,7 @@ agave-wake-channel = { path = "wake-channel", version = "=5.0.0-alpha.1", featur
 agave-worker-pool = { path = "worker-pool", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-xdp = { path = "xdp", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-xdp-ebpf = { path = "xdp-ebpf", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-ahash = "0.8.12"
+ahash = "0.8.13"
 allocator-api2 = "0.2.16"
 anyhow = "1.0.105"
 arbitrary = "1.5.0"
