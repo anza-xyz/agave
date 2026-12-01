@@ -284,7 +284,7 @@ impl Blockstore {
     ) -> Result<()> {
         // Held shreds of the purged slots are dropped, their erasure sets are
         // checked again if their shreds are inserted again.
-        self.pending_fec_sets
+        self.held_shreds
             .lock()
             .unwrap()
             .retain(|erasure_set, _| !(from_slot..=to_slot).contains(&erasure_set.slot()));

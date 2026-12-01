@@ -457,7 +457,7 @@ pub struct Blockstore {
     /// This is an acceptable cost for validators. It also costs the attacker
     /// those slots: the held shreds conflict with the real block when its
     /// first shreds arrive.
-    pending_fec_sets: Mutex<BTreeMap<ErasureSetId, PendingFecSet>>,
+    held_shreds: Mutex<BTreeMap<ErasureSetId, HeldShred>>,
     switch_block_lock: SwitchBlockLock,
     new_shreds_signals: Mutex<Vec<Sender<bool>>>,
     completed_slots_senders: Mutex<Vec<CompletedSlotsSender>>,
@@ -532,7 +532,7 @@ struct ShredInsertionTracker<'batch> {
     // First slot for which SIMD-0504 is effective, if known
     stricter_shred_validation_from: Option<Slot>,
     // If set, the first data shred of each untrusted `BlockLocation::Original`
-    // erasure set is held in `Blockstore::pending_fec_sets` instead of being
+    // erasure set is held in `Blockstore::held_shreds` instead of being
     // written, until `check_fec_sets` accepts the set.
     hold_first_data_shreds: bool,
     // Erasure sets whose first data shred was held in this batch.
@@ -558,28 +558,17 @@ impl<'batch> ShredInsertionTracker<'batch> {
     }
 }
 
-/// A data shred kept in memory instead of blockstore, see [`PendingFecSet`].
+/// The first data shred of an erasure set of an unrooted slot which is not
+/// accepted yet, kept in memory instead of blockstore.
+///
+/// `SlotMeta::consumed` thus can not advance over an unchecked set: it only
+/// advances over consecutive data shreds present in blockstore. Blockstore
+/// is thus always valid for a version which advances `consumed` on insert,
+/// e.g. after a downgrade.
 #[derive(Clone)]
 struct HeldShred {
     shred: Shred,
     is_repaired: bool,
-}
-
-/// In-memory state of an erasure set of an unrooted slot which is not
-/// accepted yet.
-///
-/// The first data shred of the set is held here until the set is accepted,
-/// so `SlotMeta::consumed` can not advance over an unchecked set: it only
-/// advances over consecutive data shreds present in blockstore. Blockstore
-/// is thus always valid for a version which advances `consumed` on insert,
-/// e.g. after a downgrade.
-#[derive(Default)]
-struct PendingFecSet {
-    first_data_shred: Option<HeldShred>,
-    /// The set was checked and not accepted. Before SIMD-0504 is effective, a
-    /// failed check is not terminal and recovery is retried whenever shreds of
-    /// the set arrive, but the set is not checked again.
-    checked: bool,
 }
 
 /// Result of rebuilding and checking an erasure set.
@@ -919,7 +908,7 @@ impl Blockstore {
             certificate_forwarder: OnceLock::new(),
             first_shred_sender: OnceLock::new(),
             insert_shreds_lock: Mutex::<()>::default(),
-            pending_fec_sets: Mutex::default(),
+            held_shreds: Mutex::default(),
             switch_block_lock: SwitchBlockLock(FairMutex::new(())),
             max_root,
             lowest_cleanup_slot: RwLock::<Slot>::default(),
@@ -1899,7 +1888,7 @@ impl Blockstore {
             .map(|(_, shred)| shred.erasure_set())
             .chain(held_fec_sets.iter().copied())
             .collect();
-        let pending_fec_sets = self.pending_fec_sets.lock().unwrap();
+        let held_shreds = self.held_shreds.lock().unwrap();
         let mut erasure_sets: Vec<_> = erasure_sets
             .into_iter()
             .filter(|erasure_set| {
@@ -1913,9 +1902,7 @@ impl Blockstore {
                     .map(|erasure_meta| erasure_meta.as_ref());
                 let (num_data, num_coding) =
                     count_fec_set_shreds(&index_entry.index, *erasure_set, erasure_meta);
-                let num_held = pending_fec_sets
-                    .get(erasure_set)
-                    .is_some_and(|pending| pending.first_data_shred.is_some());
+                let num_held = held_shreds.contains_key(erasure_set);
                 num_data + usize::from(num_held) + num_coding >= DATA_SHREDS_PER_FEC_BLOCK
             })
             .collect();
@@ -1962,11 +1949,11 @@ impl Blockstore {
     /// recovered data shreds of the accepted sets, which advances
     /// `SlotMeta::consumed` over them.
     ///
-    /// Each set is checked once, when it can first be rebuilt. Once SIMD-0504
-    /// is effective for the slot, a failed check or rebuild rejects the set
-    /// and marks the slot dead, unless it is already full, i.e. the set is
-    /// past the end of the block. Before that, failed checks are only counted
-    /// and the set is accepted once all its data shreds are available.
+    /// A set is checked whenever its shreds arrive until it is accepted. Once
+    /// SIMD-0504 is effective for the slot, a failed check or rebuild rejects
+    /// the set and marks the slot dead, unless it is already full, i.e. the
+    /// set is past the end of the block. Before that, failed checks are only
+    /// counted and the set is accepted once all its data shreds are available.
     ///
     /// Note: we only perform recovery for the Original shred column
     fn check_fec_sets<'db>(
@@ -1986,19 +1973,12 @@ impl Blockstore {
         fec_sets.sort_unstable();
         fec_sets.dedup();
         let fec_sets: Vec<_> = {
-            let mut pending_fec_sets = self.pending_fec_sets.lock().unwrap();
-            let unrooted =
-                pending_fec_sets.split_off(&ErasureSetId::new(max_root.saturating_add(1), 0));
-            *pending_fec_sets = unrooted;
+            let mut held_shreds = self.held_shreds.lock().unwrap();
+            let unrooted = held_shreds.split_off(&ErasureSetId::new(max_root.saturating_add(1), 0));
+            *held_shreds = unrooted;
             fec_sets
                 .into_iter()
-                .map(|erasure_set| {
-                    let (first_data_shred, checked) = pending_fec_sets
-                        .get(&erasure_set)
-                        .map(|pending| (pending.first_data_shred.clone(), pending.checked))
-                        .unwrap_or_default();
-                    (erasure_set, first_data_shred, checked)
-                })
+                .map(|erasure_set| (erasure_set, held_shreds.get(&erasure_set).cloned()))
                 .collect()
         };
 
@@ -2009,7 +1989,7 @@ impl Blockstore {
         let mut num_recovered_data_shreds = 0;
         // `fec_sets` is sorted, so the index of each slot is read once.
         let mut slot_index: Option<(Slot, Option<Index>)> = None;
-        for (erasure_set, first_data_shred, checked) in fec_sets {
+        for (erasure_set, first_data_shred) in fec_sets {
             let slot = erasure_set.slot();
             if slot_index
                 .as_ref()
@@ -2044,20 +2024,9 @@ impl Blockstore {
             let merkle_root = self
                 .merkle_root_meta_from_location(erasure_set, BlockLocation::Original)?
                 .and_then(|merkle_root_meta| merkle_root_meta.merkle_root());
-            let should_check = !checked;
-            if !should_check && num_data == DATA_SHREDS_PER_FEC_BLOCK {
-                // Already checked and nothing left to recover.
-                verdicts.push(FecSetVerdict {
-                    erasure_set,
-                    merkle_root,
-                    recovered_data_shreds: Vec::new(),
-                    outcome: FecSetOutcome::Accepted { first_data_shred },
-                });
-                continue;
-            }
             let reject_on_failure =
-                should_check && shred_recovery_context.is_stricter_shred_validation_active(slot);
-            let held_shreds: HashMap<_, _> = first_data_shred
+                shred_recovery_context.is_stricter_shred_validation_active(slot);
+            let prev_inserted_shreds: HashMap<_, _> = first_data_shred
                 .iter()
                 .map(|held| {
                     (
@@ -2070,7 +2039,7 @@ impl Blockstore {
                 index,
                 erasure_set,
                 erasure_meta.as_ref(),
-                &held_shreds,
+                &prev_inserted_shreds,
                 shred_recovery_context,
             ) {
                 Ok(batch) => batch,
@@ -2079,10 +2048,8 @@ impl Blockstore {
                         "Unable to rebuild erasure batch for slot {slot} fec set {}: {err:?}",
                         erasure_set.fec_set_index(),
                     );
-                    if should_check {
-                        metrics.num_fec_set_checks_failed += 1;
-                        metrics.num_fec_set_checks_rebuild_failed += 1;
-                    }
+                    metrics.num_fec_set_checks_failed += 1;
+                    metrics.num_fec_set_checks_rebuild_failed += 1;
                     let outcome = if reject_on_failure {
                         FecSetOutcome::Rejected
                     } else if num_data == DATA_SHREDS_PER_FEC_BLOCK {
@@ -2099,7 +2066,7 @@ impl Blockstore {
                     continue;
                 }
             };
-            let fec_set_check = should_check.then(|| batch.check_fec_set());
+            let fec_set_check = batch.check_fec_set();
             let mut recovered_data_shreds = Vec::new();
             let invalid_shreds_found = ShredRecoveryContext::collect_recovered_shreds(
                 shred_recovery_context.check_recovered_shreds(batch),
@@ -2107,24 +2074,21 @@ impl Blockstore {
                 &mut recovered_data_shreds,
             );
             num_recovered_data_shreds += recovered_data_shreds.len();
+            let fec_set_check = fec_set_check.and(if invalid_shreds_found {
+                Err(FecSetViolation::InvalidReconstructedShred)
+            } else {
+                Ok(())
+            });
             let mut rejected = false;
-            if let Some(fec_set_check) = fec_set_check {
-                let fec_set_check = fec_set_check.and(if invalid_shreds_found {
-                    Err(FecSetViolation::InvalidReconstructedShred)
-                } else {
-                    Ok(())
-                });
-                match fec_set_check {
-                    Ok(()) => metrics.num_fec_set_checks_passed += 1,
-                    Err(violation) => {
-                        debug!(
-                            "Erasure batch for slot {slot} fec set {} violates SIMD-0504: \
-                             {violation}",
-                            erasure_set.fec_set_index(),
-                        );
-                        metrics.num_fec_set_checks_failed += 1;
-                        rejected = reject_on_failure;
-                    }
+            match fec_set_check {
+                Ok(()) => metrics.num_fec_set_checks_passed += 1,
+                Err(violation) => {
+                    debug!(
+                        "Erasure batch for slot {slot} fec set {} violates SIMD-0504: {violation}",
+                        erasure_set.fec_set_index(),
+                    );
+                    metrics.num_fec_set_checks_failed += 1;
+                    rejected = reject_on_failure;
                 }
             }
             let outcome = if rejected {
@@ -2209,28 +2173,17 @@ impl Blockstore {
         let verdicts = current_verdicts;
 
         {
-            let mut pending_fec_sets = self.pending_fec_sets.lock().unwrap();
+            let mut held_shreds = self.held_shreds.lock().unwrap();
             for FecSetVerdict {
                 erasure_set,
                 outcome,
                 ..
             } in &verdicts
             {
-                match outcome {
-                    FecSetOutcome::Accepted { .. } => {
-                        pending_fec_sets.remove(erasure_set);
-                    }
-                    FecSetOutcome::Rejected => {
-                        // The slot is dead, or the set is past the end of the
-                        // block, so the held shred is not needed.
-                        *pending_fec_sets.entry(*erasure_set).or_default() = PendingFecSet {
-                            first_data_shred: None,
-                            checked: true,
-                        };
-                    }
-                    FecSetOutcome::Unrecovered => {
-                        pending_fec_sets.entry(*erasure_set).or_default().checked = true;
-                    }
+                // A rejected set is in a dead slot or past the end of the
+                // block, so its held shred is not needed.
+                if !matches!(outcome, FecSetOutcome::Unrecovered) {
+                    held_shreds.remove(erasure_set);
                 }
             }
         }
@@ -3692,15 +3645,13 @@ impl Blockstore {
                 .or_insert_with(|| {
                     WorkingEntry::Dirty(MerkleRootMeta::from_shred(&shred, precomputed_merkle_root))
                 });
-            self.pending_fec_sets
-                .lock()
-                .unwrap()
-                .entry(erasure_set)
-                .or_default()
-                .first_data_shred = Some(HeldShred {
-                shred,
-                is_repaired: matches!(shred_source, ShredSource::Repaired),
-            });
+            self.held_shreds.lock().unwrap().insert(
+                erasure_set,
+                HeldShred {
+                    shred,
+                    is_repaired: matches!(shred_source, ShredSource::Repaired),
+                },
+            );
             held_fec_sets.push(erasure_set);
             // For counting the shreds of the set, see `fec_sets_to_check`.
             self.load_erasure_meta(erasure_metas, erasure_set, pinnable_slice);
@@ -3808,11 +3759,8 @@ impl Blockstore {
     /// Returns the payload of the held first data shred with `shred_id`, if any.
     fn held_data_shred_payload(&self, shred_id: ShredId) -> Option<shred::Payload> {
         let (slot, index, _) = shred_id.unpack();
-        let pending_fec_sets = self.pending_fec_sets.lock().unwrap();
-        let held = pending_fec_sets
-            .get(&ErasureSetId::new(slot, index))?
-            .first_data_shred
-            .as_ref()?;
+        let held_shreds = self.held_shreds.lock().unwrap();
+        let held = held_shreds.get(&ErasureSetId::new(slot, index))?;
         (held.shred.id() == shred_id).then(|| held.shred.payload().clone())
     }
 

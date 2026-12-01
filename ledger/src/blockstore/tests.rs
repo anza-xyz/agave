@@ -5877,8 +5877,9 @@ fn test_stale_fec_set_verdict_after_block_replacement() {
 }
 
 /// A properly signed erasure set whose coding shreds do not match the data shreds fails
-/// to rebuild when it crosses the threshold. Its data shreds are still inserted once all
-/// of them are received, and the set is not checked for SIMD-0504 again.
+/// to rebuild when it crosses the threshold. Before SIMD-0504 is effective, the set is
+/// checked again whenever its shreds arrive, and its data shreds are inserted once all of
+/// them are received.
 #[test]
 fn test_fec_set_rebuild_failure_invalid_parity() {
     let ledger_path = get_tmp_ledger_path_auto_delete!();
@@ -5914,11 +5915,11 @@ fn test_fec_set_rebuild_failure_invalid_parity() {
     );
 
     // Nothing is missing anymore, so nothing is recovered, and the set
-    // already crossed the threshold, so it is not checked again.
+    // fails to rebuild again.
     let metrics = blockstore.insert(vec![last_data_shred.clone()], original);
     assert_eq!(metrics.num_inserted, 1);
-    assert_eq!(metrics.num_fec_set_checks_rebuild_failed, 0);
-    assert_eq!(metrics.num_fec_set_checks_failed, 0);
+    assert_eq!(metrics.num_fec_set_checks_rebuild_failed, 1);
+    assert_eq!(metrics.num_fec_set_checks_failed, 1);
     assert_eq!(metrics.num_fec_set_checks_passed, 0);
     assert_eq!(metrics.num_recovered_data_shreds, 0);
     assert_eq!(metrics.num_recovered_coding_shreds, 0);
