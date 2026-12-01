@@ -282,12 +282,6 @@ impl Blockstore {
         purge_type: PurgeType,
         purge_alt_columns: bool,
     ) -> Result<()> {
-        // Held shreds of the purged slots are dropped, their erasure sets are
-        // checked again if their shreds are inserted again.
-        self.held_shreds
-            .lock()
-            .unwrap()
-            .retain(|erasure_set, _| !(from_slot..=to_slot).contains(&erasure_set.slot()));
         self.meta_cf
             .delete_range_in_batch(write_batch, from_slot, to_slot);
         self.bank_hash_cf

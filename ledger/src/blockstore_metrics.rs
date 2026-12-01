@@ -47,8 +47,8 @@ pub struct BlockstoreInsertionMetrics {
     /// FEC set checks dropped because the slot was purged and the set
     /// inserted again from another block while it was checked.
     pub num_fec_set_checks_stale: usize,
-    /// First data shreds of erasure sets held in memory until the set is
-    /// accepted.
+    /// First data shreds of erasure sets held, i.e. not indexed, until the
+    /// set is accepted.
     pub num_data_shreds_held: usize,
     pub num_repaired_data_shreds_exists: usize,
     pub num_turbine_data_shreds_exists: usize,

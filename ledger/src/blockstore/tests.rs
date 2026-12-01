@@ -5728,8 +5728,8 @@ fn test_consumed_waits_for_fec_set_checks(slot: Slot, gate_active: bool) {
 }
 
 /// Erasure sets inserted but not checked before a restart are checked once repair fetches
-/// their missing shreds: the held first data shreds are lost on restart, which leaves a hole
-/// at the start of each unchecked set for repair to fill, and the erasure set with coding
+/// their missing shreds: the held first data shreds are not indexed, which leaves a hole at
+/// the start of each unchecked set for repair to fill, and the erasure set with coding
 /// shreds only is checked once any of its data shreds arrives.
 #[test]
 fn test_unchecked_fec_sets_checked_on_repair_after_restart() {
@@ -5772,7 +5772,7 @@ fn test_unchecked_fec_sets_checked_on_repair_after_restart() {
             usize::MAX
         ),
         first_data_shred_indices,
-        "repair should request the lost held first data shreds"
+        "repair should request the held first data shreds"
     );
     let repaired_shreds: Vec<_> = data_shreds
         .iter()
