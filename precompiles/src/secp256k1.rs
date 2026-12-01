@@ -641,6 +641,159 @@ pub mod tests {
         );
     }
 
+    // Known answers from the `libsecp256k1` backend the precompile used before
+    // switching to `k256`.
+    #[test]
+    fn test_known_answers() {
+        const SECRET_KEY: [u8; 32] = [
+            0x4e, 0xfd, 0x59, 0x77, 0xa0, 0x6a, 0xcd, 0x6c, 0x2d, 0x96, 0x14, 0xdd, 0x4d, 0x9d,
+            0xc2, 0x93, 0x10, 0xde, 0x89, 0x68, 0x0d, 0xc4, 0xd7, 0x79, 0x03, 0x08, 0xb9, 0x3d,
+            0x50, 0x98, 0x84, 0x77,
+        ];
+        const ETH_ADDRESS: [u8; HASHED_PUBKEY_SERIALIZED_SIZE] = [
+            0xf4, 0x85, 0xc5, 0x3d, 0x35, 0x1d, 0xb2, 0x1f, 0x90, 0x33, 0xc8, 0xc1, 0x51, 0xf5,
+            0x6b, 0x1f, 0x39, 0xaa, 0xf8, 0x31,
+        ];
+        // The signature of `b"hello"` with `SECRET_KEY`.
+        const SIGNATURE: [u8; SIGNATURE_SERIALIZED_SIZE] = [
+            0x78, 0x01, 0x48, 0x37, 0xf4, 0xdd, 0x62, 0x42, 0xd0, 0x3f, 0x8e, 0x87, 0x90, 0x42,
+            0x6b, 0xf9, 0x24, 0x71, 0xb5, 0x3b, 0x8f, 0x78, 0xd2, 0xc0, 0xf4, 0xb1, 0xf9, 0xfa,
+            0x59, 0x57, 0x96, 0x3b, 0x15, 0x28, 0x57, 0xd4, 0x9c, 0xc1, 0x2e, 0x9c, 0xfd, 0x92,
+            0xd2, 0xe4, 0x01, 0x71, 0x87, 0xca, 0x5c, 0x6c, 0x5b, 0x14, 0x37, 0xf6, 0x16, 0xb7,
+            0xe5, 0xeb, 0x21, 0x4a, 0x0c, 0x7d, 0xd5, 0xab,
+        ];
+        const RECOVERY_ID: u8 = 0;
+        // `SIGNATURE` with `s` negated, which recovers the same public key
+        // with the flipped recovery id.
+        const HIGH_S_SIGNATURE: [u8; SIGNATURE_SERIALIZED_SIZE] = [
+            0x78, 0x01, 0x48, 0x37, 0xf4, 0xdd, 0x62, 0x42, 0xd0, 0x3f, 0x8e, 0x87, 0x90, 0x42,
+            0x6b, 0xf9, 0x24, 0x71, 0xb5, 0x3b, 0x8f, 0x78, 0xd2, 0xc0, 0xf4, 0xb1, 0xf9, 0xfa,
+            0x59, 0x57, 0x96, 0x3b, 0xea, 0xd7, 0xa8, 0x2b, 0x63, 0x3e, 0xd1, 0x63, 0x02, 0x6d,
+            0x2d, 0x1b, 0xfe, 0x8e, 0x78, 0x34, 0x5e, 0x42, 0x81, 0xd2, 0x77, 0x52, 0x89, 0x83,
+            0xd9, 0xe7, 0x3d, 0x42, 0xc3, 0xb8, 0x6b, 0x96,
+        ];
+        // A signature of `X_REDUCED_MESSAGE` whose `r` is small enough that
+        // `r + n` is below the field modulus, so all four recovery ids recover
+        // a public key.
+        const X_REDUCED_MESSAGE: &[u8] = b"secp256k1 precompile x-reduced";
+        const X_REDUCED_SIGNATURE: [u8; SIGNATURE_SERIALIZED_SIZE] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x84, 0xd6, 0x02, 0xf5, 0x8a, 0x82, 0x5a, 0x63, 0xee, 0xe5, 0x3c, 0xf3,
+            0x9a, 0xda, 0x1f, 0x1e, 0xf9, 0xbe, 0xdb, 0x68, 0xd9, 0x2d, 0xf0, 0xc4, 0x86, 0x8d,
+            0xa2, 0xb7, 0x2c, 0xaf, 0xe7, 0xbb, 0x98, 0xd1, 0x08, 0x36, 0x89, 0x31, 0x7e, 0x8c,
+            0x7f, 0x43, 0x65, 0x9a, 0xf3, 0x1e, 0xd1, 0x49,
+        ];
+        // The eth addresses recovered with recovery ids 0 through 3.
+        const X_REDUCED_ETH_ADDRESSES: [[u8; HASHED_PUBKEY_SERIALIZED_SIZE]; 4] = [
+            [
+                0xea, 0x40, 0xd8, 0x51, 0x7e, 0x1f, 0x4a, 0x06, 0xff, 0xde, 0x70, 0xdd, 0xae, 0x37,
+                0x32, 0xee, 0x47, 0x12, 0x29, 0x30,
+            ],
+            [
+                0x73, 0x16, 0x36, 0x8f, 0xe6, 0xd6, 0x05, 0xa4, 0xdf, 0x84, 0xa5, 0xfc, 0xe3, 0x10,
+                0xd8, 0x26, 0xda, 0x94, 0xa8, 0x90,
+            ],
+            [
+                0x0e, 0x63, 0xef, 0xde, 0xaa, 0x50, 0x15, 0xb0, 0x2f, 0x43, 0x11, 0x9e, 0x6f, 0xb6,
+                0x38, 0x7d, 0xe1, 0xd8, 0x09, 0x2c,
+            ],
+            [
+                0xd6, 0x87, 0xb2, 0xe1, 0x4b, 0x71, 0x16, 0xc1, 0x4f, 0x70, 0x46, 0x52, 0x38, 0xaf,
+                0x6c, 0x09, 0xb5, 0xea, 0x4a, 0xdd,
+            ],
+        ];
+
+        let message = b"hello";
+        let instruction =
+            |message: &[u8],
+             signature: &[u8; SIGNATURE_SERIALIZED_SIZE],
+             recovery_id: u8,
+             eth_address: &[u8; HASHED_PUBKEY_SERIALIZED_SIZE]| {
+                new_secp256k1_instruction_with_signature(
+                    message,
+                    signature,
+                    recovery_id,
+                    eth_address,
+                )
+                .data
+            };
+
+        // Key derivation and signing match too.
+        let signing_key = SigningKey::from_slice(&SECRET_KEY).unwrap();
+        assert_eq!(eth_address_from_signing_key(&signing_key), ETH_ADDRESS);
+        assert_eq!(
+            sign_recoverable(&signing_key, message),
+            (SIGNATURE, RECOVERY_ID)
+        );
+
+        assert_verify_result(
+            &instruction(message, &SIGNATURE, RECOVERY_ID, &ETH_ADDRESS),
+            Ok(()),
+        );
+        assert_verify_result(
+            &instruction(message, &HIGH_S_SIGNATURE, RECOVERY_ID ^ 1, &ETH_ADDRESS),
+            Ok(()),
+        );
+        assert_verify_result(
+            &instruction(message, &SIGNATURE, RECOVERY_ID ^ 1, &ETH_ADDRESS),
+            Err(PrecompileError::InvalidSignature),
+        );
+
+        for (recovery_id, eth_address) in X_REDUCED_ETH_ADDRESSES.iter().enumerate() {
+            let recovery_id = recovery_id as u8;
+            assert_verify_result(
+                &instruction(
+                    X_REDUCED_MESSAGE,
+                    &X_REDUCED_SIGNATURE,
+                    recovery_id,
+                    eth_address,
+                ),
+                Ok(()),
+            );
+            // Each recovery id recovers a different key.
+            assert_verify_result(
+                &instruction(
+                    X_REDUCED_MESSAGE,
+                    &X_REDUCED_SIGNATURE,
+                    recovery_id ^ 1,
+                    eth_address,
+                ),
+                Err(PrecompileError::InvalidSignature),
+            );
+        }
+
+        for recovery_id in [4, 5, u8::MAX] {
+            assert_verify_result(
+                &instruction(message, &SIGNATURE, recovery_id, &ETH_ADDRESS),
+                Err(PrecompileError::InvalidRecoveryId),
+            );
+        }
+
+        // `r` or `s` at or above the curve order is rejected before the
+        // recovery id is checked, and a zero one only after it.
+        for half in [0..32, 32..64] {
+            for (value, is_zero) in [
+                ([0u8; 32], true),
+                (SECP256K1_ORDER, false),
+                ([0xff; 32], false),
+            ] {
+                let mut signature = SIGNATURE;
+                signature[half.clone()].copy_from_slice(&value);
+                for recovery_id in [0, 1, 2, 3, 4, u8::MAX] {
+                    let expected = if is_zero && recovery_id >= 4 {
+                        PrecompileError::InvalidRecoveryId
+                    } else {
+                        PrecompileError::InvalidSignature
+                    };
+                    assert_verify_result(
+                        &instruction(message, &signature, recovery_id, &ETH_ADDRESS),
+                        Err(expected),
+                    );
+                }
+            }
+        }
+    }
+
     fn assert_verify_result(instruction_data: &[u8], expected: Result<(), PrecompileError>) {
         assert_eq!(
             test_verify_with_alignment(
