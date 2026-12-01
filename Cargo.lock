@@ -322,6 +322,7 @@ dependencies = [
  "criterion",
  "ed25519-dalek",
  "hex",
+ "k256",
  "libsecp256k1",
  "openssl",
  "rand 0.9.4",
@@ -10961,7 +10962,7 @@ dependencies = [
 name = "solana-syscalls"
 version = "5.0.0-alpha.1"
 dependencies = [
- "libsecp256k1",
+ "k256",
  "num-traits",
  "solana-account",
  "solana-account-info",
