@@ -5314,10 +5314,6 @@ impl Bank {
             .load_by_program(&self.ancestors, self.bank_id, program_id)
     }
 
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.rc.accounts.account_indexes_include_key(key)
-    }
-
     // Scans all the accounts this bank can load, applying `scan_func`
     pub fn scan_all_accounts<F>(&self, scan_func: F) -> ScanResult<()>
     where
