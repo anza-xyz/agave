@@ -3,6 +3,7 @@
 
 pub mod handler;
 mod inline;
+mod v4;
 
 use {
     handler::VoteStateHandler,
@@ -39,7 +40,7 @@ fn get_vote_state_handler_checked(
     if versioned.is_uninitialized() {
         return Err(InstructionError::UninitializedAccount);
     }
-    let vote_state = handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+    let vote_state = v4::try_convert(versioned, vote_account.get_key())?;
     Ok(VoteStateHandler::new_v4(vote_state))
 }
 
@@ -418,7 +419,7 @@ pub fn withdraw<S: std::hash::BuildHasher>(
             return Err(VoteError::ActiveVoteAccountClose.into());
         } else {
             // Deinitialize upon zero-balance
-            VoteStateHandler::deinitialize_vote_account_state(&mut vote_account)?;
+            v4::deinitialize_vote_account_state(&mut vote_account)?;
         }
     } else {
         // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
@@ -464,7 +465,7 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_length(&mut vote_account)?;
+    v4::check_vote_account_length(&vote_account)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -497,7 +498,7 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_vote_account_state_v2(
+    v4::init_vote_account_state_v2(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
@@ -515,7 +516,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_length(vote_account)?;
+    v4::check_vote_account_length(vote_account)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -525,7 +526,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     // node must agree to accept this vote account
     verify_authorized_signer(&vote_init.node_pubkey, signers)?;
 
-    VoteStateHandler::init_vote_account_state(vote_account, vote_init, clock)
+    v4::init_vote_account_state(vote_account, vote_init, clock)
 }
 
 pub fn create_v4_account_with_authorized(
@@ -1638,7 +1639,7 @@ mod tests {
         // V3 -> V4 auto-conversion side-effect: updating one collector against a
         // V3-serialized account causes the "other" collector to be written as
         // its V4 default (inflation_rewards_collector = vote_pubkey,
-        // block_revenue_collector = node_pubkey), per try_convert_to_vote_state_v4.
+        // block_revenue_collector = node_pubkey), per `v4::try_convert`.
         {
             let v3 = get_max_sized_vote_state_v3();
             let v3_node_pubkey = v3.node_pubkey;
@@ -2722,7 +2723,7 @@ mod tests {
         // V3 to V4 conversion in a fixed-size account buffer.
         //
         // The conversion and serialization is driven through the handler, ie.
-        // `get_vote_state_handler_checked`/`try_convert_to_vote_state_v4`.
+        // `get_vote_state_handler_checked`/`v4::try_convert`.
         //
         // We conduct this test through `get_vote_state_handler_checked` to
         // ensure we're testing program code.
