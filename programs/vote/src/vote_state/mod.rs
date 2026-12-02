@@ -686,7 +686,7 @@ mod tests {
         }
     }
 
-    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateHandler {
+    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateV4 {
         let auth_pubkey = solana_pubkey::new_rand();
         let vote_init = VoteInit {
             node_pubkey: solana_pubkey::new_rand(),
@@ -696,11 +696,7 @@ mod tests {
         };
         let clock = Clock::default();
 
-        VoteStateHandler::new_v4(VoteStateV4::new_with_defaults(
-            vote_pubkey,
-            &vote_init,
-            &clock,
-        ))
+        VoteStateV4::new_with_defaults(vote_pubkey, &vote_init, &clock)
     }
 
     #[test]
@@ -709,9 +705,10 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, NonZero::new(100).unwrap());
+        v4::increment_credits(&mut vote_state, 0, NonZero::new(100).unwrap());
         assert_eq!(
-            vote_state.set_new_authorized_voter(
+            v4::set_new_authorized_voter(
+                &mut vote_state,
                 &solana_pubkey::new_rand(),
                 0,
                 1,
@@ -720,9 +717,10 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(1, NonZero::new(200).unwrap());
+        v4::increment_credits(&mut vote_state, 1, NonZero::new(200).unwrap());
         assert_eq!(
-            vote_state.set_new_authorized_voter(
+            v4::set_new_authorized_voter(
+                &mut vote_state,
                 &solana_pubkey::new_rand(),
                 1,
                 2,
@@ -731,9 +729,10 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(2, NonZero::new(300).unwrap());
+        v4::increment_credits(&mut vote_state, 2, NonZero::new(300).unwrap());
         assert_eq!(
-            vote_state.set_new_authorized_voter(
+            v4::set_new_authorized_voter(
+                &mut vote_state,
                 &solana_pubkey::new_rand(),
                 2,
                 3,
@@ -744,26 +743,26 @@ mod tests {
         );
 
         // Simulate an account.
-        vote_state.set_root_slot(Some(103));
-        vote_state.set_latest_vote_slot(136);
+        vote_state.root_slot = Some(103);
+        v4::set_latest_vote_slot(&mut vote_state, 136);
 
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = {
             // v4 cannot be converted directly to V1_14_11.
             VoteState1_14_11 {
-                node_pubkey: *vote_state.node_pubkey(),
-                authorized_withdrawer: *vote_state.authorized_withdrawer(),
-                commission: vote_state.commission(),
-                votes: vote_state
-                    .latest_vote_slot()
+                node_pubkey: vote_state.node_pubkey,
+                authorized_withdrawer: vote_state.authorized_withdrawer,
+                commission: u8::try_from(vote_state.inflation_rewards_commission_bps / 100)
+                    .unwrap(),
+                votes: v4::latest_vote_slot(&vote_state)
                     .map(Lockout::new)
                     .into_iter()
                     .collect(),
-                root_slot: vote_state.root_slot(),
-                authorized_voters: vote_state.authorized_voters().clone(),
-                epoch_credits: vote_state.epoch_credits().clone(),
-                last_timestamp: vote_state.last_timestamp().clone(),
+                root_slot: vote_state.root_slot,
+                authorized_voters: vote_state.authorized_voters.clone(),
+                epoch_credits: vote_state.epoch_credits.clone(),
+                last_timestamp: vote_state.last_timestamp.clone(),
                 prior_voters: CircBuf::default(), // v4 does not store prior_voters
             }
         };
@@ -808,7 +807,7 @@ mod tests {
         let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
-        assert!(vote_state == converted_vote_state);
+        assert!(vote_state == *converted_vote_state.as_ref_v4());
 
         let vote_state = converted_vote_state;
 
@@ -857,13 +856,13 @@ mod tests {
     #[test]
     fn test_update_commission() {
         let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
+        let node_pubkey = vote_state.node_pubkey;
+        let withdrawer_pubkey = vote_state.authorized_withdrawer;
 
         // Set commission to start.
-        vote_state.set_commission(10);
+        vote_state.inflation_rewards_commission_bps = 1_000;
 
-        let serialized = vote_state.serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -935,13 +934,13 @@ mod tests {
     #[test]
     fn test_update_commission_bps() {
         let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
+        let withdrawer_pubkey = vote_state.authorized_withdrawer;
+        let node_pubkey = vote_state.node_pubkey;
 
         // Set initial commission.
-        vote_state.set_commission(10); // 10%
+        vote_state.inflation_rewards_commission_bps = 1_000; // 10%
 
-        let serialized = vote_state.serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -1132,14 +1131,14 @@ mod tests {
     fn test_update_validator_identity_preserves_custom_block_revenue_collector() {
         let vote_pubkey = solana_pubkey::new_rand();
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
+        let node_pubkey = vote_state.node_pubkey;
+        let withdrawer_pubkey = vote_state.authorized_withdrawer;
 
         // Seed a custom block_revenue_collector distinct from the node identity.
         let custom_collector = solana_pubkey::new_rand();
-        vote_state.set_block_revenue_collector(custom_collector);
+        vote_state.block_revenue_collector = custom_collector;
 
-        let serialized = vote_state.serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -1248,14 +1247,9 @@ mod tests {
             )
             .is_ok()
         );
-        let vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_node_pubkey).unwrap(),
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(bls_pubkey)
-        );
-        assert!(vote_state.has_bls_pubkey());
+        let vote_state =
+            VoteStateV4::deserialize(borrowed_account.get_data(), &new_node_pubkey).unwrap();
+        assert_eq!(vote_state.bls_pubkey_compressed, Some(bls_pubkey));
 
         // Test replay attack, can't use someone else's BLS pubkey and PoP
         let clock = Clock {
@@ -1308,14 +1302,9 @@ mod tests {
             ),
             Ok(())
         );
-        let vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_authorized_voter).unwrap(),
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(new_bls_pubkey)
-        );
-        assert!(vote_state.has_bls_pubkey());
+        let vote_state =
+            VoteStateV4::deserialize(borrowed_account.get_data(), &new_authorized_voter).unwrap();
+        assert_eq!(vote_state.bls_pubkey_compressed, Some(new_bls_pubkey));
     }
 
     fn new_transaction_context(
@@ -1496,12 +1485,12 @@ mod tests {
     fn test_update_commission_collector() {
         let vote_pubkey = solana_pubkey::new_rand();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
+        let withdrawer_pubkey = vote_state.authorized_withdrawer;
+        let node_pubkey = vote_state.node_pubkey;
 
         let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
 
-        let serialized = vote_state.serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -2276,9 +2265,9 @@ mod tests {
 
         // Should fail - vote account already initialized.
         {
-            let preexisting_handler = vote_state_new_for_test(&vote_pubkey);
-            let preexisting_state = preexisting_handler.as_ref_v4().clone();
-            let serialized = preexisting_handler.serialize();
+            let preexisting_state = vote_state_new_for_test(&vote_pubkey);
+            let serialized =
+                v4::serialize_padded(&preexisting_state, VoteStateV4::size_of()).unwrap();
             let serialized_len = serialized.len();
             let initialized_vote_account = AccountSharedData::new_with_data(
                 rent.minimum_balance(serialized_len),
@@ -2533,10 +2522,10 @@ mod tests {
         // minimum: partial withdraw, full deinit, and over-withdraw.
         let vote_pubkey = solana_pubkey::new_rand();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
+        let withdrawer = vote_state.authorized_withdrawer;
         let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
         let rent = Rent::default();
-        let serialized = vote_state.clone().serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let serialized_len = serialized.len();
         let min_balance = rent.minimum_balance(serialized_len);
         let clock = Clock {
@@ -2591,16 +2580,14 @@ mod tests {
         vote_pubkey: &Pubkey,
         pending: u64,
         extra_lamports: u64,
-    ) -> (VoteStateHandler, AccountSharedData) {
-        let vote_state = vote_state_new_for_test(vote_pubkey);
-        let mut v4 = vote_state.as_ref_v4().clone();
-        v4.pending_delegator_rewards = pending;
-        let handler = VoteStateHandler::new_v4(v4);
-        let serialized = handler.clone().serialize();
+    ) -> (VoteStateV4, AccountSharedData) {
+        let mut vote_state = vote_state_new_for_test(vote_pubkey);
+        vote_state.pending_delegator_rewards = pending;
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len()) + extra_lamports;
         let account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        (handler, account)
+        (vote_state, account)
     }
 
     #[test]
@@ -2617,8 +2604,8 @@ mod tests {
 
         // pending = 1000, extra = 1000. withdrawable = 0.
         {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1000);
-            let withdrawer = *handler.authorized_withdrawer();
+            let (vote_state, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1000);
+            let withdrawer = vote_state.authorized_withdrawer;
             let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
             let tx = setup_withdraw_context(vote_pubkey, account);
             let ix = tx.get_next_instruction_context().unwrap();
@@ -2632,8 +2619,8 @@ mod tests {
 
         // pending = 1000, extra = 1001. withdrawable = 1.
         {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
-            let withdrawer = *handler.authorized_withdrawer();
+            let (vote_state, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
+            let withdrawer = vote_state.authorized_withdrawer;
             let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
             let tx = setup_withdraw_context(vote_pubkey, account);
             let ix = tx.get_next_instruction_context().unwrap();
@@ -2644,8 +2631,8 @@ mod tests {
 
         // pending = 1000, extra = 1001. Withdraw 2 fails.
         {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
-            let withdrawer = *handler.authorized_withdrawer();
+            let (vote_state, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
+            let withdrawer = vote_state.authorized_withdrawer;
             let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
             let tx = setup_withdraw_context(vote_pubkey, account);
             let ix = tx.get_next_instruction_context().unwrap();
@@ -2658,8 +2645,8 @@ mod tests {
 
         // Full close blocked when pending > 0.
         {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1, 1_000_000);
-            let withdrawer = *handler.authorized_withdrawer();
+            let (vote_state, account) = make_v4_account_with_pending(&vote_pubkey, 1, 1_000_000);
+            let withdrawer = vote_state.authorized_withdrawer;
             let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
             let lamports = rent.minimum_balance(VoteStateV4::size_of()) + 1_000_000;
             let tx = setup_withdraw_context(vote_pubkey, account);
@@ -2673,8 +2660,8 @@ mod tests {
 
         // Full close succeeds when pending = 0.
         {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 0, 100);
-            let withdrawer = *handler.authorized_withdrawer();
+            let (vote_state, account) = make_v4_account_with_pending(&vote_pubkey, 0, 100);
+            let withdrawer = vote_state.authorized_withdrawer;
             let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
             let lamports = rent.minimum_balance(VoteStateV4::size_of()) + 100;
             let tx = setup_withdraw_context(vote_pubkey, account);
@@ -3031,12 +3018,9 @@ mod tests {
         let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
-        let v4 = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap(),
-        );
-        assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, None);
-        assert!(!v4.has_bls_pubkey());
-        assert_eq!(v4.as_ref_v4().last_timestamp, last_timestamp);
+        let vote_state = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
+        assert_eq!(vote_state.bls_pubkey_compressed, None);
+        assert_eq!(vote_state.last_timestamp, last_timestamp);
     }
 
     #[test]
@@ -3047,9 +3031,9 @@ mod tests {
         let (bls_b, pop_b) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
 
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
-        let serialized = vote_state.serialize();
+        let withdrawer = vote_state.authorized_withdrawer;
+        let node_pubkey = vote_state.node_pubkey;
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -3109,8 +3093,8 @@ mod tests {
         // PoP bound to the wrong vote account.
         let vote_pubkey = Pubkey::new_unique();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let serialized = vote_state.serialize();
+        let withdrawer = vote_state.authorized_withdrawer;
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -3182,11 +3166,11 @@ mod tests {
         // are not modified by `Authorize` or `UpdateCommission` post-v4.
         let vote_pubkey = solana_pubkey::new_rand();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let original_inflation_collector = vote_state.as_ref_v4().inflation_rewards_collector;
-        let original_block_revenue_collector = vote_state.as_ref_v4().block_revenue_collector;
+        let withdrawer = vote_state.authorized_withdrawer;
+        let original_inflation_collector = vote_state.inflation_rewards_collector;
+        let original_block_revenue_collector = vote_state.block_revenue_collector;
 
-        let serialized = vote_state.clone().serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -3215,16 +3199,14 @@ mod tests {
         )
         .unwrap();
 
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-            .unwrap();
+        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.node_pubkey).unwrap();
         assert_eq!(v4.inflation_rewards_collector, original_inflation_collector);
         assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
 
         // UpdateCommission: should not change collectors.
         update_commission(&mut borrowed, 50, &signers).unwrap();
 
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-            .unwrap();
+        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.node_pubkey).unwrap();
         assert_eq!(v4.inflation_rewards_collector, original_inflation_collector);
         assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
     }
@@ -3235,9 +3217,9 @@ mod tests {
         // instructions (SIMD-0123 not active).
         let vote_pubkey = solana_pubkey::new_rand();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
+        let withdrawer = vote_state.authorized_withdrawer;
 
-        let serialized = vote_state.clone().serialize();
+        let serialized = v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap();
         let rent = Rent::default();
         let lamports = rent.minimum_balance(serialized.len());
         let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
@@ -3253,7 +3235,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
+            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.node_pubkey)
                 .unwrap()
                 .pending_delegator_rewards,
             0
@@ -3272,7 +3254,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
+            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.node_pubkey)
                 .unwrap()
                 .pending_delegator_rewards,
             0

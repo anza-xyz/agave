@@ -10,18 +10,17 @@
 //! getter and setter API around vote state, for all operations required by the
 //! vote program.
 
+#[cfg(test)]
+use super::VoteStateVersionsInline;
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
-#[cfg(test)]
-use {super::VoteStateVersionsInline, solana_vote_interface::authorized_voters::AuthorizedVoters};
 use {
     super::v4,
-    solana_clock::{Epoch, Slot},
+    solana_clock::Epoch,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
-    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, VoteStateV4},
-    std::num::NonZero,
+    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
 };
 
 /// Vote state handler for
@@ -42,11 +41,6 @@ impl VoteStateHandler {
 
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
         self.vote_state.authorized_withdrawer = authorized_withdrawer;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
-        &self.vote_state.authorized_voters
     }
 
     pub(crate) fn set_new_authorized_voter<F>(
@@ -92,10 +86,6 @@ impl VoteStateHandler {
         self.vote_state.block_revenue_commission_bps = commission_bps;
     }
 
-    pub fn node_pubkey(&self) -> &Pubkey {
-        &self.vote_state.node_pubkey
-    }
-
     pub(crate) fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
         self.vote_state.node_pubkey = node_pubkey;
     }
@@ -124,29 +114,9 @@ impl VoteStateHandler {
         Ok(())
     }
 
-    pub fn set_latest_vote_slot(&mut self, slot: Slot) {
-        v4::set_latest_vote_slot(&mut self.vote_state, slot);
-    }
-
-    pub fn latest_vote_slot(&self) -> Option<Slot> {
-        v4::latest_vote_slot(&self.vote_state)
-    }
-
-    pub fn root_slot(&self) -> Option<Slot> {
-        self.vote_state.root_slot
-    }
-
-    pub fn set_root_slot(&mut self, root_slot: Option<Slot>) {
-        self.vote_state.root_slot = root_slot;
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
         &self.vote_state.epoch_credits
-    }
-
-    pub fn last_timestamp(&self) -> &BlockTimestamp {
-        &self.vote_state.last_timestamp
     }
 
     pub(crate) fn set_vote_account_state(
@@ -160,10 +130,6 @@ impl VoteStateHandler {
         self.vote_state.bls_pubkey_compressed.is_some()
     }
 
-    pub fn increment_credits(&mut self, epoch: Epoch, new_credits: NonZero<u64>) {
-        v4::increment_credits(&mut self.vote_state, epoch, new_credits);
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self { vote_state }
@@ -172,11 +138,6 @@ impl VoteStateHandler {
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         &self.vote_state
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn serialize(self) -> Vec<u8> {
-        v4::serialize_padded(&self.vote_state, VoteStateV4::size_of()).unwrap()
     }
 }
 
