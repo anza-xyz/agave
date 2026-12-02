@@ -383,14 +383,22 @@ fn run_recovery<'db>(
     // before waiting for tasks, so available channel space is used immediately.
     // Do not repeat validation. Stop if the channel is still full.
     // This should be rare. Increase channel capacity if expected bursts fill it often.
-    while let Some((id, batch)) = pending_results.pop_first() {
-        match recovered_sender.try_send(batch) {
-            Ok(()) => {}
-            Err(TrySendError::Full(batch)) => {
-                pending_results.insert(id, batch);
-                break;
+    if had_pending_results {
+        let rooted_end = ErasureSetId::new(blockstore.max_root(), u32::MAX);
+        while let Some((id, batch)) = pending_results.pop_first() {
+            // Insertion discards work at or below root. Free these results even
+            // when the channel is full, so obsolete payloads do not stay buffered.
+            if id <= rooted_end {
+                continue;
             }
-            Err(TrySendError::Disconnected(_)) => return Err(Error::Send),
+            match recovered_sender.try_send(batch) {
+                Ok(()) => {}
+                Err(TrySendError::Full(batch)) => {
+                    pending_results.insert(id, batch);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return Err(Error::Send),
+            }
         }
     }
     let mut recovery_tasks = match recovery_receiver.recv_timeout(RECV_TIMEOUT) {
