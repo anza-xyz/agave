@@ -43,6 +43,16 @@ impl<'a, 'b, Tx: TransactionWithMeta> TransactionBatch<'a, 'b, Tx> {
         }
     }
 
+    pub fn new_unlocked(
+        lock_results: Vec<Result<()>>,
+        bank: &'a Bank,
+        sanitized_txs: OwnedOrBorrowed<'b, Tx>,
+    ) -> Self {
+        let mut batch = Self::new(lock_results, bank, sanitized_txs);
+        batch.needs_unlock = false;
+        batch
+    }
+
     pub fn lock_results(&self) -> &Vec<Result<()>> {
         &self.lock_results
     }

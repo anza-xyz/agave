@@ -3258,7 +3258,7 @@ impl Bank {
 
     pub fn freeze(&self) {
         // This lock prevents any new commits from BankingStage
-        // `Consumer::execute_and_commit_transactions_locked()` from
+        // `Consumer::execute_and_commit_transactions()` from
         // coming in after the last tick is observed. This is because in
         // BankingStage, any transaction successfully recorded in
         // `record_transactions()` is recorded after this `hash` lock
@@ -3902,27 +3902,30 @@ impl Bank {
         txs: &[impl TransactionWithMeta],
         tx_results: impl Iterator<Item = Result<()>>,
     ) -> Vec<Result<()>> {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-
-        // we must fail transactions that duplicate a prior message hash
-        let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
-        let tx_results = tx_results
-            .enumerate()
-            .map(|(i, tx_result)| match tx_result {
-                Ok(()) => {
-                    // `HashSet::insert()` returns `true` when the value does *not* already exist
-                    if batch_message_hashes.insert(txs[i].message_hash()) {
-                        Ok(())
-                    } else {
-                        Err(TransactionError::AlreadyProcessed)
-                    }
-                }
-                Err(e) => Err(e),
-            });
-
+        let validated_results = self.validate_account_locks_with_results(txs, tx_results);
         self.rc
             .accounts
-            .lock_accounts(txs.iter(), tx_results, tx_account_lock_limits)
+            .lock_validated_accounts(txs.iter(), validated_results)
+    }
+
+    /// Validates account locks without taking them, failing transactions that duplicate a prior
+    /// message hash in the batch.
+    fn validate_account_locks_with_results<'a>(
+        &self,
+        txs: &'a [impl TransactionWithMeta],
+        tx_results: impl Iterator<Item = Result<()>> + 'a,
+    ) -> impl Iterator<Item = Result<()>> + 'a {
+        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
+        let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
+        txs.iter().zip(tx_results).map(move |(tx, tx_result)| {
+            tx_result?;
+            // `HashSet::insert()` returns `true` when the value does *not* already exist
+            if !batch_message_hashes.insert(tx.message_hash()) {
+                return Err(TransactionError::AlreadyProcessed);
+            }
+            let limit = tx_account_lock_limits.for_version(tx.version())?;
+            validate_account_locks(tx.account_keys(), limit)
+        })
     }
 
     /// Prepare a locked transaction batch from a list of sanitized transactions.
@@ -3948,6 +3951,22 @@ impl Bank {
         )
     }
 
+    /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
+    /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
+    /// concurrently.
+    pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
+        &'a self,
+        transactions: &'b [Tx],
+        transaction_results: impl Iterator<Item = Result<()>>,
+    ) -> TransactionBatch<'a, 'b, Tx> {
+        TransactionBatch::new_unlocked(
+            self.validate_account_locks_with_results(transactions, transaction_results)
+                .collect(),
+            self,
+            OwnedOrBorrowed::Borrowed(transactions),
+        )
+    }
+
     /// Prepare a transaction batch from a single transaction without locking accounts
     pub fn prepare_unlocked_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
         &'a self,
@@ -3957,13 +3976,11 @@ impl Bank {
         let limit = tx_account_lock_limits.for_version(transaction.version());
         let lock_result =
             limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
-        let mut batch = TransactionBatch::new(
+        TransactionBatch::new_unlocked(
             vec![lock_result],
             self,
             OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
-        );
-        batch.set_needs_unlock(false);
-        batch
+        )
     }
 
     /// Prepare a transaction batch from a single transaction after locking accounts
