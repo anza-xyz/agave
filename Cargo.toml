@@ -212,7 +212,7 @@ agave-precompiles = { path = "precompiles", version = "=5.0.0-alpha.1", features
 agave-random = { path = "random", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "reserved-account-keys", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-scheduler-bindings = "8.0.0"
-agave-scheduler-handshake = "10.0.0"
+agave-scheduler-handshake = "11.0.0"
 agave-scheduling-utils = { path = "scheduling-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-shred-wire-format = { path = "shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
