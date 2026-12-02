@@ -68,7 +68,9 @@ use {
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
     },
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
+    },
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
     solana_signature::Signature,
     solana_signer::Signer,
@@ -3887,7 +3889,7 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
                 .get(..2)
                 .is_some_and(|p| p >= V1_BASE64_PREFIX_LOWER_BOUND)
             {
-                (MAX_BASE64_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
+                (MAX_BASE64_SIZE, MAX_V1_TRANSACTION_SIZE)
             } else {
                 (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE)
             };
@@ -9298,7 +9300,7 @@ pub mod tests {
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
         // Base64 is sized for the largest supported transaction version (v1).
-        let ff_tx64_input = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let ff_tx64_input = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
     }
@@ -9322,7 +9324,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_too_large_encoded_base64_v1_payload_fails() {
         // +3 because +2 still fits in base64 encoded worst-case
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 3;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 3;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -9332,8 +9334,7 @@ pub mod tests {
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
                 "base64 encoded data too large: {tx64_len} bytes (max: encoded/raw \
-                 {MAX_BASE64_SIZE}/{})",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                 {MAX_BASE64_SIZE}/{MAX_V1_TRANSACTION_SIZE})"
             ))
         );
     }
@@ -9417,7 +9418,7 @@ pub mod tests {
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
         // V1-prefixed payload at the V1 max size. Random bytes will fail
         // wincode deserialization, but should pass the size gates.
-        let mut tx_ser = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let mut tx_ser = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
         let tx64 = BASE64_STANDARD.encode(&tx_ser);
@@ -9438,7 +9439,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_v1_oversize_payload_fails() {
         // V1-prefixed payload one byte over the V1 max.
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 1;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 1;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -9446,8 +9447,7 @@ pub mod tests {
         assert_eq!(
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
-                "decoded data too large: {too_big} bytes (max: {} bytes)",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                "decoded data too large: {too_big} bytes (max: {MAX_V1_TRANSACTION_SIZE} bytes)"
             ))
         );
     }

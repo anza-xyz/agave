@@ -5181,7 +5181,7 @@ fn assert_tx_v1_account_lock_limit_activation(
     assert_eq!(message.account_keys.len(), account_locks);
     let tx =
         VersionedTransaction::try_new(VersionedMessage::V1(message), &[&mint_keypair]).unwrap();
-    assert!(wincode::serialized_size(&tx).unwrap() <= v1::MAX_TRANSACTION_SIZE as u64);
+    assert!(wincode::serialized_size(&tx).unwrap() <= MAX_V1_TRANSACTION_SIZE as u64);
 
     assert_eq!(
         bank.try_process_entry_transactions([tx.clone()]),
@@ -9584,8 +9584,7 @@ fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
             .map(make_transaction)
             .find(|tx| {
                 let size = wincode::serialized_size(tx).unwrap();
-                size > PACKET_DATA_SIZE as u64
-                    && size <= solana_message::v1::MAX_TRANSACTION_SIZE as u64
+                size > PACKET_DATA_SIZE as u64 && size <= MAX_V1_TRANSACTION_SIZE as u64
             })
             .expect("test transaction with size between packet and tx v1 limits")
     };
