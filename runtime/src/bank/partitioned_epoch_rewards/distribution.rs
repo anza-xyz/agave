@@ -419,7 +419,6 @@ mod tests {
     use {
         super::*,
         crate::{
-            alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
             bank::{
                 SlotLeader,
                 partitioned_epoch_rewards::{
@@ -432,6 +431,7 @@ mod tests {
                 points::{CalculationEnvironment, DelegatedVoteState, PointValue, null_tracer},
                 redeem_rewards,
             },
+            reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
             stake_utils,
             sysvar_account::from_account,
         },
@@ -1291,10 +1291,6 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        let ag_epoch_type = AlpenglowEpochType::Alpenglow {
-            migration_epoch: rewarded_epoch - 1,
-            reward_epoch_delegated_stakes: &reward_epoch_delegated_stakes,
-        };
         let stake_history: &StakeHistory = &StakeHistory::default();
         let new_rate_activation_epoch = None;
 
@@ -1312,7 +1308,7 @@ mod tests {
                 new_rate_activation_epoch,
             },
             null_tracer(),
-            &ag_epoch_type,
+            &reward_epoch_delegated_stakes,
             pre_lamports,
             new_minimum_balance,
         );
