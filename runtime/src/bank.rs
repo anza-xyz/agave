@@ -3854,20 +3854,20 @@ impl Bank {
         let limit = self
             .transaction_account_lock_limit
             .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
+        let features = self.feature_set.snapshot();
         TransactionAccountLockLimits {
             legacy: limit,
             v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or_else(|| {
-                if self
-                    .feature_set
-                    .snapshot()
-                    .increase_tx_v1_account_lock_limit
-                {
-                    96
-                } else {
-                    DEFAULT_TX_ACCOUNT_LOCKS
-                }
-            }),
+            v1: self.transaction_account_lock_limit.unwrap_or(
+                match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                },
+            ),
         }
     }
 

@@ -5011,10 +5011,19 @@ fn test_duplicate_account_key() {
     assert_eq!(result, Err(TransactionError::AccountLoadedTwice));
 }
 
-#[test_matrix([false, true], [None, Some(32), Some(128)])]
-fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: Option<usize>) {
+#[test_matrix([false, true], [false, true], [None, Some(32), Some(128)])]
+fn test_transaction_account_lock_limit(
+    feature_96_active: bool,
+    feature_128_active: bool,
+    configured_limit: Option<usize>,
+) {
     let expected_limit = configured_limit.unwrap_or(64);
-    let expected_v1_limit = configured_limit.unwrap_or(if feature_active { 96 } else { 64 });
+    let expected_v1_limit =
+        configured_limit.unwrap_or(match (feature_96_active, feature_128_active) {
+            (true, true) => 128,
+            (true, false) => 96,
+            (false, _) => 64,
+        });
     let (genesis_config, _) = create_genesis_config(500);
     let mut bank = Bank::new_from_genesis(
         &genesis_config,
@@ -5031,10 +5040,21 @@ fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: O
         None,
         None,
     );
-    if feature_active {
-        bank.activate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
-    } else {
-        bank.deactivate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
+    for (feature_id, active) in [
+        (
+            feature_set::increase_tx_v1_account_lock_limit_96::id(),
+            feature_96_active,
+        ),
+        (
+            feature_set::increase_tx_v1_account_lock_limit_128::id(),
+            feature_128_active,
+        ),
+    ] {
+        if active {
+            bank.activate_feature(&feature_id);
+        } else {
+            bank.deactivate_feature(&feature_id);
+        }
     }
     let limits = bank.get_transaction_account_lock_limits();
     assert_eq!(limits.legacy, expected_limit);
@@ -5064,8 +5084,8 @@ fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: O
 )]
 #[test_case(
     97,
-    Err(TransactionError::SanitizeFailure),
-    Err(TransactionError::SanitizeFailure),
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
     0;
     "above_new_limit"
 )]
@@ -5075,9 +5095,60 @@ fn test_tx_v1_account_lock_limit_activation(
     expected_after_activation: Result<Vec<Result<()>>>,
     expected_recipient_balance: u64,
 ) {
-    let feature_id = feature_set::increase_tx_v1_account_lock_limit::id();
+    assert_tx_v1_account_lock_limit_activation(
+        feature_set::increase_tx_v1_account_lock_limit_96::id(),
+        &[feature_set::increase_tx_v1_account_lock_limit_128::id()],
+        account_locks,
+        expected_before_activation,
+        expected_after_activation,
+        expected_recipient_balance,
+    );
+}
+
+// 128+ accounts exceed the v1 size limit on their own, so the 128/129 account cap is tested
+// directly in runtime-transaction (`test_validate_transaction_count_limits`).
+#[test_case(
+    97,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "above_previous_limit"
+)]
+#[test_case(
+    100,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "fits_size_limit"
+)]
+fn test_tx_v1_account_lock_limit_128_activation(
+    account_locks: usize,
+    expected_before_activation: Result<Vec<Result<()>>>,
+    expected_after_activation: Result<Vec<Result<()>>>,
+    expected_recipient_balance: u64,
+) {
+    assert_tx_v1_account_lock_limit_activation(
+        feature_set::increase_tx_v1_account_lock_limit_128::id(),
+        &[],
+        account_locks,
+        expected_before_activation,
+        expected_after_activation,
+        expected_recipient_balance,
+    );
+}
+
+fn assert_tx_v1_account_lock_limit_activation(
+    feature_id: Pubkey,
+    inactive_features: &[Pubkey],
+    account_locks: usize,
+    expected_before_activation: Result<Vec<Result<()>>>,
+    expected_after_activation: Result<Vec<Result<()>>>,
+    expected_recipient_balance: u64,
+) {
     let (mut genesis_config, mint_keypair) = create_genesis_config(100_000_000);
-    genesis_config.accounts.remove(&feature_id).unwrap();
+    for id in std::iter::once(&feature_id).chain(inactive_features) {
+        genesis_config.accounts.remove(id).unwrap();
+    }
     let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     assert!(!bank.feature_set.is_active(&feature_id));
 
@@ -5876,7 +5947,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "B8N6A5pkE1oawyY2szmbFkScurzXSK3uD49pQaosT6yu",
+        "9f3U1RDhJVFbZeTAn6UvE6KsaJBmLfnN1LSmDDcszNfq",
     );
 }
 
