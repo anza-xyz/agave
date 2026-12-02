@@ -44,8 +44,6 @@ const SOCKET_TAG_TPU: u8 = 5; // not in use
 const SOCKET_TAG_TPU_FORWARDS: u8 = 6; // not in use
 const SOCKET_TAG_TPU_FORWARDS_QUIC: u8 = 7;
 const SOCKET_TAG_TPU_QUIC: u8 = 8;
-const SOCKET_TAG_TPU_VOTE: u8 = 9; // not in use
-const SOCKET_TAG_TPU_VOTE_QUIC: u8 = 12; // not in use
 const SOCKET_TAG_TVU: u8 = 10;
 const SOCKET_TAG_TVU_QUIC: u8 = 11; // not in use
 const SOCKET_TAG_ALPENGLOW: u8 = 13;
@@ -311,7 +309,6 @@ impl ContactInfo {
         SOCKET_TAG_TPU_FORWARDS,
         SOCKET_TAG_TPU_FORWARDS_QUIC
     );
-    get_socket!(tpu_vote, SOCKET_TAG_TPU_VOTE, SOCKET_TAG_TPU_VOTE_QUIC);
     get_socket!(tvu, SOCKET_TAG_TVU, SOCKET_TAG_TVU_QUIC);
     get_socket!(alpenglow, SOCKET_TAG_ALPENGLOW);
 
@@ -768,8 +765,6 @@ mod tests {
         assert_matches!(ci.tpu(Protocol::UDP), None);
         assert_matches!(ci.tpu_forwards(Protocol::QUIC), None);
         assert_matches!(ci.tpu_forwards(Protocol::UDP), None);
-        assert_matches!(ci.tpu_vote(Protocol::UDP), None);
-        assert_matches!(ci.tpu_vote(Protocol::QUIC), None);
         assert_matches!(ci.tvu(Protocol::QUIC), None);
         assert_matches!(ci.tvu(Protocol::UDP), None);
         assert_matches!(ci.alpenglow(), None);
@@ -968,14 +963,6 @@ mod tests {
             assert_eq!(
                 node.tpu_forwards(Protocol::QUIC).as_ref(),
                 sockets.get(&SOCKET_TAG_TPU_FORWARDS_QUIC)
-            );
-            assert_eq!(
-                node.tpu_vote(Protocol::UDP).as_ref(),
-                sockets.get(&SOCKET_TAG_TPU_VOTE)
-            );
-            assert_eq!(
-                node.tpu_vote(Protocol::QUIC).as_ref(),
-                sockets.get(&SOCKET_TAG_TPU_VOTE_QUIC)
             );
             assert_eq!(
                 node.tvu(Protocol::UDP).as_ref(),

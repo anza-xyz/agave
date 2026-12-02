@@ -224,10 +224,6 @@ impl Node {
         // These are "client" sockets, so they could use ephemeral ports, but we
         // force them into the provided port_range to simplify the operations.
 
-        let (_, tpu_vote_forwarding_client) =
-            bind_in_range_with_config(bind_ip_addr, port_range, socket_configs.primarily_write_udp)
-                .unwrap();
-
         let (_, tpu_transaction_forwarding_client) = bind_in_range_with_config(
             bind_ip_addr,
             port_range,
@@ -308,7 +304,6 @@ impl Node {
             block_id_repair,
             tpu_quic,
             tpu_forwards_quic,
-            tpu_vote_forwarding_client,
             quic_votor_client,
             tpu_transaction_forwarding_client,
             rpc_sts_client,

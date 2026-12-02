@@ -1670,7 +1670,6 @@ impl Validator {
                 broadcast: node.sockets.broadcast,
                 transactions_quic: node.sockets.tpu_quic,
                 transactions_forwards_quic: node.sockets.tpu_forwards_quic,
-                vote_forwarding_client: node.sockets.tpu_vote_forwarding_client,
             },
             transaction_status_sender,
             entry_notification_sender,
