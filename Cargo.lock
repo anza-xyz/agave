@@ -11698,33 +11698,17 @@ version = "5.0.0-alpha.1"
 dependencies = [
  "bytemuck",
  "criterion",
+ "solana-account",
+ "solana-clock",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-program-runtime",
- "solana-sdk-ids",
- "solana-svm-log-collector",
- "solana-zk-elgamal-proof-interface",
- "solana-zk-sdk",
-]
-
-[[package]]
-name = "solana-zk-elgamal-proof-program-tests"
-version = "5.0.0-alpha.1"
-dependencies = [
- "bytemuck",
- "solana-account",
- "solana-compute-budget",
- "solana-hash",
- "solana-instruction 4.0.0",
- "solana-instruction-error 3.1.0",
- "solana-keypair",
- "solana-message",
- "solana-program-test",
  "solana-pubkey 4.4.0",
- "solana-signer",
- "solana-system-interface",
- "solana-transaction",
- "solana-transaction-error",
+ "solana-rent",
+ "solana-sdk-ids",
+ "solana-svm",
+ "solana-svm-feature-set",
+ "solana-svm-log-collector",
  "solana-zk-elgamal-proof-interface",
  "solana-zk-sdk",
 ]

@@ -70,7 +70,6 @@ members = [
     "programs/system",
     "programs/vote",
     "programs/zk-elgamal-proof",
-    "programs/zk-elgamal-proof-tests",
     "programs/zk-token-proof",
     "pubsub-client",
     "quic-client",
