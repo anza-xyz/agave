@@ -1943,8 +1943,8 @@ impl ReplayStage {
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
             my_pubkey,
-            |bank_forks| progress.handle_new_root(bank_forks),
         );
+        progress.handle_new_root(&context.bank_forks.read().unwrap());
 
         // Publish the root only after its root markers are written and bank
         // forks is rooted, so commitment cache readers never see a root the

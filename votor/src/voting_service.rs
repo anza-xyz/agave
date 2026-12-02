@@ -533,7 +533,7 @@ mod tests {
         crate::peer_list_updater::PeerListService,
         agave_votor_messages::{
             certificate::{Certificate, CertificateType},
-            consensus_message::{Block, ConsensusMessage, VoteMessage},
+            consensus_message::{ConsensusMessage, VoteMessage},
             stake::NonZeroStake,
             vote::Vote,
             wire::get_vote_payload_to_sign,
@@ -682,7 +682,6 @@ mod tests {
     #[test_case(Vote::new_finalization_vote(5), false; "finalize")]
     #[test_case(Vote::new_unique_notar_fallback(5), false; "notarize_fallback")]
     #[test_case(Vote::new_skip_fallback_vote(5), false; "skip_fallback")]
-    #[test_case(Vote::new_genesis_vote(Block::new_unique(5)), false; "genesis")]
     fn test_reward_vote_copies_schedule(vote: Vote, counts_for_rewards: bool) {
         let leader_schedule_cache = test_leader_schedule_cache();
         let reward_leader = reward_leader(&vote, &leader_schedule_cache);

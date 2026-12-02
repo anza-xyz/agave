@@ -119,7 +119,7 @@ impl ConsensusPoolContext {
     }
 
     /// Finds the initial parent ready that we should use for instantiating the ConsensusPool or kicking off votor
-    /// The later of the root block or the restored parent ready from vote history
+    /// Uses the restored parent ready from vote history when it is ahead of the root.
     fn initial_parent_ready(&self) -> ParentReady {
         let root_bank = self.sharable_banks.root();
         let root_block = root_block(&root_bank);

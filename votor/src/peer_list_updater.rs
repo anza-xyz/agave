@@ -386,7 +386,7 @@ mod tests {
         );
 
         let (sender, receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             sender,
             Arc::default(),
@@ -416,7 +416,7 @@ mod tests {
             create_bank_forks_and_cluster_info(num_nodes, num_zero_stake_nodes, slot_num);
 
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             Arc::default(),
@@ -468,7 +468,7 @@ mod tests {
         // A zero-stake peer, which only an override can admit.
         let overridden = node_pubkeys[1];
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             gossip_resolved_overrides([overridden]),
@@ -520,7 +520,7 @@ mod tests {
             "redundant_peer must not be self"
         );
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             gossip_resolved_overrides([unstaked_peer, redundant_peer]),
@@ -557,7 +557,7 @@ mod tests {
 
         let absent = Pubkey::new_unique();
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             gossip_resolved_overrides([absent]),
@@ -583,7 +583,7 @@ mod tests {
         let staked_peer = node_pubkeys[num_zero_stake_nodes + 1];
         let pinned = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65001);
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             Arc::new(ArcSwap::from_pointee(HashMap::from([(
@@ -614,7 +614,7 @@ mod tests {
         let absent = Pubkey::new_unique();
         let pinned = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65001);
         let (sender, receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks
                 .read()
                 .expect("test bank forks lock should not be poisoned")
@@ -659,7 +659,7 @@ mod tests {
                 SocketAddrSpace::Global,
             );
         let (peerlist_sender, peerlist_receiver) = empty_peer_list_channel();
-        let svc = PeerListUpdater::new_for_tests(
+        let svc = PeerListUpdater::new(
             bank_forks.read().unwrap().sharable_banks(),
             peerlist_sender,
             gossip_resolved_overrides([]),
