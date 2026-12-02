@@ -102,6 +102,10 @@ Release channels have their own copy of this changelog:
 
 * UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
 
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
+
 ## 4.5.0
 
 ### RPC
