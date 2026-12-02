@@ -16,7 +16,7 @@ use {
 #[cfg_attr(
     feature = "stable-abi",
     frozen_abi(
-        abi_digest = "292pqhdmS6k7yrk5pUSQBpiQq1MLHb15pu6oM5WnWcug",
+        abi_digest = "4r6MQienR5KdZB1eZ6aXnUsUwApVS2Pfwz9vyu8zJWqE",
         abi_serializer = "wincode"
     ),
     derive(StableAbi, StableAbiSample, SchemaWrite)
@@ -27,6 +27,8 @@ pub enum VoteStateVersionsInline {
     V1_14_11(VoteState1_14_11),
     V3(VoteStateV3),
     V4(VoteStateV4),
+    // An empty v5 variant for compatibility.  This enum does not support v5.
+    V5,
 }
 
 impl VoteStateVersionsInline {
@@ -34,8 +36,8 @@ impl VoteStateVersionsInline {
         let versioned =
             wincode::deserialize(input).map_err(|_| InstructionError::InvalidAccountData)?;
         match versioned {
-            // Preserve VoteStateVersions::deserialize's rejection of discriminant 0.
-            Self::Uninitialized => Err(InstructionError::InvalidAccountData),
+            // Preserve VoteStateVersions::deserialize's rejection of discriminants 0 and 4.
+            Self::Uninitialized | Self::V5 => Err(InstructionError::InvalidAccountData),
             _ => Ok(versioned),
         }
     }
@@ -47,6 +49,8 @@ impl VoteStateVersionsInline {
             Self::V3(vote_state) => vote_state.is_uninitialized(),
             // As per SIMD-0185, v4 is always initialized.
             Self::V4(_) => false,
+            // As per SIMD-0701, v5 is always initialized.
+            Self::V5 => false,
         }
     }
 }

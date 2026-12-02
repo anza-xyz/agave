@@ -274,6 +274,7 @@ pub(crate) fn try_convert(
             last_timestamp: state.last_timestamp,
         }),
         VoteStateVersionsInline::V4(state) => Ok(state),
+        VoteStateVersionsInline::V5 => Err(InstructionError::InvalidAccountData),
     }
 }
 

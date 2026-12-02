@@ -3,6 +3,7 @@
 
 mod inline;
 pub mod v4;
+mod v5;
 
 pub use {
     inline::VoteStateVersionsInline,
@@ -27,9 +28,23 @@ use {
     std::collections::HashSet,
 };
 
-fn get_vote_state_checked(
-    vote_account: &BorrowedInstructionAccount,
-) -> Result<VoteStateV4, InstructionError> {
+#[allow(clippy::large_enum_variant)]
+enum VoteState<'a> {
+    V4(VoteStateV4),
+    #[allow(dead_code)]
+    V5(&'a mut v5::VoteStateV5),
+}
+
+fn get_vote_state_checked<'a>(
+    vote_account: &'a mut BorrowedInstructionAccount,
+) -> Result<VoteState<'a>, InstructionError> {
+    if vote_account.get_data().first_chunk::<4>()
+        == Some(&v5::VOTE_STATE_V5_DISCRIMINANT.to_le_bytes())
+    {
+        return v5::VoteStateV5::from_account_data_mut(vote_account.get_data_mut()?)
+            .map(VoteState::V5);
+    }
+
     // New flow after v4 feature gate activation:
     // 1. Deserialize as `VoteStateVersions`
     // 2. Check for uninitialized
@@ -38,7 +53,15 @@ fn get_vote_state_checked(
     if versioned.is_uninitialized() {
         return Err(InstructionError::UninitializedAccount);
     }
-    v4::try_convert(versioned, vote_account.get_key())
+    match versioned {
+        VoteStateVersionsInline::Uninitialized
+        | VoteStateVersionsInline::V1_14_11(_)
+        | VoteStateVersionsInline::V3(_)
+        | VoteStateVersionsInline::V4(_) => {
+            v4::try_convert(versioned, vote_account.get_key()).map(VoteState::V4)
+        }
+        VoteStateVersionsInline::V5 => Err(InstructionError::InvalidAccountData),
+    }
 }
 
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
@@ -55,73 +78,78 @@ pub fn authorize<S: std::hash::BuildHasher, F>(
 where
     F: FnOnce() -> Result<(), InstructionError>,
 {
-    let mut vote_state = get_vote_state_checked(vote_account)?;
+    match get_vote_state_checked(vote_account)? {
+        VoteState::V4(mut vote_state) => {
+            match vote_authorize {
+                VoteAuthorize::Voter => {
+                    if vote_state.bls_pubkey_compressed.is_some() {
+                        return Err(InstructionError::InvalidInstructionData);
+                    }
+                    let authorized_withdrawer_signer =
+                        verify_authorized_signer(&vote_state.authorized_withdrawer, signers)
+                            .is_ok();
 
-    match vote_authorize {
-        VoteAuthorize::Voter => {
-            if vote_state.bls_pubkey_compressed.is_some() {
-                return Err(InstructionError::InvalidInstructionData);
+                    v4::set_new_authorized_voter(
+                        &mut vote_state,
+                        authorized,
+                        clock.epoch,
+                        clock
+                            .leader_schedule_epoch
+                            .checked_add(1)
+                            .ok_or(InstructionError::InvalidAccountData)?,
+                        None,
+                        |epoch_authorized_voter| {
+                            // current authorized withdrawer or authorized voter must say "yay"
+                            if authorized_withdrawer_signer {
+                                Ok(())
+                            } else {
+                                verify_authorized_signer(&epoch_authorized_voter, signers)
+                            }
+                        },
+                    )?;
+                }
+                VoteAuthorize::Withdrawer => {
+                    // current authorized withdrawer must say "yay"
+                    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+                    vote_state.authorized_withdrawer = *authorized;
+                }
+                VoteAuthorize::VoterWithBLS(args) => {
+                    let authorized_withdrawer_signer =
+                        verify_authorized_signer(&vote_state.authorized_withdrawer, signers)
+                            .is_ok();
+
+                    verify_bls_proof_of_possession(
+                        vote_account.get_key(),
+                        &args.bls_pubkey,
+                        &args.bls_proof_of_possession,
+                        consume_pop_compute_units,
+                    )?;
+
+                    v4::set_new_authorized_voter(
+                        &mut vote_state,
+                        authorized,
+                        clock.epoch,
+                        clock
+                            .leader_schedule_epoch
+                            .checked_add(1)
+                            .ok_or(InstructionError::InvalidAccountData)?,
+                        Some(&args.bls_pubkey),
+                        |epoch_authorized_voter| {
+                            // current authorized withdrawer or authorized voter must say "yay"
+                            if authorized_withdrawer_signer {
+                                Ok(())
+                            } else {
+                                verify_authorized_signer(&epoch_authorized_voter, signers)
+                            }
+                        },
+                    )?;
+                }
             }
-            let authorized_withdrawer_signer =
-                verify_authorized_signer(&vote_state.authorized_withdrawer, signers).is_ok();
 
-            v4::set_new_authorized_voter(
-                &mut vote_state,
-                authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
-                None,
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
-            )?;
+            v4::set_vote_state(vote_account, &vote_state)
         }
-        VoteAuthorize::Withdrawer => {
-            // current authorized withdrawer must say "yay"
-            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
-            vote_state.authorized_withdrawer = *authorized;
-        }
-        VoteAuthorize::VoterWithBLS(args) => {
-            let authorized_withdrawer_signer =
-                verify_authorized_signer(&vote_state.authorized_withdrawer, signers).is_ok();
-
-            verify_bls_proof_of_possession(
-                vote_account.get_key(),
-                &args.bls_pubkey,
-                &args.bls_proof_of_possession,
-                consume_pop_compute_units,
-            )?;
-
-            v4::set_new_authorized_voter(
-                &mut vote_state,
-                authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
-                Some(&args.bls_pubkey),
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
-            )?;
-        }
+        VoteState::V5(_) => unreachable!(),
     }
-
-    v4::set_vote_state(vote_account, &vote_state)
 }
 
 /// Update the node_pubkey, requires signature of the authorized voter
@@ -130,17 +158,20 @@ pub fn update_validator_identity<S: std::hash::BuildHasher>(
     node_pubkey: &Pubkey,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let mut vote_state = get_vote_state_checked(vote_account)?;
+    match get_vote_state_checked(vote_account)? {
+        VoteState::V4(mut vote_state) => {
+            // current authorized withdrawer must say "yay"
+            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
 
-    // current authorized withdrawer must say "yay"
-    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+            // new node must say "yay"
+            verify_authorized_signer(node_pubkey, signers)?;
 
-    // new node must say "yay"
-    verify_authorized_signer(node_pubkey, signers)?;
+            vote_state.node_pubkey = *node_pubkey;
 
-    vote_state.node_pubkey = *node_pubkey;
-
-    v4::set_vote_state(vote_account, &vote_state)
+            v4::set_vote_state(vote_account, &vote_state)
+        }
+        VoteState::V5(_) => unreachable!(),
+    }
 }
 
 /// Update the vote account's commission
@@ -149,16 +180,18 @@ pub fn update_commission<S: std::hash::BuildHasher>(
     commission: u8,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let vote_state_result = get_vote_state_checked(vote_account);
-    let mut vote_state = vote_state_result?;
+    match get_vote_state_checked(vote_account)? {
+        VoteState::V4(mut vote_state) => {
+            // current authorized withdrawer must say "yay"
+            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
 
-    // current authorized withdrawer must say "yay"
-    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+            // Safety: u16::MAX > u8::MAX * 100
+            vote_state.inflation_rewards_commission_bps = u16::from(commission).saturating_mul(100);
 
-    // Safety: u16::MAX > u8::MAX * 100
-    vote_state.inflation_rewards_commission_bps = u16::from(commission).saturating_mul(100);
-
-    v4::set_vote_state(vote_account, &vote_state)
+            v4::set_vote_state(vote_account, &vote_state)
+        }
+        VoteState::V5(_) => unreachable!(),
+    }
 }
 
 /// Update the vote account's commission in basis points (SIMD-0291, SIMD-0123).
@@ -175,23 +208,26 @@ pub fn update_commission_bps<S: std::hash::BuildHasher>(
         return Err(InstructionError::InvalidInstructionData);
     }
 
-    let mut vote_state = get_vote_state_checked(vote_account)?;
+    match get_vote_state_checked(vote_account)? {
+        VoteState::V4(mut vote_state) => {
+            // No commission update rule, per SIMD-0249 and SIMD-0291.
 
-    // No commission update rule, per SIMD-0249 and SIMD-0291.
+            // Require authorized withdrawer to sign.
+            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
 
-    // Require authorized withdrawer to sign.
-    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+            match kind {
+                CommissionKind::InflationRewards => {
+                    vote_state.inflation_rewards_commission_bps = commission_bps;
+                }
+                CommissionKind::BlockRevenue => {
+                    vote_state.block_revenue_commission_bps = commission_bps;
+                }
+            }
 
-    match kind {
-        CommissionKind::InflationRewards => {
-            vote_state.inflation_rewards_commission_bps = commission_bps;
+            v4::set_vote_state(vote_account, &vote_state)
         }
-        CommissionKind::BlockRevenue => {
-            vote_state.block_revenue_commission_bps = commission_bps;
-        }
+        VoteState::V5(_) => unreachable!(),
     }
-
-    v4::set_vote_state(vote_account, &vote_state)
 }
 
 /// Validates the collector per SIMD-0232 and returns its pubkey.
@@ -248,28 +284,32 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let mut vote_state = get_vote_state_checked(&vote_account)?;
 
-    // Require authorized withdrawer to sign.
-    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+    match get_vote_state_checked(&mut vote_account)? {
+        VoteState::V4(mut vote_state) => {
+            // Require authorized withdrawer to sign.
+            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
 
-    let new_collector_key = validate_and_resolve_collector_key(
-        instruction_context,
-        &vote_account,
-        new_collector_index,
-        rent,
-    )?;
+            let new_collector_key = validate_and_resolve_collector_key(
+                instruction_context,
+                &vote_account,
+                new_collector_index,
+                rent,
+            )?;
 
-    match kind {
-        CommissionKind::InflationRewards => {
-            vote_state.inflation_rewards_collector = new_collector_key;
+            match kind {
+                CommissionKind::InflationRewards => {
+                    vote_state.inflation_rewards_collector = new_collector_key;
+                }
+                CommissionKind::BlockRevenue => {
+                    vote_state.block_revenue_collector = new_collector_key;
+                }
+            }
+
+            v4::set_vote_state(&mut vote_account, &vote_state)
         }
-        CommissionKind::BlockRevenue => {
-            vote_state.block_revenue_collector = new_collector_key;
-        }
+        VoteState::V5(_) => unreachable!(),
     }
-
-    v4::set_vote_state(&mut vote_account, &vote_state)
 }
 
 /// Deposit delegator rewards into a vote account (SIMD-0123).
@@ -387,53 +427,57 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let vote_state = get_vote_state_checked(&vote_account)?;
+    match get_vote_state_checked(&mut vote_account)? {
+        VoteState::V4(vote_state) => {
+            verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
 
-    verify_authorized_signer(&vote_state.authorized_withdrawer, signers)?;
+            let remaining_balance = vote_account
+                .get_lamports()
+                .checked_sub(lamports)
+                .ok_or(InstructionError::InsufficientFunds)?;
 
-    let remaining_balance = vote_account
-        .get_lamports()
-        .checked_sub(lamports)
-        .ok_or(InstructionError::InsufficientFunds)?;
+            // Always zero until SIMD-0123 is activated.
+            let pending_delegator_rewards = vote_state.pending_delegator_rewards;
 
-    // Always zero until SIMD-0123 is activated.
-    let pending_delegator_rewards = vote_state.pending_delegator_rewards;
+            if remaining_balance == 0 {
+                // SIMD-0123: vote account cannot be closed if
+                // pending_delegator_rewards > 0.
+                if pending_delegator_rewards > 0 {
+                    return Err(InstructionError::InsufficientFunds);
+                }
 
-    if remaining_balance == 0 {
-        // SIMD-0123: vote account cannot be closed if
-        // pending_delegator_rewards > 0.
-        if pending_delegator_rewards > 0 {
-            return Err(InstructionError::InsufficientFunds);
+                let reject_active_vote_account_close = vote_state
+                    .epoch_credits
+                    .last()
+                    .map(|(last_epoch_with_credits, _, _)| {
+                        let current_epoch = clock.epoch;
+                        // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
+                        // either in the current epoch or the previous epoch. If it's >= 2 then it has been at least
+                        // one full epoch since the validator has received credits.
+                        current_epoch.saturating_sub(*last_epoch_with_credits) < 2
+                    })
+                    .unwrap_or(false);
+
+                if reject_active_vote_account_close {
+                    return Err(VoteError::ActiveVoteAccountClose.into());
+                } else {
+                    // Deinitialize upon zero-balance
+                    v4::deinitialize_vote_account_state(&mut vote_account)?;
+                }
+            } else {
+                // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
+                // is lamports - pending_delegator_rewards - rent_exempt_minimum.
+                let min_rent_exempt_balance =
+                    rent_sysvar.minimum_balance(vote_account.get_data().len());
+                let min_balance = min_rent_exempt_balance
+                    .checked_add(pending_delegator_rewards)
+                    .ok_or(InstructionError::ArithmeticOverflow)?;
+                if remaining_balance < min_balance {
+                    return Err(InstructionError::InsufficientFunds);
+                }
+            }
         }
-
-        let reject_active_vote_account_close = vote_state
-            .epoch_credits
-            .last()
-            .map(|(last_epoch_with_credits, _, _)| {
-                let current_epoch = clock.epoch;
-                // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
-                // either in the current epoch or the previous epoch. If it's >= 2 then it has been at least
-                // one full epoch since the validator has received credits.
-                current_epoch.saturating_sub(*last_epoch_with_credits) < 2
-            })
-            .unwrap_or(false);
-
-        if reject_active_vote_account_close {
-            return Err(VoteError::ActiveVoteAccountClose.into());
-        } else {
-            // Deinitialize upon zero-balance
-            v4::deinitialize_vote_account_state(&mut vote_account)?;
-        }
-    } else {
-        // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
-        // is lamports - pending_delegator_rewards - rent_exempt_minimum.
-        let min_rent_exempt_balance = rent_sysvar.minimum_balance(vote_account.get_data().len());
-        let min_balance = min_rent_exempt_balance
-            .checked_add(pending_delegator_rewards)
-            .ok_or(InstructionError::ArithmeticOverflow)?;
-        if remaining_balance < min_balance {
-            return Err(InstructionError::InsufficientFunds);
-        }
+        VoteState::V5(_) => unreachable!(),
     }
 
     vote_account.checked_sub_lamports(lamports)?;
@@ -620,6 +664,7 @@ mod tests {
             }
             VoteStateVersionsInline::V3(state) => VoteStateVersions::V3(Box::new(state)),
             VoteStateVersionsInline::V4(state) => VoteStateVersions::V4(Box::new(state)),
+            VoteStateVersionsInline::V5 => unreachable!(),
         }
     }
 
@@ -686,6 +731,13 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn get_vote_state_v4(vote_account: &mut BorrowedInstructionAccount) -> VoteStateV4 {
+        match get_vote_state_checked(vote_account).unwrap() {
+            VoteState::V4(vote_state) => vote_state,
+            VoteState::V5(vote_state) => match *vote_state {},
         }
     }
 
@@ -807,7 +859,7 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V1_14_11(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_checked(&borrowed_account).unwrap();
+        let converted_vote_state = get_vote_state_v4(&mut borrowed_account);
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -823,7 +875,7 @@ mod tests {
         );
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_checked(&borrowed_account).unwrap();
+        let converted_vote_state = get_vote_state_v4(&mut borrowed_account);
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -846,7 +898,7 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V4(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_checked(&borrowed_account).unwrap();
+        let converted_vote_state = get_vote_state_v4(&mut borrowed_account);
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
@@ -895,9 +947,7 @@ mod tests {
 
         // Increase commission
         assert_eq!(
-            get_vote_state_checked(&borrowed_account)
-                .unwrap()
-                .inflation_rewards_commission_bps,
+            get_vote_state_v4(&mut borrowed_account).inflation_rewards_commission_bps,
             1_000
         );
         assert_matches!(
@@ -905,9 +955,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            get_vote_state_checked(&borrowed_account)
-                .unwrap()
-                .inflation_rewards_commission_bps,
+            get_vote_state_v4(&mut borrowed_account).inflation_rewards_commission_bps,
             1_100
         );
 
@@ -917,9 +965,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            get_vote_state_checked(&borrowed_account)
-                .unwrap()
-                .inflation_rewards_commission_bps,
+            get_vote_state_v4(&mut borrowed_account).inflation_rewards_commission_bps,
             1_000
         );
     }
@@ -1022,7 +1068,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            let vote_state = get_vote_state_checked(&borrowed_account).unwrap();
+            let vote_state = get_vote_state_v4(&mut borrowed_account);
             assert_eq!(
                 vote_state.inflation_rewards_commission_bps,
                 new_commission_bps
@@ -1493,10 +1539,10 @@ mod tests {
 
         let get_commission_collector =
             |instruction_context: &InstructionContext, kind: CommissionKind| {
-                let vote_account = instruction_context
+                let mut vote_account = instruction_context
                     .try_borrow_instruction_account(0)
                     .unwrap();
-                let vote_state = get_vote_state_checked(&vote_account).unwrap();
+                let vote_state = get_vote_state_v4(&mut vote_account);
                 match kind {
                     CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
                     CommissionKind::BlockRevenue => vote_state.block_revenue_collector,
@@ -2302,10 +2348,10 @@ mod tests {
 
             // Pre-existing state must be untouched - the new init payload must
             // not have been written.
-            let borrowed_vote_account = instruction_context
+            let mut borrowed_vote_account = instruction_context
                 .try_borrow_instruction_account(0)
                 .unwrap();
-            let vote_state = get_vote_state_checked(&borrowed_vote_account).unwrap();
+            let vote_state = get_vote_state_v4(&mut borrowed_vote_account);
             assert_eq!(vote_state, preexisting_state);
         }
 
@@ -2742,7 +2788,7 @@ mod tests {
 
         // `get_vote_state_checked` with V4 target triggers the full
         // deser -> conversion path; `v4::set_vote_state` writes it back.
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         // Inspect raw account data written by the handler.
@@ -2775,7 +2821,7 @@ mod tests {
         // through the handler again to verify the program handles it.
         borrowed.get_data_mut().unwrap()[v4_serialized_len..].fill(0xDE);
 
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -2838,7 +2884,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Step 2: V3 -> V4 conversion via the handler.
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         let v4_after_convert = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -2897,7 +2943,7 @@ mod tests {
         );
 
         // Round-trip through the handler with the stale bytes.
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -2912,7 +2958,7 @@ mod tests {
         // the handler is not sensitive to arbitrary trailing content.
         borrowed.get_data_mut().unwrap()[v4_empty_serialized_len..].fill(0xCD);
 
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -2953,7 +2999,7 @@ mod tests {
             }
 
             // Round-trip through the handler to verify.
-            let vote_state = get_vote_state_checked(&borrowed).unwrap();
+            let vote_state = get_vote_state_v4(&mut borrowed);
             v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
             let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -3010,7 +3056,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Drive conversion through the handler.
-        let vote_state = get_vote_state_checked(&borrowed).unwrap();
+        let vote_state = get_vote_state_v4(&mut borrowed);
         v4::set_vote_state(&mut borrowed, &vote_state).unwrap();
 
         let vote_state = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
