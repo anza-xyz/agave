@@ -48,7 +48,6 @@ use {
         consensus_message::{Block, ConsensusMessage, VoteMessage},
         vote::Vote,
     },
-    serde::{Deserialize, Serialize},
     solana_bls_signatures::{HashedMessage, Signature as BLSSignature},
     solana_clock::Slot,
     std::mem::MaybeUninit,
@@ -107,19 +106,17 @@ pub(crate) struct WireSlotVoteMessage {
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
-#[derive(Clone, Debug, Hash, PartialEq, Eq, SchemaRead, SchemaWrite, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-/// Signature on a wire cert message
-pub struct WireCertSignature {
+#[derive(Clone, Debug, Hash, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub(crate) struct WireCertSignature {
     #[cfg_attr(
         feature = "stable-abi",
         stable_abi_sample(with = "sample_bls_signature(rng)")
     )]
     #[wincode(with = "PodBLSSignature")]
     /// the aggregate signature
-    pub signature: BLSSignature,
+    pub(crate) signature: BLSSignature,
     /// bitmap of ranks of validators included in the aggregate.
-    pub bitmap: Vec<u8>,
+    pub(crate) bitmap: Vec<u8>,
 }
 
 impl From<Certificate> for WireCertSignature {
@@ -139,14 +136,10 @@ pub(crate) struct WireSlotCertMessage {
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
-#[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaRead, SchemaWrite, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-/// A wire cert message that holds a block.
-pub struct WireBlockCertMessage {
-    /// the block the cert is certifying.
-    pub block: Block,
-    /// the signature of the cert message.
-    pub signature: WireCertSignature,
+#[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub(crate) struct WireBlockCertMessage {
+    pub(crate) block: Block,
+    pub(crate) signature: WireCertSignature,
 }
 
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]

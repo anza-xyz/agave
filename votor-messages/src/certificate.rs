@@ -17,15 +17,6 @@ pub struct CertSignature {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Genesis cert
-pub struct GenesisCert {
-    /// Block the cert is for.
-    pub block: Block,
-    /// the signature on the cert
-    pub signature: CertSignature,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 /// A notarize cert
 pub struct NotarCert {
     /// Block the cert is for.
