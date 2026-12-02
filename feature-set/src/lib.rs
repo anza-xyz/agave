@@ -86,7 +86,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_90m: bool,
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
-    pub disable_sol_alloc_free: bool,
+    pub reject_unregistered_static_syscalls: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -200,7 +200,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             increase_tx_v1_account_lock_limit_128: is_active(
                 &increase_tx_v1_account_lock_limit_128::ID,
             ),
-            disable_sol_alloc_free: is_active(&disable_sol_alloc_free::ID),
+            reject_unregistered_static_syscalls: is_active(
+                &reject_unregistered_static_syscalls::ID,
+            ),
         }
     }
 }
@@ -360,7 +362,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
-            disable_sol_alloc_free: snapshot.disable_sol_alloc_free,
+            reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
         }
     }
 
@@ -431,7 +433,7 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program,
             invoke_signed_v2,
-            disable_sol_alloc_free,
+            reject_unregistered_static_syscalls,
         }
     }
 }
@@ -1716,7 +1718,7 @@ pub mod increase_tx_v1_account_lock_limit_128 {
     solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
 }
 
-pub mod disable_sol_alloc_free {
+pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
 }
 
@@ -2891,7 +2893,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0743: Increase transaction v1 account lock limit to 128",
         ),
         (
-            disable_sol_alloc_free::id(),
+            reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
         ),
         /*************** ADD NEW FEATURES HERE ***************/

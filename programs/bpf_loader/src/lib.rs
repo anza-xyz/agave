@@ -398,7 +398,9 @@ fn process_loader_upgradeable_instruction(
                 invoke_context
                     .get_feature_set()
                     .disable_sbpf_v0_v1_v2_deployment,
-                invoke_context.get_feature_set().disable_sol_alloc_free,
+                invoke_context
+                    .get_feature_set()
+                    .reject_unregistered_static_syscalls,
             );
             drop(buffer);
 
@@ -589,7 +591,9 @@ fn process_loader_upgradeable_instruction(
                 invoke_context
                     .get_feature_set()
                     .disable_sbpf_v0_v1_v2_deployment,
-                invoke_context.get_feature_set().disable_sol_alloc_free,
+                invoke_context
+                    .get_feature_set()
+                    .reject_unregistered_static_syscalls,
             );
             drop(buffer);
 
@@ -1075,7 +1079,7 @@ fn common_extend_program(
             .ok_or(InstructionError::AccountDataTooSmall)?,
         clock_slot,
         false, // disable_sbpf_v0_v1_v2_deployment // explicitly continue to allow them for extend program
-        false, // disable_sol_alloc_free // do not reject already deployed programs
+        false, // reject_unregistered_static_syscalls // do not reject already deployed programs
     );
     drop(programdata_account);
 
@@ -1282,7 +1286,7 @@ mod tests {
             &elf,
             2_u64,
             true, // disable_sbpf_v0_v1_v2_deployment
-            true, // disable_sol_alloc_free
+            true, // reject_unregistered_static_syscalls
         );
         Ok(())
     }
