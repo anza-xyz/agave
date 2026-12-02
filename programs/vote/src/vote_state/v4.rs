@@ -1138,6 +1138,22 @@ mod tests {
     }
 
     #[test]
+    fn test_commission_v3_v4_preserved() {
+        // Verify commission is preserved through V3→V4 migration.
+        let vote_pubkey = Pubkey::new_unique();
+        for n in [0u8, 1, 50, 100, 101, 255] {
+            let v3 = VoteStateV3 {
+                commission: n,
+                ..Default::default()
+            };
+
+            let versioned = VoteStateVersionsInline::V3(v3);
+            let migrated = try_convert(versioned, &vote_pubkey).unwrap();
+            assert_eq!(migrated.inflation_rewards_commission_bps, n as u16 * 100);
+        }
+    }
+
+    #[test]
     fn test_v3_v4_size_equality() {
         let v3_size = VoteStateV3::size_of();
         let v4_size = VoteStateV4::size_of();
