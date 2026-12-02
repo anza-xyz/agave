@@ -3,8 +3,7 @@ use {
     crate::{
         accounts_file::{self, AccountsFileProvider},
         accounts_index::{
-            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountIndex, AccountsIndexConfig, IndexKey,
-            IndexLimit, IndexLimitThreshold, test_utils::*,
+            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountsIndexConfig, IndexLimit, IndexLimitThreshold,
         },
         append_vec::MAXIMUM_APPEND_VEC_FILE_SIZE,
     },
@@ -13,7 +12,7 @@ use {
     solana_account::{Account, AccountSharedData, WritableAccount as _},
     solana_clock::Slot,
     solana_lattice_hash::lt_hash::Checksum as LtHashChecksum,
-    solana_pubkey::{PUBKEY_BYTES, Pubkey},
+    solana_pubkey::Pubkey,
     std::{
         collections::{HashMap, HashSet},
         iter,
@@ -780,44 +779,6 @@ fn test_purge_slot_keeps_other_bank_at_same_slot() {
     assert_eq!(
         db.do_load_for_tests(&kept_ancestors, &key),
         Some((kept_account, slot))
-    );
-}
-
-/// Cache writes populate the secondary indexes but not the primary index. When a cache-only
-/// account's bank is removed and dropped before it is ever flushed, its secondary-index
-/// entry must be reclaimed; otherwise it leaks because there is no primary entry to drive the
-/// usual `handle_dead_keys` purge.
-#[test]
-fn test_remove_unrooted_slot_purges_secondary_index_for_cache_only_account() {
-    let db = AccountsDb {
-        account_indexes: program_id_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
-
-    let owner = Pubkey::new_unique();
-    let pubkey = Pubkey::new_unique();
-    let slot = 1;
-    let bank_id = BankId::new(slot);
-    let account = AccountSharedData::empty(1, &owner);
-
-    // Write only to the cache at an unrooted slot: this populates the secondary index keyed by
-    // the account owner, but leaves the primary index untouched.
-    db.store_for_tests((slot, &[(&pubkey, &account)][..]));
-    assert!(!db.accounts_index.contains(&pubkey));
-    assert_eq!(
-        db.accounts_index
-            .get_index_key_size(&AccountIndex::ProgramId, &owner),
-        Some(1)
-    );
-
-    // Dropping the unrooted slot must reclaim the secondary entry, not leak it.
-    db.mark_banks_removed(&[(slot, bank_id)]);
-    db.purge_slot(bank_id, false);
-    assert!(!db.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        db.accounts_index
-            .get_index_key_size(&AccountIndex::ProgramId, &owner),
-        None
     );
 }
 
@@ -1879,31 +1840,13 @@ fn test_clean_zero_lamport_and_old_roots() {
 
 #[test]
 fn test_clean_old_with_both_normal_and_zero_lamport_accounts() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     accounts.set_latest_full_snapshot_slot(0);
     let pubkey1 = solana_pubkey::new_rand();
     let pubkey2 = solana_pubkey::new_rand();
 
-    // Set up account to be added to secondary index
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-
-    let normal_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
+    let normal_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
     //store an account
     accounts.store_for_tests((0, [(&pubkey1, &normal_account)].as_slice()));
@@ -1931,84 +1874,7 @@ fn test_clean_old_with_both_normal_and_zero_lamport_accounts() {
     // `pubkey1`, a zero lamport account, should no longer exist in accounts database
     // because it has been removed by the clean
     assert!(!accounts.contains(&pubkey1));
-
-    // Secondary index should have purged `pubkey1` as well
-    let found_accounts = accounts
-        .accounts_index
-        .get_index_key_pubkeys(&IndexKey::SplTokenMint(mint_key));
-    assert_eq!(found_accounts, vec![pubkey2]);
-}
-
-// Verify that purge_keys_exact does not remove pubkeys from the secondary index if the pubkey
-// is still present in the write cache
-#[test]
-fn test_clean_retains_secondary_index_for_still_cached_key() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
-    let pubkey = solana_pubkey::new_rand();
-    let index_slot = 1;
-    let cache_slot = 2;
-
-    // Set up a token account to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-    let token_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
-
-    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
-
-    // Slot 0: a rooted non-zero version so the tombstone below reaches storage and the index
-    store_rooted_nonzero_accounts(&accounts, 0, [&pubkey]);
-
-    // Slot 1: a rooted zero-lamport tombstone. Store with `PubkeysToStore::All` so it is not
-    // reclaimed
-    accounts.store_for_tests((index_slot, [(&pubkey, &zero_account)].as_slice()));
-    accounts.add_root_for_tests(index_slot);
-    accounts.flush_accounts_cache_slot_for_tests(index_slot);
-
-    // Slot 2: the account is written to the write cache,
-    accounts.store_for_tests((cache_slot, [(&pubkey, &token_account)].as_slice()));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        Some(1),
-    );
-
-    // Clean removes the entry from the accounts index (as the newest rooted version is zero
-    // lamport)
-    accounts.clean_accounts_for_tests();
-
-    // The pubkey is still live in the write cache, so its secondary index entry must survive.
-    assert!(accounts.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        Some(1),
-        "clean purged the secondary index entry for a live cached account",
-    );
-
-    accounts.purge_slots_from_cache(iter::once(BankId::new(cache_slot)), &PurgeStats::default());
-
-    // The pubkey has been removed from both the index and the write cache, so the purge must
-    // remove it from the secondary index as well.
-    assert!(!accounts.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        None,
-        "Entry should be removed from the secondary index, but it is not",
-    );
+    assert!(accounts.contains(&pubkey2));
 }
 
 #[test]
@@ -3216,37 +3082,17 @@ fn test_clean_does_not_tombstone_zero_lamport_above_clean_root() {
 }
 
 /// A zero-lamport account that is not in the accounts index is purged at flush rather than
-/// written to storage. The secondary index entries created when it was stored into the write
-/// cache must be purged at flush, unless the key is still alive in another cached slot.
+/// written to storage.
 #[test]
-fn test_flush_purged_zero_lamport_account_purges_secondary_index() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+fn test_flush_purged_zero_lamport_account() {
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let pubkey_purged = Pubkey::new_unique();
     let pubkey_cached = Pubkey::new_unique();
     let pubkey_live = Pubkey::new_unique();
 
-    // Set up token accounts to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
-    let live_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
-
-    // Storing into the cache adds the secondary index entries for all three accounts
     accounts.store_for_tests((
         0,
         [
@@ -3270,44 +3116,17 @@ fn test_flush_purged_zero_lamport_account_purges_secondary_index() {
     assert!(!accounts.contains(&pubkey_purged));
     assert!(accounts.accounts_cache.contains_pubkey(&pubkey_cached));
     assert!(accounts.accounts_index.contains(&pubkey_live));
-
-    // The purged key left the cache, so its secondary index entries were purged. The other
-    // keys are still alive (cached and flushed respectively) and must be retained
-    let mint_index_pubkeys = accounts
-        .accounts_index
-        .get_index_key_pubkeys(&IndexKey::SplTokenMint(mint_key));
-    assert!(!mint_index_pubkeys.contains(&pubkey_purged));
-    assert!(mint_index_pubkeys.contains(&pubkey_cached));
-    assert!(mint_index_pubkeys.contains(&pubkey_live));
 }
 
 /// When clean converts a zero-lamport single-ref account to a tombstone, the pubkey's
-/// secondary index entries are purged along with its primary index entry.
+/// index entry is purged.
 #[test]
-fn test_clean_tombstone_purges_secondary_index() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+fn test_clean_removes_tombstone_from_index_and_storage() {
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let pubkey = Pubkey::new_unique();
 
-    // Set up token account data to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-
-    let live_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
     // Slot 1: nonzero version; slot 2: zero-lamport version. Flush without clean so the
     // slot 1 entry stays in the slot list for clean to reclaim
@@ -3324,12 +3143,6 @@ fn test_clean_tombstone_purges_secondary_index() {
     accounts.clean_accounts_for_tests();
     assert!(!accounts.accounts_index.contains(&pubkey));
     assert_no_storages_at_slot(&accounts, 2);
-
-    // The secondary index entry must be purged with it
-    let mint_index_pubkeys = accounts
-        .accounts_index
-        .get_index_key_pubkeys(&IndexKey::SplTokenMint(mint_key));
-    assert!(!mint_index_pubkeys.contains(&pubkey));
 }
 
 #[test]

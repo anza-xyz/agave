@@ -272,10 +272,6 @@ impl Accounts {
             .map(|_| collector)
     }
 
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.accounts_db.account_indexes.include_key(key)
-    }
-
     pub fn scan_all<F>(
         &self,
         ancestors: &Ancestors,

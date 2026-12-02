@@ -47,8 +47,8 @@ use {
         accounts_file::{self, AccountsFileProvider},
         accounts_hash::{AccountLtHash, AccountsLtHash, ZERO_LAMPORT_ACCOUNT_LT_HASH},
         accounts_index::{
-            AccountSecondaryIndexes, AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot,
-            ScanFilter, Startup, UpsertReclaim, in_mem_accounts_index::StartupStats,
+            AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot, ScanFilter, Startup,
+            UpsertReclaim, in_mem_accounts_index::StartupStats,
         },
         accounts_scan::{ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
@@ -70,7 +70,6 @@ use {
     },
     agave_memory::{HugePageAlign, HugePages},
     ahash::{HashMapExt as _, HashSetExt as _},
-    bv::BitVec,
     dashmap::DashMap,
     itertools::Itertools as _,
     log::*,
@@ -690,8 +689,6 @@ pub struct AccountsDb {
 
     pub scan_tracker: ScanTracker,
 
-    pub account_indexes: AccountSecondaryIndexes,
-
     /// Set of unique keys per slot which is used
     /// to drive clean_accounts
     /// Populated when flushing the accounts write cache
@@ -835,7 +832,6 @@ impl AccountsDb {
                 .max_ancient_storages
                 .unwrap_or(DEFAULT_MAX_ANCIENT_STORAGES),
             scan_tracker: ScanTracker::default(),
-            account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
             read_only_accounts_cache: ReadOnlyAccountsCache::new(
@@ -927,8 +923,7 @@ impl AccountsDb {
     }
 
     /// While scanning cleaning candidates obtain slots that can be
-    /// reclaimed for each pubkey. If the pubkey's entry was removed from the accounts
-    /// index, its secondary index entries are purged with it.
+    /// reclaimed for each pubkey.
     fn collect_reclaims(
         &self,
         pubkey: &Pubkey,
@@ -944,7 +939,6 @@ impl AccountsDb {
             self.clean_accounts_stats
                 .num_accounts_removed_from_index
                 .fetch_add(1, Ordering::Relaxed);
-            self.purge_secondary_indexes_for_dead_keys(iter::once(pubkey));
         }
         self.clean_accounts_stats
             .clean_old_root_us
@@ -1029,59 +1023,6 @@ impl AccountsDb {
         );
     }
 
-    /// Purges each key in `removed_keys` from the enabled secondary indexes, unless the key is
-    /// still alive in the write cache. `removed_keys` must be keys that are not present in the
-    /// primary index
-    ///
-    /// The cache check is all-or-nothing per key: a key kept because it is cache-live retains all
-    /// of its secondary entries, including stale ones from its dead rooted versions (e.g. an old
-    /// mint after the account is re-created with a new one). Scans tolerate stale entries by
-    /// post-filtering against account data, and they are removed the next time the key dies while
-    /// not cache-resident.
-    ///
-    /// Cache writes populate the secondary indexes but not the primary index, so a key that is gone
-    /// from the primary index can still be alive in the write cache and must keep its secondary
-    /// entries.
-    ///
-    /// Clean calls this for the keys whose last primary index entry it removed. Purge calls this
-    /// for the keys it removed from the cache. Flush calls it for a zero-lamport account that
-    /// leaves the cache without a primary index entry, either skipped or stored as a tombstone and
-    /// deleted from the index. Callers never run concurrently with each other: clean, flush and
-    /// purge all run on the ABS thread and the snapshot minimizer runs standalone, so the only
-    /// concurrent writer is replay. This following cases need to be considered:
-    /// 1) Removed from the cache then re-added to the cache by replay
-    /// - This is protected by re-checking the cache in the closure passed to purge. Since purge
-    ///   holds the secondary index's reverse-index lock when it re-checks cache presence, and a
-    ///   cache store writes the cache before inserting into the secondary index under that same
-    ///   lock, either the re-check sees the cache write and the entry is not removed, or the
-    ///   removal wins and the store's later insert re-adds it.
-    /// 2) Removed from the primary index, but still present in the cache
-    /// - This is protected by checking the cache presence in the closure. If the pubkey is still
-    ///   present in the cache, the secondary index entry is not removed. It is purged when the key
-    ///   later leaves the cache: by flush if the key is skipped or tombstoned, or by
-    ///   `purge_slots_from_cache` if its bank drops unrooted.
-    fn purge_secondary_indexes_for_dead_keys<'a>(
-        &self,
-        removed_keys: impl IntoIterator<Item = &'a Pubkey>,
-    ) {
-        if self.account_indexes.is_empty() {
-            return;
-        }
-        for key in removed_keys {
-            // Purging secondary entries for a key that is still alive in the primary index
-            // would leave a live account invisible to secondary-index scans
-            debug_assert!(
-                !self.accounts_index.contains(key),
-                "key removed from the primary index must not be present: {key}"
-            );
-            self.accounts_index.purge_secondary_indexes_by_inner_key_if(
-                key,
-                &self.account_indexes,
-                || !self.accounts_cache.contains_pubkey(key),
-            );
-        }
-    }
-
     #[must_use]
     pub fn purge_keys_exact<C>(
         &self,
@@ -1105,10 +1046,8 @@ impl AccountsDb {
                 }
             });
 
-        let (_, handle_dead_keys_us) = measure_us!({
-            let removed_keys = self.accounts_index.handle_dead_keys(&dead_keys);
-            self.purge_secondary_indexes_for_dead_keys(&removed_keys);
-        });
+        let (_, handle_dead_keys_us) =
+            measure_us!(self.accounts_index.handle_dead_keys(&dead_keys));
 
         self.stats
             .purge_exact_count
@@ -2701,21 +2640,14 @@ impl AccountsDb {
             .fetch_add(total_removed_cached_bytes, Ordering::Relaxed);
     }
 
-    /// For each pubkey in the list:
-    /// 1. remove the pubkey from the secondary index if it is not present in either the cache
-    ///    or the index
-    /// 2. write-through to disk if the pubkey is dirty and not present in the cache
+    /// For each pubkey in the list, write-through to disk if the pubkey
+    /// is dirty and not present in the cache
     ///
-    /// Only required if secondary indexes are enabled, or write-through is enabled
+    /// Only required if write-through is enabled
     fn handle_pubkeys_removed_from_cache(&self, mut pubkeys: Vec<Pubkey>) {
-        if self.account_indexes.is_empty() && !self.accounts_index.should_write_through() {
+        if !self.accounts_index.should_write_through() {
             return;
         }
-        if !self.account_indexes.is_empty() {
-            let removed_keys = self.accounts_index.handle_dead_keys(&pubkeys);
-            self.purge_secondary_indexes_for_dead_keys(&removed_keys);
-        }
-
         // Write through any pubkey that hasn't been re-added to the cache in the meantime
         pubkeys.retain(|pubkey| !self.accounts_cache.contains_pubkey(pubkey));
         self.accounts_index.write_through_pubkeys(pubkeys);
@@ -3190,7 +3122,6 @@ impl AccountsDb {
         debug_assert!(self.accounts_cache.contains_unflushed_bank(bank_id));
         let slot = slot_cache.slot();
         let mut flush_stats = FlushStats::default();
-        let mut skipped_zero_lamport_pubkeys = Vec::new();
         let iter_items: Vec<_> = slot_cache.iter().collect();
 
         // Use ReclaimOldSlots to reclaim old slots if marking obsolete accounts and cleaning.
@@ -3222,9 +3153,6 @@ impl AccountsDb {
                     // A zero-lamport account with no index entry has no older rooted version
                     // in storage to shadow, so it can just be skipped
                     flush_stats.num_zero_lamport_accounts_skipped += 1;
-                    if !self.account_indexes.is_empty() {
-                        skipped_zero_lamport_pubkeys.push(*key);
-                    }
                     should_store = false;
                 }
                 if should_store {
@@ -3266,25 +3194,13 @@ impl AccountsDb {
             .remove_bank(bank_id)
             .expect("slot must be in the cache when flushing");
 
-        // Zero-lamport accounts that were skipped above were never added to the primary
-        // index, so their secondary index entries may be purgeable.
-        self.purge_secondary_indexes_for_dead_keys(&skipped_zero_lamport_pubkeys);
-
         // Now that this slot has left the cache, any pubkey that no longer appears
         // in any cached slot is eligible to be written through so its in-mem entry
         // becomes clean and can be evicted.
         let (_, disk_index_write_through_us) =
             measure_us!(self.accounts_index.write_through_pubkeys(pubkeys_removed));
         flush_stats.disk_index_write_through_us = Saturating(disk_index_write_through_us);
-        if reclaim_method == UpsertReclaim::ReclaimOldSlots {
-            // Zero lamport accounts were deleted from the index by update_index_for_flush, so
-            // their secondary index entries may be purgeable.
-            self.purge_secondary_indexes_for_dead_keys(
-                accounts
-                    .iter()
-                    .filter_map(|(pubkey, account)| account.is_zero_lamport().then_some(*pubkey)),
-            );
-        } else {
+        if reclaim_method == UpsertReclaim::IgnoreReclaims {
             // Add `accounts` to uncleaned_pubkeys since they were written to storage
             // without cleaning and should be visited by `clean`.
             self.uncleaned_pubkeys
@@ -3585,31 +3501,6 @@ impl AccountsDb {
         }
     }
 
-    /// Updates the secondary index with the given accounts. If store_account is false, skip storing
-    /// the account in the secondary index as the account was not stored in the cache
-    /// Used for cached accounts only.
-    fn update_secondary_index_cached_accounts<'a>(
-        &self,
-        accounts: &impl StorableAccounts<'a>,
-        store_account: &BitVec,
-    ) {
-        if !self.account_indexes.is_empty() {
-            assert_eq!(accounts.len() as u64, store_account.len());
-            for i in 0..accounts.len() {
-                if store_account[i as u64] {
-                    let pubkey = accounts.pubkey(i);
-                    accounts.account(i, |account| {
-                        self.accounts_index.update_secondary_indexes(
-                            pubkey,
-                            &account,
-                            &self.account_indexes,
-                        );
-                    });
-                }
-            }
-        }
-    }
-
     /// Updates the accounts index with the given `infos` and `accounts`.
     /// Used when storing accounts to storage for flush.
     /// Returns the reclaims produced by the updates, empty if there were none.
@@ -3642,18 +3533,6 @@ impl AccountsDb {
                 &mut reclaims,
                 reclaim,
             );
-
-            if !self.account_indexes.is_empty() {
-                // Since StorableAccounts::account() may read the account from disk,
-                // avoid calling it unless secondary indexes are enabled.
-                accounts.account(i, |account| {
-                    self.accounts_index.update_secondary_indexes(
-                        pubkey,
-                        &account,
-                        &self.account_indexes,
-                    );
-                });
-            }
         }
         reclaims
     }
@@ -3662,8 +3541,7 @@ impl AccountsDb {
     /// its existing index entry replaced to point at the rewritten storage at `target_slot`.
     ///
     /// Unlike `update_index_stored_accounts` this does not collect reclaims — the caller is
-    /// responsible for the source storage's alive-bytes accounting. Secondary indexes are also
-    /// not touched, since shrink only changes `(store_id, offset)` and they index by pubkey.
+    /// responsible for the source storage's alive-bytes accounting.
     fn update_index_for_shrink<'a>(
         &self,
         infos: &[AccountInfo],
@@ -3838,7 +3716,7 @@ impl AccountsDb {
         dead_slots
     }
 
-    /// Stores accounts in the write cache and updates the index.
+    /// Stores accounts in the write cache.
     /// This should only be used for accounts that are unrooted (unfrozen)
     pub(crate) fn store_accounts_unfrozen<'a>(
         &self,
@@ -3854,19 +3732,9 @@ impl AccountsDb {
 
         // Store the accounts in the write cache
         let write_accounts_time = Measure::start("write_accounts");
-        let (store_account, write_stats) =
+        let write_stats =
             self.write_accounts_to_cache(accounts.target_slot(), bank_id, &accounts, ancestors);
         let write_accounts_us = write_accounts_time.end_as_us();
-
-        // Update the secondary index
-        if !self.account_indexes.is_empty() {
-            let update_secondary_index_time = Measure::start("update_secondary_index");
-            self.update_secondary_index_cached_accounts(&accounts, &store_account);
-            let update_secondary_index_us = update_secondary_index_time.end_as_us();
-            self.store_accounts_unfrozen_stats
-                .update_secondary_index_us
-                .fetch_add(update_secondary_index_us, Ordering::Relaxed);
-        }
 
         let stats = &self.store_accounts_unfrozen_stats;
         stats
@@ -4086,23 +3954,21 @@ impl AccountsDb {
 
     // Stores accounts in the write cache. If an account is zero-lamport and not present in the
     // cache or index, there is no need to store it in the write cache as it will not affect the
-    // accounts hash. The function returns a BitVec indicating whether each account was stored in
-    // the cache. Ordering of accounts is important as duplicate pubkeys are possible. The last
+    // accounts hash. Ordering of accounts is important as duplicate pubkeys are possible. The last
     // account in accounts_and_meta_to_store for each pubkey is stored in the write cache.
-    fn write_accounts_to_cache<'a, 'b>(
+    fn write_accounts_to_cache<'a>(
         &self,
         slot: Slot,
         bank_id: BankId,
-        accounts_and_meta_to_store: &impl StorableAccounts<'b>,
+        accounts_and_meta_to_store: &impl StorableAccounts<'a>,
         ancestors: &Ancestors,
-    ) -> (BitVec, WriteAccountsToCacheStats) {
+    ) -> WriteAccountsToCacheStats {
         let len = accounts_and_meta_to_store.len();
         let mut pubkey_set = ahash::HashSet::with_capacity(len);
         let mut stats = WriteAccountsToCacheStats {
             num_initial_accounts_to_store: len as u64,
             ..Default::default()
         };
-        let mut store_account = BitVec::new_fill(false, len as u64);
 
         (0..len).rev().for_each(|index| {
             accounts_and_meta_to_store.account_default_if_zero_lamport(index, |account| {
@@ -4132,13 +3998,12 @@ impl AccountsDb {
                 let account_data_len = account_shared_data.data().len();
                 self.accounts_cache
                     .store(slot, bank_id, pubkey, account_shared_data);
-                store_account.set(index as u64, true);
                 stats.num_accounts_stored += 1;
                 stats.account_data_bytes_stored += account_data_len as u64;
             })
         });
 
-        (store_account, stats)
+        stats
     }
 
     fn write_accounts_to_storage<'a>(
@@ -4465,14 +4330,6 @@ impl AccountsDb {
                         is_account_zero_lamport,
                     ),
                 ));
-
-                if !self.account_indexes.is_empty() {
-                    self.accounts_index.update_secondary_indexes(
-                        account.pubkey,
-                        &account,
-                        &self.account_indexes,
-                    );
-                }
 
                 if !is_account_zero_lamport {
                     Self::add_account_to_lt_hash(lt_hash_acc, &account, account.pubkey);
@@ -4884,8 +4741,6 @@ impl AccountsDb {
         total_time.stop();
         timings.total_time_us = total_time.as_us();
         timings.report(self.accounts_index.get_startup_stats());
-
-        self.accounts_index.log_secondary_indexes();
 
         // Now that the index is generated, get the total length and capacity of the in-mem maps
         // across all the bins and set the initial value for the stat.
