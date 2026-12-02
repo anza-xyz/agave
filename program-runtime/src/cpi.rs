@@ -1314,6 +1314,7 @@ mod tests {
         lamports: u64,
         owner: Pubkey,
         vm_addr: u64,
+        /// Backing memory for MemoryRegion, must be retained.
         _data: Vec<u8>,
         len: u64,
         regions: Vec<MemoryRegion>,
@@ -1322,7 +1323,6 @@ mod tests {
     impl MockCallerAccount {
         fn new(lamports: u64, owner: Pubkey, data: &[u8]) -> MockCallerAccount {
             let vm_addr = MM_INPUT_START;
-            let mut region_addr = vm_addr;
             let region_len = mem::size_of::<u64>();
             let mut serialized = vec![0; region_len];
             let mut regions = vec![];
@@ -1334,17 +1334,6 @@ mod tests {
             regions.push(MemoryRegion::new(
                 &raw mut serialized[..region_len],
                 vm_addr,
-            ));
-            region_addr += region_len as u64;
-
-            // create a region for the directly mapped data
-            regions.push(MemoryRegion::new(&raw const data[..], region_addr));
-            region_addr += data.len() as u64;
-
-            // create a region for the realloc padding
-            regions.push(MemoryRegion::new(
-                &raw mut serialized[mem::size_of::<u64>()..],
-                region_addr,
             ));
 
             MockCallerAccount {
