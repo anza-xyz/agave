@@ -7,17 +7,18 @@ fn main() {
     if env::var_os("CARGO_FEATURE_DEV_CONTEXT_ONLY_UTILS").is_none() {
         return;
     }
+    let target = env::var("TARGET").unwrap();
     let target_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(PLUGIN_DIR);
     let status = Command::new(env::var_os("CARGO").unwrap())
         .current_dir(PLUGIN_DIR)
-        .args(["build", "--lib", "--target-dir"])
+        .args(["build", "--lib", "--target", &target, "--target-dir"])
         .arg(&target_dir)
         .status()
         .unwrap();
     assert!(status.success(), "building the test plugin failed");
 
     // The private target dir holds one build, and cargo copies only its root library out of `deps`.
-    let libraries: Vec<_> = fs::read_dir(target_dir.join("debug"))
+    let libraries: Vec<_> = fs::read_dir(target_dir.join(&target).join("debug"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
