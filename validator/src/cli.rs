@@ -169,6 +169,20 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
                         rendering this arg useless.",
     );
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("accounts_index_scan_results_limit_mb")
+            .long("accounts-index-scan-results-limit-mb")
+            .value_name("MEGABYTES")
+            .validator(is_parsable::<usize>)
+            .takes_value(true)
+            .help(
+                "How large accumulated results from an accounts index scan can become. If this is \
+                 exceeded, the scan aborts.",
+            ),
+        usage_warning: "RPC methods that scan the accounts index have been removed, rendering \
+                        this arg useless.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("banking_trace_dir_byte_limit")
             .long("enable-banking-trace")
