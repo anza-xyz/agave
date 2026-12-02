@@ -3514,6 +3514,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_precompile_programs_stops_when_quiesce_pending() {
+        let mock_bank = MockBankCallback::default();
+        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
+        let batch_processor =
+            TransactionBatchProcessor::new(1, 0, Arc::downgrade(&fork_graph), None);
+
+        // Several distinct, genuinely loadable programs (loader v1 ELF), so the only
+        // reason nothing is compiled below is the stop signal.
+        let elf = load_test_program();
+        let program_ids: Vec<Pubkey> = (0..4usize)
+            .map(|_| {
+                let program_id = Pubkey::new_unique();
+                let mut account = AccountSharedData::empty(1, &bpf_loader::id());
+                let mut data = elf.clone();
+                // A distinct trailing byte makes each program a distinct cache miss.
+                data.push(0u8);
+                account.set_data_from_slice(&data);
+                mock_bank
+                    .account_shared_data
+                    .write()
+                    .unwrap()
+                    .insert(program_id, account);
+                program_id
+            })
+            .collect();
+
+        // A quiesce is pending for the whole call: `should_stop` is always `true`.
+        batch_processor.precompile_programs(&mock_bank, program_ids.iter(), || true);
+
+        // The stop signal must be honored before any speculative compilation: the
+        // global cache is still empty even though the programs are loadable.
+        let count_compiled = |batch_processor: &TransactionBatchProcessor<TestForkGraph>| -> usize {
+            program_ids
+                .iter()
+                .filter(|program_id| {
+                    batch_processor
+                        .global_program_cache
+                        .read()
+                        .unwrap()
+                        .get_slot_versions_for_tests(program_id)
+                        .iter()
+                        .any(|entry| matches!(entry.program, ProgramCacheEntryType::Loaded(_)))
+                })
+                .count()
+        };
+        assert_eq!(
+            count_compiled(&batch_processor),
+            0,
+            "a pending quiesce must stop speculative compilation before any program is loaded"
+        );
+
+        // Control: with no quiesce pending (`should_stop` always `false`), the same
+        // loadable programs compile. This proves the empty cache above was caused by
+        // the stop signal, not by the programs being missing or invalid.
+        batch_processor.precompile_programs(&mock_bank, program_ids.iter(), || false);
+        assert_eq!(
+            count_compiled(&batch_processor),
+            program_ids.len(),
+            "without a pending quiesce the same programs compile, isolating the stop as the cause"
+        );
+    }
+
     #[test_case(ProgramCacheEntryOwner::LoaderV1)]
     #[test_case(ProgramCacheEntryOwner::LoaderV2)]
     #[test_case(ProgramCacheEntryOwner::LoaderV3)]
