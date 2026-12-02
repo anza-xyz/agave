@@ -34,7 +34,7 @@ use {
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
     solana_poh::{
-        poh_recorder::{GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError},
+        poh_recorder::{MAX_LEADER_SLOT_RANGE, PohRecorder, PohRecorderError},
         record_channels::RecordReceiver,
     },
     solana_pubkey::Pubkey,
@@ -421,7 +421,7 @@ fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext) {
         bank.slot(),
         bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        MAX_LEADER_SLOT_RANGE,
     );
 
     ctx.poh_recorder
@@ -455,7 +455,7 @@ fn refresh_next_leader_slot(ctx: &LeaderContext) {
         search_after_slot,
         &schedule_bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        MAX_LEADER_SLOT_RANGE,
     );
 
     ctx.poh_recorder
@@ -905,8 +905,7 @@ fn record_and_complete_block(
     };
 
     let max_tick_height = bank.max_tick_height();
-    // Set the tick height for the bank to max_tick_height - 1, so that PohRecorder::flush_cache()
-    // will properly increment the tick_height to max_tick_height.
+    // Leave room for PohRecorder's final Alpenglow tick to complete the bank.
     bank.set_tick_height(max_tick_height - 1);
 
     let footer = {

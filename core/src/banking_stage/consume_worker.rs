@@ -786,7 +786,6 @@ pub(crate) mod external {
                     Some(self.bank.clone()),
                     self.bank.tick_height(),
                     None,
-                    None,
                 )));
             }
 
@@ -946,7 +945,7 @@ pub(crate) mod external {
             let recorder = TransactionRecorder::new(record_sender);
             let committer = Committer::new(None, None);
             let consumer = Consumer::new(committer, recorder, None);
-            let shared_leader_state = SharedLeaderState::new(0, None, None);
+            let shared_leader_state = SharedLeaderState::new(0, None);
             let exit = Arc::new(AtomicBool::new(false));
 
             let worker = ExternalWorker::new(
@@ -2393,7 +2392,7 @@ mod tests {
 
         let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
-        let shared_leader_state = SharedLeaderState::new(0, None, None);
+        let shared_leader_state = SharedLeaderState::new(0, None);
 
         let (consume_sender, consume_receiver) = bounded(1024);
         let (consumed_sender, consumed_receiver) = bounded(1024);
@@ -2538,7 +2537,6 @@ mod tests {
             Some(bank.clone()),
             bank.tick_height(),
             None,
-            None,
         )));
         let worker_thread = std::thread::spawn(move || worker.run());
 
@@ -2597,7 +2595,6 @@ mod tests {
             Some(bank.clone()),
             bank.tick_height(),
             None,
-            None,
         )));
         record_receiver.restart(bank.bank_id());
 
@@ -2650,7 +2647,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
-            None,
             None,
         )));
         record_receiver.restart(bank.bank_id());
@@ -2708,7 +2704,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
-            None,
             None,
         )));
         record_receiver.restart(bank.bank_id());
@@ -2789,7 +2784,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
-            None,
             None,
         )));
         record_receiver.restart(bank.bank_id());
