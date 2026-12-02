@@ -47,6 +47,8 @@ Release channels have their own copy of this changelog:
 * Multihoming support has been removed. `--bind-address` accepts a single IP address, and the `selectActiveInterface` admin RPC method has been removed.
 * The following TowerBFT/PoH related flags have been removed `--tower`, `--no-poh-speed-test`,
   `--no-wait-for-vote-to-start-leader`, `--poh-pinned-cpu-core`, and `--poh-hashes-per-batch`
+* Removed `--no-delay-leader-block-for-pending-fork` from the validator CLI. Remove it from
+  validator startup arguments when upgrading to v5.0.
 * Removed deprecated arguments
   * `--account-shrink-path`
   * `--accounts-db-access-storages-method`

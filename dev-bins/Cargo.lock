@@ -7458,7 +7458,6 @@ dependencies = [
  "solana-ledger",
  "solana-measure",
  "solana-metrics",
- "solana-pubkey 4.4.0",
  "solana-runtime",
  "solana-sha256-hasher",
  "solana-transaction",
