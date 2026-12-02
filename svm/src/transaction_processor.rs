@@ -46,6 +46,7 @@ use {
         },
         invoke_context::{EnvironmentConfig, InvokeContext},
         program_cache::{
+            MAX_LOADED_ENTRY_COUNT,
             ebpp::EpochBoundaryPreparation,
             entry::ProgramCacheEntry,
             env::{ProgramRuntimeEnvironment, ProgramRuntimeEnvironments},
@@ -68,7 +69,7 @@ use {
     solana_svm_measure::{measure::Measure, measure_us},
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMTransaction},
-    solana_svm_type_overrides::sync::{Arc, RwLock, RwLockReadGuard},
+    solana_svm_type_overrides::sync::{Arc, RwLock, RwLockReadGuard, atomic::AtomicUsize},
     solana_transaction_context::{
         DropOnBailOut,
         transaction::{ComputeMeter, ExecutionRecord, TransactionContext},
@@ -78,6 +79,7 @@ use {
         collections::HashSet,
         fmt::{Debug, Formatter},
         rc::Rc,
+        sync::atomic::Ordering,
     },
 };
 #[cfg(feature = "dev-context-only-utils")]
@@ -85,6 +87,13 @@ use {
     qualifier_attr::{field_qualifiers, qualifiers},
     std::sync::Weak,
 };
+
+/// Number of speculative JIT compiles that can be done in a single slot.
+///
+/// Capping it at 1/32 of program cache's capacity decreases the chance of
+/// cache misses and triggering eviction (90%), that would then cause
+/// recompilation loop.
+const MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT: usize = MAX_LOADED_ENTRY_COUNT / 32;
 
 /// A list of log messages emitted during a transaction
 pub type TransactionLogMessages = Vec<String>;
@@ -255,6 +264,10 @@ pub struct TransactionBatchProcessor<FG: ForkGraph> {
     /// - Avoids re-acquiring the lock and re-running extract() on every batch.
     builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
 
+    /// Amount of remaining speculative JIT jobs that can be scheduled in the
+    /// current slot. See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
+    remaining_spec_jit_jobs_in_slot: Arc<AtomicUsize>,
+
     execution_cost: SVMTransactionExecutionCost,
 }
 
@@ -283,12 +296,21 @@ impl<FG: ForkGraph> Default for TransactionBatchProcessor<FG> {
             deployment_env_override: None,
             builtin_program_ids: RwLock::new(HashSet::new()),
             builtin_program_cache: RwLock::new(ProgramCacheForTxBatch::new(Slot::default())),
+            remaining_spec_jit_jobs_in_slot: Arc::new(AtomicUsize::new(
+                MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
+            )),
             execution_cost: SVMTransactionExecutionCost::default(),
         }
     }
 }
 
 impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+    /// Amount of remaining speculative JIT jobs that can be scheduled in the
+    /// current slot. See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
+    pub fn remaining_spec_jit_jobs_in_slot(&self) -> &AtomicUsize {
+        &self.remaining_spec_jit_jobs_in_slot
+    }
+
     /// Create a new, uninitialized `TransactionBatchProcessor`.
     ///
     /// In this context, uninitialized means that the `TransactionBatchProcessor`
@@ -414,6 +436,9 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             deployment_env_override: None,
             builtin_program_ids: RwLock::new(builtin_program_ids),
             builtin_program_cache: RwLock::new(builtin_program_cache),
+            remaining_spec_jit_jobs_in_slot: Arc::new(AtomicUsize::new(
+                MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
+            )),
             execution_cost: self.execution_cost,
         }
     }
@@ -975,6 +1000,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             limit_to_load_programs,
             increment_usage_counter,
             || false, // Execution needs all the programs.
+            None,     // Execution loads every program a transaction requires.
             |key, execute_timings| {
                 load_program_with_pubkey(
                     account_loader,
@@ -988,6 +1014,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replenish_program_cache_with_loader(
         &self,
         mut missing_programs: Vec<ProgramToLoad>,
@@ -997,6 +1024,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         limit_to_load_programs: bool,
         increment_usage_counter: bool,
         should_stop: impl Fn() -> bool,
+        remaining_spec_jit_jobs_in_slot: Option<&AtomicUsize>,
         mut load_program: impl FnMut(&Pubkey, &mut ExecuteTimings) -> Arc<ProgramCacheEntry>,
     ) -> ReplenishProgramCacheResult {
         let mut result = ReplenishProgramCacheResult::default();
@@ -1009,7 +1037,12 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         loop {
             // This thread holds no cooperative loading task at this point, so it
             // can stop without leaving other threads waiting for it.
-            if should_stop() {
+            //
+            // Also stop when the per-slot limit is reached.
+            if should_stop()
+                || remaining_spec_jit_jobs_in_slot
+                    .is_some_and(|budget| budget.load(Ordering::Relaxed) == 0)
+            {
                 return result;
             }
             // Lock the global cache.
@@ -1029,10 +1062,16 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             // Unlock the global cache again.
             drop(global_program_cache);
 
+            let access_slot = self.slot.min(latest_root_slot);
             let program_to_store = program_to_load.map(|key| {
                 // Load, verify and compile one program.
                 let program = load_program(&key, execute_timings);
-                program.update_access_slot(self.slot.min(latest_root_slot));
+                program.update_access_slot(access_slot);
+                if let Some(spec_budget) = remaining_spec_jit_jobs_in_slot {
+                    let _ = spec_budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        (v > 0).then_some(v - 1)
+                    });
+                }
                 (key, program)
             });
 
@@ -1115,6 +1154,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             false, // Speculation must not fail execution when the cache is full.
             true,  // Count speculation as usage.
             should_stop,
+            Some(self.remaining_spec_jit_jobs_in_slot()),
             |key, execute_timings| {
                 let accounts = resolved_programs
                     .get(key)
@@ -3359,6 +3399,119 @@ mod tests {
             panic!("speculatively compiled program is missing from the global cache");
         };
         assert!(matches!(program.program, ProgramCacheEntryType::Loaded(_)));
+    }
+
+    #[test]
+    fn test_precompile_programs_spec_jit_slot_limit() {
+        let mock_bank = MockBankCallback::default();
+        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
+        let batch_processor =
+            TransactionBatchProcessor::new(1, 0, Arc::downgrade(&fork_graph), None);
+
+        let num_programs = 10_000usize;
+        let elf = load_test_program();
+        let program_ids: Vec<Pubkey> = (0..num_programs)
+            .map(|_| {
+                let program_id = Pubkey::new_unique();
+                // Loader V1: a single account whose data is an ELF.
+                let mut account = AccountSharedData::empty(1, &bpf_loader::id());
+                // A distinct trailing byte makes each program a distinct cache miss.
+                let mut data = elf.clone();
+                data.push(0u8);
+                account.set_data_from_slice(&data);
+                mock_bank
+                    .account_shared_data
+                    .write()
+                    .unwrap()
+                    .insert(program_id, account);
+                program_id
+            })
+            .collect();
+
+        let count_compiled = |batch_processor: &TransactionBatchProcessor<TestForkGraph>| -> usize {
+            program_ids
+                .iter()
+                .filter(|program_id| {
+                    batch_processor
+                        .global_program_cache
+                        .read()
+                        .unwrap()
+                        .get_slot_versions_for_tests(program_id)
+                        .iter()
+                        .any(|entry| matches!(entry.program, ProgramCacheEntryType::Loaded(_)))
+                })
+                .count()
+        };
+
+        let budget = batch_processor.remaining_spec_jit_jobs_in_slot();
+        let real_limit = budget.load(Ordering::Relaxed);
+        assert_eq!(
+            real_limit, MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
+            "the per-slot speculative budget must start at the real limit"
+        );
+        assert!(
+            num_programs > real_limit,
+            "the attacker candidate set must dwarf the per-slot budget"
+        );
+
+        // Run one entry batch's worth of speculative precompile work over the
+        // whole candidate set. The limit, not the number of listed programs,
+        // must bound new compiles.
+        batch_processor.precompile_programs(&mock_bank, program_ids.iter(), || false);
+
+        assert_eq!(count_compiled(&batch_processor), real_limit);
+        assert_eq!(
+            budget.load(Ordering::Relaxed),
+            0,
+            "the speculative budget must be fully spent"
+        );
+
+        // A second entry batch in the same slot must not compile anything
+        // further.
+        let more_program_ids: Vec<Pubkey> = (0..num_programs)
+            .map(|_| {
+                let program_id = Pubkey::new_unique();
+                let mut account = AccountSharedData::empty(1, &bpf_loader::id());
+                let mut data = elf.clone();
+                data.push(0u8);
+                account.set_data_from_slice(&data);
+                mock_bank
+                    .account_shared_data
+                    .write()
+                    .unwrap()
+                    .insert(program_id, account);
+                program_id
+            })
+            .collect();
+        batch_processor.precompile_programs(&mock_bank, more_program_ids.iter(), || false);
+        assert_eq!(
+            count_compiled(&batch_processor),
+            real_limit,
+            "an exhausted per-slot budget must stop further speculative compilation"
+        );
+        assert_eq!(
+            batch_processor
+                .global_program_cache
+                .read()
+                .unwrap()
+                .get_slot_versions_for_tests(&more_program_ids[0])
+                .iter()
+                .filter(|entry| matches!(entry.program, ProgramCacheEntryType::Loaded(_)))
+                .count(),
+            0,
+            "programs listed in a later entry batch must not compile against an exhausted budget"
+        );
+
+        // A new slot/bank gets a fresh limit, so speculative compilation resumes
+        // there.
+        let next_slot = batch_processor.new_from(2, 0);
+        assert_eq!(
+            next_slot
+                .remaining_spec_jit_jobs_in_slot()
+                .load(Ordering::Relaxed),
+            MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
+            "the per-slot budget must reset for a new bank"
+        );
     }
 
     #[test_case(ProgramCacheEntryOwner::LoaderV1)]
