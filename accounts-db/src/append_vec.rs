@@ -576,7 +576,7 @@ impl AppendVec {
     pub fn get_account_shared_data_if(
         &self,
         logical_offset: LogicalOffset,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Option<Option<AccountSharedData>> {
         let mut buffer = MetaEntryBuffer::new();
         let from_meta_entry = self.read_account_from_meta_entry(logical_offset, &mut buffer)?;

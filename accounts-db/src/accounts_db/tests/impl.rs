@@ -3568,6 +3568,7 @@ fn test_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .map(|(account, _)| account)
         .unwrap();
     assert_eq!(account.lamports(), 1);
@@ -3579,6 +3580,7 @@ fn test_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .map(|(account, _)| account)
         .unwrap();
     assert_eq!(account.lamports(), 1);
@@ -3586,15 +3588,13 @@ fn test_read_only_accounts_cache() {
     db.store_for_tests((2, &[(&account_key, &zero_lamport_account)][..]));
     db.add_root_for_tests(2);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
-    let account = db
-        .load(
-            &Ancestors::default(),
-            &account_key,
-            PopulateReadCache::True,
-            NO_LOAD_FILTER,
-        )
-        .map(|(account, _)| account);
-    assert!(account.is_none());
+    let result = db.load(
+        &Ancestors::default(),
+        &account_key,
+        PopulateReadCache::True,
+        NO_LOAD_FILTER,
+    );
+    assert_eq!(result, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 }
 
@@ -3716,6 +3716,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::False,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 1);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
@@ -3728,6 +3729,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 1);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
@@ -3741,7 +3743,7 @@ fn test_load_with_read_only_accounts_cache() {
         PopulateReadCache::False,
         NO_LOAD_FILTER,
     );
-    assert!(account.is_none());
+    assert_eq!(account, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 
     db.read_only_accounts_cache.reset_for_tests();
@@ -3752,7 +3754,7 @@ fn test_load_with_read_only_accounts_cache() {
         PopulateReadCache::True,
         NO_LOAD_FILTER,
     );
-    assert!(account.is_none());
+    assert_eq!(account, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     let slot3_account = AccountSharedData::new_with_data(3, vec![0; 1], &Pubkey::default());
@@ -3765,6 +3767,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::False,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 3);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
@@ -3777,6 +3780,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 3);
     // The account shouldn't be added to read_only_cache because it is in write_cache.
@@ -3802,48 +3806,64 @@ fn test_load_filter_with_open_accounts() {
         db: &AccountsDb,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
-    ) -> Option<AccountSharedData> {
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
+    ) -> AccountLoadResult {
         db.load(
             ancestors,
             pubkey,
             PopulateReadCache::True,
             Some(load_filter),
         )
-        .map(|(account, _slot)| account)
     }
 
     // storing the account puts it in write cache
     db.store_for_tests((0, &[(&account_key, &account)][..]));
 
-    // load from write cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    let expected = AccountLoadResult::Loaded { account, slot: 0 };
 
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    // load from write cache
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
+
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
 
     // never populate from write to read
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     // storage. rejected loads do not enter the read cache
     db.add_root_and_flush_write_cache(0);
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     // load from storage succeeds and populates read cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 
     // load from read cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
 
     // account remains despite rejection
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 }
 
@@ -3857,25 +3877,23 @@ fn test_load_filter_with_closed_accounts() {
     let stored_key = Pubkey::new_unique();
     let owner = Pubkey::new_unique();
     let data_size = 40;
-    let always_load = |_, _: &_, _| true;
 
     // this always becomes AccountSharedData::default() on readback
     let zero_lamport_account = AccountSharedData::new_with_data(0, vec![0; data_size], &owner);
 
     let assert_absent = |pubkey: &Pubkey| {
-        assert!(
+        assert_eq!(
             db.load(
                 &ancestors,
                 pubkey,
                 PopulateReadCache::True,
-                Some(&always_load),
-            )
-            .is_none()
+                Some(|_lamports, _owner: &_, _data_len| panic!("load_filter must not be called")),
+            ),
+            AccountLoadResult::NotFound,
         );
-
-        assert!(
-            db.load(&ancestors, pubkey, PopulateReadCache::True, NO_LOAD_FILTER,)
-                .is_none()
+        assert_eq!(
+            db.load(&ancestors, pubkey, PopulateReadCache::True, NO_LOAD_FILTER),
+            AccountLoadResult::NotFound,
         );
     };
 
@@ -3884,6 +3902,13 @@ fn test_load_filter_with_closed_accounts() {
 
     // zero lamports, from write cache
     db.store_for_tests((0, &[(&cached_key, &zero_lamport_account)][..]));
+    assert_eq!(
+        db.do_load_for_tests(&ancestors, &cached_key)
+            .unwrap()
+            .0
+            .lamports(),
+        0
+    );
     assert_absent(&cached_key);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
@@ -3910,6 +3935,13 @@ fn test_load_filter_with_closed_accounts() {
     db.add_root_for_tests(slot);
 
     // Since accounts are zero lamport, they are not inserted into the read cache
+    assert_eq!(
+        db.do_load_for_tests(&ancestors, &stored_key)
+            .unwrap()
+            .0
+            .lamports(),
+        0
+    );
     assert_absent(&stored_key);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 }
@@ -4039,14 +4071,14 @@ fn test_flush_cache_dont_clean_zero_lamport_account() {
     // clean must retain its storage rather than dropping it.
     assert!(db.storage.get_slot_storage_entry(2).is_some());
 
-    assert!(
+    assert_eq!(
         db.do_load(
             &Ancestors::default(),
             &zero_lamport_account_key,
             PopulateReadCache::True,
-            NO_LOAD_FILTER,
-        )
-        .is_none()
+            |_, _, _| true,
+        ),
+        AccountLoadResult::NotFound,
     );
 }
 
@@ -5037,9 +5069,7 @@ fn start_load_thread(
                     return;
                 }
                 // Load should never be unable to find this key
-                let loaded_account = db
-                    .do_load(&ancestors, &pubkey, PopulateReadCache::True, NO_LOAD_FILTER)
-                    .unwrap();
+                let loaded_account = db.do_load_for_tests(&ancestors, &pubkey).unwrap();
                 // slot + 1 == account.lamports because of the account-cache-flush thread
                 assert_eq!(
                     loaded_account.0.lamports(),
@@ -5204,7 +5234,7 @@ fn test_load_account_and_shrink_race() {
 
     // The original accessor must keep the old storage alive and readable.
     assert_eq!(
-        accessor.get_account_shared_data_if(NO_LOAD_FILTER).unwrap(),
+        accessor.get_account_shared_data_if(|_, _, _| true).unwrap(),
         account
     );
 }
