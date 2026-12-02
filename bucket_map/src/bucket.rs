@@ -891,8 +891,8 @@ mod tests {
         for reuse_type in 0..3 {
             let data_buckets = Vec::default();
             let v = 12u64;
-            let random = 2;
-            // with random=2, 6 entries is the most that don't collide on a single hash % cap value.
+            let random = 11;
+            // with random=11, the 6 entries used below don't collide on a single hash % cap value.
             for len in 0..7 {
                 // cannot use pubkey [0,0,...] because that matches a zeroed out default file contents.
                 let raw = (0..len)
