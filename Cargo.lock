@@ -7561,9 +7561,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
- "agave-votor-messages",
  "base64 0.23.1",
- "bitvec",
  "chrono",
  "clap 2.33.3",
  "console 0.16.6",
@@ -7575,7 +7573,6 @@ dependencies = [
  "serde_json",
  "solana-account",
  "solana-account-decoder-client-types",
- "solana-bls-signatures",
  "solana-clap-utils",
  "solana-cli-config",
  "solana-clock",
@@ -8016,7 +8013,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-transaction",
  "solana-transaction-error",
- "solana-vote",
  "solana-vote-program",
  "wincode",
 ]
@@ -9254,6 +9250,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c751ff7c598eb0ed448d30a9feabfc67ab487f0d6b7e14037896270d630a2a9"
 dependencies = [
  "bitflags 2.13.2",
+ "cfg_eval",
+ "serde",
+ "serde_derive",
+ "serde_with",
+ "solana-frozen-abi",
+ "solana-frozen-abi-macro",
  "solana-pubkey 4.4.0",
  "wincode",
 ]
@@ -9295,7 +9297,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-time-utils",
  "solana-transaction",
- "solana-vote-program",
  "test-case",
  "tikv-jemallocator",
  "wincode",
@@ -9752,7 +9753,6 @@ dependencies = [
  "solana-nonce",
  "solana-nonce-account",
  "solana-perf",
- "solana-poh-config",
  "solana-program-option",
  "solana-program-pack",
  "solana-program-runtime",
@@ -9803,7 +9803,6 @@ dependencies = [
 name = "solana-rpc-client"
 version = "5.0.0-alpha.2"
 dependencies = [
- "agave-votor-messages",
  "async-trait",
  "base64 0.23.1",
  "bs58",
@@ -9820,7 +9819,6 @@ dependencies = [
  "serde_json",
  "solana-account",
  "solana-account-decoder-client-types",
- "solana-bls-signatures",
  "solana-clock",
  "solana-commitment-config",
  "solana-epoch-info",

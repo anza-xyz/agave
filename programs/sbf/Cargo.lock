@@ -6098,9 +6098,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
- "agave-votor-messages",
  "base64 0.23.1",
- "bitvec",
  "chrono",
  "clap",
  "console 0.16.6",
@@ -6112,7 +6110,6 @@ dependencies = [
  "serde_json",
  "solana-account",
  "solana-account-decoder-client-types",
- "solana-bls-signatures",
  "solana-clap-utils",
  "solana-cli-config",
  "solana-clock",
@@ -7373,7 +7370,6 @@ dependencies = [
  "solana-system-transaction",
  "solana-time-utils",
  "solana-transaction",
- "solana-vote-program",
  "wincode",
 ]
 
@@ -7716,7 +7712,6 @@ dependencies = [
  "solana-metrics",
  "solana-net-utils",
  "solana-perf",
- "solana-poh-config",
  "solana-program-pack",
  "solana-pubkey 4.4.0",
  "solana-rpc-client-api",
@@ -7755,7 +7750,6 @@ dependencies = [
 name = "solana-rpc-client"
 version = "5.0.0-alpha.2"
 dependencies = [
- "agave-votor-messages",
  "async-trait",
  "base64 0.23.1",
  "bs58",
@@ -7768,7 +7762,6 @@ dependencies = [
  "serde_json",
  "solana-account",
  "solana-account-decoder-client-types",
- "solana-bls-signatures",
  "solana-clock",
  "solana-commitment-config",
  "solana-epoch-info",
