@@ -14,9 +14,7 @@ use {
         id,
         vote_instruction::VoteInstruction,
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{
-            VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
-        },
+        vote_state::{VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions, v4},
     },
 };
 
@@ -323,8 +321,9 @@ fn test_deposit_delegator_rewards() {
         let mut vote_state =
             VoteStateV4::deserialize(vote_account_near_max.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = u64::MAX - deposit_amount + 1;
-        vote_account_near_max
-            .set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account_near_max.set_data_from_slice(
+            &v4::serialize_padded(&vote_state, VoteStateV4::size_of()).unwrap(),
+        );
     }
 
     let instruction_data = wincode::serialize(&VoteInstruction::DepositDelegatorRewards {
@@ -374,10 +373,7 @@ fn test_deposit_delegator_rewards() {
         resulting_source_account.lamports(),
         source_account_starting_lamports - deposit_amount,
     );
-    assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
-        deposit_amount,
-    );
+    assert_eq!(vote_state.pending_delegator_rewards, deposit_amount);
 
     // Run it again with a new deposit amount.
     let first_deposit_amount = deposit_amount;
@@ -418,7 +414,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports - second_deposit_amount,
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         first_deposit_amount + second_deposit_amount,
     );
 
@@ -449,7 +445,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports, // No-op
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         0, // No-op
     );
 }

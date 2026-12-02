@@ -62,7 +62,7 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 200);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 20_000);
 
     // should pass
     let accounts = process_instruction(
@@ -73,7 +73,7 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 42);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 4_200);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
@@ -85,7 +85,7 @@ fn test_vote_update_commission() {
         Err(InstructionError::MissingRequiredSignature),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 0);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 0);
 }
 
 #[test]
@@ -117,10 +117,8 @@ fn test_vote_update_commission_bps() {
     let get_commission_bps = |vote_account: &AccountSharedData, kind: &CommissionKind| {
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         match kind {
-            CommissionKind::InflationRewards => {
-                vote_state.as_ref_v4().inflation_rewards_commission_bps
-            }
-            CommissionKind::BlockRevenue => vote_state.as_ref_v4().block_revenue_commission_bps,
+            CommissionKind::InflationRewards => vote_state.inflation_rewards_commission_bps,
+            CommissionKind::BlockRevenue => vote_state.block_revenue_commission_bps,
         }
     };
 
@@ -291,9 +289,7 @@ fn test_vote_update_commission_collector() {
     let features = VoteProgramFeatures::default();
 
     let get_commission_collector = |vote_account: &AccountSharedData, kind: CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey)
-            .as_ref_v4()
-            .clone();
+        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         match kind {
             CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
             CommissionKind::BlockRevenue => vote_state.block_revenue_collector,

@@ -21,7 +21,7 @@ use {
     solana_vote_program::{
         id,
         vote_processor::{DEFAULT_COMPUTE_UNITS, Entrypoint},
-        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4},
     },
     std::{cell::RefCell, collections::HashSet, str::FromStr, sync::Arc},
 };
@@ -49,11 +49,8 @@ pub fn vote_state_size_of() -> usize {
     VoteStateV4::size_of()
 }
 
-pub fn deserialize_vote_state_for_test(
-    account_data: &[u8],
-    vote_pubkey: &Pubkey,
-) -> VoteStateHandler {
-    VoteStateHandler::new_v4(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+pub fn deserialize_vote_state_for_test(account_data: &[u8], vote_pubkey: &Pubkey) -> VoteStateV4 {
+    VoteStateV4::deserialize(account_data, vote_pubkey).unwrap()
 }
 
 #[derive(Clone, Copy, Default)]
