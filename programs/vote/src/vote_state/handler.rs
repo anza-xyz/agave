@@ -12,8 +12,6 @@
 
 #[cfg(test)]
 use super::VoteStateVersionsInline;
-#[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 use {
     super::v4,
     solana_clock::Epoch,
@@ -34,7 +32,6 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         &self.vote_state.authorized_withdrawer
     }
@@ -64,20 +61,17 @@ impl VoteStateHandler {
         )
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    #[cfg(test)]
     pub(crate) fn commission(&self) -> u8 {
         (self.vote_state.inflation_rewards_commission_bps / 100).min(u8::MAX as u16) as u8
     }
 
     #[allow(clippy::arithmetic_side_effects)]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_commission(&mut self, commission: u8) {
         // Safety: u16::MAX > u8::MAX * 100
         self.vote_state.inflation_rewards_commission_bps = (commission as u16) * 100;
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         self.vote_state.inflation_rewards_commission_bps = commission_bps;
     }
@@ -114,7 +108,6 @@ impl VoteStateHandler {
         Ok(())
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
         &self.vote_state.epoch_credits
     }
@@ -130,12 +123,11 @@ impl VoteStateHandler {
         self.vote_state.bls_pubkey_compressed.is_some()
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self { vote_state }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg(test)]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         &self.vote_state
     }

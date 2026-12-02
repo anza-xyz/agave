@@ -11540,7 +11540,6 @@ dependencies = [
  "arbitrary",
  "criterion",
  "log",
- "qualifier_attr",
  "rand 0.9.4",
  "solana-account",
  "solana-bls-signatures",
