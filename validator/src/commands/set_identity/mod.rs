@@ -64,9 +64,6 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
         require_vote_history,
     } = SetIdentityArgs::from_clap_arg_match(matches)?;
 
-    // Ignored by the admin RPC server; still sent to keep the admin RPC params unchanged.
-    let require_tower = false;
-
     if let Some(identity_keypair) = identity {
         let identity_keypair = fs::canonicalize(&identity_keypair)?;
 
@@ -79,11 +76,7 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
         admin_rpc_service::runtime().block_on(async move {
             admin_client
                 .await?
-                .set_identity(
-                    identity_keypair.display().to_string(),
-                    require_tower,
-                    require_vote_history,
-                )
+                .set_identity(identity_keypair.display().to_string(), require_vote_history)
                 .await
         })?;
     } else {
@@ -98,7 +91,6 @@ pub fn execute(matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
                 .await?
                 .set_identity_from_bytes(
                     Vec::from(identity_keypair.to_bytes()),
-                    require_tower,
                     require_vote_history,
                 )
                 .await

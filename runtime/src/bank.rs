@@ -45,7 +45,6 @@ pub use {
 use {
     crate::{
         account_saver::collect_accounts_to_store,
-        alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
         bank::{
             entry_bytes_budget::EntryBytesBudget,
             metrics::*,
@@ -64,6 +63,7 @@ use {
         installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
         leader_schedule_utils::leader_schedule_from_vote_accounts,
         rent_collector::RentCollector,
+        reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
         runtime_config::RuntimeConfig,
         slot_params::{SlotParams, SlotParamsArchive},
@@ -94,11 +94,8 @@ use {
         transaction_view::{SanitizedTransactionView, UnsanitizedTransactionView},
     },
     agave_votor_messages::{
-        certificate::{CertSignature, Certificate, GenesisCert},
-        consensus_message::BlockId,
-        migration::GENESIS_CERTIFICATE_ACCOUNT,
+        certificate::Certificate, consensus_message::BlockId,
         unverified_vote_message::UnverifiedCertificate,
-        wire::{WireBlockCertMessage, WireCertSignature},
     },
     ahash::AHashSet,
     crossbeam_utils::CachePadded,
@@ -655,7 +652,6 @@ impl PartialEq for Bank {
             parent_slot,
             hard_forks,
             transaction_count,
-            non_vote_transaction_count_since_restart: _,
             transaction_error_count: _,
             transaction_entries_count: _,
             transactions_per_entry_max: _,
@@ -683,7 +679,6 @@ impl PartialEq for Bank {
             epoch_stakes,
             is_delta,
             accounts_lt_hash,
-            is_alpenglow,
             // TODO: Confirm if all these fields are intentionally ignored!
             rewards: _,
             cluster_type: _,
@@ -749,7 +744,6 @@ impl PartialEq for Bank {
             && is_delta.load(Relaxed) == other.is_delta.load(Relaxed)
             && *accounts_lt_hash.lock().unwrap() == *other.accounts_lt_hash.lock().unwrap()
             && *block_id.read().unwrap() == *other.block_id.read().unwrap()
-            && is_alpenglow.load(Relaxed) == other.is_alpenglow()
     }
 }
 
@@ -849,12 +843,6 @@ pub struct Bank {
 
     /// The number of committed transactions since genesis.
     transaction_count: AtomicU64,
-
-    /// The number of non-vote transactions committed since the most
-    /// recent boot from snapshot or genesis. This value is only stored in
-    /// blockstore for the RPC method "getPerformanceSamples". It is not
-    /// retained within snapshots, but is preserved in `Bank::new_from_parent`.
-    non_vote_transaction_count_since_restart: AtomicU64,
 
     /// The number of transaction errors in this slot
     transaction_error_count: AtomicU64,
@@ -1019,9 +1007,6 @@ pub struct Bank {
     /// read from this once replay is complete.
     pub block_component_processor: RwLock<BlockComponentProcessor>,
 
-    /// Cached Alpenglow migration state, derived from the genesis certificate account.
-    is_alpenglow: AtomicBool,
-
     /// Coordinates transaction execution with retirement of an unfrozen Bank. Padding keeps the
     /// frequently mutated lock state from sharing a cache line with unrelated Bank fields.
     transaction_execution_gate: CachePadded<TransactionExecutionGate>,
@@ -1092,7 +1077,6 @@ impl Default for BankTestConfig {
 #[derive(Debug, Default, PartialEq)]
 pub struct ProcessedTransactionCounts {
     pub processed_transactions_count: u64,
-    pub processed_non_vote_transactions_count: u64,
     pub processed_with_successful_result_count: u64,
     pub signature_count: u64,
 }
@@ -1221,7 +1205,6 @@ impl Bank {
             parent_slot: Slot::default(),
             hard_forks: Arc::<RwLock<HardForks>>::default(),
             transaction_count: AtomicU64::default(),
-            non_vote_transaction_count_since_restart: AtomicU64::default(),
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
@@ -1276,7 +1259,6 @@ impl Bank {
             bank_hash_stats: AtomicBankHashStats::default(),
             epoch_rewards_calculation_cache: Arc::new(Mutex::new(HashMap::default())),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
-            is_alpenglow: AtomicBool::new(false),
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
 
@@ -1359,9 +1341,6 @@ impl Bank {
         bank.update_last_restart_slot();
         bank.transaction_processor
             .fill_missing_sysvar_cache_entries(&bank);
-        if bank.get_alpenglow_genesis_certificate().is_some() {
-            bank.set_is_alpenglow();
-        }
         bank
     }
 
@@ -1472,9 +1451,6 @@ impl Bank {
             should_replay_from_blockstore: true,
             inflation: parent.inflation.clone(),
             transaction_count: AtomicU64::new(parent.transaction_count()),
-            non_vote_transaction_count_since_restart: AtomicU64::new(
-                parent.non_vote_transaction_count_since_restart(),
-            ),
             transaction_error_count: AtomicU64::new(0),
             transaction_entries_count: AtomicU64::new(0),
             transactions_per_entry_max: AtomicU64::new(0),
@@ -1525,7 +1501,6 @@ impl Bank {
             bank_hash_stats: AtomicBankHashStats::default(),
             epoch_rewards_calculation_cache: parent.epoch_rewards_calculation_cache.clone(),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
-            is_alpenglow: AtomicBool::new(parent.is_alpenglow()),
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
 
@@ -1835,9 +1810,7 @@ impl Bank {
                 self.minimum_vote_account_balance_for_vat(),
                 self.feature_set.snapshot().block_revenue_sharing,
             );
-        if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
-            reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
-        }
+        reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         let cached_vote_accounts =
             self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
         let (rewards_calculation, update_rewards_with_thread_pool_time_us) =
@@ -1927,16 +1900,12 @@ impl Bank {
                 thread_pool,
             ));
 
-        // the vote reward account state should be created at the epoch boundary in which we
-        // activate alpenglow as it will need info from the previous epoch.
-        if self.feature_set.snapshot().alpenglow {
-            let epoch_start_capitalization = parent_capitalization;
-            EpochInflationAccountState::new_epoch_update_account(
-                self,
-                epoch_start_capitalization,
-                epoch_rewards,
-            );
-        }
+        let epoch_start_capitalization = parent_capitalization;
+        EpochInflationAccountState::new_epoch_update_account(
+            self,
+            epoch_start_capitalization,
+            epoch_rewards,
+        );
 
         report_new_epoch_metrics(
             epoch,
@@ -2078,16 +2047,9 @@ impl Bank {
             self.update_slot_hashes();
             self.update_stake_history(Some(parent_epoch));
 
-            if self.is_alpenglow() {
-                // Alpenglow banks have the timestamp populated via the footer
-                // We only populate the slot here
-                self.update_clock_slot_for_alpenglow();
-            } else {
-                // PoH banks have the timestamp and slot populated at the beginning
-                // Note: The first alpenglow bank will have the timestamp populated
-                // here at the beginning as well as at the end via the footer - this is intentional.
-                self.update_clock(Some(parent_epoch));
-            }
+            // Alpenglow banks have the timestamp populated via the footer. We only populate the
+            // slot here.
+            self.update_clock_slot_for_alpenglow();
             self.update_last_restart_slot()
         });
 
@@ -2222,7 +2184,6 @@ impl Bank {
             parent_slot: fields.parent_slot,
             hard_forks: Arc::new(RwLock::new(fields.hard_forks)),
             transaction_count: AtomicU64::new(fields.transaction_count),
-            non_vote_transaction_count_since_restart: AtomicU64::default(),
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
@@ -2283,13 +2244,8 @@ impl Bank {
             epoch_rewards_calculation_cache: Arc::new(Mutex::new(HashMap::default())),
             expected_bank_hash: RwLock::new(None),
             block_component_processor: RwLock::new(BlockComponentProcessor::default()),
-            is_alpenglow: AtomicBool::new(false),
             transaction_execution_gate: CachePadded::new(TransactionExecutionGate::default()),
         };
-
-        if bank.get_alpenglow_genesis_certificate().is_some() {
-            bank.set_is_alpenglow();
-        }
 
         // Sanity assertions between bank snapshot and genesis config
         // Consider removing from serializable bank state
@@ -2755,16 +2711,11 @@ impl Bank {
         }
     }
 
-    /// Burn the Validator Admission ticket from each vote account if Alpenglow is enabled
+    /// Burn the Validator Admission ticket from each vote account.
     ///
     /// Note: This must ONLY be called after the vote accounts have been filtered (`clone_and_filter_for_vat`)
     /// to the top `MAX_ALPENGLOW_VOTE_ACCOUNTS` that contain enough balance for admission.
     fn maybe_burn_vat_from_staked_accounts(&mut self, epoch_stakes: &VersionedEpochStakes) {
-        let feature_snapshot = self.feature_set.snapshot();
-        if !feature_snapshot.alpenglow {
-            return;
-        }
-
         let vat_to_burn_per_epoch = self.vat_to_burn_per_epoch();
         let vote_accounts = epoch_stakes.stakes().vote_accounts();
         debug_assert!(vote_accounts.len() <= 2000);
@@ -3587,65 +3538,9 @@ impl Bank {
             .map(|age| self.block_height + self.max_processing_age() as u64 - age)
     }
 
-    /// Query the alpenglow genesis certificate account.
-    /// All frozen alpenglow banks will have this account populated and TowerBFT banks will not.
-    ///
-    /// The same is true for alpenglow banks yet to be frozen except for the first alpenglow bank:
-    /// - The first alpenglow bank will contain a special marker that populates this account
-    /// - If `get_alpenglow_genesis_certificate` is called before the marker is processed by replay
-    ///   this account will be empty.
-    /// - If `get_alpenglow_genesis_certificate` is called after the marker is processed, we return the certificate
-    pub fn get_alpenglow_genesis_certificate(&self) -> Option<GenesisCert> {
-        let acct = self.get_account(&GENESIS_CERTIFICATE_ACCOUNT)?;
-        (!acct.data().is_empty()).then(|| {
-            // The address is known in advance, so the account could already exist if it was prefunded.
-            // However this account cannot be written to except by us in `set_alpenglow_genesis_certificate`,
-            // so this deserialize is safe if the account is non-empty
-            let cert: WireBlockCertMessage = acct
-                .state()
-                .expect("Programmer error deserializing genesis certificate");
-            GenesisCert {
-                block: cert.block,
-                signature: CertSignature {
-                    signature: cert.signature.signature,
-                    bitmap: cert.signature.bitmap,
-                },
-            }
-        })
-    }
-
-    pub fn is_alpenglow(&self) -> bool {
-        self.is_alpenglow.load(Relaxed)
-    }
-
-    fn set_is_alpenglow(&self) {
-        self.is_alpenglow.store(true, Relaxed);
-    }
-
-    /// For use in the first Alpenglow block, set the genesis certificate.
-    pub fn set_alpenglow_genesis_certificate(&self, cert: &GenesisCert) {
-        let cert = WireBlockCertMessage {
-            block: cert.block,
-            signature: WireCertSignature {
-                signature: cert.signature.signature,
-                bitmap: cert.signature.bitmap.clone(),
-            },
-        };
-        let data = wincode::serialize(&cert).unwrap();
-        let lamports = Rent::default().minimum_balance(data.len());
-        let cert_acct = AccountSharedData::new_with_data(lamports, data, &system_program::ID);
-
-        self.store_account_and_update_capitalization(&GENESIS_CERTIFICATE_ACCOUNT, &cert_acct);
-        self.set_is_alpenglow();
-    }
-
     /// Update the clock sysvar from a block footer's nanosecond timestamp.
     /// Also stores the nanosecond value for later retrieval via `get_nanosecond_clock`.
     pub fn update_clock_from_footer(&self, unix_timestamp_nanos: i64) {
-        if !self.feature_set.snapshot().alpenglow {
-            return;
-        }
-
         // On epoch boundaries, update epoch_start_timestamp
         //
         // Note: the genesis block's bank is created via new_from_genesis, which calls update_clock
@@ -3687,8 +3582,7 @@ impl Bank {
             .reset_and_fill_sysvar_cache_entries(self);
     }
 
-    /// Get the nanosecond clock value. Returns `None` if the nanosecond clock has not been
-    /// populated (i.e., before Alpenglow migration completes).
+    /// Get the nanosecond clock value. Returns `None` if a block footer has not populated it yet.
     pub fn get_nanosecond_clock(&self) -> Option<i64> {
         let acct = self.get_account(&NANOSECOND_CLOCK_ACCOUNT)?;
         (!acct.data().is_empty()).then(|| {
@@ -4340,7 +4234,6 @@ impl Bank {
                 processed_counts.signature_count +=
                     tx.signature_details().num_transaction_signatures();
                 processed_counts.processed_transactions_count += 1;
-                processed_counts.processed_non_vote_transactions_count += 1;
             }
 
             match processing_result.flattened_result() {
@@ -4561,15 +4454,11 @@ impl Bank {
 
         let ProcessedTransactionCounts {
             processed_transactions_count,
-            processed_non_vote_transactions_count,
             processed_with_successful_result_count,
             signature_count,
         } = *processed_counts;
 
         self.increment_transaction_count(processed_transactions_count);
-        self.increment_non_vote_transaction_count_since_restart(
-            processed_non_vote_transactions_count,
-        );
         self.increment_signature_count(signature_count);
 
         let processed_with_failure_result_count =
@@ -5103,11 +4992,6 @@ impl Bank {
         self.ns_per_slot = params.ns_per_slot();
         self.slots_per_year = params.slots_per_year();
         self.rent_collector.slots_per_year = params.slots_per_year();
-        if !self.feature_set.is_active(&feature_set::alpenglow::id())
-            && self.hashes_per_tick().is_some()
-        {
-            self.set_hashes_per_tick(params.hashes_per_tick());
-        }
     }
 
     /// Verifies bank fields are consistent with current slot params.
@@ -5128,14 +5012,6 @@ impl Bank {
             params.slots_per_year().to_bits(),
             "snapshot slot-time rent_collector.slots_per_year mismatch"
         );
-        let hashes_per_tick = self.hashes_per_tick();
-        if !self.feature_set.is_active(&feature_set::alpenglow::id()) && hashes_per_tick.is_some() {
-            assert_eq!(
-                hashes_per_tick,
-                params.hashes_per_tick(),
-                "snapshot slot-time hashes_per_tick mismatch"
-            );
-        }
         assert_eq!(
             self.entry_bytes_budget().slot_limit(),
             params.max_entry_bytes_per_slot(),
@@ -5367,14 +5243,6 @@ impl Bank {
         self.transaction_count.load(Relaxed)
     }
 
-    /// Returns the number of non-vote transactions processed without error
-    /// since the most recent boot from snapshot or genesis.
-    /// This value is not shared though the network, nor retained
-    /// within snapshots, but is preserved in `Bank::new_from_parent`.
-    pub fn non_vote_transaction_count_since_restart(&self) -> u64 {
-        self.non_vote_transaction_count_since_restart.load(Relaxed)
-    }
-
     /// Return the transaction count executed only in this bank
     pub fn executed_transaction_count(&self) -> u64 {
         self.transaction_count()
@@ -5427,11 +5295,6 @@ impl Bank {
 
     fn increment_transaction_count(&self, tx_count: u64) {
         self.transaction_count.fetch_add(tx_count, Relaxed);
-    }
-
-    fn increment_non_vote_transaction_count_since_restart(&self, tx_count: u64) {
-        self.non_vote_transaction_count_since_restart
-            .fetch_add(tx_count, Relaxed);
     }
 
     pub fn signature_count(&self) -> u64 {
@@ -6676,19 +6539,14 @@ impl Bank {
         self.collector_fee_details.read().unwrap().clone()
     }
 
-    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering
-    /// under the current feature set. When `alpenglow` is active the threshold
-    /// also includes one epoch's worth of VAT burn.
+    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering.
+    /// The threshold includes one epoch's worth of VAT burn.
     pub fn minimum_vote_account_balance_for_vat(&self) -> u64 {
         let vote_account_rent_exempt_minimum = self
             .rent_collector
             .rent
             .minimum_balance(VoteStateV4::size_of());
-        if self.feature_set.snapshot().alpenglow {
-            vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
-        } else {
-            vote_account_rent_exempt_minimum
-        }
+        vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
     }
 
     /// Returns the `Stakes` as filtered by SIMD-0357
@@ -6740,11 +6598,6 @@ impl Bank {
             bank.hash().as_ref(),
         ]));
         bank.set_block_id(Some(block_id));
-    }
-
-    pub(crate) fn get_alpenglow_migration_slot(&self) -> Option<Slot> {
-        let genesis_cert = self.get_alpenglow_genesis_certificate()?;
-        Some(genesis_cert.block.slot)
     }
 
     /// Signals to the accounts lt hash manager that this bank has reached the end
@@ -6835,12 +6688,15 @@ impl Bank {
     fn new_from_fields_for_tests(
         bank_rc: BankRc,
         fields: BankFieldsToDeserialize,
-        feature_set: FeatureSet,
+        mut feature_set: FeatureSet,
         epoch_stakes: HashMap<Epoch, VersionedEpochStakes>,
         leader: SlotLeader,
         stakes_cache: StakesCache,
         accounts_data_size_initial: u64,
     ) -> Self {
+        if !feature_set.is_active(&agave_feature_set::alpenglow::id()) {
+            feature_set.activate(&agave_feature_set::alpenglow::id(), 0);
+        }
         let slot = fields.slot;
         let epoch = fields.epoch_schedule.get_epoch(slot);
         let mut bank = Self::default_with_bank_rc(bank_rc);
@@ -6965,10 +6821,6 @@ impl Bank {
             accounts_data_size_initial,
         );
 
-        if bank.get_alpenglow_genesis_certificate().is_some() {
-            bank.set_is_alpenglow();
-        }
-
         bank.apply_activated_features();
         if bank.feature_set.snapshot().remove_inactive_stakes {
             bank.stakes_cache.remove_inert_stake_delegations(
@@ -6976,7 +6828,6 @@ impl Bank {
                 bank.get_epoch_rewards_sysvar().active,
             );
         }
-
         // If booting mid-distribution, recalculate reward partitions from the
         // EpochRewards sysvar (mirrors initialize_after_snapshot_restore).
         bank.recalculate_partitioned_rewards_if_active(|| {
@@ -6997,7 +6848,7 @@ impl Bank {
         // The Alpenglow clock update detects an epoch boundary through the
         // parent bank, which this bank does not have: apply the boundary
         // rule (the epoch starts at the parent's footer timestamp) here.
-        if bank.is_alpenglow() && parent_epoch != bank.epoch() {
+        if parent_epoch != bank.epoch() {
             let clock = bank.clock();
             let clock = sysvar::clock::Clock {
                 epoch_start_timestamp: clock.unix_timestamp,
@@ -7014,7 +6865,8 @@ impl Bank {
         bank
     }
 
-    pub fn wrap_with_bank_forks_for_tests(self) -> (Arc<Self>, Arc<RwLock<BankForks>>) {
+    pub fn wrap_with_bank_forks_for_tests(mut self) -> (Arc<Self>, Arc<RwLock<BankForks>>) {
+        self.ensure_alpenglow_active_for_tests();
         let bank_forks = BankForks::new_rw_arc(self);
         let bank = bank_forks.read().unwrap().root_bank();
         (bank, bank_forks)
@@ -7023,7 +6875,9 @@ impl Bank {
     pub fn default_for_tests() -> Self {
         let accounts_db = AccountsDb::default_for_tests();
         let accounts = Accounts::new(Arc::new(accounts_db));
-        Self::default_with_bank_rc(BankRc::new(accounts))
+        let mut bank = Self::default_with_bank_rc(BankRc::new(accounts));
+        bank.ensure_alpenglow_active_for_tests();
+        bank
     }
 
     pub fn new_with_bank_forks_for_tests(
@@ -7066,6 +6920,7 @@ impl Bank {
             None,
             None,
         );
+        bank.ensure_alpenglow_active_for_tests();
         // Keep test-bank fee structure aligned with the genesis fee configuration.
         bank.set_fee_structure(&FeeStructure {
             lamports_per_signature: genesis_config.fee_rate_governor.lamports_per_signature,
@@ -7081,7 +6936,7 @@ impl Bank {
     /// Intended for use by benches only.
     /// create new bank with the given config and paths.
     pub fn new_with_paths_for_benches(genesis_config: &GenesisConfig, paths: Vec<PathBuf>) -> Self {
-        Self::new_from_genesis(
+        let mut bank = Self::new_from_genesis(
             genesis_config,
             Arc::<RuntimeConfig>::default(),
             paths,
@@ -7092,7 +6947,19 @@ impl Bank {
             Arc::default(),
             None,
             None,
-        )
+        );
+        bank.ensure_alpenglow_active_for_tests();
+        bank
+    }
+
+    fn ensure_alpenglow_active_for_tests(&mut self) {
+        if !self
+            .feature_set
+            .is_active(&agave_feature_set::alpenglow::id())
+        {
+            self.activate_feature(&agave_feature_set::alpenglow::id());
+        }
+        EpochInflationAccountState::ensure_initialized_for_tests(self);
     }
 
     pub fn new_from_parent_with_bank_forks(

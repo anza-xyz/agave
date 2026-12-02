@@ -47,8 +47,6 @@ pub struct ContactInfoSnapshot {
     pub gossip: Option<SocketAddr>,
     pub tpu_quic: Option<SocketAddr>,
     pub tpu_forwards_quic: Option<SocketAddr>,
-    pub tpu_vote_udp: Option<SocketAddr>,
-    pub tpu_vote_quic: Option<SocketAddr>,
     pub tvu_udp: Option<SocketAddr>,
     pub tvu_quic: Option<SocketAddr>,
     pub serve_repair_udp: Option<SocketAddr>,
@@ -76,8 +74,6 @@ impl From<&ContactInfo> for ContactInfoSnapshot {
             gossip: info.gossip(),
             tpu_quic: info.tpu(Protocol::QUIC),
             tpu_forwards_quic: info.tpu_forwards(Protocol::QUIC),
-            tpu_vote_udp: info.tpu_vote(Protocol::UDP),
-            tpu_vote_quic: info.tpu_vote(Protocol::QUIC),
             tvu_udp: info.tvu(Protocol::UDP),
             tvu_quic: info.tvu(Protocol::QUIC),
             serve_repair_udp: info.serve_repair(Protocol::UDP),
@@ -152,8 +148,6 @@ mod tests {
         assert!(snap.gossip.is_none());
         assert!(snap.tpu_quic.is_none());
         assert!(snap.tpu_forwards_quic.is_none());
-        assert!(snap.tpu_vote_udp.is_none());
-        assert!(snap.tpu_vote_quic.is_none());
         assert!(snap.tvu_udp.is_none());
         assert!(snap.tvu_quic.is_none());
         assert!(snap.serve_repair_udp.is_none());

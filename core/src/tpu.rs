@@ -58,8 +58,6 @@ pub struct TpuSockets {
     pub broadcast: Vec<UdpSocket>,
     pub transactions_quic: Vec<UdpSocket>,
     pub transactions_forwards_quic: Vec<UdpSocket>,
-    /// Retained until callers no longer provide the legacy vote-forwarding socket.
-    pub vote_forwarding_client: UdpSocket,
 }
 
 /// Size of the channel between streamer and TPU sigverify stage. The values have been selected to
@@ -128,7 +126,6 @@ impl Tpu {
             broadcast: broadcast_sockets,
             transactions_quic: transactions_quic_sockets,
             transactions_forwards_quic: transactions_forwards_quic_sockets,
-            vote_forwarding_client: _vote_forwarding_client,
         } = sockets;
 
         let (packet_sender, packet_receiver) = agave_wake_channel::bounded(TPU_CHANNEL_SIZE);
