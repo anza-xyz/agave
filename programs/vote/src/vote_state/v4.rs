@@ -74,14 +74,14 @@ pub(crate) fn get_and_update_authorized_voter(
     Ok(pubkey)
 }
 
-pub(crate) fn set_latest_vote_slot(vote_state: &mut VoteStateV4, slot: Slot) {
+pub fn set_latest_vote_slot(vote_state: &mut VoteStateV4, slot: Slot) {
     vote_state.votes = VecDeque::from([LandedVote {
         lockout: Lockout::new(slot),
         latency: 0,
     }]);
 }
 
-pub(crate) fn latest_vote_slot(vote_state: &VoteStateV4) -> Option<Slot> {
+pub fn latest_vote_slot(vote_state: &VoteStateV4) -> Option<Slot> {
     vote_state.votes.back().map(|vote| vote.lockout.slot())
 }
 
@@ -150,11 +150,7 @@ pub(crate) fn check_vote_account_length(
     }
 }
 
-pub(crate) fn increment_credits(
-    vote_state: &mut VoteStateV4,
-    epoch: Epoch,
-    new_credits: NonZero<u64>,
-) {
+pub fn increment_credits(vote_state: &mut VoteStateV4, epoch: Epoch, new_credits: NonZero<u64>) {
     /// A marker for vote accounts' epoch credit to indicate migration from tower to alpenwlow
     static AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
 
@@ -233,10 +229,7 @@ pub(crate) fn serialize_into(
 /// encoding.
 ///
 /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
-pub(crate) fn serialize_padded(
-    vote_state: &VoteStateV4,
-    len: usize,
-) -> Result<Vec<u8>, InstructionError> {
+pub fn serialize_padded(vote_state: &VoteStateV4, len: usize) -> Result<Vec<u8>, InstructionError> {
     let mut data = Vec::with_capacity(len);
     wincode::serialize_into(&mut data, &VoteStateVersionsRef::V4(vote_state))
         .map_err(|_| InstructionError::InvalidAccountData)?;

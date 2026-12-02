@@ -149,10 +149,6 @@ impl VoteStateHandler {
         &self.vote_state.last_timestamp
     }
 
-    pub fn set_last_timestamp(&mut self, timestamp: BlockTimestamp) {
-        self.vote_state.last_timestamp = timestamp;
-    }
-
     pub(crate) fn set_vote_account_state(
         &self,
         vote_account: &mut BorrowedInstructionAccount,
@@ -189,18 +185,8 @@ impl VoteStateHandler {
     }
 
     #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn default_v4() -> Self {
-        Self::new_v4(VoteStateV4::default())
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         &self.vote_state
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn unwrap_v4(self) -> VoteStateV4 {
-        self.vote_state
     }
 
     /// Serializes `self` into the provided `data` buffer.
@@ -210,17 +196,9 @@ impl VoteStateHandler {
         v4::serialize_into(&self.vote_state, data)
     }
 
-    /// Serializes `self` into a new buffer of `len` bytes, zero-filling the bytes past the
-    /// encoding.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
-    pub fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
-        v4::serialize_padded(&self.vote_state, len)
-    }
-
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn serialize(self) -> Vec<u8> {
-        self.serialize_padded(VoteStateV4::size_of()).unwrap()
+        v4::serialize_padded(&self.vote_state, VoteStateV4::size_of()).unwrap()
     }
 }
 

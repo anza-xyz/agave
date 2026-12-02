@@ -3,7 +3,7 @@
 
 pub mod handler;
 mod inline;
-mod v4;
+pub mod v4;
 
 use {
     handler::VoteStateHandler,
