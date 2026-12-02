@@ -45,7 +45,6 @@ pub use {
 use {
     crate::{
         account_saver::collect_accounts_to_store,
-        alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
         bank::{
             entry_bytes_budget::EntryBytesBudget,
             metrics::*,
@@ -64,6 +63,7 @@ use {
         installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
         leader_schedule_utils::leader_schedule_from_vote_accounts,
         rent_collector::RentCollector,
+        reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
         runtime_config::RuntimeConfig,
         slot_params::{SlotParams, SlotParamsArchive},
@@ -1835,9 +1835,7 @@ impl Bank {
                 self.minimum_vote_account_balance_for_vat(),
                 self.feature_set.snapshot().block_revenue_sharing,
             );
-        if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
-            reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
-        }
+        reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         let cached_vote_accounts =
             self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
         let (rewards_calculation, update_rewards_with_thread_pool_time_us) =
@@ -1927,16 +1925,12 @@ impl Bank {
                 thread_pool,
             ));
 
-        // the vote reward account state should be created at the epoch boundary in which we
-        // activate alpenglow as it will need info from the previous epoch.
-        if self.feature_set.snapshot().alpenglow {
-            let epoch_start_capitalization = parent_capitalization;
-            EpochInflationAccountState::new_epoch_update_account(
-                self,
-                epoch_start_capitalization,
-                epoch_rewards,
-            );
-        }
+        let epoch_start_capitalization = parent_capitalization;
+        EpochInflationAccountState::new_epoch_update_account(
+            self,
+            epoch_start_capitalization,
+            epoch_rewards,
+        );
 
         report_new_epoch_metrics(
             epoch,
@@ -2755,16 +2749,11 @@ impl Bank {
         }
     }
 
-    /// Burn the Validator Admission ticket from each vote account if Alpenglow is enabled
+    /// Burn the Validator Admission ticket from each vote account.
     ///
     /// Note: This must ONLY be called after the vote accounts have been filtered (`clone_and_filter_for_vat`)
     /// to the top `MAX_ALPENGLOW_VOTE_ACCOUNTS` that contain enough balance for admission.
     fn maybe_burn_vat_from_staked_accounts(&mut self, epoch_stakes: &VersionedEpochStakes) {
-        let feature_snapshot = self.feature_set.snapshot();
-        if !feature_snapshot.alpenglow {
-            return;
-        }
-
         let vat_to_burn_per_epoch = self.vat_to_burn_per_epoch();
         let vote_accounts = epoch_stakes.stakes().vote_accounts();
         debug_assert!(vote_accounts.len() <= 2000);
@@ -6676,19 +6665,14 @@ impl Bank {
         self.collector_fee_details.read().unwrap().clone()
     }
 
-    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering
-    /// under the current feature set. When `alpenglow` is active the threshold
-    /// also includes one epoch's worth of VAT burn.
+    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering.
+    /// The threshold includes one epoch's worth of VAT burn.
     pub fn minimum_vote_account_balance_for_vat(&self) -> u64 {
         let vote_account_rent_exempt_minimum = self
             .rent_collector
             .rent
             .minimum_balance(VoteStateV4::size_of());
-        if self.feature_set.snapshot().alpenglow {
-            vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
-        } else {
-            vote_account_rent_exempt_minimum
-        }
+        vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
     }
 
     /// Returns the `Stakes` as filtered by SIMD-0357
@@ -6740,11 +6724,6 @@ impl Bank {
             bank.hash().as_ref(),
         ]));
         bank.set_block_id(Some(block_id));
-    }
-
-    pub(crate) fn get_alpenglow_migration_slot(&self) -> Option<Slot> {
-        let genesis_cert = self.get_alpenglow_genesis_certificate()?;
-        Some(genesis_cert.block.slot)
     }
 
     /// Signals to the accounts lt hash manager that this bank has reached the end
@@ -7014,7 +6993,8 @@ impl Bank {
         bank
     }
 
-    pub fn wrap_with_bank_forks_for_tests(self) -> (Arc<Self>, Arc<RwLock<BankForks>>) {
+    pub fn wrap_with_bank_forks_for_tests(mut self) -> (Arc<Self>, Arc<RwLock<BankForks>>) {
+        self.ensure_alpenglow_active_for_tests();
         let bank_forks = BankForks::new_rw_arc(self);
         let bank = bank_forks.read().unwrap().root_bank();
         (bank, bank_forks)
@@ -7023,7 +7003,9 @@ impl Bank {
     pub fn default_for_tests() -> Self {
         let accounts_db = AccountsDb::default_for_tests();
         let accounts = Accounts::new(Arc::new(accounts_db));
-        Self::default_with_bank_rc(BankRc::new(accounts))
+        let mut bank = Self::default_with_bank_rc(BankRc::new(accounts));
+        bank.ensure_alpenglow_active_for_tests();
+        bank
     }
 
     pub fn new_with_bank_forks_for_tests(
@@ -7066,6 +7048,7 @@ impl Bank {
             None,
             None,
         );
+        bank.ensure_alpenglow_active_for_tests();
         // Keep test-bank fee structure aligned with the genesis fee configuration.
         bank.set_fee_structure(&FeeStructure {
             lamports_per_signature: genesis_config.fee_rate_governor.lamports_per_signature,
@@ -7081,7 +7064,7 @@ impl Bank {
     /// Intended for use by benches only.
     /// create new bank with the given config and paths.
     pub fn new_with_paths_for_benches(genesis_config: &GenesisConfig, paths: Vec<PathBuf>) -> Self {
-        Self::new_from_genesis(
+        let mut bank = Self::new_from_genesis(
             genesis_config,
             Arc::<RuntimeConfig>::default(),
             paths,
@@ -7092,7 +7075,19 @@ impl Bank {
             Arc::default(),
             None,
             None,
-        )
+        );
+        bank.ensure_alpenglow_active_for_tests();
+        bank
+    }
+
+    fn ensure_alpenglow_active_for_tests(&mut self) {
+        if !self
+            .feature_set
+            .is_active(&agave_feature_set::alpenglow::id())
+        {
+            self.activate_feature(&agave_feature_set::alpenglow::id());
+        }
+        EpochInflationAccountState::ensure_initialized_for_tests(self);
     }
 
     pub fn new_from_parent_with_bank_forks(
