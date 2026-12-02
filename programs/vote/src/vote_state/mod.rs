@@ -361,33 +361,6 @@ fn verify_authorized_signer<S: std::hash::BuildHasher>(
     }
 }
 
-// The message size is fixed:
-// "ALPENGLOW" (9) + Vote Pubkey (32) = 41 bytes
-// Note: The BLS Pubkey (48 bytes) is appended dynamically by the
-// solana-bls-signatures crate.
-const POP_MESSAGE_SIZE: usize = 9 + size_of::<Pubkey>();
-
-pub(crate) fn generate_pop_message(vote_account_pubkey: &Pubkey) -> [u8; POP_MESSAGE_SIZE] {
-    const LABEL_LEN: usize = 9;
-    const PUBKEY_LEN: usize = size_of::<Pubkey>();
-
-    const LABEL_START: usize = 0;
-    const LABEL_END: usize = LABEL_START + LABEL_LEN;
-
-    const PUBKEY_START: usize = LABEL_END;
-    const PUBKEY_END: usize = PUBKEY_START + PUBKEY_LEN;
-
-    // Make sure POP_MESSAGE_SIZE matches the layout at compile time
-    const _: () = assert!(PUBKEY_END == POP_MESSAGE_SIZE);
-
-    let mut message = [0u8; POP_MESSAGE_SIZE];
-
-    message[LABEL_START..LABEL_END].copy_from_slice(b"ALPENGLOW");
-    message[PUBKEY_START..PUBKEY_END].copy_from_slice(vote_account_pubkey.as_ref());
-
-    message
-}
-
 pub fn verify_bls_proof_of_possession<F>(
     vote_account_pubkey: &Pubkey,
     bls_pubkey_compressed_bytes: &[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],

@@ -83,131 +83,6 @@ pub fn parse_vote(
                 }),
             })
         }
-        VoteInstruction::Vote(vote) => {
-            check_num_vote_accounts(&instruction.accounts, 4)?;
-            let vote = json!({
-                "slots": vote.slots,
-                "hash": vote.hash.to_string(),
-                "timestamp": vote.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "vote".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "slotHashesSysvar": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "clockSysvar": account_keys[instruction.accounts[2] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[3] as usize].to_string(),
-                    "vote": vote,
-                }),
-            })
-        }
-        VoteInstruction::UpdateVoteState(vote_state_update) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let vote_state_update = json!({
-                "lockouts": vote_state_update.lockouts,
-                "root": vote_state_update.root,
-                "hash": vote_state_update.hash.to_string(),
-                "timestamp": vote_state_update.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "updatevotestate".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "voteStateUpdate": vote_state_update,
-                }),
-            })
-        }
-        VoteInstruction::UpdateVoteStateSwitch(vote_state_update, hash) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let vote_state_update = json!({
-                "lockouts": vote_state_update.lockouts,
-                "root": vote_state_update.root,
-                "hash": vote_state_update.hash.to_string(),
-                "timestamp": vote_state_update.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "updatevotestateswitch".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "voteStateUpdate": vote_state_update,
-                    "hash": hash.to_string(),
-                }),
-            })
-        }
-        VoteInstruction::CompactUpdateVoteState(vote_state_update) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let vote_state_update = json!({
-                "lockouts": vote_state_update.lockouts,
-                "root": vote_state_update.root,
-                "hash": vote_state_update.hash.to_string(),
-                "timestamp": vote_state_update.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "compactupdatevotestate".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "voteStateUpdate": vote_state_update,
-                }),
-            })
-        }
-        VoteInstruction::CompactUpdateVoteStateSwitch(vote_state_update, hash) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let vote_state_update = json!({
-                "lockouts": vote_state_update.lockouts,
-                "root": vote_state_update.root,
-                "hash": vote_state_update.hash.to_string(),
-                "timestamp": vote_state_update.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "compactupdatevotestateswitch".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "voteStateUpdate": vote_state_update,
-                    "hash": hash.to_string(),
-                }),
-            })
-        }
-        VoteInstruction::TowerSync(tower_sync) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let tower_sync = json!({
-                "lockouts": tower_sync.lockouts,
-                "root": tower_sync.root,
-                "hash": tower_sync.hash.to_string(),
-                "timestamp": tower_sync.timestamp,
-                "blockId": tower_sync.block_id.to_string(),
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "towersync".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "towerSync": tower_sync,
-                }),
-            })
-        }
-        VoteInstruction::TowerSyncSwitch(tower_sync, hash) => {
-            check_num_vote_accounts(&instruction.accounts, 2)?;
-            let tower_sync = json!({
-                "lockouts": tower_sync.lockouts,
-                "root": tower_sync.root,
-                "hash": tower_sync.hash.to_string(),
-                "timestamp": tower_sync.timestamp,
-                "blockId": tower_sync.block_id.to_string(),
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "towersyncswitch".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "towerSync": tower_sync,
-                    "hash": hash.to_string(),
-                }),
-            })
-        }
         VoteInstruction::Withdraw(lamports) => {
             check_num_vote_accounts(&instruction.accounts, 3)?;
             Ok(ParsedInstructionEnum {
@@ -239,25 +114,6 @@ pub fn parse_vote(
                     "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
                     "withdrawAuthority": account_keys[instruction.accounts[1] as usize].to_string(),
                     "commission": commission,
-                }),
-            })
-        }
-        VoteInstruction::VoteSwitch(vote, hash) => {
-            check_num_vote_accounts(&instruction.accounts, 4)?;
-            let vote = json!({
-                "slots": vote.slots,
-                "hash": vote.hash.to_string(),
-                "timestamp": vote.timestamp,
-            });
-            Ok(ParsedInstructionEnum {
-                instruction_type: "voteSwitch".to_string(),
-                info: json!({
-                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
-                    "slotHashesSysvar": account_keys[instruction.accounts[1] as usize].to_string(),
-                    "clockSysvar": account_keys[instruction.accounts[2] as usize].to_string(),
-                    "voteAuthority": account_keys[instruction.accounts[3] as usize].to_string(),
-                    "vote": vote,
-                    "hash": hash.to_string(),
                 }),
             })
         }
@@ -330,6 +186,14 @@ pub fn parse_vote(
                 }),
             })
         }
+        VoteInstruction::RemovedVote
+        | VoteInstruction::RemovedVoteSwitch
+        | VoteInstruction::RemovedUpdateVoteState
+        | VoteInstruction::RemovedUpdateVoteStateSwitch
+        | VoteInstruction::RemovedCompactUpdateVoteState
+        | VoteInstruction::RemovedCompactUpdateVoteStateSwitch
+        | VoteInstruction::RemovedTowerSync
+        | VoteInstruction::RemovedTowerSyncSwitch => Err(ParseInstructionError::ProgramNotParsable),
     }
 }
 
@@ -342,15 +206,12 @@ fn check_num_vote_accounts(accounts: &[u8], num: usize) -> Result<(), ParseInstr
 mod test {
     use {
         super::*,
-        solana_hash::Hash,
         solana_message::Message,
         solana_pubkey::Pubkey,
         solana_sdk_ids::sysvar,
         solana_vote_interface::{
             instruction::{self as vote_instruction, CommissionKind},
-            state::{
-                TowerSync, Vote, VoteAuthorize, VoteInit, VoteInitV2, VoteStateUpdate, VoteStateV4,
-            },
+            state::{VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4},
         },
     };
 
@@ -545,52 +406,6 @@ mod test {
     }
 
     #[test]
-    fn test_parse_vote_ix() {
-        let hash = Hash::new_from_array([1; 32]);
-        let vote = Vote {
-            slots: vec![1, 2, 4],
-            hash,
-            timestamp: Some(1_234_567_890),
-        };
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let instruction = vote_instruction::vote(&vote_pubkey, &authorized_voter_pubkey, vote);
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "vote".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "slotHashesSysvar": sysvar::slot_hashes::ID.to_string(),
-                    "clockSysvar": sysvar::clock::ID.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "vote": {
-                        "slots": [1, 2, 4],
-                        "hash": hash.to_string(),
-                        "timestamp": 1_234_567_890,
-                    },
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..3], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
     fn test_parse_vote_withdraw_ix() {
         let lamports = 55;
         let vote_pubkey = Pubkey::new_unique();
@@ -708,55 +523,6 @@ mod test {
     }
 
     #[test]
-    fn test_parse_vote_switch_ix() {
-        let hash = Hash::new_from_array([1; 32]);
-        let vote = Vote {
-            slots: vec![1, 2, 4],
-            hash,
-            timestamp: Some(1_234_567_890),
-        };
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let proof_hash = Hash::new_from_array([2; 32]);
-        let instruction =
-            vote_instruction::vote_switch(&vote_pubkey, &authorized_voter_pubkey, vote, proof_hash);
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "voteSwitch".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "slotHashesSysvar": sysvar::slot_hashes::ID.to_string(),
-                    "clockSysvar": sysvar::clock::ID.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "vote": {
-                        "slots": [1, 2, 4],
-                        "hash": hash.to_string(),
-                        "timestamp": 1_234_567_890,
-                    },
-                    "hash": proof_hash.to_string(),
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..3], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
     fn test_parse_vote_authorized_checked_ix() {
         let vote_pubkey = Pubkey::new_unique();
         let authorized_pubkey = Pubkey::new_unique();
@@ -790,283 +556,6 @@ mod test {
             parse_vote(
                 &message.instructions[0],
                 &AccountKeys::new(&message.account_keys[0..3], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_vote_state_update_ix() {
-        let vote_state_update = VoteStateUpdate::from(vec![(0, 3), (1, 2), (2, 1)]);
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let instruction = vote_instruction::update_vote_state(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            vote_state_update.clone(),
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "updatevotestate".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "voteStateUpdate": {
-                        "lockouts": vote_state_update.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                    },
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_vote_state_update_switch_ix() {
-        let vote_state_update = VoteStateUpdate::from(vec![(0, 3), (1, 2), (2, 1)]);
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let proof_hash = Hash::new_from_array([2; 32]);
-        let instruction = vote_instruction::update_vote_state_switch(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            vote_state_update.clone(),
-            proof_hash,
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "updatevotestateswitch".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "voteStateUpdate": {
-                        "lockouts": vote_state_update.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                    },
-                    "hash": proof_hash.to_string(),
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_compact_vote_state_update_ix() {
-        let vote_state_update = VoteStateUpdate::from(vec![(0, 3), (1, 2), (2, 1)]);
-        let compact_vote_state_update = vote_state_update.clone();
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let instruction = vote_instruction::compact_update_vote_state(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            compact_vote_state_update,
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "compactupdatevotestate".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "voteStateUpdate": {
-                        "lockouts": vote_state_update.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                    },
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_compact_vote_state_update_switch_ix() {
-        let vote_state_update = VoteStateUpdate::from(vec![(0, 3), (1, 2), (2, 1)]);
-        let compact_vote_state_update = vote_state_update.clone();
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let proof_hash = Hash::new_from_array([2; 32]);
-        let instruction = vote_instruction::compact_update_vote_state_switch(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            compact_vote_state_update,
-            proof_hash,
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "compactupdatevotestateswitch".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "voteStateUpdate": {
-                        "lockouts": vote_state_update.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                    },
-                    "hash": proof_hash.to_string(),
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_tower_sync_ix() {
-        let tower_sync = TowerSync::from(vec![(0, 3), (1, 2), (2, 1)]);
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let instruction = vote_instruction::tower_sync(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            tower_sync.clone(),
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "towersync".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "towerSync": {
-                        "lockouts": tower_sync.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                        "blockId": Hash::default().to_string(),
-                    },
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
-            )
-            .is_err()
-        );
-        let keys = message.account_keys.clone();
-        message.instructions[0].accounts.pop();
-        assert!(parse_vote(&message.instructions[0], &AccountKeys::new(&keys, None)).is_err());
-    }
-
-    #[test]
-    fn test_parse_tower_sync_switch_ix() {
-        let tower_sync = TowerSync::from(vec![(0, 3), (1, 2), (2, 1)]);
-
-        let vote_pubkey = Pubkey::new_unique();
-        let authorized_voter_pubkey = Pubkey::new_unique();
-        let proof_hash = Hash::new_from_array([2; 32]);
-        let instruction = vote_instruction::tower_sync_switch(
-            &vote_pubkey,
-            &authorized_voter_pubkey,
-            tower_sync.clone(),
-            proof_hash,
-        );
-        let mut message = Message::new(&[instruction], None);
-        assert_eq!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys, None)
-            )
-            .unwrap(),
-            ParsedInstructionEnum {
-                instruction_type: "towersyncswitch".to_string(),
-                info: json!({
-                    "voteAccount": vote_pubkey.to_string(),
-                    "voteAuthority": authorized_voter_pubkey.to_string(),
-                    "towerSync": {
-                        "lockouts": tower_sync.lockouts,
-                        "root": None::<u64>,
-                        "hash": Hash::default().to_string(),
-                        "timestamp": None::<u64>,
-                        "blockId": Hash::default().to_string(),
-                    },
-                    "hash": proof_hash.to_string(),
-                }),
-            }
-        );
-        assert!(
-            parse_vote(
-                &message.instructions[0],
-                &AccountKeys::new(&message.account_keys[0..1], None)
             )
             .is_err()
         );
