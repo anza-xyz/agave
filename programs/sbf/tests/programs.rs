@@ -2538,15 +2538,8 @@ fn test_program_sbf_realloc() {
 
     let mint_pubkey = mint_keypair.pubkey();
     let signer = &[&mint_keypair];
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let program_id = create_program(
             &bank,
@@ -3821,21 +3814,14 @@ fn test_program_sbf_inner_instruction_alignment_checks() {
 fn test_cpi_account_ownership_writability() {
     agave_logger::setup();
 
-    for virtual_address_space_adjustments in [false, true] {
+    {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_default_rent(100_123_456_789);
 
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-
-        bank.feature_set = Arc::new(feature_set);
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -3893,29 +3879,19 @@ fn test_cpi_account_ownership_writability() {
                 );
 
                 let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-
-                if (byte_index as usize) < account_size || virtual_address_space_adjustments {
-                    assert_eq!(
-                        result.unwrap_err().unwrap(),
-                        TransactionError::InstructionError(
-                            0,
-                            InstructionError::ExternalAccountDataModified,
-                        )
-                    );
-                } else {
-                    // without virtual_address_space_adjustments, changes to the realloc padding
-                    // outside the account length are ignored
-                    assert!(result.is_ok(), "{result:?}");
-                }
+                assert_eq!(
+                    result.unwrap_err().unwrap(),
+                    TransactionError::InstructionError(
+                        0,
+                        InstructionError::ExternalAccountDataModified,
+                    )
+                );
             }
         }
         // Test that the CPI code that updates `ref_to_len_in_vm` fails if we
-        // make it write to an invalid location. This is the first variant which
-        // correctly triggers ExternalAccountDataModified when virtual_address_space_adjustments is
-        // disabled. When virtual_address_space_adjustments is enabled this tests fails early
+        // make it write to an invalid location. This tests fails early
         // because we move the account data pointer.
-        // TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE is able to make more
-        // progress when virtual_address_space_adjustments is on.
+        // TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE is able to make more progress.
         let account = rent_exempt_account(0, &invoke_program_id);
         bank.store_account(&account_keypair.pubkey(), &account);
         let instruction_data = vec![
@@ -3944,8 +3920,7 @@ fn test_cpi_account_ownership_writability() {
         account_metas.push(AccountMeta::new(account2_keypair.pubkey(), false));
 
         for target_account in [1, account_metas.len() as u8 - 1] {
-            // Similar to the test above where we try to make CPI write into account
-            // data. This variant is for when virtual_address_space_adjustments is enabled.
+            // Similar to the test above where we try to make CPI write into account data.
             let account = rent_exempt_account(0, &invoke_program_id);
             bank.store_account(&account_keypair.pubkey(), &account);
             let account = rent_exempt_account(0, &invoke_program_id);
@@ -3993,27 +3968,16 @@ fn test_cpi_account_ownership_writability() {
 fn test_cpi_account_data_updates() {
     agave_logger::setup();
 
-    for (deprecated_callee, deprecated_caller, virtual_address_space_adjustments) in
-        [false, true].into_iter().flat_map(move |z| {
-            [false, true]
-                .into_iter()
-                .flat_map(move |y| [false, true].into_iter().map(move |x| (x, y, z)))
-        })
+    for (deprecated_callee, deprecated_caller) in [false, true]
+        .into_iter()
+        .flat_map(move |y| [false, true].into_iter().map(move |x| (x, y)))
     {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_default_rent(100_123_456_789);
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-
-        bank.feature_set = Arc::new(feature_set);
-
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4077,14 +4041,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4138,7 +4095,7 @@ fn test_cpi_account_data_updates() {
         bank.store_account(&account_keypair.pubkey(), &account);
         let mut instruction_data = vec![
             TEST_CPI_ACCOUNT_UPDATE_CALLEE_SHRINKS_SMALLER_THAN_ORIGINAL_LEN,
-            virtual_address_space_adjustments as u8,
+            1 as u8,
         ];
         instruction_data.extend_from_slice(4usize.to_le_bytes().as_ref());
         let instruction = Instruction::new_with_bytes(
@@ -4178,10 +4135,8 @@ fn test_cpi_account_data_updates() {
         let account =
             AccountSharedData::new_with_data(lamports, b"foo".to_vec(), &account_metas[3].pubkey);
         bank.store_account(&account_keypair.pubkey(), &account);
-        let mut instruction_data = vec![
-            TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS,
-            virtual_address_space_adjustments as u8,
-        ];
+        let mut instruction_data =
+            vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS, 1 as u8];
         // realloc to "foobazbad" then shrink to "foobazb"
         instruction_data.extend_from_slice(7usize.to_le_bytes().as_ref());
         instruction_data.extend_from_slice(b"bazbad");
@@ -4194,14 +4149,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4215,10 +4163,8 @@ fn test_cpi_account_data_updates() {
         let account =
             AccountSharedData::new_with_data(lamports, b"foo".to_vec(), &account_metas[3].pubkey);
         bank.store_account(&account_keypair.pubkey(), &account);
-        let mut instruction_data = vec![
-            TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS,
-            virtual_address_space_adjustments as u8,
-        ];
+        let mut instruction_data =
+            vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS, 1 as u8];
         // realloc to "foobazbad" then shrink to "f"
         instruction_data.extend_from_slice(1usize.to_le_bytes().as_ref());
         instruction_data.extend_from_slice(b"bazbad");
@@ -4231,14 +4177,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4333,15 +4272,8 @@ fn test_cpi_invalid_account_info_rc() {
     } = create_genesis_config_with_default_rent(100_123_456_789);
     let account_keypair = Keypair::new();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
 
         let mint_pubkey = mint_keypair.pubkey();
@@ -4380,22 +4312,14 @@ fn test_cpi_invalid_account_info_rc() {
 
                 let message = Message::new(&[instruction], Some(&mint_pubkey));
                 let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
-                let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-                if virtual_address_space_adjustments {
-                    assert_eq!(
-                        result.unwrap_err(),
-                        TransactionError::InstructionError(
-                            0,
-                            InstructionError::ExternalAccountDataModified,
-                        ),
-                    );
-                } else {
-                    assert!(result.is_err(), "{result:?}");
-                    assert!(
-                        logs.iter().any(|log| log.contains("Invalid pointer")),
-                        "{logs:?}"
-                    );
-                }
+                let (result, _, _, _) = process_transaction_and_record_inner(&bank, tx);
+                assert_eq!(
+                    result.unwrap_err(),
+                    TransactionError::InstructionError(
+                        0,
+                        InstructionError::ExternalAccountDataModified,
+                    ),
+                );
             }
         }
     }
@@ -4503,15 +4427,8 @@ fn test_deny_access_beyond_current_length() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4549,14 +4466,10 @@ fn test_deny_access_beyond_current_length() {
                 account_metas.clone(),
             );
             let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-            if virtual_address_space_adjustments {
-                assert_eq!(
-                    result.unwrap_err().unwrap(),
-                    TransactionError::InstructionError(0, expected_error)
-                );
-            } else {
-                result.unwrap();
-            }
+            assert_eq!(
+                result.unwrap_err().unwrap(),
+                TransactionError::InstructionError(0, expected_error)
+            );
         }
     }
 }
@@ -4572,15 +4485,8 @@ fn test_deny_executable_write() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4628,15 +4534,8 @@ fn test_update_callee_account() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4658,7 +4557,7 @@ fn test_update_callee_account() {
             AccountMeta::new_readonly(invoke_program_id, false),
         ];
 
-        // I. do CPI with account in read only (separate code path with virtual_address_space_adjustments)
+        // I. do CPI with account in read only
         let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
         // Stays rent-exempt at the largest size the account is resized to.
         let lamports = rent_exempt_lamports(20480);
@@ -4896,16 +4795,8 @@ fn test_clone_account_data() {
     let account_keypair = Keypair::new();
     let mint_pubkey = mint_keypair.pubkey();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-
+    {
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4951,17 +4842,10 @@ fn test_clone_account_data() {
             account_metas.clone(),
         );
         let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        if virtual_address_space_adjustments {
-            assert_eq!(
-                result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    InstructionError::ExternalAccountDataModified,
-                ),
-            );
-        } else {
-            assert!(result.is_ok());
-        }
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified,),
+        );
 
         // II. clone data, modify and then CPI
         let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
@@ -5014,17 +4898,10 @@ fn test_clone_account_data() {
             account_metas.clone(),
         );
         let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        if virtual_address_space_adjustments {
-            assert_eq!(
-                result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    InstructionError::ExternalAccountDataModified
-                ),
-            );
-        } else {
-            assert!(result.is_ok());
-        }
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified),
+        );
     }
 }
 
@@ -5241,23 +5118,15 @@ fn test_function_call_args() {
 fn test_mem_syscalls_overlap_account_begin_or_end() {
     agave_logger::setup();
 
-    for virtual_address_space_adjustments in [false, true] {
+    {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_default_rent(100_123_456_789);
 
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-
         let account_keypair = Keypair::new();
-
-        bank.feature_set = Arc::new(feature_set);
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let upgradeable_program_id = create_program(
             &bank,
@@ -5293,33 +5162,31 @@ fn test_mem_syscalls_overlap_account_begin_or_end() {
             bank.store_account(&account_keypair.pubkey(), &account);
 
             for instr in 0..=15 {
-                println!(
-                    "Testing deprecated:{deprecated} virtual_address_space_adjustments: \
-                     {virtual_address_space_adjustments} instruction:{instr}"
-                );
+                println!("Testing deprecated:{deprecated} instruction:{instr}");
                 let instruction =
                     Instruction::new_with_bytes(program_id, &[instr], account_metas.clone());
 
                 let message = Message::new(&[instruction], Some(&mint_pubkey));
                 let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
                 let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-                let last_line = logs.last().unwrap();
-
-                if virtual_address_space_adjustments {
-                    assert!(last_line.contains(" failed: Access violation"), "{logs:?}");
-                } else {
-                    assert!(result.is_ok(), "{logs:?}");
-                }
+                assert!(
+                    logs.last().unwrap().contains(" failed: Access violation"),
+                    "{logs:?}"
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    TransactionError::InstructionError(
+                        0,
+                        InstructionError::ProgramFailedToComplete,
+                    ),
+                );
             }
 
             let account = AccountSharedData::empty(42, &program_id);
             bank.store_account(&account_keypair.pubkey(), &account);
 
             for instr in 0..=15 {
-                println!(
-                    "Testing deprecated:{deprecated} virtual_address_space_adjustments: \
-                     {virtual_address_space_adjustments} instruction:{instr} zero-length account"
-                );
+                println!("Testing deprecated:{deprecated} instruction:{instr} zero-length account");
                 let instruction =
                     Instruction::new_with_bytes(program_id, &[instr, 0], account_metas.clone());
 
@@ -5328,7 +5195,7 @@ fn test_mem_syscalls_overlap_account_begin_or_end() {
                 let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
                 let last_line = logs.last().unwrap();
 
-                if virtual_address_space_adjustments && (!deprecated || instr < 8) {
+                if !deprecated || instr < 8 {
                     assert!(
                         last_line.contains(" failed: account data too small")
                             || last_line.contains(" failed: Failed to reallocate account data")
@@ -5336,7 +5203,7 @@ fn test_mem_syscalls_overlap_account_begin_or_end() {
                         "{logs:?}",
                     );
                 } else {
-                    // virtual_address_space_adjustments && deprecated && instr >= 8 succeeds with zero-length accounts
+                    // deprecated && instr >= 8 succeeds with zero-length accounts
                     // because there is no MemoryRegion for the account,
                     // so there can be no error when leaving that non-existent region.
                     assert!(result.is_ok(), "{logs:?}");
