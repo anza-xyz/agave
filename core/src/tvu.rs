@@ -31,7 +31,7 @@ use {
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::VoteHistory,
         vote_history_storage::VoteHistoryStorage,
-        voting_service::{VotingService as BLSVotingService, votor_rate_limit_pps},
+        voting_service::{VotingService, votor_rate_limit_pps},
         votor::{Votor, VotorConfig},
     },
     agave_votor_messages::consensus_message::Block,
@@ -102,7 +102,7 @@ pub struct Tvu {
     replay_stage: ReplayStage,
     blockstore_cleanup_service: BlockstoreCleanupService,
     cost_update_service: CostUpdateService,
-    bls_voting_service: BLSVotingService,
+    voting_service: VotingService,
     peer_list_service: PeerListService,
     drop_bank_service: DropBankService,
     bls_sigverifier: JoinHandle<()>,
@@ -198,7 +198,7 @@ impl Tvu {
         cluster_info: &Arc<ClusterInfo>,
         sockets: TvuSockets,
         blockstore: Arc<Blockstore>,
-        ledger_signal_receiver: Receiver<bool>,
+        replay_wakeup_receiver: Receiver<()>,
         update_parent_receiver: UpdateParentReceiver,
         rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
         poh_leader_state: SharedLeaderState,
@@ -295,7 +295,6 @@ impl Tvu {
             votor_peer_list_sender,
             sharable_banks.clone(),
             votor_peer_overrides,
-            migration_status.clone(),
         );
         let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn(
             &votor_rt_handle,
@@ -506,7 +505,7 @@ impl Tvu {
         };
 
         let replay_receivers = ReplayReceivers {
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             optimistic_parent_receiver,
             bank_forks_controller_receiver,
@@ -530,7 +529,8 @@ impl Tvu {
             replay_arena: tvu_config.replay_arena,
         };
 
-        let bls_voting_service = BLSVotingService::new(
+        let voting_service = VotingService::new(
+            exit.clone(),
             bls_receiver,
             cluster_info.clone(),
             votor_egress,
@@ -558,7 +558,7 @@ impl Tvu {
             replay_stage,
             blockstore_cleanup_service,
             cost_update_service,
-            bls_voting_service,
+            voting_service,
             peer_list_service,
             drop_bank_service,
             bls_sigverifier,
@@ -579,7 +579,7 @@ impl Tvu {
         self.blockstore_cleanup_service.join()?;
         self.replay_stage.join()?;
         self.cost_update_service.join()?;
-        self.bls_voting_service.join()?;
+        self.voting_service.join()?;
         self.drop_bank_service.join()?;
         if let Some(rt) = self.votor_transport_runtime.take() {
             rt.block_on(self.votor_transport_endpoint.join());
@@ -653,7 +653,7 @@ pub mod tests {
         let (blockstore_path, _) = create_new_tmp_ledger!(&genesis_config);
         let BlockstoreSignals {
             blockstore,
-            ledger_signal_receiver,
+            shred_progress_receiver: replay_wakeup_receiver,
             update_parent_receiver,
             ..
         } = Blockstore::open_with_signal(&blockstore_path, BlockstoreOptions::default())
@@ -716,7 +716,7 @@ pub mod tests {
                 block_id_repair: target1.sockets.block_id_repair,
             },
             blockstore,
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             Some(Arc::new(RpcSubscriptions::new_for_tests(
                 exit.clone(),

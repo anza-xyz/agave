@@ -49,6 +49,14 @@ Release channels have their own copy of this changelog:
   * `--tpu-vote-transaction-receive-threads`
 * `solana-test-validator` no longer accepts the deprecated `--alpenglow` flag.
 
+#### Deprecations
+
+* Now that the RPC methods using secondary account indexes have been removed,
+  the corresponding CLI args are deprecated:
+  * `--account-indexes`
+  * `--account-index-include-key`
+  * `--account-index-exclude-key`
+
 #### Changes
 
 * Changed the default account storage file format to SplitFile.
@@ -56,6 +64,10 @@ Release channels have their own copy of this changelog:
 ### CLI
 
 #### Breaking
+
+* The following `solana` subcommands have been removed:
+  * `solana largest-accounts`
+  * `solana supply`
 
 #### Changes
 

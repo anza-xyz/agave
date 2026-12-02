@@ -393,6 +393,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     }
 
     /// Returns the list of pubkeys from the secondary index for the given key.
+    #[cfg(test)]
     pub(crate) fn get_index_key_pubkeys(&self, index_key: &IndexKey) -> Vec<Pubkey> {
         match index_key {
             IndexKey::ProgramId(key) => self.program_id_index.get(key),

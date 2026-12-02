@@ -3344,7 +3344,7 @@ impl Bank {
         let mut squash_accounts_time = Measure::start("squash_accounts_time");
         for (bank_id, _) in roots.iter().rev() {
             // root forks cannot be purged
-            let add_root_timing = self.rc.accounts.add_root(*bank_id);
+            let add_root_timing = self.rc.accounts.accounts_db.add_root(*bank_id);
             total_cache_us += add_root_timing.cache_us;
         }
         squash_accounts_time.stop();
@@ -3875,16 +3875,12 @@ impl Bank {
         let sanitized_txs = txs
             .into_iter()
             .map(|tx| {
-                let mut tx = RuntimeTransaction::try_create(
+                RuntimeTransaction::try_create(
                     tx,
                     MessageHash::Compute,
                     self,
                     self.get_reserved_account_keys(),
-                )?;
-                if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-                    tx.load_implicit_read_locks();
-                }
-                Ok(tx)
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(TransactionBatch::new(
@@ -5644,7 +5640,7 @@ impl Bank {
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
-        let mut sanitized_tx = {
+        {
             let size = tx.data().len();
             if size > max_transaction_size {
                 return Err(TransactionError::SanitizeFailure);
@@ -5672,12 +5668,7 @@ impl Bank {
                 loaded_addresses,
                 self.get_reserved_account_keys(),
             )
-        }?;
-
-        if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-            sanitized_tx.load_implicit_read_locks();
         }
-        Ok(sanitized_tx)
     }
 
     /// Load addresses from ALTs (if necessary) and return the

@@ -80,7 +80,6 @@ pub struct FeatureSnapshot {
     pub replace_ata_with_p_ata: bool,
     pub increase_tx_v1_account_lock_limit: bool,
     pub invoke_signed_v2: bool,
-    pub loaderv3_programdata_size_floor: bool,
     pub raise_block_limit_200ms_60m: bool,
     pub raise_block_limit_200ms_70m: bool,
     pub raise_block_limit_200ms_80m: bool,
@@ -189,7 +188,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
             increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
             invoke_signed_v2: is_active(&invoke_signed_v2::ID),
-            loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
             raise_block_limit_200ms_60m: is_active(&raise_block_limit_200ms_60m::ID),
             raise_block_limit_200ms_70m: is_active(&raise_block_limit_200ms_70m::ID),
             raise_block_limit_200ms_80m: is_active(&raise_block_limit_200ms_80m::ID),
@@ -354,7 +352,6 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
-            loaderv3_programdata_size_floor: snapshot.loaderv3_programdata_size_floor,
         }
     }
 
@@ -425,7 +422,6 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program,
             invoke_signed_v2,
-            loaderv3_programdata_size_floor,
         }
     }
 }
