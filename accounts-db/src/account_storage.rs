@@ -557,17 +557,13 @@ pub struct LoadedAccountAccessor {
 impl LoadedAccountAccessor {
     pub(crate) fn get_account_shared_data_if(
         &mut self,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
         // The storage was taken from the storage map under the index entry's lock, and holding it
         // keeps it readable even after it is removed from the map.
         self.storage_entry
             .accounts
-            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
-                load_filter
-                    .as_ref()
-                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
-            })
+            .get_account_shared_data_if(self.offset, load_filter)
             .expect("a held storage is readable")
     }
 
