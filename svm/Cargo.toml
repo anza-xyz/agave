@@ -142,6 +142,7 @@ solana-program-binaries = { path = "../program-binaries", features = ["agave-uns
 solana-program-runtime = { path = "../program-runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-rent = { workspace = true }
+solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api"] }
 solana-sbpf = { workspace = true, features = ["jit"] }
 solana-signature = { workspace = true, features = ["rand"] }
 solana-signer = { workspace = true }
