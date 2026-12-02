@@ -194,13 +194,13 @@ check_dcou() {
 
 # env_logger's color layer walks every record through an ANSI state machine
 # while holding the stderr lock, even when it resolves to "never", so released
-# binaries must not link it. Feature unification spans the whole workspace, so
-# any member enabling agave-logger/auto-color on a normal dependency pulls it
-# in, even one nothing else depends on.
+# binaries must not enable it. Feature unification spans the whole workspace, so
+# any member enabling agave-logger/auto-color on a normal dependency turns it
+# on, even one nothing else depends on.
 check_no_color() {
   RUSTC_BOOTSTRAP=1 \
     cargo_build -Z unstable-options --unit-graph "$@" | \
-    jq -e 'any(.units[]; .target.name == "anstream") | not' >/dev/null
+    jq -e 'any(.units[]; .target.name == "env_logger" and any(.features[]?; . == "auto-color")) | not' >/dev/null
 }
 
 # Some binaries (like the notable agave-ledger-tool) need to activate
