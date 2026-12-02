@@ -67,7 +67,6 @@ members = [
     "programs/bpf_loader",
     "programs/compute-budget",
     "programs/compute-budget-bench",
-    "programs/ed25519-tests",
     "programs/system",
     "programs/vote",
     "programs/zk-elgamal-proof",
