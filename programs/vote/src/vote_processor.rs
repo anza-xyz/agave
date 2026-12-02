@@ -1,7 +1,7 @@
 //! Vote program processor
 
 use {
-    crate::vote_state::{self, handler::VoteStateTargetVersion},
+    crate::vote_state,
     log::*,
     solana_instruction_error::InstructionError,
     solana_packet::PACKET_DATA_WINCODE_CONFIG,
@@ -22,7 +22,6 @@ fn process_authorize_with_seed_instruction<F>(
     invoke_context: &InvokeContext,
     instruction_context: &InstructionContext,
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     new_authority: &Pubkey,
     authorization_type: VoteAuthorize,
     current_authority_derived_key_owner: &Pubkey,
@@ -49,7 +48,6 @@ where
     };
     vote_state::authorize(
         vote_account,
-        target_version,
         new_authority,
         authorization_type,
         &expected_authority_keys,
@@ -84,9 +82,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         return Err(InstructionError::InvalidAccountOwner);
     }
 
-    // Determine the target vote state version to use for all operations.
-    let target_version = VoteStateTargetVersion::V4;
-
     let signers = instruction_context.get_signers()?;
     let is_init_account_v2_enabled = is_init_account_v2_enabled(invoke_context);
     let consume_pop_compute_units = || {
@@ -106,14 +101,13 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             }
             let clock =
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 2)?;
-            vote_state::initialize_account(&mut me, target_version, &vote_init, &signers, &clock)
+            vote_state::initialize_account(&mut me, &vote_init, &signers, &clock)
         }
         VoteInstruction::Authorize(voter_pubkey, vote_authorize) => {
             let clock =
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 1)?;
             vote_state::authorize(
                 &mut me,
-                target_version,
                 &voter_pubkey,
                 vote_authorize,
                 &signers,
@@ -127,7 +121,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 invoke_context,
                 &instruction_context,
                 &mut me,
-                target_version,
                 &args.new_authority,
                 args.authorization_type,
                 &args.current_authority_derived_key_owner,
@@ -145,7 +138,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 invoke_context,
                 &instruction_context,
                 &mut me,
-                target_version,
                 new_authority,
                 args.authorization_type,
                 &args.current_authority_derived_key_owner,
@@ -156,10 +148,10 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         VoteInstruction::UpdateValidatorIdentity => {
             instruction_context.check_number_of_instruction_accounts(2)?;
             let node_pubkey = instruction_context.get_key_of_instruction_account(1)?;
-            vote_state::update_validator_identity(&mut me, target_version, node_pubkey, &signers)
+            vote_state::update_validator_identity(&mut me, node_pubkey, &signers)
         }
         VoteInstruction::UpdateCommission(commission) => {
-            vote_state::update_commission(&mut me, target_version, commission, &signers)
+            vote_state::update_commission(&mut me, commission, &signers)
         }
         VoteInstruction::RemovedVote
         | VoteInstruction::RemovedVoteSwitch
@@ -184,7 +176,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             vote_state::withdraw(
                 &instruction_context,
                 0,
-                target_version,
                 lamports,
                 1,
                 &signers,
@@ -202,7 +193,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 1)?;
             vote_state::authorize(
                 &mut me,
-                target_version,
                 voter_pubkey,
                 vote_authorize,
                 &signers,
@@ -225,7 +215,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             vote_state::initialize_account_v2(
                 &instruction_context,
                 /* vote_account_index */ 0,
-                target_version,
                 &vote_init_v2,
                 /* inflation_rewards_collector_index */ 2,
                 /* block_revenue_collector_index */ 3,
@@ -240,7 +229,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             kind,
         } => vote_state::update_commission_bps(
             &mut me,
-            target_version,
             commission_bps,
             kind,
             &signers,
@@ -258,7 +246,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             vote_state::update_commission_collector(
                 &instruction_context,
                 /* vote_account_index */ 0,
-                target_version,
                 /* new_collector_index */ 1,
                 kind,
                 &signers,
