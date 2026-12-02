@@ -124,8 +124,8 @@ const SHRINK_INSERT_ANCIENT_THRESHOLD: usize = 10;
 /// dropped from it: reading one back from storage copies megabytes
 const MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH: usize = 1024 * 1024;
 
-/// Length of an account's lattice hash input besides its data.
-const ACCOUNT_HASH_INPUT_OVERHEAD_LEN: usize = 73;
+/// Length of the account metadata fields in the lattice hash input, i.e. all but the data.
+const ACCOUNT_HASH_INPUT_METADATA_LEN: usize = 73;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanAccountStorageData {
@@ -2863,8 +2863,8 @@ impl AccountsDb {
     }
 
     /// Returns the length of `account`'s lattice hash input.
-    pub fn lt_hash_input_len(account: &impl ReadableAccount) -> usize {
-        ACCOUNT_HASH_INPUT_OVERHEAD_LEN + account.data().len()
+    pub fn lt_hash_input_len(account: &AccountSharedData) -> usize {
+        ACCOUNT_HASH_INPUT_METADATA_LEN + account.data().len()
     }
 
     /// The single source of truth for the per-account hash input layout.
