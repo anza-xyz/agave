@@ -927,6 +927,7 @@ pub fn cpi_common<S: SyscallInvokeSigned>(
 }
 
 /// Account data and metadata that has been translated from caller space.
+#[derive(Debug)]
 pub struct TranslatedAccount<'a> {
     pub index_in_caller: IndexOfAccount,
     pub caller_account: CallerAccount<'a>,
@@ -1067,6 +1068,11 @@ where
                     &account_infos[caller_account_index],
                     serialized_metadata,
                 )?;
+            if *caller_account.ref_to_len_in_vm as usize
+                > caller_account.address_space_reserved_for_account(abi)
+            {
+                return Err(InstructionError::InvalidRealloc.into());
+            }
 
             let amount = (*caller_account.ref_to_len_in_vm)
                 .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
@@ -1860,10 +1866,19 @@ mod tests {
             )
             .unwrap();
 
-        let accounts = translate_accounts_rust(vm_addr, 1, &invoke_context).unwrap();
+        let mut accounts = translate_accounts_rust(vm_addr, 1, &invoke_context).unwrap();
         assert_eq!(accounts.len(), 1);
-        let caller_account = &accounts[0].caller_account;
+        let caller_account = &mut accounts[0].caller_account;
         assert_eq!(caller_account.original_data_len, original_data_len);
+
+        *caller_account.ref_to_len_in_vm = caller_account
+            .original_data_len
+            .saturating_add(MAX_PERMITTED_DATA_INCREASE)
+            .saturating_add(1) as u64;
+        assert_matches!(
+            translate_accounts_rust(vm_addr, 1, &invoke_context),
+            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc,
+        );
     }
 
     #[test]
@@ -1912,13 +1927,22 @@ mod tests {
             )
             .unwrap();
 
-        let accounts = translate_accounts_v2(account_metas_addr, 1, &invoke_context).unwrap();
+        let mut accounts = translate_accounts_v2(account_metas_addr, 1, &invoke_context).unwrap();
         assert_eq!(accounts.len(), 1);
-        let caller_account = &accounts[0].caller_account;
+        let caller_account = &mut accounts[0].caller_account;
         assert_eq!(*caller_account.lamports, account.lamports());
         assert_eq!(caller_account.owner, account.owner());
         assert_eq!(caller_account.original_data_len, original_data_len);
         assert_eq!(*caller_account.ref_to_len_in_vm as usize, original_data_len);
+
+        *caller_account.ref_to_len_in_vm = caller_account
+            .original_data_len
+            .saturating_add(MAX_PERMITTED_DATA_INCREASE)
+            .saturating_add(1) as u64;
+        assert_matches!(
+            translate_accounts_v2(account_metas_addr, 1, &invoke_context),
+            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc,
+        );
     }
 
     #[test]
