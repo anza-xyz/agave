@@ -5,13 +5,45 @@ use {
     protosol::protos::{InstrContext as ProtoInstrContext, InstrEffects as ProtoInstrEffects},
     solana_svm::conformance::{
         callback::ConformanceCallback,
+        feature_set::feature_set_from_proto,
         instr::{
             context::InstrContext, effects::apply_firedancer_transformations,
             harness::execute_instr_with_callback,
         },
     },
+    solana_vote_interface::{instruction::VoteInstruction, program as vote_program},
     std::ffi::c_int,
 };
+
+/// Returns true when a pre-Alpenglow fixture invokes one of the Tower-era vote
+/// instructions that no longer executes after Alpenglow activation.
+pub fn is_legacy_vote_fixture(input: &ProtoInstrContext) -> bool {
+    if input
+        .features
+        .as_ref()
+        .map(feature_set_from_proto)
+        .is_some_and(|features| features.is_active(&agave_feature_set::alpenglow::id()))
+    {
+        return false;
+    }
+    if input.program_id.as_slice() != vote_program::id().as_ref() {
+        return false;
+    }
+
+    bincode::deserialize::<VoteInstruction>(&input.data).is_ok_and(|instruction| {
+        matches!(
+            instruction,
+            VoteInstruction::RemovedVote
+                | VoteInstruction::RemovedVoteSwitch
+                | VoteInstruction::RemovedUpdateVoteState
+                | VoteInstruction::RemovedUpdateVoteStateSwitch
+                | VoteInstruction::RemovedCompactUpdateVoteState
+                | VoteInstruction::RemovedCompactUpdateVoteStateSwitch
+                | VoteInstruction::RemovedTowerSync
+                | VoteInstruction::RemovedTowerSyncSwitch
+        )
+    })
+}
 
 pub fn execute_instr_proto(input: ProtoInstrContext) -> ProtoInstrEffects {
     let instr_context = InstrContext::from(input);
@@ -54,6 +86,7 @@ mod tests {
         super::*, protosol::protos::acct_state::DataRepr, solana_account::Account,
         solana_pubkey::Pubkey, solana_svm::conformance::programs::keyed_account_for_system_program,
         solana_system_program::system_processor::DEFAULT_COMPUTE_UNITS as SYSTEM_TRANSFER_CUS,
+        solana_vote_interface::instruction::VoteInstruction,
     };
 
     const FROM_BASE_LAMPORTS: u64 = 5_000;
@@ -90,6 +123,44 @@ mod tests {
             data_repr: Some(DataRepr::Data(wincode::serialize(sysvar).unwrap())),
             executable: false,
         }
+    }
+
+    #[test]
+    fn test_is_legacy_vote_fixture() {
+        // The removed variant preserves the old wire index. Legacy fixtures
+        // also carry a payload that the new interface no longer decodes.
+        let mut legacy_vote_data = bincode::serialize(&VoteInstruction::RemovedTowerSync).unwrap();
+        legacy_vote_data.extend_from_slice(&[0; 64]);
+        let legacy_vote = ProtoInstrContext {
+            program_id: vote_program::id().to_bytes().to_vec(),
+            data: legacy_vote_data.clone(),
+            ..ProtoInstrContext::default()
+        };
+        assert!(is_legacy_vote_fixture(&legacy_vote));
+
+        let alpenglow_vote = ProtoInstrContext {
+            features: Some(protosol::protos::FeatureSet {
+                features: vec![u64::from_le_bytes(
+                    agave_feature_set::alpenglow::id().to_bytes()[..8]
+                        .try_into()
+                        .unwrap(),
+                )],
+            }),
+            ..legacy_vote.clone()
+        };
+        assert!(!is_legacy_vote_fixture(&alpenglow_vote));
+
+        let vote_account_management = ProtoInstrContext {
+            data: bincode::serialize(&VoteInstruction::Withdraw(1)).unwrap(),
+            ..legacy_vote.clone()
+        };
+        assert!(!is_legacy_vote_fixture(&vote_account_management));
+
+        let other_program = ProtoInstrContext {
+            program_id: solana_sdk_ids::system_program::id().to_bytes().to_vec(),
+            ..legacy_vote
+        };
+        assert!(!is_legacy_vote_fixture(&other_program));
     }
 
     #[test]

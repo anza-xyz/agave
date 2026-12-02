@@ -6966,6 +6966,8 @@ version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ea8442b67a58dd54d5497bfc6cd3106b00f9fe6f6877d33c271c3ec4672eedc"
 dependencies = [
+ "bincode",
+ "serde",
  "solana-define-syscall 5.4.0",
  "solana-pubkey 4.4.0",
  "wincode",
@@ -8474,6 +8476,7 @@ name = "solana-svm-conformance"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-feature-set",
+ "bincode",
  "clap 4.6.1",
  "prost",
  "protosol",
@@ -8488,6 +8491,7 @@ dependencies = [
  "solana-syscalls",
  "solana-system-interface",
  "solana-system-program",
+ "solana-vote-interface",
  "wincode",
 ]
 
@@ -8972,6 +8976,7 @@ version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d10d8cf3f1cd47e696035c28a8878375867a75326aa3ed9c6efe98ceb7ee8c6"
 dependencies = [
+ "bincode",
  "cfg_eval",
  "num-derive 0.4.2",
  "num-traits",
