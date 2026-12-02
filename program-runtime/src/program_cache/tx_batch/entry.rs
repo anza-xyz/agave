@@ -206,3 +206,77 @@ impl TxBatchCacheEntry {
             && Arc::ptr_eq(&self.stats, &entry.stats)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::program_cache::{
+            entry::new_loaded_entry, env::get_mock_program_runtime_environment,
+        },
+        test_case::test_case,
+    };
+
+    fn new_loaded() -> TxBatchCacheEntryType {
+        TxBatchCacheEntryType::from(&new_loaded_entry(get_mock_program_runtime_environment()))
+    }
+
+    fn new_builtin() -> TxBatchCacheEntryType {
+        TxBatchCacheEntryType::Builtin(Arc::new(BuiltinProgram::new_mock()))
+    }
+
+    fn new_test_entry(program: TxBatchCacheEntryType, deployment_slot: Slot) -> TxBatchCacheEntry {
+        TxBatchCacheEntry {
+            program,
+            account_owner: ProgramCacheEntryOwner::LoaderV3,
+            deployment_slot,
+            stats: Arc::default(),
+        }
+    }
+
+    #[test_case(TxBatchCacheEntryType::FailedVerification, 10; "failed_verification")]
+    #[test_case(TxBatchCacheEntryType::Closed, 10; "closed")]
+    #[test_case(TxBatchCacheEntryType::DelayVisibility, 10; "delay_visibility")]
+    #[test_case(new_builtin(), 10; "builtin")]
+    #[test_case(TxBatchCacheEntryType::Unloaded, 11; "unloaded")]
+    #[test_case(new_loaded(), 11; "loaded")]
+    fn test_effective_slot(program: TxBatchCacheEntryType, expected_effective_slot: Slot) {
+        let entry = new_test_entry(program.clone(), 10);
+        assert_eq!(entry.effective_slot(), expected_effective_slot);
+
+        // Saturates (doesn't wrap) at the maximum slot.
+        let entry = new_test_entry(program, Slot::MAX);
+        assert_eq!(entry.effective_slot(), Slot::MAX);
+    }
+
+    #[test_case(TxBatchCacheEntryType::FailedVerification, false; "failed_verification")]
+    #[test_case(TxBatchCacheEntryType::Closed, false; "closed")]
+    #[test_case(TxBatchCacheEntryType::DelayVisibility, false; "delay_visibility")]
+    #[test_case(new_builtin(), false; "builtin")]
+    #[test_case(TxBatchCacheEntryType::Unloaded, true; "unloaded")]
+    #[test_case(new_loaded(), true; "loaded")]
+    fn test_is_implicit_delay_visibility_tombstone(
+        program: TxBatchCacheEntryType,
+        supports_delay_visibility: bool,
+    ) {
+        let entry = new_test_entry(program.clone(), 10);
+
+        // Before the deployment slot.
+        assert!(!entry.is_implicit_delay_visibility_tombstone(9));
+
+        // In the deployment slot, only entries with delayed visibility.
+        assert_eq!(
+            entry.is_implicit_delay_visibility_tombstone(10),
+            supports_delay_visibility,
+        );
+
+        // At and after the effective slot.
+        assert!(!entry.is_implicit_delay_visibility_tombstone(11));
+        assert!(!entry.is_implicit_delay_visibility_tombstone(Slot::MAX));
+
+        // Deployed in the maximum slot, the effective slot saturates, so the
+        // entry is never a tombstone.
+        let entry = new_test_entry(program, Slot::MAX);
+        assert!(!entry.is_implicit_delay_visibility_tombstone(Slot::MAX));
+    }
+}
