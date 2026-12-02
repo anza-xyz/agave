@@ -37,6 +37,7 @@ Release channels have their own copy of this changelog:
   * `CompactUpdateVoteStateSwitch`
   * `TowerSync`
   * `TowerSyncSwitch`
+* Removed the obsolete `voteSubscribe` RPC PubSub method and its client APIs.
 
 #### Changes
 
@@ -77,6 +78,7 @@ Release channels have their own copy of this changelog:
 * The following `solana` subcommands have been removed:
   * `solana largest-accounts`
   * `solana supply`
+* `solana logs` no longer accepts the obsolete `--include-votes` option.
 
 #### Changes
 
