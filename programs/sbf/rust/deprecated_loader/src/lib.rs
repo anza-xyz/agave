@@ -143,7 +143,7 @@ fn process_instruction(
             let account = &accounts[ARGUMENT_INDEX];
             let realloc_program_id = accounts[REALLOC_PROGRAM_INDEX].key;
             let invoke_program_id = accounts[INVOKE_PROGRAM_INDEX].key;
-            let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
+            let new_len = usize::from_le_bytes(instruction_data[1..9].try_into().unwrap());
             let mut instruction_data = vec![REALLOC, 0];
             instruction_data.extend_from_slice(&new_len.to_le_bytes());
             invoke(
@@ -169,7 +169,7 @@ fn process_instruction(
             let invoke_program_id = accounts[INVOKE_PROGRAM_INDEX].key;
 
             let prev_data = {
-                let data = &instruction_data[10..];
+                let data = &instruction_data[9..];
                 let prev_len = account.data_len();
                 account.resize(prev_len + data.len())?;
                 account.data.borrow_mut()[prev_len..].copy_from_slice(data);
@@ -187,8 +187,8 @@ fn process_instruction(
             };
 
             let mut expected = account.data.borrow().to_vec();
-            let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
-            expected.extend_from_slice(&instruction_data[10..]);
+            let new_len = usize::from_le_bytes(instruction_data[1..9].try_into().unwrap());
+            expected.extend_from_slice(&instruction_data[9..]);
             let mut instruction_data =
                 vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS_NESTED];
             instruction_data.extend_from_slice(&new_len.to_le_bytes());
