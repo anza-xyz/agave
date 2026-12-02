@@ -705,6 +705,10 @@ impl EventHandler {
                 local_context.my_pubkey
             );
         }
+        let bank_root = vctx.sharable_banks.root().slot();
+        if bank_root > vctx.vote_history.root() {
+            vctx.vote_history.set_root(bank_root);
+        }
 
         let effective_root = vctx
             .vote_history
@@ -906,14 +910,17 @@ impl EventHandler {
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
-        // In case we set root in the middle of a leader window,
-        // it's not necessary to vote skip prior to it and we won't
-        // be able to check vote history if we've already voted on it
+        // In case we set root in the middle of a leader window, it is not
+        // necessary to vote skip at or before it. In particular, a validator
+        // starting from genesis must not emit a skip vote for rooted slot 0.
         let root_slot = voting_context
             .vote_history
             .root()
             .max(voting_context.sharable_banks.root().slot());
-        let start = first_of_consecutive_leader_slots(slot).max(root_slot);
+        let Some(first_unrooted_slot) = root_slot.checked_add(1) else {
+            return Ok(());
+        };
+        let start = first_of_consecutive_leader_slots(slot).max(first_unrooted_slot);
         for s in start..=last_of_consecutive_leader_slots(slot) {
             if voting_context.vote_history.voted(s) {
                 continue;
@@ -1160,7 +1167,6 @@ mod tests {
                 &self.bank_forks,
                 None,
                 &self.my_pubkey,
-                |_| {},
             );
         }
 
@@ -1974,7 +1980,7 @@ mod tests {
 
         test_context.send_timeout_event(1);
 
-        assert!(test_context.voting_context.vote_history.voted(0));
+        assert!(!test_context.voting_context.vote_history.voted(0));
         assert!(!test_context.voting_context.vote_history.skipped(0));
         test_context.check_for_vote(&Vote::new_skip_vote(1));
         test_context.check_for_vote(&Vote::new_skip_vote(2));
@@ -2663,7 +2669,7 @@ mod tests {
 
         assert_eq!(
             test_context.voting_context.vote_history.root(),
-            restored_root
+            effective_root
         );
         assert_eq!(
             test_context
@@ -2743,7 +2749,7 @@ mod tests {
         // The standstill_slot should now be set to the highest finalized
         assert!(test_context.local_context.standstill_slot.is_some());
         let standstill_slot = test_context.local_context.standstill_slot.unwrap();
-        // The highest finalized should be 0 since we haven't finalized a slot after genesis
+        // The highest finalized should be 0 since we haven't finalized a later slot.
         assert_eq!(standstill_slot, 0);
 
         // Send another standstill event - should not change the existing standstill_slot

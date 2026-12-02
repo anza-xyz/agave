@@ -494,7 +494,6 @@ dependencies = [
  "solana-streamer",
  "solana-time-utils",
  "solana-tls-utils",
- "solana-transaction",
  "solana-validator-exit",
  "thiserror 2.0.21",
  "tokio",

@@ -231,7 +231,6 @@ impl ConsensusPool {
                         ));
                 }
             }
-            CertificateType::Genesis(_) => (),
         }
     }
 
@@ -476,14 +475,9 @@ impl ConsensusPool {
     }
 
     #[cfg(test)]
-    fn make_start_leader_decision(
-        &self,
-        my_leader_slot: Slot,
-        parent_slot: Slot,
-        first_alpenglow_slot: Slot,
-    ) -> bool {
+    fn make_start_leader_decision(&self, my_leader_slot: Slot, parent_slot: Slot) -> bool {
         // TODO: for GCE tests we WFSM on 1 so slot 1 is exempt
-        let needs_notar_cert = parent_slot >= first_alpenglow_slot && parent_slot > 1;
+        let needs_notar_cert = parent_slot > 1;
 
         if needs_notar_cert
             && !self.slot_has_notar_fallback_or_notar(parent_slot)
@@ -493,14 +487,10 @@ impl ConsensusPool {
             return false;
         }
 
-        let needs_skip_cert =
-            // handles cases where we are entering the alpenglow epoch, where the first
-            // slot in the epoch will pass my_leader_slot == parent_slot
-            my_leader_slot != first_alpenglow_slot &&
-            my_leader_slot != parent_slot.saturating_add(1);
+        let needs_skip_cert = my_leader_slot != parent_slot.saturating_add(1);
 
         if needs_skip_cert {
-            let begin_skip_slot = first_alpenglow_slot.max(parent_slot.saturating_add(1));
+            let begin_skip_slot = parent_slot.saturating_add(1);
             for slot in begin_skip_slot..my_leader_slot {
                 if !self.skip_certified(slot) {
                     error!(
@@ -674,7 +664,6 @@ mod tests {
                     self.pool.highest_finalized_slot().unwrap().slot(),
                     vote.slot
                 ),
-                Vote::Genesis(_genesis_vote) => (),
             }
         }
 
@@ -853,10 +842,9 @@ mod tests {
         // No notarization set, pool is default
         let parent_slot = 2;
         let my_leader_slot = 3;
-        let first_alpenglow_slot = 0;
-        let decision =
-            ctx.pool
-                .make_start_leader_decision(my_leader_slot, parent_slot, first_alpenglow_slot);
+        let decision = ctx
+            .pool
+            .make_start_leader_decision(my_leader_slot, parent_slot);
         assert!(
             !decision,
             "Leader should not be allowed to start without notarization"
@@ -864,89 +852,21 @@ mod tests {
     }
 
     #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_1() {
+    fn test_make_decision_accepts_child_of_root() {
         let ctx = TestContext::new();
 
         // If parent_slot == 0, you don't need a notarization certificate
         // Because leader_slot == parent_slot + 1, you don't need a skip certificate
         let parent_slot = 0;
         let my_leader_slot = 1;
-        let first_alpenglow_slot = 0;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
+        assert!(
+            ctx.pool
+                .make_start_leader_decision(my_leader_slot, parent_slot)
+        );
     }
 
     #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_2() {
-        let mut ctx = TestContext::new();
-
-        // If parent_slot < first_alpenglow_slot, and parent_slot > 0
-        // no notarization certificate is required, but a skip
-        // certificate will be
-        let parent_slot = 1;
-        let my_leader_slot = 3;
-        let first_alpenglow_slot = 2;
-
-        assert!(!ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot,
-        ));
-
-        ctx.add_certificate(Vote::new_skip_vote(first_alpenglow_slot));
-
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
-    }
-
-    #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_3() {
-        let ctx = TestContext::new();
-        // If parent_slot == first_alpenglow_slot, and
-        // first_alpenglow_slot > 0, you need a notarization certificate
-        let parent_slot = 2;
-        let my_leader_slot = 3;
-        let first_alpenglow_slot = 2;
-        assert!(!ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot,
-        ));
-    }
-
-    #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_4() {
-        let mut ctx = TestContext::new();
-
-        // If parent_slot < first_alpenglow_slot, and parent_slot == 0,
-        // no notarization certificate is required, but a skip certificate will
-        // be
-        let parent_slot = 0;
-        let my_leader_slot = 2;
-        let first_alpenglow_slot = 1;
-
-        assert!(!ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot,
-        ));
-
-        ctx.add_certificate(Vote::new_skip_vote(first_alpenglow_slot));
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
-    }
-
-    #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_5() {
+    fn test_make_decision_accepts_skips_after_root() {
         let mut ctx = TestContext::new();
 
         // Valid skip certificate for 1-9 exists
@@ -957,31 +877,10 @@ mod tests {
         // Parent slot is equal to 0, so no notarization certificate required
         let my_leader_slot = 10;
         let parent_slot = 0;
-        let first_alpenglow_slot = 0;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
-    }
-
-    #[test]
-    fn test_make_decision_first_alpenglow_slot_edge_case_6() {
-        let mut ctx = TestContext::new();
-
-        // Valid skip certificate for 1-9 exists
-        for slot in 1..=9 {
-            ctx.add_certificate(Vote::new_skip_vote(slot));
-        }
-        // Parent slot is less than first_alpenglow_slot, so no notarization certificate required
-        let my_leader_slot = 10;
-        let parent_slot = 4;
-        let first_alpenglow_slot = 5;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
+        assert!(
+            ctx.pool
+                .make_start_leader_decision(my_leader_slot, parent_slot)
+        );
     }
 
     #[test]
@@ -1003,10 +902,9 @@ mod tests {
         // No skip certificate for 6-10
         let my_leader_slot = 10;
         let parent_slot = 5;
-        let first_alpenglow_slot = 0;
-        let decision =
-            ctx.pool
-                .make_start_leader_decision(my_leader_slot, parent_slot, first_alpenglow_slot);
+        let decision = ctx
+            .pool
+            .make_start_leader_decision(my_leader_slot, parent_slot);
         assert!(
             !decision,
             "Leader should not be allowed to start if a skip certificate is missing"
@@ -1024,12 +922,10 @@ mod tests {
         // Leader slot is just +1 from notarized slot (no skip needed)
         let my_leader_slot = 6;
         let parent_slot = 5;
-        let first_alpenglow_slot = 0;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
+        assert!(
+            ctx.pool
+                .make_start_leader_decision(my_leader_slot, parent_slot)
+        );
     }
 
     #[test]
@@ -1047,12 +943,10 @@ mod tests {
 
         let my_leader_slot = 10;
         let parent_slot = 5;
-        let first_alpenglow_slot = 0;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
+        assert!(
+            ctx.pool
+                .make_start_leader_decision(my_leader_slot, parent_slot)
+        );
     }
 
     #[test]
@@ -1072,12 +966,10 @@ mod tests {
 
         let my_leader_slot = 10;
         let parent_slot = 5;
-        let first_alpenglow_slot = 0;
-        assert!(ctx.pool.make_start_leader_decision(
-            my_leader_slot,
-            parent_slot,
-            first_alpenglow_slot
-        ));
+        assert!(
+            ctx.pool
+                .make_start_leader_decision(my_leader_slot, parent_slot)
+        );
     }
 
     #[test]
@@ -1130,7 +1022,6 @@ mod tests {
             Vote::NotarizeFallback(_) => |pool: &ConsensusPool| pool.highest_notarized_slot(),
             Vote::Skip(_) => |pool: &ConsensusPool| pool.highest_skip_slot(),
             Vote::SkipFallback(_) => |pool: &ConsensusPool| pool.highest_skip_slot(),
-            Vote::Genesis(_genesis_vote) => |_pool: &ConsensusPool| 0,
         };
         let bank = ctx.bank_forks.read().unwrap().root_bank();
         let aggregate = new_vote_aggregate(

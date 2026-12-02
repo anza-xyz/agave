@@ -41,7 +41,7 @@ impl VoteHistoryVersions {
     feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "MYpTecggZfULsn6SC1bojefNFK1R5kjBZg7wE8H8dHF",
+        abi_digest = "2B4r56NMUoKorAUYPqek39DnErVgm8PuUkmHKXfBLmkg",
         abi_serializer = "wincode"
     )
 )]
@@ -90,16 +90,11 @@ pub struct VoteHistory {
 
 impl VoteHistory {
     pub fn new(node_pubkey: Pubkey, root: Slot) -> Self {
-        let mut vote_history = Self {
+        Self {
             node_pubkey,
             root,
             ..Self::default()
-        };
-        // Slot 0 is genesis: it is rooted from the start and must never be voted on.
-        if root == 0 {
-            vote_history.voted.insert(0);
         }
-        vote_history
     }
 
     /// Have we cast a notarization or skip vote for `slot`
@@ -213,11 +208,6 @@ impl VoteHistory {
                 assert!(!self.its_over(vote.slot));
                 self.skipped.insert(vote.slot);
                 self.voted_skip_fallback.insert(vote.slot);
-            }
-            Vote::Genesis(_vote) => {
-                // Genesis votes are only used during migration.
-                // Since these votes are tracked and sent outside of
-                // votor, we do not need to insert anything here.
             }
         }
         self.votes_cast
@@ -484,18 +474,6 @@ mod test {
         );
         // set_root doesn't automatically set its_over to true
         assert!(!vote_history.its_over(2));
-    }
-
-    #[test]
-    fn test_new_at_genesis_marks_slot_zero_voted() {
-        let vote_history = VoteHistory::new(Pubkey::new_unique(), 0);
-        assert!(vote_history.voted(0));
-        assert!(!vote_history.skipped(0));
-        assert_eq!(vote_history.voted_notar(0), None);
-        assert!(vote_history.votes_cast_since(0).is_empty());
-
-        let vote_history = VoteHistory::new(Pubkey::new_unique(), 5);
-        assert!(!vote_history.voted(5));
     }
 
     #[test]
