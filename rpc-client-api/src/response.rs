@@ -18,7 +18,7 @@ pub use solana_rpc_client_types::response::{
     UiInnerInstructions, UiInstruction, UiLoadedAddresses, UiNotarRewards, UiParsedInstruction,
     UiPartiallyDecodedInstruction, UiReturnDataEncoding, UiSkipRewards, UiTokenAmount,
     UiTransactionError, UiTransactionReturnData, UiTransactionStatusMeta,
-    UiTransactionTokenBalance, UiUpdateParent, Value, transaction,
+    UiTransactionTokenBalance, Value, transaction,
 };
 
 pub type RpcResult<T> = client_error::Result<Response<T>>;

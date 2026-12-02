@@ -50,7 +50,6 @@ pub use {
         UiTransactionReturnData,
         UiTransactionStatusMeta, // used in EncodedTransactionWithStatusMeta
         UiTransactionTokenBalance,
-        UiUpdateParent,                      // used in UiBlockMarker
         option_serializer::OptionSerializer, // used in UiTransactionStatusMeta
     },
 };

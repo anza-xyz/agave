@@ -105,7 +105,6 @@ pub enum TransactionConfirmationStatus {
 pub enum UiBlockMarker {
     BlockFooter(UiBlockFooter),
     BlockHeader(UiBlockHeader),
-    UpdateParent(UiUpdateParent),
     GenesisCertificate(UiGenesisCertificate),
 }
 
@@ -149,13 +148,6 @@ pub struct UiBlockFooter {
 pub struct UiBlockHeader {
     pub parent_slot: u64,
     pub parent_block_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiUpdateParent {
-    pub new_parent_slot: u64,
-    pub new_parent_block_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,10 +978,6 @@ mod test {
                 parent_slot: 8,
                 parent_block_id: "parent block".to_string(),
             }),
-            UiBlockMarker::UpdateParent(UiUpdateParent {
-                new_parent_slot: 9,
-                new_parent_block_id: "new parent block".to_string(),
-            }),
             UiBlockMarker::GenesisCertificate(UiGenesisCertificate {
                 slot: 10,
                 block_id: "genesis block".to_string(),
@@ -1022,12 +1010,6 @@ mod test {
                     "blockHeader": {
                         "parentSlot": 8,
                         "parentBlockId": "parent block",
-                    },
-                },
-                {
-                    "updateParent": {
-                        "newParentSlot": 9,
-                        "newParentBlockId": "new parent block",
                     },
                 },
                 {

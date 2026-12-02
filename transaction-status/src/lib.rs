@@ -15,7 +15,7 @@ pub use {
         UiLoadedAddresses, UiMessage, UiNotarRewards, UiParsedInstruction, UiParsedMessage,
         UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiSkipRewards,
         UiTransaction, UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
-        UiTransactionTokenBalance, UiUpdateParent, option_serializer,
+        UiTransactionTokenBalance, option_serializer,
     },
 };
 use {
@@ -31,7 +31,7 @@ use {
     serde::{Deserialize, Serialize},
     solana_clock::{Slot, UnixTimestamp},
     solana_entry::block_component::{
-        BlockFooterV1, BlockMarkerV1, VersionedBlockFooter, VersionedBlockHeader,
+        BlockFooterV1, BlockHeaderV1, BlockMarkerV1, VersionedBlockFooter, VersionedBlockHeader,
         VersionedBlockMarker, VersionedUpdateParent,
     },
     solana_hash::Hash,
@@ -273,17 +273,11 @@ pub fn convert_block_marker(
         }
         BlockMarkerV1::BlockHeader(header) => {
             let VersionedBlockHeader::V1(header) = header.into_inner();
-            Ok(UiBlockMarker::BlockHeader(UiBlockHeader {
-                parent_slot: header.parent_slot,
-                parent_block_id: header.parent_block_id.to_string(),
-            }))
+            Ok(encode_block_header(header))
         }
         BlockMarkerV1::UpdateParent(update_parent) => {
-            let VersionedUpdateParent::V1(update_parent) = update_parent.into_inner();
-            Ok(UiBlockMarker::UpdateParent(UiUpdateParent {
-                new_parent_slot: update_parent.new_parent_slot,
-                new_parent_block_id: update_parent.new_parent_block_id.to_string(),
-            }))
+            let VersionedUpdateParent::V1(update_parent) = update_parent.inner();
+            Ok(encode_block_header(BlockHeaderV1::from(update_parent)))
         }
         BlockMarkerV1::GenesisCertificate(certificate) => {
             let certificate = certificate.into_inner();
@@ -293,6 +287,13 @@ pub fn convert_block_marker(
             }))
         }
     }
+}
+
+fn encode_block_header(header: BlockHeaderV1) -> UiBlockMarker {
+    UiBlockMarker::BlockHeader(UiBlockHeader {
+        parent_slot: header.parent_slot,
+        parent_block_id: header.parent_block_id.to_string(),
+    })
 }
 
 fn encode_block_footer(footer: BlockFooterV1) -> Result<UiBlockFooter, ConvertBlockMarkerError> {
@@ -995,7 +996,7 @@ mod test {
 
     #[test]
     fn test_convert_block_marker() {
-        use solana_entry::block_component::{BlockHeaderV1, UpdateParentV1};
+        use solana_entry::block_component::UpdateParentV1;
 
         let parent_block_id = Hash::new_unique();
         assert_eq!(
@@ -1015,9 +1016,9 @@ mod test {
                 new_parent_slot: 2,
                 new_parent_block_id: new_parent_block_id.into(),
             })),
-            Ok(UiBlockMarker::UpdateParent(UiUpdateParent {
-                new_parent_slot: 2,
-                new_parent_block_id: new_parent_block_id.to_string(),
+            Ok(UiBlockMarker::BlockHeader(UiBlockHeader {
+                parent_slot: 2,
+                parent_block_id: new_parent_block_id.to_string(),
             }))
         );
 
