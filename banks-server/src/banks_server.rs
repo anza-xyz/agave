@@ -22,7 +22,7 @@ use {
     solana_signature::Signature,
     solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction},
     std::{
-        sync::{Arc, RwLock},
+        sync::{Arc, Mutex, RwLock},
         thread::Builder,
         time::Duration,
     },
@@ -44,6 +44,7 @@ struct BanksServer {
     bank_forks: Arc<RwLock<BankForks>>,
     block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
     transaction_sender: Sender<TransactionInfo>,
+    transaction_execution_lock: Arc<Mutex<()>>,
     poll_signature_status_sleep_duration: Duration,
 }
 
@@ -62,11 +63,16 @@ impl BanksServer {
             bank_forks,
             block_commitment_cache,
             transaction_sender,
+            transaction_execution_lock: Arc::new(Mutex::new(())),
             poll_signature_status_sleep_duration,
         }
     }
 
-    fn run(bank_forks: Arc<RwLock<BankForks>>, transaction_receiver: Receiver<TransactionInfo>) {
+    fn run(
+        bank_forks: Arc<RwLock<BankForks>>,
+        transaction_receiver: Receiver<TransactionInfo>,
+        transaction_execution_lock: &Mutex<()>,
+    ) {
         while let Ok(info) = transaction_receiver.recv() {
             let mut transaction_infos = vec![info];
             while let Ok(info) = transaction_receiver.try_recv() {
@@ -77,6 +83,7 @@ impl BanksServer {
                 .map(|info| wincode::deserialize(&info.wire_transaction).unwrap())
                 .collect();
             loop {
+                let _execution = transaction_execution_lock.lock().unwrap();
                 let bank = bank_forks.read().unwrap().working_bank();
                 // bank forks lock released, now verify bank hasn't been frozen yet
                 // in the mean-time the bank can not be frozen until this tx batch
@@ -105,17 +112,25 @@ impl BanksServer {
             let mut w_block_commitment_cache = block_commitment_cache.write().unwrap();
             w_block_commitment_cache.set_all_slots(slot, bank.bank_id(), slot);
         }
-        let server_bank_forks = bank_forks.clone();
-        Builder::new()
-            .name("solBankForksCli".to_string())
-            .spawn(move || Self::run(server_bank_forks, transaction_receiver))
-            .unwrap();
-        Self::new(
+        let server = Self::new(
             bank_forks,
             block_commitment_cache,
             transaction_sender,
             poll_signature_status_sleep_duration,
-        )
+        );
+        let server_bank_forks = Arc::clone(&server.bank_forks);
+        let transaction_execution_lock = Arc::clone(&server.transaction_execution_lock);
+        Builder::new()
+            .name("solBankForksCli".to_string())
+            .spawn(move || {
+                Self::run(
+                    server_bank_forks,
+                    transaction_receiver,
+                    &transaction_execution_lock,
+                );
+            })
+            .unwrap();
+        server
     }
 
     fn bank(&self, commitment: CommitmentLevel) -> Arc<Bank> {
@@ -344,6 +359,7 @@ impl Banks for BanksServer {
         _: Context,
         transaction: VersionedTransaction,
     ) -> BanksTransactionResultWithMetadata {
+        let _execution = self.transaction_execution_lock.lock().unwrap();
         let bank = self.bank_forks.read().unwrap().working_bank();
         match bank.process_transaction_with_metadata(transaction) {
             Err(error) => BanksTransactionResultWithMetadata {
