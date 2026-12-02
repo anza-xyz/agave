@@ -2,10 +2,9 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_message::{
-        AccountMeta, Instruction, Message, VersionedMessage,
-        compiled_instruction::CompiledInstruction, v0::Message as MessageV0,
+        Instruction, Message, VersionedMessage, compiled_instruction::CompiledInstruction,
+        v0::Message as MessageV0,
     },
-    solana_pubkey::Pubkey,
     solana_sdk_ids::{stake, system_program},
     solana_signer::Signer,
     solana_system_interface::instruction::SystemInstruction,
@@ -43,25 +42,6 @@ pub fn test_multisig_tx() -> Transaction {
         program_ids,
         instructions,
     )
-}
-
-/// Builds a legacy transaction with two signers and one vote program instruction.
-pub fn new_test_vote_tx() -> Transaction {
-    let node_keypair = Keypair::new();
-    let authorized_voter_keypair = Keypair::new();
-    let vote_ix = Instruction::new_with_bytes(
-        solana_vote_program::id(),
-        &[1, 2, 3],
-        vec![
-            AccountMeta::new(Pubkey::new_unique(), false),
-            AccountMeta::new_readonly(authorized_voter_keypair.pubkey(), true),
-        ],
-    );
-    let blockhash = Hash::new_unique();
-    let mut tx = Transaction::new_with_payer(&[vote_ix], Some(&node_keypair.pubkey()));
-    tx.partial_sign(&[&node_keypair], blockhash);
-    tx.partial_sign(&[&authorized_voter_keypair], blockhash);
-    tx
 }
 
 /// Trait that unifies building legacy vs v0 transactions

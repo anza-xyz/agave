@@ -37,6 +37,8 @@ Release channels have their own copy of this changelog:
   * `CompactUpdateVoteStateSwitch`
   * `TowerSync`
   * `TowerSyncSwitch`
+* Removed the obsolete `voteSubscribe` RPC PubSub method and its client APIs.
+* Removed the `getAgGenesisCert` RPC method and the corresponding Rust client method `get_ag_genesis_cert`.
 
 #### Changes
 
@@ -75,8 +77,12 @@ Release channels have their own copy of this changelog:
 #### Breaking
 
 * The following `solana` subcommands have been removed:
+  * `solana alpenglow-genesis-info` (alias `solana get-alpenglow-genesis-info`)
   * `solana largest-accounts`
   * `solana supply`
+* `solana logs` no longer accepts the obsolete `--include-votes` option.
+* `agave-ledger-tool latest-optimistic-slots` no longer accepts `--exclude-vote-only-slots`
+  or prints the `Vote Only` field.
 
 #### Changes
 
