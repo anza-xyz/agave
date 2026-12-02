@@ -446,7 +446,6 @@ dependencies = [
  "solana-streamer",
  "solana-system-interface",
  "solana-test-validator",
- "solana-turbine",
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",

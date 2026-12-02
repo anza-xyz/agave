@@ -627,10 +627,10 @@ impl ClusterInfo {
     pub fn contact_info_trace(&self) -> String {
         // This sets the format string for the table, defining the columns and their widths
         // For reference, this is the header of the table:
-        // IP Address        |Age(ms)|               Node identifier                |       Version       |Gossip|TPUvote| TPU |TPUfwd| TVU |ServeR|Alpeng|ShredVer
+        // IP Address        |Age(ms)|               Node identifier                |       Version       |Gossip| TPU |TPUfwd| TVU |ServeR|Alpeng|ShredVer
         macro_rules! format_string {
             () => {
-                "{:15} {:2}|{:^7}| {:^44} |{:^21}|{:^6}|{:^7}|{:^5}|{:^6}|{:^5}|{:^6}|{:^6}|{:^8}\n"
+                "{:15} {:2}|{:^7}| {:^44} |{:^21}|{:^6}|{:^5}|{:^6}|{:^5}|{:^6}|{:^6}|{:^8}\n"
             };
         }
         // Make sure format_string above has enough room for each column's title
@@ -642,7 +642,6 @@ impl ClusterInfo {
             "Node identifier",
             "Version",
             "Gossip",
-            "TPUvote",
             "TPU",
             "TPUfwd",
             "TVU",
@@ -660,7 +659,6 @@ impl ClusterInfo {
             shred_version: u16,
             is_spy_node: bool,
             gossip: Option<SocketAddr>,
-            tpu_vote: Option<SocketAddr>,
             tpu: Option<SocketAddr>,
             tpu_forwards: Option<SocketAddr>,
             tvu: Option<SocketAddr>,
@@ -674,7 +672,6 @@ impl ClusterInfo {
                 shred_version: node.shred_version(),
                 is_spy_node: Self::is_spy_node(node, &self.socket_addr_space),
                 gossip: node.gossip(),
-                tpu_vote: node.tpu_vote(contact_info::Protocol::UDP),
                 tpu: node.tpu(contact_info::Protocol::QUIC),
                 tpu_forwards: node.tpu_forwards(contact_info::Protocol::QUIC),
                 tvu: node.tvu(contact_info::Protocol::UDP),
@@ -704,7 +701,6 @@ impl ClusterInfo {
                 node.pubkey.to_string(),
                 node.version.to_string(),
                 self.addr_to_string(&ip_addr, &node.gossip),
-                self.addr_to_string(&ip_addr, &node.tpu_vote),
                 self.addr_to_string(&ip_addr, &node.tpu),
                 self.addr_to_string(&ip_addr, &node.tpu_forwards),
                 self.addr_to_string(&ip_addr, &node.tvu),
@@ -2118,9 +2114,7 @@ pub struct Sockets {
     // and receiving BlockIdRepairResponse from the cluster.
     pub block_id_repair: UdpSocket,
 
-    /// Client-side socket for ForwardingStage vote transactions
-    pub tpu_vote_forwarding_client: UdpSocket, // udp write only
-    /// Client-side socket for ForwardingStage non-vote transactions
+    /// Client-side socket for ForwardingStage transactions
     pub tpu_transaction_forwarding_client: UdpSocket, // quic write only
     /// UDP sockets for the alpenglow votor QUIC server endpoints.
     pub votor_server: Vec<UdpSocket>, // quic read only
