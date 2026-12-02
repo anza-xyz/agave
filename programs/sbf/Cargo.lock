@@ -292,9 +292,9 @@ checksum = "54d257a00cb332c3e9c1c4a499403c3435d1ae6d9043a0c2fda735746bcebaf0"
 
 [[package]]
 name = "agave-scheduler-handshake"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f33728ce84847c70d8d3b765ccb4ac1080692c15ada2c49305b1442e047825a3"
+checksum = "ab5bcdc14718d9b52f052e5b4b5aca1efb136c84885f83e3089142ec0414cc2b"
 dependencies = [
  "agave-scheduler-bindings",
  "libc",
@@ -5006,9 +5006,9 @@ dependencies = [
 
 [[package]]
 name = "rts-alloc"
-version = "5.1.0"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a7239c091a5c3e96677bb7ad465b4ffe87f6c4a8b4db6a260f16863b57cff63"
+checksum = "f135382c1df36c5697239e8702ccb432d02d2672f78848c7743ee9be879080cb"
 dependencies = [
  "libc",
  "windows-sys 0.61.0",

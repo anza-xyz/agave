@@ -211,7 +211,7 @@ agave-precompiles = { path = "precompiles", version = "=5.0.0-alpha.1", features
 agave-random = { path = "random", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "reserved-account-keys", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-scheduler-bindings = "8.0.0"
-agave-scheduler-handshake = "10.0.0"
+agave-scheduler-handshake = "11.0.0"
 agave-scheduling-utils = { path = "scheduling-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-shred-wire-format = { path = "shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -335,7 +335,7 @@ regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false }
 reqwest-middleware = "0.4.2"
 rpassword = "7.5.5"
-rts-alloc = { version = "5.1.0" }
+rts-alloc = { version = "6.0.0" }
 rusb = "0.9"
 rustls = { version = "0.23.46", features = ["std"], default-features = false }
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"] }
