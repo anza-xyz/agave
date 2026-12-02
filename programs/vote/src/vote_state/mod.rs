@@ -2,10 +2,9 @@
 //! Receive and processes votes from validators
 
 pub mod handler;
+mod inline;
 
-pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::vote_state::handler::VoteStateVersionsInline,
     handler::{VoteStateHandler, VoteStateTargetVersion},
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -23,6 +22,10 @@ use {
     },
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
     std::collections::HashSet,
+};
+pub use {
+    inline::VoteStateVersionsInline,
+    solana_vote_interface::state::{vote_state_versions::*, *},
 };
 
 fn get_vote_state_handler_checked(

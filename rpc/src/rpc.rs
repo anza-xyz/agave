@@ -4133,7 +4133,7 @@ pub mod tests {
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
             MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
-            handler::{VoteStateHandler, VoteStateVersionsInline},
+            VoteStateVersionsInline, handler::VoteStateHandler,
         },
         spl_token_2022_interface::{
             extension::{
