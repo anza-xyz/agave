@@ -556,6 +556,8 @@ impl Consumer {
         );
         let mut fee_payer_account = bank
             .get_account_if(fee_payer, fee_payer_load_filter)
+            .into_option()
+            .map(|(account, _)| account)
             .ok_or(TransactionError::InvalidAccountForFee)?;
 
         validate_fee_payer(

@@ -116,7 +116,7 @@ use {
         },
         account_storage_entry::AccountStorageEntry,
         accounts::Accounts,
-        accounts_db::{AccountsDb, AccountsDbConfig},
+        accounts_db::{AccountLoadResult, AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
         accounts_scan::ScanResult,
         accounts_update_notifier_interface::AccountsUpdateNotifier,
@@ -5279,12 +5279,10 @@ impl Bank {
         &self,
         pubkey: &Pubkey,
         load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
-    ) -> Option<AccountSharedData> {
+    ) -> AccountLoadResult {
         self.rc
             .accounts
             .load_with_filter(&self.ancestors, pubkey, Some(load_filter))
-            .into_option()
-            .map(|(acc, _slot)| acc)
     }
 
     pub fn get_account_modified_slot(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
@@ -6790,6 +6788,8 @@ impl TransactionProcessingCallback for Bank {
         load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
         self.get_account_if(pubkey, load_filter)
+            .into_option()
+            .map(|(acc, _slot)| acc)
     }
 }
 
