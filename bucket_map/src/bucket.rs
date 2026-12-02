@@ -883,7 +883,9 @@ impl<'b, T: Clone + Copy + PartialEq + std::fmt::Debug + 'static> Bucket<T> {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::index_entry::OccupyIfMatches, tempfile::tempdir};
+    use {
+        super::*, crate::index_entry::OccupyIfMatches, std::collections::HashSet, tempfile::tempdir,
+    };
 
     #[test]
     fn test_batch_insert_non_duplicates_reusing_file_many_entries() {
@@ -891,8 +893,18 @@ mod tests {
         for reuse_type in 0..3 {
             let data_buckets = Vec::default();
             let v = 12u64;
-            let random = 2;
-            // with random=2, 6 entries is the most that don't collide on a single hash % cap value.
+            // pick a seed where all 6 keys land in different spaces
+            let cap = 1u64 << DEFAULT_CAPACITY_POW2;
+            let random = (0..)
+                .find(|&random| {
+                    let spaces: HashSet<u64> = (1..=6u8)
+                        .map(|l| {
+                            Bucket::<u64>::bucket_index_ix(&Pubkey::from([l; 32]), random) % cap
+                        })
+                        .collect();
+                    spaces.len() == 6 // 6 keys, 6 different spaces
+                })
+                .unwrap();
             for len in 0..7 {
                 // cannot use pubkey [0,0,...] because that matches a zeroed out default file contents.
                 let raw = (0..len)
