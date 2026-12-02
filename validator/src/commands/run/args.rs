@@ -26,7 +26,6 @@ use {
     std::{collections::HashSet, net::SocketAddr, path::PathBuf},
 };
 
-pub mod account_secondary_indexes;
 pub(super) mod accounts_db_config;
 pub mod blockstore_options;
 pub mod json_rpc_config;
