@@ -200,13 +200,15 @@ fn finish(blockstore: &Blockstore, tasks: Vec<ShredRecoveryTask>) {
     }
 }
 
-// A block replacement can change stored inputs before the worker reads them.
-// Discard that task without publishing held data. The replacement's check must still finish.
+// A task can combine its cached input with data from a different block.
+// Restore the original block before applying that failed rebuild. Its root matches
+// again, but the old task must not mark it dead or publish its held shred.
 #[test]
 fn test_validation_discards_stale_inputs_after_block_replacement() {
     let path = get_tmp_ledger_path_auto_delete!();
     let blockstore = Blockstore::open(path.path()).unwrap();
     let (mut data, _) = fec(entries(), 0, true);
+    let original = data.clone();
     let held = data.pop().unwrap();
     // Store the other shreds first so the task must load them from blockstore.
     blockstore.insert_shreds(data, false).unwrap();
@@ -219,20 +221,63 @@ fn test_validation_discards_stale_inputs_after_block_replacement() {
 
     blockstore.clear_unconfirmed_slot(SLOT);
     let (data, _) = fec(entries(), 0, true);
-    let replacement = blockstore
+    blockstore
         .insert_enforced_shreds_for_tests(data, &mut [])
         .unwrap();
-    assert!(
-        blockstore
-            .recover_shreds_from_task(task, &mut recovery_context_before_activation())
-            .is_none()
-    );
+    let old_result = recover(&blockstore, task);
+    assert!(matches!(
+        old_result.fec_set_check,
+        Some(FecSetCheckResult::RebuildFailed)
+    ));
+    blockstore.clear_unconfirmed_slot(SLOT);
+    let replacement = blockstore
+        .insert_enforced_shreds_for_tests(original, &mut [])
+        .unwrap();
+    blockstore
+        .insert_enforced_shreds_for_tests(vec![], &mut [old_result])
+        .unwrap();
     assert_eq!(pending_count(&blockstore), 1);
     assert!(!blockstore.meta(SLOT).unwrap().unwrap().is_full());
     assert!(!blockstore.is_dead(SLOT));
     finish(&blockstore, replacement.recovery_tasks);
     assert!(blockstore.meta(SLOT).unwrap().unwrap().is_full());
     assert!(!blockstore.is_dead(SLOT));
+}
+
+// Trusted insertion can overwrite stored inputs without a purge. A failed
+// rebuild from those inputs must not kill the slot or publish its held shred.
+#[test]
+fn test_trusted_overwrite_invalidates_pending_validation() {
+    let path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(path.path()).unwrap();
+    let (mut original, _) = fec(entries(), 0, true);
+    let held = original.pop().unwrap();
+    blockstore.insert_shreds(original, false).unwrap();
+    let mut inserted = blockstore
+        .insert_enforced_shreds_for_tests(vec![held], &mut [])
+        .unwrap();
+    let task = inserted.recovery_tasks.pop().unwrap();
+    assert!(!task.stored_shred_ids.is_empty());
+    let (mut replacement, _) = fec(entries(), 0, true);
+    replacement.pop();
+    blockstore
+        .insert_trusted_shreds(
+            replacement,
+            &mut blockstore.new_pinnable_slice(),
+            &mut blockstore.get_write_batch(),
+        )
+        .unwrap();
+    let result = recover(&blockstore, task);
+    assert!(matches!(
+        result.fec_set_check,
+        Some(FecSetCheckResult::RebuildFailed)
+    ));
+    blockstore
+        .insert_enforced_shreds_for_tests(vec![], &mut [result])
+        .unwrap();
+    assert!(!blockstore.is_dead(SLOT));
+    assert!(!blockstore.meta(SLOT).unwrap().unwrap().is_full());
+    assert_eq!(pending_count(&blockstore), 1);
 }
 
 // A result can arrive after the slot was purged and a different version arrived.
@@ -671,10 +716,10 @@ fn prepare_unenforced_tasks(blockstore: &Blockstore, shreds: Vec<Shred>) -> Vec<
         .1
 }
 
-// A passed check made before insertion knows that SIMD-0504 applies can still
-// release held data after a same-root purge. No second check is needed.
+// A purge ends the old task's ownership even if the same data is inserted again.
+// Only the replacement's check may release its held completion shred.
 #[test]
-fn test_passed_observe_result_satisfies_current_validation_requirement() {
+fn test_passed_result_before_same_root_purge_does_not_publish_replacement() {
     let path = get_tmp_ledger_path_auto_delete!();
     let blockstore = Blockstore::open(path.path()).unwrap();
     let (data, _) = fec(entries(), 0, true);
@@ -684,13 +729,17 @@ fn test_passed_observe_result_satisfies_current_validation_requirement() {
     let old_result = recover(&blockstore, old_tasks.pop().unwrap());
 
     blockstore.clear_unconfirmed_slot(SLOT);
-    blockstore
+    let replacement = blockstore
         .insert_enforced_shreds_for_tests(data, &mut [])
         .unwrap();
     assert_eq!(pending_count(&blockstore), 1);
     blockstore
         .insert_enforced_shreds_for_tests(vec![], &mut [old_result])
         .unwrap();
+    assert!(!blockstore.meta(SLOT).unwrap().unwrap().is_full());
+    assert!(!blockstore.is_dead(SLOT));
+    assert_eq!(pending_count(&blockstore), 1);
+    finish(&blockstore, replacement.recovery_tasks);
     assert!(blockstore.meta(SLOT).unwrap().unwrap().is_full());
     assert!(!blockstore.is_dead(SLOT));
     assert_eq!(pending_count(&blockstore), 0);

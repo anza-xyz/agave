@@ -350,8 +350,10 @@ pub(crate) struct ShredInsertionState {
     deferred_shreds: DeferredDataShreds,
     // One reference belongs to this map. Tasks and unapplied results own the others.
     // A slot is idle when only the map reference remains. No worker lock is needed.
-    // Purges and block switches remove the entry. A matching reference lets
-    // insertion reuse immutable root metadata carried by a recovery result.
+    // Tasks for the same slot share this identity.
+    // Purges, block switches, and trusted writes remove the entry.
+    // Insertion accepts a result only if its reference still matches this entry.
+    // This rejects work whose inputs could have changed during recovery.
     recovery_work: BTreeMap<Slot, Arc<()>>,
     // A rejected shred arrived while this slot had recovery or validation work.
     // Wait for all current work to finish before deciding whether to mark it dead.
@@ -456,7 +458,8 @@ enum FecSetCheckResult {
 /// Recovery and validation results for one FEC set.
 ///
 /// The recovery worker adds reconstructed shreds and the validation result.
-/// Insertion checks that the Merkle root still matches blockstore before using the results.
+/// Insertion accepts a result only if it belongs to the slot's current work.
+/// This rejects results whose inputs could have changed during recovery.
 /// Shreds are retransmitted only after the blockstore write succeeds.
 pub struct RecoveredShredBatch {
     /// Identifies the FEC set from which these shreds were reconstructed.
@@ -1819,6 +1822,9 @@ impl Blockstore {
     /// Return `None` if inputs cannot be loaded or no result is available.
     /// Cleanup and block switches can invalidate the inputs.
     /// Discard the task if its inputs cannot be loaded. Repair can supply missing shreds again.
+    /// The rebuild checks the Merkle tree and each received proof.
+    /// Insertion checks the slot's work identity before applying the result, so inputs that
+    /// change during recovery cannot cause a failed check to mark the new block dead.
     pub fn recover_shreds_from_task(
         &self,
         task: ShredRecoveryTask,
@@ -1832,7 +1838,7 @@ impl Blockstore {
             mut validation_mode,
             recovery_work,
         } = task;
-        let merkle_root = merkle_root_meta.merkle_root()?;
+        merkle_root_meta.merkle_root()?;
         // Task and worker bank snapshots can differ near feature activation.
         // Use required rules for both reconstruction and the returned verdict.
         if validation_mode == FecValidationMode::Enforce {
@@ -1863,9 +1869,6 @@ impl Blockstore {
                 // Missing inputs do not prove that the FEC set is invalid.
                 return None;
             };
-            if shred.merkle_root().ok() != Some(merkle_root) {
-                return None;
-            }
             just_inserted_shreds.push(shred);
         }
         let mut shreds = just_inserted_shreds;
@@ -2871,10 +2874,10 @@ impl Blockstore {
         {
             deferred.pop_first();
         }
-        // Blockstore can switch blocks while recovery runs.
-        // Hold the insertion lock and check each result against the current Merkle root.
-        // Discard results with a different root. Then insert the remaining results and incoming shreds.
-        // Reuse the loaded metadata in the insertion working set below.
+        // Blockstore can replace inputs while recovery runs.
+        // Check that each result belongs to the slot's current work under the insertion lock.
+        // Discard old work, even if the replacement has the same Merkle root.
+        // Reuse the accepted results' metadata in the insertion working set.
         let mut merkle_root_metas = HashMap::<_, WorkingEntry<MerkleRootMeta>>::new();
         for batch in recovered_batches.iter_mut() {
             // Validation can become required while a result is in the queue.
@@ -2884,29 +2887,15 @@ impl Blockstore {
             let enforce_fec_checks = batch.requires_validation()
                 || stricter_shred_validation_from
                     .is_some_and(|first_slot| batch.erasure_set.slot() >= first_slot);
-            // Earlier results can refer to the same FEC set. Reuse their metadata;
-            // the insertion lock prevents a purge or block switch from changing it.
-            let current_meta = match merkle_root_metas
-                .get(&(BlockLocation::Original, batch.erasure_set))
-            {
-                Some(meta) => Some(*meta.as_ref()),
-                None if batch.recovery_work.as_ref().is_some_and(|work| {
-                    recovery_work
-                        .get(&batch.erasure_set.slot())
-                        .is_some_and(|current| Arc::ptr_eq(work, current))
-                }) =>
-                {
-                    // The task was sent after its metadata was committed. That record
-                    // does not change within a block. Purges and block switches remove
-                    // the work identity under this lock, so a match permits reuse.
-                    batch.merkle_root_meta
-                }
-                None => {
-                    // The slot may have been replaced, even with the same root.
-                    // Read its current record before accepting the old result.
-                    self.merkle_root_meta_from_location(batch.erasure_set, BlockLocation::Original)?
-                }
-            };
+            // A purge, block switch, or trusted write can change inputs while
+            // recovery reads them. A failed rebuild can then describe mixed inputs,
+            // not an invalid block. Reject the result even if the old root is back.
+            let same_work = batch.recovery_work.as_ref().is_some_and(|work| {
+                recovery_work
+                    .get(&batch.erasure_set.slot())
+                    .is_some_and(|current| Arc::ptr_eq(work, current))
+            });
+            let current_meta = same_work.then_some(batch.merkle_root_meta).flatten();
             let recovered_root = batch.merkle_root();
             let is_current = matches!(
                 (current_meta.and_then(|meta| meta.merkle_root()), recovered_root),
@@ -3158,11 +3147,23 @@ impl Blockstore {
         }
 
         metrics.index_meta_time_us += shred_insertion_tracker.index_meta_time_us;
-        Ok(InsertResults {
+        let result = InsertResults {
             completed_data_set_infos: shred_insertion_tracker.newly_completed_data_sets,
             duplicate_shreds: shred_insertion_tracker.duplicate_shreds,
             recovery_tasks,
-        })
+        };
+        // Trusted writes can replace inputs without duplicate or root checks.
+        // Remove affected slot identities before releasing the insertion lock.
+        // A worker can read these writes now, but insertion cannot apply its result
+        // until the lock is released. Results from the old identity will be rejected.
+        if is_trusted {
+            for (location, slot) in shred_insertion_tracker.index_working_set.into_keys() {
+                if matches!(location, BlockLocation::Original) {
+                    recovery_work.remove(&slot);
+                }
+            }
+        }
+        Ok(result)
     }
 
     #[cfg(test)]
