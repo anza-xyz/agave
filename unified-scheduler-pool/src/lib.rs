@@ -3011,8 +3011,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scheduler_aborts_on_commit_cancelled() {
+    fn test_scheduler_releases_blocked_tasks_on_commit_cancelled() {
+        use solana_keypair::Signer;
+
         let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(2),
+            &TestCheckPoint::AfterBufferedTask,
             &CheckPoint::SchedulerThreadAborted,
             &TestCheckPoint::AfterSchedulerThreadAborted,
         ]);
@@ -3027,6 +3031,7 @@ mod tests {
                 _handler_context: &HandlerContext,
             ) -> Result<TrackedCost> {
                 assert_eq!(task.task_id(), 0);
+                sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
                 Err(TransactionError::CommitCancelled)
             }
         }
@@ -3043,16 +3048,30 @@ mod tests {
                 None, None, None, None,
             );
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
-        let cancelled_transaction = ReplayTransaction::from(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let bank = BankWithScheduler::new(bank, Some(Box::new(scheduler)));
-        bank.schedule_transaction_executions([(cancelled_transaction, 0)].into_iter())
-            .unwrap();
-
+        let first_recipient = Keypair::new();
+        let second_recipient = Keypair::new();
+        let task_refs: Vec<_> = [
+            (&mint_keypair, first_recipient.pubkey()),
+            (&first_recipient, second_recipient.pubkey()),
+            (&second_recipient, solana_pubkey::new_rand()),
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|((payer, recipient), task_id)| {
+            let transaction = ReplayTransaction::from(system_transaction::transfer(
+                payer,
+                &recipient,
+                2,
+                genesis_config.hash(),
+            ));
+            let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |pubkey| {
+                scheduler.inner.usage_queue_loader.load(pubkey)
+            });
+            let task_ref = Arc::downgrade(&task);
+            scheduler.inner.thread_manager.send_task(task).unwrap();
+            task_ref
+        })
+        .collect();
         sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
 
         let transaction_after_abort = ReplayTransaction::from(system_transaction::transfer(
@@ -3062,12 +3081,22 @@ mod tests {
             genesis_config.hash(),
         ));
         assert_matches!(
-            bank.schedule_transaction_executions([(transaction_after_abort, 1)].into_iter()),
-            Err(TransactionError::CommitCancelled)
+            scheduler.schedule_execution(transaction_after_abort, 3),
+            Err(SchedulerAborted)
         );
-        assert_matches!(
-            bank.wait_for_completed_scheduler(),
-            Some((Err(TransactionError::CommitCancelled), _))
+
+        let ((result, _timings), uninstalled_scheduler) =
+            Box::new(scheduler).wait_for_termination(false);
+        assert_matches!(result, Err(TransactionError::CommitCancelled));
+        drop(uninstalled_scheduler);
+
+        let retained_task_ids: Vec<_> = task_refs
+            .iter()
+            .filter_map(|task| task.upgrade().map(|task| task.task_id()))
+            .collect();
+        assert!(
+            retained_task_ids.is_empty(),
+            "tasks still alive after scheduler destruction: {retained_task_ids:?}"
         );
     }
 
