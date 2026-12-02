@@ -217,10 +217,7 @@ pub fn increment_credits(vote_state: &mut VoteStateV4, epoch: Epoch, new_credits
 /// Serializes `vote_state` into the provided `data` buffer.
 ///
 /// Returns `Err(InstructionError::InvalidAccountData)` if serialization fails.
-pub(crate) fn serialize_into(
-    vote_state: &VoteStateV4,
-    data: &mut [u8],
-) -> Result<(), InstructionError> {
+pub fn serialize_into(vote_state: &VoteStateV4, data: &mut [u8]) -> Result<(), InstructionError> {
     wincode::serialize_into(data, &VoteStateVersionsRef::V4(vote_state))
         .map_err(|_| InstructionError::InvalidAccountData)
 }

@@ -13,9 +13,9 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
 #[cfg(test)]
-use solana_vote_interface::authorized_voters::AuthorizedVoters;
+use {super::VoteStateVersionsInline, solana_vote_interface::authorized_voters::AuthorizedVoters};
 use {
-    super::{VoteStateVersionsInline, v4},
+    super::v4,
     solana_clock::{Epoch, Slot},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
@@ -169,31 +169,9 @@ impl VoteStateHandler {
         Self { vote_state }
     }
 
-    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
-    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
-    pub fn try_new_from_vote_state_versions(
-        versions: VoteStateVersionsInline,
-    ) -> Result<Self, InstructionError> {
-        match versions {
-            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
-            VoteStateVersionsInline::V3(_)
-            | VoteStateVersionsInline::V1_14_11(_)
-            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
-        }
-    }
-
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         &self.vote_state
-    }
-
-    /// Serializes `self` into the provided `data` buffer.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if serialization fails.
-    pub fn serialize_into(&self, data: &mut [u8]) -> Result<(), InstructionError> {
-        v4::serialize_into(&self.vote_state, data)
     }
 
     #[cfg(any(test, feature = "dev-context-only-utils"))]

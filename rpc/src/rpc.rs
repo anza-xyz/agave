@@ -4132,8 +4132,7 @@ pub mod tests {
         },
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
-            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
-            VoteStateVersionsInline, handler::VoteStateHandler,
+            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions, v4,
         },
         spl_token_2022_interface::{
             extension::{
@@ -8477,16 +8476,11 @@ pub mod tests {
             bank = rpc.advance_bank_to_confirmed_slot(bank.slot() + 1);
             for vote_pubkey in [leader_vote_keypair.pubkey(), alice_vote_keypair.pubkey()] {
                 let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-                let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
+                let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
                     .expect("deserialize vote state");
-                let mut vote_state = VoteStateHandler::try_new_from_vote_state_versions(
-                    VoteStateVersionsInline::V4(vote_state),
-                )
-                .expect("create vote state handler");
-                vote_state.set_latest_vote_slot(vote_slot);
-                vote_state.increment_credits(bank.epoch(), credits_per_slot);
-                vote_state
-                    .serialize_into(vote_account.data_as_mut_slice())
+                v4::set_latest_vote_slot(&mut vote_state, vote_slot);
+                v4::increment_credits(&mut vote_state, bank.epoch(), credits_per_slot);
+                v4::serialize_into(&vote_state, vote_account.data_as_mut_slice())
                     .expect("serialize vote state");
                 bank.store_account(&vote_pubkey, &vote_account);
             }
