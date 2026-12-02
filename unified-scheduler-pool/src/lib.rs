@@ -1163,7 +1163,7 @@ pub struct PooledScheduler<TH: TaskHandler> {
 #[derive(Debug)]
 pub struct PooledSchedulerInner<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     thread_manager: ThreadManager<S, TH>,
-    usage_queue_loader: UsageQueueLoader,
+    usage_queue_loader: Arc<UsageQueueLoader>,
 }
 
 impl<S, TH> Drop for ThreadManager<S, TH>
@@ -1441,6 +1441,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         context: SchedulingContext,
         mut result_with_timings: ResultWithTimings,
         handler_context: HandlerContext,
+        usage_queue_loader: Arc<UsageQueueLoader>,
     ) {
         let mut current_slot = context.slot();
         let (mut is_finished, mut session_ending) = (false, false);
@@ -1801,7 +1802,19 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // in propagation of thread abortion to the external threads.
                 drop(new_task_receiver);
 
-                // We will now exit this thread finally... Good bye.
+                // Signal the handlers to stop before walking the cache. Any queue still holding
+                // tasks remains cached because those tasks also hold a reference to the queue.
+                drop(finished_blocked_task_receiver);
+                drop(finished_idle_task_receiver);
+                drop(runnable_task_sender);
+                state_machine.discard(
+                    usage_queue_loader
+                        .usage_queue_loader()
+                        .usage_queues
+                        .iter()
+                        .map(|entry| entry.value().clone()),
+                );
+
                 sleepless_testing::at(CheckPoint::SchedulerThreadAborted);
             }
         };
@@ -2151,8 +2164,13 @@ impl<TH: TaskHandler> SpawnableScheduler<TH> for PooledScheduler<TH> {
             .max_usage_queue_count
             .saturating_sub(pool.max_usage_queue_count / 10);
         let usage_queue_loader =
-            handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold);
-        thread_manager.start_threads(context.clone(), result_with_timings, handler_context);
+            Arc::new(handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold));
+        thread_manager.start_threads(
+            context.clone(),
+            result_with_timings,
+            handler_context,
+            usage_queue_loader.clone(),
+        );
         let inner = Self::Inner {
             thread_manager,
             usage_queue_loader,
