@@ -83,7 +83,10 @@ impl ReadableAccount for TransactionAccountView<'_> {
     }
 }
 
-#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
+#[cfg(all(
+    not(any(target_arch = "bpf", target_arch = "sbf")),
+    feature = "dev-context-only-utils"
+))]
 impl PartialEq<AccountSharedData> for TransactionAccountView<'_> {
     fn eq(&self, other: &AccountSharedData) -> bool {
         other.lamports() == self.lamports()
