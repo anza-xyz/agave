@@ -36,7 +36,6 @@ pub struct FeatureSnapshot {
     pub enable_get_epoch_stake_syscall: bool,
     pub move_stake_and_move_lamports_ixs: bool,
     pub move_precompile_verification_to_svm: bool,
-    pub deprecate_legacy_vote_ixs: bool,
     pub disable_sbpf_v0_execution: bool,
     pub reenable_sbpf_v0_execution: bool,
     pub disable_sbpf_v0_v1_v2_deployment: bool,
@@ -127,7 +126,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             move_precompile_verification_to_svm: is_active(
                 &move_precompile_verification_to_svm::ID,
             ),
-            deprecate_legacy_vote_ixs: is_active(&deprecate_legacy_vote_ixs::ID),
             disable_sbpf_v0_execution: is_active(&disable_sbpf_v0_execution::ID),
             reenable_sbpf_v0_execution: is_active(&reenable_sbpf_v0_execution::ID),
             disable_sbpf_v0_v1_v2_deployment: is_active(&disable_sbpf_v0_v1_v2_deployment::ID),
@@ -327,7 +325,6 @@ impl FeatureSet {
                 .remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id: snapshot.remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs: snapshot.move_stake_and_move_lamports_ixs,
-            deprecate_legacy_vote_ixs: snapshot.deprecate_legacy_vote_ixs,
             simplify_alt_bn128_syscall_error_codes: snapshot.simplify_alt_bn128_syscall_error_codes,
             fix_alt_bn128_multiplication_input_length: snapshot
                 .fix_alt_bn128_multiplication_input_length,
@@ -401,7 +398,6 @@ impl FeatureSet {
             remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs,
-            deprecate_legacy_vote_ixs,
             simplify_alt_bn128_syscall_error_codes,
             fix_alt_bn128_multiplication_input_length,
             formalize_loaded_transaction_data_size,
@@ -1178,10 +1174,6 @@ pub mod enable_gossip_duplicate_proof_ingestion {
     solana_pubkey::declare_id!("FNKCMBzYUdjhHyPdsKG2LSmdzH8TCHXn3ytj8RNBS4nG");
 }
 
-pub mod chained_merkle_conflict_duplicate_proofs {
-    solana_pubkey::declare_id!("chaie9S2zVfuxJKNRGkyTDokLwWxx6kD2ZLsqQHaDD8");
-}
-
 pub mod enable_chained_merkle_shreds {
     solana_pubkey::declare_id!("7uZBkJXJ1HkuP6R3MJfZs7mLwymBcDbKdqbF51ZWLier");
 }
@@ -1234,10 +1226,6 @@ pub mod zk_elgamal_proof_program_enabled {
     solana_pubkey::declare_id!("zkhiy5oLowR7HY4zogXjCjeMXyruLqBwSWH21qcFtnv");
 }
 
-pub mod verify_retransmitter_signature {
-    solana_pubkey::declare_id!("51VCKU5eV6mcTc9q9ArfWELU2CqDoi13hdAjr6fHMdtv");
-}
-
 pub mod move_stake_and_move_lamports_ixs {
     solana_pubkey::declare_id!("7bTK6Jis8Xpfrs8ZoUfiMDPazTcdPcTWheZFJTA5Z6X4");
 }
@@ -1246,20 +1234,12 @@ pub mod ed25519_precompile_verify_strict {
     solana_pubkey::declare_id!("ed9tNscbWLYBooxWA7FE2B5KHWs8A6sxfY8EzezEcoo");
 }
 
-pub mod vote_only_retransmitter_signed_fec_sets {
-    solana_pubkey::declare_id!("RfEcA95xnhuwooVAhUUksEJLZBF7xKCLuqrJoqk4Zph");
-}
-
 pub mod move_precompile_verification_to_svm {
     solana_pubkey::declare_id!("9ypxGLzkMxi89eDerRKXWDXe44UY2z4hBig4mDhNq5Dp");
 }
 
 pub mod relax_transaction_loading_constraints {
     solana_pubkey::declare_id!("PaymEPK2oqwT9TXAVfadjztH2H6KfLEB9Hhd5Q5frvP");
-}
-
-pub mod deprecate_legacy_vote_ixs {
-    solana_pubkey::declare_id!("depVvnQ2UysGrhwdiwU42tCadZL8GcBb1i2GYhMopQv");
 }
 
 pub mod disable_sbpf_v0_execution {
@@ -2408,10 +2388,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "Enable tower sync vote instruction",
         ),
         (
-            chained_merkle_conflict_duplicate_proofs::id(),
-            "generate duplicate proofs for chained merkle root conflicts",
-        ),
-        (
             reward_full_priority_fee::id(),
             "SIMD-0096: Reward full priority fee to validators",
         ),
@@ -2445,10 +2421,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0153: Enable ZkElGamalProof program",
         ),
         (
-            verify_retransmitter_signature::id(),
-            "Verify retransmitter signature #1840",
-        ),
-        (
             move_stake_and_move_lamports_ixs::id(),
             "Enable MoveStake and MoveLamports stake program instructions #1610",
         ),
@@ -2457,20 +2429,12 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0152: Use strict verification in ed25519 precompile",
         ),
         (
-            vote_only_retransmitter_signed_fec_sets::id(),
-            "vote only on retransmitter signed fec sets",
-        ),
-        (
             move_precompile_verification_to_svm::id(),
             "SIMD-0159: Move precompile verification into SVM",
         ),
         (
             relax_transaction_loading_constraints::id(),
             "SIMD-0191: Relax Transaction Loading Constraints",
-        ),
-        (
-            deprecate_legacy_vote_ixs::id(),
-            "Deprecate legacy vote instructions",
         ),
         (
             partitioned_epoch_rewards_superfeature::id(),
