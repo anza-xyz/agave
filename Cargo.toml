@@ -214,6 +214,7 @@ agave-scheduling-utils = { path = "scheduling-utils", version = "=5.1.0-alpha.0"
 agave-shred-wire-format = { path = "shred/wire-format", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "snapshots", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-transaction-view = "10.1.0"
+agave-validator-config = { path = "validator-config", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-votor = { path = "votor", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-votor-messages = { path = "votor-messages", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-votor-transport = { path = "votor-transport", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }

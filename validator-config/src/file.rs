@@ -1,7 +1,7 @@
 //! Configuration TOML parsing, version checks, and default merging.
 
 use {
-    crate::{Diagnostic, ValidatedConfig, xdp},
+    crate::{Diagnostic, ValidatedConfig, XdpOverrides, xdp},
     std::path::Path,
 };
 
@@ -15,15 +15,24 @@ const INPUT_DESCRIPTION: &str = "<input>";
 /// Load the built-in defaults merged with the user config file and validate the result.
 pub fn load(user_path: Option<&Path>) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let Some(path) = user_path else {
-        return validate(None, DEFAULT_DESCRIPTION);
+        return validate(None, DEFAULT_DESCRIPTION, XdpOverrides::default());
     };
+    load_with_xdp_overrides(path, XdpOverrides::default())
+}
+
+/// Load a user file with explicit XDP flags taking precedence over its settings.
+/// Endpoint queue references are checked against the resulting worker pool.
+pub fn load_with_xdp_overrides(
+    path: &Path,
+    overrides: XdpOverrides,
+) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         Diagnostic(format!(
             "failed to read config file `{}`: {error}",
             path.display()
         ))
     })?;
-    validate(Some(&text), &path.display().to_string())
+    validate(Some(&text), &path.display().to_string(), overrides)
 }
 
 /// Parse user TOML, merge it with the built-in defaults, and validate the result.
@@ -40,7 +49,7 @@ pub fn load(user_path: Option<&Path>) -> Result<(ValidatedConfig, Vec<Diagnostic
 /// # Ok::<(), agave_validator_config::Diagnostic>(())
 /// ```
 pub fn parse(text: &str) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
-    validate(Some(text), INPUT_DESCRIPTION)
+    validate(Some(text), INPUT_DESCRIPTION, XdpOverrides::default())
 }
 
 fn parse_table(text: &str, source: &str) -> Result<toml::Table, Diagnostic> {
@@ -82,13 +91,16 @@ fn merge_tables(base: &mut toml::Table, user: toml::Table, path: &mut Vec<String
 fn validate(
     user: Option<&str>,
     source: &str,
+    overrides: XdpOverrides,
 ) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let mut merged = parse_table(DEFAULT_CONFIG, DEFAULT_DESCRIPTION)?;
     if let Some(text) = user {
         merge_tables(&mut merged, parse_table(text, source)?, &mut Vec::new());
     }
-    serde_path_to_error::deserialize(merged)
+    let invalid = |error| Diagnostic::invalid_file(source, error);
+    let mut effective = serde_path_to_error::deserialize(merged)
         .map_err(Diagnostic::schema)
-        .and_then(xdp::validate)
-        .map_err(|error| Diagnostic::invalid_file(source, error))
+        .map_err(invalid)?;
+    overrides.apply(&mut effective)?;
+    xdp::validate(effective).map_err(invalid)
 }

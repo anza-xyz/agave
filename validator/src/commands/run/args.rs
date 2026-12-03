@@ -653,7 +653,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
         Arg::with_name("allow_private_addr")
             .long("allow-private-addr")
             .takes_value(false)
-            .requires("no_xdp")
             .help("Allow contacting private ip addresses")
             .hidden(hidden_unless_forced()),
     )
@@ -746,6 +745,17 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help(
                 "Execute programs with the experimental Parrot interpreter. Not production ready; \
                  avoid enabling on staked nodes",
+            ),
+    )
+    .arg(
+        Arg::with_name("validator_config_file")
+            .long("experimental-config-file")
+            .takes_value(true)
+            .global(true)
+            .value_name("PATH")
+            .help(
+                "Load validator XDP settings from a TOML file. Explicit XDP flags override file \
+                 settings",
             ),
     )
     .args(&pub_sub_config::args(/*test_validator:*/ false))

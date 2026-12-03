@@ -11,9 +11,9 @@ mod xdp;
 
 pub use {
     diagnostic::Diagnostic,
-    file::{load, parse},
+    file::{load, load_with_xdp_overrides, parse},
     interface::{NetworkDeviceSelector, RouteSelector},
-    xdp::{XdpEndpoints, XdpRuntimeConfig, XdpWorkerBinding},
+    xdp::{XdpEndpoints, XdpOverrides, XdpRuntimeConfig, XdpWorkerBinding},
 };
 use {
     interface::NetworkInterface,

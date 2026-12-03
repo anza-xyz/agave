@@ -2,11 +2,60 @@
 use {
     agave_cpu_utils::cpu_affinity,
     agave_xdp::transmitter::{QueueCpuBinding, XdpConfig},
-    clap::ArgMatches,
     log::info,
-    solana_clap_utils::input_parsers::parse_cpu_ranges,
 };
-use {clap::Arg, solana_clap_utils::input_validators::validate_cpu_ranges};
+use {
+    agave_validator_config::{Diagnostic, ValidatedConfig, XdpOverrides, load_with_xdp_overrides},
+    clap::{Arg, ArgMatches},
+    solana_clap_utils::{input_parsers::parse_cpu_ranges, input_validators::validate_cpu_ranges},
+    std::path::Path,
+};
+
+fn cli_cpus(matches: &ArgMatches) -> Result<Option<Vec<usize>>, String> {
+    let Some(value) = matches.value_of("xdp_cpu_cores") else {
+        return Ok(None);
+    };
+    let cpus = parse_cpu_ranges(value).map_err(|error| error.to_string())?;
+    if cpus.is_empty() {
+        return Err(format!("--xdp-cpu-cores `{value}` selects no CPUs"));
+    }
+    Ok(Some(cpus))
+}
+
+pub(crate) fn load_file(
+    matches: &ArgMatches,
+) -> Result<(Option<ValidatedConfig>, Vec<Diagnostic>), Box<dyn std::error::Error>> {
+    let path = matches.value_of_os("validator_config_file");
+    let (config, warnings) = if let Some(path) = path {
+        let overrides = XdpOverrides {
+            disable: matches.is_present("no_xdp"),
+            interface: matches.value_of("xdp_interface").map(str::to_owned),
+            cpus: cli_cpus(matches)?,
+            zero_copy: if matches.is_present("xdp_zero_copy") {
+                Some(true)
+            } else if matches.is_present("no_xdp_zero_copy") {
+                Some(false)
+            } else {
+                None
+            },
+        };
+        let (config, warnings) = load_with_xdp_overrides(Path::new(path), overrides)?;
+        (Some(config), warnings)
+    } else {
+        (None, Vec::new())
+    };
+    let xdp_enabled = config.as_ref().map_or_else(
+        || !matches.is_present("no_xdp"),
+        ValidatedConfig::xdp_enabled,
+    );
+    if xdp_enabled && matches.is_present("allow_private_addr") {
+        return Err(
+            "--allow-private-addr requires --no-xdp or xdp.enabled = false in the config file"
+                .into(),
+        );
+    }
+    Ok((config, warnings))
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new_config(matches: &ArgMatches) -> Result<Option<XdpConfig>, String> {
@@ -15,15 +64,9 @@ pub(crate) fn new_config(matches: &ArgMatches) -> Result<Option<XdpConfig>, Stri
     }
     let xdp_interface = matches.value_of("xdp_interface");
     let xdp_zero_copy = matches.is_present("xdp_zero_copy");
-    let xdp_cpu_cores = matches.value_of("xdp_cpu_cores");
     let cpus =
-        if let Some(cpu_str) = xdp_cpu_cores {
-            let parsed =
-                parse_cpu_ranges(cpu_str).expect("clap validator already accepted this CPU list");
-            if parsed.is_empty() {
-                return Err(format!("--xdp-cpu-cores `{cpu_str}` selects no CPUs"));
-            }
-            Some(parsed)
+        if let Some(cpus) = cli_cpus(matches)? {
+            Some(cpus)
         } else {
             // Auto-select a single core.
             match cpu_affinity(None) {
@@ -118,6 +161,50 @@ mod tests {
                 .is_none(),
             "--no-xdp must disable XDP"
         );
+    }
+
+    #[test]
+    fn test_file_queue_references_use_cli_worker_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validator.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 1\ntpu.xdp.tx.queues = [1]\ninterfaces.primary.xdp.zero_copy = true",
+        )
+        .unwrap();
+        let default_args = DefaultArgs::default();
+        let app = add_args(clap::App::new("agave-validator"), &default_args);
+        let matches = app.get_matches_from([
+            "agave-validator",
+            "--experimental-config-file",
+            path.to_str().unwrap(),
+            "--xdp-interface",
+            "eth1",
+            "--xdp-cpu-cores",
+            "8-9",
+            "--no-xdp-zero-copy",
+        ]);
+        let (config, warnings) = load_file(&matches).unwrap();
+        assert!(warnings.is_empty());
+        let runtime = config
+            .unwrap()
+            .resolve_xdp(&[0, 8, 9].into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runtime.device(),
+            &agave_validator_config::NetworkDeviceSelector::Name("eth1".into())
+        );
+        assert!(!runtime.zero_copy());
+        assert_eq!(
+            runtime
+                .workers()
+                .iter()
+                .map(|b| (b.queue, b.cpu))
+                .collect::<Vec<_>>(),
+            [(0, 8), (1, 9)]
+        );
+        assert_eq!(runtime.sender_positions().tpu, [1]);
     }
 
     #[test]
