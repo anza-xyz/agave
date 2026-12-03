@@ -525,8 +525,8 @@ fn test_publish_held_markers_with_cached_admission(marker_first: bool) {
     if marker_first {
         results.rotate_left(1);
     }
-    // Simulate eviction of the cached marker header. The duplicate warms only
-    // admission metadata, so publishing UpdateParent must use its own header.
+    // Evict the marker cache. Publishing held markers must still preserve
+    // the effective parent in either result order.
     blockstore
         .update_parent_shred_parent_cache
         .lock()

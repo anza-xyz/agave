@@ -3794,6 +3794,35 @@ impl Blockstore {
                 .as_deref()
                 .filter(|_| matches!(location, BlockLocation::Original)),
         );
+        // Handle existing shreds before scanning held data for admission metadata.
+        if !is_trusted
+            && (Self::is_data_shred_present(&shred, slot_meta, index_meta.data())
+                || lookup.get(&(location, shred.id())).is_some())
+        {
+            let merkle_root = precomputed_merkle_root.or_else(|| shred.merkle_root().ok());
+            if let Some(merkle_root_meta) = merkle_root_metas.get(&(location, erasure_set)) {
+                if !self.check_existing_shred_consistency(
+                    lookup,
+                    slot,
+                    location,
+                    merkle_root_meta.as_ref(),
+                    &shred,
+                    merkle_root,
+                    *stricter_shred_validation_from,
+                    duplicate_shreds,
+                ) {
+                    return Err(InsertDataShredError::InvalidShred);
+                }
+            } else {
+                error!(
+                    "Merkle root meta for {erasure_set:?} at {location:?} is missing from \
+                     blockstore although shred {:?} is present. Skipping the duplicate check",
+                    shred.id(),
+                );
+            }
+            return Err(InsertDataShredError::Exists);
+        }
+
         // Reuse this view while accepted data moves from held state into the write batch.
         let mut admission_meta = if matches!(location, BlockLocation::Original)
             && deferred_shreds.is_some()
@@ -3828,31 +3857,6 @@ impl Blockstore {
         }
         if !is_trusted {
             let merkle_root = precomputed_merkle_root.or_else(|| shred.merkle_root().ok());
-            if Self::is_data_shred_present(&shred, slot_meta, index_meta.data())
-                || lookup.get(&(location, shred.id())).is_some()
-            {
-                if let Some(merkle_root_meta) = merkle_root_metas.get(&(location, erasure_set)) {
-                    if !self.check_existing_shred_consistency(
-                        lookup,
-                        slot,
-                        location,
-                        merkle_root_meta.as_ref(),
-                        &shred,
-                        merkle_root,
-                        *stricter_shred_validation_from,
-                        duplicate_shreds,
-                    ) {
-                        return Err(InsertDataShredError::InvalidShred);
-                    }
-                } else {
-                    error!(
-                        "Merkle root meta for {erasure_set:?} at {location:?} is missing from \
-                         blockstore although shred {:?} is present. Skipping the duplicate check",
-                        shred.id(),
-                    );
-                }
-                return Err(InsertDataShredError::Exists);
-            }
 
             if shred.last_in_slot() && shred_index < slot_meta.received && !slot_meta.is_full() {
                 // We got a last shred < slot_meta.received, which signals there's an alternative,
