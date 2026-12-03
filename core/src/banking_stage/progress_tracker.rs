@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn test_progress_tracker_produce_progress_message() {
         let now = Instant::now();
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let mut shared_leader_state = SharedLeaderState::new(0, None);
         let ticks_per_slot = DEFAULT_TICKS_PER_SLOT;
         let clock = SharedAlpenglowSlotClock::default();
         let slot_duration = Duration::from_millis(200);
@@ -334,12 +334,7 @@ mod tests {
         assert_eq!(message.target_bank_time_ms, 0);
 
         let expected_tick_height = 2 * ticks_per_slot;
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            None,
-            expected_tick_height,
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(None, expected_tick_height, None)));
         // Slot estimates follow the clock rather than the tick height.
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.current_slot, 0);
@@ -358,7 +353,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             None,
             expected_tick_height,
-            Some(4 * ticks_per_slot),
             Some((4, 7)),
         )));
         let message = progress_tracker.produce_progress_message(now).unwrap();
@@ -377,7 +371,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             None,
             leader_first_tick, // tick_height >= leader_first_tick_height
-            Some(leader_first_tick),
             Some((4, 7)),
         )));
         clock.update_leader(4, now - slot_duration / 20, slot_duration);
@@ -399,7 +392,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             None,
             slot_5_boundary,
-            Some(slot_5_boundary + 1),
             Some((5, 7)),
         )));
         clock.update_leader(5, now, slot_duration);
@@ -414,8 +406,7 @@ mod tests {
     #[test]
     fn test_progress_tracker_produce_progress_message_with_working_bank() {
         let now = Instant::now();
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
-        let ticks_per_slot = DEFAULT_TICKS_PER_SLOT;
+        let mut shared_leader_state = SharedLeaderState::new(0, None);
         let clock = SharedAlpenglowSlotClock::default();
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
@@ -430,7 +421,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
-            Some(4 * ticks_per_slot),
             Some((4, 7)),
         )));
 
@@ -460,7 +450,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
-            Some(4 * ticks_per_slot),
             Some((4, 7)),
         )));
         // Completing PoH ticks alone does not advance clock-based progress.
@@ -494,7 +483,6 @@ mod tests {
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(child_bank.clone()),
             child_bank.tick_height(),
-            Some(MINIMUM_SLOTS_PER_EPOCH),
             Some((MINIMUM_SLOTS_PER_EPOCH, MINIMUM_SLOTS_PER_EPOCH + 3)),
         )));
         let message = progress_tracker.produce_progress_message(now).unwrap();
@@ -583,7 +571,7 @@ mod tests {
         let alpenglow_slot_clock = SharedAlpenglowSlotClock::default();
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
-            SharedLeaderState::new(0, None, Some((4, 7))),
+            SharedLeaderState::new(0, Some((4, 7))),
             vec![],
             alpenglow_slot_clock.clone(),
         );
@@ -630,7 +618,7 @@ mod tests {
             let clock = SharedAlpenglowSlotClock::default();
             let mut tracker = ProgressTracker::new(
                 Arc::default(),
-                SharedLeaderState::new(0, None, Some((24, 27))),
+                SharedLeaderState::new(0, Some((24, 27))),
                 vec![],
                 clock.clone(),
             );
@@ -658,11 +646,10 @@ mod tests {
         ));
         let clock = SharedAlpenglowSlotClock::default();
         clock.update(0, now - Duration::from_secs(4), Duration::from_secs(1));
-        let mut shared_leader_state = SharedLeaderState::new(0, None, Some((0, 3)));
+        let mut shared_leader_state = SharedLeaderState::new(0, Some((0, 3)));
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             0,
-            None,
             Some((0, 3)),
         )));
         let mut tracker =
@@ -673,7 +660,7 @@ mod tests {
         assert_eq!(message.current_slot, bank.slot());
         assert_eq!(message.current_slot_progress, 100);
 
-        shared_leader_state.store(Arc::new(LeaderState::new(None, 0, None, Some((4, 7)))));
+        shared_leader_state.store(Arc::new(LeaderState::new(None, 0, Some((4, 7)))));
         let message = tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
         assert_eq!(message.current_slot, 3);
@@ -684,7 +671,7 @@ mod tests {
     fn test_progress_tracker_remaining_costs() {
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
-            SharedLeaderState::new(0, None, None),
+            SharedLeaderState::new(0, None),
             vec![],
             SharedAlpenglowSlotClock::default(),
         );

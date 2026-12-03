@@ -860,7 +860,7 @@ mod tests {
 
         let entries: Vec<_> = entry_receiver
             .iter()
-            .map(|(_bank, (message, _tick_height))| message.unwrap_entry())
+            .map(|working_bank_message| working_bank_message.message.unwrap_entry())
             .collect();
         assert_eq!(entries.len(), 1);
         assert!(
@@ -969,7 +969,7 @@ mod tests {
 
         let entries: Vec<_> = entry_receiver
             .iter()
-            .map(|(_bank, (message, _tick_height))| message.unwrap_entry())
+            .map(|working_bank_message| working_bank_message.message.unwrap_entry())
             .collect();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|entry| entry.transactions.len() == 1));
