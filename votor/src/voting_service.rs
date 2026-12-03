@@ -87,9 +87,12 @@ pub struct VotingService {
 }
 
 impl VotingService {
+    pub const NAME: &str = "VotingService";
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         exit: Arc<AtomicBool>,
+        exit_backpressure: Option<Arc<AtomicBool>>,
         sharable_banks: SharableBanks,
         bls_receiver: Receiver<BLSOp>,
         own_vote_sender: EvictingSender<VoteMessage>,
@@ -102,6 +105,7 @@ impl VotingService {
     ) -> Self {
         let ctx = VotingServiceContext::new(
             exit,
+            exit_backpressure,
             sharable_banks,
             bls_receiver,
             own_vote_sender,
@@ -114,7 +118,11 @@ impl VotingService {
         );
         let handler = Builder::new()
             .name("solVotorVoteSvc".to_string())
-            .spawn(move || ctx.run())
+            .spawn(move || {
+                info!("{} has started", Self::NAME);
+                ctx.run();
+                info!("{} has stopped", Self::NAME);
+            })
             .unwrap();
         Self {
             handler,
@@ -379,6 +387,7 @@ impl StandstillRefreshQueue {
 
 struct VotingServiceContext {
     exit: Arc<AtomicBool>,
+    exit_backpressure: Option<Arc<AtomicBool>>,
     sharable_banks: SharableBanks,
     bls_receiver: Receiver<BLSOp>,
     own_vote_sender: EvictingSender<VoteMessage>,
@@ -397,6 +406,7 @@ impl VotingServiceContext {
     #[allow(clippy::too_many_arguments)]
     fn new(
         exit: Arc<AtomicBool>,
+        exit_backpressure: Option<Arc<AtomicBool>>,
         sharable_banks: SharableBanks,
         bls_receiver: Receiver<BLSOp>,
         own_vote_sender: EvictingSender<VoteMessage>,
@@ -409,6 +419,7 @@ impl VotingServiceContext {
     ) -> Self {
         Self {
             exit,
+            exit_backpressure,
             sharable_banks,
             standstill_queue: StandstillRefreshQueue::default(),
             reward_vote_copies: RewardVoteCopies::default(),
@@ -425,8 +436,10 @@ impl VotingServiceContext {
     }
 
     fn run(mut self) {
-        info!("AlpenglowVotingService has started");
-        while !self.exit.load(Ordering::Relaxed) {
+        if let Some(exit_backpressure) = &self.exit_backpressure {
+            exit_backpressure.store(true, Ordering::Relaxed);
+        }
+        loop {
             self.maybe_handle_standstill_queue();
             // The standstill queue is only populated while in standstill.
             let in_standstill = !self.standstill_queue.is_empty();
@@ -450,12 +463,14 @@ impl VotingServiceContext {
                     "storing vote history failed with {e}. Consider using `--wait-to-vote-slot` \
                      when restarting.",
                 );
-                self.exit.store(true, Ordering::Relaxed);
+                break;
             }
             self.stats.maybe_report();
         }
         self.exit.store(true, Ordering::Relaxed);
-        info!("AlpenglowVotingService has stopped");
+        if let Some(exit_backpressure) = &self.exit_backpressure {
+            exit_backpressure.store(false, Ordering::Relaxed);
+        }
     }
 
     /// If more than 1 second has passed, prune and send out messages from the queue.
@@ -1089,6 +1104,7 @@ mod tests {
         (
             VotingService::new(
                 exit,
+                None,
                 sharable_banks,
                 bls_receiver,
                 own_vote_sender,

@@ -223,6 +223,7 @@ impl Tvu {
         slot_status_notifier: Option<SlotStatusNotifier>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        voting_service_exit_backpressure: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let migration_status = bank_forks.read().unwrap().migration_status();
 
@@ -530,6 +531,7 @@ impl Tvu {
 
         let voting_service = VotingService::new(
             exit.clone(),
+            voting_service_exit_backpressure,
             sharable_banks,
             bls_receiver,
             own_votes_sender.clone(),
@@ -771,6 +773,7 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            None,
         )
         .expect("assume success");
         // Blockstore intentionally works without a first-shred consumer, so deleting TVU's
