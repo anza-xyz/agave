@@ -5,7 +5,7 @@ mod runtime;
 pub use runtime::XdpRuntimeConfig;
 use {
     crate::{
-        Diagnostic, DiagnosticKind, EffectiveConfig, ValidatedConfig,
+        Diagnostic, DiagnosticKind, EffectiveConfig, NetworkDeviceSelector, ValidatedConfig,
         interface::{format_interface_path, format_label},
     },
     serde::Deserialize,
@@ -15,6 +15,53 @@ use {
 // Bound the declared worker pool while allowing headroom above
 // 256-channel NIC configurations. This limits worker count, not queue IDs.
 pub(crate) const MAX_XDP_WORKERS: usize = 512;
+
+/// Explicit validator command-line settings applied before XDP reference validation.
+#[derive(Debug, Default)]
+pub struct XdpOverrides {
+    pub disable: bool,
+    pub interface: Option<String>,
+    pub cpus: Option<Vec<usize>>,
+    pub zero_copy: Option<bool>,
+}
+
+impl XdpOverrides {
+    pub(crate) fn apply(self, config: &mut EffectiveConfig) -> Result<(), Diagnostic> {
+        if self.disable {
+            config.xdp.enabled = false;
+        }
+        // Interface overrides address the sole active interface. Validation reports
+        // missing or ambiguous interfaces using the ordinary config diagnostics.
+        if !config.xdp.enabled || config.interfaces.len() != 1 {
+            return Ok(());
+        }
+        let interface = config
+            .interfaces
+            .values_mut()
+            .next()
+            .expect("checked for exactly one interface");
+        if let Some(name) = self.interface {
+            let device = NetworkDeviceSelector::Name(name);
+            device.validate().map_err(|mut error| {
+                error.source_name = Some("--xdp-interface".to_owned());
+                error
+            })?;
+            interface.device = device;
+        }
+        if let Some(cpus) = self.cpus {
+            let workers = XdpWorkerPool::Cpus(cpus);
+            workers.validate().map_err(|mut error| {
+                error.source_name = Some("--xdp-cpu-cores".to_owned());
+                error
+            })?;
+            interface.xdp.workers = workers;
+        }
+        if let Some(zero_copy) = self.zero_copy {
+            interface.xdp.zero_copy = zero_copy;
+        }
+        Ok(())
+    }
+}
 
 /// How the XDP worker pool assigns hardware queues to CPUs.
 #[derive(Clone, Debug, Deserialize, PartialEq)]

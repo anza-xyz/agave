@@ -1,6 +1,7 @@
 # Built-in validator policy and reference for the config file format.
 #
-# The user config file overrides these built-in defaults. Unknown fields are errors.
+# Pass --experimental-config-file <PATH> to load a file at validator startup.
+# Explicit XDP flags override the file, which overrides these defaults. Unknown fields are errors.
 #
 # User config inherits fields it does not specify. Exceptions:
 # - `device` and `workers` are replaced as complete units.

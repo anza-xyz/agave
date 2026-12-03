@@ -11,10 +11,11 @@ mod xdp;
 
 pub use {
     diagnostic::{Diagnostic, DiagnosticKind, FieldPathSegment},
-    file::{ConfigDocument, DEFAULT_CONFIG, load, parse},
+    file::{ConfigDocument, DEFAULT_CONFIG, load, load_with_xdp_overrides, parse},
     interface::{NetworkDeviceSelector, NetworkInterface, RouteSelector},
     xdp::{
-        EndpointTx, QueueSelection, XdpEndpoints, XdpRuntimeConfig, XdpWorkerBinding, XdpWorkerPool,
+        EndpointTx, QueueSelection, XdpEndpoints, XdpOverrides, XdpRuntimeConfig, XdpWorkerBinding,
+        XdpWorkerPool,
     },
 };
 use {

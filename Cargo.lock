@@ -471,6 +471,7 @@ dependencies = [
  "agave-fs",
  "agave-logger",
  "agave-snapshots",
+ "agave-validator-config",
  "agave-votor",
  "agave-votor-transport",
  "agave-xdp",

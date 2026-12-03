@@ -688,7 +688,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
         Arg::with_name("allow_private_addr")
             .long("allow-private-addr")
             .takes_value(false)
-            .requires("no_xdp")
             .help("Allow contacting private ip addresses")
             .hidden(hidden_unless_forced()),
     )
@@ -777,6 +776,17 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .takes_value(true)
             .validator(|s| is_within_range(s, 1..))
             .help("Number of jemalloc arenas shared by replay and banking."),
+    )
+    .arg(
+        Arg::with_name("validator_config_file")
+            .long("experimental-config-file")
+            .takes_value(true)
+            .global(true)
+            .value_name("PATH")
+            .help(
+                "Load validator XDP settings from a TOML file. Explicit XDP flags override file \
+                 settings",
+            ),
     )
     .args(&pub_sub_config::args(/*test_validator:*/ false))
     .args(&json_rpc_config::args())

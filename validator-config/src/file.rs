@@ -1,7 +1,7 @@
 //! Configuration TOML parsing, version checks, and default merging.
 
 use {
-    crate::{Diagnostic, DiagnosticKind, FieldPathSegment, ValidatedConfig, xdp},
+    crate::{Diagnostic, DiagnosticKind, FieldPathSegment, ValidatedConfig, XdpOverrides, xdp},
     std::{fmt, ops::Range, path::Path, sync::Arc},
     toml::{
         Spanned,
@@ -72,6 +72,7 @@ impl ConfigDocument {
             Some(self.table.clone()),
             INPUT_DESCRIPTION,
             self.source_text.as_deref(),
+            XdpOverrides::default(),
         )
     }
 }
@@ -79,13 +80,27 @@ impl ConfigDocument {
 /// Load the built-in defaults merged with the user config file and validate the result.
 pub fn load(user_path: Option<&Path>) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let Some(path) = user_path else {
-        return validate_table(None, DEFAULT_DESCRIPTION, Some(DEFAULT_CONFIG));
+        return validate_table(
+            None,
+            DEFAULT_DESCRIPTION,
+            Some(DEFAULT_CONFIG),
+            XdpOverrides::default(),
+        );
     };
+    load_with_xdp_overrides(path, XdpOverrides::default())
+}
+
+/// Load a user file with explicit XDP flags taking precedence over its settings.
+/// Endpoint queue references are checked against the resulting worker pool.
+pub fn load_with_xdp_overrides(
+    path: &Path,
+    overrides: XdpOverrides,
+) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let description = path.display().to_string();
     let text =
         std::fs::read_to_string(path).map_err(|error| Diagnostic::io(&error, &description))?;
     let table = parse_table(&text, &description)?;
-    validate_table(Some(table), &description, Some(&text))
+    validate_table(Some(table), &description, Some(&text), overrides)
 }
 
 /// Parse user TOML, merge it with the built-in defaults, and validate the result.
@@ -103,7 +118,12 @@ pub fn load(user_path: Option<&Path>) -> Result<(ValidatedConfig, Vec<Diagnostic
 /// ```
 pub fn parse(text: &str) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let table = parse_table(text, INPUT_DESCRIPTION)?;
-    validate_table(Some(table), INPUT_DESCRIPTION, Some(text))
+    validate_table(
+        Some(table),
+        INPUT_DESCRIPTION,
+        Some(text),
+        XdpOverrides::default(),
+    )
 }
 
 fn parse_table(text: &str, description: &str) -> Result<toml::Table, Diagnostic> {
@@ -160,6 +180,7 @@ fn validate_table(
     user: Option<toml::Table>,
     description: &str,
     source_text: Option<&str>,
+    overrides: XdpOverrides,
 ) -> Result<(ValidatedConfig, Vec<Diagnostic>), Diagnostic> {
     let mut merged = parse_table(DEFAULT_CONFIG, DEFAULT_DESCRIPTION)?;
     remove_schema_version(&mut merged).map_err(|mut error| {
@@ -178,11 +199,18 @@ fn validate_table(
         remove_schema_version(&mut user).map_err(with_source)?;
         merge_tables(&mut merged, user, &mut Vec::new());
     }
-    let (config, mut warnings) = serde_path_to_error::deserialize(merged)
+    let mut effective = serde_path_to_error::deserialize(merged)
         .map_err(Diagnostic::schema)
-        .and_then(xdp::validate)
         .map_err(with_source)?;
-    attach_source_locations(&mut warnings, description, source_text);
+    let overridden_workers = overrides.cpus.is_some();
+    overrides.apply(&mut effective)?;
+    let (config, mut warnings) = xdp::validate(effective).map_err(with_source)?;
+    // Inactive queue warnings refer to the worker declaration.
+    if overridden_workers {
+        attach_source_locations(&mut warnings, "--xdp-cpu-cores", None);
+    } else {
+        attach_source_locations(&mut warnings, description, source_text);
+    }
     Ok((config, warnings))
 }
 

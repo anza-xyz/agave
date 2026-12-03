@@ -51,6 +51,8 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Added `--experimental-config-file <PATH>` to configure Linux XDP workers and per-component
+  transmit queues. Explicit XDP flags override the [TOML settings](validator-config/default_config.toml).
 * Changed the default account storage file format to SplitFile.
 
 ### CLI
