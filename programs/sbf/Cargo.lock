@@ -5738,6 +5738,7 @@ dependencies = [
  "rayon",
  "semver",
  "seqlock",
+ "shaq",
  "smallvec",
  "solana-account",
  "solana-address-lookup-table-interface",

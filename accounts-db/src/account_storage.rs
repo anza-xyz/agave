@@ -5,8 +5,10 @@ use {
         account_info::{AccountInfo, Offset, StorageLocation},
         account_storage_entry::AccountStorageEntry,
         accounts_db::{AccountsFileId, LoadedAccount},
+        accounts_file::AccountsFile,
         accounts_index::account_map_entry::LockedSlotListItem,
     },
+    agave_fs::FileSize,
     dashmap::DashMap,
     log::trace,
     rand::seq::SliceRandom,
@@ -183,14 +185,16 @@ impl AccountStorage {
     }
 
     /// initialize the storage map to 'all_storages'
-    pub fn initialize(&mut self, all_storages: AccountStorageMap) {
+    pub fn initialize(&self, all_storages: AccountStorageMap) {
         assert!(self.map.is_empty());
         assert!(
             self.no_shrink_in_progress(),
             "shrink is in progress! slots: {:?}",
             self.shrink_in_progress_map.read().unwrap().keys(),
         );
-        self.map = all_storages;
+        for (slot, storage) in all_storages {
+            self.map.insert(slot, storage);
+        }
     }
 
     /// remove the append vec at 'slot'
@@ -554,6 +558,22 @@ pub struct LoadedAccountAccessor {
     offset: Offset,
 }
 
+/// What reading the account on a ring needs
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl LoadedAccountAccessor {
+    /// The offset of the account's meta entry in `meta_entry_file()`
+    pub(crate) fn meta_entry_file_offset(&self) -> FileSize {
+        self.storage_entry
+            .accounts
+            .meta_entry_file_offset(self.offset)
+    }
+
+    /// The file the account is stored in
+    pub(crate) fn accounts_file(&self) -> &AccountsFile {
+        &self.storage_entry.accounts
+    }
+}
+
 impl LoadedAccountAccessor {
     pub(crate) fn get_account_shared_data_if(
         &mut self,
@@ -720,7 +740,7 @@ mod tests {
     #[should_panic(expected = "shrink is in progress!")]
     fn test_initialize_fail() {
         let (_temp_dir, sample) = new_test_storage();
-        let mut storage = AccountStorage::default();
+        let storage = AccountStorage::default();
         storage
             .shrink_in_progress_map
             .write()

@@ -20,6 +20,8 @@
 
 mod accounts_db_config;
 mod geyser_plugin_utils;
+mod prefetch;
+mod ring_account_read;
 pub(crate) mod stats;
 pub(crate) mod tests;
 
@@ -38,11 +40,14 @@ use {
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
         accounts_cache::{AccountsCache, CachedAccount, SlotCache},
-        accounts_db::stats::{
-            AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
-            ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
-            StoreAccountsForFlushStats, StoreAccountsForShrinkStats, StoreAccountsForSquashStats,
-            StoreAccountsUnfrozenStats, WriteAccountsToCacheStats,
+        accounts_db::{
+            prefetch::{AccountsPrefetcher, PrefetchDb},
+            stats::{
+                AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
+                ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
+                StoreAccountsForFlushStats, StoreAccountsForShrinkStats,
+                StoreAccountsForSquashStats, StoreAccountsUnfrozenStats, WriteAccountsToCacheStats,
+            },
         },
         accounts_file::{self, AccountsFileProvider},
         accounts_hash::{AccountLtHash, AccountsLtHash, ZERO_LAMPORT_ACCOUNT_LT_HASH},
@@ -630,8 +635,12 @@ type AccountInfoAccountsIndex = AccountsIndex<AccountInfo, AccountInfo>;
 // This structure handles the load/store of the accounts
 #[derive(Debug)]
 pub struct AccountsDb {
+    /// Loads accounts into the read cache in the background. See `prefetch_accounts`. Declared
+    /// first so its thread stops before the rest of the db drops.
+    prefetcher: AccountsPrefetcher,
+
     /// Keeps tracks of index into AppendVec on a per slot basis
-    pub accounts_index: AccountInfoAccountsIndex,
+    pub accounts_index: Arc<AccountInfoAccountsIndex>,
 
     /// Some(offset) iff we want to squash old append vecs together into 'ancient append vecs'
     /// Some(offset) means for slots up to (max_slot - (slots_per_epoch - 'offset')), put them in ancient append vecs
@@ -641,13 +650,13 @@ pub struct AccountsDb {
     /// true iff we want to skip the initial hash calculation on startup
     pub skip_initial_hash_calc: bool,
 
-    pub storage: AccountStorage,
+    pub storage: Arc<AccountStorage>,
 
-    pub accounts_cache: AccountsCache,
+    pub accounts_cache: Arc<AccountsCache>,
 
     write_cache_limit_bytes: Option<u64>,
 
-    read_only_accounts_cache: ReadOnlyAccountsCache,
+    read_only_accounts_cache: Arc<ReadOnlyAccountsCache>,
 
     /// distribute the accounts across storage lists
     pub next_id: AtomicAccountsFileId,
@@ -784,7 +793,7 @@ impl AccountsDb {
         exit: Arc<AtomicBool>,
     ) -> Self {
         let accounts_index_config = accounts_db_config.index.unwrap_or_default();
-        let accounts_index = AccountsIndex::new(&accounts_index_config, exit);
+        let accounts_index = Arc::new(AccountsIndex::new(&accounts_index_config, exit));
 
         let (paths, temp_paths) = if paths.is_empty() {
             // Create a temporary set of accounts directories, used primarily
@@ -816,7 +825,26 @@ impl AccountsDb {
             .build()
             .expect("new rayon threadpool");
 
+        let storage = Arc::default();
+        let accounts_cache = Arc::default();
+        let read_only_accounts_cache = Arc::new(ReadOnlyAccountsCache::new(
+            read_cache_size.0,
+            read_cache_size.1,
+            read_cache_evict_sample_size,
+            read_cache_num_shards,
+        ));
+        let prefetcher = AccountsPrefetcher::new(
+            PrefetchDb {
+                accounts_index: Arc::clone(&accounts_index),
+                storage: Arc::clone(&storage),
+                accounts_cache: Arc::clone(&accounts_cache),
+                read_only_accounts_cache: Arc::clone(&read_only_accounts_cache),
+            },
+            accounts_db_config.enable_accounts_prefetch,
+        );
+
         let new = Self {
+            prefetcher,
             accounts_index,
             paths,
             bank_hash_details_dir: accounts_db_config.bank_hash_details_dir,
@@ -834,20 +862,15 @@ impl AccountsDb {
             scan_tracker: ScanTracker::default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
-            read_only_accounts_cache: ReadOnlyAccountsCache::new(
-                read_cache_size.0,
-                read_cache_size.1,
-                read_cache_evict_sample_size,
-                read_cache_num_shards,
-            ),
+            read_only_accounts_cache,
             write_cache_limit_bytes: accounts_db_config.write_cache_limit_bytes,
             partitioned_epoch_rewards_config: accounts_db_config.partitioned_epoch_rewards_config,
             verify_index: accounts_db_config.verify_index,
             scan_filter_for_shrinking: accounts_db_config.scan_filter_for_shrinking,
             thread_pool_background,
             active_stats: ActiveStats::default(),
-            storage: AccountStorage::default(),
-            accounts_cache: AccountsCache::default(),
+            storage,
+            accounts_cache,
             uncleaned_pubkeys: DashMap::default(),
             next_id: AtomicAccountsFileId::new(0),
             shrink_candidate_slots: Mutex::new(ShrinkCandidates::default()),
@@ -4132,6 +4155,7 @@ impl AccountsDb {
             );
 
             self.load_account_stats.report();
+            self.prefetcher.report_stats();
         }
     }
 

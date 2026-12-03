@@ -3597,6 +3597,119 @@ fn test_load_with_read_only_accounts_cache() {
     assert_eq!(slot, 3);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_prefetch_accounts_populates_read_cache() {
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
+
+    let account_key = Pubkey::new_unique();
+    let account = AccountSharedData::new_with_data(42, vec![0; 1], &Pubkey::default());
+    db.store_for_tests((0, &[(&account_key, &account)][..]));
+    db.add_root_and_flush_write_cache(0);
+    assert!(!db.read_only_accounts_cache.contains_key(&account_key));
+
+    db.prefetch_accounts(&[account_key]);
+
+    let timer = Instant::now();
+    while !db.read_only_accounts_cache.contains_key(&account_key) {
+        assert!(
+            timer.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the prefetch to land",
+        );
+        sleep(Duration::from_millis(1));
+    }
+    let (prefetched, _slot) = db
+        .read_only_accounts_cache
+        .load(&account_key, |_slot| true)
+        .unwrap();
+    assert_eq!(prefetched, account);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_prefetch_accounts_large_account() {
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
+
+    // too large for the meta entry read, so the prefetch also reads its data entry
+    let account_key = Pubkey::new_unique();
+    let data: Vec<_> = (0..10_000).map(|i| i as u8).collect();
+    let account = AccountSharedData::new_with_data(42, data, &Pubkey::new_unique());
+    db.store_for_tests((0, &[(&account_key, &account)][..]));
+    db.add_root_and_flush_write_cache(0);
+    assert!(!db.read_only_accounts_cache.contains_key(&account_key));
+
+    db.prefetch_accounts(&[account_key]);
+
+    let timer = Instant::now();
+    while !db.read_only_accounts_cache.contains_key(&account_key) {
+        assert!(
+            timer.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the prefetch to land",
+        );
+        sleep(Duration::from_millis(1));
+    }
+    let (prefetched, _slot) = db
+        .read_only_accounts_cache
+        .load(&account_key, |_slot| true)
+        .unwrap();
+    assert_eq!(prefetched, account);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_prefetch_accounts_skips_cached() {
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
+
+    let read_cached_key = Pubkey::new_unique();
+    let write_cached_key = Pubkey::new_unique();
+    let account = AccountSharedData::new_with_data(42, vec![0; 1], &Pubkey::default());
+
+    // one account flushed to storage and then loaded back into the read cache...
+    db.store_for_tests((0, &[(&read_cached_key, &account)][..]));
+    db.add_root_and_flush_write_cache(0);
+    db.load(
+        &Ancestors::default(),
+        &read_cached_key,
+        PopulateReadCache::True,
+        NO_LOAD_FILTER,
+    )
+    .unwrap();
+    // ...and one left sitting in the write cache
+    db.store_for_tests((1, &[(&write_cached_key, &account)][..]));
+
+    db.prefetch_accounts(&[read_cached_key, write_cached_key]);
+
+    // a skip changes nothing else, so only the stats show it
+    let stats = &db.prefetcher.stats;
+    let timer = Instant::now();
+    while stats.num_skipped_cached.load(Ordering::Relaxed) < 2 {
+        assert!(
+            timer.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the prefetch to run",
+        );
+        sleep(Duration::from_millis(1));
+    }
+    assert_eq!(stats.num_issued.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn test_load_filter_with_open_accounts() {
     let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);

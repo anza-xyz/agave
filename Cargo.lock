@@ -7048,6 +7048,7 @@ dependencies = [
  "rayon",
  "semver 1.0.28",
  "seqlock",
+ "shaq",
  "smallvec",
  "solana-account",
  "solana-accounts-db",
