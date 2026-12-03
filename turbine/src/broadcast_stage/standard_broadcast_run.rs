@@ -44,8 +44,8 @@ pub struct StandardBroadcastRun {
     double_merkle_leaves: Vec<Hash>,
     next_shred_index: u32,
     next_code_index: u32,
-    // If last_tick_height has reached bank.max_tick_height() for this slot
-    // and so the slot is completed and all shreds are already broadcast.
+    // If the final tick of this slot has been received, so the slot is
+    // completed and all shreds are already broadcast.
     completed: bool,
     process_shreds_stats: ProcessShredsStats,
     transmit_shreds_stats: Arc<Mutex<SlotBroadcastStats<TransmitShredsStats>>>,
@@ -340,7 +340,7 @@ impl StandardBroadcastRun {
         let ReceiveResults {
             item,
             bank,
-            last_tick_height,
+            is_last_in_slot,
         } = receive_results;
         let component = match item {
             BroadcastItem::SlotStart => None,
@@ -407,12 +407,13 @@ impl StandardBroadcastRun {
         }
 
         // 2) Convert entries to shreds and coding shreds
-        let is_last_in_slot = last_tick_height == bank.max_tick_height();
-        // Calculate how many ticks have already occurred in this slot, the
-        // possible range of values is [0, bank.ticks_per_slot()]
-        let reference_tick = last_tick_height
-            .saturating_add(bank.ticks_per_slot())
-            .saturating_sub(bank.max_tick_height());
+        // The number of ticks that have already occurred in this slot. A block has a single
+        // tick, the final one, so this is either none or all of them.
+        let reference_tick = if is_last_in_slot {
+            bank.ticks_per_slot()
+        } else {
+            0
+        };
 
         let mut shreds = if maybe_send_header {
             let header = BlockComponent::new_block_header(self.parent, self.parent_block_id);
@@ -480,7 +481,7 @@ impl StandardBroadcastRun {
 
         self.process_shreds_stats += *process_stats;
 
-        if last_tick_height == bank.max_tick_height() {
+        if is_last_in_slot {
             self.report_and_reset_stats(false);
             self.completed = true;
 
@@ -789,10 +790,8 @@ mod test {
         let (socket_sender, socket_receiver) = bounded(1024);
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
-        let slot_start_tick_height = bank.tick_height() + 3;
-        let expected_reference_tick = slot_start_tick_height
-            .saturating_add(bank.ticks_per_slot())
-            .saturating_sub(bank.max_tick_height()) as u8;
+        // Only the final tick of a slot carries a non-zero reference tick.
+        let expected_reference_tick = 0;
 
         run.process_receive_results(
             &leader_keypair,
@@ -804,7 +803,7 @@ mod test {
             ReceiveResults {
                 item: BroadcastItem::SlotStart,
                 bank: bank.clone(),
-                last_tick_height: slot_start_tick_height,
+                is_last_in_slot: false,
             },
             &mut ProcessShredsStats::default(),
         )
@@ -843,7 +842,7 @@ mod test {
             ReceiveResults {
                 item: BroadcastItem::SlotStart,
                 bank: bank.clone(),
-                last_tick_height: bank.tick_height(),
+                is_last_in_slot: false,
             },
             &mut ProcessShredsStats::default(),
         )
@@ -865,7 +864,7 @@ mod test {
             ReceiveResults {
                 item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
                 bank: bank.clone(),
-                last_tick_height: slot_start_tick_height + 1,
+                is_last_in_slot: false,
             },
             &mut ProcessShredsStats::default(),
         )
@@ -910,7 +909,7 @@ mod test {
         let receive_results = ReceiveResults {
             item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
             bank: bank.clone(),
-            last_tick_height: bank.tick_height() + ticks.len() as u64,
+            is_last_in_slot: false,
         };
         let (socket_sender, _socket_receiver) = bounded(1024);
         let (blockstore_sender, _blockstore_receiver) = bounded(1024);
@@ -991,7 +990,7 @@ mod test {
         let receive_results = ReceiveResults {
             item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks0.clone())),
             bank: bank1.clone(),
-            last_tick_height: bank1.tick_height() + ticks0.len() as u64,
+            is_last_in_slot: false,
         };
 
         // Step 1: Make an incomplete transmission for slot 1
@@ -1072,7 +1071,7 @@ mod test {
         let receive_results = ReceiveResults {
             item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks1.clone())),
             bank: bank2.clone(),
-            last_tick_height: bank2.tick_height() + ticks1.len() as u64,
+            is_last_in_slot: false,
         };
         standard_broadcast_run
             .test_process_receive_results(
@@ -1144,16 +1143,14 @@ mod test {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut last_tick_height = bank.tick_height();
         let mut standard_broadcast_run =
             StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         let mut process_ticks = |num_ticks| {
             let ticks = create_ticks(num_ticks, 0, genesis_config.hash());
-            last_tick_height += ticks.len() as u64;
             let receive_results = ReceiveResults {
                 item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks)),
                 bank: bank.clone(),
-                last_tick_height,
+                is_last_in_slot: false,
             };
             standard_broadcast_run
                 .process_receive_results(
@@ -1212,7 +1209,7 @@ mod test {
         let receive_results = ReceiveResults {
             item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
             bank: bank.clone(),
-            last_tick_height: bank.tick_height() + ticks.len() as u64,
+            is_last_in_slot: true,
         };
 
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
@@ -1277,7 +1274,7 @@ mod test {
                 ReceiveResults {
                     item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
                     bank: bank1.clone(),
-                    last_tick_height: bank1.tick_height() + ticks.len() as u64,
+                    is_last_in_slot: false,
                 },
                 &mut ProcessShredsStats::default(),
             )
@@ -1296,7 +1293,7 @@ mod test {
                 ReceiveResults {
                     item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
                     bank: bank1.clone(),
-                    last_tick_height: bank1.tick_height() + ticks.len() as u64,
+                    is_last_in_slot: false,
                 },
                 &mut ProcessShredsStats::default(),
             )
@@ -1320,7 +1317,7 @@ mod test {
                 ReceiveResults {
                     item: BroadcastItem::Component(BlockComponent::EntryBatch(ticks.clone())),
                     bank: bank2,
-                    last_tick_height: bank1.tick_height() + ticks.len() as u64,
+                    is_last_in_slot: false,
                 },
                 &mut ProcessShredsStats::default(),
             )

@@ -108,7 +108,14 @@ pub enum PohRecorderError {
 
 pub(crate) type Result<T> = std::result::Result<T, PohRecorderError>;
 
-pub type WorkingBankMessage = (Arc<Bank>, (RecorderMessage, u64));
+/// A message for the broadcast pipeline, produced by `PohRecorder` for a working bank.
+#[derive(Clone, Debug)]
+pub struct WorkingBankMessage {
+    pub bank: Arc<Bank>,
+    pub message: RecorderMessage,
+    /// True only for the final tick, which completes the bank's slot.
+    pub is_last_in_slot: bool,
+}
 
 pub struct Record {
     pub mixin: Hash,
@@ -280,7 +287,6 @@ impl PohRecorder {
     }
 
     fn send_recorder_message(&mut self, message: RecorderMessage) -> Result<()> {
-        let tick_height = self.tick_height();
         let working_bank = self
             .working_bank
             .as_ref()
@@ -288,7 +294,11 @@ impl PohRecorder {
 
         send_working_bank_message(
             &self.working_bank_sender,
-            (working_bank.bank.clone(), (message, tick_height)),
+            WorkingBankMessage {
+                bank: working_bank.bank.clone(),
+                message,
+                is_last_in_slot: false,
+            },
         )?;
 
         Ok(())
@@ -310,7 +320,6 @@ impl PohRecorder {
             self.metrics.report_metrics_us += report_metrics_us;
         }
 
-        let tick_height = self.tick_height();
         let working_bank = self
             .working_bank
             .as_ref()
@@ -326,18 +335,16 @@ impl PohRecorder {
 
         let (send_entry_res, send_entry_us) = measure_us!(send_working_bank_message(
             &self.working_bank_sender,
-            (
-                working_bank.bank.clone(),
-                (
-                    Entry {
-                        num_hashes: 1,
-                        hash: entry_hash,
-                        transactions,
-                    }
-                    .into(),
-                    tick_height,
-                ),
-            ),
+            WorkingBankMessage {
+                bank: working_bank.bank.clone(),
+                message: Entry {
+                    num_hashes: 1,
+                    hash: entry_hash,
+                    transactions,
+                }
+                .into(),
+                is_last_in_slot: false,
+            },
         ));
         self.metrics.send_entry_us += send_entry_us;
         send_entry_res?;
@@ -494,14 +501,14 @@ impl PohRecorder {
         footer.bank_hash = working_bank.bank.hash();
 
         let footer = VersionedBlockMarker::from_block_footer(footer);
-        let footer_message = (
-            RecorderMessage::Marker(footer),
-            working_bank.bank.max_tick_height() - 1,
-        );
-
+        // The footer precedes the final tick, so it does not complete the slot.
         send_working_bank_message(
             &self.working_bank_sender,
-            (working_bank.bank.clone(), footer_message),
+            WorkingBankMessage {
+                bank: working_bank.bank.clone(),
+                message: RecorderMessage::Marker(footer),
+                is_last_in_slot: false,
+            },
         )
         .map_err(|err| {
             error!(
@@ -541,11 +548,7 @@ impl PohRecorder {
         self.start_bank_id
     }
 
-    pub fn tick_alpenglow(
-        &mut self,
-        slot_max_tick_height: u64,
-        footer: BlockFooterV1,
-    ) -> Result<()> {
+    pub fn tick_alpenglow(&mut self, footer: BlockFooterV1) -> Result<()> {
         self.last_entry_hash = hash(self.last_entry_hash.as_ref());
 
         let working_bank = self
@@ -562,11 +565,16 @@ impl PohRecorder {
         });
         send_working_bank_message(
             &self.working_bank_sender,
-            (working_bank.bank.clone(), (tick, slot_max_tick_height)),
+            WorkingBankMessage {
+                bank: working_bank.bank.clone(),
+                message: tick,
+                is_last_in_slot: true,
+            },
         )?;
 
         info!(
-            "poh_record: max_tick_height {slot_max_tick_height} reached, clearing working_bank {}",
+            "poh_record: max_tick_height {} reached, clearing working_bank {}",
+            working_bank.bank.max_tick_height(),
             working_bank.bank.slot()
         );
         let completed_bank = working_bank.bank.clone_without_scheduler();
@@ -740,7 +748,7 @@ mod tests {
             bank_to_freeze.freeze();
         });
         poh_recorder
-            .tick_alpenglow(bank.max_tick_height(), test_footer())
+            .tick_alpenglow(test_footer())
             .unwrap();
         freezer.join().unwrap();
     }
@@ -786,7 +794,7 @@ mod tests {
         });
 
         let err = poh_recorder
-            .tick_alpenglow(bank.max_tick_height(), test_footer())
+            .tick_alpenglow(test_footer())
             .unwrap_err();
         freezer.join().unwrap();
 
@@ -806,7 +814,7 @@ mod tests {
             new_alpenglow_recorder_for_bank(bank.clone(), blockstore);
 
         let err = poh_recorder
-            .tick_alpenglow(bank.max_tick_height(), test_footer())
+            .tick_alpenglow(test_footer())
             .unwrap_err();
 
         assert!(matches!(
@@ -850,7 +858,7 @@ mod tests {
         // Collect what was sent to broadcast. For each marker, note how many entries preceded it.
         let mut entries = vec![];
         let mut markers = vec![];
-        while let Ok((_bank, (message, _tick_height))) = entry_receiver.try_recv() {
+        while let Ok(WorkingBankMessage { message, .. }) = entry_receiver.try_recv() {
             match message {
                 RecorderMessage::Entry(entry) => entries.push(entry),
                 RecorderMessage::Marker(marker) => markers.push((entries.len(), marker)),
@@ -1105,9 +1113,9 @@ mod tests {
         poh_recorder
             .set_bank_and_send_slot_start(BankWithScheduler::new_without_scheduler(bank.clone()))
             .unwrap();
-        let (_, (message, tick_height)) = receiver.recv().unwrap();
-        assert!(matches!(message, RecorderMessage::SlotStart));
-        assert_eq!(tick_height, poh_recorder.tick_height());
+        let slot_start = receiver.recv().unwrap();
+        assert!(matches!(slot_start.message, RecorderMessage::SlotStart));
+        assert!(!slot_start.is_last_in_slot);
 
         poh_recorder
             .record(
@@ -1116,9 +1124,13 @@ mod tests {
                 vec![VersionedTransaction::default()],
             )
             .unwrap();
-        let (message_bank, (message, record_tick_height)) = receiver.recv().unwrap();
+        let WorkingBankMessage {
+            bank: message_bank,
+            message,
+            is_last_in_slot,
+        } = receiver.recv().unwrap();
         assert_eq!(message_bank.bank_id(), bank.bank_id());
-        assert_eq!(record_tick_height, tick_height);
+        assert!(!is_last_in_slot);
         assert!(matches!(
             message,
             RecorderMessage::Entry(Entry {
@@ -1171,15 +1183,15 @@ mod tests {
 
         complete_alpenglow_block(&mut poh_recorder, &bank);
 
-        let (_, (footer, footer_tick_height)) = receiver.recv().unwrap();
-        assert!(matches!(footer, RecorderMessage::Marker(_)));
-        assert_eq!(footer_tick_height, bank.max_tick_height() - 1);
-        let (_, (tick, tick_height)) = receiver.recv().unwrap();
+        let footer = receiver.recv().unwrap();
+        assert!(matches!(footer.message, RecorderMessage::Marker(_)));
+        assert!(!footer.is_last_in_slot);
+        let tick = receiver.recv().unwrap();
         assert!(matches!(
-            tick,
+            tick.message,
             RecorderMessage::Entry(Entry { transactions, .. }) if transactions.is_empty()
         ));
-        assert_eq!(tick_height, bank.max_tick_height());
+        assert!(tick.is_last_in_slot);
         assert!(!poh_recorder.has_bank());
         assert_eq!(poh_recorder.start_bank_id(), bank.bank_id());
     }
