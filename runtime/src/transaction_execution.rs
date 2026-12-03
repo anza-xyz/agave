@@ -513,12 +513,11 @@ mod tests {
                 Err(TransactionError::BlockhashNotFound),
             ),
         };
-        let mut batch = TransactionBatch::new(
+        let batch = TransactionBatch::new_unlocked(
             vec![Ok(()); 1],
             &bank,
             OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
         );
-        batch.set_needs_unlock(false);
         let batch = TransactionBatchWithIndexes {
             batch,
             transaction_indexes: vec![],

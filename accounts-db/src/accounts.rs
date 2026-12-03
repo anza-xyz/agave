@@ -290,21 +290,32 @@ impl Accounts {
     #[must_use]
     pub fn lock_accounts<'a>(
         &self,
-        txs: impl Iterator<Item = &'a (impl TransactionWithMeta + 'a)>,
+        txs: impl Iterator<Item = &'a (impl TransactionWithMeta + 'a)> + Clone,
         results: impl Iterator<Item = Result<()>>,
         tx_account_lock_limits: TransactionAccountLockLimits,
     ) -> Vec<Result<()>> {
         // Validate the account locks, then get keys and is_writable if successful validation.
+        let validated_results = txs.clone().zip(results).map(|(tx, result)| {
+            result.and_then(|_| {
+                let limit = tx_account_lock_limits.for_version(tx.version())?;
+                validate_account_locks(tx.account_keys(), limit)
+            })
+        });
+        self.lock_validated_accounts(txs, validated_results)
+    }
+
+    /// Like `lock_accounts`, for transactions whose account locks were already validated.
+    #[must_use]
+    pub fn lock_validated_accounts<'a>(
+        &self,
+        txs: impl Iterator<Item = &'a (impl TransactionWithMeta + 'a)>,
+        validated_results: impl Iterator<Item = Result<()>>,
+    ) -> Vec<Result<()>> {
         // We collect to fully evaluate before taking the account_locks mutex.
         let validated_batch_keys = txs
-            .zip(results)
+            .zip(validated_results)
             .map(|(tx, result)| {
-                result
-                    .and_then(|_| {
-                        let limit = tx_account_lock_limits.for_version(tx.version())?;
-                        validate_account_locks(tx.account_keys(), limit)
-                    })
-                    .map(|_| TransactionAccountLocksIterator::new(tx).accounts_with_is_writable())
+                result.map(|_| TransactionAccountLocksIterator::new(tx).accounts_with_is_writable())
             })
             .collect::<Vec<_>>();
 

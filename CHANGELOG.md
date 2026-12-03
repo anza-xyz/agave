@@ -69,6 +69,9 @@ Release channels have their own copy of this changelog:
 #### Changes
 
 * Changed the default account storage file format to SplitFile.
+* Banking stage no longer takes bank account locks when executing transactions as leader. The
+  scheduler keeps conflicting batches from running concurrently. External scheduler implementations
+  also have to have the same behaviour.
 
 ### CLI
 

@@ -5209,6 +5209,58 @@ fn assert_tx_v1_account_lock_limit_activation(
 }
 
 #[test]
+fn test_prepare_unlocked_batch_with_results() {
+    let (genesis_config, mint_keypair) = create_genesis_config(500);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    // A transfer locks three accounts: payer, recipient and the system program.
+    bank.transaction_account_lock_limit = Some(3);
+    let transfer =
+        |to: &Pubkey| system_transaction::transfer(&mint_keypair, to, 1, genesis_config.hash());
+
+    let valid = transfer(&Pubkey::new_unique());
+    let mut too_many_accounts = transfer(&Pubkey::new_unique());
+    too_many_accounts
+        .message
+        .account_keys
+        .push(Pubkey::new_unique());
+    let txs: Vec<_> = [
+        valid.clone(),
+        valid,
+        too_many_accounts,
+        transfer(&Pubkey::new_unique()),
+    ]
+    .into_iter()
+    .map(RuntimeTransaction::from_transaction_for_tests)
+    .collect();
+    let earlier_results = [
+        Ok(()),
+        Ok(()),
+        Ok(()),
+        Err(TransactionError::WouldExceedMaxBlockCostLimit),
+    ];
+
+    let batch = bank.prepare_unlocked_batch_with_results(&txs, earlier_results.into_iter());
+    assert_eq!(
+        batch.lock_results(),
+        &vec![
+            Ok(()),
+            Err(TransactionError::AlreadyProcessed),
+            Err(TransactionError::TooManyAccountLocks),
+            Err(TransactionError::WouldExceedMaxBlockCostLimit),
+        ]
+    );
+
+    // The batch holds no locks, so its accounts can still be locked.
+    assert_eq!(bank.try_lock_accounts(&txs[..1]), vec![Ok(())]);
+    // Dropping it must not release the lock taken above.
+    drop(batch);
+    assert_eq!(
+        bank.try_lock_accounts(&txs[..1]),
+        vec![Err(TransactionError::AccountInUse)]
+    );
+}
+
+#[test]
 fn test_process_transaction_with_too_many_account_locks() {
     agave_logger::setup();
     let (genesis_config, mint_keypair) = create_genesis_config(500);
