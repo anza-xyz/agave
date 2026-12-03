@@ -1066,7 +1066,6 @@ impl Validator {
         let (poh_recorder, entry_receiver) = {
             let bank = &bank_forks.read().unwrap().working_bank();
             PohRecorder::new_with_clear_signal(
-                bank.tick_height(),
                 bank.last_blockhash(),
                 bank.clone(),
                 None,
