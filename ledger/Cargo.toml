@@ -150,5 +150,10 @@ test-case = { workspace = true }
 name = "make_shreds_from_entries"
 harness = false
 
+[[bench]]
+name = "transaction_status_lookup"
+harness = false
+required-features = ["agave-unstable-api"]
+
 [lints]
 workspace = true

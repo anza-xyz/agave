@@ -69,9 +69,11 @@ use {
     solana_sha256_hasher::hashv,
     solana_signature::Signature,
     solana_signer::Signer,
+    solana_storage_proto::transaction_status::{StatusDecodeError, decode_transaction_status},
     solana_svm_transaction::svm_message::SVMMessage,
     solana_time_utils::timestamp,
     solana_transaction::{TransactionVerificationMode, versioned::VersionedTransaction},
+    solana_transaction_error::TransactionResult,
     solana_transaction_status::{
         ConfirmedTransactionStatusWithSignature, ConfirmedTransactionWithStatusMeta, EntrySummary,
         RewardsAndNumPartitions, TransactionStatusMeta, TransactionWithStatusMeta,
@@ -4509,6 +4511,27 @@ impl Blockstore {
             .and_then(|meta| meta.try_into().ok()))
     }
 
+    /// Returns `None` when the record is absent or its transaction error
+    /// encoding cannot be decoded. Invalid outer protobuf framing or an
+    /// invalid `err` message produces an error.
+    ///
+    /// Unrelated fields are skipped according to their encoded wire type;
+    /// their schema and nested contents are not validated.
+    fn read_transaction_result(
+        &self,
+        index: (Signature, Slot),
+    ) -> Result<Option<TransactionResult<()>>> {
+        let Some(bytes) = self.transaction_status_cf.get_slice(index)? else {
+            return Ok(None);
+        };
+
+        match decode_transaction_status(bytes.as_ref()) {
+            Ok(status) => Ok(Some(status)),
+            Err(StatusDecodeError::Protobuf(error)) => Err(error.into()),
+            Err(StatusDecodeError::TransactionErrorEncoding(_)) => Ok(None),
+        }
+    }
+
     #[inline]
     fn write_transaction_status_helper<'a, F>(
         &self,
@@ -4648,12 +4671,24 @@ impl Blockstore {
         (lowest_cleanup_slot, lowest_available_slot)
     }
 
-    // Returns a transaction status, as well as a loop counter for unit testing
+    // Returns full transaction metadata and an iteration count for tests.
     fn get_transaction_status_with_counter(
         &self,
         signature: Signature,
         confirmed_unrooted_slots: &HashSet<Slot>,
     ) -> Result<(Option<(Slot, TransactionStatusMeta)>, u64)> {
+        self.get_transaction_status_with_reader(signature, confirmed_unrooted_slots, |index| {
+            self.read_transaction_status(index)
+        })
+    }
+
+    // Returns a transaction status, as well as a loop counter for unit testing
+    fn get_transaction_status_with_reader<T>(
+        &self,
+        signature: Signature,
+        confirmed_unrooted_slots: &HashSet<Slot>,
+        read_status: impl FnOnce((Signature, Slot)) -> Result<Option<T>>,
+    ) -> Result<(Option<(Slot, T)>, u64)> {
         let mut counter = 0;
         let (lock, _) = self.ensure_lowest_cleanup_slot();
         let first_available_block = self.get_first_available_block()?;
@@ -4671,11 +4706,7 @@ impl Blockstore {
             if !self.is_root(slot) && !confirmed_unrooted_slots.contains(&slot) {
                 continue;
             }
-            let status = self
-                .transaction_status_cf
-                .get_protobuf((signature, slot))?
-                .and_then(|status| status.try_into().ok())
-                .map(|status| (slot, status));
+            let status = read_status((signature, slot))?.map(|status| (slot, status));
             return Ok((status, counter));
         }
 
@@ -4689,6 +4720,33 @@ impl Blockstore {
         signature: Signature,
     ) -> Result<Option<(Slot, TransactionStatusMeta)>> {
         self.get_transaction_status(signature, &HashSet::default())
+    }
+
+    /// Returns the transaction result for a rooted record.
+    ///
+    /// Uses the same slot-selection rules as `get_rooted_transaction_status`.
+    /// Unrelated metadata contents are not validated; see
+    /// `Self::read_transaction_result`.
+    pub fn get_rooted_transaction_result(
+        &self,
+        signature: Signature,
+    ) -> Result<Option<(Slot, TransactionResult<()>)>> {
+        self.get_transaction_result(signature, &HashSet::default())
+    }
+
+    /// Returns the transaction result from the first eligible record.
+    ///
+    /// Uses the same slot-selection rules as `get_transaction_status`.
+    /// Unrelated metadata fields are not validated.
+    fn get_transaction_result(
+        &self,
+        signature: Signature,
+        confirmed_unrooted_slots: &HashSet<Slot>,
+    ) -> Result<Option<(Slot, TransactionResult<()>)>> {
+        self.get_transaction_status_with_reader(signature, confirmed_unrooted_slots, |index| {
+            self.read_transaction_result(index)
+        })
+        .map(|(status, _)| status)
     }
 
     /// Returns a transaction status
@@ -4811,23 +4869,56 @@ impl Blockstore {
         Ok(signatures)
     }
 
-    fn get_block_signatures_rev(&self, slot: Slot) -> Result<Vec<Signature>> {
-        let block = self.get_complete_block(slot, false).map_err(|err| {
-            BlockstoreError::Io(IoError::other(format!("Unable to get block: {err}")))
-        })?;
+    /// Finds the first eligible transaction-status record's slot.
+    ///
+    /// Record existence determines the match. Metadata bytes are not decoded
+    /// or validated, including the transaction error field.
+    fn find_transaction_slot(
+        &self,
+        signature: Signature,
+        confirmed_unrooted_slots: &HashSet<Slot>,
+    ) -> Result<Option<Slot>> {
+        self.get_transaction_status_with_reader(signature, confirmed_unrooted_slots, |_| {
+            Ok(Some(()))
+        })
+        .map(|(entry, _)| entry.map(|(slot, ())| slot))
+    }
 
-        Ok(block
-            .transactions
-            .into_iter()
-            .rev()
-            .filter_map(|transaction_with_meta| {
-                transaction_with_meta
-                    .transaction
-                    .signatures
-                    .into_iter()
-                    .next()
-            })
-            .collect())
+    fn get_block_signatures_rev(&self, slot: Slot) -> Result<Vec<Signature>> {
+        let result: Result<Vec<Signature>> = (|| {
+            let slot_meta = self
+                .meta(slot)?
+                .filter(|meta| meta.is_full())
+                .ok_or(BlockstoreError::SlotUnavailable)?;
+
+            let (components, _, _) = self.get_slot_components_with_shred_info(
+                slot,
+                u64::from(slot_meta.replay_fec_set_index),
+                /* allow_dead_slots */ false,
+            )?;
+
+            if components.is_empty() {
+                return Err(BlockstoreError::SlotUnavailable);
+            }
+
+            let mut signatures: Vec<Signature> = components
+                .into_iter()
+                .filter_map(|component| match component {
+                    BlockComponent::EntryBatch(entries) => Some(entries),
+                    BlockComponent::BlockMarker(_) => None,
+                })
+                .flatten()
+                .flat_map(|entry| entry.transactions)
+                .filter_map(|transaction| transaction.signatures.into_iter().next())
+                .collect();
+
+            signatures.reverse();
+            Ok(signatures)
+        })();
+
+        result.map_err(|err| {
+            BlockstoreError::Io(IoError::other(format!("Unable to get block: {err}")))
+        })
     }
 
     pub fn get_confirmed_signatures_for_address2(
@@ -4870,11 +4961,11 @@ impl Blockstore {
         let (slot, mut before_excluded_signatures) = match before {
             None => (highest_slot, None),
             Some(before) => {
-                let transaction_status =
-                    self.get_transaction_status(before, &confirmed_unrooted_slots)?;
-                match transaction_status {
+                let transaction_slot =
+                    self.find_transaction_slot(before, &confirmed_unrooted_slots)?;
+                match transaction_slot {
                     None => return Ok(SignatureInfosForAddress::default()),
-                    Some((slot, _)) => {
+                    Some(slot) => {
                         let mut slot_signatures = self.get_block_signatures_rev(slot)?;
                         if let Some(pos) = slot_signatures.iter().position(|&x| x == before) {
                             slot_signatures.truncate(pos + 1);
@@ -4897,11 +4988,11 @@ impl Blockstore {
         let (lowest_slot, until_excluded_signatures, found_until) = match until {
             None => (first_available_block, HashSet::new(), false),
             Some(until) => {
-                let transaction_status =
-                    self.get_transaction_status(until, &confirmed_unrooted_slots)?;
-                match transaction_status {
+                let transaction_slot =
+                    self.find_transaction_slot(until, &confirmed_unrooted_slots)?;
+                match transaction_slot {
                     None => (first_available_block, HashSet::new(), false),
-                    Some((slot, _)) => {
+                    Some(slot) => {
                         let mut slot_signatures = self.get_block_signatures_rev(slot)?;
                         if let Some(pos) = slot_signatures.iter().position(|&x| x == until) {
                             slot_signatures = slot_signatures.split_off(pos);
@@ -4978,9 +5069,9 @@ impl Blockstore {
         let mut get_status_info_timer = Measure::start("get_status_info_timer");
         let mut infos = vec![];
         for (slot, signature, index) in address_signatures_iter {
-            let transaction_status =
-                self.get_transaction_status(signature, &confirmed_unrooted_slots)?;
-            let err = transaction_status.and_then(|(_slot, status)| status.status.err());
+            let transaction_result =
+                self.get_transaction_result(signature, &confirmed_unrooted_slots)?;
+            let err = transaction_result.and_then(|(_slot, status)| status.err());
             let memo = self.read_transaction_memos(signature, slot)?;
             let block_time = self.get_block_time(slot)?;
             infos.push(ConfirmedTransactionStatusWithSignature {

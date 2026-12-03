@@ -50,9 +50,15 @@ tonic-prost-build = { workspace = true }
 protobuf-src = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 enum-iterator = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic"] }
 test-case = { workspace = true }
+
+[[bench]]
+name = "transaction_status_decode"
+harness = false
+required-features = ["agave-unstable-api"]
 
 [lints]
 workspace = true

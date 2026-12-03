@@ -3,6 +3,7 @@ use {
     crate::blockstore::error::BlockstoreManualPurgeError,
     crossbeam_channel::Sender,
     solana_message::{AccountKeys, v0::LoadedAddresses},
+    solana_storage_proto::loaded_addresses::{LoadedAddressesDecodeError, decode_loaded_addresses},
 };
 
 #[derive(Default)]
@@ -531,6 +532,29 @@ impl Blockstore {
         Ok(recovered_components)
     }
 
+    /// Reads loaded addresses without decoding unrelated transaction metadata.
+    ///
+    /// Returns `None` for missing records or invalid address lengths, matching
+    /// the full metadata reader's handling of address conversion failures.
+    /// A present record without address fields returns `Some` with empty lists.
+    ///
+    /// Invalid outer framing or address-field wire types produce an error.
+    /// Unrelated fields' schema and nested contents are not validated.
+    fn read_transaction_loaded_addresses(
+        &self,
+        index: (Signature, Slot),
+    ) -> Result<Option<LoadedAddresses>> {
+        let Some(bytes) = self.transaction_status_cf.get_slice(index)? else {
+            return Ok(None);
+        };
+
+        match decode_loaded_addresses(bytes.as_ref()) {
+            Ok(addresses) => Ok(Some(addresses)),
+            Err(LoadedAddressesDecodeError::Protobuf(error)) => Err(error.into()),
+            Err(LoadedAddressesDecodeError::InvalidAddressLength { .. }) => Ok(None),
+        }
+    }
+
     fn stage_transaction_history_deletes(
         &self,
         write_batch: &mut WriteBatch,
@@ -615,7 +639,8 @@ impl Blockstore {
                 .flat_map(|entry| entry.transactions)
             {
                 if let Some(&signature) = transaction.signatures().first()
-                    && let Some(meta) = self.read_transaction_status((signature, slot))?
+                    && let Some(loaded_addresses) =
+                        self.read_transaction_loaded_addresses((signature, slot))?
                 {
                     self.stage_transaction_history_deletes(
                         &mut write_batch,
@@ -623,7 +648,7 @@ impl Blockstore {
                         transaction_index,
                         signature,
                         transaction.static_account_keys(),
-                        Some(&meta.loaded_addresses),
+                        Some(&loaded_addresses),
                         &mut stats,
                     )?;
                 }
@@ -661,8 +686,8 @@ impl Blockstore {
 
         for (transaction_index, transaction) in transactions.iter().enumerate() {
             if let Some(&signature) = transaction.signatures.first() {
-                let meta = self
-                    .read_transaction_status((signature, slot))?
+                let loaded_addresses = self
+                    .read_transaction_loaded_addresses((signature, slot))?
                     .ok_or(BlockstoreError::MissingTransactionMetadata)?;
                 self.stage_transaction_history_deletes(
                     &mut write_batch,
@@ -670,7 +695,7 @@ impl Blockstore {
                     transaction_index,
                     signature,
                     transaction.message.static_account_keys(),
-                    Some(&meta.loaded_addresses),
+                    Some(&loaded_addresses),
                     &mut stats,
                 )?;
             }
@@ -758,14 +783,15 @@ impl Blockstore {
                         for transaction in entries.into_iter().flat_map(|entry| entry.transactions)
                         {
                             if let Some(&signature) = transaction.signatures().first() {
-                                let meta = self.read_transaction_status((signature, slot))?;
+                                let loaded_addresses =
+                                    self.read_transaction_loaded_addresses((signature, slot))?;
                                 self.stage_transaction_history_deletes(
                                     batch,
                                     slot,
                                     transaction_index,
                                     signature,
                                     transaction.static_account_keys(),
-                                    meta.as_ref().map(|meta| &meta.loaded_addresses),
+                                    loaded_addresses.as_ref(),
                                     &mut stats,
                                 )?;
                             }
@@ -1788,5 +1814,252 @@ pub mod tests {
         let _ = receiver.try_recv().unwrap();
         drop(receiver);
         assert!(blockstore.send_manual_purge_request(7).is_err());
+    }
+
+    #[test_case(
+    |blockstore, slot, transaction| {
+        blockstore.purge_transaction_history_for_slot_transactions_exact(
+            slot,
+            std::slice::from_ref(transaction),
+        )
+    };
+    "provided transactions"
+)]
+    #[test_case(
+    |blockstore, slot, _transaction| {
+        blockstore.purge_transaction_history_for_replay_slot_exact(slot)
+    };
+    "replay prefix"
+)]
+    #[test_case(
+    |blockstore, slot, _transaction| {
+        blockstore.purge_transaction_history_for_slot_exact(slot)
+    };
+    "whole slot"
+)]
+    fn test_purge_loaded_addresses_with_invalid_log(
+        purge: impl Fn(&Blockstore, Slot, &VersionedTransaction) -> Result<TransactionHistoryPurgeStats>,
+    ) {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let slot = 104;
+        let fixture = insert_complete_update_parent_slot(&blockstore, slot, 103, 100);
+        let signature = fixture.pre_update_signatures[0];
+
+        // Select a transaction before UpdateParent so all three purge paths
+        // include it.
+        let (components, _, _) = blockstore
+            .get_slot_components_with_shred_info(slot, 0, false)
+            .unwrap();
+        let transaction = components
+            .into_iter()
+            .filter_map(|component| match component {
+                BlockComponent::EntryBatch(entries) => Some(entries),
+                BlockComponent::BlockMarker(_) => None,
+            })
+            .flatten()
+            .flat_map(|entry| entry.transactions)
+            .find(|transaction| transaction.signatures.first() == Some(&signature))
+            .unwrap();
+
+        let loaded_addresses = LoadedAddresses {
+            writable: vec![Pubkey::new_unique()],
+            readonly: vec![Pubkey::new_unique()],
+        };
+        let static_keys = transaction.message.static_account_keys();
+
+        blockstore
+            .write_transaction_status(
+                slot,
+                signature,
+                static_keys
+                    .iter()
+                    .map(|key| (key, true))
+                    .chain(loaded_addresses.writable.iter().map(|key| (key, true)))
+                    .chain(loaded_addresses.readonly.iter().map(|key| (key, false))),
+                TransactionStatusMeta {
+                    loaded_addresses: loaded_addresses.clone(),
+                    log_messages: Some(vec!["example log".to_owned()]),
+                    ..TransactionStatusMeta::default()
+                },
+                0,
+            )
+            .unwrap();
+        blockstore
+            .write_transaction_memos(&signature, slot, "memo".to_owned())
+            .unwrap();
+
+        // Append a log containing invalid UTF-8. Its outer framing is valid.
+        let mut encoded = blockstore
+            .transaction_status_cf
+            .get_bytes((signature, slot))
+            .unwrap()
+            .unwrap();
+        encoded.extend_from_slice(&[0x32, 0x01, 0xff]);
+        blockstore
+            .transaction_status_cf
+            .put_bytes((signature, slot), &encoded)
+            .unwrap();
+
+        assert!(matches!(
+            blockstore.read_transaction_status((signature, slot)),
+            Err(BlockstoreError::ProtobufDecodeError(_)),
+        ));
+        assert_eq!(
+            blockstore
+                .read_transaction_loaded_addresses((signature, slot))
+                .unwrap(),
+            Some(loaded_addresses.clone()),
+        );
+
+        let indexed_addresses: Vec<_> = static_keys
+            .iter()
+            .chain(&loaded_addresses.writable)
+            .chain(&loaded_addresses.readonly)
+            .copied()
+            .collect();
+
+        // Establish that every index entry actually exists before purging.
+        for address in &indexed_addresses {
+            assert!(
+                blockstore
+                    .address_signatures_cf
+                    .get((*address, slot, 0, signature))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        purge(&blockstore, slot, &transaction).unwrap();
+
+        assert!(
+            blockstore
+                .transaction_status_cf
+                .get_bytes((signature, slot))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            blockstore
+                .read_transaction_memos(signature, slot)
+                .unwrap()
+                .is_none()
+        );
+        for address in indexed_addresses {
+            assert!(
+                blockstore
+                    .address_signatures_cf
+                    .get((address, slot, 0, signature))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test_case(None, false; "missing metadata")]
+    #[test_case(Some(vec![0x62, 0x01, 0x00]), false; "invalid writable address")]
+    #[test_case(Some(vec![0x6a, 0x01, 0x00]), false; "invalid readonly address")]
+    #[test_case(Some(vec![0x62, 0x20, 0x00]), true; "truncated address field")]
+    fn test_purge_transaction_history_keeps_batch_uncommitted_on_error(
+        invalid_metadata: Option<Vec<u8>>,
+        expect_protobuf_error: bool,
+    ) {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let slot = 42;
+        let entries = make_slot_entries_with_transactions(2);
+        let transactions: Vec<_> = entries
+            .into_iter()
+            .flat_map(|entry| entry.transactions)
+            .collect();
+        assert_eq!(transactions.len(), 2);
+
+        // Give both transactions static and loaded address-index entries,
+        // along with a status record and memo.
+        for (index, transaction) in transactions.iter().enumerate() {
+            let signature = transaction.signatures[0];
+            let loaded_addresses = LoadedAddresses {
+                writable: vec![Pubkey::new_unique()],
+                readonly: vec![Pubkey::new_unique()],
+            };
+
+            blockstore
+                .write_transaction_status(
+                    slot,
+                    signature,
+                    transaction
+                        .message
+                        .static_account_keys()
+                        .iter()
+                        .map(|key| (key, true))
+                        .chain(loaded_addresses.writable.iter().map(|key| (key, true)))
+                        .chain(loaded_addresses.readonly.iter().map(|key| (key, false))),
+                    TransactionStatusMeta {
+                        loaded_addresses: loaded_addresses.clone(),
+                        ..TransactionStatusMeta::default()
+                    },
+                    index,
+                )
+                .unwrap();
+            blockstore
+                .write_transaction_memos(&signature, slot, "memo".to_owned())
+                .unwrap();
+
+            assert_eq!(
+                blockstore
+                    .read_transaction_loaded_addresses((signature, slot))
+                    .unwrap(),
+                Some(loaded_addresses),
+            );
+        }
+
+        // Only the second transaction is invalid. Deletions for the first
+        // transaction will already have been staged when this is encountered.
+        let second_index = (transactions[1].signatures[0], slot);
+        match invalid_metadata {
+            Some(bytes) => blockstore
+                .transaction_status_cf
+                .put_bytes(second_index, &bytes)
+                .unwrap(),
+            None => blockstore
+                .transaction_status_cf
+                .delete(second_index)
+                .unwrap(),
+        }
+
+        // Snapshot the three columns this purge modifies, after introducing
+        // the failure condition.
+        let snapshot = || {
+            (
+                blockstore
+                    .transaction_status_cf
+                    .iter(IteratorMode::Start)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                blockstore
+                    .transaction_memos_cf
+                    .iter(IteratorMode::Start)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                blockstore
+                    .address_signatures_cf
+                    .iter(IteratorMode::Start)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before = snapshot();
+
+        let error = blockstore
+            .purge_transaction_history_for_slot_transactions_exact(slot, &transactions)
+            .unwrap_err();
+
+        if expect_protobuf_error {
+            assert!(matches!(error, BlockstoreError::ProtobufDecodeError(_)));
+        } else {
+            assert!(matches!(error, BlockstoreError::MissingTransactionMetadata));
+        }
+
+        assert_eq!(snapshot(), before);
     }
 }

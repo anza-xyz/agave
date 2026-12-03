@@ -4850,6 +4850,133 @@ fn test_get_confirmed_signatures_for_address2() {
     assert!(sig_infos.infos.is_empty());
 }
 
+#[test_case(vec![0x32, 0x02, b'x']; "truncated protobuf")]
+#[test_case(vec![0x0a, 0x00]; "invalid transaction error")]
+fn test_get_confirmed_signatures_for_address2_with_undecodable_anchor(invalid_metadata: Vec<u8>) {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    make_and_insert_slot(&blockstore, 0, 0);
+
+    let slot = 1;
+    let address = solana_pubkey::new_rand();
+    let mut entry_hash = Hash::default();
+    let entries: Vec<Entry> = (0..3)
+        .map(|_| {
+            let transaction = Transaction::new_with_compiled_instructions(
+                &[&Keypair::new()],
+                &[address],
+                Hash::default(),
+                vec![solana_pubkey::new_rand()],
+                vec![CompiledInstruction::new(1, &(), vec![0])],
+            );
+            next_entry_mut(&mut entry_hash, 0, vec![transaction])
+        })
+        .collect();
+    let signatures = transaction_signatures(&entries);
+
+    blockstore
+        .insert_shreds(entries_to_test_shreds(&entries, slot, 0, true, 0), false)
+        .unwrap();
+    blockstore.set_roots([0, slot].iter()).unwrap();
+
+    for (index, signature) in signatures.iter().enumerate() {
+        blockstore
+            .write_transaction_status(
+                slot,
+                *signature,
+                std::iter::once((&address, true)),
+                TransactionStatusMeta {
+                    status: if index == 0 {
+                        Err(TransactionError::AccountNotFound)
+                    } else {
+                        Ok(())
+                    },
+                    log_messages: Some(vec!["x".repeat(8192)]),
+                    ..TransactionStatusMeta::default()
+                },
+                index,
+            )
+            .unwrap();
+    }
+
+    let query = |before, until| {
+        blockstore
+            .get_confirmed_signatures_for_address2(address, slot, before, until, 10)
+            .unwrap()
+    };
+
+    // Results follow reverse transaction order, including failed transactions.
+    let all = query(None, None);
+    assert_eq!(
+        all.infos
+            .iter()
+            .map(|info| info.signature)
+            .collect::<Vec<_>>(),
+        signatures.iter().rev().copied().collect::<Vec<_>>(),
+    );
+    assert_eq!(all.infos[0].err, None);
+    assert_eq!(all.infos[1].err, None);
+    assert_eq!(all.infos[2].err, Some(TransactionError::AccountNotFound),);
+
+    let anchor = signatures[1];
+    let expected_before = query(Some(anchor), None);
+    let expected_until = query(None, Some(anchor));
+    assert_eq!(expected_before.infos, all.infos[2..].to_vec());
+    assert_eq!(expected_until.infos, all.infos[..1].to_vec());
+
+    // Keep the anchor record and transaction, but make its metadata undecodable.
+    blockstore
+        .transaction_status_cf
+        .put_bytes((anchor, slot), &invalid_metadata)
+        .unwrap();
+
+    // Building a full block still requires valid transaction metadata.
+    assert!(blockstore.get_complete_block(slot, false).is_err());
+
+    // Pagination needs the anchor's location and transaction order only.
+    let before = query(Some(anchor), None);
+    assert!(before.found_before);
+    assert_eq!(before.infos, expected_before.infos);
+
+    let until = query(None, Some(anchor));
+    assert!(until.found_until);
+    assert_eq!(until.infos, expected_until.infos);
+}
+
+#[test]
+fn test_get_block_signatures_rev_rejects_unavailable_slots() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+
+    // Missing slot.
+    assert!(matches!(
+        blockstore.get_block_signatures_rev(1),
+        Err(BlockstoreError::Io(_)),
+    ));
+
+    // Readable entries do not make an unfinished slot eligible.
+    let entries = make_slot_entries_with_transactions(1);
+    blockstore
+        .insert_shreds(entries_to_test_shreds(&entries, 1, 0, false, 0), false)
+        .unwrap();
+    assert!(!blockstore.meta(1).unwrap().unwrap().is_full());
+    assert!(matches!(
+        blockstore.get_block_signatures_rev(1),
+        Err(BlockstoreError::Io(_)),
+    ));
+
+    // A complete tick-only slot has no transaction signatures.
+    make_and_insert_slot(&blockstore, 2, 1);
+    assert!(blockstore.get_block_signatures_rev(2).unwrap().is_empty());
+
+    // Marking that complete slot dead must make the lookup fail.
+    blockstore.set_dead_slot(2).unwrap();
+    assert!(matches!(
+        blockstore.get_block_signatures_rev(2),
+        Err(BlockstoreError::Io(_)),
+    ));
+}
+
 #[test]
 fn test_map_transactions_to_statuses() {
     let ledger_path = get_tmp_ledger_path_auto_delete!();
@@ -8057,6 +8184,15 @@ fn test_complete_block_skips_pre_update_parent_entries() {
             .collect::<Vec<_>>(),
         fixture.post_update_signatures
     );
+    assert_eq!(
+        blockstore.get_block_signatures_rev(slot).unwrap(),
+        fixture
+            .post_update_signatures
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>(),
+    );
 }
 
 #[test]
@@ -8771,4 +8907,181 @@ fn test_first_shred_signal_full_channel() {
         assert!(blockstore.get_index(slot).unwrap().is_some());
     }
     assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![4]);
+}
+
+#[test]
+fn test_read_transaction_result() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let slot = 1;
+
+    for (signature_byte, expected) in [(1u8, Ok(())), (2u8, Err(TransactionError::AccountNotFound))]
+    {
+        let signature = Signature::from([signature_byte; 64]);
+        let metadata = TransactionStatusMeta {
+            status: expected.clone(),
+            log_messages: Some(vec!["x".repeat(8192)]),
+            ..TransactionStatusMeta::default()
+        };
+
+        blockstore
+            .transaction_status_cf
+            .put_protobuf((signature, slot), &metadata.into())
+            .unwrap();
+
+        let full = blockstore
+            .read_transaction_status((signature, slot))
+            .unwrap()
+            .map(|metadata| metadata.status);
+
+        let partial = blockstore
+            .read_transaction_result((signature, slot))
+            .unwrap();
+
+        assert_eq!(full, Some(expected));
+        assert_eq!(partial, full);
+    }
+
+    // No record exists for this signature.
+    assert_eq!(
+        blockstore
+            .read_transaction_result((Signature::from([3u8; 64]), slot))
+            .unwrap(),
+        None,
+    );
+}
+
+#[test]
+fn test_read_transaction_result_rejects_malformed_protobuf() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let index = (Signature::from([1u8; 64]), 1);
+
+    // Log field claims two bytes, but only one remains.
+    blockstore
+        .transaction_status_cf
+        .put_bytes(index, &[0x32, 0x02, b'x'])
+        .unwrap();
+
+    assert!(matches!(
+        blockstore.read_transaction_status(index),
+        Err(BlockstoreError::ProtobufDecodeError(_)),
+    ));
+    assert!(matches!(
+        blockstore.read_transaction_result(index),
+        Err(BlockstoreError::ProtobufDecodeError(_)),
+    ));
+}
+
+#[test]
+fn test_read_transaction_result_returns_none_for_invalid_error_encoding() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let index = (Signature::from([1u8; 64]), 1);
+
+    // Present error message with no serialized TransactionError bytes.
+    blockstore
+        .transaction_status_cf
+        .put_bytes(index, &[0x0a, 0x00])
+        .unwrap();
+
+    assert!(blockstore.read_transaction_status(index).unwrap().is_none());
+    assert_eq!(blockstore.read_transaction_result(index).unwrap(), None);
+}
+
+#[test]
+fn test_get_rooted_transaction_result() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+
+    // Slot 1 is an unrooted sibling of slot 2.
+    // Slots 0, 2, and 3 are rooted.
+    for (slot, parent) in [(0, 0), (1, 0), (2, 0), (3, 2)] {
+        blockstore
+            .meta_cf
+            .put(slot, &SlotMeta::new(slot, Some(parent)))
+            .unwrap();
+    }
+    blockstore.set_roots([0, 2, 3].iter()).unwrap();
+
+    let signature = Signature::from([1u8; 64]);
+    let unrooted_signature = Signature::from([2u8; 64]);
+    let missing_signature = Signature::from([3u8; 64]);
+
+    for (signature, slot, status) in [
+        (signature, 1, Err(TransactionError::AccountNotFound)),
+        (signature, 2, Ok(())),
+        (signature, 3, Err(TransactionError::AccountNotFound)),
+        (unrooted_signature, 1, Ok(())),
+    ] {
+        let metadata = TransactionStatusMeta {
+            status,
+            log_messages: Some(vec!["x".repeat(8192)]),
+            ..TransactionStatusMeta::default()
+        };
+
+        blockstore
+            .transaction_status_cf
+            .put_protobuf((signature, slot), &metadata.into())
+            .unwrap();
+    }
+
+    let partial = blockstore.get_rooted_transaction_result(signature).unwrap();
+
+    let full = blockstore
+        .get_rooted_transaction_status(signature)
+        .unwrap()
+        .map(|(slot, metadata)| (slot, metadata.status));
+
+    // Skip unrooted slot 1 and select the first eligible rooted slot, 2.
+    assert_eq!(partial, Some((2, Ok(()))));
+    assert_eq!(partial, full);
+
+    assert_eq!(
+        blockstore
+            .get_rooted_transaction_result(unrooted_signature)
+            .unwrap(),
+        None,
+    );
+
+    assert_eq!(
+        blockstore
+            .get_rooted_transaction_result(missing_signature)
+            .unwrap(),
+        None,
+    );
+
+    // Slot 2 is the first eligible record. An invalid error encoding must
+    // return None rather than falling through to the valid record at slot 3.
+    blockstore
+        .transaction_status_cf
+        .put_bytes((signature, 2), &[0x0a, 0x00])
+        .unwrap();
+
+    assert!(
+        blockstore
+            .get_rooted_transaction_status(signature)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        blockstore.get_rooted_transaction_result(signature).unwrap(),
+        None,
+    );
+
+    // Malformed outer framing must propagate an error, also without
+    // falling through to the later record.
+    blockstore
+        .transaction_status_cf
+        .put_bytes((signature, 2), &[0x32, 0x02, b'x'])
+        .unwrap();
+
+    assert!(matches!(
+        blockstore.get_rooted_transaction_status(signature),
+        Err(BlockstoreError::ProtobufDecodeError(_)),
+    ));
+    assert!(matches!(
+        blockstore.get_rooted_transaction_result(signature),
+        Err(BlockstoreError::ProtobufDecodeError(_)),
+    ));
 }
