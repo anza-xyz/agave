@@ -5636,7 +5636,6 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        // Discard v0 transactions once feature gate is activated.
         let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
         if remove_transaction_v0 && matches!(tx.version(), TransactionVersion::V0) {
             return Err(TransactionError::UnsupportedVersion);
@@ -5685,11 +5684,8 @@ impl Bank {
         &self,
         view: &SanitizedTransactionView<D>,
     ) -> std::result::Result<(Option<LoadedAddresses>, Slot), AddressLoaderError> {
-        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
-
         match view.version() {
             TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
-            TransactionVersion::V0 if remove_transaction_v0 => Err(AddressLoaderError::Disabled),
             TransactionVersion::V0 => self
                 .load_addresses_from_ref(view.address_table_lookup_iter())
                 .map(|(loaded_addresses, deactivation_slot)| {

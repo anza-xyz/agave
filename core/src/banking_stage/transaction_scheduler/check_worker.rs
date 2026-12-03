@@ -374,6 +374,12 @@ pub(crate) mod external {
                     continue;
                 };
 
+                if working_bank.check_v0_disabled(&transaction).is_err() {
+                    response.parsing_and_sanitization_flags |=
+                        parsing_and_sanitization_flags::FAILED;
+                    continue;
+                }
+
                 if let Some(transaction) = self.check_transaction(
                     transaction,
                     response,
@@ -457,11 +463,13 @@ pub(crate) mod external {
             {
                 return Ok(None);
             }
+            let remove_transaction_v0 = working_bank.feature_set.snapshot().remove_transaction_v0;
             let Ok((transaction, _)) = translate_sanitized_to_runtime_view(
                 transaction,
                 root_bank,
                 root_bank.get_transaction_account_lock_limits(),
                 preloaded_addresses,
+                remove_transaction_v0,
             ) else {
                 if flags & check_message_flags::CALCULATE_SCHEDULING_DETAILS != 0 {
                     response.scheduling_details_flags |= scheduling_details_flags::FAILED;
@@ -1285,9 +1293,10 @@ pub(crate) mod external {
             if remove_transaction_v0 {
                 for response in responses {
                     assert_eq!(
-                        response.resolve_flags,
-                        resolve_flags::REQUESTED | resolve_flags::PERFORMED | resolve_flags::FAILED
+                        response.parsing_and_sanitization_flags,
+                        parsing_and_sanitization_flags::FAILED
                     );
+                    assert_eq!(response.resolve_flags, resolve_flags::REQUESTED);
                 }
                 return;
             }
