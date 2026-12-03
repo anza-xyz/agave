@@ -8,6 +8,7 @@ members = [
     "banks-client",
     "banks-interface",
     "banks-server",
+    "block-production-scheduler",
     "bloom",
     "bls-cert-verify",
     "bls-sigverify",
@@ -193,6 +194,7 @@ new_without_default = "allow"
 [workspace.dependencies]
 Inflector = "0.11.4"
 agave-banking-stage-ingress-types = { path = "banking-stage-ingress-types", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
+agave-block-production-scheduler = { path = "block-production-scheduler", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-cpu-utils = { path = "cpu-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -562,6 +564,7 @@ tokio = "1.53.3"
 tokio-stream = "0.1.19"
 tokio-tungstenite = "0.28.0"
 tokio-util = "0.7.19"
+toml = "1.0"
 tonic = { version = "0.14.9", default-features = false }
 tonic-prost = "0.14.9"
 tonic-prost-build = { version = "0.14.9", default-features = false, features = ["transport"] }
