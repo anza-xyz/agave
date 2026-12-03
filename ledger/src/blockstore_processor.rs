@@ -1810,9 +1810,9 @@ fn confirm_slot_entries(
                             .iter()
                             .enumerate()
                             .filter(|(index, key)| {
-                                !builtins.contains(key)
-                                    && !tx.is_signer(*index)
+                                !tx.is_signer(*index)
                                     && !tx.is_writable(*index)
+                                    && !builtins.contains(key)
                             })
                             .map(|(_, key)| *key),
                     );
