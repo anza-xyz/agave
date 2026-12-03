@@ -196,7 +196,7 @@ dependencies = [
 name = "agave-geyser-plugin-host"
 version = "5.0.0-alpha.1"
 dependencies = [
- "agave-geyser-plugin-host-test-plugin",
+ "agave-geyser-plugin-host",
  "agave-geyser-plugin-interface",
  "json5",
  "libloading",
