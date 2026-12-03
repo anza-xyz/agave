@@ -217,7 +217,7 @@ pub(crate) mod external {
             },
         },
         agave_scheduling_utils::{
-            responses_region::resolve_responses_from_iter,
+            responses_region::reserve_check_responses,
             transaction_ptr::{TransactionPtr, TransactionPtrBatch},
         },
         agave_transaction_view::{
@@ -358,6 +358,9 @@ pub(crate) mod external {
                 )
             };
 
+            let reserved_responses = reserve_check_responses(&self.allocator, batch.len())
+                .ok_or(ExternalCheckWorkerError::AllocationFailure)?;
+
             let mut responses: ArrayVec<_, MAX_TRANSACTIONS_PER_MESSAGE> =
                 core::iter::repeat_n(Self::initial_check_response(message.flags), batch.len())
                     .collect();
@@ -397,8 +400,7 @@ pub(crate) mod external {
 
             Self::check_status_cache(&status_transactions, &mut responses, &working_bank);
 
-            let responses = resolve_responses_from_iter(&self.allocator, responses.into_iter())
-                .ok_or(ExternalCheckWorkerError::AllocationFailure)?;
+            let responses = reserved_responses.fill(responses.into_iter());
             self.sender
                 .try_write(CheckWorkerToPackMessage {
                     batch: message.batch,
@@ -729,6 +731,7 @@ pub(crate) mod external {
             },
             solana_compute_budget_interface::ComputeBudgetInstruction,
             solana_hash::Hash,
+            solana_instruction::{AccountMeta, Instruction},
             solana_keypair::Keypair,
             solana_leader_schedule::SlotLeader,
             solana_ledger::genesis_utils::GenesisConfigInfo,
@@ -739,6 +742,7 @@ pub(crate) mod external {
             solana_system_transaction::transfer,
             solana_transaction::{Transaction, versioned::VersionedTransaction},
             std::{
+                assert_matches,
                 sync::{Arc, RwLock},
                 time::Duration,
             },
@@ -927,6 +931,76 @@ pub(crate) mod external {
                 recent_blockhash,
             ))
             .unwrap()
+        }
+
+        #[test]
+        fn test_response_allocation_failure_precedes_pubkey_allocation() {
+            let mut test_frame = setup_check_worker_test_frame();
+            let addresses: Vec<_> = (0..10).map(|_| Pubkey::new_unique()).collect();
+            let table_key = Pubkey::new_unique();
+            let table_data = AddressLookupTable {
+                meta: LookupTableMeta::default(),
+                addresses: addresses.to_vec().into(),
+            }
+            .serialize_for_tests()
+            .unwrap();
+            let mut table_account =
+                AccountSharedData::new_with_data(1, vec![0; table_data.len()], &program::id());
+            table_account.set_data_from_slice(&table_data);
+            test_frame.bank.store_account(&table_key, &table_account);
+            let fee_payer = Keypair::new();
+            let transaction = VersionedTransaction::try_new(
+                VersionedMessage::V0(
+                    v0::Message::try_compile(
+                        &fee_payer.pubkey(),
+                        &[Instruction::new_with_bytes(
+                            Pubkey::new_unique(),
+                            &[],
+                            addresses
+                                .iter()
+                                .map(|address| AccountMeta::new_readonly(*address, false))
+                                .collect(),
+                        )],
+                        &[AddressLookupTableAccount {
+                            key: table_key,
+                            addresses: addresses.to_vec(),
+                        }],
+                        test_frame.bank.confirmed_last_blockhash(),
+                    )
+                    .unwrap(),
+                ),
+                &[&fee_payer],
+            )
+            .unwrap();
+            let batch = test_frame.allocate_batch(&[
+                test_serialized_transaction(test_frame.bank.confirmed_last_blockhash()),
+                wincode::serialize(&transaction).unwrap(),
+            ]);
+            let pubkeys_slab_holder = test_frame.worker.allocator.allocate(512).unwrap();
+            let held_bytes = test_frame.worker.allocator.outstanding_allocation_bytes();
+            let arena: Vec<_> = std::iter::from_fn(|| test_frame.allocator.allocate(1)).collect();
+            test_frame.send_message(PackToCheckWorkerMessage {
+                flags: check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES,
+                batch: batch.region,
+            });
+
+            assert_matches!(
+                test_frame.iterate(),
+                Err(ExternalCheckWorkerError::AllocationFailure)
+            );
+
+            assert_eq!(
+                test_frame.worker.allocator.outstanding_allocation_bytes(),
+                held_bytes
+            );
+            assert!(test_frame.check_worker_to_pack.try_read().is_none());
+            for allocation in arena {
+                // SAFETY: each allocation came from the exhaustion loop and is freed once.
+                unsafe { test_frame.allocator.free(allocation) };
+            }
+            test_frame.free_batch(batch);
+            // SAFETY: allocated above by the worker allocator and freed once.
+            unsafe { test_frame.worker.allocator.free(pubkeys_slab_holder) };
         }
 
         #[test]
