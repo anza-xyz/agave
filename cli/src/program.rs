@@ -50,7 +50,7 @@ use {
         instruction::{self as loader_v3_instruction, MINIMUM_EXTEND_PROGRAM_BYTES},
         state::UpgradeableLoaderState,
     },
-    solana_message::{VersionedMessage, v1::MAX_TRANSACTION_SIZE},
+    solana_message::VersionedMessage,
     solana_packet::PACKET_DATA_SIZE,
     solana_program_runtime::{
         deploy::morph_into_deployment_environment, execution_budget::SVMTransactionExecutionBudget,
@@ -66,6 +66,7 @@ use {
         request::MAX_MULTIPLE_ACCOUNTS,
     },
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
+    solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
     solana_sbpf::{
         elf::{ElfError, Executable, get_sbpf_version},
         error::EbpfError,
@@ -2664,7 +2665,7 @@ async fn is_unbound_loader_v3_instruction_data_active(rpc_client: &RpcClient) ->
 
 pub fn calculate_max_chunk_size(baseline_msg: VersionedMessage) -> usize {
     // Reserve one byte for growth of the instruction data length encoding.
-    let size_limit = MAX_TRANSACTION_SIZE - 1;
+    let size_limit = MAX_V1_TRANSACTION_SIZE - 1;
     let tx_size = wincode::serialized_size(&VersionedTransaction {
         signatures: vec![
             Signature::default();
@@ -3486,7 +3487,7 @@ mod tests {
     };
 
     #[test_case(false, 4, PACKET_DATA_SIZE; "capped")]
-    #[test_case(true, 1, MAX_TRANSACTION_SIZE; "SIMD-0648")]
+    #[test_case(true, 1, MAX_V1_TRANSACTION_SIZE; "SIMD-0648")]
     fn test_build_write_messages(
         unbound_loader_v3_instruction_data: bool,
         writes_per_message: usize,
@@ -3521,7 +3522,7 @@ mod tests {
                 message: message.clone(),
             };
             assert!(
-                wincode::serialized_size(&transaction).unwrap() as usize <= MAX_TRANSACTION_SIZE
+                wincode::serialized_size(&transaction).unwrap() as usize <= MAX_V1_TRANSACTION_SIZE
             );
             for instruction in message.instructions() {
                 assert!(instruction.data.len() <= max_instruction_data_len);
