@@ -38,7 +38,7 @@ use {
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::config::RpcTransactionConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
-    solana_sdk_ids::{stake, system_program},
+    solana_sdk_ids::{stake, system_program, vote},
     solana_signature::Signature,
     solana_system_interface::{error::SystemError, instruction as system_instruction},
     solana_transaction::versioned::VersionedTransaction,
@@ -396,7 +396,7 @@ fn resolve_derived_address_program_id(matches: &ArgMatches<'_>, arg_name: &str) 
         match upper.as_str() {
             "NONCE" | "SYSTEM" => Some(system_program::id()),
             "STAKE" => Some(stake::id()),
-            "VOTE" => Some(solana_vote_interface::program::id()),
+            "VOTE" => Some(vote::id()),
             _ => pubkey_of(matches, arg_name),
         }
     })
