@@ -281,6 +281,7 @@ pub(crate) fn prepare_vote_message_for_broadcast(
     vote: Vote,
     context: &mut VotingContext,
 ) -> Result<Option<BLSOp>, VoteError> {
+    context.vote_history.add_vote(vote);
     let vote_message = match create_vote_message(vote, context, true) {
         Ok(vote_message) => vote_message,
         Err(e) => {
@@ -289,7 +290,6 @@ pub(crate) fn prepare_vote_message_for_broadcast(
         }
     };
 
-    context.vote_history.add_vote(vote);
     let saved_vote_history = Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
         &context.vote_history,
         &context.identity_keypair,
@@ -319,7 +319,7 @@ mod tests {
     use {
         super::*,
         agave_votor_messages::consensus_message::{Block, BlockId},
-        crossbeam_channel::{Receiver, bounded},
+        crossbeam_channel::{Receiver, TryRecvError, bounded},
         solana_gossip::contact_info::ContactInfo,
         solana_net_utils::SocketAddrSpace,
         solana_runtime::{
@@ -425,7 +425,7 @@ mod tests {
         )
         .unwrap();
 
-        // Generate a normal notarization vote and check it's sent out correctly.
+        // Prepare a notarization vote for the voting worker.
         let block_id = BlockId::new_unique();
         let vote_slot = 2;
         let block = Block {
@@ -446,19 +446,18 @@ mod tests {
         if let BLSOp::PushVote { vote_message, .. } = result {
             assert_eq!(*vote_message, expected_message);
         } else {
-            panic!("Expected BLSOp::VotePush, got {result:?}");
+            panic!("Expected BLSOp::PushVote, got {result:?}");
         }
 
-        // Check that own vote sender receives the vote
-        let own_vote_msg = own_vote_receiver.recv().unwrap();
-        assert_eq!(own_vote_msg, expected_message);
-
-        // Check that the reward service receives the vote.
-        let reward_input = own_reward_aggregates_receiver.recv().unwrap();
-        let RewardInput::Own(expected_reward_vote_msg) = reward_input else {
-            panic!("invalid msg type received");
-        };
-        assert_eq!(expected_reward_vote_msg, expected_message);
+        // Local delivery happens when the worker processes PushVote.
+        assert!(matches!(
+            own_vote_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            own_reward_aggregates_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
 
         let refresh_vote = Vote::new_notarization_vote(Block {
             slot: vote_slot,

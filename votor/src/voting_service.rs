@@ -1133,6 +1133,10 @@ mod tests {
     fn test_send_message(bls_op: BLSOp, expected_message: Option<ConsensusMessage>) {
         agave_logger::setup();
 
+        let expected_own_vote = match &bls_op {
+            BLSOp::PushVote { vote_message, .. } => Some(vote_message.as_ref().clone()),
+            _ => None,
+        };
         let expected_message = expected_message.unwrap_or_else(|| match &bls_op {
             BLSOp::PushVote { vote_message, .. } => {
                 ConsensusMessage::Vote(Arc::unwrap_or_clone(vote_message.clone()))
@@ -1164,7 +1168,7 @@ mod tests {
             spawn_endpoint(client_kp, peer_list_receiver);
 
         let (bls_sender, bls_receiver) = unbounded();
-        let (own_vote_sender, _own_vote_receiver) = EvictingSender::new_bounded(1024);
+        let (own_vote_sender, own_vote_receiver) = EvictingSender::new_bounded(1024);
         let (own_reward_sender, _own_reward_receiver) = unbounded();
         let (voting_service, peer_list_service, _validator_keypairs, cluster_info) =
             create_voting_service(
@@ -1220,6 +1224,10 @@ mod tests {
         );
         drop(bls_sender);
         voting_service.join().expect("voting_service join");
+        assert_eq!(
+            own_vote_receiver.try_iter().collect::<Vec<_>>(),
+            expected_own_vote.into_iter().collect::<Vec<_>>()
+        );
         rt.block_on(endpoint.join());
         // Dropping the client endpoint drops its peer_list receiver, which is the
         // service's exit signal.

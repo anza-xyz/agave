@@ -1651,27 +1651,15 @@ mod tests {
 
         fn check_for_vote(&mut self, expected_vote: &Vote) {
             let expected_message = self.expected_vote_message(expected_vote);
-            let mut found = false;
-            self.bls_ops.retain_mut(|bls_op| match bls_op {
-                BLSOp::PushVote { vote_message, .. } => {
-                    let keep = **vote_message != expected_message;
-                    found |= !keep;
-                    keep
-                }
-                BLSOp::RefreshVotes { votes, .. } => {
-                    let previous_len = votes.len();
-                    votes.retain(|vote| vote.as_ref() != &expected_message);
-                    found |= votes.len() != previous_len;
-                    !votes.is_empty()
-                }
-                BLSOp::PushCertificates { .. }
-                | BLSOp::RefreshCertificates { .. }
-                | BLSOp::LoadVoteHistory { .. } => true,
-            });
-            assert!(found, "Did not find expected vote: {expected_message:?}");
-            // Also check own_vote_receiver
-            let own_vote_msg = self.own_vote_receiver.try_recv().unwrap();
-            assert_eq!(own_vote_msg, expected_message);
+            let index = self
+                .bls_ops
+                .iter()
+                .position(|op| matches!(op, BLSOp::PushVote { .. }))
+                .unwrap_or_else(|| panic!("Did not find expected PushVote: {expected_message:?}"));
+            let BLSOp::PushVote { vote_message, .. } = self.bls_ops.remove(index) else {
+                unreachable!();
+            };
+            assert_eq!(*vote_message, expected_message);
         }
 
         fn check_for_own_vote(&self, expected_vote: &Vote) {
