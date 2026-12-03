@@ -1,12 +1,9 @@
 use {
-    common::{
-        VoteProgramFeatures, create_test_account_with_authorized, deserialize_vote_state_for_test,
-        process_instruction,
-    },
+    common::{VoteProgramFeatures, create_test_account_with_authorized, process_instruction},
     solana_account::{AccountSharedData, ReadableAccount},
     solana_instruction::AccountMeta,
     solana_instruction_error::InstructionError,
-    solana_vote_program::vote_instruction::VoteInstruction,
+    solana_vote_program::{vote_instruction::VoteInstruction, vote_state::VoteStateV4},
 };
 
 mod common;
@@ -17,8 +14,8 @@ fn test_vote_update_validator_identity() {
         create_test_account_with_authorized();
 
     let original_block_revenue_collector = {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
-        vote_state.as_ref_v4().block_revenue_collector
+        let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
+        vote_state.block_revenue_collector
     };
 
     let node_pubkey = solana_pubkey::new_rand();
@@ -58,8 +55,8 @@ fn test_vote_update_validator_identity() {
         Err(InstructionError::MissingRequiredSignature),
     );
     instruction_accounts[1].is_signer = true;
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_ne!(*vote_state.node_pubkey(), node_pubkey);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_ne!(vote_state.node_pubkey, node_pubkey);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[2].is_signer = false;
@@ -71,8 +68,8 @@ fn test_vote_update_validator_identity() {
         Err(InstructionError::MissingRequiredSignature),
     );
     instruction_accounts[2].is_signer = true;
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_ne!(*vote_state.node_pubkey(), node_pubkey);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_ne!(vote_state.node_pubkey, node_pubkey);
 
     // should pass
     let accounts = process_instruction(
@@ -82,10 +79,10 @@ fn test_vote_update_validator_identity() {
         instruction_accounts,
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), node_pubkey);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.node_pubkey, node_pubkey);
     assert_eq!(
-        vote_state.as_ref_v4().block_revenue_collector,
+        vote_state.block_revenue_collector,
         original_block_revenue_collector,
     );
 }

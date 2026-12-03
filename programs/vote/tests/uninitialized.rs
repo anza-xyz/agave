@@ -1,9 +1,8 @@
 use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
-        create_sysvar_account, create_test_account_with_authorized,
-        deserialize_vote_state_for_test, process_instruction, process_instruction_with_cu_check,
-        vote_state_size_of,
+        create_sysvar_account, create_test_account_with_authorized, process_instruction,
+        process_instruction_with_cu_check,
     },
     solana_account::{
         AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -23,7 +22,7 @@ use {
         },
         vote_state::{
             VoteAuthorize, VoteAuthorizeCheckedWithSeedArgs, VoteAuthorizeWithSeedArgs, VoteInit,
-            VoteInitV2, VoteStateVersions, create_bls_pubkey_and_proof_of_possession,
+            VoteInitV2, VoteStateV4, VoteStateVersions, create_bls_pubkey_and_proof_of_possession,
         },
     },
 };
@@ -162,15 +161,15 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     );
 
     // Verify the re-initialized account is a clean V4.
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node_pubkey);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.node_pubkey, new_node_pubkey);
     assert_eq!(
-        *vote_state.authorized_withdrawer(),
+        vote_state.authorized_withdrawer,
         new_vote_init.authorized_withdrawer
     );
-    assert_eq!(vote_state.commission(), 10);
-    assert!(vote_state.latest_vote_slot().is_none());
-    assert!(vote_state.epoch_credits().is_empty());
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 1_000);
+    assert!(vote_state.votes.is_empty());
+    assert!(vote_state.epoch_credits.is_empty());
 }
 
 #[test]
@@ -182,7 +181,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
     // Create an uninitialized V3: discriminant 2, empty authorized_voters.
     let uninitialized_v3 = VoteStateVersions::V3(Box::default());
     let serialized = wincode::serialize(&uninitialized_v3).unwrap();
-    let target_len = vote_state_size_of();
+    let target_len = VoteStateV4::size_of();
     let mut data = vec![0u8; target_len];
     data[..serialized.len()].copy_from_slice(&serialized);
 
@@ -299,9 +298,9 @@ fn test_uninitialized_v3_blocked_under_v4() {
     // Verify re-initialized as V4.
     let versioned: VoteStateVersions = accounts[0].state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node);
-    assert_eq!(vote_state.commission(), 5);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.node_pubkey, new_node);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 500);
 
     // InitializeAccountV2 should also work for the escape hatch.
     let new_node = solana_pubkey::new_rand();
@@ -364,8 +363,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
     // Verify re-initialized as V4 with the v2-specific fields.
     let versioned: VoteStateVersions = accounts[0].state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    let v4 = vote_state.as_ref_v4();
+    let v4 = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
     assert_eq!(v4.node_pubkey, new_node);
     assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));
     assert_eq!(v4.inflation_rewards_commission_bps, 1_234);
@@ -384,7 +382,8 @@ fn test_uninitialized_v3_blocked_under_v4() {
 fn test_uninitialized_vote_account() {
     // Set up uninitialized vote account.
     let vote_pubkey = solana_pubkey::new_rand();
-    let vote_account = AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+    let vote_account =
+        AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
 
     let expected_error = InstructionError::InvalidAccountData;
 
@@ -432,7 +431,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::AuthorizeWithSeed
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let current_authority_base_key = Pubkey::new_unique();
         let current_authority_owner = Pubkey::new_unique();
         let new_authority_pubkey = Pubkey::new_unique();
@@ -483,7 +482,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::AuthorizeCheckedWithSeed
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let current_authority_base_key = Pubkey::new_unique();
         let current_authority_owner = Pubkey::new_unique();
         let new_authority_pubkey = Pubkey::new_unique();
@@ -539,7 +538,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::UpdateValidatorIdentity
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let node_pubkey = Pubkey::new_unique();
         let authorized_withdrawer = Pubkey::new_unique();
 
@@ -582,7 +581,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::UpdateCommission
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let authorized_withdrawer = Pubkey::new_unique();
 
         let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommission(42)).unwrap();
@@ -625,7 +624,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::Withdraw
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let recipient = Pubkey::new_unique();
 
         let instruction_data = wincode::serialize(&VoteInstruction::Withdraw(10)).unwrap();
@@ -662,7 +661,7 @@ fn test_uninitialized_vote_account() {
     // VoteInstruction::AuthorizeChecked
     {
         let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+            AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
         let authorized_pubkey = Pubkey::new_unique();
         let new_authorized_pubkey = Pubkey::new_unique();
 

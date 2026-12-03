@@ -1,8 +1,8 @@
 use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_sysvar_account,
-        create_test_account, deserialize_vote_state_for_test, process_instruction,
-        process_instruction_as_one_arg, process_instruction_with_cu_check,
+        create_test_account, process_instruction, process_instruction_as_one_arg,
+        process_instruction_with_cu_check,
     },
     solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Clock,
@@ -430,8 +430,8 @@ fn test_bls_pubkey_rotation() {
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1));
+    let v4 = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_1));
 
     // == Same epoch again ==
     // Epoch: 1
@@ -457,8 +457,8 @@ fn test_bls_pubkey_rotation() {
         Err(VoteError::TooSoonToReauthorize.into()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
+    let v4 = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
 
     // == New epoch ==
     // Epoch: 2
@@ -488,8 +488,8 @@ fn test_bls_pubkey_rotation() {
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
+    let v4 = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
 }
 
 #[test]
