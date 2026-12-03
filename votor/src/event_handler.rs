@@ -959,11 +959,12 @@ impl EventHandler {
                 refreshed_votes.push(Arc::new(vote_msg));
             }
         }
-        let saved_vote_history = Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
-            &voting_context.vote_history,
-            &voting_context.identity_keypair,
-        )?));
         if !refreshed_votes.is_empty() {
+            let saved_vote_history =
+                Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
+                    &voting_context.vote_history,
+                    &voting_context.identity_keypair,
+                )?));
             votes.push(BLSOp::RefreshVotes {
                 votes: refreshed_votes,
                 saved_vote_history,
