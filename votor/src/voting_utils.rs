@@ -1,21 +1,17 @@
 use {
     crate::{
         commitment::CommitmentAggregationData,
-        common::nonblocking_send,
         vote_history::{VoteHistory, VoteHistoryError},
         vote_history_storage::{SavedVoteHistory, SavedVoteHistoryVersions},
         voting_service::BLSOp,
     },
-    agave_bls_sigverify::{
-        metric_types::ConsensusMetricsEventSender,
-        rewards::{RewardInput, rewards_wants_vote},
-    },
+    agave_bls_sigverify::{metric_types::ConsensusMetricsEventSender, rewards::RewardInput},
     agave_votor_messages::{
         consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
         vote::Vote,
         wire::get_vote_payload_to_sign,
     },
-    crossbeam_channel::{Sender, TrySendError},
+    crossbeam_channel::Sender,
     solana_bls_signatures::{BlsError, keypair::Keypair as BLSKeypair},
     solana_clock::{Epoch, Slot},
     solana_gossip::cluster_info::ClusterInfo,
@@ -24,7 +20,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyStakeEntry},
     solana_signer::Signer,
-    solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
+    solana_streamer::evicting_sender::EvictingSender,
     solana_transaction::Transaction,
     std::{
         collections::{HashMap, hash_map::Entry},
@@ -231,7 +227,7 @@ pub fn generate_vote_tx(
 }
 
 /// Creates a vote message from `vote`, respecting `context.wait_to_vote_slot` only if `respect_wait_to_vote` is true
-fn create_vote_message(
+pub(crate) fn create_vote_message(
     vote: Vote,
     context: &mut VotingContext,
     respect_wait_to_vote: bool,
@@ -263,7 +259,7 @@ fn create_vote_message(
     }
 }
 
-fn handle_skippable_vote_error(err: VoteError, action: &str) -> Result<(), VoteError> {
+pub(crate) fn handle_skippable_vote_error(err: VoteError, action: &str) -> Result<(), VoteError> {
     match err {
         VoteError::InvalidConfig(e) => {
             warn!("Failed to {action}: {e:?}");
@@ -280,11 +276,8 @@ fn handle_skippable_vote_error(err: VoteError, action: &str) -> Result<(), VoteE
     }
 }
 
-/// Build a normal push-vote BLS op.
-///
-/// This updates vote history, sends the vote to the certificate pool and reward service for
-/// ingestion, and saves vote history for persistence.
-pub(crate) fn insert_vote_and_create_bls_message(
+/// Prepares and returns a [`BLSOp::PushVote`] for broadcasting a VoteMessage.
+pub(crate) fn prepare_vote_message_for_broadcast(
     vote: Vote,
     context: &mut VotingContext,
 ) -> Result<Option<BLSOp>, VoteError> {
@@ -296,62 +289,16 @@ pub(crate) fn insert_vote_and_create_bls_message(
         }
     };
 
-    // Update and save the vote history
     context.vote_history.add_vote(vote);
     let saved_vote_history = Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
         &context.vote_history,
         &context.identity_keypair,
     )?));
 
-    // Return vote for sending
     Ok(Some(BLSOp::PushVote {
         vote_message: Arc::new(vote_message),
         saved_vote_history,
     }))
-}
-
-pub(crate) fn create_and_send_own_vote_message(
-    vote: Vote,
-    context: &mut VotingContext,
-    respect_wait_to_vote: bool,
-) -> Result<Option<VoteMessage>, VoteError> {
-    let vote_msg = match create_vote_message(vote, context, respect_wait_to_vote) {
-        Ok(vote_msg) => vote_msg,
-        Err(e) => {
-            handle_skippable_vote_error(e, "generate vote message")?;
-            return Ok(None);
-        }
-    };
-
-    let channel_name = "own_vote_sender";
-    let my_pubkey = &context.cluster_info.id();
-    match context.own_vote_sender.try_send(vote_msg.clone()) {
-        Ok(()) => (),
-        Err(TrySendError::Full(_)) => {
-            warn!("{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote");
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            return Err(VoteError::ChannelDisconnected(channel_name));
-        }
-    }
-
-    let root_slot = context.sharable_banks.root().slot();
-    if rewards_wants_vote(
-        my_pubkey,
-        &context.leader_schedule,
-        root_slot,
-        &vote_msg.vote,
-    ) {
-        let msg = RewardInput::Own(vote_msg.clone());
-        nonblocking_send(
-            my_pubkey,
-            &context.own_reward_sender,
-            msg,
-            "own_reward_sender",
-        )
-        .map_err(VoteError::ChannelDisconnected)?;
-    }
-    Ok(Some(vote_msg))
 }
 
 pub(crate) fn generate_refresh_vote_message(
@@ -486,7 +433,7 @@ mod tests {
             block_id,
         };
         let vote = Vote::new_notarization_vote(block);
-        let result = insert_vote_and_create_bls_message(vote, &mut voting_context)
+        let result = prepare_vote_message_for_broadcast(vote, &mut voting_context)
             .ok()
             .unwrap()
             .unwrap();
@@ -542,7 +489,7 @@ mod tests {
         voting_context.wait_to_vote_slot = Some(4);
         let vote = Vote::new_finalization_vote(2);
         assert!(
-            insert_vote_and_create_bls_message(vote, &mut voting_context)
+            prepare_vote_message_for_broadcast(vote, &mut voting_context)
                 .unwrap()
                 .is_none()
         );
@@ -550,7 +497,7 @@ mod tests {
         // If we have reached wait_to_vote_slot, we should be able to vote
         voting_context.wait_to_vote_slot = Some(1);
         assert!(
-            insert_vote_and_create_bls_message(vote, &mut voting_context)
+            prepare_vote_message_for_broadcast(vote, &mut voting_context)
                 .unwrap()
                 .is_some()
         );
@@ -589,7 +536,7 @@ mod tests {
             validator_keypairs[my_index].vote_keypair.insecure_clone(),
         )]));
         assert!(
-            insert_vote_and_create_bls_message(vote, &mut voting_context)
+            prepare_vote_message_for_broadcast(vote, &mut voting_context)
                 .unwrap()
                 .is_some()
         );
@@ -668,7 +615,7 @@ mod tests {
 
         // If we try to vote for a slot in the future, we should panic
         let vote = Vote::new_unique_notar(1_000_000_000);
-        let _ = insert_vote_and_create_bls_message(vote, &mut voting_context);
+        let _ = prepare_vote_message_for_broadcast(vote, &mut voting_context);
     }
 
     #[test]
@@ -725,7 +672,7 @@ mod tests {
             .get_first_slot_in_epoch(1);
         let vote = Vote::new_unique_notar(first_slot_in_epoch_1);
         assert!(
-            insert_vote_and_create_bls_message(vote, &mut voting_context)
+            prepare_vote_message_for_broadcast(vote, &mut voting_context)
                 .unwrap()
                 .is_some()
         );
@@ -738,7 +685,7 @@ mod tests {
             .get_first_slot_in_epoch(2);
         let vote = Vote::new_unique_notar(first_slot_in_epoch_2);
         assert!(
-            insert_vote_and_create_bls_message(vote, &mut voting_context)
+            prepare_vote_message_for_broadcast(vote, &mut voting_context)
                 .unwrap()
                 .is_none()
         );

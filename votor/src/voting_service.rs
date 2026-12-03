@@ -233,24 +233,26 @@ impl RewardVoteCopies {
 
 #[derive(Debug)]
 pub enum BLSOp {
+    /// Loads the vote history and returns it on the provided channel.
     LoadVoteHistory {
         pubkey: Pubkey,
         reply_sender: Sender<Result<Box<VoteHistory>, VoteHistoryError>>,
     },
+    /// Persists the vote history to disk; sends the vote to own consensus pool; optionally sends
+    /// to own's reward container; and broadcasts to all the validators.
     PushVote {
         vote_message: Arc<VoteMessage>,
         saved_vote_history: Box<SavedVoteHistoryVersions>,
     },
-    PushCertificates {
-        certificates: Vec<Arc<Certificate>>,
-    },
+    /// Broadcasts the certificates.
+    PushCertificates { certificates: Vec<Arc<Certificate>> },
+    /// Persists the vote history to disk and broadcasts the votes to all the validators.
     RefreshVotes {
         votes: Vec<Arc<VoteMessage>>,
         saved_vote_history: Box<SavedVoteHistoryVersions>,
     },
-    RefreshCertificates {
-        certificates: Vec<Arc<Certificate>>,
-    },
+    /// Broadcasts the certificates to all the validators.
+    RefreshCertificates { certificates: Vec<Arc<Certificate>> },
 }
 
 #[derive(Debug)]
@@ -500,6 +502,54 @@ impl VotingServiceContext {
         self.standstill_queue.reset_refresh_timer();
     }
 
+    fn handle_push_vote(
+        &mut self,
+        vote_message: Arc<VoteMessage>,
+        saved_vote_history: Box<SavedVoteHistoryVersions>,
+    ) -> Result<(), VoteHistoryError> {
+        let vote_message = Arc::unwrap_or_clone(vote_message);
+        let (_, store_us) = measure_us!(self.vote_history_storage.store(&saved_vote_history)?);
+        let channel_name = "own_vote_sender";
+        let my_pubkey = &self.cluster_info.id();
+        match self.own_vote_sender.try_send(vote_message.clone()) {
+            Ok(()) => (),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                warn!(
+                    "{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote"
+                );
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                return Err(VoteHistoryError::WorkerDisconnected);
+            }
+        }
+        let root_slot = self.sharable_banks.root().slot();
+        if rewards_wants_vote(
+            my_pubkey,
+            &self.leader_schedule_cache,
+            root_slot,
+            &vote_message.vote,
+        ) {
+            let msg = RewardInput::Own(vote_message.clone());
+            nonblocking_send(my_pubkey, &self.own_reward_sender, msg, "own_reward_sender")
+                .map_err(|_| VoteHistoryError::WorkerDisconnected)?;
+        }
+        let vote_kind = vote_message.vote;
+        let msg = VersionedWireConsensusMessage::new_from_vote(
+            vote_message,
+            self.cluster_info.my_shred_version(),
+        );
+        if let Some(buf) = broadcast_consensus_message(&self.egress, &msg) {
+            self.reward_vote_copies.schedule(
+                &vote_kind,
+                &buf,
+                self.cluster_info.id(),
+                &self.leader_schedule_cache,
+            );
+        }
+        self.stats.vote_history_store_us.add_sample(store_us);
+        Ok(())
+    }
+
     fn handle_bls_op(&mut self, bls_op: BLSOp) -> Result<(), VoteHistoryError> {
         match bls_op {
             BLSOp::LoadVoteHistory {
@@ -513,51 +563,7 @@ impl VotingServiceContext {
             BLSOp::PushVote {
                 vote_message,
                 saved_vote_history,
-            } => {
-                let (_, store_us) =
-                    measure_us!(self.vote_history_storage.store(&saved_vote_history)?);
-                let channel_name = "own_vote_sender";
-                let my_pubkey = &self.cluster_info.id();
-                match self
-                    .own_vote_sender
-                    .try_send(Arc::unwrap_or_clone(vote_message.clone()))
-                {
-                    Ok(()) => (),
-                    Err(crossbeam_channel::TrySendError::Full(_)) => {
-                        warn!(
-                            "{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote"
-                        );
-                    }
-                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                        unimplemented!()
-                    }
-                }
-                let root_slot = self.sharable_banks.root().slot();
-                if rewards_wants_vote(
-                    my_pubkey,
-                    &self.leader_schedule_cache,
-                    root_slot,
-                    &vote_message.vote,
-                ) {
-                    let msg = RewardInput::Own(Arc::unwrap_or_clone(vote_message.clone()));
-                    nonblocking_send(my_pubkey, &self.own_reward_sender, msg, "own_reward_sender")
-                        .unwrap();
-                }
-                let vote_kind = vote_message.vote;
-                let msg = VersionedWireConsensusMessage::new_from_vote(
-                    Arc::unwrap_or_clone(vote_message),
-                    self.cluster_info.my_shred_version(),
-                );
-                if let Some(buf) = broadcast_consensus_message(&self.egress, &msg) {
-                    self.reward_vote_copies.schedule(
-                        &vote_kind,
-                        &buf,
-                        self.cluster_info.id(),
-                        &self.leader_schedule_cache,
-                    );
-                }
-                self.stats.vote_history_store_us.add_sample(store_us);
-            }
+            } => return self.handle_push_vote(vote_message, saved_vote_history),
             BLSOp::PushCertificates { certificates } => {
                 for certificate in certificates {
                     let msg = VersionedWireConsensusMessage::new_from_cert(

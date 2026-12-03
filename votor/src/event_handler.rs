@@ -16,18 +16,21 @@ use {
         vote_history_storage::{SavedVoteHistory, SavedVoteHistoryVersions},
         voting_service::BLSOp,
         voting_utils::{
-            VoteError, VotingContext, create_and_send_own_vote_message,
-            generate_refresh_vote_message, insert_vote_and_create_bls_message,
+            VoteError, VotingContext, create_vote_message, generate_refresh_vote_message,
+            handle_skippable_vote_error, prepare_vote_message_for_broadcast,
         },
         votor::{ExitOnDrop, SharedContext},
     },
-    agave_bls_sigverify::metric_types::ConsensusMetricsEvent,
+    agave_bls_sigverify::{
+        metric_types::ConsensusMetricsEvent,
+        rewards::{RewardInput, rewards_wants_vote},
+    },
     agave_votor_messages::{
-        consensus_message::{Block, BlockId},
+        consensus_message::{Block, BlockId, VoteMessage},
         migration::MigrationStatus,
         vote::Vote,
     },
-    crossbeam_channel::{Sender, bounded, select_biased},
+    crossbeam_channel::{Sender, TrySendError, bounded, select_biased},
     parking_lot::RwLock,
     solana_clock::Slot,
     solana_ledger::blockstore::FirstShredReceiver,
@@ -40,6 +43,7 @@ use {
         },
     },
     solana_signer::Signer,
+    solana_streamer::streamer::ChannelSend,
     solana_validator_exit::Exit,
     std::{
         collections::{BTreeMap, BTreeSet},
@@ -458,7 +462,7 @@ impl EventHandler {
                     "{}: Voting notarize-fallback for {block:?}",
                     local_context.my_pubkey
                 );
-                if let Some(bls_op) = insert_vote_and_create_bls_message(
+                if let Some(bls_op) = prepare_vote_message_for_broadcast(
                     Vote::new_notarization_fallback_vote(block),
                     vctx,
                 )? {
@@ -484,7 +488,7 @@ impl EventHandler {
                     local_context.my_pubkey
                 );
                 if let Some(bls_op) =
-                    insert_vote_and_create_bls_message(Vote::new_skip_fallback_vote(slot), vctx)?
+                    prepare_vote_message_for_broadcast(Vote::new_skip_fallback_vote(slot), vctx)?
                 {
                     votes.push(bls_op);
                 }
@@ -825,7 +829,7 @@ impl EventHandler {
         }
 
         info!("{my_pubkey}: Voting notarize for {slot} {block_id}");
-        if let Some(bls_op) = insert_vote_and_create_bls_message(
+        if let Some(bls_op) = prepare_vote_message_for_broadcast(
             Vote::new_notarization_vote(Block { slot, block_id }),
             voting_context,
         )? {
@@ -903,7 +907,7 @@ impl EventHandler {
         }
 
         info!("{my_pubkey}: Voting finalize for {}", block.slot);
-        if let Some(bls_op) = insert_vote_and_create_bls_message(
+        if let Some(bls_op) = prepare_vote_message_for_broadcast(
             Vote::new_finalization_vote(block.slot),
             voting_context,
         )? {
@@ -933,7 +937,7 @@ impl EventHandler {
             }
             info!("{my_pubkey}: Voting skip for {s}");
             if let Some(bls_op) =
-                insert_vote_and_create_bls_message(Vote::new_skip_vote(s), voting_context)?
+                prepare_vote_message_for_broadcast(Vote::new_skip_vote(s), voting_context)?
             {
                 votes.push(bls_op);
             }
@@ -1053,6 +1057,50 @@ impl EventHandler {
     pub(crate) fn join(self) -> thread::Result<()> {
         self.t_event_handler.join()
     }
+}
+
+fn create_and_send_own_vote_message(
+    vote: Vote,
+    context: &mut VotingContext,
+    respect_wait_to_vote: bool,
+) -> Result<Option<VoteMessage>, VoteError> {
+    let vote_msg = match create_vote_message(vote, context, respect_wait_to_vote) {
+        Ok(vote_msg) => vote_msg,
+        Err(e) => {
+            handle_skippable_vote_error(e, "generate vote message")?;
+            return Ok(None);
+        }
+    };
+
+    let channel_name = "own_vote_sender";
+    let my_pubkey = &context.cluster_info.id();
+    match context.own_vote_sender.try_send(vote_msg.clone()) {
+        Ok(()) => (),
+        Err(TrySendError::Full(_)) => {
+            warn!("{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            return Err(VoteError::ChannelDisconnected(channel_name));
+        }
+    }
+
+    let root_slot = context.sharable_banks.root().slot();
+    if rewards_wants_vote(
+        my_pubkey,
+        &context.leader_schedule,
+        root_slot,
+        &vote_msg.vote,
+    ) {
+        let msg = RewardInput::Own(vote_msg.clone());
+        nonblocking_send(
+            my_pubkey,
+            &context.own_reward_sender,
+            msg,
+            "own_reward_sender",
+        )
+        .map_err(VoteError::ChannelDisconnected)?;
+    }
+    Ok(Some(vote_msg))
 }
 
 fn restore_vote_history(
