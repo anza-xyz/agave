@@ -12,15 +12,7 @@ pub fn execution_responses_from_iter(
     allocator: &Allocator,
     iter: impl ExactSizeIterator<Item = ExecutionResponse>,
 ) -> Option<ExecutionResponseRegion> {
-    let num_transaction_responses = iter.len();
-    let (response_ptr, transaction_responses_offset) =
-        allocate_response_region(allocator, num_transaction_responses)?;
-    write_responses(response_ptr, iter);
-
-    Some(ExecutionResponseRegion {
-        num_transaction_responses: num_transaction_responses as u8,
-        transaction_responses_offset,
-    })
+    Some(reserve_execution_responses(allocator, iter.len())?.fill(iter))
 }
 
 /// Prepare a [`CheckResponseRegion`] with [`CheckResponse`].
@@ -28,34 +20,81 @@ pub fn resolve_responses_from_iter(
     allocator: &Allocator,
     iter: impl ExactSizeIterator<Item = CheckResponse>,
 ) -> Option<CheckResponseRegion> {
-    let num_transaction_responses = iter.len();
-    let (response_ptr, transaction_responses_offset) =
-        allocate_response_region(allocator, num_transaction_responses)?;
-    write_responses(response_ptr, iter);
-
-    Some(CheckResponseRegion {
-        num_transaction_responses: num_transaction_responses as u8,
-        transaction_responses_offset,
-    })
+    Some(reserve_check_responses(allocator, iter.len())?.fill(iter))
 }
 
-/// Allocate a [`CheckResponseRegion`] with [`CheckResponse`].
-/// Each [`CheckResponse`] is not yet populated and must be populated by the
-/// caller.
-pub fn allocate_check_response_region(
+/// Reserve space for [`ExecutionResponse`]s, to be written by [`ReservedResponses::fill`].
+pub fn reserve_execution_responses(
     allocator: &Allocator,
-    num_transaction_responses: usize,
-) -> Option<(NonNull<CheckResponse>, CheckResponseRegion)> {
-    let (response_ptr, transaction_responses_offset) =
-        allocate_response_region(allocator, num_transaction_responses)?;
+    count: usize,
+) -> Option<ReservedResponses<'_, ExecutionResponse>> {
+    ReservedResponses::new(allocator, count)
+}
 
-    Some((
-        response_ptr,
-        CheckResponseRegion {
-            num_transaction_responses: num_transaction_responses as u8,
+/// Reserve space for [`CheckResponse`]s, to be written by [`ReservedResponses::fill`].
+pub fn reserve_check_responses(
+    allocator: &Allocator,
+    count: usize,
+) -> Option<ReservedResponses<'_, CheckResponse>> {
+    ReservedResponses::new(allocator, count)
+}
+
+/// An allocated, not yet written response array. Freed on drop unless filled.
+pub struct ReservedResponses<'a, T> {
+    allocator: &'a Allocator,
+    ptr: NonNull<T>,
+    offset: usize,
+    count: usize,
+}
+
+impl<'a, T> ReservedResponses<'a, T> {
+    fn new(allocator: &'a Allocator, count: usize) -> Option<Self> {
+        let (ptr, offset) = allocate_response_region(allocator, count)?;
+        Some(Self {
+            allocator,
+            ptr,
+            offset,
+            count,
+        })
+    }
+
+    fn write(self, iter: impl ExactSizeIterator<Item = T>) -> (u8, usize) {
+        assert_eq!(iter.len(), self.count);
+        write_responses(self.ptr, iter);
+        let parts = (self.count as u8, self.offset);
+        core::mem::forget(self);
+        parts
+    }
+}
+
+impl<T> Drop for ReservedResponses<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` was allocated from `allocator` and has not been handed out.
+        unsafe { self.allocator.free(self.ptr.cast()) };
+    }
+}
+
+impl ReservedResponses<'_, ExecutionResponse> {
+    pub fn fill(
+        self,
+        iter: impl ExactSizeIterator<Item = ExecutionResponse>,
+    ) -> ExecutionResponseRegion {
+        let (num_transaction_responses, transaction_responses_offset) = self.write(iter);
+        ExecutionResponseRegion {
+            num_transaction_responses,
             transaction_responses_offset,
-        },
-    ))
+        }
+    }
+}
+
+impl ReservedResponses<'_, CheckResponse> {
+    pub fn fill(self, iter: impl ExactSizeIterator<Item = CheckResponse>) -> CheckResponseRegion {
+        let (num_transaction_responses, transaction_responses_offset) = self.write(iter);
+        CheckResponseRegion {
+            num_transaction_responses,
+            transaction_responses_offset,
+        }
+    }
 }
 
 /// Allocate a response region.
