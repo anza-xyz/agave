@@ -1,8 +1,7 @@
 use {
     common::{
         VoteProgramFeatures, create_sysvar_account, create_test_account_with_authorized,
-        create_test_account_with_provided_authorized, deserialize_vote_state_for_test,
-        process_instruction,
+        create_test_account_with_provided_authorized, process_instruction,
     },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Clock,
@@ -13,7 +12,7 @@ use {
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
     solana_vote_interface::instruction::CommissionKind,
-    solana_vote_program::vote_instruction::VoteInstruction,
+    solana_vote_program::{vote_instruction::VoteInstruction, vote_state::VoteStateV4},
 };
 
 mod common;
@@ -61,8 +60,8 @@ fn test_vote_update_commission() {
         instruction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 200);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 20_000);
 
     // should pass
     let accounts = process_instruction(
@@ -72,8 +71,8 @@ fn test_vote_update_commission() {
         instruction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 42);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 4_200);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
@@ -84,8 +83,8 @@ fn test_vote_update_commission() {
         instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 0);
+    let vote_state = VoteStateV4::deserialize(accounts[0].data(), &vote_pubkey).unwrap();
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 0);
 }
 
 #[test]
@@ -115,12 +114,10 @@ fn test_vote_update_commission_bps() {
     let features = VoteProgramFeatures::all_enabled();
 
     let get_commission_bps = |vote_account: &AccountSharedData, kind: &CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         match kind {
-            CommissionKind::InflationRewards => {
-                vote_state.as_ref_v4().inflation_rewards_commission_bps
-            }
-            CommissionKind::BlockRevenue => vote_state.as_ref_v4().block_revenue_commission_bps,
+            CommissionKind::InflationRewards => vote_state.inflation_rewards_commission_bps,
+            CommissionKind::BlockRevenue => vote_state.block_revenue_commission_bps,
         }
     };
 
@@ -291,9 +288,7 @@ fn test_vote_update_commission_collector() {
     let features = VoteProgramFeatures::default();
 
     let get_commission_collector = |vote_account: &AccountSharedData, kind: CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey)
-            .as_ref_v4()
-            .clone();
+        let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         match kind {
             CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
             CommissionKind::BlockRevenue => vote_state.block_revenue_collector,
