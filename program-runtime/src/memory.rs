@@ -156,34 +156,27 @@ pub fn translate_slice<T>(
     )
 }
 
-/// CPI-specific version with intentionally different lifetime signature.
-/// This version is missing lifetime 'a of the return type in the parameter &MemoryMapping.
-pub fn translate_type_mut_for_cpi<'a, T>(
-    memory_mapping: &'a MemoryMapping,
+#[expect(clippy::mut_from_ref)]
+pub fn translate_type_mut<T>(
+    memory_mapping: &MemoryMapping,
     vm_addr: u64,
     abi: ABI,
-) -> Result<&'a mut T, Box<dyn std::error::Error>> {
+) -> Result<&mut T, Box<dyn std::error::Error>> {
     translate_type_inner!(memory_mapping, AccessType::Store, vm_addr, T, abi)
 }
 
-/// CPI-specific version with intentionally different lifetime signature.
-/// This version is missing lifetime 'a of the return type in the parameter &MemoryMapping.
-///
-/// # Safety
-///
-/// * The caller must ensure that this function does not violate mutable reference uniqueness
-///   constraints;
-/// * The caller must ensure that the lifetime of the returned slice does not outlive the backing
-///   data.
-pub unsafe fn translate_slice_mut_for_cpi<'a, T>(
-    memory_mapping: &'a MemoryMapping,
+#[expect(clippy::mut_from_ref)]
+pub fn translate_slice_mut<T>(
+    memory_mapping: &MemoryMapping,
     vm_addr: u64,
     len: u64,
     abi: ABI,
-) -> Result<&'a mut [T], Box<dyn std::error::Error>> {
+) -> Result<&mut [T], Box<dyn std::error::Error>> {
     translate_slice_inner!(memory_mapping, AccessType::Store, vm_addr, len, T, abi).map(
         |p| unsafe {
-            // SAFETY: the invariants for producing mutable references delegated to the callers.
+            // SAFETY: `translate_slice_inner` is guaranteed to return a dereferenceable memory region.
+            // `translate_mut`, which is the only use of this function ensures that the ranges are
+            // non-overlapping.
             &mut *p
         },
     )
@@ -224,7 +217,7 @@ mod tests {
 
         let results = [
             translate_slice::<u64>(&mapping, unaligned, 1, abi).map(|_| ()),
-            unsafe { translate_slice_mut_for_cpi::<u64>(&mapping, unaligned, 1, abi) }.map(|_| ()),
+            translate_slice_mut::<u64>(&mapping, unaligned, 1, abi).map(|_| ()),
         ];
         for result in results {
             assert_eq!(result.is_ok(), is_allowed);
@@ -232,7 +225,7 @@ mod tests {
 
         // Aligned pointers translate under every ABI.
         assert!(translate_type::<u64>(&mapping, VM_ADDR, abi).is_ok());
-        assert!(translate_type_mut_for_cpi::<u64>(&mapping, VM_ADDR, abi).is_ok());
+        assert!(translate_type_mut::<u64>(&mapping, VM_ADDR, abi).is_ok());
         assert!(translate_slice::<u64>(&mapping, VM_ADDR, 1, abi).is_ok());
     }
 
@@ -248,6 +241,6 @@ mod tests {
         let unaligned = VM_ADDR + 1;
 
         assert!(translate_type::<u64>(&mapping, unaligned, ABI::V1).is_err());
-        assert!(translate_type_mut_for_cpi::<u64>(&mapping, unaligned, ABI::V1).is_err());
+        assert!(translate_type_mut::<u64>(&mapping, unaligned, ABI::V1).is_err());
     }
 }

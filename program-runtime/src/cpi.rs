@@ -4,7 +4,7 @@ use {
     crate::{
         abi::ABI,
         invoke_context::InvokeContext,
-        memory::{translate_slice, translate_type, translate_type_mut_for_cpi, translate_vm_slice},
+        memory::{translate_slice, translate_type, translate_type_mut, translate_vm_slice},
         memory_context::SerializedAccountMetadata,
         serialization::create_memory_region_of_account,
     },
@@ -324,11 +324,10 @@ impl<'a> CallerAccount<'a> {
                 "lamports",
             )?;
 
-            translate_type_mut_for_cpi::<u64>(memory_mapping, *ptr, abi)?
+            translate_type_mut::<u64>(memory_mapping, *ptr, abi)?
         };
 
-        let owner =
-            translate_type_mut_for_cpi::<Pubkey>(memory_mapping, account_info.owner_addr(), abi)?;
+        let owner = translate_type_mut::<Pubkey>(memory_mapping, account_info.owner_addr(), abi)?;
 
         let (vm_data_addr, ref_to_len_in_vm) = {
             if account_info.data_addr() >= MM_INPUT_START {
@@ -353,11 +352,8 @@ impl<'a> CallerAccount<'a> {
             if account_info.data_len_addr() >= MM_INPUT_START {
                 return Err(Box::new(CpiError::InvalidPointer));
             }
-            let ref_to_len_in_vm = translate_type_mut_for_cpi::<u64>(
-                memory_mapping,
-                account_info.data_len_addr(),
-                ABI::V0,
-            )?;
+            let ref_to_len_in_vm =
+                translate_type_mut::<u64>(memory_mapping, account_info.data_len_addr(), ABI::V0)?;
             (data_slice.ptr(), ref_to_len_in_vm)
         };
 
@@ -409,10 +405,8 @@ impl<'a> CallerAccount<'a> {
 
         // account_info points to host memory. The addresses used internally are
         // in vm space so they need to be translated.
-        let lamports =
-            translate_type_mut_for_cpi::<u64>(memory_mapping, account_info.lamports_addr, abi)?;
-        let owner =
-            translate_type_mut_for_cpi::<Pubkey>(memory_mapping, account_info.owner_addr, abi)?;
+        let lamports = translate_type_mut::<u64>(memory_mapping, account_info.lamports_addr, abi)?;
+        let owner = translate_type_mut::<Pubkey>(memory_mapping, account_info.owner_addr, abi)?;
 
         // we already have the host addr we want: &mut account_info.data_len.
         // The account info might be read only in the vm though, so we translate
@@ -427,8 +421,7 @@ impl<'a> CallerAccount<'a> {
         if vm_len_addr >= MM_INPUT_START {
             return Err(Box::new(CpiError::InvalidPointer));
         }
-        let ref_to_len_in_vm =
-            translate_type_mut_for_cpi::<u64>(memory_mapping, vm_len_addr, ABI::V0)?;
+        let ref_to_len_in_vm = translate_type_mut::<u64>(memory_mapping, vm_len_addr, ABI::V0)?;
         Ok(CallerAccount {
             lamports,
             owner,
@@ -464,7 +457,7 @@ impl<'a> CallerAccount<'a> {
         )?;
 
         let runtime_account =
-            translate_type_mut_for_cpi::<RuntimeAccount>(memory_mapping, account.vm_addr, abi)?;
+            translate_type_mut::<RuntimeAccount>(memory_mapping, account.vm_addr, abi)?;
         let lamports = &mut runtime_account.lamports;
         let owner = &mut runtime_account.owner;
 
@@ -1201,7 +1194,7 @@ fn update_caller_account(
         *caller_account.ref_to_len_in_vm = post_len as u64;
 
         // this is the len field in the serialized parameters
-        let serialized_len_ptr = translate_type_mut_for_cpi::<u64>(
+        let serialized_len_ptr = translate_type_mut::<u64>(
             memory_mapping,
             caller_account
                 .vm_data_addr
