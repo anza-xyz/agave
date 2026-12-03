@@ -196,7 +196,9 @@ pub(crate) mod external {
         },
         agave_scheduling_utils::{
             error::transaction_error_to_not_included_reason,
-            responses_region::execution_responses_from_iter,
+            responses_region::{
+                ReservedResponses, execution_responses_from_iter, reserve_execution_responses,
+            },
             transaction_ptr::{TransactionPtr, TransactionPtrBatch},
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
@@ -381,6 +383,12 @@ pub(crate) mod external {
                 ));
             }
 
+            let reserved_responses = reserve_execution_responses(
+                &self.allocator,
+                usize::from(message.batch.num_transactions),
+            )
+            .ok_or(ExternalConsumeWorkerError::AllocationFailure)?;
+
             // SAFETY: Assumption that external scheduler does not pass messages with batch regions
             //         not pointing to valid regions in the allocator.
             let batch = unsafe {
@@ -399,10 +407,11 @@ pub(crate) mod external {
                 all_or_nothing: message.flags & execution_message_flags::ALL_OR_NOTHING != 0,
             };
             if execution_flags.all_or_nothing && translation_results.len() != transactions.len() {
-                let response = self.execution_response(
+                let response = Self::execution_response(
                     message,
+                    reserved_responses,
                     Self::all_or_nothing_translate_iterator(&translation_results, bank.slot()),
-                )?;
+                );
 
                 return Ok((false, response));
             }
@@ -424,17 +433,21 @@ pub(crate) mod external {
             else {
                 // Recording failed (slot ended during processing).
                 // Return as bank not available so the scheduler can retry.
-                return self
-                    .return_not_included_with_reason(
+                let response = Self::execution_response(
+                    message,
+                    reserved_responses,
+                    Self::not_included_iterator(
                         message,
                         not_included_reasons::BANK_NOT_AVAILABLE,
                         bank.slot(),
-                    )
-                    .map(|response| (true, response));
+                    ),
+                );
+                return Ok((true, response));
             };
 
-            let response = self.execution_response(
+            let response = Self::execution_response(
                 message,
+                reserved_responses,
                 Self::consume_response_iterator(
                     &translation_results,
                     &transactions,
@@ -442,22 +455,34 @@ pub(crate) mod external {
                     bank,
                     &execution_flags,
                 ),
-            )?;
+            );
 
             Ok((false, response))
         }
 
         fn execution_response(
-            &self,
             message: &PackToExecutionWorkerMessage,
+            reserved_responses: ReservedResponses<'_, ExecutionResponse>,
             iter: impl ExactSizeIterator<Item = ExecutionResponse>,
-        ) -> Result<ExecutionWorkerToPackMessage, ExternalConsumeWorkerError> {
-            let responses = execution_responses_from_iter(&self.allocator, iter)
-                .ok_or(ExternalConsumeWorkerError::AllocationFailure)?;
-            Ok(ExecutionWorkerToPackMessage {
+        ) -> ExecutionWorkerToPackMessage {
+            ExecutionWorkerToPackMessage {
                 batch: message.batch,
                 processed_code: agave_scheduler_bindings::processed_codes::PROCESSED,
-                responses,
+                responses: reserved_responses.fill(iter),
+            }
+        }
+
+        fn not_included_iterator(
+            message: &PackToExecutionWorkerMessage,
+            reason: u8,
+            execution_slot: u64,
+        ) -> impl ExactSizeIterator<Item = ExecutionResponse> {
+            (0..message.batch.num_transactions).map(move |_| ExecutionResponse {
+                execution_slot,
+                not_included_reason: reason,
+                execution_status: execution_statuses::NOT_INCLUDED,
+                cost_units: 0,
+                fee_payer_balance: 0,
             })
         }
 
@@ -528,13 +553,7 @@ pub(crate) mod external {
         ) -> Result<ExecutionWorkerToPackMessage, ExternalConsumeWorkerError> {
             let response_region = execution_responses_from_iter(
                 &self.allocator,
-                (0..message.batch.num_transactions).map(|_| ExecutionResponse {
-                    execution_slot,
-                    not_included_reason: reason,
-                    execution_status: execution_statuses::NOT_INCLUDED,
-                    cost_units: 0,
-                    fee_payer_balance: 0,
-                }),
+                Self::not_included_iterator(message, reason, execution_slot),
             )
             .ok_or(ExternalConsumeWorkerError::AllocationFailure)?;
 
@@ -1454,6 +1473,46 @@ pub(crate) mod external {
             assert!(responses[0].fee_payer_balance > 0);
             assert_eq!(test_frame.bank.get_balance(&recipient), 1);
 
+            test_frame.free_batch(batch);
+        }
+
+        #[test]
+        fn test_response_allocation_failure_precedes_execution() {
+            let mut test_frame = setup_external_test_frame();
+            test_frame.enable_execution();
+
+            let payer = test_frame.mint_keypair.pubkey();
+            let payer_balance = test_frame.bank.get_balance(&payer);
+            let transaction_count = test_frame.bank.transaction_count();
+            let recipient = Pubkey::new_unique();
+            let batch = test_frame.allocate_batch(&[wincode::serialize(&transfer(
+                &test_frame.mint_keypair,
+                &recipient,
+                1,
+                test_frame.bank.confirmed_last_blockhash(),
+            ))
+            .unwrap()]);
+            let arena: Vec<_> = std::iter::from_fn(|| test_frame.allocator.allocate(1)).collect();
+            test_frame.send_message(PackToExecutionWorkerMessage {
+                flags: 0,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+
+            assert_matches!(
+                test_frame.iterate(),
+                Err(ExternalConsumeWorkerError::AllocationFailure)
+            );
+
+            assert_eq!(test_frame.bank.get_balance(&payer), payer_balance);
+            assert_eq!(test_frame.bank.get_balance(&recipient), 0);
+            assert_eq!(test_frame.bank.transaction_count(), transaction_count);
+            assert!(test_frame.record_receiver.try_recv().is_err());
+            assert!(test_frame.worker_to_pack.try_read().is_none());
+            for allocation in arena {
+                // SAFETY: each allocation came from the exhaustion loop and is freed once.
+                unsafe { test_frame.allocator.free(allocation) };
+            }
             test_frame.free_batch(batch);
         }
 
