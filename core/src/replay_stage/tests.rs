@@ -131,7 +131,7 @@ fn alpenglow_replay_components(forks: Tree<Slot>) -> AlpenglowReplayComponents {
 fn test_has_active_leader_bank_while_sending_footer() {
     let AlpenglowReplayComponents { bank_forks, .. } = alpenglow_replay_components(tr(0));
     let frozen_bank = bank_forks.read().unwrap().root_bank();
-    let mut poh_leader_state = SharedLeaderState::new(0, None, None);
+    let mut poh_leader_state = SharedLeaderState::new(0, None);
 
     assert!(!ReplayStage::has_active_leader_bank(
         &bank_forks,
@@ -143,7 +143,6 @@ fn test_has_active_leader_bank_while_sending_footer() {
     poh_leader_state.store(Arc::new(solana_poh::poh_recorder::LeaderState::new(
         Some(frozen_bank),
         0,
-        None,
         None,
     )));
     assert!(ReplayStage::has_active_leader_bank(
