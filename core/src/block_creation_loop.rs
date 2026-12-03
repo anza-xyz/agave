@@ -905,9 +905,8 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     };
 
-    let max_tick_height = bank.max_tick_height();
     // Leave room for PohRecorder's final Alpenglow tick to complete the bank.
-    bank.set_tick_height(max_tick_height - 1);
+    bank.set_tick_height(bank.max_tick_height() - 1);
 
     let footer = {
         let (reward_cert, skip, notar) = match reward_resp {
@@ -943,7 +942,7 @@ fn record_and_complete_block(
     };
 
     // Write the single tick for this slot
-    w_poh_recorder.tick_alpenglow(max_tick_height, footer)?;
+    w_poh_recorder.tick_alpenglow(footer)?;
     Ok(())
 }
 
@@ -1735,7 +1734,7 @@ mod tests {
                 !timeout.is_zero(),
                 "timed out waiting for UpdateParent marker"
             );
-            let (_bank, (message, _tick_height)) = entry_receiver.recv_timeout(timeout).unwrap();
+            let WorkingBankMessage { message, .. } = entry_receiver.recv_timeout(timeout).unwrap();
             let RecorderMessage::Marker(VersionedBlockMarker::V1(marker)) = message else {
                 continue;
             };
@@ -1853,7 +1852,11 @@ mod tests {
             bank.bank_id()
         );
         assert!(!ctx.record_receiver.is_shutdown());
-        let (announced_bank, (message, _)) = entry_receiver.try_recv().unwrap();
+        let WorkingBankMessage {
+            bank: announced_bank,
+            message,
+            ..
+        } = entry_receiver.try_recv().unwrap();
         assert_eq!(announced_bank.bank_id(), bank.bank_id());
         assert!(matches!(message, RecorderMessage::SlotStart));
     }
