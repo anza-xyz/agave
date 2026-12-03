@@ -89,9 +89,9 @@ impl TpuEntryNotifier {
         current_index: &mut usize,
         current_transaction_index: &mut usize,
     ) -> Result<(), RecvTimeoutError> {
-        let (bank, (message, tick_height)) = entry_receiver.recv_timeout(Duration::from_secs(1))?;
-        let slot = bank.slot();
-        let bank_id = bank.bank_id();
+        let working_bank_message = entry_receiver.recv_timeout(Duration::from_secs(1))?;
+        let slot = working_bank_message.bank.slot();
+        let bank_id = working_bank_message.bank.bank_id();
         if slot != *current_slot || bank_id != *current_bank_id {
             *current_index = 0;
             *current_transaction_index = 0;
@@ -100,7 +100,7 @@ impl TpuEntryNotifier {
         };
         let index = *current_index;
 
-        match &message {
+        match &working_bank_message.message {
             RecorderMessage::SlotStart => {}
             RecorderMessage::Entry(entry) => {
                 let entry_summary = EntrySummary {
@@ -145,9 +145,7 @@ impl TpuEntryNotifier {
             }
         }
 
-        if let Err(err) =
-            send_broadcast_message(broadcast_message_sender, (bank, (message, tick_height)))
-        {
+        if let Err(err) = send_broadcast_message(broadcast_message_sender, working_bank_message) {
             warn!(
                 "Failed to send slot {slot:?} recorder message {index:?} from Tpu to \
                  BroadcastStage, error {err:?}",
@@ -198,16 +196,16 @@ mod tests {
         };
         let expected_block_footer = VersionedBlockFooter::V1(block_footer.clone());
         let marker = VersionedBlockMarker::from_block_footer(block_footer);
-        let tick_height = 123;
 
         let (entry_sender, entry_receiver) = unbounded();
         let (entry_notification_sender, entry_notification_receiver) = unbounded();
         let (broadcast_message_sender, broadcast_message_receiver) = unbounded();
         entry_sender
-            .send((
-                bank.clone(),
-                (RecorderMessage::Marker(marker.clone()), tick_height),
-            ))
+            .send(WorkingBankMessage {
+                bank: bank.clone(),
+                message: RecorderMessage::Marker(marker.clone()),
+                is_last_in_slot: false,
+            })
             .unwrap();
 
         let mut current_slot = 0;
@@ -239,10 +237,13 @@ mod tests {
         assert_eq!(*notified_block_footer, expected_block_footer);
         assert!(entry_notification_receiver.try_recv().is_err());
 
-        let (forwarded_bank, (forwarded_message, forwarded_tick_height)) =
-            broadcast_message_receiver.try_recv().unwrap();
+        let WorkingBankMessage {
+            bank: forwarded_bank,
+            message: forwarded_message,
+            is_last_in_slot: forwarded_is_last_in_slot,
+        } = broadcast_message_receiver.try_recv().unwrap();
         assert!(Arc::ptr_eq(&forwarded_bank, &bank));
-        assert_eq!(forwarded_tick_height, tick_height);
+        assert!(!forwarded_is_last_in_slot);
         let RecorderMessage::Marker(forwarded_marker) = forwarded_message else {
             panic!("expected forwarded block footer marker");
         };
