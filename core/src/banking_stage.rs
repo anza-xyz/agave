@@ -685,7 +685,6 @@ mod tests {
     ) {
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
-            bank.tick_height(),
             bank.last_blockhash(),
             bank.clone(),
             Some((4, 4)),
@@ -732,7 +731,6 @@ mod tests {
         );
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
         let (poh_recorder, _entry_receiver) = PohRecorder::new(
-            bank.tick_height(),
             bank.last_blockhash(),
             bank.clone(),
             Some((4, 4)),

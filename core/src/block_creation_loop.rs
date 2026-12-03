@@ -1591,7 +1591,6 @@ mod tests {
 
             let exit = Arc::new(AtomicBool::new(false));
             let (poh_recorder, entry_receiver) = PohRecorder::new(
-                root_bank.tick_height(),
                 root_bank.last_blockhash(),
                 root_bank.clone(),
                 Some(leader_range),
