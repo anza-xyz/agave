@@ -135,8 +135,6 @@ unsafe fn set_memory_context<'b>(
     accounts_metadata: Vec<SerializedAccountMetadata>,
     invoke_context: &mut InvokeContext<'b, 'b>,
     executable: &Executable<InvokeContext<'b, 'b>>,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
     let regions = [
@@ -154,10 +152,9 @@ unsafe fn set_memory_context<'b>(
             regions,
             executable.get_config(),
             executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
+            invoke_context
+                .transaction_context
+                .access_violation_handler(),
         )
     };
 
@@ -263,14 +260,7 @@ pub fn execute<'a, 'b: 'a>(
         // SAFETY: The memory pointed to by regions is valid for the useful lifetime of
         // `invoke_context`, which in turn contains the `MemoryMapping` that allows access to this
         // memory.
-        set_memory_context(
-            regions,
-            accounts_metadata,
-            invoke_context,
-            executable,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )?
+        set_memory_context(regions, accounts_metadata, invoke_context, executable)?
     };
 
     let execution_result = {
