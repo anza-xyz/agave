@@ -7242,8 +7242,10 @@ name = "solana-metrics"
 version = "5.0.0-alpha.1"
 dependencies = [
  "crossbeam-channel",
+ "flate2",
  "gethostname",
  "log",
+ "prost",
  "reqwest 0.12.28",
  "solana-cluster-type",
  "solana-sha256-hasher",
