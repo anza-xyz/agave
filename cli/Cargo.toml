@@ -99,7 +99,7 @@ solana-transaction = { workspace = true, features = ["wincode"] }
 solana-transaction-error = { workspace = true }
 solana-transaction-status-client-types = { workspace = true }
 solana-version = { workspace = true }
-solana-vote-program = { workspace = true }
+solana-vote-interface = { workspace = true, features = ["wincode"] }
 spl-memo-interface = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
