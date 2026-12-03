@@ -59,9 +59,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
     };
 
     let feature_set = instr_context.feature_set;
-    let virtual_address_space_adjustments = feature_set.virtual_address_space_adjustments;
-    let account_data_direct_mapping = feature_set.account_data_direct_mapping;
-
     let mut compute_budget = compute_budget(&feature_set);
     compute_budget.compute_unit_limit = instr_context.cu_avail; // Clamp budget for execution by cu_avail
 
@@ -119,10 +116,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             .expect("failed to set return data");
     }
 
-    let access_violation_handler = transaction_context.access_violation_handler(
-        virtual_address_space_adjustments,
-        account_data_direct_mapping,
-    );
+    let access_violation_handler = transaction_context.access_violation_handler();
 
     let mut invoke_context = InvokeContext::new(
         &mut transaction_context,
@@ -186,11 +180,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         (program_result, call_depth)
     };
 
-    let input_data_regions = extract_input_data_regions(
-        &invoke_context,
-        &program_result,
-        virtual_address_space_adjustments,
-    );
+    let input_data_regions = extract_input_data_regions(&invoke_context, &program_result);
 
     let cu_avail = invoke_context.get_remaining();
     let mut program_result = program_result;
@@ -306,12 +296,10 @@ unsafe fn create_memory_mapping(
 fn extract_input_data_regions(
     invoke_context: &InvokeContext,
     program_result: &ProgramResult,
-    virtual_address_space_adjustments: bool,
 ) -> Vec<ProtoInputDataRegion> {
-    // When virtual_address_space_adjustments is enabled, Agave calls
-    // update_caller_account_region only after a _successful_ CPI execution, so
-    // on failure the input regions can hold stale data — return empty instead.
-    if virtual_address_space_adjustments && matches!(program_result, StableResult::Err(_)) {
+    // Agave calls update_caller_account_region only after a _successful_ CPI execution,
+    // so on failure the input regions can hold stale data — return empty instead.
+    if matches!(program_result, StableResult::Err(_)) {
         return Vec::new();
     }
     invoke_context
