@@ -100,15 +100,9 @@ fn test_conflict_waits_until_recovery_result_is_applied(enforce: bool, duplicate
         assert_eq!(tasks.len(), 1);
         reject_conflict(&blockstore, &original, duplicate_worker, enforce);
         assert!(!blockstore.is_dead(SLOT));
-        // New coding data can queue another task before the first result arrives.
-        // Actual completion must settle the conflict without waiting for that task.
-        let duplicate_tasks = if last {
-            let tasks = insert(&blockstore, vec![coding[1].clone()], &mut [], enforce);
-            assert_eq!(tasks.len(), 1);
-            tasks
-        } else {
-            Vec::new()
-        };
+        // New coding data must not queue a second task for the same FEC set.
+        // The original task still owns the work needed to resolve the conflict.
+        assert!(insert(&blockstore, vec![coding[1].clone()], &mut [], enforce).is_empty());
 
         let mut results = [recover(&blockstore, tasks.pop().unwrap(), 0)];
         blockstore.process_pending_recovery_conflicts().unwrap();
@@ -127,9 +121,6 @@ fn test_conflict_waits_until_recovery_result_is_applied(enforce: bool, duplicate
                 .pending_dead_slots
                 .contains(&SLOT)
         );
-        drop(duplicate_tasks);
-        blockstore.process_pending_recovery_conflicts().unwrap();
-        assert_eq!(blockstore.is_dead(SLOT), !last);
         // Keep the result alive through these assertions. Completion depends on
         // application, not on when the caller frees its result buffer.
         drop(results);
@@ -185,9 +176,9 @@ fn test_same_root_reinsert_does_not_wait_for_pre_purge_work() {
 }
 
 // All data can be present while its final shred is held for validation. Dropping
-// duplicate jobs must not turn a rejected conflict into a dead slot in this case.
+// its check must not turn a rejected conflict into a dead slot in this case.
 #[test]
-fn test_complete_held_data_survives_discarded_duplicate_jobs() {
+fn test_complete_held_data_survives_discarded_validation() {
     let path = get_tmp_ledger_path_auto_delete!();
     let blockstore = Blockstore::open(path.path()).unwrap();
     let (data, _) = fec(0, true, PARENT);
@@ -207,10 +198,10 @@ fn test_complete_held_data_survives_discarded_duplicate_jobs() {
             &mut BlockstoreInsertionMetrics::default(),
         )
         .unwrap();
-    assert_eq!(retry.len(), 1);
+    // Repair must not create another check while the original task is still owned.
+    assert!(retry.is_empty());
     reject_conflict(&blockstore, &original, false, true);
     drop(tasks);
-    drop(retry);
     blockstore.process_pending_recovery_conflicts().unwrap();
     blockstore
         .set_dead_slot_if_duplicate_and_not_full(SLOT)

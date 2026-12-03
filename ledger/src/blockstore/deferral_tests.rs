@@ -55,55 +55,33 @@ fn pending_count(blockstore: &Blockstore) -> usize {
         .len()
 }
 
-// A retained result can replace a new task only if it supplies every missing data shred.
-// A purge can leave different data missing under the same root. Failed checks also
-// lack this guarantee, so those results must not suppress a later recovery attempt.
+// Work queued before activation must not suppress a required SIMD-0504 check.
+// Replacing its ownership also lets the worker skip the obsolete task.
 #[test]
-fn test_pending_result_must_cover_task_data() {
-    let (mut data, coding) = fec(entries(), DATA_SHREDS_PER_FEC_BLOCK as u32, true);
-    let missing = data.pop().unwrap();
-    let stored_shred_ids = data.drain(16..).map(|shred| shred.id()).collect();
-    let mut task = ShredRecoveryTask {
-        erasure_set: missing.erasure_set(),
-        just_inserted_shreds: data,
-        stored_shred_ids,
-        merkle_root_meta: MerkleRootMeta::from_shred(&missing, None),
-        validation_mode: FecValidationMode::Enforce,
-        recovery_work: Some(Arc::new(())),
-    };
-    task.just_inserted_shreds.push(coding[0].clone());
-    let mut result = RecoveredShredBatch {
-        erasure_set: task.erasure_set,
-        retransmit_shreds: Vec::new(),
-        data_shreds: vec![missing.clone()],
-        merkle_root_meta: Some(task.merkle_root_meta),
-        fec_set_check: Some(FecSetCheckResult::Passed),
-        validation_mode: FecValidationMode::Enforce,
-        recovery_work: task.recovery_work.clone(),
-    };
-    assert!(result.satisfies_task(&task));
-    // A same-root result from before a purge does not own the replacement's work.
-    // Reusing it would drop the new task and lose track of the pending check.
-    result.recovery_work = Some(Arc::new(()));
-    assert!(!result.satisfies_task(&task));
-    result.recovery_work = task.recovery_work.clone();
-    // Before a purge, this shred might have been received rather than recovered.
-    // That old result cannot fill the new gap, despite its successful same-root check.
-    result.data_shreds.clear();
-    assert!(!result.satisfies_task(&task));
-    // A held completion shred is already an input; it needs only the verdict.
-    task.just_inserted_shreds.push(missing);
-    assert!(result.satisfies_task(&task));
-    for failed in [FecSetCheckResult::Failed, FecSetCheckResult::RebuildFailed] {
-        result.fec_set_check = Some(failed);
-        assert!(!result.satisfies_task(&task));
-    }
-    result.fec_set_check = Some(FecSetCheckResult::Passed);
-    result.merkle_root_meta = Some(MerkleRootMeta::from_shred(
-        &task.just_inserted_shreds[0],
-        Some(Hash::new_unique()),
-    ));
-    assert!(!result.satisfies_task(&task));
+fn test_required_validation_replaces_optional_work() {
+    let path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(path.path()).unwrap();
+    let (data, coding) = fec(entries(), 0, true);
+    let old_task = prepare_unenforced_tasks(&blockstore, coding).pop().unwrap();
+    assert!(old_task.validation_mode == FecValidationMode::Observe);
+    assert!(!old_task.is_obsolete());
+    let inserted = blockstore
+        .insert_enforced_shreds_for_tests(vec![data[0].clone()], &mut [])
+        .unwrap();
+    assert_eq!(inserted.recovery_tasks.len(), 1);
+    assert!(inserted.recovery_tasks[0].requires_validation());
+    assert!(!inserted.recovery_tasks[0].is_obsolete());
+    assert!(old_task.is_obsolete());
+    assert!(
+        blockstore
+            .insert_enforced_shreds_for_tests(vec![data[1].clone()], &mut [])
+            .unwrap()
+            .recovery_tasks
+            .is_empty()
+    );
+    finish(&blockstore, inserted.recovery_tasks);
+    assert!(blockstore.is_full(SLOT));
+    assert!(!blockstore.is_dead(SLOT));
 }
 
 // The root can advance past a slot's parent while a check result is in the queue.
@@ -676,22 +654,28 @@ fn test_deferred_validation_scheduled_once_until_repair() {
         .insert_enforced_shreds_for_tests(repeated, &mut [])
         .unwrap();
     assert!(duplicate.recovery_tasks.is_empty());
+    let repair = || {
+        blockstore
+            .insert_shreds_with_recovered(
+                std::iter::once((held.clone(), true, BlockLocation::Original, None)),
+                &mut [],
+                &crate::shred::filter::new_dummy_retransmit_sender(),
+                Some(0),
+                &mut blockstore.new_pinnable_slice(),
+                &mut blockstore.get_write_batch(),
+                &|_| panic!("unexpected duplicate proof"),
+                &mut BlockstoreInsertionMetrics::default(),
+            )
+            .unwrap()
+            .1
+    };
+    // Repair can resend the held shred while its check is still queued.
+    assert!(repair().is_empty());
     drop(inserted);
     assert_eq!(pending_count(&blockstore), 1);
     assert!(!blockstore.meta(SLOT).unwrap().unwrap().is_full());
-    // Repair sees index 31 as missing and sends it again. The old task was discarded.
-    let (_, tasks) = blockstore
-        .insert_shreds_with_recovered(
-            std::iter::once((held, true, BlockLocation::Original, None)),
-            &mut [],
-            &crate::shred::filter::new_dummy_retransmit_sender(),
-            Some(0),
-            &mut blockstore.new_pinnable_slice(),
-            &mut blockstore.get_write_batch(),
-            &|_| panic!("unexpected duplicate proof"),
-            &mut BlockstoreInsertionMetrics::default(),
-        )
-        .unwrap();
+    // The old task was discarded. The same repair input must now start a new check.
+    let tasks = repair();
     assert_eq!(tasks.len(), 1);
     finish(&blockstore, tasks);
     assert!(blockstore.meta(SLOT).unwrap().unwrap().is_full());

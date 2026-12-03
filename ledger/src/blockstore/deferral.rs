@@ -33,9 +33,6 @@ use {
 pub(super) struct DeferredDataShred {
     pub shred: Shred,
     pub is_repaired: bool,
-    /// A task was built for this held shred. This does not mean validation passed.
-    /// Repair can clear the flag to retry work that was discarded.
-    pub validation_scheduled: bool,
 }
 
 /// One received data shred per FEC set, held until insertion applies its check result.

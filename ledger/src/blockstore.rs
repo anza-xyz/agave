@@ -348,16 +348,34 @@ use deferral::{
 #[derive(Default)]
 pub(crate) struct ShredInsertionState {
     deferred_shreds: DeferredDataShreds,
-    // One reference belongs to this map. Tasks and unapplied results own the others.
-    // A slot is idle when only the map reference remains. No worker lock is needed.
-    // Tasks for the same slot share this identity.
-    // Purges, block switches, and trusted writes remove the entry.
-    // Insertion accepts a result only if its reference still matches this entry.
-    // This rejects work whose inputs could have changed during recovery.
-    recovery_work: BTreeMap<Slot, Arc<()>>,
+    // The map owns one reference per FEC set. One task or its result owns the other.
+    // Do not schedule equal or weaker work while that second reference exists.
+    // Commit or drop releases it, so failed or discarded work can be retried.
+    // Purges and stronger requests replace the identity; insertion rejects old results.
+    recovery_work: ShredRecoveryWork,
     // A rejected shred arrived while this slot had recovery or validation work.
     // Wait for all current work to finish before deciding whether to mark it dead.
     pending_dead_slots: BTreeSet<Slot>,
+}
+
+/// Insertion owns this map under its mutex. Tasks move their reference into results.
+/// Only task registration clones a reference, so a worker's token is obsolete when
+/// it has no map owner. The mode is fixed for the lifetime of each identity.
+type ShredRecoveryWork = BTreeMap<ErasureSetId, Arc<FecValidationMode>>;
+
+fn fec_recovery_pending(
+    work: &ShredRecoveryWork,
+    id: ErasureSetId,
+    mode: FecValidationMode,
+) -> bool {
+    work.get(&id)
+        .is_some_and(|owner| Arc::strong_count(owner) > 1 && **owner >= mode)
+}
+
+fn slot_recovery_pending(work: &ShredRecoveryWork, slot: Slot) -> bool {
+    let range = ErasureSetId::new(slot, 0)..=ErasureSetId::new(slot, u32::MAX);
+    work.range(range)
+        .any(|(_, owner)| Arc::strong_count(owner) > 1)
 }
 
 impl ShredInsertionState {
@@ -365,10 +383,10 @@ impl ShredInsertionState {
         if first <= last {
             let range = ErasureSetId::new(first, 0)..=ErasureSetId::new(last, u32::MAX);
             self.deferred_shreds
-                .extract_if(range, |_, _| true)
+                .extract_if(range.clone(), |_, _| true)
                 .for_each(drop);
             self.recovery_work
-                .extract_if(first..=last, |_, _| true)
+                .extract_if(range, |_, _| true)
                 .for_each(drop);
             self.pending_dead_slots
                 .extract_if(first..=last, |_| true)
@@ -396,7 +414,7 @@ enum ShredRecoveryMode<'a> {
 }
 
 /// FEC check modes, ordered from no additional checks to required validation.
-/// When combining tasks for the same Merkle root, keep the stricter mode.
+/// A stronger request replaces outstanding weaker work for the same FEC set.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FecValidationMode {
     /// Recover missing shreds without the additional SIMD-0504 FEC checks.
@@ -423,10 +441,17 @@ pub struct ShredRecoveryTask {
     merkle_root_meta: MerkleRootMeta,
     validation_mode: FecValidationMode,
     // Move this reference into the result. Dropping either retires the work.
-    recovery_work: Option<Arc<()>>,
+    recovery_work: Option<Arc<FecValidationMode>>,
 }
 
 impl ShredRecoveryTask {
+    /// Purge or replacement removed the map owner. This task can no longer be applied.
+    pub fn is_obsolete(&self) -> bool {
+        self.recovery_work
+            .as_ref()
+            .is_some_and(|work| Arc::strong_count(work) == 1)
+    }
+
     pub fn requires_validation(&self) -> bool {
         self.validation_mode == FecValidationMode::Enforce
     }
@@ -438,13 +463,6 @@ impl ShredRecoveryTask {
     /// Validation can still be pending when all data shreds are present.
     pub fn must_check_completed_set(&self) -> bool {
         self.validation_mode != FecValidationMode::Skip
-    }
-
-    /// Keep any stronger check that an older task requested for the same Merkle root.
-    pub fn merge_check_requirement(&mut self, other: &Self) {
-        if self.merkle_root_meta.merkle_root() == other.merkle_root_meta.merkle_root() {
-            self.validation_mode = self.validation_mode.max(other.validation_mode);
-        }
     }
 }
 
@@ -458,7 +476,7 @@ enum FecSetCheckResult {
 /// Recovery and validation results for one FEC set.
 ///
 /// The recovery worker adds reconstructed shreds and the validation result.
-/// Insertion accepts a result only if it belongs to the slot's current work.
+/// Insertion accepts a result only if it belongs to the FEC set's current work.
 /// This rejects results whose inputs could have changed during recovery.
 /// Shreds are retransmitted only after the blockstore write succeeds.
 pub struct RecoveredShredBatch {
@@ -472,7 +490,7 @@ pub struct RecoveredShredBatch {
     fec_set_check: Option<FecSetCheckResult>,
     validation_mode: FecValidationMode,
     // Keep this reference until insertion commits or discards the result.
-    recovery_work: Option<Arc<()>>,
+    recovery_work: Option<Arc<FecValidationMode>>,
 }
 
 impl RecoveredShredBatch {
@@ -484,42 +502,6 @@ impl RecoveredShredBatch {
 
     pub fn requires_validation(&self) -> bool {
         self.validation_mode == FecValidationMode::Enforce
-    }
-
-    /// Return whether this result supplies the validation and missing data for a task.
-    /// A purge can remove data even if the replacement uses the same Merkle root.
-    /// Check that the task's inputs and this result still cover every data shred.
-    pub fn satisfies_task(&self, task: &ShredRecoveryTask) -> bool {
-        // Purge and block switch start new work tracking, even for the same root.
-        // An old result must not retire the new slot's only outstanding task.
-        let same_work = match (&self.recovery_work, &task.recovery_work) {
-            (Some(result), Some(task)) => Arc::ptr_eq(result, task),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_work {
-            return false;
-        }
-        if !matches!(self.fec_set_check, Some(FecSetCheckResult::Passed))
-            || self.validation_mode < task.validation_mode
-            || self.erasure_set != task.erasure_set
-            || self.merkle_root() != task.merkle_root_meta.merkle_root()
-        {
-            return false;
-        }
-        let mut data_mask = 0u64;
-        for id in task
-            .stored_shred_ids
-            .iter()
-            .copied()
-            .chain(task.just_inserted_shreds.iter().map(Shred::id))
-            .chain(self.data_shreds.iter().map(Shred::id))
-        {
-            if id.shred_type() == ShredType::Data {
-                data_mask |= 1 << (id.index() - task.erasure_set.fec_set_index());
-            }
-        }
-        data_mask.count_ones() as usize == DATA_SHREDS_PER_FEC_BLOCK
     }
 
     /// Return whether this batch has a required SIMD-0504 validation result.
@@ -722,7 +704,7 @@ struct ShredInsertionTracker<'batch> {
     deferred_shreds: Option<&'batch mut DeferredDataShreds>,
     defer_completion: bool,
     pending_dead_slots: Option<&'batch mut BTreeSet<Slot>>,
-    recovery_work: Option<&'batch BTreeMap<Slot, Arc<()>>>,
+    recovery_work: Option<&'batch ShredRecoveryWork>,
 }
 
 impl<'batch> ShredInsertionTracker<'batch> {
@@ -1823,7 +1805,7 @@ impl Blockstore {
     /// Cleanup and block switches can invalidate the inputs.
     /// Discard the task if its inputs cannot be loaded. Repair can supply missing shreds again.
     /// The rebuild checks the Merkle tree and each received proof.
-    /// Insertion checks the slot's work identity before applying the result, so inputs that
+    /// Insertion checks the FEC set's work identity before applying the result, so inputs that
     /// change during recovery cannot cause a failed check to mark the new block dead.
     pub fn recover_shreds_from_task(
         &self,
@@ -2042,8 +2024,7 @@ impl Blockstore {
         }
         if tracker
             .recovery_work
-            .and_then(|work| work.get(&slot))
-            .is_some_and(|work| Arc::strong_count(work) > 1)
+            .is_some_and(|work| slot_recovery_pending(work, slot))
             && let Some(pending) = tracker.pending_dead_slots.as_deref_mut()
         {
             pending.insert(slot);
@@ -2069,11 +2050,7 @@ impl Blockstore {
                     if complete {
                         return Ok(false);
                     }
-                    if state
-                        .recovery_work
-                        .get(&slot)
-                        .is_some_and(|work| Arc::strong_count(work) > 1)
-                    {
+                    if slot_recovery_pending(&state.recovery_work, slot) {
                         return Ok(true);
                     }
                     self.set_dead_slot(slot)?;
@@ -2271,8 +2248,10 @@ impl Blockstore {
             for &(location, slot) in tracker.index_working_set.keys() {
                 if matches!(location, BlockLocation::Original) {
                     let range = ErasureSetId::new(slot, 0)..=ErasureSetId::new(slot, u32::MAX);
-                    for (id, held) in pending.range(range) {
-                        if !held.validation_scheduled {
+                    for (id, _) in pending.range(range) {
+                        if !tracker.recovery_work.is_some_and(|work| {
+                            fec_recovery_pending(work, *id, FecValidationMode::Enforce)
+                        }) {
                             num_inserted.entry(*id).or_default();
                         }
                     }
@@ -2298,17 +2277,24 @@ impl Blockstore {
                     .deferred_shreds
                     .as_deref_mut()
                     .and_then(|pending| pending.get_mut(&erasure_set));
-                // A held set already has all data needed for its check. Later arrivals
-                // must not schedule that check again while its task or result is pending.
-                if deferred
-                    .as_ref()
-                    .is_some_and(|held| held.validation_scheduled)
-                {
-                    return None;
-                }
                 if deferred.is_none()
                     && !actions.recover_missing_data_shreds
                     && !actions.run_fec_checks
+                {
+                    return None;
+                }
+                let validation_mode = if enforce_fec_checks {
+                    FecValidationMode::Enforce
+                } else if actions.run_fec_checks {
+                    FecValidationMode::Observe
+                } else {
+                    FecValidationMode::Skip
+                };
+                // Do not allocate another task while this set already has suitable work.
+                // Its owner remains alive through recovery and result insertion.
+                if tracker
+                    .recovery_work
+                    .is_some_and(|work| fec_recovery_pending(work, erasure_set, validation_mode))
                 {
                     return None;
                 }
@@ -2349,9 +2335,6 @@ impl Blockstore {
                 }
                 if let Some(held) = deferred {
                     just_inserted_shreds.push(held.shred.clone());
-                    // Only send this task after the write succeeds. On write failure,
-                    // insertion clears held state; on a full channel, it retains the task.
-                    held.validation_scheduled = true;
                 }
                 Some(ShredRecoveryTask {
                     erasure_set,
@@ -2359,13 +2342,7 @@ impl Blockstore {
                     stored_shred_ids,
                     merkle_root_meta,
                     recovery_work: None,
-                    validation_mode: if enforce_fec_checks {
-                        FecValidationMode::Enforce
-                    } else if actions.run_fec_checks {
-                        FecValidationMode::Observe
-                    } else {
-                        FecValidationMode::Skip
-                    },
+                    validation_mode,
                 })
             })
             .collect()
@@ -2793,12 +2770,11 @@ impl Blockstore {
             // Register only tasks that survived insertion and the final task filter.
             // No task can leave the insertion lock without an ownership reference.
             for task in &mut result.recovery_tasks {
-                task.recovery_work = Some(Arc::clone(
-                    insert_shreds_lock
-                        .recovery_work
-                        .entry(task.erasure_set.slot())
-                        .or_default(),
-                ));
+                let work = Arc::new(task.validation_mode);
+                task.recovery_work = Some(Arc::clone(&work));
+                insert_shreds_lock
+                    .recovery_work
+                    .insert(task.erasure_set, work);
             }
             // The insertion already committed. Keep its tasks if resolving an older
             // conflict fails; the receive timeout will try that decision again.
@@ -2833,7 +2809,7 @@ impl Blockstore {
         metrics: &mut BlockstoreInsertionMetrics,
         deferred: &mut DeferredDataShreds,
         pending_dead_slots: &mut BTreeSet<Slot>,
-        recovery_work: &mut BTreeMap<Slot, Arc<()>>,
+        recovery_work: &mut ShredRecoveryWork,
     ) -> Result<InsertResults> {
         let shreds = shreds.into_iter();
         let (
@@ -2858,7 +2834,7 @@ impl Blockstore {
         let max_root = self.max_root();
         while recovery_work
             .first_key_value()
-            .is_some_and(|(slot, _)| *slot <= max_root)
+            .is_some_and(|(id, _)| id.slot() <= max_root)
         {
             recovery_work.pop_first();
         }
@@ -2875,7 +2851,7 @@ impl Blockstore {
             deferred.pop_first();
         }
         // Blockstore can replace inputs while recovery runs.
-        // Check that each result belongs to the slot's current work under the insertion lock.
+        // Check that each result belongs to the FEC set's current work under the insertion lock.
         // Discard old work, even if the replacement has the same Merkle root.
         // Reuse the accepted results' metadata in the insertion working set.
         let mut merkle_root_metas = HashMap::<_, WorkingEntry<MerkleRootMeta>>::new();
@@ -2892,7 +2868,7 @@ impl Blockstore {
             // not an invalid block. Reject the result even if the old root is back.
             let same_work = batch.recovery_work.as_ref().is_some_and(|work| {
                 recovery_work
-                    .get(&batch.erasure_set.slot())
+                    .get(&batch.erasure_set)
                     .is_some_and(|current| Arc::ptr_eq(work, current))
             });
             let current_meta = same_work.then_some(batch.merkle_root_meta).flatten();
@@ -3159,7 +3135,8 @@ impl Blockstore {
         if is_trusted {
             for (location, slot) in shred_insertion_tracker.index_working_set.into_keys() {
                 if matches!(location, BlockLocation::Original) {
-                    recovery_work.remove(&slot);
+                    let range = ErasureSetId::new(slot, 0)..=ErasureSetId::new(slot, u32::MAX);
+                    recovery_work.extract_if(range, |_, _| true).for_each(drop);
                 }
             }
         }
@@ -3874,17 +3851,6 @@ impl Blockstore {
                         shred.id(),
                     );
                 }
-                // If the worker discarded a task, repair requests the still-missing
-                // held shred. Accept that retry after checking the incoming copy.
-                if matches!(location, BlockLocation::Original)
-                    && matches!(shred_source, ShredSource::Repaired)
-                    && let Some(held) = deferred_shreds
-                        .as_deref_mut()
-                        .and_then(|pending| pending.get_mut(&erasure_set))
-                    && held.shred.id() == shred.id()
-                {
-                    held.validation_scheduled = false;
-                }
                 return Err(InsertDataShredError::Exists);
             }
 
@@ -3992,7 +3958,6 @@ impl Blockstore {
                     DeferredDataShred {
                         shred,
                         is_repaired: matches!(shred_source, ShredSource::Repaired),
-                        validation_scheduled: false,
                     },
                 );
                 return Ok(DataShredInsertion::Deferred);
@@ -6427,11 +6392,7 @@ impl Blockstore {
         }
         if self.received_slot_is_complete(slot, None, &state.deferred_shreds)? {
             state.pending_dead_slots.remove(&slot);
-        } else if state
-            .recovery_work
-            .get(&slot)
-            .is_some_and(|work| Arc::strong_count(work) > 1)
-        {
+        } else if slot_recovery_pending(&state.recovery_work, slot) {
             state.pending_dead_slots.insert(slot);
         } else {
             self.set_dead_slot(slot)?;

@@ -311,17 +311,9 @@ where
     let (completed_data_sets, mut recovery_tasks) = result?;
 
     if !pending_tasks.is_empty() {
-        // Add new tasks after the pending tasks in the same buffer.
-        // This order lets deduplication keep the newest task for each FEC set.
-        // Swap the buffer into recovery_tasks to send it.
-        // If the send fails because the channel is full, store the tasks in pending_tasks again.
-        // If there are no new tasks, send the same batch without sorting or cloning.
-        let has_new_tasks = !recovery_tasks.is_empty();
+        // Reuse the pending buffer. The worker skips jobs whose identity was replaced.
         pending_tasks.append(&mut recovery_tasks);
         std::mem::swap(pending_tasks, &mut recovery_tasks);
-        if has_new_tasks {
-            dedup_recovery_tasks(&mut recovery_tasks);
-        }
     }
 
     ws_metrics.num_recovery_candidates += recovery_tasks.len();
@@ -349,21 +341,6 @@ where
     }
 
     Ok(())
-}
-
-fn dedup_recovery_tasks(recovery_tasks: &mut Vec<ShredRecoveryTask>) {
-    // Reverse the tasks, then use a stable sort to put the newest task first per FEC set.
-    // A block switch can replace shreds while their tasks are in the queue.
-    recovery_tasks.reverse();
-    recovery_tasks.sort_by_key(ShredRecoveryTask::erasure_set);
-    recovery_tasks.dedup_by(|older, newer| {
-        if older.erasure_set() != newer.erasure_set() {
-            return false;
-        }
-        newer.merge_check_requirement(older);
-        // A task without required validation cannot replace a required check for a different root.
-        !older.requires_validation() || newer.requires_validation()
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,9 +388,6 @@ fn run_recovery<'db>(
         recovery_tasks.extend(tasks);
     }
     recovery_metrics.record_task_batch(recovery_tasks.len(), queue_depth);
-    if queue_depth > 0 {
-        dedup_recovery_tasks(&mut recovery_tasks);
-    }
     let mut recovery_tasks = recovery_tasks.into_iter();
     // Finish a bounded group of tasks already received, then publish its results together.
     // This lets insertion apply several results in one write batch. Do not wait for new tasks.
@@ -424,18 +398,14 @@ fn run_recovery<'db>(
             .take(RECOVERY_PUBLICATION_BATCH_SIZE)
         {
             let erasure_set = task.erasure_set();
-            // A full result channel can leave a completed check here while repair
-            // or new shreds send another task. Reuse its result if it also supplies
-            // all data that the new task needs. Do not repeat reads or reconstruction.
-            if pending_results
-                .get(&erasure_set)
-                .is_some_and(|batch| batch.satisfies_task(&task))
-            {
+            // Insertion schedules only one current job per FEC set. Purges or stronger
+            // requests can replace its identity while it waits in the channel.
+            if task.is_obsolete() {
                 continue;
             }
             // Required checks hold back completion until insertion applies the verdict.
-            // Skip queued duplicates after that point. Observe checks must still run
-            // when network shreds completed the set before the first check.
+            // Do not rebuild a set that is already complete unless this is an Observe
+            // check: network shreds can complete those sets before the first check.
             if task.requires_validation() || !task.must_check_completed_set() {
                 match blockstore.is_erasure_set_complete(erasure_set, pinnable_slice) {
                     Ok(true) => continue,
@@ -896,8 +866,8 @@ mod test {
         assert_eq!(blockstore.get_slot_entries(0, 0).unwrap(), original_entries);
     }
 
-    // Deduplication must leave the surviving job counted. If channel overflow then
-    // drops that job, the receive timeout must resolve its conflict without a result
+    // Later shreds must leave the existing job counted. If channel overflow drops
+    // that job, the receive timeout must resolve its conflict without a result
     // or another network shred to wake insertion.
     #[test]
     fn test_dropped_recovery_resolves_conflict_on_timeout() {
@@ -937,7 +907,7 @@ mod test {
                     .1,
             );
         }
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 1);
         let conflicting = local_entries_to_shred(
             &create_ticks(1, 0, Hash::default()),
             slot,
@@ -950,9 +920,6 @@ mod test {
         blockstore
             .set_dead_slot_if_duplicate_and_not_full(slot)
             .unwrap();
-        dedup_recovery_tasks(&mut tasks);
-        assert_eq!(tasks.len(), 1);
-
         let (_verified_sender, verified_receiver) = bounded(1);
         let (_recovered_sender, recovered_receiver) = bounded(1);
         let (recovery_sender, _recovery_receiver) = bounded(1);
@@ -991,15 +958,14 @@ mod test {
         assert!(!blockstore.meta(slot).unwrap().unwrap().is_full());
     }
 
-    // Repeated tasks must produce one FEC check, even if newer tasks only request recovery.
+    // Later shreds must not queue another job while a task or its result is pending.
     // Incoming copies of recovered shreds must not produce duplicate proofs.
     // A recovery result must also wake insertion when no network shreds arrive.
-    // Required checks already applied by insertion must not run again for queued duplicate tasks.
     #[test_case::test_case(false, false, false; "recovery_completes_set_without_network_traffic")]
     #[test_case::test_case(true, false, false; "network_completes_set_before_recovery")]
     #[test_case::test_case(false, true, false; "network_and_recovery_share_insert")]
-    #[test_case::test_case(false, false, true; "enforced_check_skips_completed_set")]
-    fn test_run_recovery_skips_redundant_tasks(
+    #[test_case::test_case(false, false, true; "required_validation")]
+    fn test_recovery_work_is_not_queued_twice(
         network_completes_set: bool,
         concurrent_arrival: bool,
         enforce_validation: bool,
@@ -1029,28 +995,28 @@ mod test {
                 .unwrap()
         );
 
-        // Each new coding shred schedules recovery for the incomplete FEC set.
-        // Keep a third task to simulate work that enters the queue during recovery.
-        let mut task_batches = coding.into_iter().take(3).map(|shred| {
-            let (_, tasks) = blockstore
+        let mut coding = coding.into_iter();
+        let make_tasks = |shred| {
+            blockstore
                 .insert_shreds_with_recovered(
                     [(shred, false, BlockLocation::Original, None)],
                     &mut [],
                     &new_dummy_retransmit_sender(),
                     stricter_shred_validation_from,
-                    &mut pinnable_slice,
-                    &mut write_batch,
+                    &mut blockstore.new_pinnable_slice(),
+                    &mut blockstore.get_write_batch(),
                     &|_| {},
                     &mut BlockstoreInsertionMetrics::default(),
                 )
-                .unwrap();
-            assert_eq!(tasks.len(), 1);
-            tasks
-        });
+                .unwrap()
+                .1
+        };
         let (sender, receiver) = bounded(4);
-        sender.send(task_batches.next().unwrap()).unwrap();
-        sender.send(task_batches.next().unwrap()).unwrap();
-        let delayed_tasks = task_batches.next().unwrap();
+        let tasks = make_tasks(coding.next().unwrap());
+        assert_eq!(tasks.len(), 1);
+        sender.send(tasks).unwrap();
+        // A task in the channel already owns this set's work.
+        assert!(make_tasks(coding.next().unwrap()).is_empty());
         if network_completes_set {
             blockstore.insert_shreds([missing.clone()], false).unwrap();
         }
@@ -1071,75 +1037,71 @@ mod test {
         let mut metrics = BlockstoreInsertionMetrics::default();
         let mut recovery_metrics = WindowRecoveryMetrics::default();
         let mut recovered_batches = Vec::new();
-        for tasks in [None, Some(delayed_tasks)] {
-            if let Some(tasks) = tasks {
-                sender.send(tasks).unwrap();
-            }
-            run_recovery(
-                &receiver,
-                &recovered_sender,
-                &mut pending_results,
-                &mut ready_results,
-                &blockstore,
-                &mut context,
-                &mut pinnable_slice,
-                &mut recovery_metrics,
-            )
-            .unwrap();
-            if !recovered_receiver.is_empty() {
-                // Reconstruction must not insert or retransmit shreds.
-                assert_eq!(
-                    blockstore
-                        .is_erasure_set_complete(erasure_set, &mut pinnable_slice)
-                        .unwrap(),
-                    network_completes_set,
-                );
-                assert!(retransmit_receiver.is_empty());
-                if concurrent_arrival {
-                    verified_sender
-                        .send(vec![VerifiedShred {
-                            merkle_root: missing.merkle_root().unwrap(),
-                            shred: missing.clone(),
-                            is_repaired: false,
-                            location: BlockLocation::Original,
-                        }])
-                        .unwrap();
-                }
-                run_insert(
-                    &verified_receiver,
-                    &mut Vec::new().into_iter(),
-                    &mut Vec::new(),
-                    &recovery_sender,
-                    &recovered_receiver,
-                    &mut recovered_batches,
-                    &mut pending_tasks,
-                    &retransmit_sender,
-                    stricter_shred_validation_from,
-                    &blockstore,
-                    &mut pinnable_slice,
-                    &mut write_batch,
-                    |_| panic!("matching recovered shreds are not duplicate proofs"),
-                    &mut metrics,
-                    &mut ws_metrics,
-                    Some(&completed_sender),
-                )
+        run_recovery(
+            &receiver,
+            &recovered_sender,
+            &mut pending_results,
+            &mut ready_results,
+            &blockstore,
+            &mut context,
+            &mut pinnable_slice,
+            &mut recovery_metrics,
+        )
+        .unwrap();
+        assert!(receiver.is_empty());
+        assert_eq!(recovered_receiver.len(), 1);
+        // Leave the result queued. Blockstore can still be incomplete, but later
+        // shreds must not schedule another rebuild before insertion commits it.
+        assert!(make_tasks(coding.next().unwrap()).is_empty());
+        assert_eq!(
+            blockstore
+                .is_erasure_set_complete(erasure_set, &mut pinnable_slice)
+                .unwrap(),
+            network_completes_set,
+        );
+        assert!(retransmit_receiver.is_empty());
+        if concurrent_arrival {
+            verified_sender
+                .send(vec![VerifiedShred {
+                    merkle_root: missing.merkle_root().unwrap(),
+                    shred: missing.clone(),
+                    is_repaired: false,
+                    location: BlockLocation::Original,
+                }])
                 .unwrap();
-                assert!(recovered_receiver.is_empty());
-                assert!(verified_receiver.is_empty());
-                assert!(recovery_receiver.is_empty());
-                assert_eq!(
-                    completed_receiver.try_recv().unwrap().len(),
-                    usize::from(!network_completes_set)
-                );
-            }
-            assert!(receiver.is_empty());
-            assert!(
-                blockstore
-                    .is_erasure_set_complete(erasure_set, &mut pinnable_slice)
-                    .unwrap()
-            );
         }
-        assert_eq!(recovery_metrics.num_recovery_tasks, 3);
+        run_insert(
+            &verified_receiver,
+            &mut Vec::new().into_iter(),
+            &mut Vec::new(),
+            &recovery_sender,
+            &recovered_receiver,
+            &mut recovered_batches,
+            &mut pending_tasks,
+            &retransmit_sender,
+            stricter_shred_validation_from,
+            &blockstore,
+            &mut pinnable_slice,
+            &mut write_batch,
+            |_| panic!("matching recovered shreds are not duplicate proofs"),
+            &mut metrics,
+            &mut ws_metrics,
+            Some(&completed_sender),
+        )
+        .unwrap();
+        assert!(recovered_receiver.is_empty());
+        assert!(verified_receiver.is_empty());
+        assert!(recovery_receiver.is_empty());
+        assert_eq!(
+            completed_receiver.try_recv().unwrap().len(),
+            usize::from(!network_completes_set)
+        );
+        assert!(
+            blockstore
+                .is_erasure_set_complete(erasure_set, &mut pinnable_slice)
+                .unwrap()
+        );
+        assert_eq!(recovery_metrics.num_recovery_tasks, 1);
         // Before feature activation, the first recoverable task must still check the FEC set.
         // This check must run even if network traffic has supplied all data shreds.
         assert_eq!(recovery_metrics.num_recovered_batches, 1);
@@ -1164,10 +1126,10 @@ mod test {
     // Required validation must finish even if the task or result channel becomes full.
     // It must not depend on new shreds or repair.
     // Retries must reuse task inputs and results without loading inputs or running validation again.
-    // A newer task for a replacement block must replace the unsent task for the old block.
+    // After a block is replaced, the worker must skip its old unsent task.
     #[test_case::test_case(false, false; "task_queue_full")]
     #[test_case::test_case(true, false; "result_queue_full")]
-    #[test_case::test_case(false, true; "new_snapshot_replaces_unsent_task")]
+    #[test_case::test_case(false, true; "replacement_skips_obsolete_task")]
     fn test_validation_retries_full_channels_without_repair(
         full_results: bool,
         replace_pending: bool,
@@ -1259,13 +1221,13 @@ mod test {
                 assert_eq!(insert(second), 1);
                 if replace_pending {
                     // Keep the first task in the channel.
-                    // Replace only the unsent second task with inputs from the new block.
+                    // Replace the second block. Its old task stays buffered until the worker skips it.
                     blockstore.clear_unconfirmed_slot(101);
-                    assert_eq!(insert(make_shreds(101)), 1);
+                    assert_eq!(insert(make_shreds(101)), 2);
                 }
                 // If the channel is still full after a timeout, keep the whole second task.
                 // Do not submit the first task again; the channel already accepted it.
-                assert_eq!(insert(vec![]), 1);
+                assert_eq!(insert(vec![]), 1 + usize::from(replace_pending));
             }
             assert_eq!(recover(), usize::from(full_results));
             if full_results {
@@ -1273,7 +1235,7 @@ mod test {
                 // Do not run validation again.
                 assert_eq!(recover(), 1);
                 // Repair can resend the held shred while its successful result is pending.
-                // The worker must keep that result without rebuilding the same set again.
+                // Insertion must keep that result's ownership and queue no new check.
                 let (_, tasks) = blockstore
                     .insert_shreds_with_recovered(
                         [(held, true, BlockLocation::Original, None)],
@@ -1286,9 +1248,7 @@ mod test {
                         &mut BlockstoreInsertionMetrics::default(),
                     )
                     .unwrap();
-                assert_eq!(tasks.len(), 1);
-                recovery_sender.send(tasks).unwrap();
-                assert_eq!(recover(), 1);
+                assert!(tasks.is_empty());
             }
             // Insertion writes the first validation result to blockstore.
             // If the task channel was full, insertion can now send the second task.
@@ -1314,7 +1274,7 @@ mod test {
         assert_eq!(recovery_metrics.num_recovered_batches, 2);
         assert_eq!(
             recovery_metrics.num_recovery_tasks,
-            2 + usize::from(full_results)
+            2 + usize::from(replace_pending)
         );
         assert_eq!(metrics.num_fec_set_checks_passed, 2);
         assert_eq!(metrics.num_fec_set_checks_failed, 0);
