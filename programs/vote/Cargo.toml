@@ -21,7 +21,7 @@ name = "solana_vote_program"
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = ["dep:qualifier_attr"]
+dev-context-only-utils = []
 stable-abi = [
     "dep:solana-frozen-abi",
     "dep:solana-frozen-abi-macro",
@@ -30,7 +30,6 @@ stable-abi = [
 
 [dependencies]
 log = { workspace = true }
-qualifier_attr = { workspace = true, optional = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bls-signatures = { workspace = true }
 solana-clock = { workspace = true }

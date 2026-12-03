@@ -136,7 +136,7 @@ use {
         vote_state::{
             self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions,
             VoterWithBLSArgs, create_bls_pubkey_and_proof_of_possession,
-            create_v4_account_with_authorized, handler::VoteStateHandler,
+            create_v4_account_with_authorized, v4,
         },
     },
     spl_generic_token::token,
@@ -794,10 +794,9 @@ where
     bank0.store_account_and_update_capitalization(&stake_id, &stake_account);
 
     // generate some rewards
-    let mut vote_state =
-        VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
-    let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
+    let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap();
+    v4::increment_credits(&mut vote_state, bank0.epoch(), NonZero::new(42).unwrap());
+    let versioned = VoteStateVersions::V4(Box::new(vote_state.clone()));
     vote_account.set_state(&versioned).unwrap();
     bank0.store_account_and_update_capitalization(&vote_id, &vote_account);
     bank0.freeze();
@@ -955,10 +954,9 @@ fn do_test_bank_update_rewards_determinism() -> u64 {
     bank.store_account_and_update_capitalization(&stake_id2, &stake_account2);
 
     // generate some rewards
-    let mut vote_state =
-        VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    vote_state.increment_credits(bank.epoch(), NonZero::new(42).unwrap());
-    let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
+    let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap();
+    v4::increment_credits(&mut vote_state, bank.epoch(), NonZero::new(42).unwrap());
+    let versioned = VoteStateVersions::V4(Box::new(vote_state.clone()));
     vote_account.set_state(&versioned).unwrap();
     bank.store_account_and_update_capitalization(&vote_id, &vote_account);
 
@@ -5561,12 +5559,10 @@ fn test_bank_hash_consistency() {
     // Change vote account data and replace its genesis stake account.
     let vote_pubkey = validator_keypairs[0].vote_keypair.pubkey();
     let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-    let mut vote_state = VoteStateHandler::new_v4(
-        VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-    );
-    vote_state.increment_credits(bank.epoch(), NonZero::new(4).unwrap());
+    let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
+    v4::increment_credits(&mut vote_state, bank.epoch(), NonZero::new(4).unwrap());
     vote_account
-        .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
+        .set_state(&VoteStateVersions::V4(Box::new(vote_state)))
         .unwrap();
     bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 
@@ -5706,12 +5702,10 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     for (validator_index, validator_keypairs) in validator_keypairs.iter().enumerate() {
         let vote_pubkey = validator_keypairs.vote_keypair.pubkey();
         let mut vote_account = bank0.get_account(&vote_pubkey).unwrap();
-        let mut vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-        );
-        vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
+        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
+        v4::increment_credits(&mut vote_state, bank0.epoch(), NonZero::new(42).unwrap());
         vote_account
-            .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
+            .set_state(&VoteStateVersions::V4(Box::new(vote_state)))
             .unwrap();
         bank0.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 

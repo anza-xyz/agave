@@ -447,10 +447,8 @@ pub(crate) fn calculate_stake_points_and_credits(
 #[cfg(test)]
 mod tests {
     use {
-        super::*,
-        solana_native_token::LAMPORTS_PER_SOL,
-        solana_vote_program::vote_state::{VoteStateV4, handler::VoteStateHandler},
-        std::cell::Cell,
+        super::*, solana_native_token::LAMPORTS_PER_SOL,
+        solana_vote_program::vote_state::VoteStateV4, std::cell::Cell,
     };
 
     impl<'a> From<&'a VoteStateV4> for DelegatedVoteState<'a> {
@@ -483,7 +481,7 @@ mod tests {
         let stake = new_stake(
             stake_lamports,
             &Pubkey::default(),
-            VoteStateHandler::new_v4(VoteStateV4::default()).as_ref_v4(),
+            &VoteStateV4::default(),
             u64::MAX,
         );
 

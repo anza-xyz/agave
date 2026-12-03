@@ -23,7 +23,7 @@ use {
         },
         vote_state::{
             VoteAuthorize, VoteAuthorizeCheckedWithSeedArgs, VoteAuthorizeWithSeedArgs, VoteInit,
-            VoteInitV2, VoteStateVersions, create_bls_pubkey_and_proof_of_possession,
+            VoteInitV2, VoteStateVersions, create_bls_pubkey_and_proof_of_possession, v4,
         },
     },
 };
@@ -163,14 +163,14 @@ fn test_deinitialized_account_full_lifecycle_v4() {
 
     // Verify the re-initialized account is a clean V4.
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node_pubkey);
+    assert_eq!(vote_state.node_pubkey, new_node_pubkey);
     assert_eq!(
-        *vote_state.authorized_withdrawer(),
+        vote_state.authorized_withdrawer,
         new_vote_init.authorized_withdrawer
     );
-    assert_eq!(vote_state.commission(), 10);
-    assert!(vote_state.latest_vote_slot().is_none());
-    assert!(vote_state.epoch_credits().is_empty());
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 1_000);
+    assert!(v4::latest_vote_slot(&vote_state).is_none());
+    assert!(vote_state.epoch_credits.is_empty());
 }
 
 #[test]
@@ -300,8 +300,8 @@ fn test_uninitialized_v3_blocked_under_v4() {
     let versioned: VoteStateVersions = accounts[0].state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node);
-    assert_eq!(vote_state.commission(), 5);
+    assert_eq!(vote_state.node_pubkey, new_node);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 500);
 
     // InitializeAccountV2 should also work for the escape hatch.
     let new_node = solana_pubkey::new_rand();
@@ -364,8 +364,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
     // Verify re-initialized as V4 with the v2-specific fields.
     let versioned: VoteStateVersions = accounts[0].state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    let v4 = vote_state.as_ref_v4();
+    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
     assert_eq!(v4.node_pubkey, new_node);
     assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));
     assert_eq!(v4.inflation_rewards_commission_bps, 1_234);

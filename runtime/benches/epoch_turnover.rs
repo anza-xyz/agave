@@ -23,7 +23,7 @@ use {
     },
     solana_sysvar::epoch_rewards::{self, EpochRewards},
     solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote_program::vote_state::v4,
     std::{
         hint::black_box,
         num::NonZero,
@@ -101,13 +101,14 @@ fn populate_vote_accounts(
             bank.store_account(&commission_collector, &account);
         }
 
-        let mut vote_state = VoteStateHandler::new_v4(v4);
-        vote_state.increment_credits(
+        let mut vote_state = v4;
+        v4::increment_credits(
+            &mut vote_state,
             bank.epoch(),
             NonZero::new(SYNTHETIC_REWARD_CREDITS).unwrap(),
         );
 
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.unwrap_v4()));
+        let versioned = VoteStateVersions::V4(Box::new(vote_state));
         vote_account.set_state(&versioned).unwrap();
 
         bank.store_account(&vote_pubkey, &vote_account);
