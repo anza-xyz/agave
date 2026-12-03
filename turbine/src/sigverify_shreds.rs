@@ -453,8 +453,7 @@ fn run_shred_sigverify(
 
 /// Zeroes the retransmitter signature of the `shred` if it is of resigned variant.
 ///
-/// `verify_retransmitter_signature` feature will never be activated, so we do not need to make
-/// them. The signature is outside of the Merkle tree and the leader signed data, so its
+/// The signature is outside of the Merkle tree and the leader signed data, so its
 /// contents do not affect shred validity. Writing zeros is ensuring all offsets are valid.
 ///
 /// Overwriting the signature with zeros ensures we do not forward untrusted bytes.
