@@ -22,7 +22,7 @@ use {
             atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     },
 };
 
@@ -92,8 +92,8 @@ pub(crate) struct ReadOnlyAccountsCache {
     // Performance statistics
     stats: Arc<AtomicReadOnlyCacheStats>,
 
-    /// Timer for generating timestamps for entries.
-    timer: Instant,
+    /// Counter that indicates the chronological order of elements.
+    timestamp_counter: AtomicU64,
 
     /// To the evictor goes the spoiled [sic]
     ///
@@ -125,7 +125,7 @@ impl ReadOnlyAccountsCache {
         let data_size = Arc::new(AtomicUsize::default());
         let cache_len = Arc::new(AtomicUsize::default());
         let stats = Arc::new(AtomicReadOnlyCacheStats::default());
-        let timer = Instant::now();
+        let timestamp_counter = AtomicU64::new(0);
         let evictor_control = Arc::new(EvictorControl {
             exit: Mutex::new(false),
             wake: Condvar::new(),
@@ -148,7 +148,7 @@ impl ReadOnlyAccountsCache {
             data_size,
             cache_len,
             stats,
-            timer,
+            timestamp_counter,
             evictor_thread_handle: ManuallyDrop::new(evictor_thread_handle),
             evictor_control,
         }
@@ -417,9 +417,9 @@ impl ReadOnlyAccountsCache {
         num_evicts
     }
 
-    /// Return the elapsed time of the cache.
+    /// Return a monotonically increasing timestamp for cache entries.
     fn timestamp(&self) -> u64 {
-        self.timer.elapsed().as_nanos() as u64
+        self.timestamp_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     // Evict entries, but in the foreground
