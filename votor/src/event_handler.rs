@@ -2049,7 +2049,7 @@ mod tests {
         let vote_slots = (0..8)
             .map(
                 |_| match bls_receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
-                    BLSOp::PushVote { vote } => vote.vote.slot(),
+                    BLSOp::PushVote { vote_message, .. } => vote_message.vote.slot(),
                     operation => panic!("unexpected BLS operation: {operation:?}"),
                 },
             )
