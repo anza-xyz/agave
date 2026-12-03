@@ -13,20 +13,24 @@ use {
         root_utils::{self, RootContext},
         timer_manager::TimerManager,
         vote_history::{VoteHistory, VoteHistoryError},
+        vote_history_storage::{SavedVoteHistory, SavedVoteHistoryVersions},
         voting_service::BLSOp,
         voting_utils::{
-            VoteError, VotingContext, create_and_send_own_vote_message,
-            generate_refresh_vote_message, insert_vote_and_create_bls_message,
+            VoteError, VotingContext, create_vote_message, generate_refresh_vote_message,
+            handle_skippable_vote_error, prepare_vote_message_for_broadcast,
         },
         votor::{ExitOnDrop, SharedContext},
     },
-    agave_bls_sigverify::metric_types::ConsensusMetricsEvent,
+    agave_bls_sigverify::{
+        metric_types::ConsensusMetricsEvent,
+        rewards::{RewardInput, rewards_wants_vote},
+    },
     agave_votor_messages::{
-        consensus_message::{Block, BlockId},
+        consensus_message::{Block, BlockId, VoteMessage},
         migration::MigrationStatus,
         vote::Vote,
     },
-    crossbeam_channel::select_biased,
+    crossbeam_channel::{Sender, TrySendError, bounded, select_biased},
     parking_lot::RwLock,
     solana_clock::Slot,
     solana_ledger::blockstore::FirstShredReceiver,
@@ -39,6 +43,7 @@ use {
         },
     },
     solana_signer::Signer,
+    solana_streamer::streamer::ChannelSend,
     solana_validator_exit::Exit,
     std::{
         collections::{BTreeMap, BTreeSet},
@@ -457,7 +462,7 @@ impl EventHandler {
                     "{}: Voting notarize-fallback for {block:?}",
                     local_context.my_pubkey
                 );
-                if let Some(bls_op) = insert_vote_and_create_bls_message(
+                if let Some(bls_op) = prepare_vote_message_for_broadcast(
                     Vote::new_notarization_fallback_vote(block),
                     vctx,
                 )? {
@@ -483,7 +488,7 @@ impl EventHandler {
                     local_context.my_pubkey
                 );
                 if let Some(bls_op) =
-                    insert_vote_and_create_bls_message(Vote::new_skip_fallback_vote(slot), vctx)?
+                    prepare_vote_message_for_broadcast(Vote::new_skip_fallback_vote(slot), vctx)?
                 {
                     votes.push(bls_op);
                 }
@@ -707,10 +712,8 @@ impl EventHandler {
         // - set-identity during normal operation, vote_history == my_pubkey != new_pubkey
         if local_context.my_pubkey != new_pubkey || vctx.vote_history.node_pubkey != new_pubkey {
             let my_old_pubkey = vctx.vote_history.node_pubkey;
+            vctx.vote_history = restore_vote_history(&vctx.bls_sender, new_pubkey)?;
             local_context.my_pubkey = new_pubkey;
-            vctx.vote_history =
-                VoteHistory::restore(ctx.vote_history_storage.as_ref(), &local_context.my_pubkey)
-                    .unwrap_or_else(|_| VoteHistory::new(new_pubkey, 0));
             vctx.identity_keypair = new_identity;
             warn!(
                 "set-identity: from {my_old_pubkey} to {}",
@@ -826,7 +829,7 @@ impl EventHandler {
         }
 
         info!("{my_pubkey}: Voting notarize for {slot} {block_id}");
-        if let Some(bls_op) = insert_vote_and_create_bls_message(
+        if let Some(bls_op) = prepare_vote_message_for_broadcast(
             Vote::new_notarization_vote(Block { slot, block_id }),
             voting_context,
         )? {
@@ -904,7 +907,7 @@ impl EventHandler {
         }
 
         info!("{my_pubkey}: Voting finalize for {}", block.slot);
-        if let Some(bls_op) = insert_vote_and_create_bls_message(
+        if let Some(bls_op) = prepare_vote_message_for_broadcast(
             Vote::new_finalization_vote(block.slot),
             voting_context,
         )? {
@@ -934,7 +937,7 @@ impl EventHandler {
             }
             info!("{my_pubkey}: Voting skip for {s}");
             if let Some(bls_op) =
-                insert_vote_and_create_bls_message(Vote::new_skip_vote(s), voting_context)?
+                prepare_vote_message_for_broadcast(Vote::new_skip_vote(s), voting_context)?
             {
                 votes.push(bls_op);
             }
@@ -961,8 +964,14 @@ impl EventHandler {
             }
         }
         if !refreshed_votes.is_empty() {
+            let saved_vote_history =
+                Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
+                    &voting_context.vote_history,
+                    &voting_context.identity_keypair,
+                )?));
             votes.push(BLSOp::RefreshVotes {
                 votes: refreshed_votes,
+                saved_vote_history,
             });
         }
         Ok(())
@@ -1048,6 +1057,70 @@ impl EventHandler {
     pub(crate) fn join(self) -> thread::Result<()> {
         self.t_event_handler.join()
     }
+}
+
+fn create_and_send_own_vote_message(
+    vote: Vote,
+    context: &mut VotingContext,
+    respect_wait_to_vote: bool,
+) -> Result<Option<VoteMessage>, VoteError> {
+    let vote_msg = match create_vote_message(vote, context, respect_wait_to_vote) {
+        Ok(vote_msg) => vote_msg,
+        Err(e) => {
+            handle_skippable_vote_error(e, "generate vote message")?;
+            return Ok(None);
+        }
+    };
+
+    let channel_name = "own_vote_sender";
+    let my_pubkey = &context.cluster_info.id();
+    match context.own_vote_sender.try_send(vote_msg.clone()) {
+        Ok(()) => (),
+        Err(TrySendError::Full(_)) => {
+            warn!("{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            return Err(VoteError::ChannelDisconnected(channel_name));
+        }
+    }
+
+    let root_slot = context.sharable_banks.root().slot();
+    if rewards_wants_vote(
+        my_pubkey,
+        &context.leader_schedule,
+        root_slot,
+        &vote_msg.vote,
+    ) {
+        let msg = RewardInput::Own(vote_msg.clone());
+        nonblocking_send(
+            my_pubkey,
+            &context.own_reward_sender,
+            msg,
+            "own_reward_sender",
+        )
+        .map_err(VoteError::ChannelDisconnected)?;
+    }
+    Ok(Some(vote_msg))
+}
+
+fn restore_vote_history(
+    sender: &Sender<BLSOp>,
+    pubkey: Pubkey,
+) -> Result<VoteHistory, VoteHistoryError> {
+    let (reply_sender, reply_receiver) = bounded(1);
+    sender
+        .send(BLSOp::LoadVoteHistory {
+            pubkey,
+            reply_sender,
+        })
+        .map_err(|_| VoteHistoryError::WorkerDisconnected)?;
+    let history = reply_receiver
+        .recv()
+        .map_err(|_| VoteHistoryError::WorkerDisconnected)?;
+    Ok(match history {
+        Ok(h) => *h,
+        Err(_) => VoteHistory::new(pubkey, 0),
+    })
 }
 
 /// Sends a repair event to the block ID repair service.
@@ -1263,7 +1336,6 @@ mod tests {
             cluster_info: cluster_info.clone(),
             alpenglow_slot_clock,
             bank_forks: bank_forks.clone(),
-            vote_history_storage: vote_history_storage.clone(),
             leader_window_info_sender,
             blockstore: blockstore.clone(),
             highest_parent_ready: highest_parent_ready.clone(),
@@ -1283,7 +1355,6 @@ mod tests {
             vote_account_pubkey: my_vote_keypair.pubkey(),
             wait_to_vote_slot: None,
             authorized_voter_keypairs: Arc::new(RwLock::new(vec![Arc::new(my_vote_keypair)])),
-            vote_history_storage: vote_history_storage.clone(),
             derived_bls_keypairs: HashMap::new(),
             own_vote_sender,
             own_reward_sender: reward_aggregates_sender,
@@ -1475,15 +1546,35 @@ mod tests {
         }
 
         fn send_set_identity_event(&mut self) {
-            let mut new_ops = EventHandler::handle_event(
-                VotorEvent::SetIdentity,
-                &self.timer_manager,
-                &self.shared_context,
-                &mut self.voting_context,
-                &self.root_context,
-                &mut self.local_context,
-            )
-            .unwrap();
+            let needs_restore = self.local_context.my_pubkey != self.cluster_info.id()
+                || self.voting_context.vote_history.node_pubkey != self.cluster_info.id();
+            let receiver = self.bls_receiver.clone();
+            let storage = self.vote_history_storage.clone();
+            let mut new_ops = thread::scope(|scope| {
+                if needs_restore {
+                    scope.spawn(move || {
+                        let BLSOp::LoadVoteHistory {
+                            pubkey,
+                            reply_sender,
+                        } = receiver.recv().unwrap()
+                        else {
+                            panic!("expected a history load request");
+                        };
+                        reply_sender
+                            .send(VoteHistory::restore(storage.as_ref(), &pubkey).map(Box::new))
+                            .unwrap();
+                    });
+                }
+                EventHandler::handle_event(
+                    VotorEvent::SetIdentity,
+                    &self.timer_manager,
+                    &self.shared_context,
+                    &mut self.voting_context,
+                    &self.root_context,
+                    &mut self.local_context,
+                )
+                .unwrap()
+            });
             self.bls_ops.append(&mut new_ops);
         }
 
@@ -1524,18 +1615,20 @@ mod tests {
                 let expected_message = self.expected_vote_message(v);
                 let mut found = false;
                 self.bls_ops.retain_mut(|bls_op| match bls_op {
-                    BLSOp::PushVote { vote, .. } => {
-                        let keep = vote.as_ref() != &expected_message;
+                    BLSOp::PushVote { vote_message, .. } => {
+                        let keep = **vote_message != expected_message;
                         found |= !keep;
                         keep
                     }
-                    BLSOp::RefreshVotes { votes } => {
+                    BLSOp::RefreshVotes { votes, .. } => {
                         let previous_len = votes.len();
                         votes.retain(|vote| vote.as_ref() != &expected_message);
                         found |= votes.len() != previous_len;
                         !votes.is_empty()
                     }
-                    BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                    BLSOp::PushCertificates { .. }
+                    | BLSOp::RefreshCertificates { .. }
+                    | BLSOp::LoadVoteHistory { .. } => true,
                 });
                 assert!(found, "Did not find expected vote: {expected_message:?}");
             }
@@ -1558,25 +1651,15 @@ mod tests {
 
         fn check_for_vote(&mut self, expected_vote: &Vote) {
             let expected_message = self.expected_vote_message(expected_vote);
-            let mut found = false;
-            self.bls_ops.retain_mut(|bls_op| match bls_op {
-                BLSOp::PushVote { vote, .. } => {
-                    let keep = vote.as_ref() != &expected_message;
-                    found |= !keep;
-                    keep
-                }
-                BLSOp::RefreshVotes { votes } => {
-                    let previous_len = votes.len();
-                    votes.retain(|vote| vote.as_ref() != &expected_message);
-                    found |= votes.len() != previous_len;
-                    !votes.is_empty()
-                }
-                BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
-            });
-            assert!(found, "Did not find expected vote: {expected_message:?}");
-            // Also check own_vote_receiver
-            let own_vote_msg = self.own_vote_receiver.try_recv().unwrap();
-            assert_eq!(own_vote_msg, expected_message);
+            let index = self
+                .bls_ops
+                .iter()
+                .position(|op| matches!(op, BLSOp::PushVote { .. }))
+                .unwrap_or_else(|| panic!("Did not find expected PushVote: {expected_message:?}"));
+            let BLSOp::PushVote { vote_message, .. } = self.bls_ops.remove(index) else {
+                unreachable!();
+            };
+            assert_eq!(*vote_message, expected_message);
         }
 
         fn check_for_own_vote(&self, expected_vote: &Vote) {
@@ -1966,7 +2049,7 @@ mod tests {
         let vote_slots = (0..8)
             .map(
                 |_| match bls_receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
-                    BLSOp::PushVote { vote } => vote.vote.slot(),
+                    BLSOp::PushVote { vote_message, .. } => vote_message.vote.slot(),
                     operation => panic!("unexpected BLS operation: {operation:?}"),
                 },
             )
@@ -2556,6 +2639,40 @@ mod tests {
 
         for file in files_to_remove {
             let _ = remove_file(file);
+        }
+    }
+
+    #[test]
+    fn test_set_identity_fails_when_history_worker_disconnects() {
+        for disconnect_after_request in [false, true] {
+            let mut context = setup();
+            let old_history = context.voting_context.vote_history.clone();
+            let old_pubkey = context.local_context.my_pubkey;
+            context.cluster_info.set_keypair(Arc::new(Keypair::new()));
+            let (sender, receiver) = bounded(1);
+            context.voting_context.bls_sender = sender;
+            thread::scope(|scope| {
+                if disconnect_after_request {
+                    scope.spawn(move || {
+                        let request = receiver.recv().unwrap();
+                        assert!(matches!(request, BLSOp::LoadVoteHistory { .. }));
+                        drop(request);
+                    });
+                } else {
+                    drop(receiver);
+                }
+                assert!(matches!(
+                    EventHandler::handle_set_identity(
+                        &context.shared_context,
+                        &mut context.voting_context,
+                        &mut context.local_context,
+                    ),
+                    Err(VoteHistoryError::WorkerDisconnected)
+                ));
+            });
+            assert_eq!(context.local_context.my_pubkey, old_pubkey);
+            assert_eq!(context.voting_context.identity_keypair.pubkey(), old_pubkey);
+            assert_eq!(context.voting_context.vote_history, old_history);
         }
     }
 

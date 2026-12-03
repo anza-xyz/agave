@@ -35,6 +35,7 @@ use {
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::{VoteHistory, VoteHistoryError},
         vote_history_storage::{NullVoteHistoryStorage, VoteHistoryStorage},
+        voting_service::VotingService,
     },
     agave_xdp::transmitter::{Transmitter, TransmitterBuilder, XdpSender},
     anyhow::{Result, anyhow},
@@ -1648,6 +1649,10 @@ impl Validator {
                 highest_finalized,
             },
             reward_aggregates_sender,
+            config
+                .validator_exit_backpressure
+                .get(VotingService::NAME)
+                .cloned(),
         )
         .map_err(ValidatorError::Other)?;
 

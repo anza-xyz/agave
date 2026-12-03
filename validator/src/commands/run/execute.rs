@@ -20,7 +20,7 @@ use {
         },
         ledger_lockfile, lock_ledger,
     },
-    agave_votor::vote_history_storage,
+    agave_votor::{vote_history_storage, voting_service::VotingService},
     agave_votor_transport::MAX_ENDPOINTS,
     arc_swap::ArcSwap,
     clap::{ArgMatches, crate_name, value_t, value_t_or_exit, values_t, values_t_or_exit},
@@ -543,6 +543,10 @@ pub fn execute(
             ),
             (
                 TransactionStatusService::NAME.to_string(),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            (
+                VotingService::NAME.to_string(),
                 Arc::new(AtomicBool::new(false)),
             ),
         ]
