@@ -1,10 +1,7 @@
 #[cfg(target_os = "linux")]
-use {
-    super::{
-        capabilities::{self, XdpMode},
-        xdp,
-    },
-    agave_xdp::transmitter::XdpConfig,
+use super::{
+    capabilities::{self, XdpMode},
+    xdp,
 };
 use {
     crate::{
@@ -89,6 +86,7 @@ pub fn execute(
     }
 
     let run_args = RunArgs::from_clap_arg_match(matches)?;
+    let (file_config, config_warnings) = args::xdp_config::load_file(matches)?;
     // Canonicalize ledger path to avoid issues with symlink creation
     let ledger_path = create_and_canonicalize_directory(&run_args.ledger_path).map_err(|err| {
         format!(
@@ -138,6 +136,17 @@ pub fn execute(
     let use_progress_bar = log_config.is_none();
     agave_logger::initialize_logging(logfile);
 
+    for warning in config_warnings {
+        warn!("{warning}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    if operation == Operation::Run
+        && file_config
+            .as_ref()
+            .is_some_and(|config| config.xdp_enabled())
+    {
+        warn!("Configured XDP transmit is only available on Linux");
+    }
     cli::warn_for_deprecated_arguments(matches);
 
     info!("{} {}", crate_name!(), solana_version);
@@ -167,10 +176,10 @@ pub fn execute(
     // XDP is not needed for init — it only initializes the ledger and exits.
     // Also, init drops all Linux capabilities in main() so XDP setup would fail.
     #[cfg(target_os = "linux")]
-    let xdp_transmit_config: Option<XdpConfig> = if operation == Operation::Initialize {
+    let xdp_transmit_config = if operation == Operation::Initialize {
         None
     } else {
-        args::xdp_config::new_config(matches)?
+        xdp::transmit_config(matches, file_config.as_ref())?
     };
 
     let dynamic_port_range =
@@ -277,7 +286,7 @@ pub fn execute(
             || run_args.json_rpc_config.rpc_niceness_adj != 0;
         let xdp_mode = match xdp_transmit_config.as_ref() {
             None => XdpMode::Disabled,
-            Some(xdp_config) if xdp_config.zero_copy => XdpMode::ZeroCopy,
+            Some(xdp_config) if xdp_config.transmitter.zero_copy => XdpMode::ZeroCopy,
             Some(_) => XdpMode::Copy,
         };
         capabilities::restrict(config.primordial_caps, needs_sys_nice, xdp_mode, || {
