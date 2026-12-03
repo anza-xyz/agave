@@ -381,6 +381,17 @@ pub fn activate_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
     configure_alpenglow_at_genesis(genesis_config);
 }
 
+/// Builds the epoch-zero inflation account for test fixtures that start after genesis.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn genesis_vote_reward_account(slots_per_epoch: u64, rent: &Rent) -> (Pubkey, Account) {
+    use crate::block_component_processor::vote_reward::epoch_inflation_account_state::VOTE_REWARD_ACCOUNT_ADDR;
+
+    (
+        *VOTE_REWARD_ACCOUNT_ADDR,
+        EpochInflationAccountState::genesis_account(slots_per_epoch, rent),
+    )
+}
+
 fn configure_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
     // PoH is in low power mode
     genesis_config.poh_config.hashes_per_tick = None;
