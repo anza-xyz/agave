@@ -106,6 +106,8 @@ Release channels have their own copy of this changelog:
 
 The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
 
+The `solana-banks-client`, `solana-banks-interface`, and `solana-banks-server` crates have also been removed.
+
 ## 4.5.0
 
 ### RPC
