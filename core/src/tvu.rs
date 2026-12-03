@@ -323,7 +323,7 @@ impl Tvu {
             exit.clone(),
             SigVerifierContext {
                 ban_sender: votor_ban_sender,
-                sharable_banks,
+                sharable_banks: sharable_banks.clone(),
                 highest_parent_ready: highest_parent_ready.clone(),
                 cluster_info: cluster_info.clone(),
                 leader_schedule: leader_schedule_cache.clone(),
@@ -530,7 +530,10 @@ impl Tvu {
 
         let voting_service = VotingService::new(
             exit.clone(),
+            sharable_banks,
             bls_receiver,
+            own_votes_sender.clone(),
+            reward_aggregates_sender,
             cluster_info.clone(),
             votor_egress,
             leader_schedule_cache.clone(),

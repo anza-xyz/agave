@@ -1,9 +1,11 @@
 use {
     crate::{
+        common::nonblocking_send,
         vote_history::{VoteHistory, VoteHistoryError},
         vote_history_storage::{SavedVoteHistoryVersions, VoteHistoryStorage},
         voting_service::stats::Stats,
     },
+    agave_bls_sigverify::rewards::{RewardInput, rewards_wants_vote},
     agave_votor_messages::{
         certificate::Certificate, consensus_message::VoteMessage,
         reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
@@ -17,9 +19,10 @@ use {
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        slot_params::slot_time_feature_gates,
+        bank_forks::SharableBanks, slot_params::slot_time_feature_gates,
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
+    solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
     std::{
         collections::{BTreeMap, HashSet},
         ops::Bound::{Excluded, Included, Unbounded},
@@ -84,9 +87,13 @@ pub struct VotingService {
 }
 
 impl VotingService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         exit: Arc<AtomicBool>,
+        sharable_banks: SharableBanks,
         bls_receiver: Receiver<BLSOp>,
+        own_vote_sender: EvictingSender<VoteMessage>,
+        own_reward_sender: Sender<RewardInput>,
         cluster_info: Arc<ClusterInfo>,
         egress: mpsc::Sender<EgressMessage>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -95,7 +102,10 @@ impl VotingService {
     ) -> Self {
         let ctx = VotingServiceContext::new(
             exit,
+            sharable_banks,
             bls_receiver,
+            own_vote_sender,
+            own_reward_sender,
             cluster_info,
             egress.clone(),
             leader_schedule_cache,
@@ -228,7 +238,7 @@ pub enum BLSOp {
         reply_sender: Sender<Result<Box<VoteHistory>, VoteHistoryError>>,
     },
     PushVote {
-        vote: Arc<VoteMessage>,
+        vote_message: Arc<VoteMessage>,
         saved_vote_history: Box<SavedVoteHistoryVersions>,
     },
     PushCertificates {
@@ -367,7 +377,10 @@ impl StandstillRefreshQueue {
 
 struct VotingServiceContext {
     exit: Arc<AtomicBool>,
+    sharable_banks: SharableBanks,
     bls_receiver: Receiver<BLSOp>,
+    own_vote_sender: EvictingSender<VoteMessage>,
+    own_reward_sender: Sender<RewardInput>,
     cluster_info: Arc<ClusterInfo>,
     egress: mpsc::Sender<EgressMessage>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -379,9 +392,13 @@ struct VotingServiceContext {
 }
 
 impl VotingServiceContext {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         exit: Arc<AtomicBool>,
+        sharable_banks: SharableBanks,
         bls_receiver: Receiver<BLSOp>,
+        own_vote_sender: EvictingSender<VoteMessage>,
+        own_reward_sender: Sender<RewardInput>,
         cluster_info: Arc<ClusterInfo>,
         egress: mpsc::Sender<EgressMessage>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -390,9 +407,12 @@ impl VotingServiceContext {
     ) -> Self {
         Self {
             exit,
+            sharable_banks,
             standstill_queue: StandstillRefreshQueue::default(),
             reward_vote_copies: RewardVoteCopies::default(),
             bls_receiver,
+            own_vote_sender,
+            own_reward_sender,
             cluster_info,
             egress,
             leader_schedule_cache,
@@ -491,14 +511,41 @@ impl VotingServiceContext {
                 );
             }
             BLSOp::PushVote {
-                vote,
+                vote_message,
                 saved_vote_history,
             } => {
                 let (_, store_us) =
                     measure_us!(self.vote_history_storage.store(&saved_vote_history)?);
-                let vote_kind = vote.vote;
+                let channel_name = "own_vote_sender";
+                let my_pubkey = &self.cluster_info.id();
+                match self
+                    .own_vote_sender
+                    .try_send(Arc::unwrap_or_clone(vote_message.clone()))
+                {
+                    Ok(()) => (),
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        warn!(
+                            "{my_pubkey}: evicting channel \"{channel_name}\" was full, dropped old vote"
+                        );
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        unimplemented!()
+                    }
+                }
+                let root_slot = self.sharable_banks.root().slot();
+                if rewards_wants_vote(
+                    my_pubkey,
+                    &self.leader_schedule_cache,
+                    root_slot,
+                    &vote_message.vote,
+                ) {
+                    let msg = RewardInput::Own(Arc::unwrap_or_clone(vote_message.clone()));
+                    nonblocking_send(my_pubkey, &self.own_reward_sender, msg, "own_reward_sender")
+                        .unwrap();
+                }
+                let vote_kind = vote_message.vote;
                 let msg = VersionedWireConsensusMessage::new_from_vote(
-                    Arc::unwrap_or_clone(vote),
+                    Arc::unwrap_or_clone(vote_message),
                     self.cluster_info.my_shred_version(),
                 );
                 if let Some(buf) = broadcast_consensus_message(&self.egress, &msg) {
@@ -990,6 +1037,8 @@ mod tests {
 
     fn create_voting_service(
         bls_receiver: Receiver<BLSOp>,
+        own_vote_sender: EvictingSender<VoteMessage>,
+        own_reward_sender: Sender<RewardInput>,
         spy_listener: (Pubkey, SocketAddr),
         egress: mpsc::Sender<EgressMessage>,
         peer_list: PeerListSender,
@@ -1020,6 +1069,7 @@ mod tests {
             SocketAddrSpace::Unspecified,
         ));
 
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let exit = Arc::new(AtomicBool::new(false));
         let peer_list_service = PeerListService::new(
             cluster_info.clone(),
@@ -1033,7 +1083,10 @@ mod tests {
         (
             VotingService::new(
                 exit,
+                sharable_banks,
                 bls_receiver,
+                own_vote_sender,
+                own_reward_sender,
                 cluster_info.clone(),
                 egress,
                 leader_schedule_cache,
@@ -1047,7 +1100,7 @@ mod tests {
     }
 
     #[test_case(BLSOp::PushVote {
-        vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)),
+        vote_message: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)),
         saved_vote_history: Box::new(SavedVoteHistory::new(
             &VoteHistory::new(Pubkey::default(), 0),
             &solana_signer::null_signer::NullSigner::new(&Pubkey::default()),
@@ -1075,7 +1128,9 @@ mod tests {
         agave_logger::setup();
 
         let expected_message = expected_message.unwrap_or_else(|| match &bls_op {
-            BLSOp::PushVote { vote, .. } => ConsensusMessage::Vote((**vote).clone()),
+            BLSOp::PushVote { vote_message, .. } => {
+                ConsensusMessage::Vote(Arc::unwrap_or_clone(vote_message.clone()))
+            }
             BLSOp::RefreshVotes { votes, .. } => ConsensusMessage::Vote((*votes[0]).clone()),
             _ => panic!("expected message is required for certificate operations"),
         });
@@ -1103,9 +1158,13 @@ mod tests {
             spawn_endpoint(client_kp, peer_list_receiver);
 
         let (bls_sender, bls_receiver) = unbounded();
+        let (own_vote_sender, _own_vote_receiver) = EvictingSender::new_bounded(1024);
+        let (own_reward_sender, _own_reward_receiver) = unbounded();
         let (voting_service, peer_list_service, _validator_keypairs, cluster_info) =
             create_voting_service(
                 bls_receiver,
+                own_vote_sender,
+                own_reward_sender,
                 (listener_pubkey, listener_addr),
                 egress.clone(),
                 peer_list_sender,

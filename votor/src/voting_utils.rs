@@ -288,15 +288,16 @@ pub(crate) fn insert_vote_and_create_bls_message(
     vote: Vote,
     context: &mut VotingContext,
 ) -> Result<Option<BLSOp>, VoteError> {
-    // Update and save the vote history
-    context.vote_history.add_vote(vote);
-
-    let Some(vote_msg) =
-        create_and_send_own_vote_message(vote, context, /* respect_wait_to_vote */ true)?
-    else {
-        return Ok(None);
+    let vote_message = match create_vote_message(vote, context, true) {
+        Ok(vote_message) => vote_message,
+        Err(e) => {
+            handle_skippable_vote_error(e, "generate vote message")?;
+            return Ok(None);
+        }
     };
 
+    // Update and save the vote history
+    context.vote_history.add_vote(vote);
     let saved_vote_history = Box::new(SavedVoteHistoryVersions::from(SavedVoteHistory::new(
         &context.vote_history,
         &context.identity_keypair,
@@ -304,7 +305,7 @@ pub(crate) fn insert_vote_and_create_bls_message(
 
     // Return vote for sending
     Ok(Some(BLSOp::PushVote {
-        vote: Arc::new(vote_msg),
+        vote_message: Arc::new(vote_message),
         saved_vote_history,
     }))
 }
@@ -495,9 +496,8 @@ mod tests {
             &my_bls_keypair,
             &voting_context.sharable_banks.root(),
         );
-        if let BLSOp::PushVote { vote, .. } = result {
-            let msg = Arc::unwrap_or_clone(vote);
-            assert_eq!(msg, expected_message);
+        if let BLSOp::PushVote { vote_message, .. } = result {
+            assert_eq!(*vote_message, expected_message);
         } else {
             panic!("Expected BLSOp::VotePush, got {result:?}");
         }

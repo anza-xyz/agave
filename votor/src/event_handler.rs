@@ -1567,8 +1567,8 @@ mod tests {
                 let expected_message = self.expected_vote_message(v);
                 let mut found = false;
                 self.bls_ops.retain_mut(|bls_op| match bls_op {
-                    BLSOp::PushVote { vote, .. } => {
-                        let keep = vote.as_ref() != &expected_message;
+                    BLSOp::PushVote { vote_message, .. } => {
+                        let keep = **vote_message != expected_message;
                         found |= !keep;
                         keep
                     }
@@ -1605,8 +1605,8 @@ mod tests {
             let expected_message = self.expected_vote_message(expected_vote);
             let mut found = false;
             self.bls_ops.retain_mut(|bls_op| match bls_op {
-                BLSOp::PushVote { vote, .. } => {
-                    let keep = vote.as_ref() != &expected_message;
+                BLSOp::PushVote { vote_message, .. } => {
+                    let keep = **vote_message != expected_message;
                     found |= !keep;
                     keep
                 }
