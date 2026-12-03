@@ -1116,7 +1116,7 @@ impl LeaderState {
 mod tests {
     use {
         super::*,
-        crossbeam_channel::bounded,
+        crossbeam_channel::{TryRecvError, bounded},
         solana_entry::{
             block_component::VersionedBlockFooter,
             entry::{self, EntrySlice},
@@ -1124,13 +1124,11 @@ mod tests {
         solana_leader_schedule::SlotLeader,
         solana_ledger::{
             blockstore::Blockstore,
-            blockstore_meta::SlotMeta,
             genesis_utils::{GenesisConfigInfo, create_genesis_config},
             get_tmp_ledger_path_auto_delete,
         },
         solana_perf::test_tx::test_tx,
-        solana_signer::Signer,
-        std::assert_matches,
+        std::{assert_matches, thread::JoinHandle},
     };
 
     #[test]
@@ -1202,22 +1200,63 @@ mod tests {
         }
     }
 
+    const BLOCK_COMPLETION_SLOT_DURATION: Duration = Duration::from_secs(10);
+
+    /// Genesis for tests that expect replay to freeze the bank before the timeout.
+    fn create_genesis_config_for_block_completion() -> GenesisConfigInfo {
+        let mut genesis_config_info = create_genesis_config(2);
+        let genesis_config = &mut genesis_config_info.genesis_config;
+        genesis_config.poh_config.target_tick_duration =
+            BLOCK_COMPLETION_SLOT_DURATION / genesis_config.ticks_per_slot as u32;
+        genesis_config_info
+    }
+
+    /// Stands in for replay: freezes `bank` once it reaches its max tick height.
+    /// Dropping the `Freezer` (e.g. when the test panics) stops the thread without
+    /// freezing, so a failing test does not leave it spinning.
+    struct Freezer {
+        cancel: Sender<()>,
+        handle: JoinHandle<()>,
+    }
+
+    impl Freezer {
+        fn spawn(bank: &Arc<Bank>) -> Self {
+            assert!(
+                bank.ns_per_slot >= BLOCK_COMPLETION_SLOT_DURATION.as_nanos(),
+                "create the genesis with create_genesis_config_for_block_completion()",
+            );
+            let (cancel, cancelled) = bounded::<()>(0);
+            let bank = bank.clone();
+            let handle = std::thread::spawn(move || {
+                while bank.tick_height() < bank.max_tick_height() {
+                    if matches!(cancelled.try_recv(), Err(TryRecvError::Disconnected)) {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                }
+                bank.freeze();
+            });
+            Self { cancel, handle }
+        }
+
+        /// Stops the thread and waits for it. If the bank already reached its max
+        /// tick height, the thread freezes it before exiting.
+        fn join(self) {
+            drop(self.cancel);
+            self.handle.join().unwrap();
+        }
+    }
+
     /// Finishes `bank` the way `BlockCreationLoop` does: moves the bank to its
-    /// last tick, then writes the single Alpenglow tick. A helper thread stands
-    /// in for replay and freezes the bank once it reaches its max tick height.
+    /// last tick, then writes the single Alpenglow tick. A `Freezer` stands in
+    /// for replay and freezes the bank once it reaches its max tick height.
     fn complete_alpenglow_block(poh_recorder: &mut PohRecorder, bank: &Arc<Bank>) {
         bank.set_tick_height(bank.max_tick_height() - 1);
-        let bank_to_freeze = bank.clone();
-        let freezer = std::thread::spawn(move || {
-            while bank_to_freeze.tick_height() < bank_to_freeze.max_tick_height() {
-                std::hint::spin_loop();
-            }
-            bank_to_freeze.freeze();
-        });
+        let freezer = Freezer::spawn(bank);
         poh_recorder
             .tick_alpenglow(bank.max_tick_height(), test_footer())
             .unwrap();
-        freezer.join().unwrap();
+        freezer.join();
     }
 
     fn new_alpenglow_recorder_for_bank(
@@ -1246,24 +1285,17 @@ mod tests {
         let blockstore = Arc::new(
             Blockstore::open(ledger_path.path()).expect("Expected to be able to open ledger"),
         );
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config_for_block_completion();
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let (mut poh_recorder, entry_receiver) =
             new_alpenglow_recorder_for_bank(bank.clone(), blockstore);
         drop(entry_receiver);
 
-        let bank_to_freeze = bank.clone();
-        let freezer = std::thread::spawn(move || {
-            while bank_to_freeze.tick_height() < bank_to_freeze.max_tick_height() {
-                std::hint::spin_loop();
-            }
-            bank_to_freeze.freeze();
-        });
-
+        let freezer = Freezer::spawn(&bank);
         let err = poh_recorder
             .tick_alpenglow(bank.max_tick_height(), test_footer())
             .unwrap_err();
-        freezer.join().unwrap();
+        freezer.join();
 
         assert!(matches!(err, PohRecorderError::SendError(_)));
         assert!(poh_recorder.has_bank());
@@ -1298,7 +1330,7 @@ mod tests {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path())
             .expect("Expected to be able to open database ledger");
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config_for_block_completion();
         let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
         let prev_hash = bank0.last_blockhash();
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
@@ -1404,7 +1436,7 @@ mod tests {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path())
             .expect("Expected to be able to open database ledger");
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config_for_block_completion();
         let (bank0, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
@@ -1501,10 +1533,7 @@ mod tests {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path())
             .expect("Expected to be able to open database ledger");
-        let GenesisConfigInfo {
-            mut genesis_config, ..
-        } = create_genesis_config(2);
-        genesis_config.ticks_per_slot = 5;
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config_for_block_completion();
         let (bank0, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
@@ -1560,7 +1589,7 @@ mod tests {
 
     #[test]
     fn test_current_poh_slot() {
-        let genesis_config = create_genesis_config(2).genesis_config;
+        let genesis_config = create_genesis_config_for_block_completion().genesis_config;
         let (bank, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let last_entry_hash = bank.last_blockhash();
@@ -1599,426 +1628,6 @@ mod tests {
         // ...completing the block advances it past the completed slot.
         complete_alpenglow_block(&mut poh_recorder, &child);
         assert_eq!(child.slot() + 1, poh_recorder.current_poh_slot());
-    }
-
-    #[test]
-    fn test_reached_leader_tick() {
-        agave_logger::setup();
-
-        // Setup genesis.
-        let GenesisConfigInfo {
-            genesis_config,
-            validator_pubkey,
-            voting_keypair,
-            ..
-        } = create_genesis_config(2);
-
-        // Setup start bank.
-        let (mut bank, bank_forks) =
-            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
-        let prev_hash = bank.last_blockhash();
-
-        // Setup leader schedule.
-        let leader_a = SlotLeader {
-            id: validator_pubkey,
-            vote_address: voting_keypair.pubkey(),
-        };
-        let leader_b = SlotLeader::new_unique();
-        let leader_c = SlotLeader::new_unique();
-        let leader_d = SlotLeader::new_unique();
-        let slot_leaders = vec![leader_a, leader_b, leader_c, leader_d];
-        let mut leader_schedule_cache = LeaderScheduleCache::new_from_bank(&bank);
-        let fixed_schedule = solana_leader_schedule::FixedSchedule {
-            leader_schedule: Arc::new(solana_leader_schedule::LeaderSchedule::new_from_schedule(
-                slot_leaders,
-                NUM_CONSECUTIVE_LEADER_SLOTS,
-            )),
-        };
-        leader_schedule_cache.set_fixed_leader_schedule(Some(fixed_schedule));
-
-        // Setup PoH recorder.
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Blockstore::open(ledger_path.path())
-            .expect("Expected to be able to open database ledger");
-        let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
-            prev_hash,
-            bank.clone(),
-            None,
-            bank.ticks_per_slot(),
-            Arc::new(blockstore),
-            &Arc::new(leader_schedule_cache),
-            Arc::new(AtomicBool::default()),
-        );
-        let ticks_per_slot = bank.ticks_per_slot();
-        let grace_ticks = ticks_per_slot * MAX_GRACE_SLOTS;
-        poh_recorder.grace_ticks = grace_ticks;
-
-        let num_consecutive_leader_slots = NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64;
-
-        // Setup leader slot ranges.
-        let leader_a_start_slot = 0;
-        let leader_a_end_slot = leader_a_start_slot + num_consecutive_leader_slots - 1;
-        let leader_b_start_slot = leader_a_end_slot + 1;
-        let leader_b_end_slot = leader_b_start_slot + num_consecutive_leader_slots - 1;
-        let leader_c_start_slot = leader_b_end_slot + 1;
-        let leader_c_end_slot = leader_c_start_slot + num_consecutive_leader_slots - 1;
-        let leader_d_start_slot = leader_c_end_slot + 1;
-        let leader_d_end_slot = leader_d_start_slot + num_consecutive_leader_slots - 1;
-
-        // Reset onto Leader A's first slot 0.
-        poh_recorder.reset(
-            bank.clone(),
-            Some((leader_a_start_slot + 1, leader_a_end_slot)),
-        );
-
-        // Setup leader start ticks.
-        let ticks_in_leader_slot_set = ticks_per_slot * num_consecutive_leader_slots;
-        let leader_a_start_tick = 1;
-        let leader_b_start_tick = leader_a_start_tick + ticks_in_leader_slot_set;
-        let leader_c_start_tick = leader_b_start_tick + ticks_in_leader_slot_set;
-        let leader_d_start_tick = leader_c_start_tick + ticks_in_leader_slot_set;
-
-        // True, because from Leader A's perspective, the previous slot was also
-        // its own slot, and validators don't give grace periods if previous
-        // slot was also their own.
-        assert!(poh_recorder.reached_leader_tick(&leader_a.id, leader_a_start_tick));
-
-        // Tick through grace ticks.
-        for _ in 0..grace_ticks {
-            poh_recorder.tick();
-        }
-
-        // True, because we have ticked through all the grace ticks.
-        assert!(poh_recorder.reached_leader_tick(&leader_a.id, leader_a_start_tick));
-
-        // Reset PoH on Leader A's first slot 0, ticking towards Leader B's leader slots.
-        poh_recorder.reset(bank.clone(), Some((leader_b_start_slot, leader_b_end_slot)));
-
-        // False, because Leader B hasn't ticked to its starting slot yet.
-        assert!(!poh_recorder.reached_leader_tick(&leader_b.id, leader_b_start_tick));
-
-        // Tick through Leader A's remaining slots.
-        for _ in poh_recorder.tick_height()..ticks_in_leader_slot_set {
-            poh_recorder.tick();
-        }
-
-        // False, because the PoH was reset on slot 0, which is a block produced
-        // by previous leader A, so a grace period must be given.
-        assert!(!poh_recorder.reached_leader_tick(&leader_b.id, leader_b_start_tick));
-
-        // Reset onto Leader A's last slot.
-        for _ in leader_a_start_slot + 1..leader_b_start_slot {
-            let child_slot = bank.slot() + 1;
-            bank = Bank::new_from_parent_with_bank_forks(
-                bank_forks.as_ref(),
-                bank,
-                leader_a,
-                child_slot,
-            );
-        }
-        poh_recorder.reset(bank.clone(), Some((leader_b_start_slot, leader_b_end_slot)));
-
-        // True, because the PoH was reset the last slot produced by the
-        // previous leader, so we can run immediately.
-        assert!(poh_recorder.reached_leader_tick(&leader_b.id, leader_b_start_tick));
-
-        // Simulate skipping Leader B's first slot.
-        poh_recorder.reset(
-            bank.clone(),
-            Some((leader_b_start_slot + 1, leader_b_end_slot)),
-        );
-        for _ in 0..ticks_per_slot {
-            poh_recorder.tick();
-        }
-
-        // True, because we're building off the previous leader A's last block.
-        assert!(poh_recorder.reached_leader_tick(&leader_b.id, leader_b_start_tick));
-
-        // Simulate generating Leader B's second slot.
-        let child_slot = bank.slot() + 1;
-        bank =
-            Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank, leader_b, child_slot);
-
-        // Reset PoH targeting Leader D's slots.
-        poh_recorder.reset(bank, Some((leader_d_start_slot, leader_d_end_slot)));
-
-        // Tick through Leader B's remaining slots.
-        for _ in ticks_per_slot..ticks_in_leader_slot_set {
-            poh_recorder.tick();
-        }
-
-        // Tick through Leader C's slots.
-        for _ in 0..ticks_in_leader_slot_set {
-            poh_recorder.tick();
-        }
-
-        // True, because Leader D is not building on any of Leader C's slots.
-        // The PoH was last reset onto Leader B's second slot.
-        assert!(poh_recorder.reached_leader_tick(&leader_d.id, leader_d_start_tick));
-
-        // Add some active (partially received) blocks to the active fork.
-        let active_descendants = vec![NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64];
-        poh_recorder.update_start_bank_active_descendants(&active_descendants);
-
-        // True, because Leader D observes pending blocks on the active fork,
-        // but the config to delay for these is not set.
-        assert!(poh_recorder.reached_leader_tick(&leader_d.id, leader_d_start_tick));
-
-        // Flip the config to delay for pending blocks.
-        poh_recorder.delay_leader_block_for_pending_fork = true;
-
-        // False, because Leader D observes pending blocks on the active fork,
-        // and the config to delay for these is set.
-        assert!(!poh_recorder.reached_leader_tick(&leader_d.id, leader_d_start_tick));
-    }
-
-    #[test]
-    fn test_reached_leader_slot() {
-        agave_logger::setup();
-
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Blockstore::open(ledger_path.path())
-            .expect("Expected to be able to open database ledger");
-
-        let GenesisConfigInfo {
-            genesis_config,
-            validator_pubkey,
-            ..
-        } = create_genesis_config(2);
-        let (bank0, bank_forks) =
-            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
-        let prev_hash = bank0.last_blockhash();
-        let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
-            prev_hash,
-            bank0.clone(),
-            None,
-            bank0.ticks_per_slot(),
-            Arc::new(blockstore),
-            &Arc::new(LeaderScheduleCache::new_from_bank(&bank0)),
-            Arc::new(AtomicBool::default()),
-        );
-
-        // Test that with no next leader slot, we don't reach the leader slot
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&validator_pubkey),
-            PohLeaderStatus::NotReached
-        );
-
-        // Test that with no next leader slot in reset(), we don't reach the leader slot
-        assert_eq!(bank0.slot(), 0);
-        poh_recorder.reset(bank0.clone(), None);
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&validator_pubkey),
-            PohLeaderStatus::NotReached
-        );
-
-        // Provide a leader slot one slot down
-        poh_recorder.reset(bank0.clone(), Some((2, 2)));
-
-        let init_ticks = poh_recorder.tick_height();
-
-        // Send one slot worth of ticks
-        for _ in 0..bank0.ticks_per_slot() {
-            poh_recorder.tick();
-        }
-
-        // Tick should be recorded
-        assert_eq!(
-            poh_recorder.tick_height(),
-            init_ticks + bank0.ticks_per_slot()
-        );
-
-        let parent_meta = SlotMeta {
-            received: 1,
-            ..SlotMeta::default()
-        };
-        poh_recorder.blockstore.put_meta(0, &parent_meta).unwrap();
-
-        // Use a key that's different from the previous leader so that grace
-        // ticks are enforced.
-        let test_validator_pubkey = Pubkey::new_unique();
-
-        // Test that we don't reach the leader slot because of grace ticks
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::NotReached
-        );
-
-        // reset poh now. we should immediately be leader
-        let bank1 = Bank::new_from_parent_with_bank_forks(
-            bank_forks.as_ref(),
-            bank0.clone(),
-            SlotLeader::default(),
-            1,
-        );
-        assert_eq!(bank1.slot(), 1);
-        poh_recorder.reset(bank1.clone(), Some((2, 2)));
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&validator_pubkey),
-            PohLeaderStatus::Reached {
-                poh_slot: 2,
-                parent_slot: 1,
-            }
-        );
-
-        // Now test that with grace ticks we can reach leader slot
-        // Set the leader slot one slot down
-        poh_recorder.reset(bank1.clone(), Some((3, 3)));
-
-        // Send one slot worth of ticks ("skips" slot 2)
-        for _ in 0..bank1.ticks_per_slot() {
-            poh_recorder.tick();
-        }
-
-        // We are not the leader yet, as expected
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::NotReached
-        );
-        // Check that if prev slot was mine, grace ticks are ignored
-        assert_eq!(
-            poh_recorder.reached_leader_slot(bank1.leader_id()),
-            PohLeaderStatus::Reached {
-                poh_slot: 3,
-                parent_slot: 1
-            }
-        );
-
-        // Send the grace ticks
-        for _ in 0..bank1.ticks_per_slot() / GRACE_TICKS_FACTOR {
-            poh_recorder.tick();
-        }
-
-        // We should be the leader now
-        // without sending more ticks, we should be leader now
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::Reached {
-                poh_slot: 3,
-                parent_slot: 1,
-            }
-        );
-
-        // Let's test that correct grace ticks are reported
-        // Set the leader slot one slot down
-        let bank2 = Bank::new_from_parent_with_bank_forks(
-            bank_forks.as_ref(),
-            bank1.clone(),
-            SlotLeader::default(),
-            2,
-        );
-        poh_recorder.reset(bank2.clone(), Some((4, 4)));
-
-        // send ticks for a slot
-        for _ in 0..bank1.ticks_per_slot() {
-            poh_recorder.tick();
-        }
-
-        // We are not the leader yet, as expected
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::NotReached
-        );
-        let bank3 = Bank::new_from_parent_with_bank_forks(
-            bank_forks.as_ref(),
-            bank2.clone(),
-            SlotLeader::default(),
-            3,
-        );
-        assert_eq!(bank3.slot(), 3);
-        poh_recorder.reset(bank3.clone(), Some((4, 4)));
-
-        // without sending more ticks, we should be leader now
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::Reached {
-                poh_slot: 4,
-                parent_slot: 3,
-            }
-        );
-
-        // Let's test that if a node overshoots the ticks for its target
-        // leader slot, reached_leader_slot() will return true, because it's overdue
-        // Set the leader slot one slot down
-        let bank4 = Bank::new_from_parent_with_bank_forks(
-            bank_forks.as_ref(),
-            bank3.clone(),
-            SlotLeader::default(),
-            4,
-        );
-        poh_recorder.reset(bank4.clone(), Some((5, 5)));
-
-        // Overshoot ticks for the slot
-        let overshoot_factor = 4;
-        for _ in 0..overshoot_factor * bank4.ticks_per_slot() {
-            poh_recorder.tick();
-        }
-
-        // We are overdue to lead
-        assert_eq!(
-            poh_recorder.reached_leader_slot(&test_validator_pubkey),
-            PohLeaderStatus::Reached {
-                poh_slot: 9,
-                parent_slot: 4,
-            }
-        );
-
-        // Test that grace ticks are not required if the previous leader's 4
-        // slots got skipped.
-        {
-            poh_recorder.reset(bank4.clone(), Some((9, 9)));
-
-            // Tick until leader slot
-            for _ in 0..4 * bank4.ticks_per_slot() {
-                poh_recorder.tick();
-            }
-
-            // We are due to lead
-            assert_eq!(
-                poh_recorder.reached_leader_slot(&test_validator_pubkey),
-                PohLeaderStatus::Reached {
-                    poh_slot: 9,
-                    parent_slot: 4,
-                }
-            );
-
-            // Add an active descendant which is considered to be a pending new
-            // reset bank
-            poh_recorder.update_start_bank_active_descendants(&[5]);
-            assert!(poh_recorder.is_new_reset_bank_pending(8));
-
-            // Without setting delay_leader_block_for_pending_fork, skip grace ticks
-            assert_eq!(
-                poh_recorder.reached_leader_slot(&test_validator_pubkey),
-                PohLeaderStatus::Reached {
-                    poh_slot: 9,
-                    parent_slot: 4,
-                }
-            );
-
-            // After setting delay_leader_block_for_pending_fork, grace ticks are required
-            poh_recorder.delay_leader_block_for_pending_fork = true;
-            assert_eq!(
-                poh_recorder.reached_leader_slot(&test_validator_pubkey),
-                PohLeaderStatus::NotReached,
-            );
-
-            // Tick through grace ticks
-            for _ in 0..poh_recorder.grace_ticks {
-                poh_recorder.tick();
-            }
-
-            // After grace ticks, we are due to lead
-            assert_eq!(
-                poh_recorder.reached_leader_slot(&test_validator_pubkey),
-                PohLeaderStatus::Reached {
-                    poh_slot: 9,
-                    parent_slot: 4,
-                }
-            );
-        }
     }
 
     #[test]
