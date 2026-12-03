@@ -4,7 +4,7 @@ use {
     crate::{
         abi::ABI,
         invoke_context::InvokeContext,
-        memory::{translate_slice, translate_type, translate_type_mut_for_cpi, translate_vm_slice},
+        memory::{translate_slice, translate_type, translate_type_mut, translate_vm_slice},
         memory_context::SerializedAccountMetadata,
         serialization::create_memory_region_of_account,
     },
@@ -289,14 +289,12 @@ impl<'a> CallerAccount<'a> {
     // Create a CallerAccount given an AccountInfo.
     pub fn from_account_info(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         _vm_addr: u64,
         account_info: &stable::AccountInfo,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::{translate_type, translate_type_mut_for_cpi};
-
         check_account_info_pointer(
             invoke_context,
             account_info.key_addr(),
@@ -326,11 +324,10 @@ impl<'a> CallerAccount<'a> {
                 "lamports",
             )?;
 
-            translate_type_mut_for_cpi::<u64>(memory_mapping, *ptr, abi)?
+            translate_type_mut::<u64>(memory_mapping, *ptr, abi)?
         };
 
-        let owner =
-            translate_type_mut_for_cpi::<Pubkey>(memory_mapping, account_info.owner_addr(), abi)?;
+        let owner = translate_type_mut::<Pubkey>(memory_mapping, account_info.owner_addr(), abi)?;
 
         let (vm_data_addr, ref_to_len_in_vm) = {
             if account_info.data_addr() >= MM_INPUT_START {
@@ -355,11 +352,8 @@ impl<'a> CallerAccount<'a> {
             if account_info.data_len_addr() >= MM_INPUT_START {
                 return Err(Box::new(CpiError::InvalidPointer));
             }
-            let ref_to_len_in_vm = translate_type_mut_for_cpi::<u64>(
-                memory_mapping,
-                account_info.data_len_addr(),
-                ABI::V0,
-            )?;
+            let ref_to_len_in_vm =
+                translate_type_mut::<u64>(memory_mapping, account_info.data_len_addr(), ABI::V0)?;
             (data_slice.ptr(), ref_to_len_in_vm)
         };
 
@@ -375,14 +369,12 @@ impl<'a> CallerAccount<'a> {
     // Create a CallerAccount given a SolAccountInfo.
     fn from_sol_account_info(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         vm_addr: u64,
         account_info: &SolAccountInfo,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::translate_type_mut_for_cpi;
-
         check_account_info_pointer(
             invoke_context,
             account_info.key_addr,
@@ -413,10 +405,8 @@ impl<'a> CallerAccount<'a> {
 
         // account_info points to host memory. The addresses used internally are
         // in vm space so they need to be translated.
-        let lamports =
-            translate_type_mut_for_cpi::<u64>(memory_mapping, account_info.lamports_addr, abi)?;
-        let owner =
-            translate_type_mut_for_cpi::<Pubkey>(memory_mapping, account_info.owner_addr, abi)?;
+        let lamports = translate_type_mut::<u64>(memory_mapping, account_info.lamports_addr, abi)?;
+        let owner = translate_type_mut::<Pubkey>(memory_mapping, account_info.owner_addr, abi)?;
 
         // we already have the host addr we want: &mut account_info.data_len.
         // The account info might be read only in the vm though, so we translate
@@ -431,8 +421,7 @@ impl<'a> CallerAccount<'a> {
         if vm_len_addr >= MM_INPUT_START {
             return Err(Box::new(CpiError::InvalidPointer));
         }
-        let ref_to_len_in_vm =
-            translate_type_mut_for_cpi::<u64>(memory_mapping, vm_len_addr, ABI::V0)?;
+        let ref_to_len_in_vm = translate_type_mut::<u64>(memory_mapping, vm_len_addr, ABI::V0)?;
         Ok(CallerAccount {
             lamports,
             owner,
@@ -445,14 +434,12 @@ impl<'a> CallerAccount<'a> {
     // Create a `CallerAccount` given a `SolAccountMetaV2`.
     fn from_account_meta_v2(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         _vm_addr: u64,
         account_meta: &SolAccountMetaV2,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::translate_type_mut_for_cpi;
-
         let accounts_metadata = &invoke_context
             .memory_contexts
             .memory_context_abi_v1()
@@ -470,7 +457,7 @@ impl<'a> CallerAccount<'a> {
         )?;
 
         let runtime_account =
-            translate_type_mut_for_cpi::<RuntimeAccount>(memory_mapping, account.vm_addr, abi)?;
+            translate_type_mut::<RuntimeAccount>(memory_mapping, account.vm_addr, abi)?;
         let lamports = &mut runtime_account.lamports;
         let owner = &mut runtime_account.owner;
 
@@ -558,7 +545,7 @@ pub fn translate_instruction_rust(
 pub fn translate_accounts_rust<'a>(
     account_infos_addr: u64,
     account_infos_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -717,7 +704,7 @@ pub fn translate_instruction_c(
 pub fn translate_accounts_c<'a>(
     account_infos_addr: u64,
     account_infos_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -745,7 +732,7 @@ pub fn translate_accounts_c<'a>(
 pub fn translate_accounts_v2<'a>(
     account_metas_addr: u64,
     account_metas_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -985,14 +972,14 @@ fn translate_accounts_common<'a, T, F>(
     account_infos: &[T],
     account_infos_addr: u64,
     invoke_context: &InvokeContext,
-    memory_mapping: &MemoryMapping,
+    memory_mapping: &'a MemoryMapping,
     abi: ABI,
     do_translate: F,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error>
 where
     F: Fn(
         &InvokeContext,
-        &MemoryMapping,
+        &'a MemoryMapping,
         ABI,
         u64,
         &T,
@@ -1207,7 +1194,7 @@ fn update_caller_account(
         *caller_account.ref_to_len_in_vm = post_len as u64;
 
         // this is the len field in the serialized parameters
-        let serialized_len_ptr = translate_type_mut_for_cpi::<u64>(
+        let serialized_len_ptr = translate_type_mut::<u64>(
             memory_mapping,
             caller_account
                 .vm_data_addr
