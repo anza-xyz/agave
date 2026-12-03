@@ -129,6 +129,8 @@ The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mol
 
 #### Changes
 
+* RPC rejects invalid `commitment` values instead of silently using the default commitment.
+  Omitted and `null` commitments continue to use the default.
 * `getBlocksWithLimit` now enforces `minContextSlot` before falling back to BigTable: it returns
   `MinContextSlotNotReached` (-32016) when the node's context slot at the finalized commitment is
   below the minimum, instead of silently serving blocks from BigTable. This mirrors the existing
