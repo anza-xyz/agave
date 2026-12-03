@@ -171,7 +171,7 @@ impl Bank {
         self.check_status_cache(txs, check_results, collect_processed_slots, error_counters)
     }
 
-    pub(super) fn check_v0_disabled(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
+    pub fn check_v0_disabled(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
         let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
 
         if remove_transaction_v0 && tx.version() == TransactionVersion::Number(0) {

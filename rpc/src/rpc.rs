@@ -11,7 +11,7 @@ use {
     agave_snapshots::{paths as snapshot_paths, snapshot_config::SnapshotConfig},
     agave_transaction_view::{
         resolved_transaction_view::ResolvedTransactionView, result::TransactionViewError,
-        transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
+        transaction_view::SanitizedTransactionView,
     },
     agave_votor_messages::wire::{WireBlockCertMessage, WireCertSignature},
     base64::{Engine, prelude::BASE64_STANDARD},
@@ -3801,7 +3801,7 @@ pub mod rpc_full {
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
             let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
-            check_v0_disabled(message_view.version(), bank)?;
+            check_v0_disabled(&message_view, bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
         }
@@ -3927,24 +3927,16 @@ fn map_transaction_view_error(err: TransactionViewError) -> Error {
     Error::invalid_params(message)
 }
 
-fn check_v0_disabled(version: TransactionVersion, bank: &Bank) -> Result<()> {
-    let remove_transaction_v0 = bank.feature_set.snapshot().remove_transaction_v0;
-
-    if remove_transaction_v0 && matches!(version, TransactionVersion::V0) {
-        Err(Error::invalid_params(format!(
-            "invalid transaction: {}",
-            TransactionError::UnsupportedVersion
-        )))
-    } else {
-        Ok(())
-    }
+fn check_v0_disabled(tx: &impl SVMStaticMessage, bank: &Bank) -> Result<()> {
+    bank.check_v0_disabled(tx)
+        .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
 }
 
 fn resolve_transaction_view<D: AsRef<[u8]>>(
     transaction: SanitizedTransactionView<D>,
     bank: &Bank,
 ) -> Result<RuntimeTransaction<ResolvedTransactionView<D>>> {
-    check_v0_disabled(transaction.version(), bank)?;
+    check_v0_disabled(&transaction, bank)?;
 
     let loaded_addresses = bank
         .load_addresses_for_view(&transaction)
