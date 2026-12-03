@@ -150,7 +150,7 @@ impl Bank {
         // shared whether using the thread_pool_for_loading_accounts or not.
         let bank_accounts = &self.rc.accounts;
         // Rounding up to the lane count helps to match short states to SIMD batches.
-        let load_step = round_to_batch_lanes_count(OFF_CHAIN_CHUNK_LEN);
+        let load_step = OFF_CHAIN_CHUNK_LEN.next_multiple_of(batch::num_lanes());
         let load_then_spawn = |start: usize| {
             let end = (start + load_step).min(accounts.len());
             let updates = (start..end).map(|index| {
@@ -456,9 +456,10 @@ struct ChunkSplitter {
 }
 
 impl ChunkSplitter {
-    fn new(chunk_lens: ChunkLens) -> Self {
+    fn new([short_len, long_len]: ChunkLens) -> Self {
         Self {
-            chunk_lens,
+            // Rounding up to the lane count helps to match short states to SIMD batches.
+            chunk_lens: [short_len.next_multiple_of(batch::num_lanes()), long_len],
             chunks: Default::default(),
         }
     }
@@ -502,11 +503,6 @@ fn chunk_len(num_states: usize) -> usize {
     num_states
         .div_ceil(NUM_ACCOUNTS_HASHER_THREADS.get() * CHUNKS_PER_THREAD)
         .max(1)
-}
-
-/// Rounds a chunk length up to a multiple of the batch lane count.
-fn round_to_batch_lanes_count(len: usize) -> usize {
-    len.next_multiple_of(batch::num_lanes())
 }
 
 /// Returns the global accounts lt hash manager.
@@ -689,10 +685,7 @@ impl BanksUpdates {
             bank.async_progress.send_chunked(
                 thread_pool,
                 bank.dedup_map.drain().map(|(_, update)| update),
-                [
-                    round_to_batch_lanes_count(chunk_len(short_states_count)),
-                    chunk_len(long_states_count),
-                ],
+                [chunk_len(short_states_count), chunk_len(long_states_count)],
             );
             // Subtract two states per duplicate: `enqueue_for_dedup()` counted them, but
             // duplicates were never included in jobs.
@@ -1546,19 +1539,20 @@ mod tests {
             address: Pubkey::new_unique(),
             account: AccountSharedData::new_with_data(1, vec![0; data_len], &Pubkey::default()),
         };
-        let mut splitter = ChunkSplitter::new([2, 3]);
-        let pushes = [
-            (MixDirection::In, SHORT_LEN, None),
-            (MixDirection::Out, HEAVY_LEN, None),
-            (MixDirection::In, SHORT_LEN, Some(2)),
-            (MixDirection::Out, HEAVY_LEN, None),
-            (MixDirection::Out, HEAVY_LEN, Some(3)),
-            (MixDirection::Out, SHORT_LEN, None),
-        ];
-        for (mix, data_len, expected_job_len) in pushes {
+        let num_lanes = batch::num_lanes();
+        let mut splitter = ChunkSplitter::new([1, 3]);
+        let mut push = |mix, data_len| {
             let job = splitter.push(mix, state(data_len));
-            assert_eq!(job.map(|job| job.len()), expected_job_len);
+            job.map(|job| job.len())
+        };
+        for _ in 1..num_lanes {
+            assert_eq!(push(MixDirection::In, SHORT_LEN), None);
         }
+        assert_eq!(push(MixDirection::Out, HEAVY_LEN), None);
+        assert_eq!(push(MixDirection::In, SHORT_LEN), Some(num_lanes));
+        assert_eq!(push(MixDirection::Out, HEAVY_LEN), None);
+        assert_eq!(push(MixDirection::Out, HEAVY_LEN), Some(3));
+        assert_eq!(push(MixDirection::Out, SHORT_LEN), None);
         let rest: Vec<_> = splitter
             .finish()
             .map(|(states, mix)| (matches!(mix, MixDirection::In), states.len()))
