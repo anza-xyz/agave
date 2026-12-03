@@ -289,14 +289,12 @@ impl<'a> CallerAccount<'a> {
     // Create a CallerAccount given an AccountInfo.
     pub fn from_account_info(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         _vm_addr: u64,
         account_info: &stable::AccountInfo,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::{translate_type, translate_type_mut_for_cpi};
-
         check_account_info_pointer(
             invoke_context,
             account_info.key_addr(),
@@ -375,14 +373,12 @@ impl<'a> CallerAccount<'a> {
     // Create a CallerAccount given a SolAccountInfo.
     fn from_sol_account_info(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         vm_addr: u64,
         account_info: &SolAccountInfo,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::translate_type_mut_for_cpi;
-
         check_account_info_pointer(
             invoke_context,
             account_info.key_addr,
@@ -445,14 +441,12 @@ impl<'a> CallerAccount<'a> {
     // Create a `CallerAccount` given a `SolAccountMetaV2`.
     fn from_account_meta_v2(
         invoke_context: &InvokeContext,
-        memory_mapping: &MemoryMapping,
+        memory_mapping: &'a MemoryMapping,
         abi: ABI,
         _vm_addr: u64,
         account_meta: &SolAccountMetaV2,
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
-        use crate::memory::translate_type_mut_for_cpi;
-
         let accounts_metadata = &invoke_context
             .memory_contexts
             .memory_context_abi_v1()
@@ -558,7 +552,7 @@ pub fn translate_instruction_rust(
 pub fn translate_accounts_rust<'a>(
     account_infos_addr: u64,
     account_infos_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -717,7 +711,7 @@ pub fn translate_instruction_c(
 pub fn translate_accounts_c<'a>(
     account_infos_addr: u64,
     account_infos_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -745,7 +739,7 @@ pub fn translate_accounts_c<'a>(
 pub fn translate_accounts_v2<'a>(
     account_metas_addr: u64,
     account_metas_len: u64,
-    invoke_context: &InvokeContext,
+    invoke_context: &'a InvokeContext,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
     let abi = invoke_context.abi();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
@@ -985,14 +979,14 @@ fn translate_accounts_common<'a, T, F>(
     account_infos: &[T],
     account_infos_addr: u64,
     invoke_context: &InvokeContext,
-    memory_mapping: &MemoryMapping,
+    memory_mapping: &'a MemoryMapping,
     abi: ABI,
     do_translate: F,
 ) -> Result<Vec<TranslatedAccount<'a>>, Error>
 where
     F: Fn(
         &InvokeContext,
-        &MemoryMapping,
+        &'a MemoryMapping,
         ABI,
         u64,
         &T,

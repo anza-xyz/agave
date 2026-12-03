@@ -159,7 +159,7 @@ pub fn translate_slice<T>(
 /// CPI-specific version with intentionally different lifetime signature.
 /// This version is missing lifetime 'a of the return type in the parameter &MemoryMapping.
 pub fn translate_type_mut_for_cpi<'a, T>(
-    memory_mapping: &MemoryMapping,
+    memory_mapping: &'a MemoryMapping,
     vm_addr: u64,
     abi: ABI,
 ) -> Result<&'a mut T, Box<dyn std::error::Error>> {
@@ -176,7 +176,7 @@ pub fn translate_type_mut_for_cpi<'a, T>(
 /// * The caller must ensure that the lifetime of the returned slice does not outlive the backing
 ///   data.
 pub unsafe fn translate_slice_mut_for_cpi<'a, T>(
-    memory_mapping: &MemoryMapping,
+    memory_mapping: &'a MemoryMapping,
     vm_addr: u64,
     len: u64,
     abi: ABI,
