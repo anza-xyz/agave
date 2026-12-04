@@ -461,13 +461,15 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 .help("Log mode: stream the validator log"),
         )
         .arg(
+            // deprecated in v5.0.0
             Arg::with_name("account_indexes")
                 .long("account-index")
                 .takes_value(true)
                 .multiple(true)
                 .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
                 .value_name("INDEX")
-                .help("Enable an accounts index, indexed by the selected account field"),
+                .hidden(hidden_unless_forced())
+                .help("Deprecated, has no effect"),
         )
         .arg(
             Arg::with_name("faucet_port")
@@ -954,5 +956,20 @@ mod test {
                 next_name,
             );
         }
+    }
+
+    #[test]
+    fn test_app_still_accepts_deprecated_account_index() {
+        let default_args = DefaultTestArgs::new();
+        let matches = test_app("test", &default_args)
+            .get_matches_from_safe(vec![
+                "solana-test-validator",
+                "--account-index",
+                "program-id",
+                "--account-index",
+                "spl-token-owner",
+            ])
+            .unwrap();
+        assert!(matches.is_present("account_indexes"));
     }
 }

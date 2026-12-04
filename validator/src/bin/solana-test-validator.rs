@@ -369,6 +369,13 @@ fn main() {
 
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
 
+    if matches.is_present("account_indexes") {
+        println!(
+            "Warning: --account-index is deprecated and has no effect. RPC methods using \
+             secondary account indexes have been removed."
+        );
+    }
+
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
         for (name, long) in &[
             ("bpf_program", "--bpf-program"),
