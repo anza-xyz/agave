@@ -361,12 +361,11 @@ pub fn execute<'a, 'b: 'a>(
             ExecutionMode::PreferJit => { /* not actually executed? */ }
         }
 
-        ic_logger_msg!(
-            log_collector,
-            "Program {} consumed {} of {} compute units",
+        stable_log::program_consumed(
+            &log_collector,
             &program_id,
             compute_units_consumed,
-            compute_meter_prev
+            compute_meter_prev,
         );
         let (_returned_from_program_id, return_data) =
             invoke_context.transaction_context.get_return_data();
