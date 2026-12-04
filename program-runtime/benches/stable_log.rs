@@ -5,7 +5,7 @@ use {
     criterion::{Criterion, criterion_group, criterion_main},
     solana_program_runtime::stable_log,
     solana_pubkey::Pubkey,
-    solana_svm_log_collector::{LogCollector, ic_logger_msg},
+    solana_svm_log_collector::LogCollector,
     std::{cell::RefCell, hint::black_box, rc::Rc},
 };
 
@@ -13,13 +13,7 @@ type Logger = Option<Rc<RefCell<LogCollector>>>;
 
 /// The "consumed" line, as `vm.rs` writes it after an SBF program returns.
 fn program_consumed(logger: &Logger, program_id: &Pubkey, consumed: u64, budget: u64) {
-    ic_logger_msg!(
-        logger,
-        "Program {} consumed {} of {} compute units",
-        program_id,
-        consumed,
-        budget
-    );
+    stable_log::program_consumed(logger, program_id, consumed, budget);
 }
 
 /// The lines around one SBF program call.
