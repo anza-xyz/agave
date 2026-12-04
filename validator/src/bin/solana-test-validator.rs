@@ -4,7 +4,7 @@ use {
         ledger_lockfile, lock_ledger, println_name_value,
     },
     agave_votor::vote_history_storage::FileVoteHistoryStorage,
-    clap::{crate_name, value_t, value_t_or_exit, values_t_or_exit},
+    clap::{ArgMatches, crate_name, value_t, value_t_or_exit, values_t_or_exit},
     crossbeam_channel::unbounded,
     itertools::Itertools,
     log::*,
@@ -51,6 +51,41 @@ enum Output {
     None,
     Log,
     Dashboard,
+}
+
+/// Arguments that only affect the genesis config of a new ledger, and so are
+/// ignored when the ledger already exists.
+const GENESIS_ONLY_ARGS: &[(&str, &str)] = &[
+    ("mint_address", "--mint"),
+    ("bpf_program", "--bpf-program"),
+    ("upgradeable_program", "--upgradeable-program"),
+    ("account", "--account"),
+    ("account_dir", "--account-dir"),
+    ("clone_account", "--clone"),
+    ("maybe_clone_account", "--maybe-clone"),
+    ("clone_upgradeable_program", "--clone-upgradeable-program"),
+    (
+        "deep_clone_address_lookup_table",
+        "--deep-clone-address-lookup-table",
+    ),
+    ("clone_feature_set", "--clone-feature-set"),
+    ("ticks_per_slot", "--ticks-per-slot"),
+    ("slots_per_epoch", "--slots-per-epoch"),
+    ("inflation_fixed", "--inflation-fixed"),
+    ("faucet_sol", "--faucet-sol"),
+    ("deactivate_feature", "--deactivate-feature"),
+];
+
+/// Returns the genesis-only arguments that were given on the command line.
+///
+/// Uses `occurrences_of()` rather than `is_present()` so that arguments with a
+/// default value, like `--faucet-sol`, are only reported when actually passed.
+fn ignored_genesis_args(matches: &ArgMatches) -> Vec<&'static str> {
+    GENESIS_ONLY_ARGS
+        .iter()
+        .filter(|(name, _)| matches.occurrences_of(name) > 0)
+        .map(|(_, long)| *long)
+        .collect()
 }
 
 fn main() {
@@ -370,20 +405,8 @@ fn main() {
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
 
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
-        for (name, long) in &[
-            ("bpf_program", "--bpf-program"),
-            ("clone_account", "--clone"),
-            ("account", "--account"),
-            ("mint_address", "--mint"),
-            ("ticks_per_slot", "--ticks-per-slot"),
-            ("slots_per_epoch", "--slots-per-epoch"),
-            ("inflation_fixed", "--inflation-fixed"),
-            ("faucet_sol", "--faucet-sol"),
-            ("deactivate_feature", "--deactivate-feature"),
-        ] {
-            if matches.is_present(name) {
-                println!("{long} argument ignored, ledger already exists");
-            }
+        for long in ignored_genesis_args(&matches) {
+            println!("{long} argument ignored, ledger already exists");
         }
     } else if random_mint {
         println_name_value(
@@ -634,4 +657,49 @@ fn remove_directory_contents(ledger_path: &Path) -> Result<(), io::Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ignored_genesis_args_for(args: &[&str]) -> Vec<&'static str> {
+        let default_args = cli::DefaultTestArgs::new();
+        let matches = cli::test_app("test", &default_args)
+            .get_matches_from_safe(
+                std::iter::once("solana-test-validator").chain(args.iter().copied()),
+            )
+            .unwrap();
+        ignored_genesis_args(&matches)
+    }
+
+    #[test]
+    fn test_ignored_genesis_args_none_given() {
+        // --faucet-sol has a default value, but should not be reported unless given
+        assert!(ignored_genesis_args_for(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_ignored_genesis_args_all_given() {
+        let pubkey = Pubkey::new_unique().to_string();
+        let mut args = vec!["--url", "http://127.0.0.1:8899"];
+        for (name, long) in GENESIS_ONLY_ARGS {
+            args.push(long);
+            match *name {
+                "bpf_program" => args.extend([pubkey.as_str(), "program.so"]),
+                "upgradeable_program" => args.extend([pubkey.as_str(), "program.so", "none"]),
+                "account" => args.extend([pubkey.as_str(), "account.json"]),
+                "account_dir" => args.push("."),
+                "clone_feature_set" => {}
+                "ticks_per_slot" => args.push("64"),
+                "slots_per_epoch" => args.push("64"),
+                "inflation_fixed" => args.push("0.1"),
+                "faucet_sol" => args.push("1"),
+                _ => args.push(pubkey.as_str()),
+            }
+        }
+
+        let expected: Vec<_> = GENESIS_ONLY_ARGS.iter().map(|(_, long)| *long).collect();
+        assert_eq!(ignored_genesis_args_for(&args), expected);
+    }
 }
