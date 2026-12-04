@@ -65,6 +65,8 @@ Release channels have their own copy of this changelog:
   * `--account-indexes`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
+* `solana-test-validator --account-index` is deprecated. Secondary indexes are no longer
+  created, so it has no effect.
 
 #### Changes
 
