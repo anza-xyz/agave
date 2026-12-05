@@ -4,8 +4,8 @@ use {
     crate::{PortRange, test_port_allocator::unique_port_range_for_tests_internal},
     log::{error, info, warn},
     nix::sys::socket::{
-        GetSockOpt, SetSockOpt, setsockopt,
-        sockopt::{RcvBuf, ReusePort, SndBuf},
+        GetSockOpt, SetSockOpt,
+        sockopt::{RcvBuf, SndBuf},
     },
     socket2::{Domain, Socket, Type},
     std::{
@@ -212,9 +212,8 @@ impl SocketConfiguration {
             if let Some(send_buffer_size) = self.send_buffer_size {
                 sock.set_send_buffer_size(send_buffer_size)?;
             }
-
             if self.reuseport {
-                set_reuse_port(&sock)?;
+                sock.set_reuse_port(true)?;
             }
         }
         sock.set_nonblocking(self.non_blocking)?;
@@ -226,7 +225,7 @@ impl SocketConfiguration {
     fn build_tcp_socket(&self) -> io::Result<Socket> {
         let sock = Socket::new(Domain::IPV4, Type::STREAM, None)?;
         if PLATFORM_SUPPORTS_SOCKET_CONFIGS && self.reuseport {
-            set_reuse_port(&sock)?;
+            sock.set_reuse_port(true)?;
         }
         sock.set_nonblocking(self.non_blocking)?;
         Ok(sock)
@@ -302,8 +301,9 @@ impl SocketConfiguration {
                 reuseport: true,
                 ..*self
             };
-            set_reuse_port(&sock)?;
-            std::iter::once(Ok(sock))
+            let sock: Socket = sock.into();
+            sock.set_reuse_port(true)?;
+            std::iter::once(Ok(sock.into()))
                 .chain((1..num).map(|_| config.bind_udp(ip, port)))
                 .collect()
         }
@@ -368,20 +368,6 @@ impl UdpSocketBufferLimits {
                 .map_or(desired_size, |sz| std::cmp::min(desired_size, sz)),
         )
     }
-}
-
-#[cfg(any(windows, target_os = "ios"))]
-fn set_reuse_port<T>(_socket: &T) -> io::Result<()> {
-    Ok(())
-}
-
-/// Sets SO_REUSEPORT on platforms that support it.
-#[cfg(not(any(windows, target_os = "ios")))]
-fn set_reuse_port<T>(socket: &T) -> io::Result<()>
-where
-    T: std::os::fd::AsFd,
-{
-    setsockopt(socket, ReusePort, &true).map_err(io::Error::from)
 }
 
 /// The probe_max_udp_socket_buffer_size() functions below will probe buffer sizes
