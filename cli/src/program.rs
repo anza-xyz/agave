@@ -545,6 +545,7 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .index(1)
                                 .value_name("ACCOUNT_ADDRESS")
                                 .takes_value(true)
+                                .validator(is_valid_pubkey)
                                 .help("Address of the buffer or program to show"),
                         )
                         .arg(
@@ -593,6 +594,7 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .value_name("ACCOUNT_ADDRESS")
                                 .takes_value(true)
                                 .required(true)
+                                .validator(is_valid_pubkey)
                                 .help("Address of the buffer or program"),
                         )
                         .arg(
@@ -986,7 +988,7 @@ pub fn parse_program_subcommand(
             };
 
             CliCommandInfo::without_signers(CliCommand::Program(ProgramCliCommand::Show {
-                account_pubkey: pubkey_of(matches, "account"),
+                account_pubkey: pubkey_of_signer(matches, "account", wallet_manager)?,
                 authority_pubkey,
                 get_programs: matches.is_present("programs"),
                 get_buffers: matches.is_present("buffers"),
@@ -996,7 +998,7 @@ pub fn parse_program_subcommand(
         }
         ("dump", Some(matches)) => {
             CliCommandInfo::without_signers(CliCommand::Program(ProgramCliCommand::Dump {
-                account_pubkey: pubkey_of(matches, "account"),
+                account_pubkey: pubkey_of_signer(matches, "account", wallet_manager)?,
                 output_location: matches.value_of("output_location").unwrap().to_string(),
             }))
         }
@@ -4543,6 +4545,26 @@ mod tests {
                 use_lamports_unit: false,
             }))
         );
+
+        // an account address that isn't valid is rejected by `show` and `dump`
+        for invalid_address in ["AbCd…WxYz", "not-a-pubkey", "/nonexistent/keypair.json"] {
+            let result = test_commands.clone().get_matches_from_safe(vec![
+                "test",
+                "program",
+                "show",
+                invalid_address,
+            ]);
+            assert!(result.is_err(), "show accepted {invalid_address}");
+
+            let result = test_commands.clone().get_matches_from_safe(vec![
+                "test",
+                "program",
+                "dump",
+                invalid_address,
+                "/tmp/program.so",
+            ]);
+            assert!(result.is_err(), "dump accepted {invalid_address}");
+        }
     }
 
     #[test]
