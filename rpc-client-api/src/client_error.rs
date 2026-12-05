@@ -15,7 +15,7 @@ pub enum ErrorKind {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
+    Reqwest(reqwest::Error),
     #[error("Middleware: {0}")]
     Middleware(AnyhowError),
     #[error(transparent)]
@@ -45,6 +45,23 @@ impl ErrorKind {
             Self::TransactionError(tx_err) => Some(tx_err.clone()),
             _ => None,
         }
+    }
+}
+
+impl From<reqwest::Error> for ErrorKind {
+    fn from(mut err: reqwest::Error) -> Self {
+        // RPC providers commonly put an API key in the path or query of the
+        // endpoint URL, and `reqwest` appends the request URL to its error
+        // messages. Keep the scheme, host and port so the error still names
+        // the endpoint, and drop the rest.
+        if let Some(url) = err.url_mut() {
+            url.set_path("");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        Self::Reqwest(err)
     }
 }
 
