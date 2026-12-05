@@ -258,6 +258,63 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn http_sender_connection_error_omits_url_path_and_query() {
+        use tokio::net::TcpListener;
+
+        // Bind to get a free port, then drop the listener so the connection is refused.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let http_sender = HttpSender::new(format!(
+            "http://user:PASSWORD@{addr}/v2/PATH-KEY?api-key=QUERY-KEY"
+        ));
+        let err = http_sender
+            .send(RpcRequest::GetVersion, serde_json::Value::Null)
+            .await
+            .unwrap_err();
+
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains(&addr.to_string()), "{text}");
+            for secret in ["PATH-KEY", "QUERY-KEY", "PASSWORD"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_sender_status_error_omits_url_path_and_query() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            stream.readable().await.unwrap();
+            let _ = stream.try_read(&mut buf);
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+            stream.writable().await.unwrap();
+            stream.try_write(response.as_bytes()).unwrap();
+        });
+
+        let http_sender = HttpSender::new(format!("http://{addr}/v2/PATH-KEY?api-key=QUERY-KEY"));
+        let err = http_sender
+            .send(RpcRequest::GetVersion, serde_json::Value::Null)
+            .await
+            .unwrap_err();
+
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains("403"), "{text}");
+            assert!(text.contains(&addr.to_string()), "{text}");
+            for secret in ["PATH-KEY", "QUERY-KEY"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn http_sender_returns_error_for_non_object_json_response() {
         use tokio::net::TcpListener;
 
