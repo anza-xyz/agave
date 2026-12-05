@@ -1066,19 +1066,15 @@ fn process_instruction<'a>(
             const INVOKE_PROGRAM_INDEX: usize = 3;
             let account = &accounts[ARGUMENT_INDEX];
             let realloc_program_id = accounts[REALLOC_PROGRAM_INDEX].key;
-            let realloc_program_owner = accounts[REALLOC_PROGRAM_INDEX].owner;
             let invoke_program_id = accounts[INVOKE_PROGRAM_INDEX].key;
-            let virtual_address_space_adjustments = instruction_data[1];
-            let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
-            let prev_len = account.data_len();
-            let expected = account.data.borrow()[..new_len].to_vec();
+            let new_len = usize::from_le_bytes(instruction_data[1..9].try_into().unwrap());
             let mut instruction_data = vec![REALLOC, 0];
             instruction_data.extend_from_slice(&new_len.to_le_bytes());
             invoke(
                 &create_instruction(
                     *realloc_program_id,
                     &[
-                        (accounts[ARGUMENT_INDEX].key, true, false),
+                        (account.key, true, false),
                         (realloc_program_id, false, false),
                         (invoke_program_id, false, false),
                     ],
@@ -1087,23 +1083,6 @@ fn process_instruction<'a>(
                 accounts,
             )
             .unwrap();
-
-            // deserialize_parameters_for_abiv0 predates realloc support, and
-            // hardcodes the account data length to the original length.
-            if !bpf_loader_deprecated::check_id(realloc_program_owner)
-                && virtual_address_space_adjustments == 0
-            {
-                assert_eq!(&*account.data.borrow(), &expected);
-                assert_eq!(
-                    unsafe {
-                        slice::from_raw_parts(
-                            account.data.borrow().as_ptr().add(new_len),
-                            prev_len - new_len,
-                        )
-                    },
-                    &vec![0; prev_len - new_len]
-                );
-            }
         }
         TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS => {
             msg!("TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS");
@@ -1113,7 +1092,7 @@ fn process_instruction<'a>(
             let invoke_program_id = accounts[INVOKE_PROGRAM_INDEX].key;
 
             let prev_data = {
-                let data = &instruction_data[10..];
+                let data = &instruction_data[9..];
                 let prev_len = account.data_len();
                 account.resize(prev_len + data.len())?;
                 account.data.borrow_mut()[prev_len..].copy_from_slice(data);
@@ -1131,9 +1110,8 @@ fn process_instruction<'a>(
             };
 
             let mut expected = account.data.borrow().to_vec();
-            let virtual_address_space_adjustments = instruction_data[1];
-            let new_len = usize::from_le_bytes(instruction_data[2..10].try_into().unwrap());
-            expected.extend_from_slice(&instruction_data[10..]);
+            let new_len = usize::from_le_bytes(instruction_data[1..9].try_into().unwrap());
+            expected.extend_from_slice(&instruction_data[9..]);
             let mut instruction_data =
                 vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS_NESTED];
             instruction_data.extend_from_slice(&new_len.to_le_bytes());
@@ -1149,23 +1127,7 @@ fn process_instruction<'a>(
                 accounts,
             )
             .unwrap();
-
             assert_eq!(*account.data.borrow(), &prev_data[..new_len]);
-            if virtual_address_space_adjustments == 0 {
-                assert_eq!(
-                    unsafe {
-                        slice::from_raw_parts(
-                            account.data.borrow().as_ptr().add(new_len),
-                            prev_data.len() - new_len,
-                        )
-                    },
-                    &vec![0; prev_data.len() - new_len]
-                );
-                assert_eq!(
-                    unsafe { *account.data.borrow().as_ptr().add(prev_data.len()) },
-                    SENTINEL
-                );
-            }
         }
         TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS_NESTED => {
             msg!("TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS_NESTED");
@@ -1385,7 +1347,7 @@ fn process_instruction<'a>(
             }
 
             if !invoke_struction.is_empty() {
-                // Invoke another program. With virtual_address_space_adjustments, before CPI the callee will update the accounts (incl resizing)
+                // Invoke another program. Before CPI the callee will update the accounts (incl resizing)
                 // so the pointer may change.
                 let invoked_program_id = accounts[INVOKED_PROGRAM_INDEX].key;
 

@@ -3836,6 +3836,11 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// Returns whether the bank's block is complete, i.e. its final tick (the "alpentick") has been
+    /// registered.
+    ///
+    /// This implies that all of the bank's transactions have finished executing, since the final
+    /// tick is only registered after they have.
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -3849,20 +3854,20 @@ impl Bank {
         let limit = self
             .transaction_account_lock_limit
             .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
+        let features = self.feature_set.snapshot();
         TransactionAccountLockLimits {
             legacy: limit,
             v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or_else(|| {
-                if self
-                    .feature_set
-                    .snapshot()
-                    .increase_tx_v1_account_lock_limit
-                {
-                    96
-                } else {
-                    DEFAULT_TX_ACCOUNT_LOCKS
-                }
-            }),
+            v1: self.transaction_account_lock_limit.unwrap_or(
+                match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                },
+            ),
         }
     }
 
@@ -5307,10 +5312,6 @@ impl Bank {
         self.rc
             .accounts
             .load_by_program(&self.ancestors, self.bank_id, program_id)
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.rc.accounts.account_indexes_include_key(key)
     }
 
     // Scans all the accounts this bank can load, applying `scan_func`

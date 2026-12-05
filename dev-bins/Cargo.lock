@@ -402,7 +402,7 @@ dependencies = [
  "agave-feature-set",
  "k256",
  "openssl",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-ed25519-program",
  "solana-keccak-hasher",
  "solana-message",
@@ -438,9 +438,9 @@ checksum = "54d257a00cb332c3e9c1c4a499403c3435d1ae6d9043a0c2fda735746bcebaf0"
 
 [[package]]
 name = "agave-scheduler-handshake"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f33728ce84847c70d8d3b765ccb4ac1080692c15ada2c49305b1442e047825a3"
+checksum = "ab5bcdc14718d9b52f052e5b4b5aca1efb136c84885f83e3089142ec0414cc2b"
 dependencies = [
  "agave-scheduler-bindings",
  "libc",
@@ -4465,9 +4465,9 @@ dependencies = [
 
 [[package]]
 name = "pretty-hex"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a65843dfefbafd3c879c683306959a6de478443ffe9c9adf02f5976432402d7"
+checksum = "e4f0ef5907a6369b0ab657be63621a651e2c2c9d2eb4f0ea43b4b91bab4c9c58"
 
 [[package]]
 name = "prettyplease"
@@ -5138,9 +5138,9 @@ dependencies = [
 
 [[package]]
 name = "rts-alloc"
-version = "5.1.0"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a7239c091a5c3e96677bb7ad465b4ffe87f6c4a8b4db6a260f16863b57cff63"
+checksum = "f135382c1df36c5697239e8702ccb432d02d2672f78848c7743ee9be879080cb"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -5833,7 +5833,6 @@ dependencies = [
  "agave-memory",
  "ahash 0.8.12",
  "blake3",
- "bv",
  "dashmap",
  "hashbrown 0.17.2",
  "itertools 0.15.0",
@@ -5875,7 +5874,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-vote-program",
- "spl-generic-token",
  "tempfile",
  "thiserror 2.0.21",
  "wincode",
@@ -6394,7 +6392,6 @@ dependencies = [
  "solana-packet",
  "solana-perf",
  "solana-poh",
- "solana-poh-config",
  "solana-pubkey 4.4.0",
  "solana-rayon-threadlimit",
  "solana-rpc",
@@ -6556,11 +6553,15 @@ dependencies = [
  "cfg-if 1.0.5",
  "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
+ "digest 0.11.3",
  "ed25519",
  "hashbrown 0.15.5",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
  "rustc_version",
  "sha2 0.11.0",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -6847,7 +6848,7 @@ dependencies = [
  "rayon",
  "solana-bloom",
  "solana-clock",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-hash",
  "solana-keypair",
  "solana-measure",
@@ -7404,9 +7405,9 @@ dependencies = [
  "solana-ledger",
  "solana-measure",
  "solana-metrics",
- "solana-poh-config",
  "solana-pubkey 4.4.0",
  "solana-runtime",
+ "solana-sha256-hasher",
  "solana-transaction",
  "thiserror 2.0.21",
 ]
@@ -7959,9 +7960,9 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 
 [[package]]
 name = "solana-sbpf"
-version = "0.28.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05a2cb47f2fb18caa76f789e5dffd84bef5d3995152edc21f3c19033c13c3efb"
+checksum = "2e299f25b8a88258d57bce424f3bda2e9fc835c005511b82dfbae4ecc15af07d"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -8086,15 +8087,6 @@ name = "solana-serde"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709a93cab694c70f40b279d497639788fc2ccbcf9b4aa32273d4b361322c02dd"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "solana-serde-varint"
-version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "950e5b83e839dc0f92c66afc124bb8f40e89bc90f0579e8ec5499296d27f54e3"
 dependencies = [
  "serde",
 ]
@@ -8947,9 +8939,9 @@ dependencies = [
 
 [[package]]
 name = "solana-vote-interface"
-version = "7.4.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7c23ddb8428acee504c610e66d9352e4ab249ef0440fc3007336aa824c1a80b"
+checksum = "5d10d8cf3f1cd47e696035c28a8878375867a75326aa3ed9c6efe98ceb7ee8c6"
 dependencies = [
  "cfg_eval",
  "num-derive 0.4.2",
@@ -8958,16 +8950,12 @@ dependencies = [
  "serde_derive",
  "serde_with",
  "solana-clock",
- "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
- "solana-serde-varint",
  "solana-serialize-utils 4.0.0",
- "solana-short-vec",
  "solana-system-interface",
- "solana-wincode-varint",
  "wincode",
 ]
 

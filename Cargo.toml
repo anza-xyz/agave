@@ -63,15 +63,12 @@ members = [
     "precompiles",
     "program-binaries",
     "program-runtime",
-    "program-test",
     "programs/bpf_loader",
     "programs/compute-budget",
     "programs/compute-budget-bench",
-    "programs/ed25519-tests",
     "programs/system",
     "programs/vote",
     "programs/zk-elgamal-proof",
-    "programs/zk-elgamal-proof-tests",
     "programs/zk-token-proof",
     "pubsub-client",
     "quic-client",
@@ -214,7 +211,7 @@ agave-precompiles = { path = "precompiles", version = "=5.0.0-alpha.1", features
 agave-random = { path = "random", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "reserved-account-keys", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-scheduler-bindings = "8.0.0"
-agave-scheduler-handshake = "10.0.0"
+agave-scheduler-handshake = "11.0.0"
 agave-scheduling-utils = { path = "scheduling-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-shred-wire-format = { path = "shred/wire-format", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 agave-snapshots = { path = "snapshots", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -304,7 +301,6 @@ k256 = "0.14.0"
 lazy-lru = "0.1.3"
 libc = "0.2.191"
 libloading = "0.9.1"
-libsecp256k1 = { version = "0.7.2", default-features = false, features = ["std", "static-context"] }
 log = "0.4.35"
 lru = "0.19.2"
 lz4 = "1.28.1"
@@ -321,7 +317,7 @@ openssl = "0.10.82"
 parking_lot = "0.13"
 pickledb = { version = "0.5.1", default-features = false }
 predicates = "3.1"
-pretty-hex = "0.4.2"
+pretty-hex = "0.4.3"
 pretty_assertions = "1.4.1"
 proptest = "1.11"
 prost = "0.14.6"
@@ -339,7 +335,7 @@ regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false }
 reqwest-middleware = "0.4.2"
 rpassword = "7.5.5"
-rts-alloc = { version = "5.1.0" }
+rts-alloc = { version = "6.0.0" }
 rusb = "0.9"
 rustls = { version = "0.23.46", features = ["std"], default-features = false }
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"] }
@@ -403,7 +399,7 @@ solana-curve25519 = "4.0.1"
 solana-define-syscall = "5.4.0"
 solana-derivation-path = "3.0.0"
 solana-download-utils = { path = "download-utils", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-ed25519 = "0.2.4"
+solana-ed25519 = "0.3.0"
 solana-ed25519-program = "3.0.0"
 solana-entry = { path = "entry", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-epoch-info = "3.1.0"
@@ -464,7 +460,6 @@ solana-program-error = "3.0.1"
 solana-program-option = "3.1.0"
 solana-program-pack = "3.1.0"
 solana-program-runtime = { path = "program-runtime", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-program-test = { path = "program-test", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-pubkey = { version = "4.4.0", default-features = false }
 solana-pubsub-client = { path = "pubsub-client", version = "=5.0.0-alpha.1" }
 solana-quic-client = { path = "quic-client", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
@@ -480,7 +475,7 @@ solana-rpc-client-types = { path = "rpc-client-types", version = "=5.0.0-alpha.1
 solana-runtime = { path = "runtime", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-runtime-transaction = { path = "runtime-transaction", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-sanitize = "3.0.1"
-solana-sbpf = { version = "=0.28.0", default-features = false }
+solana-sbpf = { version = "=0.29.0", default-features = false }
 solana-sdk-ids = "3.1.0"
 solana-secp256k1-program = "3.1.1"
 solana-secp256k1-recover = "3.3.1"
@@ -536,7 +531,7 @@ solana-unified-scheduler-pool = { path = "unified-scheduler-pool", version = "=5
 solana-validator-exit = "3.0.0"
 solana-version = { path = "version", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
 solana-vote = { path = "vote", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
-solana-vote-interface = "7.4.0"
+solana-vote-interface = "8.0.0"
 solana-vote-program = { path = "programs/vote", version = "=5.0.0-alpha.1", default-features = false, features = ["agave-unstable-api"] }
 solana-wincode-varint = "1.1.0"
 solana-zk-elgamal-proof-interface = "1.0.0"

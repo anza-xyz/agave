@@ -863,6 +863,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
             None, None, None, None,
         ));
+    let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
     blockstore_processor::set_alpenglow_ticks(
@@ -925,6 +926,13 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
                         TransactionError::SignatureFailure
                     ))
             );
+            // The bank is only completed once its transactions have finished executing. Like the
+            // replay loop, wait for the session completion notification after each pending poll.
+            while bank.poll_scheduler_session_ending().is_pending() {
+                session_completion_receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("scheduler session should end");
+            }
             ReplaySlotFromBlockstore {
                 is_slot_dead: false,
                 bank_slot: slot,

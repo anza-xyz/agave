@@ -625,6 +625,7 @@ pub mod tests {
             bank_forks_controller::BankForksControllerHandle,
         },
         solana_signer::Signer,
+        solana_unified_scheduler_pool::DefaultSchedulerPool,
         std::sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -640,6 +641,9 @@ pub mod tests {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(starting_balance);
 
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        bank_forks.write().unwrap().install_scheduler_pool(
+            DefaultSchedulerPool::new_for_verification(None, None, None, None),
+        );
 
         //start cluster_info1
         let cluster_info1 = ClusterInfo::new(
@@ -677,7 +681,6 @@ pub mod tests {
             poh_bank.ticks_per_slot(),
             blockstore.clone(),
             &leader_schedule_cache,
-            &genesis_config.poh_config,
             exit.clone(),
         );
         let poh_recorder = Arc::new(RwLock::new(poh_recorder));
@@ -715,7 +718,7 @@ pub mod tests {
                 fetch: target1.sockets.tvu,
                 block_id_repair: target1.sockets.block_id_repair,
             },
-            blockstore,
+            blockstore.clone(),
             replay_wakeup_receiver,
             update_parent_receiver,
             Some(Arc::new(RpcSubscriptions::new_for_tests(
@@ -767,6 +770,10 @@ pub mod tests {
             reward_vote_aggregates_sender,
         )
         .expect("assume success");
+        // Blockstore intentionally works without a first-shred consumer, so deleting TVU's
+        // registration still compiles. Constructing the full TVU must install this link; the
+        // end-to-end channel behavior is covered by Votor's event-handler test.
+        assert!(blockstore.has_first_shred_sender());
         exit.store(true, Ordering::Relaxed);
         tvu.join().unwrap();
     }

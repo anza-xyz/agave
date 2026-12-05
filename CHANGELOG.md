@@ -28,6 +28,15 @@ Release channels have their own copy of this changelog:
   * `getTokenAccountsByOwner`
   * `getTokenAccountsByDelegate`
 * Geyser account update notifications use `ReplicaAccountInfoV5`.
+* RPC will now fail to parse the following Tower related instructions as they are no longer supported:
+  * `Vote`
+  * `VoteSwitch`
+  * `UpdateVoteState`
+  * `UpdateVoteStateSwitch`
+  * `CompactUpdateVoteState`
+  * `CompactUpdateVoteStateSwitch`
+  * `TowerSync`
+  * `TowerSyncSwitch`
 
 #### Changes
 
@@ -92,6 +101,10 @@ Release channels have their own copy of this changelog:
 #### Breaking
 
 * UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
+
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
 
 ## 4.5.0
 

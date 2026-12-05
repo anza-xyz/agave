@@ -474,6 +474,8 @@ impl ReplayStage {
             .map_or(0, |hfs| hfs.slot());
         *replay_highest_frozen.highest_frozen_slot.lock().unwrap() = highest_frozen_slot;
 
+        let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
+
         let run_replay = move || {
             if let Some(arena) = replay_arena {
                 arena
@@ -702,6 +704,10 @@ impl ReplayStage {
                         recv(set_root_signal_receiver) -> result => match result {
                             Err(_) => break,
                             Ok(()) => trace!("bank forks set-root signal"),
+                        },
+                        recv(session_completion_receiver) -> result => {
+                            result.expect("sender is owned by BankForks");
+                            trace!("scheduler session completion signal");
                         },
                         default(timer) => (),
                     }
@@ -1269,7 +1275,9 @@ impl ReplayStage {
             replay_progress,
         } = bank_replay_tracker;
 
-        if !bank.should_replay_from_blockstore() {
+        if !bank.should_replay_from_blockstore()
+            || replay_progress.read().unwrap().is_pending_finish()
+        {
             return (replay_result, None);
         }
 
@@ -1433,6 +1441,11 @@ impl ReplayStage {
         };
         replay_result.and(verify_result)?;
 
+        blockstore_processor::finish_slot_replay(
+            bank,
+            &mut bank_progress.replay_progress.write().unwrap(),
+        )?;
+
         Ok(CompletedBankReplay {
             replay_stats,
             replay_progress: bank_progress.replay_progress.clone(),
@@ -1494,7 +1507,20 @@ impl ReplayStage {
             }
 
             assert_eq!(bank_slot, bank.slot());
-            if bank.is_complete() {
+
+            let is_replay_complete = if bank.is_complete() {
+                true
+            } else {
+                progress.get(&bank_slot).is_some_and(|bank_progress| {
+                    bank_progress
+                        .replay_progress
+                        .read()
+                        .unwrap()
+                        .poll_ready_to_finish(bank)
+                        .is_ready()
+                })
+            };
+            if is_replay_complete {
                 let mut bank_complete_time = Measure::start("bank_complete_time");
                 let bank_progress = progress
                     .get_mut(&bank.slot())
@@ -1674,7 +1700,8 @@ impl ReplayStage {
                 );
             } else {
                 trace!(
-                    "bank {} not completed tick_height: {}, max_tick_height: {}",
+                    "bank {} not completed (or still executing) tick_height: {}, max_tick_height: \
+                     {}",
                     bank.slot(),
                     bank.tick_height(),
                     bank.max_tick_height()
