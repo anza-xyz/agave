@@ -7480,6 +7480,7 @@ dependencies = [
  "solana-address-lookup-table-interface",
  "solana-bls-signatures",
  "solana-borsh",
+ "solana-builtins-default-costs",
  "solana-clap-utils",
  "solana-cli-config",
  "solana-cli-output",
