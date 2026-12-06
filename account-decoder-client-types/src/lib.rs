@@ -102,3 +102,48 @@ pub struct UiDataSliceConfig {
     pub offset: usize,
     pub length: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ui_types_implement_clone() {
+        fn assert_clone<T: Clone>() {}
+
+        assert_clone::<UiAccount>();
+        assert_clone::<UiAccountData>();
+        assert_clone::<ParsedAccount>();
+        assert_clone::<token::TokenAccountType>();
+        assert_clone::<token::UiTokenAccount>();
+        assert_clone::<token::UiAccountState>();
+        assert_clone::<token::UiExtension>();
+        assert_clone::<token::UiTokenGroupMember>();
+        assert_clone::<token::UiTokenGroup>();
+        assert_clone::<token::UiMetadataPointer>();
+        assert_clone::<token::UiTransferHook>();
+        assert_clone::<token::UiTransferHookAccount>();
+        assert_clone::<token::UiConfidentialTransferMint>();
+        assert_clone::<token::UiConfidentialTransferFeeAmount>();
+        assert_clone::<token::UiConfidentialTransferFeeConfig>();
+        assert_clone::<token::UiPermanentDelegate>();
+        assert_clone::<token::UiCpiGuard>();
+        assert_clone::<token::UiInterestBearingConfig>();
+        assert_clone::<token::UiMemoTransfer>();
+        assert_clone::<token::UiDefaultAccountState>();
+        assert_clone::<token::UiConfidentialTransferAccount>();
+        assert_clone::<token::UiMintCloseAuthority>();
+        assert_clone::<token::UiTransferFeeAmount>();
+        assert_clone::<token::UiTransferFeeConfig>();
+        assert_clone::<token::UiTransferFee>();
+        assert_clone::<token::UiGroupMemberPointer>();
+        assert_clone::<token::UiGroupPointer>();
+        assert_clone::<token::UiTokenMetadata>();
+        assert_clone::<token::UiConfidentialMintBurn>();
+        assert_clone::<token::UiMint>();
+        assert_clone::<token::UiMultisig>();
+        assert_clone::<token::UiScaledUiAmountConfig>();
+        assert_clone::<token::UiPausableConfig>();
+        assert_clone::<token::UiPermissionedBurnConfig>();
+    }
+}
