@@ -5986,7 +5986,6 @@ dependencies = [
  "solana-system-program",
  "solana-vote-program",
  "solana-zk-elgamal-proof-program",
- "solana-zk-token-proof-program",
 ]
 
 [[package]]
@@ -9850,13 +9849,6 @@ dependencies = [
  "bytemuck_derive",
  "solana-nullable",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "solana-zk-token-proof-program"
-version = "5.0.0-alpha.2"
-dependencies = [
- "solana-program-runtime",
 ]
 
 [[package]]

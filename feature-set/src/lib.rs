@@ -541,10 +541,6 @@ pub mod stake_merge_with_unmatched_credits_observed {
     solana_pubkey::declare_id!("meRgp4ArRPhD3KtCY9c5yAf2med7mBLsjKTPeVUHqBL");
 }
 
-pub mod zk_token_sdk_enabled {
-    solana_pubkey::declare_id!("zk1snxsc6Fh3wsGNbbHAJNHiJoYgF29mMnTSusGx5EJ");
-}
-
 pub mod curve25519_syscall_enabled {
     solana_pubkey::declare_id!("7rcw5UtqgDTBBv2EcynNfYckgdAaH1MAsCjKgXMkN7Ri");
 }
@@ -1796,10 +1792,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             stake_merge_with_unmatched_credits_observed::id(),
             "allow merging active stakes with unmatched credits_observed #18985",
-        ),
-        (
-            zk_token_sdk_enabled::id(),
-            "enable Zk Token proof program and syscalls",
         ),
         (
             curve25519_syscall_enabled::id(),
