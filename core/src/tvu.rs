@@ -526,6 +526,7 @@ impl Tvu {
             snapshot_controller,
             replay_highest_frozen,
             highest_parent_ready,
+            highest_finalized: highest_finalized.clone(),
             replay_arena: tvu_config.replay_arena,
         };
 

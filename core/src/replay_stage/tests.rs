@@ -1602,6 +1602,8 @@ fn test_headerless_update_parent(transaction_status_disconnected: bool) {
         NewBankForksContext {
             blockstore: &blockstore,
             bank_forks: &bank_forks,
+            highest_parent_ready: &RwLock::default(),
+            highest_finalized_slot: None,
             leader_schedule_cache: &leader_schedule_cache,
             rpc_subscriptions: None,
             slot_status_notifier: &None,
@@ -2050,6 +2052,54 @@ fn test_full_soft_dead_hardens() {
 }
 
 #[test]
+fn test_generate_new_bank_forks_respects_parent_ready_and_finalization() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        my_pubkey,
+        leader_schedule_cache,
+        ..
+    } = alpenglow_replay_components(tr(0));
+    for slot in [44, 45, 49, 50] {
+        blockstore.add_tree(tr(0) / tr(slot), false, true, 2, Hash::default());
+    }
+
+    let highest_parent_ready = RwLock::new((4, Block::new_unique(0)));
+    let mut generate_forks = |highest_finalized_slot| {
+        ReplayStage::generate_new_bank_forks(
+            NewBankForksContext {
+                blockstore: &blockstore,
+                bank_forks: &bank_forks,
+                highest_parent_ready: &highest_parent_ready,
+                highest_finalized_slot,
+                leader_schedule_cache: &leader_schedule_cache,
+                rpc_subscriptions: None,
+                slot_status_notifier: &None,
+                transaction_status_sender: None,
+                my_pubkey: &my_pubkey,
+            },
+            &mut progress,
+            &mut ReplayLoopTiming::default(),
+        )
+        .unwrap();
+    };
+
+    generate_forks(None);
+    assert!(bank_forks.read().unwrap().get(44).is_some());
+    assert!(bank_forks.read().unwrap().get(45).is_none());
+
+    highest_parent_ready.write().unwrap().0 = 5;
+    generate_forks(None);
+    assert!(bank_forks.read().unwrap().get(45).is_some());
+    assert!(bank_forks.read().unwrap().get(49).is_none());
+
+    generate_forks(Some(49));
+    assert!(bank_forks.read().unwrap().get(49).is_some());
+    assert!(bank_forks.read().unwrap().get(50).is_none());
+}
+
+#[test]
 fn test_replay_own_update_full() {
     let AlpenglowReplayComponents {
         blockstore,
@@ -2085,6 +2135,8 @@ fn test_replay_own_update_full() {
         NewBankForksContext {
             blockstore: &blockstore,
             bank_forks: &bank_forks,
+            highest_parent_ready: &RwLock::default(),
+            highest_finalized_slot: None,
             leader_schedule_cache: &leader_schedule_cache,
             rpc_subscriptions: None,
             slot_status_notifier: &None,

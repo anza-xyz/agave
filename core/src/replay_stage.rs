@@ -59,6 +59,7 @@ use {
             TransactionHistoryPurgeInput, TransactionHistoryPurgeSource, TransactionStatusSender,
             TransactionStatusSenderError,
         },
+        validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_time_utils::timestamp,
     std::{
@@ -89,6 +90,7 @@ use {
 };
 
 const ASYNC_VERIFICATION_FREELIST_CAPACITY: usize = 5;
+const MAX_REPLAY_SLOTS_AHEAD: Slot = 40;
 
 const VAT_STATUS_CHECK_INTERVAL_SECS: u64 = 30;
 
@@ -252,6 +254,10 @@ struct NewBankForksContext<'a> {
     blockstore: &'a Blockstore,
     /// Fork graph where new banks are inserted after discovery.
     bank_forks: &'a RwLock<BankForks>,
+    /// Latest ParentReady used to bound replay bank creation.
+    highest_parent_ready: &'a RwLock<(Slot, Block)>,
+    /// Highest slot with a verified finalization certificate.
+    highest_finalized_slot: Option<Slot>,
     /// Leader schedule used to construct child banks.
     leader_schedule_cache: &'a LeaderScheduleCache,
     /// Optional RPC fanout for bank-created notifications.
@@ -277,6 +283,7 @@ pub struct ReplayStageConfig {
     pub snapshot_controller: Option<Arc<SnapshotController>>,
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
+    pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
     pub(crate) replay_arena: Option<Arena>,
 }
 
@@ -435,6 +442,7 @@ impl ReplayStage {
             snapshot_controller,
             replay_highest_frozen,
             highest_parent_ready,
+            highest_finalized,
             replay_arena,
         } = config;
 
@@ -568,10 +576,17 @@ impl ReplayStage {
 
                 let mut generate_new_bank_forks_time =
                     Measure::start("generate_new_bank_forks_time");
+                let highest_finalized_slot = highest_finalized
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|cert| cert.block().slot);
                 if let Err(err) = Self::generate_new_bank_forks(
                     NewBankForksContext {
                         blockstore: &blockstore,
                         bank_forks: &bank_forks,
+                        highest_parent_ready: &highest_parent_ready,
+                        highest_finalized_slot,
                         leader_schedule_cache: &leader_schedule_cache,
                         rpc_subscriptions: rpc_subscriptions.as_deref(),
                         slot_status_notifier: &slot_status_notifier,
@@ -2034,6 +2049,8 @@ impl ReplayStage {
         let NewBankForksContext {
             blockstore,
             bank_forks,
+            highest_parent_ready,
+            highest_finalized_slot,
             leader_schedule_cache,
             rpc_subscriptions,
             slot_status_notifier,
@@ -2081,12 +2098,24 @@ impl ReplayStage {
             next_slots
         });
         let mut generate_new_bank_forks_loop = Measure::start("generate_new_bank_forks_loop");
+        let highest_parent_ready_slot = highest_parent_ready.read().unwrap().0;
+        // Allow children within 40 slots of the highest parent ready,
+        // for mid window finalizations after a network issue, also allow up to
+        // the highest finalized slot, as mid window finalizations cannot produce
+        // a parent ready before replay.
+        let max_child_slot = highest_parent_ready_slot
+            .saturating_add(MAX_REPLAY_SLOTS_AHEAD)
+            .max(highest_finalized_slot.unwrap_or_default());
         let mut new_banks = HashMap::new();
         for (parent_slot, children) in next_slots {
             let parent_bank = frozen_banks
                 .get(&parent_slot)
                 .expect("missing parent in bank forks");
             for child_slot in children {
+                if child_slot > max_child_slot {
+                    continue;
+                }
+
                 if known_bank_slots.contains(&child_slot) || new_banks.contains_key(&child_slot) {
                     trace!("child already active or frozen {child_slot}");
                     continue;
