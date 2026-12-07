@@ -165,6 +165,119 @@ mod tests {
         log_collector.borrow().get_recorded_content().to_vec()
     }
 
+    /// The program-id lines as `ic_logger_msg!` wrote them before ids were
+    /// cached. The "consumed" line is the one `vm.rs` wrote.
+    mod ic_logger_msg_lines {
+        use {
+            base64::{Engine, prelude::BASE64_STANDARD},
+            solana_pubkey::Pubkey,
+            solana_svm_log_collector::{LogCollector, ic_logger_msg},
+            std::{cell::RefCell, rc::Rc},
+        };
+
+        type Logger = Option<Rc<RefCell<LogCollector>>>;
+
+        pub fn program_invoke(log_collector: &Logger, program_id: &Pubkey, invoke_depth: usize) {
+            ic_logger_msg!(
+                log_collector,
+                "Program {} invoke [{}]",
+                program_id,
+                invoke_depth
+            );
+        }
+
+        pub fn program_consumed(
+            log_collector: &Logger,
+            program_id: &Pubkey,
+            consumed: u64,
+            budget: u64,
+        ) {
+            ic_logger_msg!(
+                log_collector,
+                "Program {} consumed {} of {} compute units",
+                program_id,
+                consumed,
+                budget
+            );
+        }
+
+        pub fn program_return(log_collector: &Logger, program_id: &Pubkey, data: &[u8]) {
+            ic_logger_msg!(
+                log_collector,
+                "Program return: {} {}",
+                program_id,
+                BASE64_STANDARD.encode(data)
+            );
+        }
+
+        pub fn program_success(log_collector: &Logger, program_id: &Pubkey) {
+            ic_logger_msg!(log_collector, "Program {} success", program_id);
+        }
+
+        pub fn program_failure<E: std::fmt::Display>(
+            log_collector: &Logger,
+            program_id: &Pubkey,
+            err: &E,
+        ) {
+            ic_logger_msg!(log_collector, "Program {} failed: {}", program_id, err);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn test_program_id_lines_match_ic_logger_msg() {
+        // More programs than the collector caches, logged in a pseudo-random order,
+        // so ids get cached, reused and replaced
+        let program_ids: Vec<Pubkey> = (0..12).map(|_| Pubkey::new_unique()).collect();
+        let errors = [
+            InstructionError::Custom(7),
+            InstructionError::ComputationalBudgetExceeded,
+            InstructionError::MissingAccount,
+            InstructionError::ProgramFailedToComplete,
+        ];
+
+        // Without a limit, and with one the log reaches partway through
+        for bytes_limit in [None, Some(20_000)] {
+            let cached = LogCollector::new_ref_with_limit(bytes_limit);
+            let reference = LogCollector::new_ref_with_limit(bytes_limit);
+            let cached_logger = Some(cached.clone());
+            let reference_logger = Some(reference.clone());
+
+            // Log the same line with this module's function and with ic_logger_msg!
+            macro_rules! log_both {
+                ($function:ident($($arg:expr),*)) => {{
+                    $function(&cached_logger, $($arg),*);
+                    ic_logger_msg_lines::$function(&reference_logger, $($arg),*);
+                }};
+            }
+
+            let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+            for _ in 0..2_000 {
+                // xorshift64
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let program_id = &program_ids[state as usize % program_ids.len()];
+                let n = (state >> 32) as usize;
+                match (state >> 8) % 5 {
+                    0 => log_both!(program_invoke(program_id, n % 5 + 1)),
+                    1 => log_both!(program_consumed(program_id, n as u64 % 200_000, 200_000)),
+                    2 => log_both!(program_return(program_id, &n.to_le_bytes()[..n % 9])),
+                    3 => log_both!(program_success(program_id)),
+                    _ => log_both!(program_failure(program_id, &errors[n % errors.len()])),
+                }
+            }
+
+            let lines = recorded(&cached);
+            assert_eq!(lines, recorded(&reference));
+            if bytes_limit.is_some() {
+                assert_eq!(lines.last().map(String::as_str), Some("Log truncated"));
+            } else {
+                assert_eq!(lines.len(), 2_000);
+            }
+        }
+    }
+
     #[test]
     fn test_program_id_lines_are_unchanged() {
         // A program that makes a CPI, so ids alternate as they would in a transaction
