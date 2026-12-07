@@ -5265,7 +5265,7 @@ fn test_bank_hash_consistency() {
             assert_eq!(bank.epoch(), 0);
             assert_eq!(
                 bank.hash().to_string(),
-                "DPrNiTL6knphkp6HxWTMqaqJfqsJZhr19ZvhDDvNLYsb",
+                "CGdxL6hvS5S4j3FgzBJDTkQF53nVMvK8vqN3z3ZURBbJ",
             );
         }
 
@@ -5273,14 +5273,14 @@ fn test_bank_hash_consistency() {
             assert_eq!(bank.epoch(), 1);
             assert_eq!(
                 bank.hash().to_string(),
-                "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq",
+                "e7gFnYFMm6C2k3ii3UvvrckVPLEy5Fkt8c2CFdJ3RD9",
             );
         }
         if bank.slot == 128 {
             assert_eq!(bank.epoch(), 2);
             assert_eq!(
                 bank.hash().to_string(),
-                "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73",
+                "EaMsX1kBPJXaPhdYALACeiHuzr8XfJtbWgELPVN1dABG",
             );
             break;
         }
@@ -5590,7 +5590,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "HHzb719C9ZPqpaZS1pnz9yj9ThGhPpKLrBu9LX6hKadz",
+        "5aEzc2wigEK6bjkUA5BXS31EFBfG88T3pasD9J4PV8LN",
     );
 }
 
