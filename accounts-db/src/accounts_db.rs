@@ -2862,8 +2862,12 @@ impl AccountsDb {
         Self::write_account_hash_input(account, pubkey, accumulator.start_message()).finish();
     }
 
-    /// Returns the length of `account`'s lattice hash input.
+    /// Returns the number of bytes hashed for `account`.
+    /// Zero-lamport accounts skip hashing, so their length is zero.
     pub fn lt_hash_input_len(account: &AccountSharedData) -> usize {
+        if account.lamports() == 0 {
+            return 0;
+        }
         ACCOUNT_HASH_INPUT_METADATA_LEN + account.data().len()
     }
 

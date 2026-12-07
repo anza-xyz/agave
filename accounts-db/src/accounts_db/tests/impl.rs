@@ -6679,4 +6679,7 @@ fn test_lt_hash_input_len_matches_written_input() {
         let input_len = AccountsDb::lt_hash_input_len(&account);
         assert_eq!(input_len, hasher.count() as usize);
     }
+
+    let zero_lamport_account = AccountSharedData::new_with_data(0, vec![0; 1000], &pubkey);
+    assert_eq!(AccountsDb::lt_hash_input_len(&zero_lamport_account), 0);
 }
