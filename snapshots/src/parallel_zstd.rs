@@ -77,6 +77,7 @@ fn find_frame_len(input: &[u8]) -> io::Result<Option<usize>> {
 pub struct ParallelZstdReader<R> {
     input: Input<R>,
     max_parallel_frame_size: u64,
+    read_any_input: bool,
     decoders: WorkerPool<DecodeJob>,
     buffers: BufferPool,
     /// Receivers of the results of the frames being decoded, in the input order
@@ -113,6 +114,7 @@ impl<R: BufRead> ParallelZstdReader<R> {
         Ok(Self {
             input: Input::Parallel(input, Vec::new()),
             max_parallel_frame_size,
+            read_any_input: false,
             decoders,
             buffers,
             pending_decoded_frames: VecDeque::new(),
@@ -169,7 +171,7 @@ impl<R: BufRead> ParallelZstdReader<R> {
             }
             let chunk = reader.fill_buf()?;
             if chunk.is_empty() {
-                if uncut_input.is_empty() {
+                if uncut_input.is_empty() && self.read_any_input {
                     return Ok(None);
                 }
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -177,6 +179,7 @@ impl<R: BufRead> ParallelZstdReader<R> {
             let chunk_len = chunk.len().min(room);
             uncut_input.extend_from_slice(&chunk[..chunk_len]);
             reader.consume(chunk_len);
+            self.read_any_input = true;
         }
     }
 
@@ -305,7 +308,7 @@ mod tests {
     }
 
     /// Frames that the reader can't decode in parallel with `TEST_FRAME_SIZE` as the max frame size
-    fn oversized_frames() -> Vec<Vec<u8>> {
+    fn oversized_frames() -> [Vec<u8>; 3] {
         fn sized_frame(data: &[u8]) -> Vec<u8> {
             zstd::bulk::compress(data, 1).unwrap()
         }
@@ -319,7 +322,7 @@ mod tests {
         let compressible = test_data(4 * TEST_FRAME_SIZE as usize);
         let mut incompressible = vec![0; 8 * TEST_FRAME_SIZE as usize];
         rng().fill(&mut incompressible[..]);
-        vec![
+        [
             sized_frame(&compressible), // declared size over the max parallel frame size
             sized_frame(&incompressible), // compressed size over the max input buffered for a frame
             unsized_frame(&compressible), // no declared size
@@ -358,13 +361,21 @@ mod tests {
 
     #[test]
     fn test_truncated_archive_fails() {
-        let normal_frames = compress(&test_data(2 * TEST_FRAME_SIZE as usize));
-        let archives = oversized_frames()
-            .into_iter()
-            .map(|oversized_frame| [normal_frames.clone(), oversized_frame].concat())
-            .chain([normal_frames.clone()]);
-        for mut archive in archives {
-            archive.truncate(archive.len() - 10);
+        fn truncated(frames: &[&[u8]]) -> Vec<u8> {
+            let archive = frames.concat();
+            archive[..archive.len() - 10].to_vec()
+        }
+
+        let normal = compress(&test_data(2 * TEST_FRAME_SIZE as usize));
+        let [declared_oversized, compressed_oversized, undeclared_size] = oversized_frames();
+        let archives = [
+            Vec::new(),
+            truncated(&[&normal]),
+            truncated(&[&normal, &declared_oversized]),
+            truncated(&[&normal, &compressed_oversized]),
+            truncated(&[&normal, &undeclared_size]),
+        ];
+        for archive in archives {
             let err = decode(archive).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
