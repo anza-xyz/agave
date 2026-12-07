@@ -36,7 +36,6 @@ pub struct FeatureSnapshot {
     pub enable_get_epoch_stake_syscall: bool,
     pub move_stake_and_move_lamports_ixs: bool,
     pub move_precompile_verification_to_svm: bool,
-    pub deprecate_legacy_vote_ixs: bool,
     pub disable_sbpf_v0_execution: bool,
     pub reenable_sbpf_v0_execution: bool,
     pub disable_sbpf_v0_v1_v2_deployment: bool,
@@ -127,7 +126,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             move_precompile_verification_to_svm: is_active(
                 &move_precompile_verification_to_svm::ID,
             ),
-            deprecate_legacy_vote_ixs: is_active(&deprecate_legacy_vote_ixs::ID),
             disable_sbpf_v0_execution: is_active(&disable_sbpf_v0_execution::ID),
             reenable_sbpf_v0_execution: is_active(&reenable_sbpf_v0_execution::ID),
             disable_sbpf_v0_v1_v2_deployment: is_active(&disable_sbpf_v0_v1_v2_deployment::ID),
@@ -327,7 +325,6 @@ impl FeatureSet {
                 .remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id: snapshot.remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs: snapshot.move_stake_and_move_lamports_ixs,
-            deprecate_legacy_vote_ixs: snapshot.deprecate_legacy_vote_ixs,
             simplify_alt_bn128_syscall_error_codes: snapshot.simplify_alt_bn128_syscall_error_codes,
             fix_alt_bn128_multiplication_input_length: snapshot
                 .fix_alt_bn128_multiplication_input_length,
@@ -401,7 +398,6 @@ impl FeatureSet {
             remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs,
-            deprecate_legacy_vote_ixs,
             simplify_alt_bn128_syscall_error_codes,
             fix_alt_bn128_multiplication_input_length,
             formalize_loaded_transaction_data_size,
@@ -1256,10 +1252,6 @@ pub mod move_precompile_verification_to_svm {
 
 pub mod relax_transaction_loading_constraints {
     solana_pubkey::declare_id!("PaymEPK2oqwT9TXAVfadjztH2H6KfLEB9Hhd5Q5frvP");
-}
-
-pub mod deprecate_legacy_vote_ixs {
-    solana_pubkey::declare_id!("depVvnQ2UysGrhwdiwU42tCadZL8GcBb1i2GYhMopQv");
 }
 
 pub mod disable_sbpf_v0_execution {
@@ -2467,10 +2459,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             relax_transaction_loading_constraints::id(),
             "SIMD-0191: Relax Transaction Loading Constraints",
-        ),
-        (
-            deprecate_legacy_vote_ixs::id(),
-            "Deprecate legacy vote instructions",
         ),
         (
             partitioned_epoch_rewards_superfeature::id(),
