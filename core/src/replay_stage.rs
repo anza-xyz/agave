@@ -93,6 +93,12 @@ use {
 
 const ASYNC_VERIFICATION_FREELIST_CAPACITY: usize = 5;
 
+/// How far ahead of our parent ready we create child banks.
+/// 40 slots corresponds to roughly 10 seconds of no Votor
+/// traffic during a period of full skips, which is a reasonable
+/// buffer while not slowing down replay behind votor traffic.
+const MAX_REPLAY_SLOTS_AHEAD: Slot = 40;
+
 const VAT_STATUS_CHECK_INTERVAL_SECS: u64 = 30;
 
 /// How often replay retries discovering finalized chain links that blockstore didn't have yet,
@@ -258,6 +264,8 @@ struct NewBankForksContext<'a> {
     blockstore: &'a Blockstore,
     /// Fork graph where new banks are inserted after discovery.
     bank_forks: &'a RwLock<BankForks>,
+    /// Latest ParentReady used to bound replay bank creation.
+    highest_parent_ready: &'a RwLock<(Slot, Block)>,
     /// Leader schedule used to construct child banks.
     leader_schedule_cache: &'a LeaderScheduleCache,
     /// Optional RPC fanout for bank-created notifications.
@@ -582,6 +590,7 @@ impl ReplayStage {
                     NewBankForksContext {
                         blockstore: &blockstore,
                         bank_forks: &bank_forks,
+                        highest_parent_ready: &highest_parent_ready,
                         leader_schedule_cache: &leader_schedule_cache,
                         rpc_subscriptions: rpc_subscriptions.as_deref(),
                         slot_status_notifier: &slot_status_notifier,
@@ -2162,6 +2171,7 @@ impl ReplayStage {
         let NewBankForksContext {
             blockstore,
             bank_forks,
+            highest_parent_ready,
             leader_schedule_cache,
             rpc_subscriptions,
             slot_status_notifier,
@@ -2209,12 +2219,24 @@ impl ReplayStage {
             next_slots
         });
         let mut generate_new_bank_forks_loop = Measure::start("generate_new_bank_forks_loop");
+        let highest_parent_ready_slot = highest_parent_ready.read().unwrap().0;
+        // Allow children within 40 slots of the highest parent ready,
+        // for mid window finalizations after a network issue, also allow up to
+        // the highest finalized slot, as mid window finalizations cannot produce
+        // a parent ready before replay.
+        let max_child_slot = highest_parent_ready_slot
+            .saturating_add(MAX_REPLAY_SLOTS_AHEAD)
+            .max(finalized_chain.highest_finalized_slot().unwrap_or_default());
         let mut new_banks = HashMap::new();
         for (parent_slot, children) in next_slots {
             let parent_bank = frozen_banks
                 .get(&parent_slot)
                 .expect("missing parent in bank forks");
             for child_slot in children {
+                if child_slot > max_child_slot {
+                    continue;
+                }
+
                 if known_bank_slots.contains(&child_slot) || new_banks.contains_key(&child_slot) {
                     trace!("child already active or frozen {child_slot}");
                     continue;

@@ -112,6 +112,13 @@ impl FinalizedChain {
         changed
     }
 
+    /// Highest finalized slot above the root, even if its ancestry is still unknown.
+    pub(crate) fn highest_finalized_slot(&self) -> Option<Slot> {
+        self.latest_finalized_block
+            .as_ref()
+            .map(|latest| latest.block.slot)
+    }
+
     /// When replay was told that the latest finalized block is finalized.
     pub(crate) fn finalized_at(&self) -> Option<Instant> {
         self.latest_finalized_block
