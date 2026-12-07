@@ -4,3 +4,8 @@ deny = [
     { crate = "libz-sys", reason = "RUSTSEC-2026-0544 is ignored in ci/do-audit.sh because libz-sys is not built; remove the ignore before enabling this" },
 ]
 multiple-versions = "allow"
+features = [
+    # RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are ignored in ci/do-audit.sh because nothing
+    # enables raw_value; remove the ignores before enabling this.
+    { crate = "serde_json", deny = ["raw_value"] },
+]
