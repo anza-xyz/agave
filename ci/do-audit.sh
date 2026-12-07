@@ -272,6 +272,26 @@ default_cargo_audit_extra_args=(
   # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
   # feature, which nothing enables.
   --ignore RUSTSEC-2026-0620
+
+  # Crate:     serde_json
+  # Version:   1.0.151
+  # Title:     Deserializing RawValue from Map skips JSON validation
+  # Date:      2026-12-06
+  # ID:        RUSTSEC-2026-0649
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0649
+  # Solution:  Upgrade to >=1.0.157
+  # Agave Ok:  RawValue only exists with serde_json's raw_value feature, which nothing enables.
+  --ignore RUSTSEC-2026-0649
+
+  # Crate:     serde_json
+  # Version:   1.0.151
+  # Title:     Parsing Value from untrusted input can overflow stack
+  # Date:      2026-12-06
+  # ID:        RUSTSEC-2026-0650
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0650
+  # Solution:  Upgrade to >=1.0.157
+  # Agave Ok:  the depth-limit bypass needs serde_json's raw_value feature, which nothing enables.
+  --ignore RUSTSEC-2026-0650
 )
 
 xtask_cargo_audit_extra_args=(
@@ -343,6 +363,10 @@ xtask_cargo_audit_extra_args=(
   # The curve25519-dalek advisory documented above also affects xtask, via octocrab's
   # jsonwebtoken. xtask builds with the same pinned stable toolchain.
   --ignore RUSTSEC-2026-0620
+
+  # The serde_json advisories documented above also affect xtask.
+  --ignore RUSTSEC-2026-0649
+  --ignore RUSTSEC-2026-0650
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
