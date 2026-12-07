@@ -4545,25 +4545,36 @@ mod tests {
                 use_lamports_unit: false,
             }))
         );
+    }
 
-        // an account address that isn't valid is rejected by `show` and `dump`
+    #[test]
+    fn test_cli_parse_rejects_invalid_program_account() {
+        let test_commands = get_clap_app("test", "desc", "version");
+
         for invalid_address in ["AbCd…WxYz", "not-a-pubkey", "/nonexistent/keypair.json"] {
-            let result = test_commands.clone().get_matches_from_safe(vec![
-                "test",
-                "program",
-                "show",
-                invalid_address,
-            ]);
-            assert!(result.is_err(), "show accepted {invalid_address}");
-
-            let result = test_commands.clone().get_matches_from_safe(vec![
-                "test",
-                "program",
-                "dump",
-                invalid_address,
-                "/tmp/program.so",
-            ]);
-            assert!(result.is_err(), "dump accepted {invalid_address}");
+            for (command, trailing_args) in [("show", &[][..]), ("dump", &["/tmp/program.so"][..])]
+            {
+                let args = ["test", "program", command, invalid_address]
+                    .into_iter()
+                    .chain(trailing_args.iter().copied());
+                let error = test_commands
+                    .clone()
+                    .get_matches_from_safe(args)
+                    .expect_err("invalid account address should be rejected");
+                assert_eq!(error.kind, clap::ErrorKind::ValueValidation);
+                assert!(
+                    error
+                        .message
+                        .contains("Invalid value for '<ACCOUNT_ADDRESS>':"),
+                    "{command} {invalid_address}: {error}"
+                );
+                if invalid_address == "AbCd…WxYz" {
+                    assert!(
+                        error.message.contains("unrecognized signer source"),
+                        "{command} {invalid_address}: {error}"
+                    );
+                }
+            }
         }
     }
 
