@@ -68,6 +68,11 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Initial implementation of a new backend for executing programs – **Parrot** – has been
+  implemented. Those wishing to try it out, may set `AGAVE_SBPF_BACKEND=parrot` (for AOT JIT) or
+  `AGAVE_SBPF_BACKEND=parrot-interpreter` environment variables before starting agave. However, be
+  aware that parrot is not yet production ready, so beware of enabling it on nodes with any
+  meaningful amount of stake. Feedback is welcome.
 * Changed the default account storage file format to SplitFile.
 
 ### CLI
