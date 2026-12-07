@@ -7,8 +7,17 @@ use {
 };
 
 pub fn parse_vote(data: &[u8], vote_pubkey: &Pubkey) -> Result<VoteAccountType, ParseAccountError> {
-    let vote_state =
-        VoteStateV4::deserialize(data, vote_pubkey).map_err(ParseAccountError::from)?;
+    use solana_vote_interface::state::vote_state_v5::{CommissionScheduleRef, VoteStateV5};
+    let v5 = if data.get(..4) == Some(&4u32.to_le_bytes()) {
+        Some(VoteStateV5::from_account_data_unaligned(data).map_err(ParseAccountError::from)?)
+    } else {
+        None
+    };
+    let vote_state = if let Some(state) = &v5 {
+        solana_vote::vote_state_v5::common_fields(state).map_err(ParseAccountError::from)?
+    } else {
+        VoteStateV4::deserialize(data, vote_pubkey).map_err(ParseAccountError::from)?
+    };
     let epoch_credits = vote_state
         .epoch_credits
         .iter()
@@ -18,6 +27,27 @@ pub fn parse_vote(data: &[u8], vote_pubkey: &Pubkey) -> Result<VoteAccountType, 
             previous_credits: previous_credits.to_string(),
         })
         .collect();
+    let ui_schedule = |schedule: CommissionScheduleRef<'_>| -> Vec<UiCommissionChange> {
+        schedule
+            .epochs()
+            .iter()
+            .zip(schedule.bps())
+            .map(|(&epoch, bps)| UiCommissionChange {
+                epoch,
+                bps: bps.get_unclamped(),
+            })
+            .collect()
+    };
+    let inflation_rewards_commission_schedule = v5
+        .as_ref()
+        .map(|state| state.inflation_rewards_commission_ref().map(ui_schedule))
+        .transpose()
+        .map_err(ParseAccountError::from)?;
+    let block_revenue_commission_schedule = v5
+        .as_ref()
+        .map(|state| state.block_revenue_commission_ref().map(ui_schedule))
+        .transpose()
+        .map_err(ParseAccountError::from)?;
     let votes = vote_state.votes.iter().map(UiLandedVote::from).collect();
     let authorized_voters = vote_state
         .authorized_voters
@@ -28,6 +58,11 @@ pub fn parse_vote(data: &[u8], vote_pubkey: &Pubkey) -> Result<VoteAccountType, 
         })
         .collect();
     Ok(VoteAccountType::Vote(UiVoteState {
+        latest_vote: v5
+            .as_ref()
+            .and_then(|state| state.latest_vote.copied().map(|slot| slot.0)),
+        inflation_rewards_commission_schedule: inflation_rewards_commission_schedule,
+        block_revenue_commission_schedule: block_revenue_commission_schedule,
         node_pubkey: vote_state.node_pubkey.to_string(),
         authorized_withdrawer: vote_state.authorized_withdrawer.to_string(),
         commission: vote_state
@@ -78,6 +113,18 @@ pub struct UiVoteState {
     block_revenue_commission_bps: u16,
     pending_delegator_rewards: StringAmount,
     bls_pubkey_compressed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_vote: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inflation_rewards_commission_schedule: Option<Vec<UiCommissionChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_revenue_commission_schedule: Option<Vec<UiCommissionChange>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UiCommissionChange {
+    epoch: Epoch,
+    bps: u16,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +213,7 @@ mod test {
             block_revenue_commission_bps: vote_state.block_revenue_commission_bps,
             pending_delegator_rewards: vote_state.pending_delegator_rewards.to_string(),
             bls_pubkey_compressed: None,
+            ..UiVoteState::default()
         };
         assert_eq!(
             parse_vote(&vote_account_data, &vote_pubkey).unwrap(),
@@ -174,6 +222,44 @@ mod test {
 
         let bad_data = vec![0; 4];
         assert!(parse_vote(&bad_data, &vote_pubkey).is_err());
+    }
+
+    #[test]
+    fn test_parse_vote_v5() {
+        use solana_vote_interface::state::{
+            VoteInitV2,
+            vote_state_v5::{Commission, VOTE_STATE_V5_SIZE, VoteStateV5},
+        };
+        let clock = solana_clock::Clock {
+            epoch: 10,
+            ..solana_clock::Clock::default()
+        };
+        let mut state = VoteStateV5::new(
+            &VoteInitV2 {
+                authorized_voter_bls_pubkey: [1; 48],
+                inflation_rewards_commission_bps: 123,
+                ..VoteInitV2::default()
+            },
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            &clock,
+        );
+        state
+            .inflation_rewards_commission_mut()
+            .unwrap()
+            .update(12, Commission::new(12_000))
+            .unwrap();
+        let mut bytes = vec![0; VOTE_STATE_V5_SIZE];
+        state.write_account_data(&mut bytes).unwrap();
+        let parsed = parse_vote(&bytes, &Pubkey::new_unique()).unwrap();
+        let json = serde_json::to_value(parsed).unwrap();
+        assert_eq!(
+            json["info"]["inflationRewardsCommissionSchedule"],
+            serde_json::json!([{"epoch": 10, "bps": 123}, {"epoch": 12, "bps": 12_000}])
+        );
+        assert_eq!(json["info"]["inflationRewardsCommissionBps"], 10_000);
+        bytes.pop();
+        assert!(parse_vote(&bytes, &Pubkey::new_unique()).is_err());
     }
 
     #[test]
