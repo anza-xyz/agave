@@ -1075,7 +1075,7 @@ mod tests {
         super::*,
         crate::{
             commitment::CommitmentAggregationData,
-            event::{FinalizationType, LeaderWindowInfo, RepairEventReceiver},
+            event::{FinalizationType, LeaderWindowInfo, RepairEventReceiver, VotorEventReceiver},
             slot_clock::SharedAlpenglowSlotClock,
             vote_history_storage::{
                 FileVoteHistoryStorage, SavedVoteHistory, SavedVoteHistoryVersions,
@@ -1133,6 +1133,9 @@ mod tests {
         consensus_metrics_receiver: ConsensusMetricsEventReceiver,
         #[allow(dead_code)] // Keep receiver alive to prevent SenderDisconnected errors
         repair_event_receiver: RepairEventReceiver,
+        // Keep receiver alive so the timer thread does not hit a disconnected
+        // channel and trigger validator exit when a timer fires.
+        _votor_event_receiver: VotorEventReceiver,
         shared_context: SharedContext,
         voting_context: VotingContext,
         root_context: RootContext,
@@ -1192,8 +1195,11 @@ mod tests {
         let (own_vote_sender, own_vote_receiver) = EvictingSender::new_bounded(1024);
         let (reward_aggregates_sender, reward_aggregates_receiver) = bounded(1024);
         let (drop_bank_sender, drop_bank_receiver) = bounded(1024);
-        let exit = Arc::new(AtomicBool::new(false));
-        let (event_sender, _event_receiver) = bounded(1024);
+        // Start with `exit` set so the timer thread returns immediately and
+        // never fires timers. Tests then read the timer state without
+        // depending on wall-clock timing.
+        let exit = Arc::new(AtomicBool::new(true));
+        let (event_sender, votor_event_receiver) = bounded(1024);
         let (consensus_metrics_sender, consensus_metrics_receiver) = bounded(1024);
         let (leader_window_info_sender, leader_window_info_receiver) = bounded(1024);
         let (repair_event_sender, repair_event_receiver) = bounded(1024);
@@ -1235,7 +1241,6 @@ mod tests {
             event_sender,
             exit,
             Arc::default(),
-            Arc::new(MigrationStatus::default()),
         )));
         let blockstore = Arc::new(
             Blockstore::open_with_options(
@@ -1319,6 +1324,7 @@ mod tests {
             cluster_info,
             consensus_metrics_receiver,
             repair_event_receiver,
+            _votor_event_receiver: votor_event_receiver,
             highest_parent_ready,
             shared_context,
             voting_context,
@@ -1920,6 +1926,7 @@ mod tests {
             cluster_info: _cluster_info,
             consensus_metrics_receiver: _consensus_metrics_receiver,
             repair_event_receiver: _repair_event_receiver,
+            _votor_event_receiver,
             shared_context,
             voting_context,
             root_context,
