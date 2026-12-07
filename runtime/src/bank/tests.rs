@@ -5947,7 +5947,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "hRhbGzDSRaRNdHD2r9mpJb9Uo2ysbSkwQWnRLygtYV8",
+        "3z2PCsaMG7VtRyuUuSDPE6Pe84w5A68rqMUXUT4TMaz4",
     );
 }
 
@@ -7110,10 +7110,10 @@ fn test_simd_0607_historical_slot_time_decay() {
 fn test_simd_0607_activation_and_double_disinflation_anchor() {
     let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1_000_000_000);
     genesis_config.inflation = Inflation::full();
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        activate_feature(&mut genesis_config, pair.vote_id);
+        activate_feature(&mut genesis_config, pair.enable_id);
+    }
     let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     let capitalization = 1_000_000_000_000_000;
 
@@ -7282,10 +7282,10 @@ fn test_simd_0607_uses_specified_initial_rate_on_testnet() {
     genesis_config.cluster_type = ClusterType::Testnet;
     genesis_config.inflation = Inflation::full();
     genesis_config.inflation.initial = 0.15;
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        activate_feature(&mut genesis_config, pair.vote_id);
+        activate_feature(&mut genesis_config, pair.enable_id);
+    }
     let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     assert_eq!(bank.inflation().initial, 0.15);
 
@@ -7324,10 +7324,10 @@ fn test_double_disinflation_rate_epoch_transition() {
     let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
     genesis_config.accounts.remove(&feature_id).unwrap();
     genesis_config.inflation = Inflation::full();
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        activate_feature(&mut genesis_config, pair.vote_id);
+        activate_feature(&mut genesis_config, pair.enable_id);
+    }
     activate_feature(
         &mut genesis_config,
         feature_set::remove_runtime_float_ops::id(),
@@ -8451,10 +8451,6 @@ fn test_get_inflation_start_slot_devnet_testnet() {
         .accounts
         .remove(&feature_set::pico_inflation::id())
         .unwrap();
-    genesis_config
-        .accounts
-        .remove(&feature_set::full_inflation::devnet_and_testnet::id())
-        .unwrap();
     for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
         genesis_config.accounts.remove(&pair.vote_id).unwrap();
         genesis_config.accounts.remove(&pair.enable_id).unwrap();
@@ -8486,17 +8482,27 @@ fn test_get_inflation_start_slot_devnet_testnet() {
     bank = new_from_parent(Arc::new(bank));
     assert_eq!(bank.slot(), 3);
 
-    // Request `full_inflation::devnet_and_testnet` activation,
-    // which takes priority over pico_inflation
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(2),
-            },
-            42,
-        ),
-    );
+    // Request inflation activation, which takes priority over pico_inflation
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        bank.store_account(
+            &pair.vote_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(2),
+                },
+                42,
+            ),
+        );
+        bank.store_account(
+            &pair.enable_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(2),
+                },
+                42,
+            ),
+        );
+    }
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_start_slot(), 2);
 
@@ -8532,10 +8538,6 @@ fn test_get_inflation_start_slot_mainnet() {
     genesis_config
         .accounts
         .remove(&feature_set::pico_inflation::id())
-        .unwrap();
-    genesis_config
-        .accounts
-        .remove(&feature_set::full_inflation::devnet_and_testnet::id())
         .unwrap();
     for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
         genesis_config.accounts.remove(&pair.vote_id).unwrap();
@@ -8595,17 +8597,28 @@ fn test_get_inflation_start_slot_mainnet() {
     bank = new_from_parent(Arc::new(bank));
     assert_eq!(bank.slot(), 4);
 
-    // Request `full_inflation::devnet_and_testnet` activation,
-    // which should have no effect on `get_inflation_start_slot`
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(bank.slot()),
-            },
-            42,
-        ),
-    );
+    // Request inflation activation, which should have no effect on
+    // `get_inflation_start_slot`
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        bank.store_account(
+            &pair.vote_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(bank.slot()),
+                },
+                42,
+            ),
+        );
+        bank.store_account(
+            &pair.enable_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(bank.slot()),
+                },
+                42,
+            ),
+        );
+    }
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_start_slot(), 2);
 }
@@ -8643,17 +8656,28 @@ fn test_get_inflation_num_slots_with_activations() {
     }
     assert_eq!(bank.get_inflation_num_slots(), 2 * slots_per_epoch);
 
-    // Activate full_inflation::devnet_and_testnet
+    // Active full inflation
     let full_inflation_activation_slot = bank.slot();
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(full_inflation_activation_slot),
-            },
-            42,
-        ),
-    );
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        bank.store_account(
+            &pair.vote_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(full_inflation_activation_slot),
+                },
+                42,
+            ),
+        );
+        bank.store_account(
+            &pair.enable_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(full_inflation_activation_slot),
+                },
+                42,
+            ),
+        );
+    }
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_num_slots(), slots_per_epoch);
     for _ in 0..slots_per_epoch {

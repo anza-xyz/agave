@@ -265,7 +265,7 @@ impl FeatureSet {
 
     /// List of enabled features that trigger full inflation
     pub fn full_inflation_features_enabled(&self) -> AHashSet<Pubkey> {
-        let mut hash_set = FULL_INFLATION_FEATURE_PAIRS
+        FULL_INFLATION_FEATURE_PAIRS
             .iter()
             .filter_map(|pair| {
                 if self.is_active(&pair.vote_id) && self.is_active(&pair.enable_id) {
@@ -274,12 +274,7 @@ impl FeatureSet {
                     None
                 }
             })
-            .collect::<AHashSet<_>>();
-
-        if self.is_active(&full_inflation::devnet_and_testnet::id()) {
-            hash_set.insert(full_inflation::devnet_and_testnet::id());
-        }
-        hash_set
+            .collect::<AHashSet<_>>()
     }
 
     /// All features enabled, useful for testing
@@ -441,10 +436,6 @@ pub mod pico_inflation {
 }
 
 pub mod full_inflation {
-    pub mod devnet_and_testnet {
-        solana_pubkey::declare_id!("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
-    }
-
     pub mod mainnet {
         pub mod certusone {
             pub mod vote {
@@ -1720,10 +1711,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "deprecate unused rewards sysvar",
         ),
         (pico_inflation::id(), "pico inflation"),
-        (
-            full_inflation::devnet_and_testnet::id(),
-            "full inflation on devnet and testnet",
-        ),
         (spl_token_v2_multisig_fix::id(), "spl-token multisig fix"),
         (
             no_overflow_rent_distribution::id(),
@@ -2922,22 +2909,6 @@ pub static FULL_INFLATION_FEATURE_PAIRS: LazyLock<AHashSet<FullInflationFeatureP
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_full_inflation_features_enabled_devnet_and_testnet() {
-        let mut feature_set = FeatureSet::default();
-        assert!(feature_set.full_inflation_features_enabled().is_empty());
-        feature_set
-            .active
-            .insert(full_inflation::devnet_and_testnet::id(), 42);
-        assert_eq!(
-            feature_set.full_inflation_features_enabled(),
-            [full_inflation::devnet_and_testnet::id()]
-                .iter()
-                .cloned()
-                .collect()
-        );
-    }
 
     #[test]
     fn test_full_inflation_features_enabled() {
