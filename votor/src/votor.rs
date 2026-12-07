@@ -286,7 +286,6 @@ impl Votor {
         let consensus_pool_context = ConsensusPoolContext {
             exit: exit.clone(),
             validator_exit,
-            migration_status,
             generated_cert_types,
             cluster_info: cluster_info.clone(),
             blockstore,
