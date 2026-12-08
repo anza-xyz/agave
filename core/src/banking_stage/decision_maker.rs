@@ -110,7 +110,7 @@ mod tests {
     fn test_alpenglow_decision_with_stopped_ticks() {
         use std::time::Duration;
 
-        let mut shared_leader_state = SharedLeaderState::new(0, None, Some((24, 27)));
+        let mut shared_leader_state = SharedLeaderState::new(Some((24, 27)));
         let clock = SharedAlpenglowSlotClock::default();
         let decision_maker = DecisionMaker::new(shared_leader_state.clone(), clock.clone());
         let started_at = Instant::now();
@@ -174,7 +174,7 @@ mod tests {
             BufferedPacketsDecision::Forward
         );
 
-        shared_leader_state.store(Arc::new(LeaderState::new(None, 0, None, None)));
+        shared_leader_state.store(Arc::new(LeaderState::new(None, None)));
         assert_matches!(
             decision_maker.make_consume_or_forward_decision_at(started_at),
             BufferedPacketsDecision::Forward
@@ -183,8 +183,6 @@ mod tests {
         // A working bank takes precedence over timing and schedule information.
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(Arc::new(Bank::default_for_tests())),
-            0,
-            None,
             None,
         )));
         assert_matches!(

@@ -633,15 +633,14 @@ pub mod test {
             num_expected_entries = (max_tick_height - start_tick_height) as usize;
             slot = bank.slot();
             let ticks = create_ticks(max_tick_height - start_tick_height, 0, Hash::default());
+            let num_ticks = ticks.len();
             for (i, tick) in ticks.into_iter().enumerate() {
                 entry_sender
-                    .send((
-                        bank.clone(),
-                        (
-                            RecorderMessage::Entry(tick),
-                            start_tick_height + i as u64 + 1,
-                        ),
-                    ))
+                    .send(WorkingBankMessage {
+                        bank: bank.clone(),
+                        message: RecorderMessage::Entry(tick),
+                        is_last_in_slot: i + 1 == num_ticks,
+                    })
                     .expect("Expect successful send to broadcast service");
             }
         }

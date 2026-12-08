@@ -674,7 +674,6 @@ pub mod tests {
         let exit = Arc::new(AtomicBool::default());
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
         let (poh_recorder, _entry_receiver) = PohRecorder::new(
-            poh_bank.tick_height(),
             poh_bank.last_blockhash(),
             poh_bank.clone(),
             Some((4, 4)),

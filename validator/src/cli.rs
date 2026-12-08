@@ -200,6 +200,14 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         replaced_by: "limit-blockstore-size",
     );
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("no_delay_leader_block_for_pending_fork")
+            .long("no-delay-leader-block-for-pending-fork")
+            .takes_value(false)
+            .help("Disable the former pending-fork delay for leader block creation."),
+        usage_warning: "Leader block creation no longer uses the pending-fork delay.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("tpu_max_connections_per_peer")
             .long("tpu-max-connections-per-peer")
