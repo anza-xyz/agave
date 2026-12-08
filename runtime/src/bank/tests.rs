@@ -5993,7 +5993,11 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
+<<<<<<< HEAD
         "9SUJkRfnpArjH12UabHAxvnuG7Em1KmTppfVrKYUuZYe",
+=======
+        "hRhbGzDSRaRNdHD2r9mpJb9Uo2ysbSkwQWnRLygtYV8",
+>>>>>>> a949e79 (feature-set: Update to multisig keys (#17332))
     );
 }
 

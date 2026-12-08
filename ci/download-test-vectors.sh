@@ -7,8 +7,13 @@
 
 set -euo pipefail
 
+<<<<<<< HEAD
 TEST_VECTORS_COMMIT=5370d41630e06ca8d7c3ae0f9bf7ee33e4379b9d
 TEST_VECTORS_SHA256SUMS=e4cafcfcd02f8f8d1167377340621c82604e922cd61d69c0315f4fbf6300fdb4
+=======
+TEST_VECTORS_COMMIT=7ba7dd3d283bc3852718f5b6ef475e746d57da43
+TEST_VECTORS_SHA256SUMS=29adaf3892c26c6d7bd8a360e99793fcd2fdb55802c34f7daa0ddbe1089bf5ff
+>>>>>>> a949e79 (feature-set: Update to multisig keys (#17332))
 
 usage() {
   echo "usage: $0 [--commit <sha>] [<set>...]" >&2
