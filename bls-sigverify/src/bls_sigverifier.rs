@@ -39,6 +39,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyToRankMap},
     solana_streamer::evicting_sender::EvictingSender,
+    solana_vote_keys::NodePubkey,
     std::{
         cmp,
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -210,8 +211,9 @@ impl SigVerifier {
                 continue;
             }
 
+            let my_pubkey = NodePubkey(self.cluster_info.id());
             let (verify_res, verify_time_us) = measure_us!(self.verify_and_send_inputs(
-                &self.cluster_info.id(),
+                &my_pubkey,
                 &datagrams_buffer,
                 &mut votes_buffer,
                 certificates
@@ -230,7 +232,7 @@ impl SigVerifier {
 
     fn verify_and_send_inputs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -321,7 +323,7 @@ impl SigVerifier {
 
     fn extract_and_filter_msgs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -406,7 +408,7 @@ impl SigVerifier {
 
     fn extract_and_filter_vote(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         sender_identity_pubkey: Pubkey,
         max_vote_slot: Slot,
         root_bank: &Bank,
@@ -417,7 +419,7 @@ impl SigVerifier {
             return;
         }
         // votes from self take a different pathway.
-        if &sender_identity_pubkey == my_pubkey {
+        if sender_identity_pubkey == my_pubkey.0 {
             self.stats.num_keep_vote_failed += 1;
             return;
         }
@@ -433,7 +435,7 @@ impl SigVerifier {
             // Votes are allowed at or below the root if they are useful for rewards
             cmp::Ordering::Less | cmp::Ordering::Equal => {
                 if !rewards_wants_vote(
-                    my_pubkey,
+                    &my_pubkey.0,
                     &self.leader_schedule,
                     root_slot,
                     &unverified_vote.vote,

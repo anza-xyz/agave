@@ -50,6 +50,7 @@ solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
 solana-signer-store = { workspace = true }
 solana-streamer = { workspace = true }
+solana-vote-keys = { workspace = true, features = ["decode"] }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 

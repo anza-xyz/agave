@@ -104,6 +104,7 @@ dependencies = [
  "solana-runtime",
  "solana-signer-store",
  "solana-streamer",
+ "solana-vote-keys",
  "thiserror 2.0.21",
  "wincode",
 ]
@@ -8957,6 +8958,15 @@ dependencies = [
  "solana-serialize-utils 4.0.0",
  "solana-system-interface",
  "wincode",
+]
+
+[[package]]
+name = "solana-vote-keys"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "065767486ad35b79a7a3b22ad38aa0fd9417527de66f203f3d0ed3c51fe0ddc0"
+dependencies = [
+ "solana-address 2.9.1",
 ]
 
 [[package]]
