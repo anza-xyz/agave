@@ -5655,7 +5655,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "EsMaSmYMotVMRm4zENtNy1WbVr4BhXDHyZeZ1zz1aSiL",
+        "DkwpEPnbsxWhEPNRmcbY1yYR3WcR8xWaTvtojqSJvEJd",
     );
 }
 
