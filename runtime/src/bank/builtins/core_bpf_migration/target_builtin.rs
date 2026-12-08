@@ -126,10 +126,6 @@ mod tests {
             (solana_system_interface::program::id(), None),
             (solana_vote_interface::program::id(), None),
             (
-                solana_sdk_ids::zk_token_proof_program::id(),
-                Some(feature_set::zk_token_sdk_enabled::id())
-            ),
-            (
                 solana_sdk_ids::zk_elgamal_proof_program::id(),
                 Some(feature_set::zk_elgamal_proof_program_enabled::id())
             ),

@@ -90,16 +90,6 @@ pub static BUILTINS: &[BuiltinPrototype] = &[
         #[cfg(not(feature = "dev-context-only-utils"))]
         core_bpf_migration_config: None,
         #[cfg(feature = "dev-context-only-utils")]
-        core_bpf_migration_config: Some(test_only::zk_token_proof_program::CONFIG),
-        name: "zk_token_proof_program",
-        enable_feature_id: Some(feature_set::zk_token_sdk_enabled::id()),
-        program_id: solana_sdk_ids::zk_token_proof_program::id(),
-        register_fn: solana_zk_token_proof_program::Entrypoint::register,
-    },
-    BuiltinPrototype {
-        #[cfg(not(feature = "dev-context-only-utils"))]
-        core_bpf_migration_config: None,
-        #[cfg(feature = "dev-context-only-utils")]
         core_bpf_migration_config: Some(test_only::zk_elgamal_proof_program::CONFIG),
         name: "zk_elgamal_proof_program",
         enable_feature_id: Some(feature_set::zk_elgamal_proof_program_enabled::id()),
@@ -250,26 +240,6 @@ pub mod test_only {
         };
     }
 
-    pub mod zk_token_proof_program {
-        pub mod feature {
-            solana_pubkey::declare_id!("GfeFwUzKP9NmaP5u4VfnFgEvQoeQc2wPgnBFrUZhpib5");
-        }
-        pub mod source_buffer {
-            solana_pubkey::declare_id!("Ffe9gL8vXraBkiv3HqbLvBqY7i9V4qtZxjH83jYYDe1V");
-        }
-        pub mod upgrade_authority {
-            solana_pubkey::declare_id!("6zkXWHR8YeCvfMqHwyiz2n7g6hMUKCFhrVccZZTDk4ei");
-        }
-        pub const CONFIG: super::CoreBpfMigrationConfig = super::CoreBpfMigrationConfig {
-            source_buffer_address: source_buffer::id(),
-            upgrade_authority_address: Some(upgrade_authority::id()),
-            feature_id: feature::id(),
-            migration_target: super::CoreBpfMigrationTargetType::Builtin,
-            verified_build_hash: super::TEST_ELF_HASH,
-            datapoint_name: "migrate_builtin_to_core_bpf_zk_token_proof_program",
-        };
-    }
-
     pub mod zk_elgamal_proof_program {
         pub mod feature {
             solana_pubkey::declare_id!("EYtuxScWqGWmcPEDmeUsEt3iPkvWE26EWLfSxUvWP2WN");
@@ -324,10 +294,6 @@ mod tests {
         );
         assert_eq!(
             &super::BUILTINS[6].core_bpf_migration_config,
-            &Some(super::test_only::zk_token_proof_program::CONFIG)
-        );
-        assert_eq!(
-            &super::BUILTINS[7].core_bpf_migration_config,
             &Some(super::test_only::zk_elgamal_proof_program::CONFIG)
         );
     }
