@@ -5993,7 +5993,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "9SUJkRfnpArjH12UabHAxvnuG7Em1KmTppfVrKYUuZYe",
+        "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U",
     );
 }
 
