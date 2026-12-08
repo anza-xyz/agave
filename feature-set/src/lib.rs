@@ -1601,13 +1601,8 @@ pub mod replace_ata_with_p_ata {
     ]);
 }
 
-<<<<<<< HEAD
 pub mod increase_tx_v1_account_lock_limit {
-    solana_pubkey::declare_id!("8ZVMrzG6pPBREHMbHNyrErKJsXA7b1vg9e1iycSooCeY");
-=======
-pub mod increase_tx_v1_account_lock_limit_96 {
     solana_pubkey::declare_id!("28mfE1G1NQXsPZCEFSUe2YdX35v3ZVSKvqZBKQfq7HFp");
->>>>>>> a949e79 (feature-set: Update to multisig keys (#17332))
 }
 
 pub mod invoke_signed_v2 {
