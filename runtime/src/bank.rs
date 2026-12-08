@@ -2450,7 +2450,7 @@ impl Bank {
     /// Permanently rejects subsequent transaction execution, without waiting for admitted
     /// execution to finish.
     ///
-    /// Used by replay when finality proves this slot was skipped. A rejected batch returns
+    /// Used by replay when finality excludes this bank. A rejected batch returns
     /// `CommitCancelled`, aborting the scheduler. Already admitted execution finishes normally.
     ///
     /// Must only be called by replay, on a bank it replays from blockstore and has not started

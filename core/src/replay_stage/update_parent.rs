@@ -120,9 +120,7 @@ fn try_restart_slot_from_update_parent(
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
 ) -> Result<bool, ReplayStageError> {
-    // Finality proved the slot was skipped, so it is never replayed again. Its bank must also not
-    // be cleared: that would wait for its in-flight execution.
-    if progress.is_replay_cancelled(slot) || blockstore.is_dead(slot) {
+    if blockstore.is_dead(slot) {
         return Ok(false);
     }
     let Some(slot_meta) = blockstore.meta(slot).expect("Blockstore should not fail") else {
@@ -141,6 +139,9 @@ fn try_restart_slot_from_update_parent(
     if bank.is_none() && !progress.contains_key(&slot) {
         return Ok(false);
     }
+    // A bank whose replay was cancelled is cleared too: its cancellation was decided from its
+    // parent before the UpdateParent, so the bank recreated on the new parent is decided again.
+    // Clearing waits for its in-flight execution, which is rare enough to accept.
     if bank.as_ref().is_some_and(|bank| {
         !bank.should_replay_from_blockstore()
             || !bank.feature_set.snapshot().alpenglow_fast_leader_handover

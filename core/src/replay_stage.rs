@@ -51,7 +51,7 @@ use {
         bank::{Bank, MAX_ALPENGLOW_VOTE_ACCOUNTS},
         bank_forks::BankForks,
         bank_forks_controller::{
-            BankForksCommand, BankForksCommandReceiver, PendingReplayCancels, SetRootCommand,
+            BankForksCommand, BankForksCommandReceiver, PendingFinalizedBlocks, SetRootCommand,
         },
         block_component_processor::BlockComponentProcessorError,
         installed_scheduler_pool::BankWithScheduler,
@@ -78,12 +78,14 @@ use {
 };
 
 mod dead_slots;
+mod finalized_chain;
 #[cfg(test)]
 pub(crate) mod tests;
 mod update_parent;
 
 use {
     dead_slots::{DeadSlotContext, DeadSlotNotifications, mark_replay_dead_slot},
+    finalized_chain::FinalizedChain,
     update_parent::{
         ChildBankReplayStart, child_bank_replay_start, handle_abandoned_bank,
         handle_update_parent_interrupts, process_soft_dead_slots,
@@ -93,6 +95,10 @@ use {
 const ASYNC_VERIFICATION_FREELIST_CAPACITY: usize = 5;
 
 const VAT_STATUS_CHECK_INTERVAL_SECS: u64 = 30;
+
+/// How often replay retries discovering finalized chain links that blockstore didn't have yet,
+/// when no block is finalized in the meantime.
+const FINALIZED_CHAIN_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
 enum ForkReplayMode {
     Serial,
@@ -263,6 +269,8 @@ struct NewBankForksContext<'a> {
     transaction_status_sender: Option<&'a TransactionStatusSender>,
     /// This validator's identity, used to leave live own-leader banks to BCL.
     my_pubkey: &'a Pubkey,
+    /// Finalized chain, used to skip children that finality excludes.
+    finalized_chain: &'a FinalizedChain,
 }
 
 pub struct ReplayStageConfig {
@@ -487,6 +495,8 @@ impl ReplayStage {
             let _exit = Finalizer::new(exit.clone());
 
             let mut progress = Self::initialize_progress(&bank_forks);
+            let mut finalized_chain = FinalizedChain::default();
+            let mut last_finalized_chain_update = Instant::now();
             let mut replay_timing = ReplayLoopTiming::default();
             let mut last_vat_status_check = Instant::now();
             // AsyncVerificationProgress does a large allocation for its internal channel, so we
@@ -547,6 +557,8 @@ impl ReplayStage {
                         &process_bank_forks_context,
                         &my_pubkey,
                         &mut progress,
+                        &mut finalized_chain,
+                        &mut last_finalized_chain_update,
                         &mut async_verification_freelist,
                     ),
                     Err(TryRecvError::Disconnected)
@@ -579,6 +591,7 @@ impl ReplayStage {
                         slot_status_notifier: &slot_status_notifier,
                         transaction_status_sender: transaction_status_sender.as_ref(),
                         my_pubkey: &my_pubkey,
+                        finalized_chain: &finalized_chain,
                     },
                     &mut progress,
                     &mut replay_timing,
@@ -1196,8 +1209,8 @@ impl ReplayStage {
             return None;
         };
 
-        // Finality proved this slot was skipped. The bank is kept until root pruning: removing it
-        // now would wait for its in-flight execution.
+        // Finality excludes this bank. The bank is kept until root pruning or an
+        // UpdateParent restart: removing it now would wait for its in-flight execution.
         if bank.is_replay_cancel_requested() {
             return None;
         }
@@ -1425,42 +1438,61 @@ impl ReplayStage {
         verify_result
     }
 
-    /// Cancels replay of the slots that finality proved were skipped, as requested by votor.
+    /// Cancels replay of the banks that finality excludes.
+    ///
+    /// Only the latest finalized block matters: its chain down to the root is cached, and
+    /// extended as blockstore supplies ancestry whenever a block is finalized, or every
+    /// `FINALIZED_CHAIN_UPDATE_INTERVAL` otherwise. Existing banks are checked whenever the chain
+    /// changes. Banks that don't exist yet are checked by `generate_new_bank_forks`.
     ///
     /// Runs between replay iterations, on the thread that replays and freezes banks, so a bank is
     /// either frozen or will never be frozen. A cancelled bank stays in bank forks until root
-    /// pruning, so that cancelling never waits for its in-flight execution.
-    fn process_replay_cancels(
-        replay_cancels: PendingReplayCancels,
+    /// pruning, so that cancelling never waits for its in-flight execution. The exception is an
+    /// UpdateParent restart, which clears it so that it is recreated on its new parent.
+    fn process_finalized_blocks(
+        finalized_blocks: PendingFinalizedBlocks,
+        finalized_chain: &mut FinalizedChain,
+        last_finalized_chain_update: &mut Instant,
+        blockstore: &Blockstore,
         bank_forks: &RwLock<BankForks>,
-        progress: &mut ProgressMap,
+        progress: &ProgressMap,
     ) {
-        if replay_cancels.is_empty() {
+        // Discovering links reads blockstore for every link that is still missing, so it only
+        // runs when a block is finalized, or periodically to pick up ancestry that turbine or
+        // repair supplied since, rather than on every replay iteration.
+        if finalized_blocks.is_empty()
+            && last_finalized_chain_update.elapsed() < FINALIZED_CHAIN_UPDATE_INTERVAL
+        {
             return;
         }
-        let bank_forks = bank_forks.read().unwrap();
-        let root = bank_forks.root();
-        for (slot, requested_at) in replay_cancels.range(root + 1..) {
-            let slot = *slot;
-            let bank = bank_forks.get(slot);
+        *last_finalized_chain_update = Instant::now();
+        let root = bank_forks.read().unwrap().root();
+        let latest = finalized_blocks
+            .into_iter()
+            .max_by_key(|(block, _)| block.slot);
+        if !finalized_chain.update(latest, blockstore, bank_forks, root) {
+            return;
+        }
+        let Some(finalized_at) = finalized_chain.finalized_at() else {
+            return;
+        };
+        for bank in bank_forks.read().unwrap().banks().values() {
             // Our own leader banks are never replayed, so there is nothing to cancel.
-            if bank
-                .as_ref()
-                .is_some_and(|bank| !bank.should_replay_from_blockstore())
+            if bank.is_frozen()
+                || !bank.should_replay_from_blockstore()
+                || bank.is_replay_cancel_requested()
             {
                 continue;
             }
-            // Even if the slot has no bank, or its bank is frozen or cleared later, replay must
-            // not create a bank for the slot again.
-            if !progress.cancel_replay(slot) {
-                continue;
-            }
-            let Some(bank) = bank.filter(|bank| !bank.is_frozen()) else {
+            let Some(parent) = bank.parent() else {
                 continue;
             };
-            info!("Cancelling replay of finalized skipped slot {slot}");
-            bank.request_replay_cancel();
-            Self::report_cancelled_bank(slot, *requested_at, progress);
+            let slot = bank.slot();
+            if finalized_chain.excludes(slot, &parent) {
+                info!("Cancelling replay of slot {slot}, which finality excludes");
+                bank.request_replay_cancel();
+                Self::report_cancelled_bank(slot, finalized_at, progress);
+            }
         }
     }
 
@@ -1469,7 +1501,7 @@ impl ReplayStage {
     ///
     /// A bank whose replay hadn't started (no `ForkProgress`) or had already stopped (dead) cost
     /// nothing, so there is nothing to report.
-    fn report_cancelled_bank(slot: Slot, requested_at: Instant, progress: &ProgressMap) {
+    fn report_cancelled_bank(slot: Slot, finalized_at: Instant, progress: &ProgressMap) {
         let Some(fork_progress) = progress
             .get(&slot)
             .filter(|fork_progress| fork_progress.dead_reason.is_none())
@@ -1497,7 +1529,7 @@ impl ReplayStage {
             ("replay_total_elapsed", replay_total_elapsed_us, i64),
             (
                 "cancel_latency_us",
-                requested_at.elapsed().as_micros() as i64,
+                finalized_at.elapsed().as_micros() as i64,
                 i64
             ),
             ("total_transactions", num_txs, i64),
@@ -1990,13 +2022,18 @@ impl ReplayStage {
         context: &ProcessBankForksContext,
         my_pubkey: &Pubkey,
         progress: &mut ProgressMap,
+        finalized_chain: &mut FinalizedChain,
+        last_finalized_chain_update: &mut Instant,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     ) -> Result<(), TryRecvError> {
         if let Some(command) = bank_forks_controller_receiver.take_set_root_command() {
             Self::process_set_root_command(command, context, my_pubkey, progress);
         }
-        Self::process_replay_cancels(
-            bank_forks_controller_receiver.take_replay_cancels(),
+        Self::process_finalized_blocks(
+            bank_forks_controller_receiver.take_finalized_blocks(),
+            finalized_chain,
+            last_finalized_chain_update,
+            &context.blockstore,
             &context.bank_forks,
             progress,
         );
@@ -2139,6 +2176,7 @@ impl ReplayStage {
             slot_status_notifier,
             transaction_status_sender,
             my_pubkey,
+            finalized_chain,
         } = ctx;
         let migration_status = bank_forks.read().unwrap().migration_status();
 
@@ -2191,8 +2229,8 @@ impl ReplayStage {
                     trace!("child already active or frozen {child_slot}");
                     continue;
                 }
-                if progress.is_replay_cancelled(child_slot) {
-                    trace!("replay of child {child_slot} was cancelled");
+                if finalized_chain.excludes(child_slot, parent_bank) {
+                    trace!("finality excludes child {child_slot} of {parent_slot}");
                     continue;
                 }
 

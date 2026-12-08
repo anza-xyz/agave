@@ -191,14 +191,7 @@ impl EventHandler {
                     recv(event_receiver) -> msg => {
                         msg
                     },
-                    default(Duration::from_secs(1)) => {
-                        Self::cancel_finalized_skipped_replay(
-                            &ctx,
-                            &rctx,
-                            &local_context.finalized_blocks,
-                        );
-                        continue;
-                    }
+                    default(Duration::from_secs(1)) => continue
                 };
                 let event = event
                     .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver"))?;
@@ -518,6 +511,9 @@ impl EventHandler {
                     local_context.my_pubkey
                 );
                 local_context.finalized_blocks.insert(block);
+                // Replay stops replaying the banks off the block's chain, and the banks above the
+                // block that don't descend from it.
+                rctx.bank_forks_controller.notify_finalized(block);
                 request_repair(&ctx.repair_event_sender, &local_context.my_pubkey, block)?;
 
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
@@ -593,7 +589,6 @@ impl EventHandler {
                         );
                     }
                 }
-                Self::cancel_finalized_skipped_replay(ctx, rctx, &local_context.finalized_blocks);
                 // certs refresh happens in ConsensusPoolService
                 Self::refresh_votes(
                     &local_context.my_pubkey,
@@ -998,7 +993,6 @@ impl EventHandler {
         received_shred: &mut BTreeSet<Slot>,
         stats: &mut EventHandlerStats,
     ) {
-        Self::cancel_finalized_skipped_replay(ctx, rctx, finalized_blocks);
         let bank_forks_r = ctx.bank_forks.read().unwrap();
         let old_root = bank_forks_r.root().max(vctx.vote_history.root());
         let Some((new_root, bank_hash)) = finalized_blocks
@@ -1052,70 +1046,6 @@ impl EventHandler {
             received_shred,
         );
         stats.set_root(new_root.slot);
-    }
-
-    /// Asks replay to stop replaying slots strictly between a finalized block and its parent (or
-    /// between two of its ancestors). These slots cannot occur on the finalized chain.
-    /// Missing ancestry is left alone and retried as repair supplies it.
-    ///
-    /// Replay applies the requests between its iterations; until then, the slots are requested
-    /// again on every call, which replay deduplicates.
-    fn cancel_finalized_skipped_replay(
-        ctx: &SharedContext,
-        rctx: &RootContext,
-        finalized_blocks: &BTreeSet<Block>,
-    ) {
-        let slots: Vec<_> = ctx
-            .bank_forks
-            .read()
-            .unwrap()
-            .banks()
-            .values()
-            .filter(|bank| {
-                !bank.is_frozen()
-                    && bank.should_replay_from_blockstore()
-                    && !bank.is_replay_cancel_requested()
-            })
-            .map(|bank| bank.slot())
-            .collect();
-        for slot in slots {
-            if finalized_blocks
-                .iter()
-                .rev()
-                .any(|&block| Self::finalized_block_skips_slot(ctx, block, slot))
-            {
-                rctx.bank_forks_controller.request_replay_cancel(slot);
-            }
-        }
-    }
-
-    /// A parent link crossing `slot` proves exclusion. Missing ancestry proves nothing;
-    /// the caller retries after repair. Follow block IDs so alternate blocks cannot supply proof.
-    fn finalized_block_skips_slot(ctx: &SharedContext, mut block: Block, slot: Slot) -> bool {
-        while block.slot > slot {
-            let meta = match ctx
-                .blockstore
-                .get_slot_meta_for_block_id(block.slot, block.block_id.to_hash())
-            {
-                Ok(Some((meta, _))) => meta,
-                Ok(None) => return false,
-                Err(err) => {
-                    warn!("Unable to read ancestry of finalized {block:?}: {err}");
-                    return false;
-                }
-            };
-            let Some(parent_slot) = meta.parent_slot.filter(|&parent| parent < block.slot) else {
-                return false;
-            };
-            if parent_slot < slot {
-                return true;
-            }
-            block = Block {
-                slot: parent_slot,
-                block_id: BlockId::from(meta.parent_block_id),
-            };
-        }
-        false
     }
 
     pub(crate) fn join(self) -> thread::Result<()> {
@@ -1184,7 +1114,7 @@ mod tests {
             collections::HashMap,
             fs::remove_file,
             path::PathBuf,
-            sync::{Arc, RwLock},
+            sync::{Arc, Mutex, RwLock},
             time::Instant,
         },
         tempfile::TempDir,
@@ -1212,6 +1142,7 @@ mod tests {
         local_context: LocalContext,
         bls_ops: Vec<BLSOp>,
         vote_history_storage: Arc<FileVoteHistoryStorage>,
+        notified_finalized: Arc<Mutex<Vec<Block>>>,
         // Keep the temp directory alive for vote history and bank hash details.
         _test_dir: TempDir,
     }
@@ -1222,6 +1153,7 @@ mod tests {
         blockstore: Arc<Blockstore>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         drop_bank_sender: Sender<Vec<BankWithScheduler>>,
+        notified_finalized: Arc<Mutex<Vec<Block>>>,
     }
 
     impl BankForksController for DirectBankForksController {
@@ -1258,14 +1190,8 @@ mod tests {
             Ok(())
         }
 
-        /// Applies the request right away, like replay does between its iterations.
-        fn request_replay_cancel(&self, slot: Slot) {
-            if let Some(bank) = self.bank_forks.read().unwrap().get(slot)
-                && bank.should_replay_from_blockstore()
-                && !bank.is_frozen()
-            {
-                bank.request_replay_cancel();
-            }
+        fn notify_finalized(&self, block: Block) {
+            self.notified_finalized.lock().unwrap().push(block);
         }
     }
 
@@ -1330,12 +1256,14 @@ mod tests {
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(
             &bank_forks.read().unwrap().root_bank(),
         ));
+        let notified_finalized = Arc::new(Mutex::new(Vec::new()));
         let bank_forks_controller = Arc::new(DirectBankForksController {
             my_pubkey: my_node_keypair.pubkey(),
             bank_forks: bank_forks.clone(),
             blockstore: blockstore.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             drop_bank_sender: drop_bank_sender.clone(),
+            notified_finalized: notified_finalized.clone(),
         });
         let highest_parent_ready = Arc::new(RwLock::default());
         let alpenglow_slot_clock = SharedAlpenglowSlotClock::default();
@@ -1409,6 +1337,7 @@ mod tests {
             local_context,
             bls_ops: vec![],
             vote_history_storage,
+            notified_finalized,
             _test_dir: test_dir,
         }
     }
@@ -2009,6 +1938,7 @@ mod tests {
             local_context: _local_context,
             bls_ops: _bls_ops,
             vote_history_storage: _vote_history_storage,
+            notified_finalized: _notified_finalized,
             _test_dir,
         } = setup();
         let exit = Arc::new(AtomicBool::new(false));
@@ -2205,121 +2135,6 @@ mod tests {
         test_context.check_no_vote_or_commitment();
     }
 
-    fn store_finalized_parent(ctx: &SharedContext, block: Block, parent: Block) {
-        use solana_ledger::{blockstore::SlotMeta, blockstore_meta::BlockLocation};
-
-        ctx.blockstore
-            .put_meta(
-                block.slot,
-                &SlotMeta {
-                    slot: block.slot,
-                    parent_slot: Some(parent.slot),
-                    parent_block_id: parent.block_id.to_hash(),
-                    ..SlotMeta::default()
-                },
-            )
-            .unwrap();
-        ctx.blockstore
-            .set_double_merkle_root(
-                block.slot,
-                BlockLocation::Original,
-                block.block_id.to_hash(),
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn test_finalized_skipped_replay_only_cancels_proven_gaps() {
-        let mut ctx = setup();
-        let root = ctx.bank_forks.read().unwrap().root_bank();
-        let banks = (1..=7)
-            .map(|slot| {
-                let bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), slot);
-                let bank = if slot == 3 {
-                    bank.mark_leader_bank()
-                } else {
-                    bank
-                };
-                if slot == 4 {
-                    bank.freeze();
-                }
-                ctx.bank_forks
-                    .write()
-                    .unwrap()
-                    .insert(bank)
-                    .clone_without_scheduler()
-            })
-            .collect::<Vec<_>>();
-        let block0 = Block {
-            slot: 0,
-            block_id: BlockId::default(),
-        };
-        let block2 = Block::new_unique(2);
-        let block6 = Block::new_unique(6);
-        store_finalized_parent(&ctx.shared_context, block6, block2);
-        store_finalized_parent(&ctx.shared_context, block2, block0);
-
-        // A local skip vote does not cancel execution, even with the block's ancestry available.
-        ctx.send_timeout_event(1);
-        assert!(banks.iter().all(|bank| !bank.is_replay_cancel_requested()));
-
-        // Finality of 6 proves gaps (0, 2) and (2, 6). Keep chain members, leader banks,
-        // frozen banks, and banks above the finalization untouched.
-        ctx.send_finalized_event(block6, FinalizationType::Slow);
-        for bank in &banks {
-            let cancelled = matches!(bank.slot(), 1 | 5);
-            assert_eq!(
-                bank.is_replay_cancel_requested(),
-                cancelled,
-                "slot {}",
-                bank.slot()
-            );
-            assert_eq!(bank.try_enter_transaction_execution().is_none(), cancelled);
-            assert!(!ctx.shared_context.blockstore.is_dead(bank.slot()));
-        }
-    }
-
-    #[test]
-    fn test_finalized_skipped_replay_retries_missing_ancestry_and_new_banks() {
-        let mut ctx = setup();
-        let root = ctx.bank_forks.read().unwrap().root_bank();
-        let bank = ctx
-            .bank_forks
-            .write()
-            .unwrap()
-            .insert(Bank::new_from_parent(
-                root.clone(),
-                SlotLeader::new_unique(),
-                1,
-            ))
-            .clone_without_scheduler();
-        let block0 = Block {
-            slot: 0,
-            block_id: BlockId::default(),
-        };
-        let block2 = Block::new_unique(2);
-        let block4 = Block::new_unique(4);
-        store_finalized_parent(&ctx.shared_context, block4, block2);
-        // Slot metadata for another block in slot 2 must not be used as ancestry proof.
-        store_finalized_parent(&ctx.shared_context, Block::new_unique(2), block0);
-        ctx.send_finalized_event(block4, FinalizationType::Slow);
-        assert!(!bank.is_replay_cancel_requested());
-
-        store_finalized_parent(&ctx.shared_context, block2, block0);
-        ctx.send_standstill_event(4);
-        assert!(bank.is_replay_cancel_requested());
-
-        // Replay may have inserted a bank after the finalization event's bank lookup.
-        let late_bank = ctx
-            .bank_forks
-            .write()
-            .unwrap()
-            .insert(Bank::new_from_parent(root, SlotLeader::new_unique(), 3))
-            .clone_without_scheduler();
-        ctx.send_standstill_event(4);
-        assert!(late_bank.is_replay_cancel_requested());
-    }
-
     #[test]
     fn test_received_produce_window() {
         let mut test_context = setup();
@@ -2390,6 +2205,14 @@ mod tests {
             },
             FinalizationType::Fast,
         );
+        // Replay is told about the finalized block.
+        assert_eq!(
+            *test_context.notified_finalized.lock().unwrap(),
+            vec![Block {
+                slot: 1,
+                block_id: block_id_1,
+            }]
+        );
         // Listen on drop bank receiver, it should get bank 0
         let dropped_banks = test_context.drop_bank_receiver.try_recv().unwrap();
         assert_eq!(dropped_banks.len(), 1);
@@ -2419,8 +2242,8 @@ mod tests {
                 self.inner.clear_bank(slot)
             }
 
-            fn request_replay_cancel(&self, slot: Slot) {
-                self.inner.request_replay_cancel(slot)
+            fn notify_finalized(&self, block: Block) {
+                self.inner.notify_finalized(block)
             }
         }
 

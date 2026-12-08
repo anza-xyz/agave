@@ -75,21 +75,23 @@ pub trait BankForksController: Send + Sync {
 
     fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError>;
 
-    /// Requests that replay stops replaying `slot`, because finality proved that no block in
-    /// `slot` can be on the finalized chain. Does not wait for replay to apply the request.
-    fn request_replay_cancel(&self, slot: Slot);
+    /// Tells replay that `block` is finalized, so that replay stops replaying the banks that
+    /// finality excludes: banks off its chain, i.e. in slots that its ancestry proves were
+    /// skipped or with a different parent than the chain's block in their slot, and banks above
+    /// it that don't descend from it. Does not wait for replay to process it.
+    fn notify_finalized(&self, block: Block);
 }
 
-/// Replay cancellations requested by votor, but not yet applied by replay, with the time each
-/// slot was first requested.
-pub type PendingReplayCancels = BTreeMap<Slot, Instant>;
+/// Finalized blocks that votor notified, but that replay hasn't taken yet, with the time each
+/// block was first notified.
+pub type PendingFinalizedBlocks = BTreeMap<Block, Instant>;
 
 /// Handle used by non-replay threads to serialize BankForks writes onto ReplayStage.
 #[derive(Clone)]
 pub struct BankForksControllerHandle {
     sender: Sender<BankForksCommand>,
     pending_set_root: Arc<Mutex<Option<SetRootCommand>>>,
-    pending_replay_cancels: Arc<Mutex<PendingReplayCancels>>,
+    pending_finalized_blocks: Arc<Mutex<PendingFinalizedBlocks>>,
     /// Wakes replay up when a pending request is updated.
     pending_signal_sender: Sender<()>,
 }
@@ -99,18 +101,18 @@ impl BankForksControllerHandle {
         let (sender, receiver) = bounded(CHANNEL_SIZE);
         let (pending_signal_sender, pending_signal_receiver) = bounded(1);
         let pending_set_root = Arc::new(Mutex::new(None));
-        let pending_replay_cancels = Arc::new(Mutex::new(PendingReplayCancels::new()));
+        let pending_finalized_blocks = Arc::new(Mutex::new(PendingFinalizedBlocks::new()));
         (
             Self {
                 sender,
                 pending_set_root: pending_set_root.clone(),
-                pending_replay_cancels: pending_replay_cancels.clone(),
+                pending_finalized_blocks: pending_finalized_blocks.clone(),
                 pending_signal_sender,
             },
             BankForksCommandReceiver {
                 receiver,
                 pending_set_root,
-                pending_replay_cancels,
+                pending_finalized_blocks,
                 pending_signal_receiver,
             },
         )
@@ -213,12 +215,12 @@ impl BankForksController for BankForksControllerHandle {
         )
     }
 
-    fn request_replay_cancel(&self, slot: Slot) {
-        // Votor repeats its request until replay applies it. Keep the time of the first request.
-        self.pending_replay_cancels
+    fn notify_finalized(&self, block: Block) {
+        // Keep the time of the first notification.
+        self.pending_finalized_blocks
             .lock()
             .unwrap()
-            .entry(slot)
+            .entry(block)
             .or_insert_with(Instant::now);
         let _ = self.pending_signal_sender.try_send(());
     }
@@ -227,7 +229,7 @@ impl BankForksController for BankForksControllerHandle {
 pub struct BankForksCommandReceiver {
     receiver: Receiver<BankForksCommand>,
     pending_set_root: Arc<Mutex<Option<SetRootCommand>>>,
-    pending_replay_cancels: Arc<Mutex<PendingReplayCancels>>,
+    pending_finalized_blocks: Arc<Mutex<PendingFinalizedBlocks>>,
     pending_signal_receiver: Receiver<()>,
 }
 
@@ -244,8 +246,8 @@ impl BankForksCommandReceiver {
         self.pending_set_root.lock().unwrap().take()
     }
 
-    pub fn take_replay_cancels(&self) -> PendingReplayCancels {
-        std::mem::take(&mut self.pending_replay_cancels.lock().unwrap())
+    pub fn take_finalized_blocks(&self) -> PendingFinalizedBlocks {
+        std::mem::take(&mut self.pending_finalized_blocks.lock().unwrap())
     }
 }
 
@@ -303,24 +305,29 @@ mod tests {
     }
 
     #[test]
-    fn test_bank_forks_controller_signals_pending_replay_cancels() {
+    fn test_bank_forks_controller_signals_pending_finalized_blocks() {
         let (controller, receiver) = BankForksControllerHandle::new();
+        let block1 = Block::new_unique(1);
+        let block3 = Block::new_unique(3);
 
-        controller.request_replay_cancel(3);
-        let first_requested_at = receiver.pending_replay_cancels.lock().unwrap()[&3];
-        controller.request_replay_cancel(1);
-        controller.request_replay_cancel(3);
+        controller.notify_finalized(block3);
+        let first_notified_at = receiver.pending_finalized_blocks.lock().unwrap()[&block3];
+        controller.notify_finalized(block1);
+        controller.notify_finalized(block3);
         receiver
             .pending_signal_receiver()
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         assert!(receiver.pending_signal_receiver().try_recv().is_err());
 
-        // Repeated requests keep the time of the first one.
-        let cancels = receiver.take_replay_cancels();
-        assert_eq!(cancels.keys().copied().collect::<Vec<_>>(), vec![1, 3]);
-        assert_eq!(cancels[&3], first_requested_at);
-        assert!(receiver.take_replay_cancels().is_empty());
+        // Repeated notifications keep the time of the first one.
+        let finalized = receiver.take_finalized_blocks();
+        assert_eq!(
+            finalized.keys().copied().collect::<Vec<_>>(),
+            vec![block1, block3]
+        );
+        assert_eq!(finalized[&block3], first_notified_at);
+        assert!(receiver.take_finalized_blocks().is_empty());
     }
 
     #[test]

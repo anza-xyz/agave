@@ -1556,7 +1556,7 @@ mod tests {
             Ok(())
         }
 
-        fn request_replay_cancel(&self, _slot: Slot) {}
+        fn notify_finalized(&self, _block: Block) {}
     }
 
     fn test_bank_forks_controller(
