@@ -46,6 +46,7 @@ use {
         rpc_subscriptions::RpcSubscriptions,
         slot_status_notifier::SlotStatusNotifier,
     },
+    solana_rpc_client_api::response::SlotUpdate,
     solana_runtime::{
         bank::{Bank, MAX_ALPENGLOW_VOTE_ACCOUNTS},
         bank_forks::BankForks,
@@ -268,7 +269,7 @@ struct NewBankForksContext<'a> {
     highest_parent_ready: &'a RwLock<(Slot, Block)>,
     /// Leader schedule used to construct child banks.
     leader_schedule_cache: &'a LeaderScheduleCache,
-    /// Optional RPC fanout for bank-created notifications.
+    /// Optional RPC fanout for bank creation and dead slots.
     rpc_subscriptions: Option<&'a RpcSubscriptions>,
     /// Optional slot-status fanout for bank-created notifications.
     slot_status_notifier: &'a Option<SlotStatusNotifier>,
@@ -2163,6 +2164,70 @@ impl ReplayStage {
         }
     }
 
+    /// Returns the scheduled leader if replay should create this child bank.
+    fn should_create_child_bank(
+        ctx: &NewBankForksContext<'_>,
+        parent_bank: &Bank,
+        child_slot: Slot,
+        max_child_slot: Slot,
+        known_bank_slots: &HashSet<Slot>,
+        new_banks: &HashMap<Slot, (Bank, Option<u64>)>,
+        progress: &ProgressMap,
+    ) -> Result<Option<SlotLeader>, ReplayStageError> {
+        let parent_slot = parent_bank.slot();
+        let blockstore = ctx.blockstore;
+        if child_slot > max_child_slot {
+            // To avoid overwhelming replay, defer the creation of this bank
+            return Ok(None);
+        }
+
+        if known_bank_slots.contains(&child_slot) || new_banks.contains_key(&child_slot) {
+            trace!("child already active or frozen {child_slot}");
+            return Ok(None);
+        }
+        if ctx.finalized_chain.excludes(child_slot, parent_bank) {
+            trace!("finality excludes child {child_slot} of {parent_slot}");
+            return Ok(None);
+        }
+
+        // Votor requires a consecutive parent for slots after the window opener.
+        if parent_slot.saturating_add(1) != child_slot
+            && first_of_consecutive_leader_slots(child_slot) != child_slot
+        {
+            if !blockstore.is_dead(child_slot) {
+                blockstore.set_dead_slot(child_slot)?;
+                blockstore.slots_stats.mark_dead(child_slot);
+                let err = format!("nonconsecutive parent {parent_slot}");
+                warn!("slot {child_slot} marked dead: {err}");
+                if let Some(rpc_subscriptions) = ctx.rpc_subscriptions {
+                    rpc_subscriptions.notify_slot_update(SlotUpdate::Dead {
+                        slot: child_slot,
+                        err,
+                        timestamp: timestamp(),
+                    });
+                }
+            }
+            return Ok(None);
+        }
+
+        debug_assert!(!progress.contains_key(&child_slot));
+
+        let leader = ctx
+            .leader_schedule_cache
+            .slot_leader_at(child_slot, Some(parent_bank))
+            .unwrap();
+
+        // We don't create the bank here for live leader banks, as that is handled by BCL
+        // and BankingStage. However, a full block may need to be replayed after a
+        // SwitchBank event or after repairing a block following an improper set-identity command.
+        if Self::leader_is_me(&leader.id, ctx.my_pubkey) && !blockstore.is_full(child_slot) {
+            trace!("skipping replay bank creation for own leader slot {child_slot}");
+            return Ok(None);
+        }
+
+        Ok(Some(leader))
+    }
+
     fn generate_new_bank_forks(
         ctx: NewBankForksContext<'_>,
         progress: &mut ProgressMap,
@@ -2172,12 +2237,11 @@ impl ReplayStage {
             blockstore,
             bank_forks,
             highest_parent_ready,
-            leader_schedule_cache,
             rpc_subscriptions,
             slot_status_notifier,
             transaction_status_sender,
-            my_pubkey,
             finalized_chain,
+            ..
         } = ctx;
 
         // Find the next slot that chains to the old slot
@@ -2233,32 +2297,18 @@ impl ReplayStage {
                 .get(&parent_slot)
                 .expect("missing parent in bank forks");
             for child_slot in children {
-                if child_slot > max_child_slot {
+                let Some(leader) = Self::should_create_child_bank(
+                    &ctx,
+                    parent_bank,
+                    child_slot,
+                    max_child_slot,
+                    &known_bank_slots,
+                    &new_banks,
+                    progress,
+                )?
+                else {
                     continue;
-                }
-
-                if known_bank_slots.contains(&child_slot) || new_banks.contains_key(&child_slot) {
-                    trace!("child already active or frozen {child_slot}");
-                    continue;
-                }
-                if finalized_chain.excludes(child_slot, parent_bank) {
-                    trace!("finality excludes child {child_slot} of {parent_slot}");
-                    continue;
-                }
-
-                debug_assert!(!progress.contains_key(&child_slot));
-
-                let leader = leader_schedule_cache
-                    .slot_leader_at(child_slot, Some(parent_bank))
-                    .unwrap();
-
-                // We don't create the bank here for live leader banks, as that is handled by BCL
-                // and BankingStage. However, a full block may need to be replayed after a
-                // SwitchBank event or after repairing a block following a improper set-identity command.
-                if Self::leader_is_me(&leader.id, my_pubkey) && !blockstore.is_full(child_slot) {
-                    trace!("skipping replay bank creation for own leader slot {child_slot}");
-                    continue;
-                }
+                };
 
                 let replay_offset =
                     match child_bank_replay_start(blockstore, parent_bank, parent_slot, child_slot)

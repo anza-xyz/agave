@@ -1791,6 +1791,11 @@ fn process_next_slots(
         // Only process full slots in blockstore_processor, replay_stage
         // handles any partials
         if next_meta.is_full() {
+            if bank.slot().saturating_add(1) != *next_slot && leader_slot_index(*next_slot) != 0 {
+                // Intrawindow slots must be descendants, skip replay of violators
+                continue;
+            }
+
             if !opts.skip_inter_slot_verification {
                 let parent_block_id = bank.block_id();
                 if bank.slot() != 0 && parent_block_id != Some(next_meta.parent_block_id) {
@@ -2348,7 +2353,7 @@ pub mod tests {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
-        fill_blockstore_slot_with_transactions(&blockstore, &genesis_config, 3, 0, hash0, vec![]);
+        fill_blockstore_slot_with_transactions(&blockstore, &genesis_config, 4, 0, hash0, vec![]);
         let id0 = blockstore.get_block_id(0).unwrap().unwrap().into();
         write_slot_components(
             &blockstore,
@@ -2367,7 +2372,7 @@ pub mod tests {
 
         let (forks, _) =
             test_process_blockstore(&genesis_config, &blockstore, &ProcessOptions::default());
-        assert_eq!(frozen_bank_slots(&forks.read().unwrap()), &[0, 3]);
+        assert_eq!(frozen_bank_slots(&forks.read().unwrap()), &[0, 4]);
         assert!(!blockstore.is_dead(1));
         assert!(!blockstore.is_dead(2));
     }
@@ -2433,7 +2438,9 @@ pub mod tests {
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
         let last = genesis_config.epoch_schedule.get_last_slot_in_epoch(0);
         let mut hash = hash0;
-        for (slot, parent) in [(last, 0), (last + 1, last), (last + 2, last + 1)] {
+        let first = last - leader_slot_index(last) as u64;
+        let mut parent = 0;
+        for slot in first..=last + 2 {
             hash = fill_blockstore_slot_with_transactions(
                 &blockstore,
                 &genesis_config,
@@ -2442,6 +2449,7 @@ pub mod tests {
                 hash,
                 vec![],
             );
+            parent = slot;
         }
         blockstore.set_roots([last, last + 1].iter()).unwrap();
         let mut opts = ProcessOptions {
@@ -4460,7 +4468,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_startup_parent_id_check() {
+    fn test_startup_parent_slot_and_block_id_checks() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
 
@@ -4473,9 +4481,13 @@ pub mod tests {
 
         let leader_schedule_cache = LeaderScheduleCache::new_from_bank(&parent_bank);
         let mut parent_meta = SlotMeta::new(1, Some(0));
-        parent_meta.next_slots = smallvec::smallvec![2, 3];
+        parent_meta.next_slots = smallvec::smallvec![2, 3, 4];
 
-        for (slot, block_id) in [(2, BlockId::new_unique()), (3, parent_block_id)] {
+        for (slot, block_id) in [
+            (2, BlockId::new_unique()),
+            (3, parent_block_id),
+            (4, parent_block_id),
+        ] {
             let mut meta = SlotMeta::new(slot, Some(1));
             meta.consumed = 1;
             meta.received = 1;
@@ -4498,7 +4510,8 @@ pub mod tests {
         .unwrap();
 
         assert_eq!(pending_slots.len(), 1);
-        assert_eq!(pending_slots[0].1.slot(), 3);
+        assert_eq!(pending_slots[0].1.slot(), 4);
+        assert!(!blockstore.is_dead(3));
 
         pending_slots.clear();
         process_next_slots(
@@ -4520,7 +4533,7 @@ pub mod tests {
                 .iter()
                 .map(|(_, bank, _)| bank.slot())
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from([2, 3])
+            BTreeSet::from([2, 4])
         );
     }
 
