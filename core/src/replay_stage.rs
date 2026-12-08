@@ -2092,6 +2092,22 @@ impl ReplayStage {
                     continue;
                 }
 
+                // Votor requires a consecutive parent for slots after the window opener.
+                if parent_slot.saturating_add(1) != child_slot
+                    && first_of_consecutive_leader_slots(child_slot) != child_slot
+                {
+                    if !blockstore.is_dead(child_slot)
+                        && blockstore
+                            .meta(child_slot)?
+                            .is_some_and(|meta| meta.parent_slot == Some(parent_slot))
+                    {
+                        blockstore.set_dead_slot(child_slot)?;
+                        blockstore.slots_stats.mark_dead(child_slot);
+                        warn!("slot {child_slot} marked dead: nonconsecutive parent {parent_slot}");
+                    }
+                    continue;
+                }
+
                 debug_assert!(!progress.contains_key(&child_slot));
 
                 let leader = leader_schedule_cache
