@@ -124,6 +124,16 @@ default_cargo_audit_extra_args=(
   # Solution:  Upgrade to >=1.0.157
   # Agave Ok:  the depth-limit bypass needs serde_json's raw_value feature, which nothing enables.
   --ignore RUSTSEC-2026-0650
+
+  # Crate:     serde_json
+  # Version:   1.0.154
+  # Title:     Deserialization of `bool` in a map key can produce non-UTF-8 error message
+  # Date:      2026-12-06
+  # ID:        RUSTSEC-2026-0659
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0659
+  # Solution:  Upgrade to >=1.0.156
+  # Agave Ok:  nothing deserializes JSON into a map with a bool key type.
+  --ignore RUSTSEC-2026-0659
 )
 
 xtask_cargo_audit_extra_args=(
@@ -161,6 +171,7 @@ xtask_cargo_audit_extra_args=(
   # The serde_json advisories documented above also affect xtask.
   --ignore RUSTSEC-2026-0649
   --ignore RUSTSEC-2026-0650
+  --ignore RUSTSEC-2026-0659
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
