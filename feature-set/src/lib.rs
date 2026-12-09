@@ -19,7 +19,6 @@ use {
 pub struct FeatureSnapshot {
     pub blake3_syscall_enabled: bool,
     pub disable_fees_sysvar: bool,
-    pub stake_raise_minimum_delegation_to_1_sol: bool,
     pub disable_deploy_of_alloc_free_syscall: bool,
     pub enable_bpf_loader_set_authority_checked_ix: bool,
     pub enable_alt_bn128_syscall: bool,
@@ -94,9 +93,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
         Self {
             blake3_syscall_enabled: is_active(&blake3_syscall_enabled::ID),
             disable_fees_sysvar: is_active(&disable_fees_sysvar::ID),
-            stake_raise_minimum_delegation_to_1_sol: is_active(
-                &stake_raise_minimum_delegation_to_1_sol::ID,
-            ),
             disable_deploy_of_alloc_free_syscall: is_active(
                 &disable_deploy_of_alloc_free_syscall::ID,
             ),
@@ -793,11 +789,6 @@ pub mod require_static_program_ids_in_transaction {
     solana_pubkey::declare_id!("8FdwgyHFEjhAdjWfV2vfqk7wA1g9X3fQpKH7SBpEv3kC");
 }
 
-pub mod stake_raise_minimum_delegation_to_1_sol {
-    // This is a feature-proposal *feature id*.  The feature keypair address is `GQXzC7YiSNkje6FFUk6sc2p53XRvKoaZ9VMktYzUMnpL`.
-    solana_pubkey::declare_id!("9onWzzvCzNC2jfhxxeqRgs5q7nFAAKpCUvkj6T6GJK9i");
-}
-
 pub mod add_set_compute_unit_price_ix {
     solana_pubkey::declare_id!("98std1NSHqXi9WYvFShfVepRdCoq1qvsp8fsR2XZtG8g");
 }
@@ -1040,10 +1031,6 @@ pub mod round_up_heap_size {
 
 pub mod remove_bpf_loader_incorrect_program_id {
     solana_pubkey::declare_id!("2HmTkCj9tXuPE4ueHzdD7jPeMf9JGCoZh5AsyoATiWEe");
-}
-
-pub mod include_loaded_accounts_data_size_in_fee_calculation {
-    solana_pubkey::declare_id!("EaQpmC6GtRssaZ3PCUM5YksGqUdMLeZ46BQXYtHYakDS");
 }
 
 pub mod native_programs_consume_cu {
@@ -2023,10 +2010,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "require static program ids in versioned transactions",
         ),
         (
-            stake_raise_minimum_delegation_to_1_sol::id(),
-            "Raise minimum stake delegation to 1.0 SOL #24357",
-        ),
-        (
             add_set_compute_unit_price_ix::id(),
             "add compute budget ix for setting a compute unit price",
         ),
@@ -2241,10 +2224,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             remove_bpf_loader_incorrect_program_id::id(),
             "stop incorrectly throwing IncorrectProgramId in bpf_loader #30747",
-        ),
-        (
-            include_loaded_accounts_data_size_in_fee_calculation::id(),
-            "include transaction loaded accounts data size in base fee calculation #30657",
         ),
         (
             native_programs_consume_cu::id(),
