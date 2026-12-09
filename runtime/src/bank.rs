@@ -5244,7 +5244,7 @@ impl Bank {
         self.rc.accounts.load(ancestors, pubkey)
     }
 
-    /// Loads accounts into the read cache in the background unless a cache already holds them
+    /// Prefetches `pubkeys` into accounts-db
     pub fn prefetch_accounts(&self, pubkeys: &[Pubkey]) {
         self.rc.accounts.prefetch_accounts(pubkeys)
     }

@@ -24,7 +24,6 @@ use {
     solana_pubkey::Pubkey,
     stats::{PrefetchAccountsStats, PrefetchAccountsStatsSub},
     std::{
-        collections::HashSet,
         fmt,
         sync::{
             Arc,
@@ -187,7 +186,7 @@ pub struct PrefetchDb {
 
 /// Pubkeys being prefetched, from `start` until `finish`
 #[derive(Default)]
-struct PrefetchesInFlight(HashSet<Pubkey, ahash::RandomState>);
+struct PrefetchesInFlight(ahash::HashSet<Pubkey>);
 
 impl PrefetchesInFlight {
     /// Marks `pubkey` in flight and returns the read of its newest version. `None` if it is
