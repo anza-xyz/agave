@@ -41,6 +41,7 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_measure::measure::Measure,
+    solana_program_runtime::execution_budget::get_max_instruction_stack_depth,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, BankId},
@@ -1751,6 +1752,7 @@ fn confirm_slot_entries(
             return Err(err.into());
         }
     };
+
     let mut replay_timer = Measure::start("replay_elapsed");
     let SpeculativeJitCandidates {
         top_level_programs,
@@ -1855,9 +1857,14 @@ struct SpeculativeJitCandidates {
 }
 
 fn speculative_jit_candidates(
-    bank: &BankWithScheduler,
+    bank: &Bank,
     entries: &[EntryType<ReplayTransaction>],
 ) -> SpeculativeJitCandidates {
+    /// Limit of top-level programs for speculative JIT. It prevents
+    /// transactions with too many mini-programs to trigger too many evictions
+    /// from the program cache.
+    const MAX_TOP_LEVEL_PROGRAMS_PER_TX: usize = 8;
+    let max_guess_candidates_per_tx = max_guess_candidates_per_tx(bank);
     let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
     let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
     {
@@ -1868,6 +1875,7 @@ fn speculative_jit_candidates(
                     top_level_programs.extend(
                         tx.program_instructions_iter()
                             .filter(|(program_id, _)| !builtins.contains(program_id))
+                            .take(MAX_TOP_LEVEL_PROGRAMS_PER_TX)
                             .map(|(program_id, _)| *program_id),
                     );
                     // `tx.program_instructions_iter()` only gives top-level instruction
@@ -1883,6 +1891,7 @@ fn speculative_jit_candidates(
                                     && !tx.is_writable(*index)
                                     && !builtins.contains(key)
                             })
+                            .take(max_guess_candidates_per_tx.get())
                             .map(|(_, key)| *key),
                     );
                 }
@@ -1896,6 +1905,21 @@ fn speculative_jit_candidates(
         top_level_programs,
         guess_program_candidates,
     }
+}
+
+/// Limit of CPI program guesses for speculative JIT. It prevents transactions
+/// with too many read-only, non-signer accounts to trigger too many evictions
+/// from the program cache.
+///
+/// Same as the limit of CPI calls during program execution (stack depth - 1).
+fn max_guess_candidates_per_tx(bank: &Bank) -> NonZeroUsize {
+    // Cap the number of guesses per transaction to the CPI limit (stack depth
+    // - 1).
+    NonZeroUsize::new(
+        get_max_instruction_stack_depth(bank.feature_set.snapshot().raise_cpi_nesting_limit_to_8)
+            .saturating_sub(1),
+    )
+    .unwrap()
 }
 
 // Special handling required for processing the entries in slot 0
@@ -2398,7 +2422,7 @@ pub mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_loader_v3_interface::state::UpgradeableLoaderState,
-        solana_message::Message,
+        solana_message::{AccountMeta, Message},
         solana_native_token::LAMPORTS_PER_SOL,
         solana_program_runtime::{
             declare_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
@@ -5063,5 +5087,61 @@ pub mod tests {
 
         // The deployment on the abandoned fork is gone.
         assert_cache_contents(&root_bank, &abandoned.pubkey(), &[]);
+    }
+
+    #[test]
+    fn test_speculative_jit_guess_candidates_capped_per_transaction() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+        let max_guesses = max_guess_candidates_per_tx(&bank).get();
+        let num_stuffed = max_guesses + 1;
+        let mut stuffed_program_ids: Vec<Pubkey> = (0..num_stuffed + 10)
+            .map(|_| Pubkey::new_unique())
+            .collect();
+        // Keep guessed keys before top-level programs in message account order
+        // so removing top-level programs does not reduce the capped guess set.
+        stuffed_program_ids.sort_unstable();
+        let top_level_program_ids = stuffed_program_ids.split_off(num_stuffed);
+        let instructions: Vec<_> = top_level_program_ids
+            .iter()
+            .map(|program_id| {
+                Instruction::new_with_bytes(
+                    *program_id,
+                    &[],
+                    stuffed_program_ids
+                        .iter()
+                        .map(|pubkey| AccountMeta::new_readonly(*pubkey, false))
+                        .collect(),
+                )
+            })
+            .collect();
+        let tx = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&mint_keypair.pubkey()),
+            &[&mint_keypair],
+            bank.last_blockhash(),
+        );
+        let entries = vec![EntryType::Transactions(vec![ReplayTransaction::from(tx)])];
+
+        let SpeculativeJitCandidates {
+            top_level_programs,
+            guess_program_candidates,
+        } = speculative_jit_candidates(&bank, &entries);
+
+        assert_eq!(
+            top_level_programs.iter().copied().collect::<Vec<_>>(),
+            top_level_program_ids[..8],
+            "top-level programs must be capped at the first eight per transaction",
+        );
+        assert_eq!(
+            guess_program_candidates.iter().copied().collect::<Vec<_>>(),
+            stuffed_program_ids[..max_guesses],
+            "guess candidates must be capped at the per-transaction limit",
+        );
     }
 }

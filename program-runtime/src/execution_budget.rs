@@ -9,7 +9,7 @@ pub const MAX_INSTRUCTION_STACK_DEPTH: usize = 5;
 /// Max instruction stack depth with SIMD-0268 enabled. Allows 8 nested CPIs.
 pub const MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268: usize = 9;
 
-fn get_max_instruction_stack_depth(simd_0268_active: bool) -> usize {
+pub fn get_max_instruction_stack_depth(simd_0268_active: bool) -> usize {
     if simd_0268_active {
         MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268
     } else {
