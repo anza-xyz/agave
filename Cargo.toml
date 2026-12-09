@@ -531,7 +531,7 @@ solana-unified-scheduler-pool = { path = "unified-scheduler-pool", version = "=5
 solana-validator-exit = "3.0.0"
 solana-version = { path = "version", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-vote = { path = "vote", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-vote-interface = "8.0.0"
+solana-vote-interface = "9.0.0"
 solana-vote-keys = "1.0.2"
 solana-vote-program = { path = "programs/vote", version = "=5.0.0-alpha.2", default-features = false, features = ["agave-unstable-api"] }
 solana-wincode-varint = "1.1.0"
