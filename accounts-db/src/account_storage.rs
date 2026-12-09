@@ -560,7 +560,7 @@ pub struct LoadedAccountAccessor {
 /// What reading the account on a ring needs
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl LoadedAccountAccessor {
-    /// The offset of the account's meta entry in `meta_entry_file()`
+    /// The file offset of the account's meta entry in `meta_entry_file()`
     pub(crate) fn meta_entry_file_offset(&self) -> FileSize {
         self.storage_entry
             .accounts

@@ -641,7 +641,7 @@ impl AppendVec {
             assert!(data_len <= MAX_PERMITTED_DATA_LENGTH, "{data_len}");
             // Note here `next` is a 0-based offset from the beginning of this account.
             let data_offset = offset + next as FileOffset;
-            if data_offset.saturating_add(data_len) > self.len() as FileOffset {
+            if data_offset.checked_add(data_len)? > self.len() as FileOffset {
                 return None;
             }
             AccountFromMetaEntry::Partial {

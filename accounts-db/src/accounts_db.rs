@@ -846,8 +846,8 @@ impl AccountsDb {
             .build()
             .expect("new rayon threadpool");
 
-        let storage = Arc::default();
-        let accounts_cache = Arc::default();
+        let storage = Arc::new(AccountStorage::default());
+        let accounts_cache = Arc::new(AccountsCache::default());
         let read_only_accounts_cache = Arc::new(ReadOnlyAccountsCache::new(
             read_cache_size.0,
             read_cache_size.1,

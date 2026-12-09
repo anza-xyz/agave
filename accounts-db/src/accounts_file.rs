@@ -268,7 +268,7 @@ impl AccountsFile {
         }
     }
 
-    /// The offset in `meta_entry_file()` of the account at `offset`
+    /// The file offset in `meta_entry_file()` of the account at `offset`
     pub(crate) fn meta_entry_file_offset(&self, offset: Offset) -> FileSize {
         match self {
             Self::AppendVec(_) => append_vec::file_offset_from_logical(offset),
@@ -295,8 +295,7 @@ impl AccountsFile {
         }
     }
 
-    /// Size of the fixed portion that follows an account's data in `account_data_file()`. Zero for
-    /// an append vec.
+    /// Size of the fixed portion that follows an account's data in `account_data_file()`
     pub(crate) fn data_entry_fixed_size(&self) -> usize {
         match self {
             Self::AppendVec(_) => 0,
