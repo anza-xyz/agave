@@ -8917,7 +8917,6 @@ dependencies = [
  "agave-votor-messages",
  "agave-worker-pool",
  "ahash 0.8.12",
- "anyhow",
  "bitflags 2.13.2",
  "bs58",
  "bytes",
