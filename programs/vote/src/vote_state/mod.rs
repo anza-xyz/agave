@@ -361,33 +361,6 @@ fn verify_authorized_signer<S: std::hash::BuildHasher>(
     }
 }
 
-// The message size is fixed:
-// "ALPENGLOW" (9) + Vote Pubkey (32) = 41 bytes
-// Note: The BLS Pubkey (48 bytes) is appended dynamically by the
-// solana-bls-signatures crate.
-const POP_MESSAGE_SIZE: usize = 9 + size_of::<Pubkey>();
-
-pub(crate) fn generate_pop_message(vote_account_pubkey: &Pubkey) -> [u8; POP_MESSAGE_SIZE] {
-    const LABEL_LEN: usize = 9;
-    const PUBKEY_LEN: usize = size_of::<Pubkey>();
-
-    const LABEL_START: usize = 0;
-    const LABEL_END: usize = LABEL_START + LABEL_LEN;
-
-    const PUBKEY_START: usize = LABEL_END;
-    const PUBKEY_END: usize = PUBKEY_START + PUBKEY_LEN;
-
-    // Make sure POP_MESSAGE_SIZE matches the layout at compile time
-    const _: () = assert!(PUBKEY_END == POP_MESSAGE_SIZE);
-
-    let mut message = [0u8; POP_MESSAGE_SIZE];
-
-    message[LABEL_START..LABEL_END].copy_from_slice(b"ALPENGLOW");
-    message[PUBKEY_START..PUBKEY_END].copy_from_slice(vote_account_pubkey.as_ref());
-
-    message
-}
-
 pub fn verify_bls_proof_of_possession<F>(
     vote_account_pubkey: &Pubkey,
     bls_pubkey_compressed_bytes: &[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
@@ -643,7 +616,7 @@ mod tests {
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
-        std::{assert_matches, collections::VecDeque},
+        std::{assert_matches, collections::VecDeque, num::NonZero},
         test_case::test_case,
     };
 
@@ -752,7 +725,7 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey, target_version);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, 100);
+        vote_state.increment_credits(0, NonZero::new(100).unwrap());
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -763,7 +736,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(1, 200);
+        vote_state.increment_credits(1, NonZero::new(200).unwrap());
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -774,7 +747,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(2, 300);
+        vote_state.increment_credits(2, NonZero::new(300).unwrap());
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),

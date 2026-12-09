@@ -48,19 +48,14 @@ use {
     },
     solana_account_info::MAX_PERMITTED_DATA_INCREASE,
     solana_accounts_db::{
-        accounts::{AccountAddressFilter, Accounts},
-        accounts_db::AccountsDb,
-        accounts_hash::AccountsLtHash,
-        accounts_index::{AccountIndex, AccountSecondaryIndexes, IndexKey},
-        accounts_scan::ScanError,
-        ancestors::Ancestors,
-        blockhash_queue::BlockhashQueue,
+        accounts::Accounts, accounts_db::AccountsDb, accounts_hash::AccountsLtHash,
+        accounts_scan::ScanError, ancestors::Ancestors, blockhash_queue::BlockhashQueue,
         partitioned_rewards::PartitionedEpochRewardsConfig,
     },
     solana_client_traits::SyncClient,
     solana_clock::{
-        DEFAULT_NS_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Epoch, INITIAL_RENT_EPOCH,
-        MAX_RECENT_BLOCKHASHES, Slot, UnixTimestamp,
+        DEFAULT_NS_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Epoch, MAX_RECENT_BLOCKHASHES, Slot,
+        UnixTimestamp,
     },
     solana_cluster_type::ClusterType,
     solana_compute_budget::{
@@ -69,9 +64,7 @@ use {
     solana_compute_budget_instruction::instructions_processor::process_compute_budget_instructions,
     solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_cost_model::{
-        block_cost_limits::{
-            MAX_BLOCK_UNITS, MAX_BLOCK_UNITS_SIMD_0286, MAX_WRITABLE_ACCOUNT_UNITS,
-        },
+        cost_tracker::CostTrackerLimits,
         shred_limit::{DEFAULT_MAX_CODE_SHREDS_PER_SLOT, DEFAULT_MAX_DATA_SHREDS_PER_SLOT},
     },
     solana_cpi::MAX_RETURN_DATA,
@@ -152,6 +145,7 @@ use {
         collections::{BTreeMap, HashMap, HashSet},
         convert::TryInto,
         io::Cursor,
+        num::NonZero,
         str::FromStr,
         sync::{
             Arc,
@@ -802,7 +796,7 @@ where
     // generate some rewards
     let mut vote_state =
         VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    vote_state.increment_credits(bank0.epoch(), 42);
+    vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
     let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
     vote_account.set_state(&versioned).unwrap();
     bank0.store_account_and_update_capitalization(&vote_id, &vote_account);
@@ -963,7 +957,7 @@ fn do_test_bank_update_rewards_determinism() -> u64 {
     // generate some rewards
     let mut vote_state =
         VoteStateHandler::new_v4(VoteStateV4::deserialize(vote_account.data(), &vote_id).unwrap());
-    vote_state.increment_credits(bank.epoch(), 42);
+    vote_state.increment_credits(bank.epoch(), NonZero::new(42).unwrap());
     let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
     vote_account.set_state(&versioned).unwrap();
     bank.store_account_and_update_capitalization(&vote_id, &vote_account);
@@ -3547,109 +3541,6 @@ fn test_bank_get_program_accounts() {
 }
 
 #[test]
-fn test_get_filtered_indexed_accounts_limit_exceeded() {
-    let (genesis_config, _mint_keypair) = create_genesis_config(500);
-    let mut account_indexes = AccountSecondaryIndexes::default();
-    account_indexes.indexes.insert(AccountIndex::ProgramId);
-    let bank_config = BankTestConfig {
-        accounts_db_config: AccountsDbConfig {
-            account_indexes: Some(account_indexes),
-            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-        },
-    };
-    let bank = Arc::new(Bank::new_with_paths_for_tests(
-        &genesis_config,
-        Some(bank_config),
-        vec![],
-        None,
-    ));
-
-    let address = Pubkey::new_unique();
-    let program_id = Pubkey::new_unique();
-    let limit = 100;
-    let account = AccountSharedData::new_with_data(1, vec![0; limit], &program_id);
-    bank.store_account(&address, &account);
-
-    assert!(
-        bank.get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(program_id),
-            |_| true,
-            Some(limit), // limit here will be exceeded, resulting in aborted scan
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn test_get_filtered_indexed_accounts() {
-    let (genesis_config, _mint_keypair) = create_genesis_config(500);
-    let mut account_indexes = AccountSecondaryIndexes::default();
-    account_indexes.indexes.insert(AccountIndex::ProgramId);
-    let bank_config = BankTestConfig {
-        accounts_db_config: AccountsDbConfig {
-            account_indexes: Some(account_indexes),
-            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-        },
-    };
-    let (bank, bank_forks) =
-        Bank::new_with_paths_for_tests(&genesis_config, Some(bank_config), vec![], None)
-            .wrap_with_bank_forks_for_tests();
-
-    let address = Pubkey::new_unique();
-    let program_id = Pubkey::new_unique();
-    let account = AccountSharedData::empty(1, &program_id);
-    bank.store_account(&address, &account);
-
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, account));
-
-    // Even though the account is re-stored in the bank (and the index) under a new program id,
-    // it is still present in the index under the original program id as well. This
-    // demonstrates the need for a redundant post-processing filter.
-    let another_program_id = Pubkey::new_unique();
-    let new_account = AccountSharedData::empty(1, &another_program_id);
-    let bank = Bank::new_from_parent_with_bank_forks(
-        bank_forks.as_ref(),
-        bank.clone(),
-        SlotLeader::default(),
-        bank.slot() + 1,
-    );
-    bank.store_account(&address, &new_account);
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account.clone()));
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(&IndexKey::ProgramId(another_program_id), |_| true, None)
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account.clone()));
-
-    // Post-processing filter
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(program_id),
-            |account| account.owner() == &program_id,
-            None,
-        )
-        .unwrap();
-    assert!(indexed_accounts.is_empty());
-    let indexed_accounts = bank
-        .get_filtered_indexed_accounts(
-            &IndexKey::ProgramId(another_program_id),
-            |account| account.owner() == &another_program_id,
-            None,
-        )
-        .unwrap();
-    assert_eq!(indexed_accounts.len(), 1);
-    assert_eq!(indexed_accounts[0], (address, new_account));
-}
-
-#[test]
 fn test_status_cache_ancestors() {
     agave_logger::setup();
     let (parent, _bank_forks) = create_simple_test_arc_bank(500);
@@ -5120,10 +5011,19 @@ fn test_duplicate_account_key() {
     assert_eq!(result, Err(TransactionError::AccountLoadedTwice));
 }
 
-#[test_matrix([false, true], [None, Some(32), Some(128)])]
-fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: Option<usize>) {
+#[test_matrix([false, true], [false, true], [None, Some(32), Some(128)])]
+fn test_transaction_account_lock_limit(
+    feature_96_active: bool,
+    feature_128_active: bool,
+    configured_limit: Option<usize>,
+) {
     let expected_limit = configured_limit.unwrap_or(64);
-    let expected_v1_limit = configured_limit.unwrap_or(if feature_active { 96 } else { 64 });
+    let expected_v1_limit =
+        configured_limit.unwrap_or(match (feature_96_active, feature_128_active) {
+            (true, true) => 128,
+            (true, false) => 96,
+            (false, _) => 64,
+        });
     let (genesis_config, _) = create_genesis_config(500);
     let mut bank = Bank::new_from_genesis(
         &genesis_config,
@@ -5140,10 +5040,21 @@ fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: O
         None,
         None,
     );
-    if feature_active {
-        bank.activate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
-    } else {
-        bank.deactivate_feature(&feature_set::increase_tx_v1_account_lock_limit::id());
+    for (feature_id, active) in [
+        (
+            feature_set::increase_tx_v1_account_lock_limit_96::id(),
+            feature_96_active,
+        ),
+        (
+            feature_set::increase_tx_v1_account_lock_limit_128::id(),
+            feature_128_active,
+        ),
+    ] {
+        if active {
+            bank.activate_feature(&feature_id);
+        } else {
+            bank.deactivate_feature(&feature_id);
+        }
     }
     let limits = bank.get_transaction_account_lock_limits();
     assert_eq!(limits.legacy, expected_limit);
@@ -5173,8 +5084,8 @@ fn test_transaction_account_lock_limit(feature_active: bool, configured_limit: O
 )]
 #[test_case(
     97,
-    Err(TransactionError::SanitizeFailure),
-    Err(TransactionError::SanitizeFailure),
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
     0;
     "above_new_limit"
 )]
@@ -5184,9 +5095,60 @@ fn test_tx_v1_account_lock_limit_activation(
     expected_after_activation: Result<Vec<Result<()>>>,
     expected_recipient_balance: u64,
 ) {
-    let feature_id = feature_set::increase_tx_v1_account_lock_limit::id();
+    assert_tx_v1_account_lock_limit_activation(
+        feature_set::increase_tx_v1_account_lock_limit_96::id(),
+        &[feature_set::increase_tx_v1_account_lock_limit_128::id()],
+        account_locks,
+        expected_before_activation,
+        expected_after_activation,
+        expected_recipient_balance,
+    );
+}
+
+// 128+ accounts exceed the v1 size limit on their own, so the 128/129 account cap is tested
+// directly in runtime-transaction (`test_validate_transaction_count_limits`).
+#[test_case(
+    97,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "above_previous_limit"
+)]
+#[test_case(
+    100,
+    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Ok(vec![Ok(())]),
+    1_000_000;
+    "fits_size_limit"
+)]
+fn test_tx_v1_account_lock_limit_128_activation(
+    account_locks: usize,
+    expected_before_activation: Result<Vec<Result<()>>>,
+    expected_after_activation: Result<Vec<Result<()>>>,
+    expected_recipient_balance: u64,
+) {
+    assert_tx_v1_account_lock_limit_activation(
+        feature_set::increase_tx_v1_account_lock_limit_128::id(),
+        &[],
+        account_locks,
+        expected_before_activation,
+        expected_after_activation,
+        expected_recipient_balance,
+    );
+}
+
+fn assert_tx_v1_account_lock_limit_activation(
+    feature_id: Pubkey,
+    inactive_features: &[Pubkey],
+    account_locks: usize,
+    expected_before_activation: Result<Vec<Result<()>>>,
+    expected_after_activation: Result<Vec<Result<()>>>,
+    expected_recipient_balance: u64,
+) {
     let (mut genesis_config, mint_keypair) = create_genesis_config(100_000_000);
-    genesis_config.accounts.remove(&feature_id).unwrap();
+    for id in std::iter::once(&feature_id).chain(inactive_features) {
+        genesis_config.accounts.remove(id).unwrap();
+    }
     let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     assert!(!bank.feature_set.is_active(&feature_id));
 
@@ -5602,7 +5564,7 @@ fn test_bank_hash_consistency() {
     let mut vote_state = VoteStateHandler::new_v4(
         VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
     );
-    vote_state.increment_credits(bank.epoch(), 4);
+    vote_state.increment_credits(bank.epoch(), NonZero::new(4).unwrap());
     vote_account
         .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
         .unwrap();
@@ -5747,7 +5709,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         let mut vote_state = VoteStateHandler::new_v4(
             VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
         );
-        vote_state.increment_credits(bank0.epoch(), 42);
+        vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
         vote_account
             .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
             .unwrap();
@@ -5985,7 +5947,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "6YG3ttHjaxksbXMRy1qHJH7H9wnzoPzkxAyAzSNAE6AT",
+        "hRhbGzDSRaRNdHD2r9mpJb9Uo2ysbSkwQWnRLygtYV8",
     );
 }
 
@@ -6234,7 +6196,7 @@ fn test_add_builtin_account() {
 /// useful to adapt tests written prior to introduction of the write cache
 /// to use the write cache
 fn add_root_and_flush_write_cache(bank: &Bank) {
-    bank.rc.accounts.add_root(bank.bank_id());
+    bank.rc.accounts.accounts_db.add_root(bank.bank_id());
     bank.force_flush_accounts_cache();
 }
 
@@ -6589,104 +6551,99 @@ fn test_reserved_account_keys() {
 
 #[test]
 fn test_block_limits() {
-    const MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED: u64 = 40_000_000;
-    let (mut genesis_config, _mint_keypair) = create_genesis_config(100_000);
-    genesis_config
-        .accounts
-        .remove(&feature_set::raise_block_limits_to_100m::id())
-        .unwrap();
-    let (bank0, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-    let mut bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
-
-    // Ensure increased block limits features are inactive.
-    assert!(!bank.feature_set.snapshot().raise_block_limits_to_100m);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
+    let feature_gates = [
+        (feature_set::raise_block_limit_200ms_60m::id(), 60_000_000),
+        (feature_set::raise_block_limit_200ms_70m::id(), 70_000_000),
+        (feature_set::raise_block_limit_200ms_80m::id(), 80_000_000),
+        (feature_set::raise_block_limit_200ms_90m::id(), 90_000_000),
+        (feature_set::raise_block_limit_200ms_100m::id(), 100_000_000),
+    ];
+    let (mut genesis_config, _) = create_genesis_config_with_legacy_slot_params(1_000_000);
+    for (feature_id, _) in feature_gates {
+        genesis_config.accounts.remove(&feature_id).unwrap();
+    }
+    let feature_account = feature::create_account(
+        &Feature::default(),
+        genesis_config
+            .rent
+            .minimum_balance(Feature::size_of())
+            .max(1),
     );
+    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    // The slot-time features activated at genesis take effect one epoch later.
+    let effective_slot = bank.epoch_schedule().get_first_slot_in_epoch(1);
+    let baseline = Arc::new(Bank::new_from_parent(
+        bank,
+        SlotLeader::default(),
+        effective_slot,
+    ));
+    let baseline_limits = CostTrackerLimits::new(20_000_000, 50_000_000, 50_000_000);
+    assert_eq!(baseline.ns_per_slot, 200_000_000);
     assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-
-    // Activate `raise_block_limits_to_100m` feature
-    bank.store_account(
-        &feature_set::raise_block_limits_to_100m::id(),
-        &feature::create_account(&Feature::default(), 42),
-    );
-    // compute_and_apply_features_after_snapshot_restore will not cause the block limit to be updated
-    bank.compute_and_apply_features_after_snapshot_restore();
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
+        baseline.read_cost_tracker().unwrap().get_limits(),
+        baseline_limits
     );
 
-    // compute_and_apply_new_feature_activations will cause feature to be activated
-    bank.compute_and_apply_new_feature_activations();
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "after activating the feature, bank should have new limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "after activating the feature, bank should have new limit"
-    );
+    // Each gate must work independently of the earlier stages.
+    for (feature_id, block_limit) in feature_gates {
+        let bank =
+            Bank::new_from_parent(baseline.clone(), SlotLeader::default(), baseline.slot() + 1);
+        bank.store_account(&feature_id, &feature_account);
+        let activation_slot = bank
+            .epoch_schedule()
+            .get_first_slot_in_epoch(bank.epoch() + 1);
+        let before_activation = Arc::new(Bank::new_from_parent(
+            Arc::new(bank),
+            SlotLeader::default(),
+            activation_slot - 1,
+        ));
+        assert!(!before_activation.feature_set.is_active(&feature_id));
+        assert_eq!(
+            before_activation.read_cost_tracker().unwrap().get_limits(),
+            baseline_limits
+        );
 
-    // Make sure the limits propagate to the child-bank.
-    let bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), 2);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "child bank should have new limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "after activating the feature, bank should have new limit"
-    );
+        let bank = Bank::new_from_parent(before_activation, SlotLeader::default(), activation_slot);
+        let expected_limits = CostTrackerLimits {
+            block_cost: block_limit,
+            ..baseline_limits
+        };
+        // The new limit applies in the activation bank without any delay.
+        assert_eq!(
+            bank.feature_set.activated_slot(&feature_id),
+            Some(activation_slot)
+        );
+        assert_eq!(
+            bank.read_cost_tracker().unwrap().get_limits(),
+            expected_limits
+        );
+        assert_eq!(bank.current_slot_params(), baseline.current_slot_params());
+        let bank =
+            Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), activation_slot + 1);
+        assert_eq!(
+            bank.read_cost_tracker().unwrap().get_limits(),
+            expected_limits
+        );
 
-    // Test starting from a genesis config with and without feature account
-    let (mut genesis_config, _keypair) = create_genesis_config(100_000);
-    genesis_config
-        .accounts
-        .remove(&feature_set::raise_block_limits_to_100m::id())
-        .unwrap();
-    // Without feature account in genesis, old limits are used.
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS,
-        "before activating the feature, bank should have old/default limit"
-    );
-
-    activate_feature(
-        &mut genesis_config,
-        feature_set::raise_block_limits_to_100m::id(),
-    );
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert!(bank.feature_set.snapshot().raise_block_limits_to_100m);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_block_limit(),
-        MAX_BLOCK_UNITS_SIMD_0286,
-        "bank created from genesis config should have new limit"
-    );
-
-    let bank = Bank::new_for_tests(&genesis_config);
-    assert_eq!(
-        bank.read_cost_tracker().unwrap().get_account_limit(),
-        MAX_WRITABLE_ACCOUNT_UNITS_SIMD_0306_ENABLED,
-        "bank created from genesis config should have new limit"
-    );
+        if block_limit == 100_000_000 {
+            // Activating lower stages later must preserve the largest active limit.
+            for (lower_feature_id, _) in feature_gates.into_iter().take(4) {
+                bank.store_account_and_update_capitalization(&lower_feature_id, &feature_account);
+            }
+            let activation_slot = bank
+                .epoch_schedule()
+                .get_first_slot_in_epoch(bank.epoch() + 1);
+            let bank =
+                Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), activation_slot);
+            for (feature_id, _) in feature_gates {
+                assert!(bank.feature_set.is_active(&feature_id));
+            }
+            assert_eq!(
+                bank.read_cost_tracker().unwrap().get_limits(),
+                expected_limits
+            );
+        }
+    }
 }
 
 fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
@@ -6710,10 +6667,7 @@ fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
         params.max_entry_bytes_per_slot()
     );
     let cost_tracker = bank.read_cost_tracker().unwrap();
-    let cost_limits = params.cost_limits(
-        bank.feature_set
-            .is_active(&feature_set::raise_block_limits_to_100m::id()),
-    );
+    let cost_limits = params.cost_limits(&bank.feature_set);
     assert_eq!(cost_tracker.get_limits(), cost_limits);
 }
 
@@ -9122,124 +9076,6 @@ fn test_tx_return_data() {
 }
 
 #[test]
-fn test_get_largest_accounts() {
-    let GenesisConfigInfo { genesis_config, .. } =
-        create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let bank = Bank::new_for_tests(&genesis_config);
-
-    let pubkeys: Vec<_> = (0..5).map(|_| Pubkey::new_unique()).collect();
-    let pubkeys_hashset: HashSet<_> = pubkeys.iter().cloned().collect();
-    let exclude_hashset: HashSet<_> = [*bank.leader_id()].into_iter().collect(); // exclude leader account when querying
-
-    let pubkeys_balances: Vec<_> = pubkeys
-        .iter()
-        .cloned()
-        .zip(vec![
-            200 * LAMPORTS_PER_SOL,
-            300 * LAMPORTS_PER_SOL,
-            300 * LAMPORTS_PER_SOL,
-            400 * LAMPORTS_PER_SOL,
-            500 * LAMPORTS_PER_SOL,
-        ])
-        .collect();
-
-    // Initialize accounts; all have larger SOL balances than current Bank built-ins
-    let account0 = AccountSharedData::empty(pubkeys_balances[0].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[0].0, &account0);
-    let account1 = AccountSharedData::empty(pubkeys_balances[1].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[1].0, &account1);
-    let account2 = AccountSharedData::empty(pubkeys_balances[2].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[2].0, &account2);
-    let account3 = AccountSharedData::empty(pubkeys_balances[3].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[3].0, &account3);
-    let account4 = AccountSharedData::empty(pubkeys_balances[4].1, &Pubkey::default());
-    bank.store_account(&pubkeys_balances[4].0, &account4);
-
-    // Create HashSet to exclude an account
-    let exclude4 = pubkeys[4..]
-        .iter()
-        .cloned()
-        .chain(exclude_hashset.iter().cloned())
-        .collect();
-
-    let mut sorted_accounts = pubkeys_balances.clone();
-    sorted_accounts.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-
-    // Return only one largest account
-    assert_eq!(
-        bank.get_largest_accounts(1, &pubkeys_hashset, AccountAddressFilter::Include)
-            .unwrap(),
-        vec![(pubkeys[4], 500 * LAMPORTS_PER_SOL)]
-    );
-    assert_eq!(
-        bank.get_largest_accounts(1, &exclude_hashset, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![(pubkeys[4], 500 * LAMPORTS_PER_SOL)]
-    );
-    assert_eq!(
-        bank.get_largest_accounts(1, &exclude4, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![(pubkeys[3], 400 * LAMPORTS_PER_SOL)]
-    );
-
-    // Return all added accounts
-    let results = bank
-        .get_largest_accounts(10, &pubkeys_hashset, AccountAddressFilter::Include)
-        .unwrap();
-    assert_eq!(results.len(), sorted_accounts.len());
-    for pubkey_balance in sorted_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-    let mut sorted_results = results.clone();
-    sorted_results.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-    assert_eq!(sorted_results, results);
-
-    let expected_accounts = sorted_accounts[1..].to_vec();
-    let results = bank
-        .get_largest_accounts(10, &exclude4, AccountAddressFilter::Exclude)
-        .unwrap();
-    // results include 5 Bank builtins
-    assert_eq!(results.len(), 10);
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-    let mut sorted_results = results.clone();
-    sorted_results.sort_by(|a, b| a.1.cmp(&b.1).reverse());
-    assert_eq!(sorted_results, results);
-
-    // Return 3 added accounts
-    let expected_accounts = sorted_accounts[0..4].to_vec();
-    let results = bank
-        .get_largest_accounts(4, &pubkeys_hashset, AccountAddressFilter::Include)
-        .unwrap();
-    assert_eq!(results.len(), expected_accounts.len());
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-
-    let expected_accounts = expected_accounts[1..4].to_vec();
-    let results = bank
-        .get_largest_accounts(3, &exclude4, AccountAddressFilter::Exclude)
-        .unwrap();
-    assert_eq!(results.len(), expected_accounts.len());
-    for pubkey_balance in expected_accounts.iter() {
-        assert!(results.contains(pubkey_balance));
-    }
-
-    // Exclude more, and non-sequential, accounts
-    let exclude: HashSet<_> = [pubkeys[0], pubkeys[2], pubkeys[4]]
-        .iter()
-        .cloned()
-        .chain(exclude_hashset.iter().cloned())
-        .collect();
-    assert_eq!(
-        bank.get_largest_accounts(2, &exclude, AccountAddressFilter::Exclude)
-            .unwrap(),
-        vec![pubkeys_balances[3], pubkeys_balances[1]]
-    );
-}
-
-#[test]
 fn test_transfer_sysvar() {
     agave_logger::setup();
     let GenesisConfigInfo {
@@ -9938,29 +9774,16 @@ fn test_call_precomiled_program() {
     activate_all_features(&mut genesis_config);
     let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
-    // libsecp256k1
-    // Since libsecp256k1 is still using the old version of rand, this test
-    // copies the `random` implementation at:
-    // https://docs.rs/libsecp256k1/latest/src/libsecp256k1/lib.rs.html#430
-    let secp_privkey = {
-        use rand::RngCore;
-        let mut rng = rand::rng();
-        loop {
-            let mut ret = [0u8; libsecp256k1::util::SECRET_KEY_SIZE];
-            rng.fill_bytes(&mut ret);
-            if let Ok(key) = libsecp256k1::SecretKey::parse(&ret) {
-                break key;
-            }
-        }
-    };
+    // secp256k1
+    let secp_secret_bytes: [u8; 32] = rand::random();
+    let secp_privkey = k256::ecdsa::SigningKey::from_slice(&secp_secret_bytes).unwrap();
     let message_arr = b"hello";
-    let pubkey = libsecp256k1::PublicKey::from_secret_key(&secp_privkey);
+    let pubkey = secp_privkey.verifying_key().to_sec1_point(false);
     let eth_address = solana_secp256k1_program::eth_address_from_pubkey(
-        &pubkey.serialize()[1..].try_into().unwrap(),
+        &pubkey.as_bytes()[1..].try_into().unwrap(),
     );
     let (signature, recovery_id) =
-        solana_secp256k1_program::sign_message(&secp_privkey.serialize(), &message_arr[..])
-            .unwrap();
+        solana_secp256k1_program::sign_message(&secp_secret_bytes, &message_arr[..]).unwrap();
     let instruction = solana_secp256k1_program::new_secp256k1_instruction_with_signature(
         &message_arr[..],
         &signature,
@@ -9997,6 +9820,27 @@ fn test_call_precomiled_program() {
     // calling the program should be successful when called from the bank
     // even if the program itself is not called
     bank.process_transaction(&tx).unwrap();
+
+    let mut instruction = solana_ed25519_program::new_ed25519_instruction_with_signature(
+        message_arr,
+        signature.as_array(),
+        &pubkey,
+    );
+    // claim a second signature that the instruction data does not hold
+    instruction.data[0] += 1;
+    let tx = Transaction::new_signed_with_payer(
+        &[instruction],
+        Some(&mint_keypair.pubkey()),
+        &[&mint_keypair],
+        bank.last_blockhash(),
+    );
+    assert_eq!(
+        bank.process_transaction(&tx),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(PrecompileError::InvalidDataOffsets as u32)
+        ))
+    );
 }
 
 fn calculate_test_fee(message: &impl SVMMessage, fee_structure: &FeeStructure) -> u64 {
@@ -10389,13 +10233,7 @@ fn test_accounts_data_size_delta_on_chain_with_deleted_account_transaction() {
                 let balance = rent_exempt_minimum - 1;
                 genesis_config.accounts.insert(
                     deleted_account.pubkey(),
-                    Account {
-                        lamports: balance,
-                        data: vec![0; account_data_size],
-                        owner: mock_program_id,
-                        executable: false,
-                        rent_epoch: INITIAL_RENT_EPOCH + 1,
-                    },
+                    Account::new_with_data(balance, vec![0; account_data_size], &mock_program_id),
                 );
                 balance
             }
@@ -10479,13 +10317,11 @@ fn test_invalid_rent_state_changes_existing_accounts() {
     let rent_exempt_account = Keypair::new();
     genesis_config.accounts.insert(
         rent_exempt_account.pubkey(),
-        Account {
-            lamports: rent_exempt_minimum,
-            data: vec![0; account_data_size],
-            owner: mock_program_id,
-            executable: false,
-            rent_epoch: INITIAL_RENT_EPOCH + 1,
-        },
+        Account::new_with_data(
+            rent_exempt_minimum,
+            vec![0; account_data_size],
+            &mock_program_id,
+        ),
     );
 
     let (bank, _bank_forks) = Bank::new_with_mockup_builtin_for_tests(
@@ -11077,13 +10913,11 @@ fn test_resize_and_rent() {
     );
 
     let test_pubkey = solana_pubkey::new_rand();
-    let rent_paying_account = AccountSharedData::from(Account {
-        lamports: rent_exempt_minimum_small,
-        data: vec![0; account_data_size_small],
-        owner: mock_program_id,
-        executable: false,
-        rent_epoch: 1,
-    });
+    let rent_paying_account = AccountSharedData::new_with_data(
+        rent_exempt_minimum_small,
+        vec![0; account_data_size_small],
+        &mock_program_id,
+    );
 
     // restore program-owned account
     bank.store_account(&test_pubkey, &rent_paying_account);
@@ -12539,7 +12373,7 @@ fn test_new_from_snapshot_uses_rent_from_sysvar() {
 
     // Deserialize fields and corrupt the rent
     let mut reader = std::io::BufReader::new(Cursor::new(&buf));
-    let (mut fields, _accounts_db_fields) = fields_from_stream(&mut reader).unwrap();
+    let mut fields = fields_from_stream(&mut reader).unwrap();
     let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
         .into_iter()
         .map(|(epoch, stakes)| (epoch, stakes.into()))
@@ -12592,7 +12426,7 @@ fn test_new_from_snapshot_hashes_per_tick_changed() {
     .unwrap();
 
     let mut reader = std::io::BufReader::new(Cursor::new(&buf));
-    let (mut fields, _accounts_db_fields) = fields_from_stream(&mut reader).unwrap();
+    let mut fields = fields_from_stream(&mut reader).unwrap();
     let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
         .into_iter()
         .map(|(epoch, stakes)| (epoch, stakes.into()))

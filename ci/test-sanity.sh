@@ -38,7 +38,18 @@ fi
 # Also check for any trailing whitespaces!
 if [[ -n "$remote" ]]; then
   echo "Checking remote \`$remote\` for updates to target branch \`$branch\`"
-  git fetch --quiet "$remote" "$branch"
+  (
+    # Authenticate via GIT_CONFIG_* env so the token stays out of argv and
+    # on-disk git config; anonymous HTTPS fetches can be refused by GitHub.
+    token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [[ -n "$token" ]]; then
+      n="${GIT_CONFIG_COUNT:-0}"
+      export GIT_CONFIG_COUNT=$((n + 1))
+      export "GIT_CONFIG_KEY_$n=http.https://github.com/.extraheader"
+      export "GIT_CONFIG_VALUE_$n=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')"
+    fi
+    git fetch --quiet "$remote" "$branch"
+  )
   target="$remote"/"$branch"
 else
   echo "WARNING: Target branch \`$branch\` appears to be local. No remote updates will be considered."

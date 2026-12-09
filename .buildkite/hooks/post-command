@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-#shellcheck source=ci/common/shared-functions.sh
-source ci/common/shared-functions.sh
-
 if [[ -n $BUILDKITE ]]; then
-  if need_to_upload_test_result; then
+  if [[ -z $CI_PULL_REQUEST ]]; then
     if [[ -f "results.json" ]]; then
       # extract lines which start with '{'
       awk '/{.*/' results.json >sanitized-results.json

@@ -23,9 +23,9 @@ impl Default for LogCollector {
 }
 
 impl LogCollector {
-    pub fn log(&mut self, message: &str) {
+    pub fn log(&mut self, message: String) {
         let Some(limit) = self.bytes_limit else {
-            self.messages.push(message.to_string());
+            self.messages.push(message);
             return;
         };
 
@@ -37,7 +37,7 @@ impl LogCollector {
             }
         } else {
             self.bytes_written = bytes_written;
-            self.messages.push(message.to_string());
+            self.messages.push(message);
         }
     }
 
@@ -72,7 +72,7 @@ macro_rules! ic_logger_msg {
         );
         if let Some(log_collector) = $log_collector.as_ref() {
             if let Ok(mut log_collector) = log_collector.try_borrow_mut() {
-                log_collector.log($message);
+                log_collector.log($message.to_string());
             }
         }
     };
@@ -84,7 +84,7 @@ macro_rules! ic_logger_msg {
         );
         if let Some(log_collector) = $log_collector.as_ref() {
             if let Ok(mut log_collector) = log_collector.try_borrow_mut() {
-                log_collector.log(&format!($fmt, $($arg)*));
+                log_collector.log(format!($fmt, $($arg)*));
             }
         }
     };
@@ -110,7 +110,7 @@ pub(crate) mod tests {
         let mut lc = LogCollector::default();
 
         for _i in 0..LOG_MESSAGES_BYTES_LIMIT * 2 {
-            lc.log("x");
+            lc.log("x".to_string());
         }
 
         let logs: Vec<_> = lc.into_messages();
@@ -119,5 +119,18 @@ pub(crate) mod tests {
             assert_eq!(*log, "x".to_string());
         }
         assert_eq!(logs.last(), Some(&"Log truncated".to_string()));
+    }
+
+    #[test]
+    fn test_ic_logger_msg_respects_limit() {
+        // The first message is 22 bytes, so the second doesn't fit in 30.
+        let log_collector = LogCollector::new_ref_with_limit(Some(30));
+        let maybe_log_collector = Some(log_collector.clone());
+        ic_logger_msg!(&maybe_log_collector, "Program {} invoke [{}]", "abc", 1);
+        ic_logger_msg!(&maybe_log_collector, "Program abc success");
+        assert_eq!(
+            log_collector.borrow().get_recorded_content(),
+            ["Program abc invoke [1]", "Log truncated"]
+        );
     }
 }

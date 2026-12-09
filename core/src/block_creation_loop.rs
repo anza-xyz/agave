@@ -56,7 +56,7 @@ use {
     stats::{LoopMetrics, SlotMetrics},
     std::{
         sync::{
-            Arc, Condvar, Mutex, RwLock,
+            Arc, Condvar, LazyLock, Mutex, RwLock,
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, Builder, JoinHandle},
@@ -154,6 +154,8 @@ pub struct BlockCreationLoopConfig {
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    /// Overrides the user agent written into the footer of each block we produce.
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
 
     pub record_receiver: RecordReceiver,
     pub optimistic_parent_receiver: Receiver<LeaderWindowInfo>,
@@ -172,6 +174,7 @@ struct LeaderContext {
     /// Highest ParentReady event observed by Votor, used to abandon stale windows.
     highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
 
     blockstore: Arc<Blockstore>,
     record_receiver: RecordReceiver,
@@ -272,6 +275,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         highest_parent_ready,
         optimistic_parent_receiver,
         highest_finalized,
+        block_user_agent_override,
         banking_stage_sender,
         sharable_banks,
         alpenglow_slot_clock,
@@ -308,14 +312,9 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         banking_stage_sender,
         metrics: LoopMetrics::default(),
         highest_finalized,
+        block_user_agent_override,
     };
 
-    // Configure PoH before any Alpenglow leader calls `set_bank()`. At this point,
-    // BlockCreationLoop is the sole modifier of poh_recorder.
-    {
-        let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
-        w_poh_recorder.enable_alpenglow();
-    }
     reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), &ctx);
 
     while !ctx.exit.load(Ordering::Relaxed) {
@@ -551,10 +550,14 @@ fn skew_block_producer_time_nanos(
         .min(max_working_bank_time)
 }
 
-/// Produces a block footer with the current timestamp; version; reward certs; and finalization cert.
+static DEFAULT_BLOCK_USER_AGENT: LazyLock<Vec<u8>> =
+    LazyLock::new(|| format!("agave/{}", version!()).into_bytes());
+
+/// Produces a block footer with the current timestamp; user agent; reward certs; and finalization cert.
 /// The bank_hash field is left as default and will be filled in after the bank freezes.
 fn produce_block_footer(
     bank: &Bank,
+    block_user_agent: Vec<u8>,
     skip_reward_cert: Option<SkipRewardCertificate>,
     notar_reward_cert: Option<NotarRewardCertificate>,
     highest_finalized: Option<&ValidatedBlockFinalizationCert>,
@@ -589,7 +592,7 @@ fn produce_block_footer(
     BlockFooterV1 {
         bank_hash: Hash::default(),
         block_producer_time_nanos: block_producer_time_nanos as u64,
-        block_user_agent: format!("agave/{}", version!()).into_bytes(),
+        block_user_agent,
         block_final_cert,
         skip_reward_cert,
         notar_reward_cert,
@@ -772,7 +775,6 @@ fn record_and_complete_block(
     block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
     let mut accumulated_txs = vec![];
-    let mut records_shutdown = false;
     let window_has_moved_on = loop {
         if ctx.exit.load(Ordering::Relaxed) {
             return Err(PohRecorderError::ChannelDisconnected);
@@ -794,14 +796,11 @@ fn record_and_complete_block(
 
             // FLH still needs to wait for ParentReady... stop recording so we
             // don't build a giant block or OOM.
-            if !records_shutdown {
-                shutdown_and_drain_record_receiver(
-                    &ctx.poh_recorder,
-                    &mut ctx.record_receiver,
-                    Some(&mut accumulated_txs),
-                )?;
-                records_shutdown = true;
-            }
+            shutdown_and_drain_record_receiver(
+                &ctx.poh_recorder,
+                &mut ctx.record_receiver,
+                Some(&mut accumulated_txs),
+            )?;
 
             // Poll periodically while waiting for ParentReady so shutdown can
             // be observed without a zero-duration spin.
@@ -821,7 +820,6 @@ fn record_and_complete_block(
                     &mut optimistic_parent,
                     &mut accumulated_txs,
                     block_timer,
-                    &mut records_shutdown,
                 )? {
                     break true;
                 }
@@ -848,19 +846,15 @@ fn record_and_complete_block(
         // The cluster has selected a later parent, so this bank will never get a
         // footer. Do not record more transactions into it or wait for reward
         // certs that are only needed for block completion.
-        if !records_shutdown {
-            ctx.record_receiver.shutdown();
-            for _ in ctx.record_receiver.drain_after_shutdown() {}
-        }
+        ctx.record_receiver.shutdown();
+        for _ in ctx.record_receiver.drain_after_shutdown() {}
         abort_working_bank(ctx, bank_slot)
             .map_err(|_| PohRecorderError::ResetBankError(bank_slot, bank_slot))?;
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
 
     // Shutdown and clear any inflight records
-    if !records_shutdown {
-        shutdown_and_drain_record_receiver(&ctx.poh_recorder, &mut ctx.record_receiver, None)?;
-    }
+    shutdown_and_drain_record_receiver(&ctx.poh_recorder, &mut ctx.record_receiver, None)?;
 
     // By now, we should have received ParentReady and called handle_parent_ready(), unless
     // we're behind and the window has moved on.
@@ -882,6 +876,13 @@ fn record_and_complete_block(
             .map_err(|_| PohRecorderError::ResetBankError(bank_slot, bank_slot))?;
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
+
+    let block_user_agent = ctx
+        .block_user_agent_override
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BLOCK_USER_AGENT.clone());
 
     // Alpentick, produce the footer, and clear bank
     let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
@@ -922,7 +923,7 @@ fn record_and_complete_block(
             None => (None, None, None),
         };
         let guard = ctx.highest_finalized.read().unwrap();
-        let footer = produce_block_footer(&bank, skip, notar, guard.as_ref());
+        let footer = produce_block_footer(&bank, block_user_agent, skip, notar, guard.as_ref());
         let final_cert_input = guard.as_ref().map(|c| c.vote_rewards_input());
 
         // BankingStage may still be executing batches that were already recorded.
@@ -959,7 +960,6 @@ fn process_parent_ready(
     optimistic_parent: &mut Option<Block>,
     accumulated_txs: &mut Vec<VersionedTransaction>,
     block_timer: &mut Instant,
-    records_shutdown: &mut bool,
 ) -> Result<bool, PohRecorderError> {
     if info.start_slot > bank_slot {
         // Window has moved on; we're behind.
@@ -968,18 +968,15 @@ fn process_parent_ready(
     }
 
     if info.start_slot == bank_slot {
-        if let Some(optimistic_parent_block) = optimistic_parent.take()
-            && handle_parent_ready(
+        if let Some(optimistic_parent_block) = optimistic_parent.take() {
+            handle_parent_ready(
                 ctx,
                 slot_metrics,
                 info,
                 optimistic_parent_block,
                 std::mem::take(accumulated_txs),
                 block_timer,
-            )?
-            .is_some()
-        {
-            *records_shutdown = false;
+            )?;
         }
         return Ok(false);
     }
@@ -1499,7 +1496,6 @@ mod tests {
             poh_recorder::{PohRecorder, Record, WorkingBankMessage},
             record_channels::{RecordSender, record_channels},
         },
-        solana_poh_config::PohConfig,
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
             installed_scheduler_pool::BankWithScheduler,
@@ -1596,8 +1592,7 @@ mod tests {
             let leader_schedule_cache = fixed_leader_schedule(scheduled_leader, &root_bank);
 
             let exit = Arc::new(AtomicBool::new(false));
-            let poh_config = PohConfig::default();
-            let (mut poh_recorder, entry_receiver) = PohRecorder::new(
+            let (poh_recorder, entry_receiver) = PohRecorder::new(
                 root_bank.tick_height(),
                 root_bank.last_blockhash(),
                 root_bank.clone(),
@@ -1605,10 +1600,8 @@ mod tests {
                 root_bank.ticks_per_slot(),
                 blockstore.clone(),
                 &leader_schedule_cache,
-                &poh_config,
                 exit.clone(),
             );
-            poh_recorder.enable_alpenglow();
             let poh_recorder = Arc::new(RwLock::new(poh_recorder));
 
             let (record_sender, record_receiver) = record_channels(false);
@@ -1641,6 +1634,7 @@ mod tests {
                 reward_certs_requestor,
                 banking_stage_sender,
                 metrics: LoopMetrics::default(),
+                block_user_agent_override: Arc::default(),
             };
 
             Self {
@@ -1697,6 +1691,14 @@ mod tests {
             parent_block: Block::new_unique(parent_slot),
             block_timer: Instant::now(),
         }
+    }
+
+    #[test]
+    fn test_default_block_user_agent_fits_footer() {
+        assert!(
+            DEFAULT_BLOCK_USER_AGENT.len()
+                <= solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN
+        );
     }
 
     #[test]

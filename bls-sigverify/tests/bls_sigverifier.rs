@@ -1419,8 +1419,10 @@ fn test_banlist_updates_for_invalid_votes() {
 fn test_banlist_updates_for_invalid_certificates() {
     let mut ctx = TestContext::new();
 
-    let invalid_indexes = [0usize, 4usize];
-    let messages: Vec<_> = (0..5)
+    // Either compression or sort flags cause the certificate fail verification and get banned.
+    let invalid_signature_bytes = [0x00, 0x01, 0x20, 0x80, 0xA0, 0xA1];
+    let invalid_indexes = 0..11;
+    let messages: Vec<_> = (0..12)
         .map(|i| {
             let slot = 10 + i as u64;
             let cert_type = CertificateType::new_unique_notar(slot);
@@ -1430,8 +1432,20 @@ fn test_banlist_updates_for_invalid_certificates() {
                 cert_type,
                 &(0..7).collect::<Vec<_>>(),
             );
-            if invalid_indexes.contains(&i) {
+            if let Some(&byte) = invalid_signature_bytes.get(i) {
+                cert.signature = Signature([byte; BLS_SIGNATURE_AFFINE_SIZE]);
+            } else if i == 6 {
+                // A valid point signing a different payload must still result in a ban.
+                cert.cert_type = CertificateType::new_unique_notar(slot + 100);
+            } else if i == 7 {
+                // Bitmap errors without either flag still result in a ban.
                 cert.signature = Signature([0; BLS_SIGNATURE_AFFINE_SIZE]);
+                cert.bitmap.clear();
+            } else if (8..11).contains(&i) {
+                // Certificates with either or both flags set are banned.
+                let byte = [0x20, 0x80, 0xA0][i - 8];
+                cert.signature = Signature([byte; BLS_SIGNATURE_AFFINE_SIZE]);
+                cert.bitmap.clear();
             }
             (ConsensusMessage::Certificate(cert), Pubkey::new_unique())
         })

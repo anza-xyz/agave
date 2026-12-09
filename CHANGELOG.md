@@ -19,6 +19,25 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* The `/v0/circulating-supply` endpoint has been removed.
+* The `rpc_accounts_scan` RPC methods have been removed.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* Geyser account update notifications use `ReplicaAccountInfoV5`.
+* RPC will now fail to parse the following Tower related instructions as they are no longer supported:
+  * `Vote`
+  * `VoteSwitch`
+  * `UpdateVoteState`
+  * `UpdateVoteStateSwitch`
+  * `CompactUpdateVoteState`
+  * `CompactUpdateVoteStateSwitch`
+  * `TowerSync`
+  * `TowerSyncSwitch`
+
 #### Changes
 
 ### Validator
@@ -35,6 +54,17 @@ Release channels have their own copy of this changelog:
   * `--accounts-db-foreground-threads`
   * `--enable-accounts-disk-index`
   * `--no-skip-initial-accounts-db-clean`
+  * `--require-tower` (also removed from `agave-validator set-identity`)
+  * `--tpu-vote-transaction-receive-threads`
+* `solana-test-validator` no longer accepts the deprecated `--alpenglow` flag.
+
+#### Deprecations
+
+* Now that the RPC methods using secondary account indexes have been removed,
+  the corresponding CLI args are deprecated:
+  * `--account-indexes`
+  * `--account-index-include-key`
+  * `--account-index-exclude-key`
 
 #### Changes
 
@@ -44,7 +74,14 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* The following `solana` subcommands have been removed:
+  * `solana largest-accounts`
+  * `solana supply`
+
 #### Changes
+
+* `solana-keygen verify` now returns an error instead of panicking when the public key isn't
+  valid base58
 
 ### solana-client
 
@@ -53,12 +90,21 @@ Release channels have their own copy of this changelog:
 * All mechanisms for sending transactions via UDP have been removed since Alpenglow nodes do not have any open UDP ports for transactions.
 * `solana-udp-client` crate has been removed.
 * `ConnectionCache::Udp`, `BlockingClientConnection::Udp`, `NonblockingClientConnection::Udp` variants and `ConnectionCache::protocol()`/`use_quic()` methods have been removed; `Protocol` is no longer re-exported from `solana_client::connection_cache`.
+* `ConnectionCache` has been removed; transactions are sent to the TPU via `solana-tpu-client-next`. `solana-client` no longer depends on `solana-connection-cache`, `solana-quic-client` or `solana-tpu-client`.
+  * The `connection_cache` and (blocking) `tpu_client` modules have been removed.
+  * `nonblocking::tpu_client::TpuClient` is now a thin wrapper over `solana-tpu-client-next` that tracks leaders via RPC and websocket. The generic `TpuClient<P, M, C>`, `new_with_connection_cache()` and the `LeaderTpuService` re-export have been removed.
+  * `send_and_confirm_transactions_in_parallel_v2()`, `send_and_confirm_transactions_in_parallel_blocking_v2()` and `SendAndConfirmConfigV2` have been removed; use `send_and_confirm_transactions_in_parallel_v3()`.
+  * `TpuSenderError` and `Result` are now defined in `solana_client::nonblocking::tpu_client`.
 
 ### solana-tpu-client
 
 #### Breaking
 
 * UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
+
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
 
 ## 4.5.0
 

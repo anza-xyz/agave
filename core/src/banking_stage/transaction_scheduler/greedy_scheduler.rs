@@ -260,13 +260,7 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
     let transaction_account_locks = account_keys
         .iter()
         .enumerate()
-        .map(|(index, key)| (key, transaction.is_writable(index)))
-        .chain(
-            transaction
-                .implicit_read_locks()
-                .iter()
-                .map(|key| (key, false)),
-        );
+        .map(|(index, key)| (key, transaction.is_writable(index)));
 
     let thread_id = match account_locks.try_lock_accounts(
         transaction_account_locks,
@@ -313,7 +307,6 @@ mod test {
             transaction_with_meta::StaticTransactionWithMeta,
         },
         solana_signer::Signer,
-        solana_svm_transaction::svm_message::SVMMessage,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         std::{assert_matches, borrow::Borrow},
@@ -393,35 +386,26 @@ mod test {
         container
     }
 
-    #[test_matrix([None, Some(false), Some(true)])]
-    fn test_programdata_writer_waits_on_other_thread(explicit_writable_programdata: Option<bool>) {
+    #[test_matrix([false, true])]
+    fn test_programdata_writer_waits_on_other_thread(programdata_is_writable: bool) {
         let program = Pubkey::new_unique();
         let programdata = solana_loader_v3_interface::get_program_data_address(&program);
         // Each transaction costs 5000 CU. Filling worker 0 forces the second transaction
-        // to try worker 1. With no explicit ProgramData, only the implicit read blocks it.
+        // to try worker 1, where the ProgramData lock held by worker 0 blocks it.
         let config = GreedySchedulerConfig {
             target_scheduled_cus: 10_000,
             ..GreedySchedulerConfig::default()
         };
         let (mut scheduler, receivers, finished) = create_test_frame(2, config);
         let payer = Pubkey::new_unique();
-        let keys = match explicit_writable_programdata {
-            None => vec![payer, program],
-            Some(_) => vec![payer, programdata, program],
-        };
         let transaction =
             RuntimeTransaction::from_transaction_for_tests(Transaction::new_unsigned(Message {
                 header: solana_message::MessageHeader {
                     num_required_signatures: 1,
-                    num_readonly_unsigned_accounts: if explicit_writable_programdata == Some(false)
-                    {
-                        2
-                    } else {
-                        1
-                    },
+                    num_readonly_unsigned_accounts: if programdata_is_writable { 1 } else { 2 },
                     ..solana_message::MessageHeader::default()
                 },
-                account_keys: keys,
+                account_keys: vec![payer, programdata, program],
                 ..Message::default()
             }));
         let mut container = create_container([(&Keypair::new(), &[programdata], 1, 1)]);
@@ -433,13 +417,6 @@ mod test {
         assert_eq!(summary.num_unschedulable_threads, 1);
         let reader = receivers[0].try_recv().unwrap();
         assert_eq!(reader.ids, vec![1]);
-        assert_eq!(
-            reader.transactions[0]
-                .account_keys()
-                .iter()
-                .any(|key| *key == programdata),
-            explicit_writable_programdata.is_some(),
-        );
         assert!(receivers[1].try_recv().is_err());
 
         finished

@@ -341,14 +341,12 @@ pub fn create_program_runtime_environment(
     let config = Config {
         max_call_depth: compute_budget.max_call_depth,
         stack_frame_size: compute_budget.stack_frame_size,
-        enable_stack_frame_gaps: !feature_set.virtual_address_space_adjustments,
         instruction_meter_checkpoint_distance: 10000,
         enable_symbol_and_section_labels: debugging_features,
         reject_broken_elfs: reject_deployment_of_broken_elfs,
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
-        optimize_rodata: false,
         aligned_memory_mapping: !feature_set.virtual_address_space_adjustments,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,
@@ -882,6 +880,32 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallTryFindProgramA
     }
 }
 
+fn recover_secp256k1_pubkey(
+    hash: &[u8],
+    recovery_id_val: u64,
+    signature: &[u8],
+) -> Result<[u8; 65], Secp256k1RecoverError> {
+    if hash.len() != keccak::HASH_BYTES {
+        return Err(Secp256k1RecoverError::InvalidHash);
+    }
+    let adjusted_recovery_id: u8 = recovery_id_val
+        .try_into()
+        .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
+    let recovery_id = k256::ecdsa::RecoveryId::try_from(adjusted_recovery_id)
+        .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
+    let signature = k256::ecdsa::Signature::try_from(signature)
+        .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
+
+    // Recovery only: this neither verifies the signature against the recovered
+    // key nor requires a low-S signature, so malleable signatures are accepted
+    // just like `libsecp256k1` did.
+    let public_key = k256::ecdsa::VerifyingKey::recover_from_prehash(hash, &signature, recovery_id)
+        .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
+    let mut serialized = [0u8; 65];
+    serialized.copy_from_slice(public_key.to_sec1_point(false).as_bytes());
+    Ok(serialized)
+}
+
 /// secp256k1_recover
 pub struct SyscallSecp256k1Recover {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallSecp256k1Recover {
@@ -917,24 +941,9 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallSecp256k1Recove
             SECP256K1_SIGNATURE_LENGTH as u64,
             abi,
         )?;
-
-        let Ok(message) = libsecp256k1::Message::parse_slice(hash) else {
-            return Ok(Secp256k1RecoverError::InvalidHash.into());
-        };
-        let Ok(adjusted_recover_id_val) = recovery_id_val.try_into() else {
-            return Ok(Secp256k1RecoverError::InvalidRecoveryId.into());
-        };
-        let Ok(recovery_id) = libsecp256k1::RecoveryId::parse(adjusted_recover_id_val) else {
-            return Ok(Secp256k1RecoverError::InvalidRecoveryId.into());
-        };
-        let Ok(signature) = libsecp256k1::Signature::parse_standard_slice(signature) else {
-            return Ok(Secp256k1RecoverError::InvalidSignature.into());
-        };
-        let public_key = match libsecp256k1::recover(&message, &signature, &recovery_id) {
-            Ok(key) => key.serialize(),
-            Err(_) => {
-                return Ok(Secp256k1RecoverError::InvalidSignature.into());
-            }
+        let public_key = match recover_secp256k1_pubkey(hash, recovery_id_val, signature) {
+            Ok(public_key) => public_key,
+            Err(err) => return Ok(err.into()),
         };
 
         translate_mut!(
@@ -3570,6 +3579,289 @@ mod tests {
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
         );
+    }
+
+    #[test]
+    fn test_syscall_secp256k1_recover() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let expected_pubkey: [u8; SECP256K1_PUBLIC_KEY_LENGTH] = [
+            0x42, 0xcd, 0x27, 0xe4, 0x0f, 0xdf, 0x7c, 0x97, 0x0a, 0xa2, 0xca, 0x0b, 0x88, 0x5b,
+            0x96, 0x0f, 0x8b, 0x62, 0x8a, 0x41, 0xa1, 0x81, 0xe7, 0xe6, 0x8e, 0x03, 0xea, 0x0b,
+            0x84, 0x20, 0x58, 0x9b, 0x32, 0x06, 0xbd, 0x66, 0x2f, 0x75, 0x65, 0xd6, 0x9d, 0xbd,
+            0x1d, 0x34, 0x29, 0x6a, 0xd9, 0x35, 0x38, 0xed, 0x86, 0x9e, 0x99, 0x20, 0x43, 0xc3,
+            0xeb, 0xad, 0x65, 0x50, 0xa0, 0x11, 0x6e, 0x5d,
+        ];
+        let hash: [u8; HASH_BYTES] = [
+            0xde, 0xa5, 0x66, 0xb6, 0x94, 0x3b, 0xe0, 0xe9, 0x62, 0x53, 0xc2, 0x21, 0x5b, 0x1b,
+            0xac, 0x69, 0xe7, 0xa8, 0x1e, 0xdb, 0x41, 0xc5, 0x02, 0x8b, 0x4f, 0x5c, 0x45, 0xc5,
+            0x3b, 0x49, 0x54, 0xd0,
+        ];
+        let signature: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x97, 0xa4, 0xee, 0x31, 0xfe, 0x82, 0x65, 0x72, 0x9f, 0x4a, 0xa6, 0x7d, 0x24, 0xd4,
+            0xa7, 0x27, 0xf8, 0xc3, 0x15, 0xa4, 0xc8, 0xf9, 0x80, 0xeb, 0x4c, 0x4d, 0x4a, 0xfa,
+            0x6e, 0xc9, 0x42, 0x41, 0x5d, 0x10, 0xd9, 0xc2, 0x8a, 0x90, 0xe9, 0x92, 0x9c, 0x52,
+            0x4b, 0x2c, 0xfb, 0x65, 0xdf, 0xbc, 0xf6, 0x8c, 0xfd, 0x68, 0xdb, 0x17, 0xf9, 0x5d,
+            0x23, 0x5f, 0x96, 0xd8, 0xf0, 0x72, 0x01, 0x2d,
+        ];
+
+        let hash_va = 0x100000000;
+        let signature_va = 0x200000000;
+        let result_va = 0x300000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(&raw const hash, hash_va),
+                    MemoryRegion::new(&raw const signature, signature_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(2 * cost);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            1,
+            signature_va,
+            result_va,
+            0,
+        );
+
+        assert_eq!(0, result.unwrap());
+        assert_eq!(recovered_pubkey, expected_pubkey);
+    }
+
+    #[test]
+    fn test_syscall_secp256k1_recover_allows_malleable_signatures() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let message_hash = {
+            let mut hasher = keccak::Hasher::default();
+            hasher.hash(b"hello world");
+            hasher.result()
+        };
+        let expected_pubkey: [u8; SECP256K1_PUBLIC_KEY_LENGTH] = [
+            0x9B, 0xEE, 0x7C, 0x18, 0x34, 0xE0, 0x18, 0x21, 0x7B, 0x40, 0x14, 0x9B, 0x84, 0x2E,
+            0xFA, 0x80, 0x96, 0x00, 0x1A, 0x9B, 0x17, 0x88, 0x01, 0x80, 0xA8, 0x46, 0x99, 0x09,
+            0xE9, 0xC4, 0x73, 0x6E, 0x39, 0x0B, 0x94, 0x00, 0x97, 0x68, 0xC2, 0x28, 0xB5, 0x55,
+            0xD3, 0x0C, 0x0C, 0x42, 0x43, 0xC1, 0xEE, 0xA5, 0x0D, 0xC0, 0x48, 0x62, 0xD3, 0xAE,
+            0xB0, 0x3D, 0xA2, 0x20, 0xAC, 0x11, 0x85, 0xEE,
+        ];
+        let signature_bytes: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F,
+            0xFC, 0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A,
+            0xB0, 0x69, 0xBB, 0xDE, 0x2F, 0x90, 0x12, 0x93, 0xD7, 0x3F, 0xA0, 0x29, 0x0C, 0x46,
+            0x4B, 0x97, 0xC5, 0x00, 0xAD, 0xEA, 0x6A, 0x64, 0x4D, 0xC3, 0x8D, 0x25, 0x24, 0xEF,
+            0x97, 0x6D, 0xC6, 0xD7, 0x1D, 0x9F, 0x5A, 0x26,
+        ];
+
+        // The same signature with `s` negated (`n - s`, a high-S signature),
+        // which recovers the same public key with the flipped recovery id.
+        let alt_signature_bytes: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F,
+            0xFC, 0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A,
+            0xB0, 0x69, 0xBB, 0xDE, 0xD0, 0x6F, 0xED, 0x6C, 0x28, 0xC0, 0x5F, 0xD6, 0xF3, 0xB9,
+            0xB4, 0x68, 0x3A, 0xFF, 0x52, 0x14, 0x50, 0x4A, 0x8F, 0x23, 0x22, 0x23, 0x7B, 0x4C,
+            0x28, 0x64, 0x97, 0xB5, 0xB2, 0x96, 0xE7, 0x1B,
+        ];
+        let alt_recovery_id: u8 = 1;
+
+        let hash_va = 0x100000000;
+        let signature_va = 0x200000000;
+        let alt_signature_va = 0x300000000;
+        let result_va = 0x400000000;
+        let alt_result_va = 0x500000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let mut alt_recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(bytes_of_slice(message_hash.as_ref()), hash_va),
+                    MemoryRegion::new(&raw const signature_bytes, signature_va),
+                    MemoryRegion::new(&raw const alt_signature_bytes, alt_signature_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut alt_recovered_pubkey), alt_result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(3 * cost);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            0,
+            signature_va,
+            result_va,
+            0,
+        );
+        assert_eq!(0, result.unwrap());
+        assert_eq!(recovered_pubkey, expected_pubkey);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            alt_recovery_id.into(),
+            alt_signature_va,
+            alt_result_va,
+            0,
+        );
+        assert_eq!(0, result.unwrap());
+        assert_eq!(alt_recovered_pubkey, expected_pubkey);
+    }
+
+    // Known answers from the `libsecp256k1` backend the syscall used before
+    // switching to `k256`: successful recovery with every recovery id
+    // (including the x-reduced ids 2 and 3), the error codes for invalid
+    // recovery ids and signatures, and that a bad recovery id is reported
+    // before a bad signature.
+    #[test]
+    fn test_syscall_secp256k1_recover_known_answers() {
+        const ORDER: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        const HASH: [u8; HASH_BYTES] = [
+            0xce, 0x1a, 0x06, 0x90, 0x25, 0x3f, 0xd3, 0xc0, 0xc4, 0x24, 0x5b, 0x97, 0x32, 0x08,
+            0x97, 0x51, 0x9d, 0xbf, 0x88, 0x27, 0x50, 0xd7, 0x71, 0x74, 0x7e, 0x39, 0x47, 0xf4,
+            0x26, 0xf0, 0xf6, 0x68,
+        ];
+        // `r` is small enough that `r + n` is below the field modulus, and `s`
+        // is high, so all four recovery ids recover a public key.
+        const SIGNATURE: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x91, 0x8b, 0x27, 0x2d, 0xdb, 0xa4, 0x1b, 0x04, 0xe2, 0x77, 0x06, 0x34,
+            0x65, 0x3b, 0x7e, 0x33, 0xf4, 0x87, 0x5a, 0x0c, 0x5a, 0x25, 0xd4, 0x86, 0xc7, 0x58,
+            0x41, 0xf5, 0xb1, 0xb2, 0x33, 0x77, 0xd9, 0xee, 0x6c, 0x23, 0xea, 0xe6, 0x6f, 0xf4,
+            0xc2, 0x2b, 0x02, 0x58, 0x9d, 0x33, 0xa6, 0xc0,
+        ];
+        // The public keys recovered with recovery ids 0 through 3.
+        const PUBKEYS: [[u8; SECP256K1_PUBLIC_KEY_LENGTH]; 4] = [
+            [
+                0x0c, 0xdf, 0xd2, 0x27, 0xa7, 0xca, 0x1d, 0xfd, 0x9f, 0x9d, 0xc1, 0x5e, 0xb2, 0x19,
+                0x57, 0x55, 0x81, 0x31, 0x3e, 0x08, 0x9e, 0x08, 0x83, 0xb2, 0xcc, 0x54, 0xd8, 0x39,
+                0x26, 0xf8, 0xc8, 0xe9, 0xd4, 0xc0, 0x5f, 0x0b, 0x1f, 0x05, 0x04, 0xae, 0x2c, 0xc4,
+                0x8d, 0x4b, 0x78, 0x2f, 0x21, 0x9a, 0xf1, 0x0a, 0x70, 0x9f, 0xd3, 0x3c, 0xc6, 0x0f,
+                0xca, 0xd4, 0x8f, 0x91, 0xe0, 0xc7, 0x3d, 0xef,
+            ],
+            [
+                0x5f, 0x0c, 0x4d, 0x58, 0xe2, 0xf5, 0xc1, 0xdf, 0xa8, 0x15, 0x75, 0x75, 0xbb, 0xe5,
+                0x30, 0xa5, 0xb9, 0x28, 0xf1, 0x1b, 0xc9, 0x52, 0x6b, 0xf2, 0xaa, 0x7d, 0x18, 0x14,
+                0x83, 0xec, 0x43, 0xae, 0x1e, 0x17, 0x16, 0x0c, 0x97, 0x23, 0x8b, 0x4c, 0xd2, 0xe9,
+                0xb7, 0xa6, 0x49, 0x61, 0x71, 0x65, 0xce, 0xa1, 0x7e, 0x2f, 0x58, 0x92, 0x45, 0x2d,
+                0xed, 0x61, 0xe8, 0xfc, 0xa5, 0x16, 0x28, 0x91,
+            ],
+            [
+                0xe3, 0x57, 0x1a, 0xd9, 0x07, 0xaf, 0x09, 0x58, 0xc5, 0x75, 0xa1, 0xea, 0x05, 0x04,
+                0x90, 0x05, 0xbf, 0x7c, 0x66, 0xce, 0xea, 0x74, 0x7c, 0x20, 0x88, 0xd3, 0xd6, 0xb0,
+                0x3e, 0x4c, 0xc3, 0x4d, 0x68, 0x32, 0xd1, 0x1a, 0x49, 0xee, 0xb6, 0x36, 0xb8, 0x81,
+                0x0d, 0xfa, 0xd2, 0x21, 0x4d, 0x09, 0xe4, 0x43, 0x51, 0xe2, 0x64, 0x50, 0x2b, 0x69,
+                0x42, 0xe7, 0xc1, 0x6d, 0x45, 0x23, 0x60, 0xc7,
+            ],
+            [
+                0x2d, 0x57, 0xc6, 0x61, 0xb5, 0x2d, 0xc4, 0x28, 0x56, 0x77, 0xee, 0xd5, 0xfe, 0x1c,
+                0x22, 0x9c, 0x77, 0xc4, 0x16, 0x10, 0x16, 0xca, 0x48, 0xa8, 0xec, 0xe0, 0x8d, 0x04,
+                0x70, 0xa4, 0xd8, 0xb4, 0x8f, 0x78, 0xf7, 0x12, 0x58, 0xcf, 0xed, 0x4c, 0xd9, 0xc8,
+                0xb2, 0x7d, 0x2f, 0xee, 0x47, 0x2e, 0xb1, 0x87, 0x1d, 0x94, 0xc1, 0x5b, 0x5e, 0xba,
+                0xa9, 0x5d, 0x60, 0xe0, 0xbf, 0x6a, 0x5a, 0x8e,
+            ],
+        ];
+
+        // The valid signature followed by ones with `r` or `s` set to zero,
+        // the curve order or all ones.
+        let mut signatures = vec![SIGNATURE];
+        for half in [0..32, 32..64] {
+            for value in [[0u8; 32], ORDER, [0xff; 32]] {
+                let mut signature = SIGNATURE;
+                signature[half.clone()].copy_from_slice(&value);
+                signatures.push(signature);
+            }
+        }
+
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let hash = HASH;
+        let hash_va = 0x100000000;
+        let signatures_va = 0x200000000;
+        let result_va = 0x300000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(&raw const hash, hash_va),
+                    MemoryRegion::new(bytes_of_slice(signatures.as_flattened()), signatures_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(100 * cost);
+
+        let mut recover = |signature_index: usize, recovery_id: u64| {
+            SyscallSecp256k1Recover::rust(
+                &mut invoke_context,
+                hash_va,
+                recovery_id,
+                signatures_va + (signature_index * SECP256K1_SIGNATURE_LENGTH) as u64,
+                result_va,
+                0,
+            )
+            .unwrap()
+        };
+
+        for (recovery_id, expected_pubkey) in PUBKEYS.iter().enumerate() {
+            assert_eq!(recover(0, recovery_id as u64), SUCCESS);
+            assert_eq!(&recovered_pubkey, expected_pubkey);
+        }
+
+        let invalid_recovery_id = u64::from(Secp256k1RecoverError::InvalidRecoveryId);
+        let invalid_signature = u64::from(Secp256k1RecoverError::InvalidSignature);
+        for signature_index in 0..signatures.len() {
+            // Recovery ids of 4 and above, including ones that don't fit in a
+            // `u8`, are rejected before the signature is looked at.
+            for recovery_id in [4, 5, 255, 256, u64::MAX] {
+                assert_eq!(
+                    recover(signature_index, recovery_id),
+                    invalid_recovery_id,
+                    "signature {signature_index} recovery id {recovery_id}",
+                );
+            }
+            if signature_index > 0 {
+                for recovery_id in 0..4 {
+                    assert_eq!(
+                        recover(signature_index, recovery_id),
+                        invalid_signature,
+                        "signature {signature_index} recovery id {recovery_id}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]

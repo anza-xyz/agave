@@ -3,11 +3,9 @@ use {
         account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
-            AccountsAddRootTiming, AccountsDb, LoadedAccount, PopulateReadCache,
-            ScanAccountStorageData, ScanStorageResult,
+            AccountsDb, LoadedAccount, PopulateReadCache, ScanAccountStorageData, ScanStorageResult,
         },
-        accounts_index::IndexKey,
-        accounts_scan::{ScanConfig, ScanError, ScanResult},
+        accounts_scan::ScanResult,
         ancestors::Ancestors,
         bank_id::BankId,
         is_loadable::IsLoadable as _,
@@ -28,16 +26,10 @@ use {
     solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
     solana_transaction_error::TransactionResult as Result,
     std::{
-        cmp::Reverse,
-        collections::{BinaryHeap, HashMap, HashSet},
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        collections::HashMap,
+        sync::{Arc, Mutex, atomic::Ordering},
     },
 };
-
-pub type PubkeyAccountSlot = (Pubkey, AccountSharedData, Slot);
 
 struct TransactionAccountLocksIterator<'a, T: TransactionWithMeta> {
     transaction: &'a T,
@@ -56,12 +48,6 @@ impl<'a, T: TransactionWithMeta> TransactionAccountLocksIterator<'a, T> {
             .iter()
             .enumerate()
             .map(|(index, key)| (key, self.transaction.is_writable(index)))
-            .chain(
-                self.transaction
-                    .implicit_read_locks()
-                    .iter()
-                    .map(|key| (key, false)),
-            )
     }
 }
 
@@ -257,55 +243,6 @@ impl Accounts {
         })
     }
 
-    pub fn load_largest_accounts(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        num: usize,
-        filter_by_address: &HashSet<Pubkey>,
-        filter: AccountAddressFilter,
-    ) -> ScanResult<Vec<(Pubkey, u64)>> {
-        if num == 0 {
-            return Ok(vec![]);
-        }
-        let mut account_balances = BinaryHeap::new();
-        self.accounts_db.scan_accounts(
-            ancestors,
-            bank_id,
-            |option| {
-                if let Some((pubkey, account, _slot)) = option {
-                    if account.lamports() == 0 {
-                        return;
-                    }
-                    let contains_address = filter_by_address.contains(pubkey);
-                    let collect = match filter {
-                        AccountAddressFilter::Exclude => !contains_address,
-                        AccountAddressFilter::Include => contains_address,
-                    };
-                    if !collect {
-                        return;
-                    }
-                    if account_balances.len() == num {
-                        let Reverse(entry) = account_balances
-                            .peek()
-                            .expect("BinaryHeap::peek should succeed when len > 0");
-                        if *entry >= (account.lamports(), *pubkey) {
-                            return;
-                        }
-                        account_balances.pop();
-                    }
-                    account_balances.push(Reverse((account.lamports(), *pubkey)));
-                }
-            },
-            &ScanConfig::default(),
-        )?;
-        Ok(account_balances
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse((balance, pubkey))| (pubkey, balance))
-            .collect())
-    }
-
     fn load_while_filtering<F: Fn(&AccountSharedData) -> bool>(
         collector: &mut Vec<KeyedAccountSharedData>,
         some_account_tuple: Option<(&Pubkey, AccountSharedData, Slot)>,
@@ -327,118 +264,12 @@ impl Accounts {
     ) -> ScanResult<Vec<KeyedAccountSharedData>> {
         let mut collector = Vec::new();
         self.accounts_db
-            .scan_accounts(
-                ancestors,
-                bank_id,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        account.owner() == program_id
-                    })
-                },
-                &ScanConfig::default(),
-            )
+            .scan_accounts(ancestors, bank_id, |some_account_tuple| {
+                Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
+                    account.owner() == program_id
+                })
+            })
             .map(|_| collector)
-    }
-
-    pub fn load_by_program_with_filter<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        program_id: &Pubkey,
-        filter: F,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        let mut collector = Vec::new();
-        self.accounts_db
-            .scan_accounts(
-                ancestors,
-                bank_id,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        account.owner() == program_id && filter(account)
-                    })
-                },
-                &ScanConfig::default(),
-            )
-            .map(|_| collector)
-    }
-
-    fn calc_scan_result_size(account: &AccountSharedData) -> usize {
-        account.data().len()
-            + std::mem::size_of::<AccountSharedData>()
-            + std::mem::size_of::<Pubkey>()
-    }
-
-    /// Accumulate size of (pubkey + account) into sum.
-    /// Return true iff sum > 'byte_limit_for_scan'
-    fn accumulate_and_check_scan_result_size(
-        sum: &AtomicUsize,
-        account: &AccountSharedData,
-        byte_limit_for_scan: &Option<usize>,
-    ) -> bool {
-        if let Some(byte_limit_for_scan) = byte_limit_for_scan.as_ref() {
-            let added = Self::calc_scan_result_size(account);
-            sum.fetch_add(added, Ordering::Relaxed)
-                .saturating_add(added)
-                > *byte_limit_for_scan
-        } else {
-            false
-        }
-    }
-
-    fn maybe_abort_scan(
-        result: ScanResult<Vec<KeyedAccountSharedData>>,
-        config: &ScanConfig,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        if config.is_aborted() {
-            ScanResult::Err(ScanError::Aborted(
-                "The accumulated scan results exceeded the limit".to_string(),
-            ))
-        } else {
-            result
-        }
-    }
-
-    pub fn load_by_index_key_with_filter<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        index_key: &IndexKey,
-        filter: F,
-        byte_limit_for_scan: Option<usize>,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        let sum = AtomicUsize::default();
-        let config = ScanConfig::default().recreate_with_abort();
-        let mut collector = Vec::new();
-        let result = self
-            .accounts_db
-            .index_scan_accounts(
-                ancestors,
-                bank_id,
-                *index_key,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        let use_account = filter(account);
-                        if use_account
-                            && Self::accumulate_and_check_scan_result_size(
-                                &sum,
-                                account,
-                                &byte_limit_for_scan,
-                            )
-                        {
-                            // total size of results exceeds size limit, so abort scan
-                            config.abort();
-                        }
-                        use_account
-                    });
-                },
-                &config,
-            )
-            .map(|_| collector);
-        Self::maybe_abort_scan(result, &config)
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.accounts_db.account_indexes.include_key(key)
     }
 
     pub fn scan_all<F>(
@@ -451,7 +282,7 @@ impl Accounts {
         F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
     {
         self.accounts_db
-            .scan_accounts(ancestors, bank_id, scan_func, &ScanConfig::default())
+            .scan_accounts(ancestors, bank_id, scan_func)
     }
 
     /// This function will prevent multiple threads from modifying the same account state at the
@@ -533,11 +364,6 @@ impl Accounts {
 
         accounts_db.store_accounts_unfrozen(accounts, bank_id, ancestors);
     }
-
-    /// Root a bank.  Rooted banks cannot be purged
-    pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
-        self.accounts_db.add_root(bank_id)
-    }
 }
 
 #[cfg(test)]
@@ -557,7 +383,6 @@ mod tests {
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_sdk_ids::native_loader,
         solana_signer::{Signer, signers::Signers},
-        solana_svm_transaction::svm_message::SVMMessage,
         solana_transaction::Transaction,
         solana_transaction_error::TransactionError,
         std::{
@@ -766,102 +591,6 @@ mod tests {
         let results =
             accounts.lock_accounts([tx].iter(), [Ok(())].into_iter(), TEST_ACCOUNT_LOCK_LIMITS);
         assert_eq!(results[0], Err(TransactionError::AccountLoadedTwice));
-    }
-
-    #[test_case::test_case(None; "implicit_read_only")]
-    #[test_case::test_case(Some(false); "overlap_with_explicit_read")]
-    #[test_case::test_case(Some(true); "overlap_with_explicit_write")]
-    fn test_lock_accounts_implicit_programdata(explicit_writable_programdata: Option<bool>) {
-        let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
-        let program = Pubkey::new_unique();
-        let programdata = solana_loader_v3_interface::get_program_data_address(&program);
-        let metas = match explicit_writable_programdata {
-            None => vec![AccountMeta::new_readonly(program, false)],
-            Some(false) => vec![
-                AccountMeta::new_readonly(program, false),
-                AccountMeta::new_readonly(programdata, false),
-            ],
-            Some(true) => vec![
-                AccountMeta::new_readonly(program, false),
-                AccountMeta::new(programdata, false),
-            ],
-        };
-        let transaction = sanitized_tx_from_metas(metas);
-        let reader = sanitized_tx_from_metas(vec![AccountMeta::new_readonly(programdata, false)]);
-        let writer = sanitized_tx_from_metas(vec![AccountMeta::new(programdata, false)]);
-        // Only explicit accounts count toward the limit, despite the additional implicit locks.
-        let first_result = accounts.lock_accounts(
-            iter::once(&transaction),
-            iter::once(Ok(())),
-            TransactionAccountLockLimits {
-                legacy: transaction.account_keys().len(),
-                ..TEST_ACCOUNT_LOCK_LIMITS
-            },
-        );
-        assert_eq!(first_result, vec![Ok(())]);
-        let reader_result = accounts.lock_accounts(
-            iter::once(&reader),
-            iter::once(Ok(())),
-            TransactionAccountLockLimits {
-                legacy: reader.account_keys().len(),
-                ..TEST_ACCOUNT_LOCK_LIMITS
-            },
-        );
-        assert_eq!(
-            reader_result,
-            vec![if explicit_writable_programdata == Some(true) {
-                Err(TransactionError::AccountInUse)
-            } else {
-                Ok(())
-            }]
-        );
-        let writer_result = accounts.lock_accounts(
-            iter::once(&writer),
-            iter::once(Ok(())),
-            TransactionAccountLockLimits {
-                legacy: writer.account_keys().len(),
-                ..TEST_ACCOUNT_LOCK_LIMITS
-            },
-        );
-        assert_eq!(writer_result, vec![Err(TransactionError::AccountInUse)]);
-        // Failed acquisitions must not release another transaction's locks.
-        accounts.unlock_accounts(iter::once(&writer).zip(&writer_result));
-        assert_eq!(
-            accounts.lock_accounts(
-                iter::once(&writer),
-                iter::once(Ok(())),
-                TransactionAccountLockLimits {
-                    legacy: writer.account_keys().len(),
-                    ..TEST_ACCOUNT_LOCK_LIMITS
-                }
-            ),
-            vec![Err(TransactionError::AccountInUse)]
-        );
-        accounts.unlock_accounts(iter::once(&transaction).zip(&first_result));
-        if explicit_writable_programdata != Some(true) {
-            assert_eq!(
-                accounts.lock_accounts(
-                    iter::once(&writer),
-                    iter::once(Ok(())),
-                    TransactionAccountLockLimits {
-                        legacy: writer.account_keys().len(),
-                        ..TEST_ACCOUNT_LOCK_LIMITS
-                    }
-                ),
-                vec![Err(TransactionError::AccountInUse)]
-            );
-        }
-        accounts.unlock_accounts(iter::once(&reader).zip(&reader_result));
-        let writer_result = accounts.lock_accounts(
-            iter::once(&writer),
-            iter::once(Ok(())),
-            TransactionAccountLockLimits {
-                legacy: writer.account_keys().len(),
-                ..TEST_ACCOUNT_LOCK_LIMITS
-            },
-        );
-        assert_eq!(writer_result, vec![Ok(())]);
-        accounts.unlock_accounts(iter::once(&writer).zip(&writer_result));
     }
 
     #[test]
@@ -1373,259 +1102,5 @@ mod tests {
             accounts.add_root_and_flush_write_cache(i);
         }
         accounts.accounts_db.clean_accounts_for_tests();
-    }
-
-    #[test]
-    fn test_load_largest_accounts() {
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-
-        /* This test assumes pubkey0 < pubkey1 < pubkey2.
-         * But the keys created with new_unique() does not guarantee this
-         * order because of the endianness.  new_unique() calls add 1 at each
-         * key generation as the little endian integer.  A pubkey stores its
-         * value in a 32-byte array bytes, and its eq-partial trait considers
-         * the lower-address bytes more significant, which is the big-endian
-         * order.
-         * So, sort first to ensure the order assumption holds.
-         */
-        let mut keys = vec![];
-        for _idx in 0..3 {
-            keys.push(Pubkey::new_unique());
-        }
-        keys.sort();
-        let pubkey2 = keys.pop().unwrap();
-        let pubkey1 = keys.pop().unwrap();
-        let pubkey0 = keys.pop().unwrap();
-        let account0 = AccountSharedData::empty(42, &Pubkey::default());
-        accounts.store_for_tests(0, &pubkey0, &account0);
-        let account1 = AccountSharedData::empty(42, &Pubkey::default());
-        accounts.store_for_tests(0, &pubkey1, &account1);
-        let account2 = AccountSharedData::empty(41, &Pubkey::default());
-        accounts.store_for_tests(0, &pubkey2, &account2);
-
-        let ancestors = Ancestors::from(vec![0]);
-        let all_pubkeys: HashSet<_> = vec![pubkey0, pubkey1, pubkey2].into_iter().collect();
-
-        // num == 0 should always return empty set
-        let bank_id = BankId::new(0);
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    0,
-                    &HashSet::new(),
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    0,
-                    &all_pubkeys,
-                    AccountAddressFilter::Include,
-                )
-                .unwrap(),
-            vec![]
-        );
-
-        // list should be sorted by balance, then pubkey, descending
-        assert!(pubkey1 > pubkey0);
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    1,
-                    &HashSet::new(),
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    2,
-                    &HashSet::new(),
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42), (pubkey0, 42)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    3,
-                    &HashSet::new(),
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42), (pubkey0, 42), (pubkey2, 41)]
-        );
-
-        // larger num should not affect results
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    6,
-                    &HashSet::new(),
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42), (pubkey0, 42), (pubkey2, 41)]
-        );
-
-        // AccountAddressFilter::Exclude should exclude entry
-        let exclude1: HashSet<_> = vec![pubkey1].into_iter().collect();
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    1,
-                    &exclude1,
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey0, 42)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    2,
-                    &exclude1,
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey0, 42), (pubkey2, 41)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    3,
-                    &exclude1,
-                    AccountAddressFilter::Exclude,
-                )
-                .unwrap(),
-            vec![(pubkey0, 42), (pubkey2, 41)]
-        );
-
-        // AccountAddressFilter::Include should limit entries
-        let include1_2: HashSet<_> = vec![pubkey1, pubkey2].into_iter().collect();
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    1,
-                    &include1_2,
-                    AccountAddressFilter::Include,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    2,
-                    &include1_2,
-                    AccountAddressFilter::Include,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42), (pubkey2, 41)]
-        );
-        assert_eq!(
-            accounts
-                .load_largest_accounts(
-                    &ancestors,
-                    bank_id,
-                    3,
-                    &include1_2,
-                    AccountAddressFilter::Include,
-                )
-                .unwrap(),
-            vec![(pubkey1, 42), (pubkey2, 41)]
-        );
-    }
-
-    fn zero_len_account_size() -> usize {
-        std::mem::size_of::<AccountSharedData>() + std::mem::size_of::<Pubkey>()
-    }
-
-    #[test]
-    fn test_calc_scan_result_size() {
-        for len in 0..3 {
-            assert_eq!(
-                Accounts::calc_scan_result_size(&AccountSharedData::new_with_data(
-                    0,
-                    vec![0; len],
-                    &Pubkey::default()
-                )),
-                zero_len_account_size() + len
-            );
-        }
-    }
-
-    #[test]
-    fn test_maybe_abort_scan() {
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &ScanConfig::default()).is_ok());
-        let config = ScanConfig::default().recreate_with_abort();
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &config).is_ok());
-        config.abort();
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &config).is_err());
-    }
-
-    #[test]
-    fn test_accumulate_and_check_scan_result_size() {
-        for (account, byte_limit_for_scan, result) in [
-            (AccountSharedData::default(), zero_len_account_size(), false),
-            (
-                AccountSharedData::new_with_data(0, vec![0; 1], &Pubkey::default()),
-                zero_len_account_size(),
-                true,
-            ),
-            (
-                AccountSharedData::new_with_data(0, vec![0; 2], &Pubkey::default()),
-                zero_len_account_size() + 3,
-                false,
-            ),
-        ] {
-            let sum = AtomicUsize::default();
-            assert_eq!(
-                result,
-                Accounts::accumulate_and_check_scan_result_size(
-                    &sum,
-                    &account,
-                    &Some(byte_limit_for_scan)
-                )
-            );
-            // calling a second time should accumulate above the threshold
-            assert!(Accounts::accumulate_and_check_scan_result_size(
-                &sum,
-                &account,
-                &Some(byte_limit_for_scan)
-            ));
-            assert!(!Accounts::accumulate_and_check_scan_result_size(
-                &sum, &account, &None
-            ));
-        }
     }
 }

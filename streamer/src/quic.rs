@@ -726,16 +726,6 @@ mod test {
     }
 
     #[test]
-    fn test_quic_timeout() {
-        agave_logger::setup();
-        let (t, receiver, server_address, cancel) = setup_swqos_quic_server();
-        let runtime = rt_for_test();
-        runtime.block_on(check_timeout(receiver, server_address));
-        cancel.cancel();
-        t.join().unwrap();
-    }
-
-    #[test]
     fn test_quic_server_block_multiple_connections() {
         agave_logger::setup();
         let (t, _receiver, server_address, cancel) = setup_swqos_quic_server();

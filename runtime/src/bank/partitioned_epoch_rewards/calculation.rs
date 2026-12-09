@@ -1231,8 +1231,7 @@ impl Bank {
                         .vote_accounts()
                         .inner()
                         .par_iter()
-                        .map(|(key, _)| key)
-                        .filter_map(|vote_address| {
+                        .filter_map(|(vote_address, (_, vote_account))| {
                             // If it's a vote acount, it'll get processed in the
                             // other loop, so skip it here
                             if reward_commissions
@@ -1241,8 +1240,7 @@ impl Bank {
                             {
                                 return None;
                             }
-                            let mut account =
-                                self.get_account_do_not_populate_read_cache(vote_address)?;
+                            let mut account = vote_account.account().clone();
                             let maybe_stake = reward_epoch_delegated_stakes
                                 .delegated_stakes
                                 .get(vote_address);

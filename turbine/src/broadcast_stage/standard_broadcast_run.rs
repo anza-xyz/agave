@@ -607,10 +607,8 @@ impl StandardBroadcastRun {
         self.process_shreds_stats
             .submit(name, self.slot, slot_broadcast_time);
     }
-}
 
-impl BroadcastRun for StandardBroadcastRun {
-    fn run<'db>(
+    pub(super) fn run<'db>(
         &mut self,
         keypair: &Keypair,
         blockstore: &'db Blockstore,
@@ -639,7 +637,8 @@ impl BroadcastRun for StandardBroadcastRun {
             &mut process_stats,
         )
     }
-    fn transmit(
+
+    pub(super) fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
@@ -649,7 +648,8 @@ impl BroadcastRun for StandardBroadcastRun {
         let (shreds, batch_info) = receiver.recv()?;
         self.broadcast(sock, cluster_info, shreds, batch_info, bank_forks)
     }
-    fn record<'db>(
+
+    pub(super) fn record<'db>(
         &mut self,
         receiver: &RecordReceiver,
         blockstore: &'db Blockstore,

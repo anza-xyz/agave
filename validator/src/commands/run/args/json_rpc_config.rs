@@ -1,7 +1,6 @@
 use {
     crate::commands::{FromClapArgMatches, Result},
     clap::{Arg, ArgMatches, value_t},
-    solana_accounts_db::accounts_index::AccountSecondaryIndexes,
     solana_clap_utils::input_validators::is_parsable,
     solana_rpc::rpc::{JsonRpcConfig, RpcBigtableConfig},
     std::sync::LazyLock,
@@ -48,7 +47,6 @@ impl FromClapArgMatches for JsonRpcConfig {
             skip_preflight_health_check: matches.is_present("skip_preflight_health_check"),
             rpc_bigtable_config,
             max_multiple_accounts: Some(value_t!(matches, "rpc_max_multiple_accounts", usize)?),
-            account_indexes: AccountSecondaryIndexes::from_clap_arg_match(matches)?,
             rpc_threads: value_t!(matches, "rpc_threads", usize)?,
             rpc_blocking_threads: value_t!(matches, "rpc_blocking_threads", usize)?,
             rpc_niceness_adj: value_t!(matches, "rpc_niceness_adj", i8)?,

@@ -37,7 +37,6 @@ struct CertVerifyOutcome {
 /// Verifies certificates and sends the verified certificates to the consensus pool.
 ///
 /// Additionally inserts valid [`CertificateType`]s into `verified_certs_set`.
-/// Any certificate that fails verification will have its sender banlisted.
 ///
 /// Function expects that the caller has already filtered any certs that appear in the
 /// [`verified_certs_set`] and grouped certs with the same [`CertificateType`]. Each group is
@@ -88,7 +87,7 @@ pub(super) fn verify_and_send_certificates(
 /// Verifies certificates in `cert_groups`, stores a local copy, and prepares them for forwarding.
 ///
 /// The valid certs are inserted into the [`verified_certs_set`].
-/// Invalid cert senders are banlisted.
+///
 /// Returns a list of [`Certificate`]s constructed from the valid certs.
 fn verify_cert_groups(
     cert_groups: HashMap<CertificateType, Vec<CertPayload>>,
