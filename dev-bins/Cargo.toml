@@ -85,7 +85,7 @@ solana-entry = { path = "../entry", version = "=5.0.0-alpha.2", features = ["aga
 solana-epoch-schedule = "3.2.0"
 solana-feature-gate-interface = "5.0.0"
 solana-fee-calculator = "3.2.2"
-solana-genesis-config = "5.0.0"
+solana-genesis-config = "5.0.2"
 solana-genesis-utils = { path = "../genesis-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-geyser-plugin-manager = { path = "../geyser-plugin-manager", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-gossip = { path = "../gossip", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
