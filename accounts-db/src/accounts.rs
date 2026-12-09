@@ -3,10 +3,10 @@ use {
         account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
-            AccountsDb, LoadedAccount, PopulateReadCache, ScanAccountStorageData, ScanStorageResult,
+            AccountLoadResult, AccountsDb, LoadedAccount, PopulateReadCache,
+            ScanAccountStorageData, ScanStorageResult,
         },
-        accounts_index::IndexKey,
-        accounts_scan::{ScanConfig, ScanError, ScanResult},
+        accounts_scan::ScanResult,
         ancestors::Ancestors,
         bank_id::BankId,
         is_loadable::IsLoadable as _,
@@ -28,10 +28,7 @@ use {
     solana_transaction_error::TransactionResult as Result,
     std::{
         collections::HashMap,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, Mutex, atomic::Ordering},
     },
 };
 
@@ -161,8 +158,8 @@ impl Accounts {
         &self,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
+        load_filter: Option<impl FnOnce(u64, &Pubkey, usize) -> bool>,
+    ) -> AccountLoadResult {
         self.accounts_db
             .load(ancestors, pubkey, PopulateReadCache::True, load_filter)
     }
@@ -174,12 +171,14 @@ impl Accounts {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.accounts_db.load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::False,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.accounts_db
+            .load(
+                ancestors,
+                pubkey,
+                PopulateReadCache::False,
+                None::<fn(_, &_, _) -> _>,
+            )
+            .into_option()
     }
 
     pub fn load(
@@ -187,12 +186,14 @@ impl Accounts {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.accounts_db.load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::True,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.accounts_db
+            .load(
+                ancestors,
+                pubkey,
+                PopulateReadCache::True,
+                None::<fn(_, &_, _) -> _>,
+            )
+            .into_option()
     }
 
     /// scans underlying accounts_db for this delta (slot) with a map function
@@ -268,96 +269,12 @@ impl Accounts {
     ) -> ScanResult<Vec<KeyedAccountSharedData>> {
         let mut collector = Vec::new();
         self.accounts_db
-            .scan_accounts(
-                ancestors,
-                bank_id,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        account.owner() == program_id
-                    })
-                },
-                &ScanConfig::default(),
-            )
+            .scan_accounts(ancestors, bank_id, |some_account_tuple| {
+                Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
+                    account.owner() == program_id
+                })
+            })
             .map(|_| collector)
-    }
-
-    fn calc_scan_result_size(account: &AccountSharedData) -> usize {
-        account.data().len()
-            + std::mem::size_of::<AccountSharedData>()
-            + std::mem::size_of::<Pubkey>()
-    }
-
-    /// Accumulate size of (pubkey + account) into sum.
-    /// Return true iff sum > 'byte_limit_for_scan'
-    fn accumulate_and_check_scan_result_size(
-        sum: &AtomicUsize,
-        account: &AccountSharedData,
-        byte_limit_for_scan: &Option<usize>,
-    ) -> bool {
-        if let Some(byte_limit_for_scan) = byte_limit_for_scan.as_ref() {
-            let added = Self::calc_scan_result_size(account);
-            sum.fetch_add(added, Ordering::Relaxed)
-                .saturating_add(added)
-                > *byte_limit_for_scan
-        } else {
-            false
-        }
-    }
-
-    fn maybe_abort_scan(
-        result: ScanResult<Vec<KeyedAccountSharedData>>,
-        config: &ScanConfig,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        if config.is_aborted() {
-            ScanResult::Err(ScanError::Aborted(
-                "The accumulated scan results exceeded the limit".to_string(),
-            ))
-        } else {
-            result
-        }
-    }
-
-    pub fn load_by_index_key_with_filter<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        index_key: &IndexKey,
-        filter: F,
-        byte_limit_for_scan: Option<usize>,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        let sum = AtomicUsize::default();
-        let config = ScanConfig::default().recreate_with_abort();
-        let mut collector = Vec::new();
-        let result = self
-            .accounts_db
-            .index_scan_accounts(
-                ancestors,
-                bank_id,
-                *index_key,
-                |some_account_tuple| {
-                    Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
-                        let use_account = filter(account);
-                        if use_account
-                            && Self::accumulate_and_check_scan_result_size(
-                                &sum,
-                                account,
-                                &byte_limit_for_scan,
-                            )
-                        {
-                            // total size of results exceeds size limit, so abort scan
-                            config.abort();
-                        }
-                        use_account
-                    });
-                },
-                &config,
-            )
-            .map(|_| collector);
-        Self::maybe_abort_scan(result, &config)
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.accounts_db.account_indexes.include_key(key)
     }
 
     pub fn scan_all<F>(
@@ -370,7 +287,7 @@ impl Accounts {
         F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
     {
         self.accounts_db
-            .scan_accounts(ancestors, bank_id, scan_func, &ScanConfig::default())
+            .scan_accounts(ancestors, bank_id, scan_func)
     }
 
     /// This function will prevent multiple threads from modifying the same account state at the
@@ -1190,68 +1107,5 @@ mod tests {
             accounts.add_root_and_flush_write_cache(i);
         }
         accounts.accounts_db.clean_accounts_for_tests();
-    }
-
-    fn zero_len_account_size() -> usize {
-        std::mem::size_of::<AccountSharedData>() + std::mem::size_of::<Pubkey>()
-    }
-
-    #[test]
-    fn test_calc_scan_result_size() {
-        for len in 0..3 {
-            assert_eq!(
-                Accounts::calc_scan_result_size(&AccountSharedData::new_with_data(
-                    0,
-                    vec![0; len],
-                    &Pubkey::default()
-                )),
-                zero_len_account_size() + len
-            );
-        }
-    }
-
-    #[test]
-    fn test_maybe_abort_scan() {
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &ScanConfig::default()).is_ok());
-        let config = ScanConfig::default().recreate_with_abort();
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &config).is_ok());
-        config.abort();
-        assert!(Accounts::maybe_abort_scan(ScanResult::Ok(vec![]), &config).is_err());
-    }
-
-    #[test]
-    fn test_accumulate_and_check_scan_result_size() {
-        for (account, byte_limit_for_scan, result) in [
-            (AccountSharedData::default(), zero_len_account_size(), false),
-            (
-                AccountSharedData::new_with_data(0, vec![0; 1], &Pubkey::default()),
-                zero_len_account_size(),
-                true,
-            ),
-            (
-                AccountSharedData::new_with_data(0, vec![0; 2], &Pubkey::default()),
-                zero_len_account_size() + 3,
-                false,
-            ),
-        ] {
-            let sum = AtomicUsize::default();
-            assert_eq!(
-                result,
-                Accounts::accumulate_and_check_scan_result_size(
-                    &sum,
-                    &account,
-                    &Some(byte_limit_for_scan)
-                )
-            );
-            // calling a second time should accumulate above the threshold
-            assert!(Accounts::accumulate_and_check_scan_result_size(
-                &sum,
-                &account,
-                &Some(byte_limit_for_scan)
-            ));
-            assert!(!Accounts::accumulate_and_check_scan_result_size(
-                &sum, &account, &None
-            ));
-        }
     }
 }

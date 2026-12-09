@@ -21,6 +21,7 @@ use {
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
+    solana_vote_keys::NodePubkey,
     std::collections::{HashMap, HashSet},
 };
 
@@ -42,7 +43,7 @@ struct CertVerifyOutcome {
 /// [`verified_certs_set`] and grouped certs with the same [`CertificateType`]. Each group is
 /// verified until the first valid candidate is found.
 pub(super) fn verify_and_send_certificates(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     verified_certs_set: &mut HashSet<CertificateType>,
     cert_groups: HashMap<CertificateType, Vec<CertPayload>>,
     root_bank: &Bank,

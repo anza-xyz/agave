@@ -75,8 +75,7 @@ pub(super) fn child_bank_replay_start(
     }
 
     // Genesis doesn't have a block id.
-    if parent_slot != 0 && parent_bank.block_id() != Some(BlockId::from(slot_meta.parent_block_id))
-    {
+    if parent_slot != 0 && parent_bank.block_id() != Some(slot_meta.parent_block_id) {
         // There were duplicate blocks in this slot and we have the wrong one
         // replayed. Do not continue down this fork. If this fork ends up
         // being ParentReady, votor will repair the duplicate parent block and
@@ -216,7 +215,8 @@ fn try_restart_slot_from_update_parent(
 ///
 /// If an UpdateParent marker is now visible in SlotMeta, replay is restarted
 /// from the marker's FEC set. If the slot completes without a marker, the
-/// soft-dead state is promoted to a durable hard-dead slot.
+/// soft-dead state is promoted to a durable hard-dead slot. Returns whether a
+/// slot was restarted.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_soft_dead_slots(
     my_pubkey: &Pubkey,
@@ -228,7 +228,7 @@ pub(super) fn process_soft_dead_slots(
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
-) -> Result<(), ReplayStageError> {
+) -> Result<bool, ReplayStageError> {
     let soft_dead_slots = progress
         .iter()
         .filter_map(|(&slot, progress)| {
@@ -243,6 +243,7 @@ pub(super) fn process_soft_dead_slots(
         })
         .collect::<Vec<_>>();
 
+    let mut restarted = false;
     for slot in soft_dead_slots {
         if blockstore.is_dead(slot) {
             if let Some(progress) = progress.get_mut(&slot) {
@@ -258,7 +259,7 @@ pub(super) fn process_soft_dead_slots(
             update_parent_replay_offset(slot, &slot_meta, bank_forks.read().unwrap().root());
 
         if replay_offset.is_some() {
-            try_restart_slot_from_update_parent(
+            restarted |= try_restart_slot_from_update_parent(
                 my_pubkey,
                 blockstore.as_ref(),
                 bank_forks,
@@ -299,7 +300,7 @@ pub(super) fn process_soft_dead_slots(
             }
         }
     }
-    Ok(())
+    Ok(restarted)
 }
 
 /// Handles UpdateParent signals by clearing slot state so replay restarts from
@@ -333,7 +334,7 @@ pub(super) fn handle_update_parent_interrupts(
 }
 
 /// Restart an obsolete optimistic-parent bank after replay reaches the
-/// `UpdateParent` marker itself.
+/// `UpdateParent` marker itself. Returns whether the bank was cleared.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_abandoned_bank(
     process_active_banks_context: &ProcessActiveBanksContext,
@@ -343,7 +344,7 @@ pub(super) fn handle_abandoned_bank(
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
-) -> Result<(), ReplayStageError> {
+) -> Result<bool, ReplayStageError> {
     bank.clear_accounts_lt_hash_async_progress_is_at_end();
     // Handle UpdateParent marker during fast leader handover. The leader
     // built on an optimistic parent that didn't match the ParentReady event.
@@ -393,7 +394,7 @@ pub(super) fn handle_abandoned_bank(
             progress,
             &dead_slot_context,
         );
-        return Ok(());
+        return Ok(false);
     }
 
     // Clear the bank from bank_forks. It will be recreated with the correct
@@ -426,5 +427,5 @@ pub(super) fn handle_abandoned_bank(
             parent_block_id: new_parent_block_id,
         },
     );
-    Ok(())
+    Ok(true)
 }

@@ -18,7 +18,6 @@ pub(crate) struct NewEpochTimings {
 
 #[derive(Debug, Default)]
 pub(crate) struct RewardsMetrics {
-    pub(crate) calculate_points_us: AtomicU64,
     pub(crate) redeem_rewards_us: u64,
     pub(crate) store_epoch_boundary_accounts_us: AtomicU64,
     pub(crate) load_and_update_epoch_boundary_accounts_us: u64,
@@ -88,11 +87,6 @@ pub(crate) fn report_new_epoch_metrics(
         (
             "begin_partitioned_rewards_us",
             timings.begin_partitioned_rewards_time_us,
-            i64
-        ),
-        (
-            "calculate_points_us",
-            metrics.calculate_points_us.load(Relaxed),
             i64
         ),
         ("redeem_rewards_us", metrics.redeem_rewards_us, i64),

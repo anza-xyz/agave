@@ -185,12 +185,12 @@ thiserror = { workspace = true }
 wincode = { workspace = true, features = ["smallvec"] }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 agave-transaction-view = { workspace = true }
 bitvec = { workspace = true }
 bytes = { workspace = true }
 criterion = { workspace = true }
-libsecp256k1 = { workspace = true }
+k256 = { workspace = true }
 proptest = { workspace = true }
 solana-accounts-db = { path = "../accounts-db", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-builtins = { path = "../builtins", features = ["agave-unstable-api", "dev-context-only-utils"] }

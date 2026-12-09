@@ -34,7 +34,7 @@ solana-secp256r1-program = { workspace = true, features = ["openssl-vendored"] }
 wincode = { workspace = true }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 agave-precompiles = { path = ".", features = ["agave-unstable-api"] }
 bytemuck = { workspace = true }
 criterion = { workspace = true }
@@ -42,7 +42,6 @@ criterion = { workspace = true }
 # to `solana-ed25519`, so the consistency test compares against it.
 ed25519-dalek = "=1.0.1"
 hex = { workspace = true }
-libsecp256k1 = { workspace = true, features = ["hmac"] }
 rand = { workspace = true }
 solana-instruction = { workspace = true }
 

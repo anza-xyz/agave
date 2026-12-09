@@ -45,7 +45,6 @@ pub use {
 use {
     crate::{
         account_saver::collect_accounts_to_store,
-        alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
         bank::{
             entry_bytes_budget::EntryBytesBudget,
             metrics::*,
@@ -64,6 +63,7 @@ use {
         installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
         leader_schedule_utils::leader_schedule_from_vote_accounts,
         rent_collector::RentCollector,
+        reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
         runtime_config::RuntimeConfig,
         slot_params::{SlotParams, SlotParamsArchive},
@@ -1835,9 +1835,7 @@ impl Bank {
                 self.minimum_vote_account_balance_for_vat(),
                 self.feature_set.snapshot().block_revenue_sharing,
             );
-        if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
-            reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
-        }
+        reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         let cached_vote_accounts =
             self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
         let (rewards_calculation, update_rewards_with_thread_pool_time_us) =
@@ -1927,16 +1925,12 @@ impl Bank {
                 thread_pool,
             ));
 
-        // the vote reward account state should be created at the epoch boundary in which we
-        // activate alpenglow as it will need info from the previous epoch.
-        if self.feature_set.snapshot().alpenglow {
-            let epoch_start_capitalization = parent_capitalization;
-            EpochInflationAccountState::new_epoch_update_account(
-                self,
-                epoch_start_capitalization,
-                epoch_rewards,
-            );
-        }
+        let epoch_start_capitalization = parent_capitalization;
+        EpochInflationAccountState::new_epoch_update_account(
+            self,
+            epoch_start_capitalization,
+            epoch_rewards,
+        );
 
         report_new_epoch_metrics(
             epoch,
@@ -2755,16 +2749,11 @@ impl Bank {
         }
     }
 
-    /// Burn the Validator Admission ticket from each vote account if Alpenglow is enabled
+    /// Burn the Validator Admission ticket from each vote account.
     ///
     /// Note: This must ONLY be called after the vote accounts have been filtered (`clone_and_filter_for_vat`)
     /// to the top `MAX_ALPENGLOW_VOTE_ACCOUNTS` that contain enough balance for admission.
     fn maybe_burn_vat_from_staked_accounts(&mut self, epoch_stakes: &VersionedEpochStakes) {
-        let feature_snapshot = self.feature_set.snapshot();
-        if !feature_snapshot.alpenglow {
-            return;
-        }
-
         let vat_to_burn_per_epoch = self.vat_to_burn_per_epoch();
         let vote_accounts = epoch_stakes.stakes().vote_accounts();
         debug_assert!(vote_accounts.len() <= 2000);
@@ -3387,7 +3376,7 @@ impl Bank {
         // Bootstrap validator collects fees until `new_from_parent` is called.
         self.fee_rate_governor = genesis_config.fee_rate_governor.clone();
 
-        for (pubkey, account) in genesis_config.accounts.iter() {
+        for (pubkey, account) in &genesis_config.accounts {
             assert!(
                 self.get_account(pubkey).is_none(),
                 "{pubkey} repeated in genesis config"
@@ -3836,6 +3825,11 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// Returns whether the bank's block is complete, i.e. its final tick (the "alpentick") has been
+    /// registered.
+    ///
+    /// This implies that all of the bank's transactions have finished executing, since the final
+    /// tick is only registered after they have.
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -3849,20 +3843,20 @@ impl Bank {
         let limit = self
             .transaction_account_lock_limit
             .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
+        let features = self.feature_set.snapshot();
         TransactionAccountLockLimits {
             legacy: limit,
             v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or_else(|| {
-                if self
-                    .feature_set
-                    .snapshot()
-                    .increase_tx_v1_account_lock_limit
-                {
-                    96
-                } else {
-                    DEFAULT_TX_ACCOUNT_LOCKS
-                }
-            }),
+            v1: self.transaction_account_lock_limit.unwrap_or(
+                match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                },
+            ),
         }
     }
 
@@ -5284,11 +5278,12 @@ impl Bank {
     pub fn get_account_if(
         &self,
         pubkey: &Pubkey,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
         self.rc
             .accounts
             .load_with_filter(&self.ancestors, pubkey, Some(load_filter))
+            .into_option()
             .map(|(acc, _slot)| acc)
     }
 
@@ -5307,10 +5302,6 @@ impl Bank {
         self.rc
             .accounts
             .load_by_program(&self.ancestors, self.bank_id, program_id)
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.rc.accounts.account_indexes_include_key(key)
     }
 
     // Scans all the accounts this bank can load, applying `scan_func`
@@ -6676,19 +6667,14 @@ impl Bank {
         self.collector_fee_details.read().unwrap().clone()
     }
 
-    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering
-    /// under the current feature set. When `alpenglow` is active the threshold
-    /// also includes one epoch's worth of VAT burn.
+    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering.
+    /// The threshold includes one epoch's worth of VAT burn.
     pub fn minimum_vote_account_balance_for_vat(&self) -> u64 {
         let vote_account_rent_exempt_minimum = self
             .rent_collector
             .rent
             .minimum_balance(VoteStateV4::size_of());
-        if self.feature_set.snapshot().alpenglow {
-            vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
-        } else {
-            vote_account_rent_exempt_minimum
-        }
+        vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
     }
 
     /// Returns the `Stakes` as filtered by SIMD-0357
@@ -6740,11 +6726,6 @@ impl Bank {
             bank.hash().as_ref(),
         ]));
         bank.set_block_id(Some(block_id));
-    }
-
-    pub(crate) fn get_alpenglow_migration_slot(&self) -> Option<Slot> {
-        let genesis_cert = self.get_alpenglow_genesis_certificate()?;
-        Some(genesis_cert.block.slot)
     }
 
     /// Signals to the accounts lt hash manager that this bank has reached the end

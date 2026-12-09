@@ -2,6 +2,7 @@ use {
     agave_feature_set as feature_set,
     solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_feature_gate_interface::{self as feature, Feature},
+    solana_genesis_config::GenesisConfig,
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_keypair::Keypair,
@@ -18,7 +19,7 @@ use {
     solana_runtime::{
         bank::{Bank, test_utils::goto_end_of_slot},
         bank_forks::BankForks,
-        genesis_utils::activate_feature,
+        genesis_utils::{activate_feature, add_genesis_vote_reward_account},
         loader_utils::{create_buffer_with_elf, create_program_with_elf},
         program_cache_utils::{EntryType, ExpectedEntry, assert_cache_contents, current_env},
     },
@@ -45,12 +46,17 @@ use {
     test_case::test_case,
 };
 
+fn create_genesis_config(lamports: u64) -> (GenesisConfig, Keypair) {
+    let (mut genesis_config, mint_keypair) = solana_genesis_config::create_genesis_config(lamports);
+    add_genesis_vote_reward_account(&mut genesis_config);
+    (genesis_config, mint_keypair)
+}
+
 #[test]
 fn test_bank_load_program() {
     agave_logger::setup();
 
-    let (genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000_000);
+    let (genesis_config, mint_keypair) = create_genesis_config(1_000_000_000);
     let bank = Bank::new_for_tests(&genesis_config);
     let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
     goto_end_of_slot(bank.clone());
@@ -111,8 +117,7 @@ fn test_ebpp_feature_activation() {
     agave_logger::setup();
 
     // Bank Setup
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     genesis_config
         .accounts
         .remove(&feature_set::disable_sbpf_v0_execution::id());
@@ -248,8 +253,7 @@ fn test_ebpp_epoch_transition(single_program_runtime_environment: bool) {
     agave_logger::setup();
 
     // Bank Setup
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     genesis_config
         .accounts
         .remove(&feature_set::disable_fees_sysvar::id());
@@ -421,8 +425,7 @@ fn test_ebpp_late_activation() {
     agave_logger::setup();
 
     // Bank Setup
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     genesis_config
         .accounts
         .remove(&feature_set::disable_sbpf_v0_execution::id());
@@ -599,8 +602,7 @@ fn test_ebpp_revoked_activation() {
     agave_logger::setup();
 
     // Bank Setup
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     genesis_config
         .accounts
         .remove(&feature_set::disable_sbpf_v0_execution::id());
@@ -752,8 +754,7 @@ fn test_ebpp_late_deployment() {
     // invoking the program must still run the redeployed bytes.
     agave_logger::setup();
 
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     genesis_config
         .accounts
         .remove(&feature_set::enable_sha512_syscall::id());
@@ -970,8 +971,7 @@ fn test_sbpf_v0_deploy_in_last_slot_before_feature_activation(
     // In the final slot of an epoch where a program runtime feature was
     // activated, deployments are verified against the *upcoming* feature set,
     // or against the *current* one under SIMD-0688.
-    let (mut genesis_config, mint_keypair) =
-        solana_genesis_config::create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
+    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000 * LAMPORTS_PER_SOL);
     for feature_id in [
         feature_set::disable_sbpf_v0_execution::id(),
         feature_set::reenable_sbpf_v0_execution::id(),

@@ -14,7 +14,7 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
-    solana_runtime::bank::Bank,
+    solana_runtime::{bank::Bank, genesis_utils::add_genesis_vote_reward_account},
     solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
     solana_sdk_ids::{bpf_loader_upgradeable, secp256k1_program},
     solana_signer::Signer,
@@ -44,6 +44,7 @@ impl TestSetup {
     fn new() -> Self {
         let (mut genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
         genesis_config.rent = Rent::default();
+        add_genesis_vote_reward_account(&mut genesis_config);
         Self {
             genesis_config,
             mint_keypair,

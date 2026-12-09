@@ -1077,7 +1077,6 @@ impl Validator {
                 blockstore.clone(),
                 Some(replay_wakeup_sender),
                 &leader_schedule_cache,
-                &genesis_config.poh_config,
                 exit.clone(),
             )
         };
