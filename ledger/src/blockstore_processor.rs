@@ -45,6 +45,7 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_measure::measure::Measure,
+    solana_program_runtime::execution_budget::get_max_instruction_stack_depth,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, BankId},
@@ -1855,6 +1856,7 @@ fn confirm_slot_entries(
             return Err(err.into());
         }
     };
+
     let mut replay_timer = Measure::start("replay_elapsed");
     let SpeculativeJitCandidates {
         top_level_programs,
@@ -1962,6 +1964,7 @@ fn speculative_jit_candidates(
     bank: &BankWithScheduler,
     entries: &[EntryType<ReplayTransaction>],
 ) -> SpeculativeJitCandidates {
+    let max_guess_candidates_per_tx = max_guess_candidates_per_tx(bank);
     let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
     let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
     {
@@ -1987,6 +1990,7 @@ fn speculative_jit_candidates(
                                     && !tx.is_writable(*index)
                                     && !builtins.contains(key)
                             })
+                            .take(max_guess_candidates_per_tx.get())
                             .map(|(_, key)| *key),
                     );
                 }
@@ -2000,6 +2004,16 @@ fn speculative_jit_candidates(
         top_level_programs,
         guess_program_candidates,
     }
+}
+
+fn max_guess_candidates_per_tx(bank: &BankWithScheduler) -> NonZeroUsize {
+    // Cap the number of guesses per transaction to the CPI limit (stack depth
+    // - 1).
+    NonZeroUsize::new(
+        get_max_instruction_stack_depth(bank.feature_set.snapshot().raise_cpi_nesting_limit_to_8)
+            .saturating_sub(1),
+    )
+    .unwrap()
 }
 
 // Special handling required for processing the entries in slot 0
