@@ -596,7 +596,7 @@ impl ParentInfo {
         let parent_info = ParentInfo {
             parent_block: Block {
                 slot: parent_slot,
-                block_id: BlockId::from(slot_meta.parent_block_id),
+                block_id: slot_meta.parent_block_id,
             },
             replay_fec_set_index: slot_meta.replay_fec_set_index,
         };
@@ -2179,7 +2179,7 @@ impl Blockstore {
             // leaf to be hashed with itself during tree construction).
             .chain(std::iter::once(Ok(hashv(&[
                 &parent_slot.to_le_bytes(),
-                parent_block_id.as_ref(),
+                parent_block_id.as_bytes(),
                 &fec_set_count.to_le_bytes(),
             ]))));
 
@@ -2255,7 +2255,7 @@ impl Blockstore {
         slot: Slot,
         location: BlockLocation,
         slot_metas: Option<&HashMap<(BlockLocation, Slot), SlotMetaWorkingSetEntry>>,
-    ) -> Result<Option<(Option<Slot>, Hash)>> {
+    ) -> Result<Option<(Option<Slot>, BlockId)>> {
         if let Some(working_entry) = slot_metas.and_then(|sm| sm.get(&(location, slot))) {
             // First check the tracker if available
             let entry = RefCell::borrow(&*working_entry.new_slot_meta);
