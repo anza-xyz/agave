@@ -192,6 +192,7 @@ new_without_default = "allow"
 
 [workspace.dependencies]
 Inflector = "0.11.4"
+additive-fft-reed-solomon = "0.3.3"
 agave-banking-stage-ingress-types = { path = "banking-stage-ingress-types", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
@@ -317,7 +318,7 @@ openssl = "0.10.82"
 parking_lot = "0.13"
 pickledb = { version = "0.5.1", default-features = false }
 predicates = "3.1"
-pretty-hex = "0.4.3"
+pretty-hex = "0.5.2"
 pretty_assertions = "1.4.1"
 proptest = "1.11"
 prost = "0.14.6"
@@ -330,7 +331,6 @@ quinn-proto = { package = "anza-quinn-proto", version = "=0.11.19-vendor.2" }
 rand = "0.9.4"
 rand_chacha = "0.9.0"
 rayon = "1.12.0"
-reed-solomon-erasure = "6.0.0"
 regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false }
 reqwest-middleware = "0.4.2"
