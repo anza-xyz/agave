@@ -386,15 +386,10 @@ impl VoteStateHandler {
 
     pub fn deinitialize_vote_account_state(
         vote_account: &mut BorrowedInstructionAccount,
-        target_version: VoteStateTargetVersion,
     ) -> Result<(), InstructionError> {
-        match target_version {
-            VoteStateTargetVersion::V4 => {
-                // As per SIMD-0185, clear the entire account.
-                vote_account.get_data_mut()?.fill(0);
-                Ok(())
-            }
-        }
+        // As per SIMD-0185, clear the entire account.
+        vote_account.get_data_mut()?.fill(0);
+        Ok(())
     }
 
     pub fn check_vote_account_length(
@@ -1164,11 +1159,7 @@ mod tests {
             .unwrap();
 
         // Deinitialize.
-        VoteStateHandler::deinitialize_vote_account_state(
-            &mut vote_account,
-            VoteStateTargetVersion::V4,
-        )
-        .unwrap();
+        VoteStateHandler::deinitialize_vote_account_state(&mut vote_account).unwrap();
 
         // Per SIMD-0185, V4 should completely zero out the account data.
         let account_data = vote_account.get_data();
