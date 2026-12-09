@@ -78,7 +78,6 @@ impl ReadOp {
         data_offset: u64,
         data_len: usize,
     ) -> Self {
-        let data_entry_fixed_size = account.accessor.accounts_file().data_entry_fixed_size();
         Self {
             account,
             pushed: Instant::now(),
@@ -87,6 +86,26 @@ impl ReadOp {
                 data_offset,
                 data_len,
                 data: Vec::with_capacity(data_len),
+            }),
+        }
+    }
+
+    /// The read of the fixed portion of a split file's data entry, after its `data`
+    fn new_data_entry_fixed_read(
+        account: AccountRead,
+        account_meta: AccountMetaOwned,
+        data: Vec<u8>,
+        data_offset: u64,
+    ) -> Self {
+        let data_entry_fixed_size = account.accessor.accounts_file().data_entry_fixed_size();
+        Self {
+            account,
+            pushed: Instant::now(),
+            read: Read::DataEntryFixed(DataEntryFixedOp {
+                account_meta,
+                data_offset,
+                data_len: data.len(),
+                data,
                 data_entry_fixed: vec![0; data_entry_fixed_size],
             }),
         }
@@ -115,10 +134,8 @@ impl ReadOp {
                 let (completed, buffer) = op.complete(account, result);
                 (completed, Some(buffer))
             }
-            Read::Data(op) => {
-                let account_data = op.complete(&account, result);
-                (Completed::Account(account, account_data), None)
-            }
+            Read::Data(op) => (op.complete(account, result), None),
+            Read::DataEntryFixed(op) => (op.complete(account, result), None),
         }
     }
 }
@@ -127,8 +144,10 @@ impl ReadOp {
 pub enum Completed {
     /// the account, or why it could not be read
     Account(AccountRead, Result<AccountSharedData, AccountsFileError>),
-    /// the account's data entry still needs reading
+    /// the account's data still needs reading
     DataRead(ReadOp),
+    /// the fixed portion of the account's split-file data entry still needs reading
+    DataEntryFixedRead(ReadOp),
 }
 
 #[cfg(target_os = "linux")]
@@ -137,7 +156,7 @@ impl RingFileRead for ReadOp {
         let accounts = self.account.accessor.accounts_file();
         match &self.read {
             Read::MetaEntry(_) => accounts.meta_entry_file().0,
-            Read::Data(_) => {
+            Read::Data(_) | Read::DataEntryFixed(_) => {
                 accounts
                     .account_data_file()
                     .expect("a data entry read is of the data file")
@@ -150,13 +169,15 @@ impl RingFileRead for ReadOp {
         match &self.read {
             Read::MetaEntry(op) => op.file_offset,
             Read::Data(op) => op.data_offset,
+            Read::DataEntryFixed(op) => op.data_offset + op.data_len as u64,
         }
     }
 
-    fn buffers(&mut self) -> [&mut [u8]; 2] {
+    fn buffer(&mut self) -> &mut [u8] {
         match &mut self.read {
-            Read::MetaEntry(op) => op.buffers(),
-            Read::Data(op) => op.buffers(),
+            Read::MetaEntry(op) => op.buffer(),
+            Read::Data(op) => op.buffer(),
+            Read::DataEntryFixed(op) => op.buffer(),
         }
     }
 
@@ -169,6 +190,7 @@ impl RingFileRead for ReadOp {
 enum Read {
     MetaEntry(MetaEntryOp),
     Data(DataOp),
+    DataEntryFixed(DataEntryFixedOp),
 }
 
 /// Reads an account's meta entry into its buffer
@@ -180,10 +202,9 @@ struct MetaEntryOp {
 }
 
 impl MetaEntryOp {
-    fn buffers(&mut self) -> [&mut [u8]; 2] {
+    fn buffer(&mut self) -> &mut [u8] {
         // SAFETY: the read only writes the bytes, and completion reads only those it wrote
-        let bytes = unsafe { self.buffer.bytes_mut(self.read_len) };
-        [bytes, &mut []]
+        unsafe { self.buffer.bytes_mut(self.read_len) }
     }
 
     /// Finishes the account or returns the read of its data entry, and gives back the buffer
@@ -229,55 +250,101 @@ impl MetaEntryOp {
     }
 }
 
-/// Reads an account's data into its own buffer, followed by the fixed portion of a split file's
-/// data entry
+/// Reads an account's data into its own buffer
 struct DataOp {
     account_meta: AccountMetaOwned,
     data_offset: u64,
     data_len: usize,
     data: Vec<u8>,
-    /// the fixed portion of a split file's data entry. Empty for an append vec.
-    data_entry_fixed: Vec<u8>,
 }
 
 impl DataOp {
-    /// `data`'s spare capacity, then `data_entry_fixed`
-    fn buffers(&mut self) -> [&mut [u8]; 2] {
+    /// `data`'s spare capacity
+    fn buffer(&mut self) -> &mut [u8] {
         // SAFETY: `data` has `data_len` bytes of spare capacity. The read only writes them, and
         // completion reads only those it wrote.
-        let data = unsafe { slice::from_raw_parts_mut(self.data.as_mut_ptr(), self.data_len) };
-        [data, &mut self.data_entry_fixed]
+        unsafe { slice::from_raw_parts_mut(self.data.as_mut_ptr(), self.data_len) }
     }
 
     /// The account, or why the read is incomplete or not its
-    fn complete(
-        self,
-        account: &AccountRead,
-        result: io::Result<usize>,
-    ) -> Result<AccountSharedData, AccountsFileError> {
+    fn complete(self, account: AccountRead, result: io::Result<usize>) -> Completed {
+        let Self {
+            account_meta,
+            data_offset,
+            data_len,
+            mut data,
+        } = self;
+
+        let result = result
+            .map_err(AccountsFileError::from)
+            .and_then(|bytes_read| {
+                if bytes_read == data_len {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
+                }
+            });
+        match result {
+            Ok(()) => {
+                // SAFETY: the check above confirmed the read filled all `data_len` bytes of spare
+                // capacity
+                unsafe { data.set_len(data_len) };
+                if account.accessor.accounts_file().data_entry_fixed_size() == 0 {
+                    Completed::Account(account, Ok(account_meta.into_account_shared_data(data)))
+                } else {
+                    Completed::DataEntryFixedRead(ReadOp::new_data_entry_fixed_read(
+                        account,
+                        account_meta,
+                        data,
+                        data_offset,
+                    ))
+                }
+            }
+            // the read failed or came up short
+            Err(err) => Completed::Account(account, Err(err)),
+        }
+    }
+}
+
+/// Reads the fixed portion of a split file's data entry, which follows the account's data
+struct DataEntryFixedOp {
+    account_meta: AccountMetaOwned,
+    data_offset: u64,
+    data_len: usize,
+    data: Vec<u8>,
+    /// the fixed portion of the data entry
+    data_entry_fixed: Vec<u8>,
+}
+
+impl DataEntryFixedOp {
+    fn buffer(&mut self) -> &mut [u8] {
+        &mut self.data_entry_fixed
+    }
+
+    /// The account, or why the read is incomplete or not its
+    fn complete(self, account: AccountRead, result: io::Result<usize>) -> Completed {
         let Self {
             account_meta,
             data_offset: _,
             data_len,
-            mut data,
+            data,
             data_entry_fixed,
         } = self;
         let accounts = account.accessor.accounts_file();
-        result
+        let checked = result
             .map_err(AccountsFileError::from)
             .and_then(|bytes_read| {
                 accounts.validate_data_entry_read(
                     &account.pubkey,
                     data_len,
-                    bytes_read,
+                    data_len + bytes_read,
                     &data_entry_fixed,
                 )
-            })
-            .map(|()| {
-                // SAFETY: the check above confirmed the read filled all `data_len` bytes of spare
-                // capacity
-                unsafe { data.set_len(data_len) };
-                account_meta.into_account_shared_data(data)
-            })
+            });
+        match checked {
+            Ok(()) => Completed::Account(account, Ok(account_meta.into_account_shared_data(data))),
+            // the read failed, came up short, or the data entry is not this account's
+            Err(err) => Completed::Account(account, Err(err)),
+        }
     }
 }

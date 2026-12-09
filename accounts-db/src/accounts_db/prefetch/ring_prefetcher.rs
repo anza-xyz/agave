@@ -182,6 +182,10 @@ impl RingPrefetcher {
                     self.reader.push(data_read)?;
                     self.reader.submit()?;
                 }
+                Completed::DataEntryFixedRead(data_entry_fixed_read) => {
+                    self.reader.push(data_entry_fixed_read)?;
+                    self.reader.submit()?;
+                }
             }
         }
         Ok(())
