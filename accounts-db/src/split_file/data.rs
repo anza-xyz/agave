@@ -332,24 +332,45 @@ fn validate_data_entry(
     Ok(())
 }
 
-/// Checks a read of `expected_data_len` bytes of data followed by the fixed portion of the data
-/// entry, into `data_entry_fixed`
-pub fn validate_data_entry_bytes(
-    data_entry_fixed: &[u8],
+/// Checks `fixed_bytes`, a data entry's fixed portion, is complete and is `expected_address`'s
+/// entry of `expected_data_len` bytes of data
+pub fn validate_data_entry_fixed(
+    fixed_bytes: &[u8],
     expected_address: &Pubkey,
     expected_data_len: DataLen,
-    num_bytes_read: usize,
 ) -> Result<(), ReadDataEntryError> {
-    let expected_num_bytes_read = expected_data_len.0 as usize + DATA_ENTRY_FIXED_SIZE;
-    if num_bytes_read != expected_num_bytes_read {
+    if fixed_bytes.len() != DATA_ENTRY_FIXED_SIZE {
         return Err(ReadDataEntryError::ShortRead {
-            expected: expected_num_bytes_read,
-            actual: num_bytes_read,
+            expected: DATA_ENTRY_FIXED_SIZE,
+            actual: fixed_bytes.len(),
         });
     }
-    let mut data_entry = DataEntrySerde::default();
-    as_bytes_mut(&mut data_entry).copy_from_slice(data_entry_fixed);
-    validate_data_entry(&data_entry, expected_address, expected_data_len)
+
+    let actual_data_len_bytes = &fixed_bytes[DATA_ENTRY_OFFSET_OF_DATA_LEN..][..size_of::<u32>()];
+    let actual_data_len = u32::from_le_bytes(
+        actual_data_len_bytes
+            .try_into()
+            .expect("data_len field has a fixed size"),
+    );
+    if actual_data_len != expected_data_len.0 {
+        return Err(ReadDataEntryError::DataLenMismatch {
+            expected: expected_data_len.0,
+            actual: actual_data_len,
+        });
+    }
+
+    let address_bytes = &fixed_bytes[DATA_ENTRY_OFFSET_OF_ADDRESS..][..size_of::<Pubkey>()];
+    if address_bytes != expected_address.as_ref() {
+        // There is an address mismatch, so now read the stored address and put it in the error.
+        // This way we do not copy the stored address out unnecessarily.
+        // SAFETY: `address_bytes` is `size_of::<Pubkey>()` bytes, and the read is unaligned
+        let actual: Pubkey = unsafe { ptr::read_unaligned(address_bytes.as_ptr().cast()) };
+        return Err(ReadDataEntryError::AddressMismatch {
+            expected: *expected_address,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 /// Parses a complete data entry from a buffered-reader slice and returns the account data without
@@ -368,31 +389,11 @@ pub fn parse_data_entry<'a>(
         });
     }
 
-    let fixed_bytes = &bytes[data_len..stored_size];
-    let actual_data_len_bytes = &fixed_bytes[DATA_ENTRY_OFFSET_OF_DATA_LEN..][..size_of::<u32>()];
-    let actual_data_len = u32::from_le_bytes(
-        actual_data_len_bytes
-            .try_into()
-            .expect("data_len field has a fixed size"),
-    );
-    if actual_data_len != expected_data_len.0 {
-        return Err(ReadDataEntryError::DataLenMismatch {
-            expected: expected_data_len.0,
-            actual: actual_data_len,
-        });
-    }
-
-    let address_bytes = &fixed_bytes[DATA_ENTRY_OFFSET_OF_ADDRESS..][..size_of::<Pubkey>()];
-    if address_bytes != expected_address.as_ref() {
-        // There is an address mismatch, so now read the stored address and put it in the error.
-        // This way we do not copy the stored address out unnecessarily.
-        let actual: Pubkey = unsafe { ptr::read_unaligned(address_bytes.as_ptr().cast()) };
-        return Err(ReadDataEntryError::AddressMismatch {
-            expected: *expected_address,
-            actual,
-        });
-    }
-
+    validate_data_entry_fixed(
+        &bytes[data_len..stored_size],
+        expected_address,
+        expected_data_len,
+    )?;
     Ok(&bytes[..data_len])
 }
 
@@ -437,7 +438,7 @@ pub struct DataHeader {
 /// Used for writing to/reading from disk.
 /// The account data directly precedes.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DataEntrySerde {
     data_len: u32,
     address: Pubkey,
