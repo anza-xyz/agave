@@ -6668,3 +6668,18 @@ fn test_lt_hash_account_matches_streamed_input() {
         );
     }
 }
+
+#[test]
+fn test_lt_hash_input_len_matches_written_input() {
+    let pubkey = Pubkey::new_unique();
+    for data_len in [0, 1, 1000] {
+        let account = AccountSharedData::new_with_data(1, vec![0; data_len], &pubkey);
+        let sink = blake3::Hasher::new();
+        let hasher = AccountsDb::write_account_hash_input(&account, &pubkey, sink);
+        let input_len = AccountsDb::lt_hash_input_len(&account);
+        assert_eq!(input_len, hasher.count() as usize);
+    }
+
+    let zero_lamport_account = AccountSharedData::new_with_data(0, vec![0; 1000], &pubkey);
+    assert_eq!(AccountsDb::lt_hash_input_len(&zero_lamport_account), 0);
+}

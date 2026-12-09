@@ -124,6 +124,9 @@ const SHRINK_INSERT_ANCIENT_THRESHOLD: usize = 10;
 /// dropped from it: reading one back from storage copies megabytes
 const MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH: usize = 1024 * 1024;
 
+/// Length of the account metadata fields in the lattice hash input, i.e. all but the data.
+const ACCOUNT_HASH_INPUT_METADATA_LEN: usize = 73;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanAccountStorageData {
     /// callback for accounts in storage will not include `data`
@@ -2857,6 +2860,15 @@ impl AccountsDb {
             return;
         }
         Self::write_account_hash_input(account, pubkey, accumulator.start_message()).finish();
+    }
+
+    /// Returns the number of bytes hashed for `account`.
+    /// Zero-lamport accounts skip hashing, so their length is zero.
+    pub fn lt_hash_input_len(account: &AccountSharedData) -> usize {
+        if account.lamports() == 0 {
+            return 0;
+        }
+        ACCOUNT_HASH_INPUT_METADATA_LEN + account.data().len()
     }
 
     /// The single source of truth for the per-account hash input layout.
