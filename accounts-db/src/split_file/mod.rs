@@ -10,7 +10,7 @@ use {
         common::{DataLen, DataRef, ExternalDataOffset, FileOffset},
         data::{
             calculate_data_entry_stored_size, create_data_file, parse_data_entry, read_data_entry,
-            read_data_header, validate_data_entry_bytes, validate_data_entry_offset,
+            read_data_header, validate_data_entry_fixed, validate_data_entry_offset,
             write_data_entry,
         },
         meta::{
@@ -505,22 +505,20 @@ impl SplitFile {
         })
     }
 
-    /// Checks a data entry read: `data_len` bytes of data, then the fixed portion into
-    /// `data_entry_fixed`
-    pub fn validate_data_entry_read(
+    /// Checks `data_entry_fixed`, a read of a data entry's fixed portion, is complete and is
+    /// `address`'s entry of `data_len` bytes of data
+    pub fn validate_data_entry_fixed(
         &self,
         address: &Pubkey,
         data_len: usize,
-        num_bytes_read: usize,
         data_entry_fixed: &[u8],
     ) -> Result<(), SplitFileError> {
         // the data length came from the meta entry's DataLen
         let data_len = DataLen(data_len as u32);
-        Ok(validate_data_entry_bytes(
+        Ok(validate_data_entry_fixed(
             data_entry_fixed,
             address,
             data_len,
-            num_bytes_read,
         )?)
     }
 

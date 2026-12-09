@@ -332,12 +332,9 @@ impl DataEntryFixedOp {
         let checked = result
             .map_err(AccountsFileError::from)
             .and_then(|bytes_read| {
-                accounts.validate_data_entry_read(
-                    &account.pubkey,
-                    data_len,
-                    data_len + bytes_read,
-                    &data_entry_fixed,
-                )
+                // a read never reports more bytes than its buffer holds
+                let read = &data_entry_fixed[..bytes_read.min(data_entry_fixed.len())];
+                accounts.validate_data_entry_fixed(&account.pubkey, data_len, read)
             });
         match checked {
             Ok(()) => Completed::Account(account, Ok(account_meta.into_account_shared_data(data))),

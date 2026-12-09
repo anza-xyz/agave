@@ -304,30 +304,22 @@ impl AccountsFile {
         }
     }
 
-    /// Checks that a data entry read is complete and is `address`'s. The read is `data_len` bytes
-    /// of data, then `data_entry_fixed_size()` bytes into `data_entry_fixed`.
-    pub(crate) fn validate_data_entry_read(
+    /// Checks `data_entry_fixed`, a read of a split file's data entry fixed portion, is complete
+    /// and is `address`'s entry of `data_len` bytes of data. An append vec has no fixed portion,
+    /// so it errors.
+    pub(crate) fn validate_data_entry_fixed(
         &self,
         address: &Pubkey,
         data_len: usize,
-        num_bytes_read: usize,
         data_entry_fixed: &[u8],
     ) -> Result<()> {
         match self {
-            // an append vec has no fixed portion to check
             Self::AppendVec(av) => {
-                if num_bytes_read == data_len {
-                    Ok(())
-                } else {
-                    Err(AppendVecError::IncorrectLayout(av.path().to_path_buf()).into())
-                }
+                Err(AppendVecError::IncorrectLayout(av.path().to_path_buf()).into())
             }
-            Self::Split(split) => Ok(split.validate_data_entry_read(
-                address,
-                data_len,
-                num_bytes_read,
-                data_entry_fixed,
-            )?),
+            Self::Split(split) => {
+                Ok(split.validate_data_entry_fixed(address, data_len, data_entry_fixed)?)
+            }
         }
     }
 }
