@@ -124,6 +124,7 @@ dependencies = [
  "solana-signer",
  "solana-signer-store",
  "solana-streamer",
+ "solana-vote-keys",
  "thiserror 2.0.21",
  "tokio",
  "wincode",
@@ -11467,6 +11468,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-vote-keys"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "065767486ad35b79a7a3b22ad38aa0fd9417527de66f203f3d0ed3c51fe0ddc0"
+dependencies = [
+ "solana-address 2.9.1",
+]
+
+[[package]]
 name = "solana-vote-program"
 version = "5.0.0-alpha.2"
 dependencies = [
@@ -12034,7 +12044,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.0",
