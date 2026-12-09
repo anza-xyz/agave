@@ -177,13 +177,8 @@ impl RingPrefetcher {
                         &mut self.pass_stats,
                     );
                 }
-                Completed::DataRead(data_read) => {
-                    // the data entry read finishes the account
-                    self.reader.push(data_read)?;
-                    self.reader.submit()?;
-                }
-                Completed::DataEntryFixedRead(data_entry_fixed_read) => {
-                    self.reader.push(data_entry_fixed_read)?;
+                Completed::NextRead(next_read) => {
+                    self.reader.push(next_read)?;
                     self.reader.submit()?;
                 }
             }
