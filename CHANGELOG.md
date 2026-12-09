@@ -65,6 +65,8 @@ Release channels have their own copy of this changelog:
   * `--account-indexes`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
+* Deprecated `--accounts-index-scan-results-limit-mb`. The flag is still accepted
+  and has no effect.
 
 #### Changes
 
