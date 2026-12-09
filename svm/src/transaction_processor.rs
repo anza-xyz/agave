@@ -1077,8 +1077,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
     /// compiling the same program again.
     /// Account data is resolved once so cache matching and compilation use the same version.
     ///
-    /// Neither counts program uses nor evicts the global program cache, both are left to
-    /// execution.
+    /// Does not evict the global program cache, leaving that to execution.
     ///
     /// `should_stop` is checked before loading the accounts of each program and before compiling
     /// each program. When it returns `true`, the remaining programs are skipped.
