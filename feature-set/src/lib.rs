@@ -1042,10 +1042,6 @@ pub mod remove_bpf_loader_incorrect_program_id {
     solana_pubkey::declare_id!("2HmTkCj9tXuPE4ueHzdD7jPeMf9JGCoZh5AsyoATiWEe");
 }
 
-pub mod include_loaded_accounts_data_size_in_fee_calculation {
-    solana_pubkey::declare_id!("EaQpmC6GtRssaZ3PCUM5YksGqUdMLeZ46BQXYtHYakDS");
-}
-
 pub mod native_programs_consume_cu {
     solana_pubkey::declare_id!("8pgXCMNXC8qyEFypuwpXyRxLXZdpM4Qo72gJ6k87A6wL");
 }
@@ -2241,10 +2237,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             remove_bpf_loader_incorrect_program_id::id(),
             "stop incorrectly throwing IncorrectProgramId in bpf_loader #30747",
-        ),
-        (
-            include_loaded_accounts_data_size_in_fee_calculation::id(),
-            "include transaction loaded accounts data size in base fee calculation #30657",
         ),
         (
             native_programs_consume_cu::id(),
