@@ -78,7 +78,6 @@ impl AccountFromMetaEntry<'_> {
 }
 
 /// An account's fields from its meta entry, without its data
-#[derive(Clone, Copy)]
 pub struct AccountMetaOwned {
     pub lamports: u64,
     pub owner: Pubkey,
