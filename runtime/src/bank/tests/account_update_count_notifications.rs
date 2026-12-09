@@ -313,8 +313,7 @@ fn test_restored_frozen_bank_does_not_emit_live_count() {
     f.bank.force_flush_accounts_cache();
     let mut buf = Vec::new();
     crate::serde_snapshot::bank_to_stream(&mut std::io::BufWriter::new(&mut buf), &f.bank).unwrap();
-    let (mut fields, _) =
-        fields_from_stream(&mut std::io::BufReader::new(Cursor::new(buf))).unwrap();
+    let mut fields = fields_from_stream(&mut std::io::BufReader::new(Cursor::new(buf))).unwrap();
     fields.bank_hash_stats = f.bank.get_bank_hash_stats();
     let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
         .into_iter()

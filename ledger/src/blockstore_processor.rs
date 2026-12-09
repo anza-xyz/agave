@@ -77,6 +77,7 @@ use {
             Arc, OnceLock, RwLock,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        task::Poll,
         thread,
         time::{Duration, Instant},
     },
@@ -316,10 +317,7 @@ pub enum BlockstoreProcessorError {
 
 impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
     fn from(err: BlockComponentProcessorError) -> Self {
-        match err {
-            BlockComponentProcessorError::TransactionExecution(err) => err.into(),
-            err => Self::BlockComponentProcessor(err),
-        }
+        Self::BlockComponentProcessor(err)
     }
 }
 
@@ -527,16 +525,26 @@ pub fn process_blockstore_from_root(
     Ok(())
 }
 
-/// Verify that a segment of entries has the correct number of ticks and hashes
+/// Verifies that `entries` have the correct number of ticks and hashes per tick.
+///
+/// An Alpenglow block has exactly one tick, the alpentick, which must be its final entry, and every
+/// entry must have `num_hashes == 1`. That requirement replaces the `hashes_per_tick` check, which
+/// is skipped, so `tick_hash_count` is left unchanged.
+///
+/// `tick_height` is the bank's tick height before `entries`. It starts at `max_tick_height - 1`
+/// (see [`set_alpenglow_ticks`]). It is `max_tick_height` once the alpentick has been replayed,
+/// even before [`finish_slot_replay`] registers it on `bank`, so it can be one more than
+/// `bank.tick_height()`.
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn verify_ticks<D: AsRef<[u8]>>(
     bank: &Bank,
+    tick_height: u64,
     entries: &[EntryView<D>],
     slot_full: bool,
     tick_hash_count: &mut u64,
     migration_status: &MigrationStatus,
 ) -> std::result::Result<(), BlockError> {
-    let next_bank_tick_height = bank.tick_height() + entries.tick_count();
+    let next_bank_tick_height = tick_height + entries.tick_count();
     let max_bank_tick_height = bank.max_tick_height();
 
     if next_bank_tick_height > max_bank_tick_height {
@@ -618,7 +626,8 @@ fn confirm_full_slot(
 
     timing.accumulate(&confirmation_timing.batch_execute.totals);
 
-    if !bank.is_complete() {
+    // Equivalent to `bank.is_complete()` once the final tick is registered by `finish_slot_replay()`.
+    if progress.tick_height(bank) != bank.max_tick_height() {
         return Err(BlockstoreProcessorError::InvalidBlock(
             BlockError::Incomplete,
         ));
@@ -628,6 +637,9 @@ fn confirm_full_slot(
         timing.accumulate(&execute_time);
         result?;
     }
+
+    finish_slot_replay(bank, progress)?;
+    debug_assert!(bank.is_complete());
 
     progress.wait_for_all_verification_results(&mut 0, &mut 0)
 }
@@ -938,6 +950,9 @@ pub struct ConfirmationProgress {
     pub num_entries: usize,
     pub num_txs: usize,
     async_verification: Option<AsyncVerificationProgress>,
+    /// Hash of the bank's final tick, which was replayed but is yet to be registered by
+    /// [`finish_slot_replay`].
+    final_tick_hash: Option<Hash>,
 }
 
 impl ConfirmationProgress {
@@ -962,6 +977,37 @@ impl ConfirmationProgress {
             last_entry,
             async_verification,
             ..Self::default()
+        }
+    }
+
+    /// Returns whether all of the bank's entries were processed and its transactions scheduled for
+    /// execution, such that only [`finish_slot_replay`] remains to be called once those
+    /// transactions have finished executing (see [`Self::poll_ready_to_finish`]).
+    pub fn is_pending_finish(&self) -> bool {
+        self.final_tick_hash.is_some()
+    }
+
+    /// Polls whether the replay of `bank` is ready to be finished by [`finish_slot_replay`], i.e.
+    /// all of its entries were processed and its transactions have finished executing, without
+    /// blocking.
+    ///
+    /// Once the replay is pending finish, this ends the scheduler session of `bank` (see
+    /// [`BankWithScheduler::poll_scheduler_session_ending`]). Before that, this returns
+    /// [`Poll::Pending`] without touching the scheduler, since more transactions may still be
+    /// scheduled.
+    pub fn poll_ready_to_finish(&self, bank: &BankWithScheduler) -> Poll<()> {
+        if !self.is_pending_finish() {
+            return Poll::Pending;
+        }
+        bank.poll_scheduler_session_ending()
+    }
+
+    /// The tick height of `bank` once its replayed ticks are all registered.
+    fn tick_height(&self, bank: &Bank) -> u64 {
+        if self.final_tick_hash.is_some() {
+            bank.tick_height() + 1
+        } else {
+            bank.tick_height()
         }
     }
 
@@ -1483,14 +1529,12 @@ pub fn confirm_slot(
                             allow_initial_update_parent,
                             finalization_cert_sender,
                             migration_status,
-                            &mut timing.batch_execute.totals,
                         )
                         .inspect_err(|err| {
                             if !matches!(
                                 err,
                                 BlockComponentProcessorError::AbandonedBank(_)
                                     | BlockComponentProcessorError::AlpenglowMigrationTransition
-                                    | BlockComponentProcessorError::TransactionExecution(_)
                             ) {
                                 warn!(
                                     "BlockComponentProcessor::on_marker() for slot {slot} failed \
@@ -1526,6 +1570,31 @@ pub fn confirm_slot(
         }
     }
 
+    Ok(())
+}
+
+/// Completes the replay of a bank whose entries were all processed by [`confirm_slot`], by applying
+/// its block footer and registering its final tick. This is a no-op if the bank's replay isn't
+/// pending finish (see [`ConfirmationProgress::is_pending_finish`]).
+///
+/// This modifies account state, so it must only be called once all of the bank's transactions have
+/// finished executing (see [`ConfirmationProgress::poll_ready_to_finish`]). The bank is complete
+/// afterwards.
+pub fn finish_slot_replay(
+    bank: &BankWithScheduler,
+    progress: &mut ConfirmationProgress,
+) -> result::Result<(), BlockstoreProcessorError> {
+    let Some(final_tick_hash) = progress.final_tick_hash.take() else {
+        return Ok(());
+    };
+
+    bank.block_component_processor
+        .write()
+        .unwrap()
+        .apply_pending_footer(bank)
+        .map_err(BlockComponentProcessorError::UpdateBankFooter)?;
+
+    bank.register_tick(&final_tick_hash);
     Ok(())
 }
 
@@ -1598,24 +1667,31 @@ fn confirm_slot_entries(
     );
 
     if !skip_verification {
+        let tick_height = progress.tick_height(bank);
         let tick_hash_count = &mut progress.tick_hash_count;
-        verify_ticks(bank, &entries, slot_full, tick_hash_count, migration_status).map_err(
-            |err| {
-                warn!(
-                    "{:#?}, slot: {}, entry len: {}, tick_height: {}, last entry: {}, \
-                     last_blockhash: {}, shred_index: {}, slot_full: {}",
-                    err,
-                    slot,
-                    num_entries,
-                    bank.tick_height(),
-                    progress.last_entry,
-                    bank.last_blockhash(),
-                    num_shreds,
-                    slot_full,
-                );
-                err
-            },
-        )?;
+        verify_ticks(
+            bank,
+            tick_height,
+            &entries,
+            slot_full,
+            tick_hash_count,
+            migration_status,
+        )
+        .map_err(|err| {
+            warn!(
+                "{:#?}, slot: {}, entry len: {}, tick_height: {}, last entry: {}, last_blockhash: \
+                 {}, shred_index: {}, slot_full: {}",
+                err,
+                slot,
+                num_entries,
+                tick_height,
+                progress.last_entry,
+                bank.last_blockhash(),
+                num_shreds,
+                slot_full,
+            );
+            err
+        })?;
     }
 
     let last_entry_hash = entries.last().map(|e| e.hash);
@@ -1663,7 +1739,6 @@ fn confirm_slot_entries(
     replay_timer.stop();
     *replay_elapsed += replay_timer.as_us();
 
-    // Submit verification before registering the final tick, which can wait for execution to finish.
     if let Some(verify_entries) = verify_entries {
         let start_hash = progress.last_entry;
         datapoint_debug!(
@@ -1690,13 +1765,14 @@ fn confirm_slot_entries(
             )?;
     }
 
-    let final_tick_hash = schedule_result?;
-    let mut replay_timer = Measure::start("replay_elapsed");
-    if let Some(hash) = final_tick_hash {
-        bank.register_tick(&hash);
+    // Registering the final tick waits for all of the block's transactions to finish executing.
+    // Defer it to `finish_slot_replay()`, so that the caller isn't blocked on execution.
+    if let Some(hash) = schedule_result? {
+        if progress.final_tick_hash.is_some() {
+            return Err(BlockError::TooManyTicks.into());
+        }
+        progress.final_tick_hash = Some(hash);
     }
-    replay_timer.stop();
-    *replay_elapsed += replay_timer.as_us();
 
     progress
         .collect_available_verification_results(poh_verify_elapsed, transaction_verify_elapsed)?;
@@ -1901,7 +1977,7 @@ fn process_next_slots(
                 let parent_block_id = bank.block_id();
                 if migration_status.should_allow_block_markers(*next_slot)
                     && bank.slot() != 0
-                    && parent_block_id != Some(BlockId::from(next_meta.parent_block_id))
+                    && parent_block_id != Some(next_meta.parent_block_id)
                 {
                     warn!(
                         "startup replay deferring slot {next_slot}: parent {} has block id {:?}, \
@@ -2512,7 +2588,7 @@ pub mod tests {
         },
         crossbeam_channel::bounded,
         rand::{Rng, rng},
-        solana_account::{AccountSharedData, WritableAccount},
+        solana_account::{AccountSharedData, WritableAccount, state_traits::StateMutWincode as _},
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_entry::{
             block_component::{
@@ -2527,6 +2603,8 @@ pub mod tests {
         solana_instruction_error::InstructionError,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
+        solana_loader_v3_interface::state::UpgradeableLoaderState,
+        solana_message::Message,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_program_runtime::{
             declare_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
@@ -2539,9 +2617,14 @@ pub mod tests {
                 InstalledSchedulerPool, MockInstalledScheduler, MockUninstalledScheduler,
                 SchedulerAborted, SchedulingContext,
             },
+            loader_utils::deploy_transaction,
+            program_cache_utils::{
+                EntryType as CacheEntryType, ExpectedEntry, assert_cache_contents, current_env,
+            },
             transaction_execution::TransactionStatusMessage,
         },
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_sdk_ids::bpf_loader_upgradeable,
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
@@ -4761,7 +4844,8 @@ pub mod tests {
         let (wait_result, _timings) = bank.wait_for_completed_scheduler().unwrap();
         result?;
         progress.wait_for_all_verification_results(&mut 0, &mut 0)?;
-        Ok(wait_result?)
+        wait_result?;
+        finish_slot_replay(&bank, progress)
     }
 
     fn confirm_slot_entries_for_tests(
@@ -5536,8 +5620,12 @@ pub mod tests {
 
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
         let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+        // Complete bank0, so that the alpentick is bank1's final tick
+        bank0.register_default_tick_for_test();
+        bank0.freeze();
         let mut bank1 = Bank::new_from_parent(bank0.clone(), SlotLeader::default(), 1);
         bank1.activate_feature(&agave_feature_set::alpenglow::id());
+        assert_eq!(bank1.tick_height() + 1, bank1.max_tick_height());
         assert!(
             bank1
                 .feature_set
@@ -5546,6 +5634,7 @@ pub mod tests {
         let bank1 = bank_forks.write().unwrap().insert(bank1);
         let (entry_notification_sender, entry_notification_receiver) =
             bounded::<EntryNotification>(2);
+        let mut progress = ConfirmationProgress::new(bank0.last_blockhash());
 
         confirm_slot(
             &blockstore,
@@ -5553,7 +5642,7 @@ pub mod tests {
             compute_shred_version(&genesis_config.hash(), None),
             &replay_verification_worker_pool,
             &mut ConfirmationTiming::default(),
-            &mut ConfirmationProgress::new(bank0.last_blockhash()),
+            &mut progress,
             true,
             Some(&entry_notification_sender),
             None,
@@ -5561,6 +5650,20 @@ pub mod tests {
             &MigrationStatus::post_migration_status(),
         )
         .unwrap();
+
+        // The footer and the final tick are only applied once execution completes
+        assert!(progress.is_pending_finish());
+        assert!(!bank1.is_complete());
+        assert_eq!(bank1.expected_bank_hash(), None);
+
+        assert!(bank1.poll_scheduler_session_ending().is_ready());
+        finish_slot_replay(&bank1, &mut progress).unwrap();
+        assert!(!progress.is_pending_finish());
+        assert!(bank1.is_complete());
+        assert_eq!(
+            bank1.expected_bank_hash(),
+            Some(Hash::new_from_array([42; 32]))
+        );
 
         let EntryNotification::BlockFooter {
             slot,
@@ -5902,7 +6005,7 @@ pub mod tests {
             meta.consumed = 1;
             meta.received = 1;
             meta.last_index = Some(0);
-            meta.parent_block_id = block_id.to_hash();
+            meta.parent_block_id = block_id;
             meta.replay_fec_set_index = 32;
             blockstore.put_meta(slot, &meta).unwrap();
         }
@@ -5999,5 +6102,283 @@ pub mod tests {
             ),
             Err(TransactionError::TooManyAccountLocks)
         );
+    }
+
+    fn create_genesis_config_with_buffers(buffers: &[Pubkey]) -> GenesisConfigInfo {
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/sbpfv3_return_ok.so");
+        let mut info = create_genesis_config_with_tower_leader(
+            1_000_000 * LAMPORTS_PER_SOL,
+            &Pubkey::new_unique(),
+            50,
+        );
+        info.genesis_config.rent = GenesisConfig::default().rent;
+        let space = UpgradeableLoaderState::size_of_buffer(elf.len());
+        for buffer in buffers {
+            let mut account = AccountSharedData::new_data_with_space(
+                info.genesis_config.rent.minimum_balance(space),
+                &UpgradeableLoaderState::Buffer {
+                    authority_address: Some(info.mint_keypair.pubkey()),
+                },
+                space,
+                &bpf_loader_upgradeable::id(),
+            )
+            .unwrap();
+            account.data_as_mut_slice()[UpgradeableLoaderState::size_of_buffer_metadata()..]
+                .copy_from_slice(elf);
+            info.genesis_config.add_account(*buffer, account);
+        }
+        info
+    }
+
+    fn invoke_transaction(payer: &Keypair, program: &Pubkey, blockhash: Hash) -> Transaction {
+        let instruction = Instruction::new_with_bytes(*program, &[], vec![]);
+        Transaction::new(
+            &[payer],
+            Message::new(&[instruction], Some(&payer.pubkey())),
+            blockhash,
+        )
+    }
+
+    // Like `fill_blockstore_slot_with_ticks`, but the slot leads with
+    // `transactions`.
+    fn fill_blockstore_slot_with_transactions(
+        blockstore: &Blockstore,
+        genesis_config: &GenesisConfig,
+        slot: Slot,
+        parent_slot: Slot,
+        mut last_entry_hash: Hash,
+        transactions: Vec<Transaction>,
+    ) -> Hash {
+        let hashes_per_tick = genesis_config.poh_config.hashes_per_tick.unwrap_or(0);
+        let mut entries: Vec<_> = transactions
+            .into_iter()
+            .map(|tx| next_entry_mut(&mut last_entry_hash, 1, vec![tx]))
+            .collect();
+        let remaining_hashes = hashes_per_tick.saturating_sub(entries.len() as u64);
+        entries.push(next_entry_mut(
+            &mut last_entry_hash,
+            remaining_hashes,
+            vec![],
+        ));
+        let num_ticks = (slot - parent_slot) * genesis_config.ticks_per_slot;
+        entries.extend(create_ticks(
+            num_ticks - 1,
+            hashes_per_tick,
+            last_entry_hash,
+        ));
+        let last_entry_hash = entries.last().unwrap().hash;
+        blockstore
+            .write_entries(
+                slot,
+                0,
+                0,
+                genesis_config.ticks_per_slot,
+                Some(parent_slot),
+                true,
+                &Arc::new(Keypair::new()),
+                entries,
+                0,
+            )
+            .unwrap();
+        last_entry_hash
+    }
+
+    #[test]
+    fn test_startup_replay_retains_rooted_deployment() {
+        // Fork graph created for the test
+        //
+        //     0 - 1 - 2
+        //         ^   ^
+        //         |   invokes the program
+        //         deploys the program
+        //
+        // The deployment is on the rooted chain, so replaying up to root 2
+        // leaves it loaded in the cache.
+        agave_logger::setup();
+
+        let buffer = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair: payer,
+            ..
+        } = create_genesis_config_with_buffers(&[buffer]);
+        let (ledger_path, last_entry_hash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let blockhash = genesis_config.hash();
+
+        let program = Keypair::new();
+        let last_entry_hash = fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            1,
+            0,
+            last_entry_hash,
+            vec![deploy_transaction(
+                &payer,
+                &program,
+                &buffer,
+                &genesis_config.rent,
+                blockhash,
+            )],
+        );
+        fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            2,
+            1,
+            last_entry_hash,
+            vec![invoke_transaction(&payer, &program.pubkey(), blockhash)],
+        );
+        blockstore.set_roots([0, 1, 2].iter()).unwrap();
+
+        let opts = ProcessOptions {
+            run_verification: true,
+            ..ProcessOptions::default()
+        };
+        let (bank_forks, ..) = test_process_blockstore(&genesis_config, &blockstore, &opts);
+        let bank_forks = bank_forks.read().unwrap();
+
+        assert_eq!(bank_forks.root(), 2);
+        let root_bank = bank_forks.root_bank();
+        assert_cache_contents(
+            &root_bank,
+            &program.pubkey(),
+            &[ExpectedEntry {
+                entry_type: CacheEntryType::Loaded,
+                deployment_slot: 1,
+                environment: &current_env(&root_bank),
+            }],
+        );
+    }
+
+    #[test]
+    fn test_startup_replay_prunes_abandoned_fork_deployment() {
+        // Fork graph created for the test
+        //
+        //     0 - 1 - 4 - 5    <- rooted
+        //          \
+        //           2 - 3      <- abandoned
+        //
+        // Each program is deployed in one slot and invoked in a child slot,
+        // which loads it into the cache. `rooted` and `winning` live on the
+        // rooted chain, `abandoned` on the fork that loses.
+        agave_logger::setup();
+
+        let buffers = [
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair: payer,
+            ..
+        } = create_genesis_config_with_buffers(&buffers);
+        let (ledger_path, last_entry_hash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let blockhash = genesis_config.hash();
+
+        let rooted = Keypair::new();
+        let abandoned = Keypair::new();
+        let winning = Keypair::new();
+
+        // Slot 1: deploy `rooted`.
+        let after_1 = fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            1,
+            0,
+            last_entry_hash,
+            vec![deploy_transaction(
+                &payer,
+                &rooted,
+                &buffers[0],
+                &genesis_config.rent,
+                blockhash,
+            )],
+        );
+        // Slot 2: fork off 1 and deploy `abandoned`.
+        let after_2 = fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            2,
+            1,
+            after_1,
+            vec![deploy_transaction(
+                &payer,
+                &abandoned,
+                &buffers[1],
+                &genesis_config.rent,
+                blockhash,
+            )],
+        );
+        // Slot 3: invoke `abandoned`, loading it at deployment slot 2.
+        fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            3,
+            2,
+            after_2,
+            vec![invoke_transaction(&payer, &abandoned.pubkey(), blockhash)],
+        );
+        // Slot 4: back on 1, invoke `rooted` and deploy `winning`.
+        let after_4 = fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            4,
+            1,
+            after_1,
+            vec![
+                invoke_transaction(&payer, &rooted.pubkey(), blockhash),
+                deploy_transaction(
+                    &payer,
+                    &winning,
+                    &buffers[2],
+                    &genesis_config.rent,
+                    blockhash,
+                ),
+            ],
+        );
+        // Slot 5: invoke `winning`.
+        fill_blockstore_slot_with_transactions(
+            &blockstore,
+            &genesis_config,
+            5,
+            4,
+            after_4,
+            vec![invoke_transaction(&payer, &winning.pubkey(), blockhash)],
+        );
+        blockstore.set_roots([0, 1, 4, 5].iter()).unwrap();
+
+        // Startup replays the lowest pending slot first. After root 1, slots 2
+        // and 3 replay before 4, so `abandoned` is loaded into the cache by the
+        // time 4 becomes the root. Rooting 4 drops the 2 - 3 fork and prunes
+        // its deployment from the cache.
+        let opts = ProcessOptions {
+            run_verification: true,
+            ..ProcessOptions::default()
+        };
+        let (bank_forks, ..) = test_process_blockstore(&genesis_config, &blockstore, &opts);
+        let bank_forks = bank_forks.read().unwrap();
+
+        assert_eq!(bank_forks.root(), 5);
+        let root_bank = bank_forks.root_bank();
+        let env = current_env(&root_bank);
+
+        // The deployments on the rooted chain are still loaded.
+        for (program, deployment_slot) in [(&rooted, 1), (&winning, 4)] {
+            assert_cache_contents(
+                &root_bank,
+                &program.pubkey(),
+                &[ExpectedEntry {
+                    entry_type: CacheEntryType::Loaded,
+                    deployment_slot,
+                    environment: &env,
+                }],
+            );
+        }
+
+        // The deployment on the abandoned fork is gone.
+        assert_cache_contents(&root_bank, &abandoned.pubkey(), &[]);
     }
 }

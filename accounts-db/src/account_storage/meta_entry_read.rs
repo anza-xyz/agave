@@ -60,7 +60,10 @@ pub enum AccountFromMetaEntry<'a> {
 }
 
 impl AccountFromMetaEntry<'_> {
-    pub fn passes_load_filter(&self, load_filter: impl Fn(u64, &Pubkey, usize) -> bool) -> bool {
+    pub fn passes_load_filter(
+        &self,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
+    ) -> bool {
         match self {
             Self::Complete { account_meta, data } => {
                 load_filter(account_meta.lamports, &account_meta.owner, data.len())

@@ -713,12 +713,12 @@ fn test_data_set_completed_on_insert() {
 }
 
 #[test]
-fn test_new_shreds_signal() {
+fn test_shred_progress_signal() {
     // Initialize blockstore
     let ledger_path = get_tmp_ledger_path_auto_delete!();
     let BlockstoreSignals {
         blockstore,
-        ledger_signal_receiver: recvr,
+        shred_progress_receiver: recvr,
         ..
     } = Blockstore::open_with_signal(ledger_path.path(), BlockstoreOptions::default()).unwrap();
 
@@ -7494,7 +7494,7 @@ fn test_post_update_orig_after() {
 
     let meta = blockstore.meta(slot).unwrap().unwrap();
     assert_eq!(meta.parent_slot, Some(update_parent));
-    assert_eq!(meta.parent_block_id, update_parent_block_id.to_hash());
+    assert_eq!(meta.parent_block_id, update_parent_block_id);
     assert_eq!(meta.replay_fec_set_index, 32);
     assert!(!blockstore.is_dead(slot));
 
@@ -8270,7 +8270,7 @@ fn test_marker_boundary_ooo() {
 
     let meta = blockstore.meta(slot).unwrap().unwrap();
     assert_eq!(meta.parent_slot, Some(update_parent));
-    assert_eq!(meta.parent_block_id, update_parent_block_id.to_hash());
+    assert_eq!(meta.parent_block_id, update_parent_block_id);
     assert_eq!(meta.replay_fec_set_index, 32);
     for shred_index in [64, 96, 128] {
         assert!(

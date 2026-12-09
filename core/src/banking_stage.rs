@@ -93,7 +93,7 @@ pub struct BankingStage {
     worker_exit_signal: Arc<AtomicBool>,
     worker_thread_arenas: Option<Arc<ArenaGroup>>,
     banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
-    non_vote_receiver: BankingPacketReceiver,
+    transaction_receiver: BankingPacketReceiver,
     transaction_recorder: TransactionRecorder,
     poh_recorder: Arc<RwLock<PohRecorder>>,
     bank_forks: Arc<RwLock<BankForks>>,
@@ -112,7 +112,7 @@ impl BankingStage {
         block_production_method: BlockProductionMethod,
         poh_recorder: Arc<RwLock<PohRecorder>>,
         transaction_recorder: TransactionRecorder,
-        non_vote_receiver: BankingPacketReceiver,
+        transaction_receiver: BankingPacketReceiver,
         banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
         num_workers: NonZeroUsize,
         scheduler_config: SchedulerConfig,
@@ -134,7 +134,7 @@ impl BankingStage {
             worker_exit_signal: Arc::new(AtomicBool::new(false)),
             worker_thread_arenas,
             banking_control_receiver,
-            non_vote_receiver,
+            transaction_receiver,
             transaction_recorder,
             poh_recorder,
             bank_forks,
@@ -282,7 +282,7 @@ impl BankingStage {
             self.filter_keys.clone(),
         );
         let receive_and_buffer = TransactionViewReceiveAndBuffer::new(
-            self.non_vote_receiver.clone(),
+            self.transaction_receiver.clone(),
             check_work_sender,
             check_result_receiver,
         );
@@ -297,10 +297,8 @@ impl BankingStage {
             bounded(num_workers.saturating_mul(CHANNEL_CAPACITY));
 
         // Spawn the worker threads
-        let migration_status = self.bank_forks.read().unwrap().migration_status();
         let decision_maker = DecisionMaker::new(
             self.poh_recorder.read().unwrap().shared_leader_state(),
-            migration_status,
             self.alpenglow_slot_clock.clone(),
         );
         let mut worker_metrics = Vec::with_capacity(num_workers);
@@ -456,7 +454,6 @@ mod external {
                     ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
-                    self.bank_forks.read().unwrap().sharable_banks(),
                 );
 
                 worker_metrics.push(consume_worker.metrics_handle());
@@ -495,7 +492,6 @@ mod external {
                     ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
-                    self.bank_forks.read().unwrap().sharable_banks(),
                 );
 
                 worker_metrics.push(consume_worker.metrics_handle());
@@ -547,7 +543,7 @@ mod external {
 
             // Spawn tpu to pack.
             let tpu_to_pack_receivers = BankingPacketReceivers {
-                packet_receiver: self.non_vote_receiver.clone(),
+                packet_receiver: self.transaction_receiver.clone(),
             };
             threads.push(tpu_to_pack::spawn(
                 self.worker_exit_signal.clone(),
@@ -656,7 +652,6 @@ mod tests {
             record_channels::{RecordReceiver, record_channels},
             transaction_recorder::RecordTransactionsSummary,
         },
-        solana_poh_config::PohConfig,
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, genesis_utils::bootstrap_validator_stake_lamports},
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
@@ -682,7 +677,6 @@ mod tests {
     fn create_test_recorder_without_service(
         bank: Arc<Bank>,
         blockstore: Arc<Blockstore>,
-        poh_config: &PohConfig,
     ) -> (
         Arc<RwLock<PohRecorder>>,
         TransactionRecorder,
@@ -698,7 +692,6 @@ mod tests {
             bank.ticks_per_slot(),
             blockstore,
             &leader_schedule_cache,
-            poh_config,
             Arc::default(),
         );
         poh_recorder.set_bank_for_test(bank.clone());
@@ -746,7 +739,6 @@ mod tests {
             bank.ticks_per_slot(),
             blockstore,
             &leader_schedule_cache,
-            &genesis_config.poh_config,
             Arc::default(),
         );
         let poh_recorder = Arc::new(RwLock::new(poh_recorder));
@@ -797,11 +789,7 @@ mod tests {
                 .expect("Expected to be able to open database ledger"),
         );
         let (poh_recorder, transaction_recorder, mut record_receiver, entry_receiver) =
-            create_test_recorder_without_service(
-                bank.clone(),
-                blockstore,
-                &genesis_config.poh_config,
-            );
+            create_test_recorder_without_service(bank.clone(), blockstore);
 
         let banking_stage = BankingStage::new_num_threads(
             BlockProductionMethod::CentralSchedulerGreedy,
@@ -916,11 +904,7 @@ mod tests {
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let start_hash = bank.last_blockhash();
         let (poh_recorder, transaction_recorder, mut record_receiver, entry_receiver) =
-            create_test_recorder_without_service(
-                bank.clone(),
-                blockstore,
-                &genesis_config.poh_config,
-            );
+            create_test_recorder_without_service(bank.clone(), blockstore);
         let banking_stage = BankingStage::new_num_threads(
             BlockProductionMethod::CentralSchedulerGreedy,
             poh_recorder.clone(),

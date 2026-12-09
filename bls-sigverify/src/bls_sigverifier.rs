@@ -30,12 +30,16 @@ use {
     rayon::{ThreadPool, ThreadPoolBuilder},
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
+    solana_ledger::{
+        leader_schedule_cache::LeaderScheduleCache,
+        shred::filter::MAX_SHRED_SLOT_DISTANCE_FROM_ROOT,
+    },
     solana_measure::measure_us,
     solana_perf::packet::packet_config,
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyToRankMap},
     solana_streamer::evicting_sender::EvictingSender,
+    solana_vote_keys::NodePubkey,
     std::{
         cmp,
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -51,9 +55,9 @@ use {
 /// If a certificate is so many slots in the future relative to the root slot, it is considered
 /// invalid and discarded.
 ///
-/// At 200ms slot times, 30K slots is 100mins.  We do not expect a node to catch up if it has
-/// fallen so far behind.
-pub const NUM_SLOTS_FOR_VERIFY: Slot = 30_000;
+/// Matches the shred filter window so shreds of blocks with admitted certs pass the filter.
+/// We do not expect a node to catch up if it has fallen so far behind.
+pub const NUM_SLOTS_FOR_VERIFY: Slot = MAX_SHRED_SLOT_DISTANCE_FROM_ROOT;
 
 /// Votes further ahead of the highest ParentReady slot are discarded to bound vote tracking
 /// memory while still allowing enough lookahead to maintain liveness.
@@ -207,8 +211,9 @@ impl SigVerifier {
                 continue;
             }
 
+            let my_pubkey = NodePubkey(self.cluster_info.id());
             let (verify_res, verify_time_us) = measure_us!(self.verify_and_send_inputs(
-                &self.cluster_info.id(),
+                &my_pubkey,
                 &datagrams_buffer,
                 &mut votes_buffer,
                 certificates
@@ -227,7 +232,7 @@ impl SigVerifier {
 
     fn verify_and_send_inputs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -318,7 +323,7 @@ impl SigVerifier {
 
     fn extract_and_filter_msgs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -403,7 +408,7 @@ impl SigVerifier {
 
     fn extract_and_filter_vote(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         sender_identity_pubkey: Pubkey,
         max_vote_slot: Slot,
         root_bank: &Bank,
@@ -414,7 +419,7 @@ impl SigVerifier {
             return;
         }
         // votes from self take a different pathway.
-        if &sender_identity_pubkey == my_pubkey {
+        if sender_identity_pubkey == my_pubkey.0 {
             self.stats.num_keep_vote_failed += 1;
             return;
         }
@@ -430,7 +435,7 @@ impl SigVerifier {
             // Votes are allowed at or below the root if they are useful for rewards
             cmp::Ordering::Less | cmp::Ordering::Equal => {
                 if !rewards_wants_vote(
-                    my_pubkey,
+                    &my_pubkey.0,
                     &self.leader_schedule,
                     root_slot,
                     &unverified_vote.vote,

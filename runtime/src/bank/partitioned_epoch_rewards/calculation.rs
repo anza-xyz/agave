@@ -1,13 +1,12 @@
 use {
     super::{
-        Bank, CachedVoteAccounts, CalculateValidatorRewardsResult, EpochBoundaryAccounts,
-        EpochBoundaryAccountsStorable, EpochRewardCalculateParamInfo, InflationReward,
-        PartitionedRewardsCalculation, PartitionedStakeReward, PartitionedStakeRewards,
-        REWARD_CALCULATION_NUM_BLOCKS, RewardCommission, RewardCommissions, RewardLamportAmounts,
-        StakeRewardCalculation, epoch_rewards_hasher::hash_rewards_into_partitions,
+        Bank, CachedVoteAccounts, EpochBoundaryAccounts, EpochBoundaryAccountsStorable,
+        EpochRewardCalculateParamInfo, InflationReward, PartitionedRewardsCalculation,
+        PartitionedStakeReward, PartitionedStakeRewards, REWARD_CALCULATION_NUM_BLOCKS,
+        RewardCommission, RewardCommissions, RewardLamportAmounts, StakeRewardCalculation,
+        epoch_rewards_hasher::hash_rewards_into_partitions,
     },
     crate::{
-        alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
         bank::{
             RewardCalcTracer, RewardCalculationEvent, RewardsMetrics,
             fee_distribution::{ExternalCollectorType, default_system_account},
@@ -16,11 +15,10 @@ use {
         block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
         inflation_rewards::{
             delegation_may_need_adjustment,
-            points::{
-                CalculationEnvironment, DelegatedVoteState, PointValue, calculate_points_for_tower,
-            },
+            points::{CalculationEnvironment, DelegatedVoteState, PointValue},
             redeem_rewards,
         },
+        reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
         stake_account::StakeAccount,
         stakes::{Stakes, is_delegation_inert},
@@ -175,7 +173,7 @@ fn calculate_block_reward(
     delegation: &Delegation,
     stake_history: &StakeHistory,
     distribution_epoch_vote_accounts: &VoteAccounts,
-    ag_epoch_type: &AlpenglowEpochType,
+    reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
 ) -> u64 {
     let vote_pubkey = delegation.voter_pubkey;
@@ -189,18 +187,6 @@ fn calculate_block_reward(
     // includes updated stake activation values from after the new epoch
     // calculation, so we need to use `RewardEpochDelegatedStakes` for the exact
     // values at the end of the reward epoch.
-    let (AlpenglowEpochType::Alpenglow {
-        reward_epoch_delegated_stakes,
-        ..
-    }
-    | AlpenglowEpochType::MigrationEpoch {
-        reward_epoch_delegated_stakes,
-        ..
-    }) = ag_epoch_type
-    else {
-        debug!("Alpenglow must be enabled for block reward calculation");
-        return 0;
-    };
     let total_active_stake = reward_epoch_delegated_stakes
         .delegated_stakes
         .get(&vote_pubkey)
@@ -520,42 +506,32 @@ impl Bank {
         metrics: &mut RewardsMetrics,
     ) -> PartitionedRewardsCalculation {
         let capitalization = self.capitalization();
-        let epoch_inflation_rewards =
-            if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
-                EpochInflationAccountState::new_from_bank(self)
-                    .and_then(|state| state.inflation_rewards_for_epoch(rewarded_epoch))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Missing epoch inflation state for non-Tower reward epoch \
-                             {rewarded_epoch}"
-                        )
-                    })
-            } else {
-                self.calculate_epoch_inflation_rewards(capitalization, rewarded_epoch)
-            };
+        let epoch_inflation_rewards = EpochInflationAccountState::new_from_bank(self)
+            .and_then(|state| state.inflation_rewards_for_epoch(rewarded_epoch))
+            .unwrap_or_else(|| {
+                panic!("Missing epoch inflation state for reward epoch {rewarded_epoch}")
+            });
         // `distribution_epoch_vote_accounts` is the post-VAT-filter snapshot
         // produced upstream of this call, so its length is the right value for
         // the `epoch_rewards` metric.
         let num_filtered_vote_accounts =
             cached_vote_accounts.distribution_epoch_vote_accounts.len();
 
-        let CalculateValidatorRewardsResult {
-            reward_commissions,
-            stake_reward_calculation: stake_rewards,
-            point_value,
-        } = self
-            .calculate_validator_rewards(
-                stake_history,
-                stake_delegations,
-                cached_vote_accounts,
-                rewarded_epoch,
-                epoch_inflation_rewards,
-                reward_epoch_delegated_stakes,
-                reward_calc_tracer,
-                thread_pool,
-                metrics,
-            )
-            .unwrap_or_default();
+        let point_value = PointValue {
+            rewards: epoch_inflation_rewards,
+            points: 0,
+        };
+        let (reward_commissions, stake_rewards) = self.calculate_stake_rewards_and_commissions(
+            stake_history,
+            stake_delegations,
+            cached_vote_accounts,
+            rewarded_epoch,
+            &point_value,
+            reward_epoch_delegated_stakes,
+            thread_pool,
+            reward_calc_tracer,
+            metrics,
+        );
 
         info!(
             "calculated rewards for epoch: {}, parent_slot: {}, parent_hash: {}",
@@ -569,53 +545,6 @@ impl Bank {
             point_value,
             num_filtered_vote_accounts,
         }
-    }
-
-    /// Calculate epoch reward and return stake rewards and commissions.
-    #[allow(clippy::too_many_arguments)]
-    fn calculate_validator_rewards<'a>(
-        &self,
-        stake_history: &StakeHistory,
-        stake_delegations: Vec<(&'a Pubkey, &'a StakeAccount<Delegation>)>,
-        cached_vote_accounts: CachedVoteAccounts<'_>,
-        rewarded_epoch: Epoch,
-        epoch_inflation_rewards: u64,
-        reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
-        reward_calc_tracer: Option<impl RewardCalcTracer>,
-        thread_pool: &ThreadPool,
-        metrics: &mut RewardsMetrics,
-    ) -> Option<CalculateValidatorRewardsResult> {
-        let ag_epoch_type =
-            AlpenglowEpochType::get(self, rewarded_epoch, Some(reward_epoch_delegated_stakes));
-        self.calculate_reward_points_partitioned(
-            stake_history,
-            &stake_delegations,
-            &cached_vote_accounts,
-            rewarded_epoch,
-            epoch_inflation_rewards,
-            &ag_epoch_type,
-            thread_pool,
-            metrics,
-        )
-        .map(|point_value| {
-            let (reward_commissions, stake_reward_calculation) = self
-                .calculate_stake_rewards_and_commissions(
-                    stake_history,
-                    stake_delegations,
-                    cached_vote_accounts,
-                    rewarded_epoch,
-                    point_value.clone(),
-                    &ag_epoch_type,
-                    thread_pool,
-                    reward_calc_tracer,
-                    metrics,
-                );
-            CalculateValidatorRewardsResult {
-                reward_commissions,
-                stake_reward_calculation,
-                point_value,
-            }
-        })
     }
 
     /// Retrieves stake history and delegations for stake reward recalculation
@@ -659,7 +588,7 @@ impl Bank {
         cached_vote_accounts: &CachedVoteAccounts<'_>,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
         new_rate_activation_epoch: Option<Epoch>,
-        ag_epoch_type: &AlpenglowEpochType,
+        reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
     ) -> Option<InflationRewardWithCommission> {
         // curry closure to add the contextual stake_pubkey
         let reward_calc_tracer = reward_calc_tracer.as_ref().map(|outer| {
@@ -751,7 +680,7 @@ impl Bank {
                 new_rate_activation_epoch,
             },
             reward_calc_tracer,
-            ag_epoch_type,
+            reward_epoch_delegated_stakes,
             current_lamports,
             minimum_lamports,
         ) {
@@ -792,12 +721,13 @@ impl Bank {
         stake_delegations: Vec<(&'a Pubkey, &'a StakeAccount<Delegation>)>,
         cached_vote_accounts: CachedVoteAccounts<'_>,
         rewarded_epoch: Epoch,
-        point_value: PointValue,
-        ag_epoch_type: &AlpenglowEpochType,
+        point_value: &PointValue,
+        reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
         thread_pool: &ThreadPool,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
         metrics: &mut RewardsMetrics,
     ) -> (RewardCommissions, StakeRewardCalculation) {
+        assert_eq!(reward_epoch_delegated_stakes.epoch, rewarded_epoch);
         let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
         let feature_snapshot = self.feature_set.snapshot();
         let block_revenue_sharing = feature_snapshot.block_revenue_sharing;
@@ -838,7 +768,7 @@ impl Bank {
                             stake_account.delegation(),
                             stake_history,
                             cached_vote_accounts.distribution_epoch_vote_accounts,
-                            ag_epoch_type,
+                            reward_epoch_delegated_stakes,
                             new_warmup_cooldown_rate_epoch,
                         )
                     } else {
@@ -848,12 +778,12 @@ impl Bank {
                         rewarded_epoch,
                         stake_pubkey,
                         stake_account,
-                        &point_value,
+                        point_value,
                         stake_history,
                         &cached_vote_accounts,
                         reward_calc_tracer.as_ref(),
                         new_warmup_cooldown_rate_epoch,
-                        ag_epoch_type,
+                        reward_epoch_delegated_stakes,
                     );
 
                     let (reward, maybe_reward_record) = match (block_reward, maybe_reward_record) {
@@ -945,88 +875,6 @@ impl Bank {
         )
     }
 
-    /// Calculates epoch reward points from stake/vote accounts.
-    /// Returns reward lamports and points for the epoch or none if points == 0.
-    fn calculate_reward_points_partitioned<'a>(
-        &self,
-        stake_history: &StakeHistory,
-        stake_delegations: &Vec<(&'a Pubkey, &'a StakeAccount<Delegation>)>,
-        cached_vote_accounts: &CachedVoteAccounts<'_>,
-        rewarded_epoch: Epoch,
-        epoch_inflation_rewards: u64,
-        ag_epoch_type: &AlpenglowEpochType,
-        thread_pool: &ThreadPool,
-        metrics: &RewardsMetrics,
-    ) -> Option<PointValue> {
-        let CachedVoteAccounts {
-            distribution_epoch_vote_accounts,
-            ..
-        } = cached_vote_accounts;
-
-        let solana_vote_program: Pubkey = solana_vote_program::id();
-        let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
-        match ag_epoch_type {
-            AlpenglowEpochType::Alpenglow { .. } => {
-                // In alpenglow, we do not need to compute `PointValue::points` as the final
-                // rewards are simply the total credits stored in the vote account.  We just need
-                // to return a `Some` value with valid rewards.
-                return Some(PointValue {
-                    rewards: epoch_inflation_rewards,
-                    points: 0,
-                });
-            }
-            AlpenglowEpochType::Tower => {
-                // For tower we need to compute the valid `PointValue::points`.
-            }
-            AlpenglowEpochType::MigrationEpoch { .. } => {
-                // For the migrating epoch, we need to compute the tower portion of `PointValue::points`.
-            }
-        }
-
-        let remove_inactive_stakes = self.feature_set.snapshot().remove_inactive_stakes;
-        let (points, measure_us) = measure_us!(thread_pool.install(|| {
-            stake_delegations
-                .par_iter()
-                .map(|(_stake_pubkey, stake_account)| {
-                    let delegation = stake_account.delegation();
-                    if remove_inactive_stakes
-                        && is_delegation_inert(
-                            delegation,
-                            rewarded_epoch,
-                            stake_history,
-                            new_warmup_cooldown_rate_epoch,
-                        )
-                    {
-                        return 0;
-                    }
-                    let vote_pubkey = delegation.voter_pubkey;
-
-                    let Some(vote_account) = distribution_epoch_vote_accounts.get(&vote_pubkey)
-                    else {
-                        return 0;
-                    };
-                    if vote_account.owner() != &solana_vote_program {
-                        return 0;
-                    }
-
-                    calculate_points_for_tower(
-                        stake_account.stake_state(),
-                        DelegatedVoteState::from(vote_account.vote_state_view()),
-                        stake_history,
-                        new_warmup_cooldown_rate_epoch,
-                    )
-                    .unwrap_or(0)
-                })
-                .sum::<u128>()
-        }));
-        metrics.calculate_points_us.fetch_add(measure_us, Relaxed);
-
-        (points > 0).then_some(PointValue {
-            rewards: epoch_inflation_rewards,
-            points,
-        })
-    }
-
     /// If rewards are still active, recalculates partitioned stake rewards and
     /// updates Bank::epoch_reward_status. This method assumes that reward
     /// commissions have already been calculated and delivered, and *only*
@@ -1075,9 +923,8 @@ impl Bank {
             stake_delegations,
             cached_vote_accounts,
         } = self.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(self);
-        let ag_epoch_type =
-            AlpenglowEpochType::get(self, rewarded_epoch, reward_epoch_delegated_stakes.as_ref());
+        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(self)
+            .expect("reward epoch delegated stakes must exist during reward recalculation");
 
         // On recalculation, only the `StakeRewardCalculation::stake_rewards`
         // field is relevant. It is assumed that reward commission accounts have
@@ -1098,8 +945,8 @@ impl Bank {
                 stake_delegations,
                 cached_vote_accounts,
                 rewarded_epoch,
-                point_value,
-                &ag_epoch_type,
+                &point_value,
+                &reward_epoch_delegated_stakes,
                 thread_pool,
                 null_tracer(),
                 &mut RewardsMetrics::default(), // This is required, but not reporting anything at the moment
@@ -1231,8 +1078,7 @@ impl Bank {
                         .vote_accounts()
                         .inner()
                         .par_iter()
-                        .map(|(key, _)| key)
-                        .filter_map(|vote_address| {
+                        .filter_map(|(vote_address, (_, vote_account))| {
                             // If it's a vote acount, it'll get processed in the
                             // other loop, so skip it here
                             if reward_commissions
@@ -1241,8 +1087,7 @@ impl Bank {
                             {
                                 return None;
                             }
-                            let mut account =
-                                self.get_account_do_not_populate_read_cache(vote_address)?;
+                            let mut account = vote_account.account().clone();
                             let maybe_stake = reward_epoch_delegated_stakes
                                 .delegated_stakes
                                 .get(vote_address);
@@ -1303,8 +1148,7 @@ mod tests {
                     EpochRewardPhase, EpochRewardStatus, PartitionedStakeRewards,
                     tests::{
                         RewardBank, SLOTS_PER_EPOCH, build_partitioned_stake_rewards,
-                        create_default_reward_bank, create_reward_bank,
-                        create_reward_bank_for_block_revenue_sharing,
+                        create_reward_bank, create_reward_bank_for_block_revenue_sharing,
                         create_reward_bank_with_specific_stakes, modify_vote_state,
                     },
                 },
@@ -1315,12 +1159,10 @@ mod tests {
             runtime_config::RuntimeConfig,
             stake_account::StakeAccount,
             stake_utils,
-            stakes::{Stakes, tests::create_staked_node_accounts},
+            stakes::tests::create_staked_node_accounts,
         },
         agave_feature_set::FeatureSet,
-        agave_votor_messages::{
-            consensus_message::BLS_KEYPAIR_DERIVE_SEED, migration::AG_MIGRATION_EPOCH_CREDIT,
-        },
+        agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
         proptest::prelude::*,
         rand::Rng,
         rayon::ThreadPoolBuilder,
@@ -1351,7 +1193,7 @@ mod tests {
         solana_vote_program::vote_state::{self, create_bls_proof_of_possession},
         std::{
             collections::HashMap,
-            sync::{Arc, RwLock, RwLockReadGuard},
+            sync::{Arc, RwLock},
         },
         test_case::{test_case, test_matrix},
     };
@@ -1427,12 +1269,6 @@ mod tests {
             rewards: 1_000_000_000,
             points: 1,
         };
-        let reward_epoch_delegated_stakes = reward_epoch_delegated_stakes_for_tests(rewarded_epoch);
-        let ag_epoch_type = AlpenglowEpochType::Alpenglow {
-            migration_epoch: rewarded_epoch - 1,
-            reward_epoch_delegated_stakes: &reward_epoch_delegated_stakes,
-        };
-
         // there are two distinct paths that can hit `delegation_may_need_adjustment()`:
         // * vote account: standard rewards path
         // * no vote account: early exit that goes to adjustment-detection directly
@@ -1450,6 +1286,8 @@ mod tests {
                 rewarded_epoch_vote_accounts: None,
                 distribution_epoch_vote_accounts: &distribution_epoch_vote_accounts,
             };
+            let reward_epoch_delegated_stakes =
+                reward_epoch_delegated_stakes_for_tests(rewarded_epoch);
 
             let maybe_reward = bank.redeem_delegation_rewards(
                 rewarded_epoch,
@@ -1460,7 +1298,7 @@ mod tests {
                 &cached_vote_accounts,
                 null_tracer(),
                 None, // new_rate_activation_epoch
-                &ag_epoch_type,
+                &reward_epoch_delegated_stakes,
             );
 
             // `Some`: included in PER, `None`: excluded
@@ -1545,48 +1383,6 @@ mod tests {
             epoch_boundary_accounts.accounts_with_rewards.len()
         );
         assert_eq!(0, total_reward_commissions);
-    }
-
-    #[test]
-    fn test_rewards_point_calculation() {
-        agave_logger::setup();
-
-        let expected_num_delegations = 100;
-        let RewardBank { bank, .. } =
-            create_default_reward_bank(expected_num_delegations, SLOTS_PER_EPOCH).0;
-
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let rewards_metrics = RewardsMetrics::default();
-        let expected_rewards = 100_000_000_000;
-
-        let stakes: RwLockReadGuard<Stakes<StakeAccount<Delegation>>> = bank.stakes_cache.stakes();
-        let rewarded_epoch = bank.epoch().saturating_sub(1);
-        let EpochRewardCalculateParamInfo {
-            stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-        } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(&bank);
-        let ag_epoch_type = AlpenglowEpochType::get(
-            &bank,
-            rewarded_epoch,
-            reward_epoch_delegated_stakes.as_ref(),
-        );
-
-        let point_value = bank.calculate_reward_points_partitioned(
-            &stake_history,
-            &stake_delegations,
-            &cached_vote_accounts,
-            rewarded_epoch,
-            expected_rewards,
-            &ag_epoch_type,
-            &thread_pool,
-            &rewards_metrics,
-        );
-
-        assert!(point_value.is_some());
-        assert_eq!(point_value.as_ref().unwrap().rewards, expected_rewards);
-        assert_eq!(point_value.as_ref().unwrap().points, 8400000000000);
     }
 
     #[test]
@@ -1709,17 +1505,16 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
         } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(bank);
-        let ag_epoch_type =
-            AlpenglowEpochType::get(bank, rewarded_epoch, reward_epoch_delegated_stakes.as_ref());
+        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(bank)
+            .expect("reward epoch delegated stakes must exist");
 
         let (reward_commissions, ..) = bank.calculate_stake_rewards_and_commissions(
             &stake_history,
             stake_delegations,
             cached_vote_accounts,
             rewarded_epoch,
-            point_value,
-            &ag_epoch_type,
+            &point_value,
+            &reward_epoch_delegated_stakes,
             &thread_pool,
             null_tracer(),
             &mut RewardsMetrics::default(), // This is required, but not reporting anything at the moment
@@ -1855,9 +1650,7 @@ mod tests {
                 modify_vote_state(&bank, vote_address, &|vote_state: &mut VoteStateV4| {
                     let last_credits = vote_state
                         .epoch_credits
-                        .iter()
-                        .rev()
-                        .find(|entry| **entry != AG_MIGRATION_EPOCH_CREDIT)
+                        .last()
                         .map(|(_epoch, credits, _)| *credits)
                         .unwrap_or(0);
                     vote_state.epoch_credits.push((
@@ -1865,20 +1658,6 @@ mod tests {
                         last_credits + earned_credits,
                         last_credits,
                     ));
-                    // Slot 0 is the only Tower slot in the default test genesis, so credits
-                    // synthesized there precede the migration marker. Later credits are AG.
-                    let is_migration_epoch =
-                        bank.get_alpenglow_migration_slot()
-                            .is_some_and(|migration_slot| {
-                                bank.epoch_schedule().get_epoch(migration_slot) == bank.epoch()
-                            });
-                    if is_migration_epoch
-                        && !vote_state
-                            .epoch_credits
-                            .contains(&AG_MIGRATION_EPOCH_CREDIT)
-                    {
-                        vote_state.epoch_credits.push(AG_MIGRATION_EPOCH_CREDIT);
-                    }
                 });
             }
         }
@@ -1922,9 +1701,7 @@ mod tests {
                     .epoch_schedule()
                     .get_leader_schedule_epoch(bank.slot());
                 let (collector_vat_burn, vat_transferred_to_collector) =
-                    if bank.feature_set.snapshot().alpenglow
-                        && prev_bank.epoch_stakes(leader_schedule_epoch).is_none()
-                    {
+                    if prev_bank.epoch_stakes(leader_schedule_epoch).is_none() {
                         let vote_accounts = bank
                             .epoch_stakes(leader_schedule_epoch)
                             .unwrap()
@@ -2464,6 +2241,8 @@ mod tests {
 
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let mut rewards_metrics = RewardsMetrics::default();
+        let reward_epoch_delegated_stakes =
+            RewardEpochDelegatedStakes::get(&bank).expect("reward epoch stakes must exist");
         let stakes = bank.stakes_cache.stakes();
         let EpochRewardCalculateParamInfo {
             stake_history,
@@ -2482,7 +2261,7 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
             rewarded_epoch,
-            &RewardEpochDelegatedStakes::get(&bank).unwrap(),
+            &reward_epoch_delegated_stakes,
             null_tracer(),
             &thread_pool,
             &mut rewards_metrics,
@@ -2763,6 +2542,7 @@ mod tests {
             .map(|(_index, reward)| reward.inflation.stake_reward)
             .sum::<u64>();
         assert_eq!(epoch_rewards.total_rewards, recorded_budget);
+        assert_eq!(epoch_rewards.total_points, 0);
         assert_eq!(
             epoch_rewards.distributed_rewards + stake_rewards,
             recorded_payout,
@@ -3780,8 +3560,7 @@ mod tests {
             reward_commission.commission_lamports + reward_commission.burned_lamports;
 
         // The burned commission lamports must be reflected in the epoch rewards sysvar. Alpenglow
-        // tracks the full epoch budget in total rewards, while TowerBFT's total is the amount
-        // actually earned.
+        // tracks the full epoch budget in total rewards.
         assert!(epoch_rewards.total_rewards > epoch_rewards.distributed_rewards);
         assert_eq!(
             epoch_rewards.distributed_rewards,
@@ -4034,12 +3813,9 @@ mod tests {
         let vote_accounts = [(voter_pubkey, (total_stake, vote_account))]
             .into_iter()
             .collect();
-        let ag_epoch_type = AlpenglowEpochType::Alpenglow {
-            migration_epoch: 0,
-            reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes {
-                epoch: rewarded_epoch,
-                delegated_stakes: [(voter_pubkey, total_stake)].into_iter().collect(),
-            },
+        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes {
+            epoch: rewarded_epoch,
+            delegated_stakes: [(voter_pubkey, total_stake)].into_iter().collect(),
         };
 
         let delegation = Delegation {
@@ -4061,7 +3837,7 @@ mod tests {
             &delegation,
             &stake_history,
             &vote_accounts,
-            &ag_epoch_type,
+            &reward_epoch_delegated_stakes,
             new_warmup_cooldown_rate_epoch,
         )
     }

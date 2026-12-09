@@ -661,7 +661,10 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     assert!(votor_commitment_receiver.is_empty());
     assert!(transaction_status_receiver.is_empty());
 
-    let block_id = bank_forks.read().unwrap().block_id(1).unwrap();
+    let (block_id, bank_id) = {
+        let bank = bank_forks.read().unwrap().get(1).unwrap();
+        (bank.block_id().unwrap(), bank.bank_id())
+    };
     ReplayStage::process_set_root_command(
         SetRootCommand {
             new_root: Block { slot: 1, block_id },
@@ -681,6 +684,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
         CommitmentAggregationData {
             commitment_type: CommitmentType::Rooted,
             slot: 1,
+            bank_id,
         }
     );
 }
@@ -859,6 +863,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
             None, None, None, None,
         ));
+    let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
     blockstore_processor::set_alpenglow_ticks(
@@ -921,6 +926,13 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
                         TransactionError::SignatureFailure
                     ))
             );
+            // The bank is only completed once its transactions have finished executing. Like the
+            // replay loop, wait for the session completion notification after each pending poll.
+            while bank.poll_scheduler_session_ending().is_pending() {
+                session_completion_receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("scheduler session should end");
+            }
             ReplaySlotFromBlockstore {
                 is_slot_dead: false,
                 bank_slot: slot,
@@ -1297,6 +1309,179 @@ fn test_switch_bank_purges_cleared_descendants() {
     assert!(!blockstore.is_dead(1));
 }
 
+#[tokio::test]
+async fn test_bank_removal_corrects_processed_account_notifications() {
+    use {
+        solana_account::AccountSharedData,
+        solana_account_decoder::UiAccountEncoding,
+        solana_commitment_config::CommitmentConfig,
+        solana_rpc::rpc_subscription_tracker::{AccountSubscriptionParams, SubscriptionParams},
+        solana_runtime::commitment::CommitmentSlots,
+    };
+
+    let AlpenglowReplayComponents {
+        bank_forks,
+        mut progress,
+        blockstore,
+        ..
+    } = alpenglow_replay_components(tr(0));
+    let root = bank_forks.read().unwrap().root_bank();
+    let subscriptions = Arc::new(RpcSubscriptions::default_with_bank_forks(
+        Arc::new(AtomicU64::default()),
+        bank_forks.clone(),
+    ));
+    let mut receiver = subscriptions.control().broadcast_receiver();
+    let accounts = [Pubkey::new_unique(), Pubkey::new_unique()];
+    let tokens = accounts.map(|pubkey| {
+        subscriptions
+            .control()
+            .subscribe(SubscriptionParams::Account(AccountSubscriptionParams {
+                pubkey,
+                commitment: CommitmentConfig::processed(),
+                encoding: UiAccountEncoding::Base64,
+                data_slice: None,
+            }))
+            .unwrap()
+    });
+    let slot_token = subscriptions
+        .control()
+        .subscribe(SubscriptionParams::Slot)
+        .unwrap();
+    subscriptions.notify_slot(0, 0, 0);
+    let ready = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.subscription_id, slot_token.id());
+
+    let owner = Pubkey::new_unique();
+    let bank1 = Bank::new_from_parent(root.clone(), SlotLeader::default(), 1);
+    bank1.store_account(&accounts[0], &AccountSharedData::empty(20, &owner));
+    bank1.freeze();
+    let bank1 = bank_forks
+        .write()
+        .unwrap()
+        .insert(bank1)
+        .clone_without_scheduler();
+    let bank2 = Bank::new_from_parent(bank1, SlotLeader::default(), 2);
+    bank2.store_account(&accounts[1], &AccountSharedData::empty(40, &owner));
+    bank2.freeze();
+    bank_forks.write().unwrap().insert(bank2);
+    blockstore.add_tree(tr(0) / (tr(1) / tr(2)), false, false, 3, Hash::default());
+    let queued = CommitmentSlots {
+        slot: 2,
+        bank_id: bank_forks.read().unwrap().get(2).unwrap().bank_id(),
+        ..CommitmentSlots::default()
+    };
+    subscriptions.notify_subscribers(queued);
+    for _ in 0..2 {
+        let notification = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let index = tokens
+            .iter()
+            .position(|token| token.id() == notification.subscription_id)
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&notification.json.upgrade().unwrap()).unwrap();
+        assert_eq!(
+            value["params"]["result"]["value"]["lamports"],
+            [20, 40][index]
+        );
+    }
+
+    let block_id = Hash::new_unique();
+    blockstore
+        .set_double_merkle_root(1, BlockLocation::Original, block_id)
+        .unwrap();
+    blockstore.set_dead_slot(1).unwrap();
+    let latest_switch_request = LatestSwitchRequest::default();
+    latest_switch_request.try_advance(SwitchBankEvent::Switch {
+        block: Block {
+            slot: 1,
+            block_id: block_id.into(),
+        },
+    });
+    let mut pending_switch = None;
+    ReplayStage::process_switch_bank_events(
+        &Pubkey::new_unique(),
+        &latest_switch_request,
+        &mut pending_switch,
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+    assert!(pending_switch.is_none());
+    assert!(bank_forks.read().unwrap().get(1).is_none());
+    assert!(bank_forks.read().unwrap().get(2).is_none());
+
+    let replacement1 = Bank::new_from_parent(root, SlotLeader::default(), 1);
+    replacement1.store_account(&accounts[0], &AccountSharedData::empty(30, &owner));
+    let replacement1 = bank_forks
+        .write()
+        .unwrap()
+        .insert(replacement1)
+        .clone_without_scheduler();
+    let replacement2 = Bank::new_from_parent(replacement1, SlotLeader::default(), 2);
+    replacement2.store_account(&accounts[1], &AccountSharedData::empty(50, &owner));
+    let replacement2 = bank_forks
+        .write()
+        .unwrap()
+        .insert(replacement2)
+        .clone_without_scheduler();
+    let child = Bank::new_from_parent(replacement2, SlotLeader::default(), 3);
+    child.freeze();
+    bank_forks.write().unwrap().insert(child);
+    // Stale queued work must not read a replacement, even after it has frozen.
+    subscriptions.notify_subscribers(queued);
+    subscriptions.notify_slot(3, 2, 0);
+    let barrier = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(barrier.subscription_id, slot_token.id());
+    subscriptions.notify_subscribers(CommitmentSlots {
+        slot: 3,
+        bank_id: bank_forks.read().unwrap().get(3).unwrap().bank_id(),
+        ..CommitmentSlots::default()
+    });
+    for _ in 0..2 {
+        let notification = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let index = tokens
+            .iter()
+            .position(|token| token.id() == notification.subscription_id)
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&notification.json.upgrade().unwrap()).unwrap();
+        assert_eq!(value["params"]["result"]["context"]["slot"], 3);
+        assert_eq!(
+            value["params"]["result"]["value"]["lamports"],
+            [30, 50][index]
+        );
+    }
+    // A subsequent bank notification must not repeat the corrections. The slot notification
+    // is a queue barrier, so this does not rely on sleeping to detect an extra account update.
+    subscriptions.notify_subscribers(CommitmentSlots {
+        slot: 3,
+        bank_id: bank_forks.read().unwrap().get(3).unwrap().bank_id(),
+        ..CommitmentSlots::default()
+    });
+    subscriptions.notify_slot(3, 2, 0);
+    let next = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.subscription_id, slot_token.id());
+    assert!(receiver.try_recv().is_err());
+}
+
 #[test]
 fn test_update_parent_restart() {
     let AlpenglowReplayComponents {
@@ -1358,10 +1543,7 @@ fn test_update_parent_restart() {
     assert_eq!(update_parent.slot, 4);
     assert_eq!(update_parent.cleared_bank_id, cleared_bank_id);
     assert_eq!(update_parent.parent_slot, slot_meta.parent_slot.unwrap());
-    assert_eq!(
-        update_parent.parent_block_id.to_hash(),
-        slot_meta.parent_block_id
-    );
+    assert_eq!(update_parent.parent_block_id, slot_meta.parent_block_id);
 }
 
 #[test_case(false; "transaction_status_connected")]
@@ -1486,7 +1668,10 @@ fn test_abandon_invalidates() {
         ))),
     };
 
-    ReplayStage::process_replay_results(
+    let ActiveBanksOutcome {
+        new_frozen_slots,
+        cleared_abandoned_bank,
+    } = ReplayStage::process_replay_results(
         &context,
         &mut progress,
         &mut Vec::new(),
@@ -1495,6 +1680,8 @@ fn test_abandon_invalidates() {
     )
     .unwrap();
 
+    assert!(new_frozen_slots.is_empty());
+    assert!(cleared_abandoned_bank);
     assert_eq!(
         purge_response_thread.join().unwrap(),
         (slot, TransactionHistoryPurgeSource::AbandonedBank)
@@ -1523,7 +1710,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
 
@@ -1560,7 +1747,7 @@ fn test_update_parent_keeps_hard() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
     blockstore.set_dead_slot(slot).unwrap();
@@ -1796,18 +1983,20 @@ fn test_soft_dead_restarts() {
     fork_progress.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
     progress.insert(slot, fork_progress);
     let (transaction_status_sender, purge_response_thread) = transaction_history_purge_responder();
-    process_soft_dead_slots(
-        &Pubkey::new_unique(),
-        &blockstore,
-        &bank_forks,
-        &None,
-        &None,
-        &mut progress,
-        &mut Vec::new(),
-        None,
-        Some(&transaction_status_sender),
-    )
-    .unwrap();
+    assert!(
+        process_soft_dead_slots(
+            &Pubkey::new_unique(),
+            &blockstore,
+            &bank_forks,
+            &None,
+            &None,
+            &mut progress,
+            &mut Vec::new(),
+            None,
+            Some(&transaction_status_sender),
+        )
+        .unwrap()
+    );
 
     assert_eq!(
         purge_response_thread.join().unwrap(),
@@ -1836,7 +2025,7 @@ fn test_full_soft_dead_hardens() {
     let mut fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
     fork_progress.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
     progress.insert(slot, fork_progress);
-    process_soft_dead_slots(
+    let restarted = process_soft_dead_slots(
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1849,6 +2038,7 @@ fn test_full_soft_dead_hardens() {
     )
     .unwrap();
 
+    assert!(!restarted);
     assert!(blockstore.is_dead(slot));
     assert_eq!(
         progress.get(&slot).unwrap().dead_reason,
@@ -2017,13 +2207,21 @@ fn invoke_program(bank: &Bank, payer: &Keypair, program_id: &Pubkey) {
 /// Builds `0 - 1 - 2 - 3`, deploying a program in slots 1 and 2. Each program
 /// is invoked in the slot after its deployment, so the cache holds a loaded
 /// entry for both. Returns the program ids alongside their deployment slots.
-fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(Pubkey, Slot); 2]) {
+fn setup_program_cache_purge_test() -> (AlpenglowReplayComponents, [(Pubkey, Slot); 2]) {
+    let components = alpenglow_replay_components(tr(0));
     let AlpenglowReplayComponents {
+        blockstore,
         bank_forks,
-        progress,
         mint_keypair,
         ..
-    } = alpenglow_replay_components(tr(0));
+    } = &components;
+    blockstore.add_tree(
+        tr(0) / (tr(1) / (tr(2) / tr(3))),
+        false,
+        true,
+        2,
+        Hash::default(),
+    );
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
 
     // Deploy the first program in 1.
@@ -2034,14 +2232,14 @@ fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(P
     // Invoke it in 2, loading it into the cache, and deploy the second program.
     let bank1 = bank_forks.read().unwrap().get(1).unwrap();
     let bank2 = Bank::new_from_parent(bank1, SlotLeader::default(), 2);
-    invoke_program(&bank2, &mint_keypair, &first_program);
+    invoke_program(&bank2, mint_keypair, &first_program);
     let second_program = store_program_with_bank_slot(&bank2);
     bank_forks.write().unwrap().insert(bank2);
 
     // Invoke the second program in 3, loading it into the cache.
     let bank2 = bank_forks.read().unwrap().get(2).unwrap();
     let bank3 = Bank::new_from_parent(bank2, SlotLeader::default(), 3);
-    invoke_program(&bank3, &mint_keypair, &second_program);
+    invoke_program(&bank3, mint_keypair, &second_program);
     bank_forks.write().unwrap().insert(bank3);
 
     let deployments = [(first_program, 1), (second_program, 2)];
@@ -2057,7 +2255,7 @@ fn setup_program_cache_purge_test() -> (Arc<RwLock<BankForks>>, ProgressMap, [(P
             }],
         );
     }
-    (bank_forks, progress, deployments)
+    (components, deployments)
 }
 
 #[test]
@@ -2071,7 +2269,14 @@ fn test_clear_slots_purges_program_cache_for_removed_banks() {
     //
     // The banks are removed from the forks before the clear, so the cache
     // entries must be purged even though their banks are gone.
-    let (bank_forks, mut progress, deployments) = setup_program_cache_purge_test();
+    let (
+        AlpenglowReplayComponents {
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
     // Drop the banks from the fork graph first.
@@ -2098,11 +2303,77 @@ fn test_clear_slots_purges_descendant_program_cache() {
     //
     // Clearing a slot takes its descendants with it, including their
     // deployments.
-    let (bank_forks, mut progress, deployments) = setup_program_cache_purge_test();
+    let (
+        AlpenglowReplayComponents {
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
     ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
 
+    for slot in [1, 2, 3] {
+        assert!(bank_forks.read().unwrap().get(slot).is_none());
+    }
+    for (program_id, _) in deployments {
+        assert_cache_contents(&bank0, &program_id, &[]);
+    }
+}
+
+#[test]
+fn test_switch_bank_purges_equivocated_program_cache() {
+    // Fork graph created for the test
+    //
+    //     0 - 1(A) - 2 - 3   <- replayed, deploys in 1 and 2
+    //       \
+    //         1(B)           <- wins the equivocation, switched to
+    //
+    // Switching to 1(B) clears 1(A) and its descendants, including their
+    // deployments.
+    let (
+        AlpenglowReplayComponents {
+            blockstore,
+            bank_forks,
+            mut progress,
+            ..
+        },
+        deployments,
+    ) = setup_program_cache_purge_test();
+    let bank0 = bank_forks.read().unwrap().root_bank();
+
+    // Repair has already replaced slot 1 in the blockstore with 1(B), and the
+    // stale replay of 1(A) is marked dead.
+    let block_id = Hash::new_unique();
+    blockstore
+        .set_double_merkle_root(1, BlockLocation::Original, block_id)
+        .unwrap();
+    blockstore.set_dead_slot(1).unwrap();
+
+    let latest_switch_request = LatestSwitchRequest::default();
+    latest_switch_request.try_advance(SwitchBankEvent::Switch {
+        block: Block {
+            slot: 1,
+            block_id: block_id.into(),
+        },
+    });
+    let mut pending_switch = None;
+
+    ReplayStage::process_switch_bank_events(
+        &Pubkey::new_unique(),
+        &latest_switch_request,
+        &mut pending_switch,
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+
+    assert!(pending_switch.is_none());
     for slot in [1, 2, 3] {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
     }

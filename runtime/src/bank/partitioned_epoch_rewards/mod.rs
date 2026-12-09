@@ -295,26 +295,6 @@ pub(super) struct StakeRewardCalculation {
     total_stake_rewards_lamports: u64,
 }
 
-#[derive(Debug)]
-struct CalculateValidatorRewardsResult {
-    reward_commissions: RewardCommissions,
-    stake_reward_calculation: StakeRewardCalculation,
-    point_value: PointValue,
-}
-
-impl Default for CalculateValidatorRewardsResult {
-    fn default() -> Self {
-        Self {
-            reward_commissions: RewardCommissions::default(),
-            stake_reward_calculation: StakeRewardCalculation::default(),
-            point_value: PointValue {
-                points: 0,
-                rewards: 0,
-            },
-        }
-    }
-}
-
 pub(super) struct CachedVoteAccounts<'a> {
     /// Snapshot of vote account state from the beginning of the epoch prior to
     /// the rewarded epoch. This snapshot state is saved a full epoch before
@@ -451,18 +431,19 @@ mod tests {
     use {
         super::*,
         crate::{
-            alpenglow_epoch_type::RewardEpochDelegatedStakes,
             bank::{
                 NewEpochBundle, RewardsMetrics, SlotLeader, null_tracer,
                 tests::create_genesis_config,
             },
             bank_forks::BankForks,
-            block_component_processor::vote_reward::epoch_inflation_account_state::VOTE_REWARD_ACCOUNT_ADDR,
+            block_component_processor::vote_reward::epoch_inflation_account_state::{
+                EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
+            },
             genesis_utils::{
                 GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_leader,
-                create_genesis_config_with_tower_vote_accounts,
                 create_genesis_config_with_vote_accounts, deactivate_features,
             },
+            reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
             runtime_config::RuntimeConfig,
             stake_utils,
             sysvar_account::from_account,
@@ -493,6 +474,7 @@ mod tests {
         std::{
             assert_matches,
             collections::HashSet,
+            num::NonZero,
             sync::{Arc, RwLock},
         },
     };
@@ -674,6 +656,7 @@ mod tests {
             None,
             None,
         );
+        EpochInflationAccountState::new_epoch_update_account(&bank, bank.capitalization(), 0);
 
         // Fill bank_forks with banks with votes landing in the next slot
         // Create enough banks such that vote account will root
@@ -1022,7 +1005,7 @@ mod tests {
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
             );
             vote_state.set_commission(commission);
-            vote_state.increment_credits(bank.epoch(), 42);
+            vote_state.increment_credits(bank.epoch(), NonZero::new(42).unwrap());
             let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
             vote_account.set_state(&versioned).unwrap();
             bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
@@ -1327,6 +1310,9 @@ mod tests {
 
         // simulate block progress
         for slot in starting_slot..=SLOTS_PER_EPOCH.saturating_mul(2) {
+            let parent_cap_before_freeze = previous_bank.capitalization();
+            let parent_incinerator_lamports = previous_bank.get_balance(&incinerator::id());
+
             let pre_sysvar_account = previous_bank
                 .get_account(&solana_sysvar::epoch_rewards::id())
                 .unwrap_or_default();
@@ -1339,7 +1325,16 @@ mod tests {
                 SlotLeader::default(),
                 slot,
             );
+            // Creating the child freezes its parent and burns any VAT held by
+            // the incinerator. Use that finalized capitalization as the
+            // baseline for changes made by the child.
             let pre_cap = previous_bank.capitalization();
+            assert_eq!(
+                pre_cap,
+                parent_cap_before_freeze
+                    .checked_sub(parent_incinerator_lamports)
+                    .unwrap()
+            );
             let post_cap = curr_bank.capitalization();
 
             if slot < SLOTS_PER_EPOCH {
@@ -1458,7 +1453,7 @@ mod tests {
             mut genesis_config,
             mint_keypair,
             ..
-        } = create_genesis_config_with_tower_vote_accounts(
+        } = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![1_000_000_000; 1],
@@ -1488,6 +1483,11 @@ mod tests {
             .extend(vec![(new_stake_address, new_stake_account)]);
 
         let (mut previous_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        EpochInflationAccountState::new_epoch_update_account(
+            &previous_bank,
+            previous_bank.capitalization(),
+            0,
+        );
         populate_vote_accounts_with_votes(&previous_bank, [vote_key], 0);
         let num_slots_in_epoch = previous_bank.get_slots_in_epoch(previous_bank.epoch());
         assert_eq!(num_slots_in_epoch, 32);
@@ -1549,11 +1549,12 @@ mod tests {
             SlotLeader::default(),
             SLOTS_PER_EPOCH,
         );
+        // Slot at the epoch boundary contains voting rewards and VAT debits, as well as partition
+        // data.
         let KeyedRewardsAndNumPartitions {
             keyed_rewards,
             num_partitions,
         } = epoch_boundary_bank.get_rewards_and_num_partitions();
-
         let (vat_rewards, voting_rewards): (Vec<_>, Vec<_>) = keyed_rewards
             .into_iter()
             .partition(|(_, reward)| reward.reward_type == RewardType::VATDebit);
@@ -1604,8 +1605,8 @@ mod tests {
             previous_bank = partition_bank;
         }
 
-        // Zero-lamport stake rewards in the first Alpenglow epoch are not recorded.
-        assert_eq!(total_staking_rewards, 0);
+        // All rewards are recorded.
+        assert_eq!(total_staking_rewards, num_rewards);
         let bank = Bank::new_from_parent(
             previous_bank,
             SlotLeader::default(),

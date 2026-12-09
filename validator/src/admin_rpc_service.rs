@@ -25,6 +25,7 @@ use {
             should_require_vote_history_file,
         },
     },
+    solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN,
     solana_geyser_plugin_manager::GeyserPluginManagerRequest,
     solana_gossip::contact_info::{ContactInfo, Protocol, SOCKET_ADDR_UNSPECIFIED},
     solana_keypair::{Keypair, read_keypair_file},
@@ -60,6 +61,7 @@ pub struct AdminRpcRequestMetadata {
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
 }
@@ -222,6 +224,15 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "setEventFilter")]
     fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()>;
+
+    /// Sets the user agent written into the footer of blocks this node produces.
+    /// Must be at most 255 bytes (`MAX_BLOCK_USER_AGENT_LEN`).
+    #[rpc(meta, name = "setBlockUserAgent")]
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()>;
+
+    /// Resets the block footer user agent to the default.
+    #[rpc(meta, name = "resetBlockUserAgent")]
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()>;
 
     #[rpc(meta, name = "startTime")]
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime>;
@@ -555,6 +566,21 @@ impl AdminRpc for AdminRpcImpl {
     fn set_log_filter(&self, filter: String) -> Result<()> {
         debug!("set_log_filter admin rpc request received");
         agave_logger::setup_with(&filter);
+        Ok(())
+    }
+
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()> {
+        if user_agent.len() > MAX_BLOCK_USER_AGENT_LEN {
+            return Err(jsonrpc_core::Error::invalid_params(format!(
+                "Block user agent must be at most {MAX_BLOCK_USER_AGENT_LEN} bytes"
+            )));
+        }
+        *meta.block_user_agent_override.write().unwrap() = Some(user_agent.into_bytes());
+        Ok(())
+    }
+
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()> {
+        *meta.block_user_agent_override.write().unwrap() = None;
         Ok(())
     }
 
@@ -1181,10 +1207,7 @@ mod tests {
         agave_votor::event::VotorEventSender,
         crossbeam_channel::bounded,
         serde_json::Value,
-        solana_accounts_db::{
-            accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
-            accounts_index::AccountSecondaryIndexes,
-        },
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_core::{
             admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
             validator::{Validator, ValidatorConfig, ValidatorTpuConfig},
@@ -1211,7 +1234,6 @@ mod tests {
 
     #[derive(Default)]
     struct TestConfig {
-        account_indexes: AccountSecondaryIndexes,
         votor_event_sender: Option<VotorEventSender>,
     }
 
@@ -1239,10 +1261,7 @@ mod tests {
             let exit = Arc::new(AtomicBool::new(false));
             let validator_exit = create_validator_exit(exit);
             let (bank_forks, vote_keypair) = new_bank_forks_with_config(BankTestConfig {
-                accounts_db_config: AccountsDbConfig {
-                    account_indexes: Some(config.account_indexes),
-                    ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                },
+                accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             });
 
             let (snapshot_request_sender, _) = bounded(1024);
@@ -1289,6 +1308,7 @@ mod tests {
                     votor_event_sender,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
             let mut io = MetaIoHandler::default();
@@ -1311,13 +1331,53 @@ mod tests {
         (BankForks::new_rw_arc(bank), Arc::new(voting_keypair))
     }
 
+    #[test]
+    fn test_set_block_user_agent() {
+        let RpcHandler { io, meta } = RpcHandler::_start();
+        let block_user_agent_override = meta.block_user_agent_override.clone();
+        let send = |method: &str, params: Value| -> Value {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            serde_json::from_str(
+                &io.handle_request_sync(&request.to_string(), meta.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let set = |user_agent: &str| send("setBlockUserAgent", serde_json::json!([user_agent]));
+        let reset = || send("resetBlockUserAgent", serde_json::json!([]));
+        let ok = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null});
+
+        let max_len_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN);
+        for user_agent in ["my-client/1.0", "", max_len_user_agent.as_str()] {
+            assert_eq!(set(user_agent), ok);
+            assert_eq!(
+                *block_user_agent_override.read().unwrap(),
+                Some(user_agent.as_bytes().to_vec())
+            );
+        }
+
+        let too_long_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN + 1);
+        assert_eq!(set(&too_long_user_agent)["error"]["code"], -32602);
+        assert_eq!(
+            *block_user_agent_override.read().unwrap(),
+            Some(max_len_user_agent.into_bytes())
+        );
+
+        assert_eq!(reset(), ok);
+        assert_eq!(*block_user_agent_override.read().unwrap(), None);
+    }
+
     // This test checks that the rpc call to `set_identity` works a expected with
     // Bank but without validator.
     #[test]
     fn test_set_identity() {
         let (votor_event_sender, votor_event_receiver) = bounded(1024);
         let rpc = RpcHandler::start_with_config(TestConfig {
-            account_indexes: AccountSecondaryIndexes::default(),
             votor_event_sender: Some(votor_event_sender),
         });
 
@@ -1486,6 +1546,7 @@ mod tests {
                 ),
                 post_init: post_init.clone(),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
 
@@ -1572,6 +1633,7 @@ mod tests {
             ),
             post_init: post_init.clone(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 
@@ -1667,6 +1729,7 @@ mod tests {
             ),
             post_init: Arc::new(RwLock::new(None)),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 
