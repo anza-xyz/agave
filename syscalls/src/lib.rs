@@ -2499,26 +2499,6 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
     }
 }
 
-/// Read remaining compute units
-pub struct SyscallRemainingComputeUnits {}
-impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallRemainingComputeUnits {
-    type Error = Error;
-    fn rust(
-        invoke_context: &mut InvokeContext<'_, '_>,
-        _arg1: u64,
-        _arg2: u64,
-        _arg3: u64,
-        _arg4: u64,
-        _arg5: u64,
-    ) -> Result<u64, Error> {
-        let execution_cost = invoke_context.get_execution_cost();
-        invoke_context.consume_checked(execution_cost.syscall_base_cost)?;
-
-        use solana_sbpf::vm::ContextObject;
-        Ok(invoke_context.get_remaining())
-    }
-}
-
 /// alt_bn128 g1 and g2 compression and decompression
 pub struct SyscallAltBn128Compression {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compression {

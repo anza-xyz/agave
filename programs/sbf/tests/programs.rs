@@ -309,7 +309,6 @@ fn test_program_sbf_sanity() {
             ("solana_sbf_rust_param_passing", true),
             ("solana_sbf_rust_poseidon", true),
             ("solana_sbf_rust_rand", true),
-            ("solana_sbf_rust_remaining_compute_units", true),
             ("solana_sbf_rust_sanity", true),
             ("solana_sbf_rust_secp256k1_recover", true),
             ("solana_sbf_rust_sha", true),
@@ -1042,26 +1041,47 @@ fn test_program_sbf_invoke_sanity() {
             &bank,
         );
 
-        do_invoke_success(
-            TEST_CU_USAGE_MINIMUM,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+        // The program logs the remaining CUs right before and right after a CPI to the noop
+        // program; the difference is the cost of the CPI.
+        let do_invoke_cu_usage =
+            |test: u8, expected_cu_used: std::ops::RangeInclusive<u64>, bank: &Bank| {
+                println!("Running CU usage test #{:?}", test);
 
-        do_invoke_success(
-            TEST_CU_USAGE_BASELINE,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+                let (result, log_messages, _executed_units, invoked_programs, no_invoked_programs) =
+                    do_invoke(test, &[], bank);
 
-        do_invoke_success(
-            TEST_CU_USAGE_MAX,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+                assert_eq!(result, Ok(()));
+                assert_eq!(invoked_programs, std::slice::from_ref(&noop_program_id));
+                assert_eq!(no_invoked_programs.len(), 0);
+
+                let remaining: Vec<u64> = log_messages
+                    .iter()
+                    .filter_map(|log| {
+                        log.strip_prefix("Program consumption: ")?
+                            .strip_suffix(" units remaining")?
+                            .parse()
+                            .ok()
+                    })
+                    .collect();
+                let [before_cpi, after_cpi] = remaining[..] else {
+                    panic!("expected two compute unit logs, got {log_messages:?}");
+                };
+                let cu_used = before_cpi - after_cpi;
+                assert!(
+                    expected_cu_used.contains(&cu_used),
+                    "CPI used {cu_used} CUs, expected {expected_cu_used:?}"
+                );
+            };
+
+        // Rust uses upper bounds only, as different versions of sbpf add/remove specialized
+        // instructions, leading to different CU usage
+        let (cu_usage_minimum, cu_usage_baseline, cu_usage_max) = match program.0 {
+            Languages::C => (1060..=1061, 1114..=1115, 1175..=1176),
+            Languages::Rust => (0..=1756, 0..=48212, 0..=48212),
+        };
+        do_invoke_cu_usage(TEST_CU_USAGE_MINIMUM, cu_usage_minimum, &bank);
+        do_invoke_cu_usage(TEST_CU_USAGE_BASELINE, cu_usage_baseline, &bank);
+        do_invoke_cu_usage(TEST_CU_USAGE_MAX, cu_usage_max, &bank);
 
         do_invoke_success(
             TEST_MAX_ACCOUNT_INFOS_OK_BEFORE_INCREASE_TX_ACCOUNT_LOCK_BEFORE_SIMD_0339,

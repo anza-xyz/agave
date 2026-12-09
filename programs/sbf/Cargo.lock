@@ -8556,18 +8556,6 @@ name = "solana-sbf-rust-realloc-invoke-dep"
 version = "5.0.0-alpha.2"
 
 [[package]]
-name = "solana-sbf-rust-remaining-compute-units"
-version = "5.0.0-alpha.2"
-dependencies = [
- "solana-account-info",
- "solana-msg",
- "solana-program",
- "solana-program-entrypoint",
- "solana-program-error",
- "solana-pubkey 4.4.0",
-]
-
-[[package]]
 name = "solana-sbf-rust-ro-account_modify"
 version = "5.0.0-alpha.2"
 dependencies = [
