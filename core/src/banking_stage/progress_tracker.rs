@@ -424,9 +424,10 @@ mod tests {
             clock.clone(),
         );
 
+        let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1);
+        solana_runtime::genesis_utils::add_genesis_vote_reward_account(&mut genesis_config);
         let (bank, _bank_forks) =
-            Bank::new_for_tests(&solana_genesis_config::create_genesis_config(1).0)
-                .wrap_with_bank_forks_for_tests();
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),

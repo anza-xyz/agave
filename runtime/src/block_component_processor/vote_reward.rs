@@ -43,6 +43,7 @@ pub enum AllocateAccountsError {
 ///
 /// These errors should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
+#[expect(clippy::enum_variant_names)]
 pub enum RewardStateError {
     #[error("missing epoch stakes for reward_slot {reward_slot} in bank_slot {bank_slot}")]
     MissingEpochStakes { reward_slot: Slot, bank_slot: Slot },
@@ -56,8 +57,6 @@ pub enum RewardStateError {
         reward_slot: Slot,
         bank_slot: Slot,
     },
-    #[error("genesis cert not found. reward_slot={reward_slot}; bank_slot={bank_slot}")]
-    GenesisCertNotFound { reward_slot: Slot, bank_slot: Slot },
 }
 
 /// Data needed to operate on `VoteStateHandler`.
