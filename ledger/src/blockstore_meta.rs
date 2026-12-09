@@ -5,6 +5,7 @@ use {
         shred::{self, MAX_DATA_SHREDS_PER_SLOT, Shred, ShredType, merkle_tree::get_proof_size},
     },
     agave_shred_wire_format::constants::{DATA_SHREDS_PER_FEC_BLOCK, SIZE_OF_MERKLE_PROOF_ENTRY},
+    agave_votor_messages::consensus_message::BlockId,
     bitflags::bitflags,
     smallvec::SmallVec,
     solana_clock::{Slot, UnixTimestamp},
@@ -196,8 +197,8 @@ pub struct SlotMetaV3 {
     ///
     /// Populated by the block header initially, then replaced if an UpdateParent
     /// marker changes the replay parent for this slot.
-    #[wincode(with = "DefaultOnEmptyRead<Hash>")]
-    pub parent_block_id: Hash,
+    #[wincode(with = "DefaultOnEmptyRead<BlockId>")]
+    pub parent_block_id: BlockId,
     /// Shred/FEC-set index where replay should start for this slot.
     ///
     /// A value of zero means replay starts from the block header. A non-zero
@@ -225,7 +226,7 @@ impl UpdateParentInfo {
                 .has_update_parent()
                 .then_some(slot_meta.replay_fec_set_index)?,
             parent_slot: slot_meta.parent_slot?,
-            parent_block_id: slot_meta.parent_block_id,
+            parent_block_id: slot_meta.parent_block_id.to_hash(),
         })
     }
 }
@@ -697,7 +698,7 @@ impl SlotMeta {
 
     pub(crate) fn update_from_parent_info(&mut self, parent_info: ParentInfo) {
         self.parent_slot = Some(parent_info.parent_block.slot);
-        self.parent_block_id = parent_info.parent_block.block_id.to_hash();
+        self.parent_block_id = parent_info.parent_block.block_id;
         self.replay_fec_set_index = parent_info.replay_fec_set_index;
     }
 
@@ -1018,7 +1019,7 @@ mod test {
                     next_slots: next_slots.into(),
                     connected_flags: ConnectedFlags::from_bits_truncate(connected_flags),
                     completed_data_indexes: completed_data_indexes.into_iter().collect(),
-                    parent_block_id: Hash::new_from_array(parent_block_id),
+                    parent_block_id: BlockId::from(Hash::new_from_array(parent_block_id)),
                     replay_fec_set_index,
                 },
             )

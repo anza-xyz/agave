@@ -26,7 +26,7 @@ use {
     },
     agave_votor_messages::{
         certificate::Certificate,
-        consensus_message::{Block, BlockId, VoteMessage},
+        consensus_message::{Block, VoteMessage},
         migration::MigrationStatus,
         vote::Vote,
     },
@@ -525,7 +525,7 @@ impl ConsensusPoolService {
                 slot: slot_meta
                     .parent_slot
                     .expect("parent slot must exist for full blocks"),
-                block_id: BlockId::from(slot_meta.parent_block_id),
+                block_id: slot_meta.parent_block_id,
             };
 
             // Check if the parent has a NotarizeFallback certificate (or stronger)
@@ -729,7 +729,7 @@ mod tests {
         agave_bls_sigverify::bls_sigverifier::MAX_VOTE_SLOT_DISTANCE_FROM_ROOT,
         agave_votor_messages::{
             certificate::CertificateType,
-            consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
+            consensus_message::{BLS_KEYPAIR_DERIVE_SEED, BlockId, VoteMessage},
             vote::Vote,
             wire::get_vote_payload_to_sign,
         },

@@ -1977,7 +1977,7 @@ fn process_next_slots(
                 let parent_block_id = bank.block_id();
                 if migration_status.should_allow_block_markers(*next_slot)
                     && bank.slot() != 0
-                    && parent_block_id != Some(BlockId::from(next_meta.parent_block_id))
+                    && parent_block_id != Some(next_meta.parent_block_id)
                 {
                     warn!(
                         "startup replay deferring slot {next_slot}: parent {} has block id {:?}, \
@@ -6005,7 +6005,7 @@ pub mod tests {
             meta.consumed = 1;
             meta.received = 1;
             meta.last_index = Some(0);
-            meta.parent_block_id = block_id.to_hash();
+            meta.parent_block_id = block_id;
             meta.replay_fec_set_index = 32;
             blockstore.put_meta(slot, &meta).unwrap();
         }

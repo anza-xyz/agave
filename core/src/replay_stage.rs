@@ -887,7 +887,7 @@ impl ReplayStage {
             let parent_slot = slot_meta
                 .parent_slot
                 .expect("Full slots must have a parent");
-            let parent_block_id = BlockId::from(slot_meta.parent_block_id);
+            let parent_block_id = slot_meta.parent_block_id;
 
             if bank_forks.read().unwrap().block_id(parent_slot) == Some(parent_block_id)
                 // Genesis cannot be duplicate

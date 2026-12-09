@@ -1543,10 +1543,7 @@ fn test_update_parent_restart() {
     assert_eq!(update_parent.slot, 4);
     assert_eq!(update_parent.cleared_bank_id, cleared_bank_id);
     assert_eq!(update_parent.parent_slot, slot_meta.parent_slot.unwrap());
-    assert_eq!(
-        update_parent.parent_block_id.to_hash(),
-        slot_meta.parent_block_id
-    );
+    assert_eq!(update_parent.parent_block_id, slot_meta.parent_block_id);
 }
 
 #[test_case(false; "transaction_status_connected")]
@@ -1713,7 +1710,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
 
@@ -1750,7 +1747,7 @@ fn test_update_parent_keeps_hard() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
     blockstore.set_dead_slot(slot).unwrap();
