@@ -121,8 +121,8 @@ impl ReadOp {
         self.pushed
     }
 
-    /// Handles the completed read. Returns the account or the read of its data entry, and a meta
-    /// entry read's buffer, whose contents are parsed or copied.
+    /// Handles the completed read. Returns the account or its next read, and a meta entry read's
+    /// buffer, whose contents are parsed or copied.
     pub fn complete(self, result: io::Result<usize>) -> (Completed, Option<Box<MetaEntryBuffer>>) {
         let Self {
             account,
@@ -144,10 +144,8 @@ impl ReadOp {
 pub enum Completed {
     /// the account, or why it could not be read
     Account(AccountRead, Result<AccountSharedData, AccountsFileError>),
-    /// the account's data still needs reading
-    DataRead(ReadOp),
-    /// the fixed portion of the account's split-file data entry still needs reading
-    DataEntryFixedRead(ReadOp),
+    /// another read the account needs
+    NextRead(ReadOp),
 }
 
 #[cfg(target_os = "linux")]
@@ -236,7 +234,7 @@ impl MetaEntryOp {
                 account_meta,
                 data_offset,
                 data_len,
-            }) => Completed::DataRead(ReadOp::new_data_read(
+            }) => Completed::NextRead(ReadOp::new_data_read(
                 account,
                 account_meta,
                 data_offset,
@@ -292,7 +290,7 @@ impl DataOp {
                 if account.accessor.accounts_file().data_entry_fixed_size() == 0 {
                     Completed::Account(account, Ok(account_meta.into_account_shared_data(data)))
                 } else {
-                    Completed::DataEntryFixedRead(ReadOp::new_data_entry_fixed_read(
+                    Completed::NextRead(ReadOp::new_data_entry_fixed_read(
                         account,
                         account_meta,
                         data,
