@@ -532,19 +532,14 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
     let memory_mapping = unsafe {
         MemoryMapping::new_uninitialized(
             regions,
             verified_executable.get_config(),
             verified_executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
+            invoke_context
+                .transaction_context
+                .access_violation_handler(),
         )
     };
 
