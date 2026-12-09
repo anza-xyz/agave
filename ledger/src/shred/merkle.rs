@@ -840,21 +840,14 @@ struct ReferenceHeaders {
     shard_len: usize,
 }
 
-/// Extracts the headers we expect to see for shreds in this FEC set
+/// Extracts the headers we expect to see for shreds in this FEC set, from the shred with the
+/// highest erasure shard index: a coding shred whenever any is present.
 ///
-/// Works irrespective of whether shreds are sorted by their erasure shard index.
+/// `shreds` must be in ascending erasure shard index, as the slots of an erasure batch are.
 fn get_reference_headers<'a>(
-    shreds: impl IntoIterator<Item = &'a Shred>,
+    shreds: impl DoubleEndedIterator<Item = &'a Shred>,
 ) -> Result<ReferenceHeaders, Error> {
-    // Prefer a coding shred. It determines the index of the first coding shred.
-    let mut shreds = shreds.into_iter();
-    let first = shreds.next().ok_or(Error::TooFewDataShards)?;
-    let shred = match first {
-        Shred::ShredCode(_) => first,
-        Shred::ShredData(_) => shreds
-            .find(|shred| matches!(shred, Shred::ShredCode(_)))
-            .unwrap_or(first),
-    };
+    let shred = shreds.rev().next().ok_or(Error::TooFewDataShards)?;
     let index = match shred {
         // Derive the index of the first coding shred from the last coding
         // shred.
@@ -964,9 +957,14 @@ pub(super) fn rebuild_erasure_batch(
             }
 
             let shard = shred.erasure_shard()?;
-            // All shards in a FEC set should be of the same length.
             if shard.len() != shard_len {
-                return Err(Error::InvalidShardSize(shard.len()));
+                // All input shards should be of the same length.
+                if basis_mask.contains(i) {
+                    return Err(Error::InvalidShardSize(shard.len()));
+                }
+                // A checked shard of a different size cannot match the recovered one.
+                coding_matches_data = false;
+                continue;
             }
             rec[i * shard_len..(i + 1) * shard_len]
                 .copy_from_slice(Gf2p8_11d::slice_from_bytes(shard));
@@ -995,7 +993,6 @@ pub(super) fn rebuild_erasure_batch(
                     != checked[k * shard_len..(k + 1) * shard_len]
                 {
                     coding_matches_data = false;
-                    // TODO: return an error from here. Computing the Merkle tree below is a waste.
                     break;
                 }
             }
