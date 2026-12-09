@@ -3,7 +3,8 @@ use {
         account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
-            AccountsDb, LoadedAccount, PopulateReadCache, ScanAccountStorageData, ScanStorageResult,
+            AccountLoadResult, AccountsDb, LoadedAccount, PopulateReadCache,
+            ScanAccountStorageData, ScanStorageResult,
         },
         accounts_scan::ScanResult,
         ancestors::Ancestors,
@@ -157,8 +158,8 @@ impl Accounts {
         &self,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
+        load_filter: Option<impl FnOnce(u64, &Pubkey, usize) -> bool>,
+    ) -> AccountLoadResult {
         self.accounts_db
             .load(ancestors, pubkey, PopulateReadCache::True, load_filter)
     }
@@ -170,12 +171,14 @@ impl Accounts {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.accounts_db.load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::False,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.accounts_db
+            .load(
+                ancestors,
+                pubkey,
+                PopulateReadCache::False,
+                None::<fn(_, &_, _) -> _>,
+            )
+            .into_option()
     }
 
     pub fn load(
@@ -183,12 +186,14 @@ impl Accounts {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.accounts_db.load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::True,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.accounts_db
+            .load(
+                ancestors,
+                pubkey,
+                PopulateReadCache::True,
+                None::<fn(_, &_, _) -> _>,
+            )
+            .into_option()
     }
 
     /// scans underlying accounts_db for this delta (slot) with a map function

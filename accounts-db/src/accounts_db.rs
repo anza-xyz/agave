@@ -535,6 +535,31 @@ pub enum PopulateReadCache {
     False,
 }
 
+/// Return value when loading an account
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountLoadResult {
+    /// Account was not found
+    NotFound,
+    /// Account was found, but filtered out
+    FilteredOut,
+    /// Account was found and loaded
+    Loaded {
+        account: AccountSharedData,
+        slot: Slot,
+    },
+}
+
+impl AccountLoadResult {
+    /// Converts AccountLoadResult into an Option
+    pub fn into_option(self) -> Option<(AccountSharedData, Slot)> {
+        match self {
+            Self::NotFound => None,
+            Self::FilteredOut => None,
+            Self::Loaded { account, slot } => Some((account, slot)),
+        }
+    }
+}
+
 pub enum LoadedAccount<'a> {
     Stored(StoredAccountInfo<'a>),
     Cached(Cow<'a, Arc<CachedAccount>>),
@@ -2466,16 +2491,36 @@ impl AccountsDb {
         }
     }
 
-    /// note this returns None for accounts with zero lamports
+    /// Loads account for `pubkey` visible from `ancestors.
+    ///
+    /// Returns if the account was loaded, filtered out, or does not exist.
+    /// (If the account's balance is zero (lamports == 0), the account does not exist.)
+    ///
+    /// The load_filter closure parameters are lamports, owner, data_len.
+    /// The load_filter is only called if the account exists.
     pub fn load(
         &self,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
         populate_read_cache: PopulateReadCache,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
-        self.do_load(ancestors, pubkey, populate_read_cache, load_filter)
-            .filter(|(account, _)| !account.is_zero_lamport())
+        load_filter: Option<impl FnOnce(u64, &Pubkey, usize) -> bool>,
+    ) -> AccountLoadResult {
+        let result = self.do_load(
+            ancestors,
+            pubkey,
+            populate_read_cache,
+            |lamports, owner, data_len| {
+                // The load_filter must ONLY be called if the account exists, so must
+                // check the account's balance first, and short-circuit if lamports == 0.
+                lamports == 0 || load_filter.is_none_or(|filter| filter(lamports, owner, data_len))
+            },
+        );
+        match result {
+            AccountLoadResult::Loaded { account, .. } if account.is_zero_lamport() => {
+                AccountLoadResult::NotFound
+            }
+            result => result,
+        }
     }
 
     fn do_load(
@@ -2483,8 +2528,8 @@ impl AccountsDb {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
         populate_read_cache: PopulateReadCache,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
+    ) -> AccountLoadResult {
         // Check the write cache first; a hit is the freshest version visible on this fork
         if let Some((cached_account, cached_slot)) =
             self.accounts_cache.load_latest(pubkey, ancestors)
@@ -2494,11 +2539,17 @@ impl AccountsDb {
                 .fetch_add(1, Ordering::Relaxed);
 
             let account = &cached_account.account;
-            let should_load_account = load_filter.as_ref().is_none_or(|load_filter| {
-                load_filter(account.lamports(), account.owner(), account.data().len())
-            });
+            let should_load_account =
+                load_filter(account.lamports(), account.owner(), account.data().len());
 
-            return should_load_account.then(|| (cached_account.account.clone(), cached_slot));
+            return if should_load_account {
+                AccountLoadResult::Loaded {
+                    account: account.clone(),
+                    slot: cached_slot,
+                }
+            } else {
+                AccountLoadResult::FilteredOut
+            };
         }
 
         // Then the read cache. It holds one version per pubkey: loads store only the newest
@@ -2514,34 +2565,39 @@ impl AccountsDb {
                 .num_loaded_from_read_cache
                 .fetch_add(1, Ordering::Relaxed);
 
-            let should_load_account = load_filter.as_ref().is_none_or(|load_filter| {
-                load_filter(account.lamports(), account.owner(), account.data().len())
-            });
+            let should_load_account =
+                load_filter(account.lamports(), account.owner(), account.data().len());
 
-            return should_load_account.then_some((account, slot));
+            return if should_load_account {
+                AccountLoadResult::Loaded { account, slot }
+            } else {
+                AccountLoadResult::FilteredOut
+            };
         }
 
         // Get the storage under the index entry's lock: storages are removed only after the index
         // stops referring to them, so it is present
-        let (slot, mut account_accessor) =
+        let Some((slot, mut account_accessor)) =
             self.accounts_index
                 .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
                     (
                         slot_list_item.slot(),
                         self.storage.get_account_accessor(slot_list_item),
                     )
-                })?;
+                })
+        else {
+            return AccountLoadResult::NotFound;
+        };
         self.load_account_stats
             .num_loaded_from_index_storage
             .fetch_add(1, Ordering::Relaxed);
 
-        let maybe_account = account_accessor.get_account_shared_data_if(load_filter.as_ref());
+        let Some(account) = account_accessor.get_account_shared_data_if(load_filter) else {
+            return AccountLoadResult::FilteredOut;
+        };
 
         // Skip zero lamport accounts; a cached one would still be returned after clean removes it
-        if let Some(ref account) = maybe_account
-            && populate_read_cache == PopulateReadCache::True
-            && !account.is_zero_lamport()
-        {
+        if populate_read_cache == PopulateReadCache::True && !account.is_zero_lamport() {
             // Store only while `slot` is the newest version in the index, under the entry's lock;
             // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
             // and `purge_slots_for_snapshot_minimizer` rely on this.
@@ -2550,7 +2606,7 @@ impl AccountsDb {
                     .store(*pubkey, slot, account.clone())
             });
         }
-        maybe_account.map(|account| (account, slot))
+        AccountLoadResult::Loaded { account, slot }
     }
 
     #[cfg_attr(test, qualifiers(pub(crate)))]
@@ -3387,7 +3443,7 @@ impl AccountsDb {
                             });
                     });
                 // mix in the cache version
-                if let Some((account, _slot)) = self.load(
+                if let AccountLoadResult::Loaded { account, .. } = self.load(
                     ancestors,
                     pubkey,
                     PopulateReadCache::False,
@@ -3460,6 +3516,7 @@ impl AccountsDb {
                         PopulateReadCache::False,
                         None::<fn(_, &_, _) -> _>,
                     )
+                    .into_option()
                     .map(|(account, _slot)| account.lamports())
                     .unwrap_or(0);
 
@@ -5051,12 +5108,8 @@ impl AccountsDb {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.do_load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::True,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.do_load(ancestors, pubkey, PopulateReadCache::True, |_, _, _| true)
+            .into_option()
     }
 
     pub fn assert_load_account(&self, slot: Slot, pubkey: Pubkey, expected_lamports: u64) {
