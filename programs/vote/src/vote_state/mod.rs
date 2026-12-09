@@ -28,27 +28,16 @@ use {
 fn get_vote_state_handler_checked(
     vote_account: &BorrowedInstructionAccount,
 ) -> Result<VoteStateHandler, InstructionError> {
-    let data = vote_account.get_data();
-    let version_bytes = data
-        .first_chunk::<4>()
-        .ok_or(InstructionError::InvalidAccountData)?;
-    let version = u32::from_le_bytes(*version_bytes);
-    match version {
-        1..=3 => {
-            // New flow after v4 feature gate activation:
-            // 1. Deserialize as `VoteStateVersions`
-            // 2. Check for uninitialized
-            // 3. Convert
-            let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-            if versioned.is_uninitialized() {
-                return Err(InstructionError::UninitializedAccount);
-            }
-            let vote_state =
-                handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
-            Ok(VoteStateHandler::new_v4(vote_state))
-        }
-        _ => Err(InstructionError::InvalidAccountData),
+    // New flow after v4 feature gate activation:
+    // 1. Deserialize as `VoteStateVersions`
+    // 2. Check for uninitialized
+    // 3. Convert
+    let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
+    if versioned.is_uninitialized() {
+        return Err(InstructionError::UninitializedAccount);
     }
+    let vote_state = handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+    Ok(VoteStateHandler::new_v4(vote_state))
 }
 
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
