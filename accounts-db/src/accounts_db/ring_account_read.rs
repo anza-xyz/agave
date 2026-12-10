@@ -4,6 +4,8 @@
 // Only Linux has io_uring to read on
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
+use agave_fs::RingFileRead;
 use {
     crate::{
         account_storage::{
@@ -15,12 +17,7 @@ use {
     solana_account::AccountSharedData,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::{io, slice, time::Instant},
-};
-#[cfg(target_os = "linux")]
-use {
-    agave_fs::{FileSize, RingFileRead},
-    std::fs::File,
+    std::{io, mem, os::fd::AsRawFd as _, time::Instant},
 };
 
 /// The account a read is for
@@ -123,10 +120,14 @@ impl ReadOp {
 
     /// Handles the completed read. Returns the account or its next read, and a meta entry read's
     /// buffer, whose contents are parsed or copied.
-    pub fn complete(self, result: io::Result<usize>) -> (Completed, Option<Vec<u8>>) {
+    pub fn complete(
+        self,
+        result: io::Result<usize>,
+        mut buffer: Vec<u8>,
+    ) -> (Completed, Option<Vec<u8>>) {
         let Self {
             account,
-            mut buffer,
+            buffer: _,
             pushed: _,
             read,
         } = self;
@@ -138,8 +139,8 @@ impl ReadOp {
                 return (Completed::Account(account, Err(err.into())), buffer);
             }
         };
-        // SAFETY: the read wrote the first `bytes_read` bytes, which are within the slice `buffer()`
-        // gave it, and so within the capacity
+        // SAFETY: the read wrote the first `bytes_read` bytes, which are within the `len` that
+        // `target` gave it, and so within the capacity
         unsafe { buffer.set_len(bytes_read) };
         match read {
             Read::MetaEntry(op) => op.complete(account, buffer),
@@ -159,9 +160,9 @@ pub enum Completed {
 
 #[cfg(target_os = "linux")]
 impl RingFileRead for ReadOp {
-    fn file(&self) -> &File {
+    fn target(&mut self) -> agave_fs::Read {
         let accounts = self.account.accessor.accounts_file();
-        match &self.read {
+        let fd = match &self.read {
             Read::MetaEntry(_) => accounts.meta_entry_file().0,
             Read::Data(_) | Read::DataEntryFixed(_) => {
                 accounts
@@ -170,32 +171,28 @@ impl RingFileRead for ReadOp {
                     .0
             }
         }
-    }
+        .as_raw_fd();
 
-    fn offset(&self) -> FileSize {
-        match &self.read {
+        let offset = match &self.read {
             Read::MetaEntry(op) => op.file_offset,
             Read::Data(op) => op.data_offset,
             Read::DataEntryFixed(op) => op.data_offset + op.data_len as u64,
-        }
-    }
+        };
 
-    fn buffer(&mut self) -> &mut [u8] {
         let len = match &self.read {
             Read::MetaEntry(op) => op.read_len,
             Read::Data(op) => op.data_len,
             Read::DataEntryFixed(_) => self.buffer.capacity(),
         };
         debug_assert!(len <= self.buffer.capacity());
-        // SAFETY: each op allocates `buffer` with at least `len` bytes of capacity. The bytes may be
-        // uninitialized: the read only writes them, and completion sets the length to only those
-        // it wrote.
-        unsafe { slice::from_raw_parts_mut(self.buffer.as_mut_ptr(), len) }
-    }
 
-    fn use_iowq_thread(&self) -> bool {
-        // copying a large account during submit would stall this thread
-        matches!(self.read, Read::Data(_))
+        agave_fs::Read {
+            fd,
+            len,
+            offset,
+            buf: mem::take(&mut self.buffer),
+            use_iowq_thread: matches!(self.read, Read::Data(_)),
+        }
     }
 }
 

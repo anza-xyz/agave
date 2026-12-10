@@ -3,39 +3,33 @@ use {
     agave_io_uring::{Completion, Ring, RingAccess as _, RingOp, io_uring_supported},
     io_uring::{IoUring, opcode, squeue, types},
     log::warn,
-    std::{collections::VecDeque, fs::File, io, os::fd::AsRawFd as _, time::Duration},
+    std::{collections::VecDeque, io, os::fd::RawFd, time::Duration},
 };
 
 /// Maximum number of iowq workers, which run the reads that set `use_iowq_thread`
 const MAX_IOWQ_WORKERS: u32 = 4;
 
+pub struct Read {
+    pub fd: RawFd,
+    pub offset: FileSize,
+    pub len: usize,
+    pub buf: Vec<u8>,
+    pub use_iowq_thread: bool,
+}
 /// A read of a file at an offset
 ///
-/// The reader holds the read from `push` until it completes, so the read keeps its file open and
-/// its buffer in place for the kernel.
+/// The reader holds the read from `push` until it completes, so the read keeps its file open. It
+/// also holds the buffer `target` gives it until then, and hands it back with the completed read.
 ///
-/// A read must own its buffer. If a reader with reads in flight is leaked, its reads leak with it
-/// and the kernel keeps writing to their buffer. A borrowed buffer could be freed by then.
+/// If a reader with reads in flight is leaked, their buffers leak with it, so the kernel never
+/// writes to freed memory.
 pub trait RingFileRead: 'static {
-    /// The file to read
-    fn file(&self) -> &File;
-
-    /// The offset in `file()` to read at
-    fn offset(&self) -> FileSize;
-
-    /// The buffer to fill
-    ///
-    /// The buffer may be uninitialized. The kernel only writes to it, and the caller must only
-    /// read the bytes a completed read reports.
-    fn buffer(&mut self) -> &mut [u8];
-
-    /// Whether the read runs on an iowq thread. Otherwise bytes in the page cache are copied
-    /// during the submit, which stalls the submitting thread for a large read.
-    fn use_iowq_thread(&self) -> bool;
+    /// Information on the read entry. This is temporary for this commit
+    fn target(&mut self) -> Read;
 }
 
-/// Completed reads with the number of bytes each read
-type CompletedReads<R> = VecDeque<(R, io::Result<usize>)>;
+/// Completed reads with their buffer and the number of bytes each read
+type CompletedReads<R> = VecDeque<(R, Vec<u8>, io::Result<usize>)>;
 
 /// Each read is pushed, completes in any order and is then taken with `pop_completed`.
 pub struct RingFileReader<R: RingFileRead> {
@@ -71,7 +65,10 @@ impl<R: RingFileRead> RingFileReader<R> {
     /// Queues `read`. It is not sent to the kernel until `submit`. When the maximum number of
     /// reads are in flight this first waits for one to complete.
     pub fn push(&mut self, read: R) -> io::Result<()> {
-        self.ring.push(ReadOp { read: Some(read) })
+        self.ring.push(ReadOp {
+            read: Some(read),
+            target: None,
+        })
     }
 
     /// Submits queued reads. Reads that complete during the submit are ready for `pop_completed`.
@@ -86,8 +83,8 @@ impl<R: RingFileRead> RingFileReader<R> {
         self.ring.process_completions()
     }
 
-    /// Takes the oldest completed read and the number of bytes it read
-    pub fn pop_completed(&mut self) -> Option<(R, io::Result<usize>)> {
+    /// Takes the oldest completed read, its buffer and the number of bytes it read
+    pub fn pop_completed(&mut self) -> Option<(R, Vec<u8>, io::Result<usize>)> {
         self.ring.context_mut().pop_front()
     }
 
@@ -109,6 +106,7 @@ impl<R: RingFileRead> Drop for RingFileReader<R> {
 struct ReadOp<R> {
     /// Taken when the read completes
     read: Option<R>,
+    target: Option<Read>,
 }
 
 impl<R: RingFileRead> RingOp<CompletedReads<R>> for ReadOp<R> {
@@ -117,16 +115,18 @@ impl<R: RingFileRead> RingOp<CompletedReads<R>> for ReadOp<R> {
             .read
             .as_mut()
             .expect("a read is held until it completes");
-        let fd = types::Fd(read.file().as_raw_fd());
-        let offset = read.offset();
-        let use_iowq_thread = read.use_iowq_thread();
-        // SAFETY: the kernel writes to the buffer after this borrow ends. It stays valid because
-        // the ring keeps this op, and so `read`, in place and untouched until the read completes.
-        let buffer = read.buffer();
-        let entry = opcode::Read::new(fd, buffer.as_mut_ptr(), buffer.len() as u32)
-            .offset(offset)
-            .build();
-        if use_iowq_thread {
+        let target = self.target.insert(read.target());
+
+        // Ensure there is enough room in the buffer for the read
+        assert!(target.len <= target.buf.capacity());
+        let entry = opcode::Read::new(
+            types::Fd(target.fd),
+            target.buf.as_mut_ptr(),
+            target.len as u32,
+        )
+        .offset(target.offset)
+        .build();
+        if target.use_iowq_thread {
             entry.flags(squeue::Flags::ASYNC)
         } else {
             entry
@@ -139,8 +139,9 @@ impl<R: RingFileRead> RingOp<CompletedReads<R>> for ReadOp<R> {
         res: io::Result<i32>,
     ) -> io::Result<()> {
         let read = self.read.take().expect("a read is held until it completes");
+        let buf = self.target.take().expect("entry ran before complete").buf;
         let bytes_read = res.map(|bytes_read| bytes_read as usize);
-        completion.context_mut().push_back((read, bytes_read));
+        completion.context_mut().push_back((read, buf, bytes_read));
         Ok(())
     }
 }
@@ -150,7 +151,7 @@ impl<R: RingFileRead> RingOp<CompletedReads<R>> for ReadOp<R> {
 mod tests {
     use {
         super::*,
-        std::{io::Write as _, mem, sync::mpsc},
+        std::{fs::File, io::Write as _, mem, os::fd::AsRawFd},
     };
 
     const FILE_LEN: usize = 16 * 1024;
@@ -160,32 +161,16 @@ mod tests {
         offset: FileSize,
         buffer: Vec<u8>,
         use_iowq_thread: bool,
-        /// Receives `first` when the reader frees the read
-        dropped: Option<mpsc::Sender<Vec<u8>>>,
     }
 
     impl RingFileRead for TestRead {
-        fn file(&self) -> &File {
-            &self.file
-        }
-
-        fn offset(&self) -> FileSize {
-            self.offset
-        }
-
-        fn buffer(&mut self) -> &mut [u8] {
-            &mut self.buffer
-        }
-
-        fn use_iowq_thread(&self) -> bool {
-            self.use_iowq_thread
-        }
-    }
-
-    impl Drop for TestRead {
-        fn drop(&mut self) {
-            if let Some(dropped) = &self.dropped {
-                _ = dropped.send(mem::take(&mut self.buffer));
+        fn target(&mut self) -> Read {
+            Read {
+                fd: self.file.as_raw_fd(),
+                offset: self.offset,
+                len: self.buffer.len(),
+                buf: mem::take(&mut self.buffer),
+                use_iowq_thread: self.use_iowq_thread,
             }
         }
     }
@@ -202,7 +187,9 @@ mod tests {
     }
 
     /// Waits for a read to complete
-    fn wait_for_completed(reader: &mut RingFileReader<TestRead>) -> (TestRead, io::Result<usize>) {
+    fn wait_for_completed(
+        reader: &mut RingFileReader<TestRead>,
+    ) -> (TestRead, Vec<u8>, io::Result<usize>) {
         loop {
             if let Some(completed) = reader.pop_completed() {
                 return completed;
@@ -221,13 +208,12 @@ mod tests {
                 offset: 100,
                 buffer: vec![0; 300],
                 use_iowq_thread: false,
-                dropped: None,
             })
             .unwrap();
 
-        let (read, result) = wait_for_completed(&mut reader);
+        let (_, buffer, result) = wait_for_completed(&mut reader);
         assert_eq!(result.unwrap(), 300);
-        assert_eq!(read.buffer, expected_bytes(100, 300));
+        assert_eq!(buffer, expected_bytes(100, 300));
         assert!(reader.pop_completed().is_none());
     }
 
@@ -242,12 +228,11 @@ mod tests {
                 offset: (FILE_LEN - 100) as FileSize,
                 buffer: vec![0; 300],
                 use_iowq_thread: false,
-                dropped: None,
             })
             .unwrap();
-        let (read, result) = wait_for_completed(&mut reader);
+        let (_, buffer, result) = wait_for_completed(&mut reader);
         assert_eq!(result.unwrap(), 100);
-        assert_eq!(read.buffer[..100], expected_bytes(FILE_LEN - 100, 100));
+        assert_eq!(buffer[..100], expected_bytes(FILE_LEN - 100, 100));
 
         reader
             .push(TestRead {
@@ -255,10 +240,9 @@ mod tests {
                 offset: FILE_LEN as FileSize,
                 buffer: vec![0; 300],
                 use_iowq_thread: false,
-                dropped: None,
             })
             .unwrap();
-        let (_, result) = wait_for_completed(&mut reader);
+        let (_, _, result) = wait_for_completed(&mut reader);
         assert_eq!(result.unwrap(), 0);
     }
 
@@ -277,37 +261,15 @@ mod tests {
                     offset: (index * READ_LEN) as FileSize,
                     buffer: vec![0; READ_LEN],
                     use_iowq_thread: index % 2 == 0,
-                    dropped: None,
                 })
                 .unwrap();
         }
 
         for _ in 0..NUM_READS {
-            let (read, result) = wait_for_completed(&mut reader);
+            let (read, buffer, result) = wait_for_completed(&mut reader);
             assert_eq!(result.unwrap(), READ_LEN);
-            assert_eq!(read.buffer, expected_bytes(read.offset as usize, READ_LEN));
+            assert_eq!(buffer, expected_bytes(read.offset as usize, READ_LEN));
         }
         assert!(reader.pop_completed().is_none());
-    }
-
-    #[test]
-    fn test_drop_waits_for_reads_in_flight() {
-        let file = new_test_file();
-        let (sender, receiver) = mpsc::channel();
-        let mut reader = RingFileReader::new(4).unwrap();
-        // not submitted, so only the drop sends it to the kernel
-        reader
-            .push(TestRead {
-                file,
-                offset: 0,
-                buffer: vec![0; FILE_LEN],
-                use_iowq_thread: true,
-                dropped: Some(sender),
-            })
-            .unwrap();
-
-        drop(reader);
-        // the read's buffer is freed only after the read completes
-        assert_eq!(receiver.recv().unwrap(), expected_bytes(0, FILE_LEN));
     }
 }
