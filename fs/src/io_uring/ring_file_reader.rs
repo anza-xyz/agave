@@ -16,6 +16,11 @@ pub struct Read {
     pub buf: Vec<u8>,
     pub use_iowq_thread: bool,
 }
+
+pub struct Completed {
+    pub buf: Vec<u8>,
+    pub res: io::Result<()>,
+}
 /// A read of a file at an offset
 ///
 /// The reader holds the read from `push` until it completes, so the read keeps its file open. It
@@ -28,8 +33,8 @@ pub trait RingFileRead: 'static {
     fn target(&mut self) -> Read;
 }
 
-/// Completed reads with their buffer and the number of bytes each read
-type CompletedReads<R> = VecDeque<(R, Vec<u8>, io::Result<usize>)>;
+/// Completed reads with their buffer
+type CompletedReads<R> = VecDeque<(R, Completed)>;
 
 /// Each read is pushed, completes in any order and is then taken with `pop_completed`.
 pub struct RingFileReader<R: RingFileRead> {
@@ -83,8 +88,8 @@ impl<R: RingFileRead> RingFileReader<R> {
         self.ring.process_completions()
     }
 
-    /// Takes the oldest completed read, its buffer and the number of bytes it read
-    pub fn pop_completed(&mut self) -> Option<(R, Vec<u8>, io::Result<usize>)> {
+    /// Takes the oldest completed read, its buffer
+    pub fn pop_completed(&mut self) -> Option<(R, Completed)> {
         self.ring.context_mut().pop_front()
     }
 
@@ -139,9 +144,18 @@ impl<R: RingFileRead> RingOp<CompletedReads<R>> for ReadOp<R> {
         res: io::Result<i32>,
     ) -> io::Result<()> {
         let read = self.read.take().expect("a read is held until it completes");
-        let buf = self.target.take().expect("entry ran before complete").buf;
-        let bytes_read = res.map(|bytes_read| bytes_read as usize);
-        completion.context_mut().push_back((read, buf, bytes_read));
+        let Read { mut buf, len, .. } = self.target.take().expect("entry ran before complete");
+        let res = res.and_then(|bytes_read| {
+            if bytes_read as usize != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            // SAFETY: the kernel wrote `len` bytes, which `entry` checked are within the capacity
+            unsafe { buf.set_len(len) };
+            Ok(())
+        });
+        completion
+            .context_mut()
+            .push_back((read, Completed { buf, res }));
         Ok(())
     }
 }
@@ -187,9 +201,7 @@ mod tests {
     }
 
     /// Waits for a read to complete
-    fn wait_for_completed(
-        reader: &mut RingFileReader<TestRead>,
-    ) -> (TestRead, Vec<u8>, io::Result<usize>) {
+    fn wait_for_completed(reader: &mut RingFileReader<TestRead>) -> (TestRead, Completed) {
         loop {
             if let Some(completed) = reader.pop_completed() {
                 return completed;
@@ -211,9 +223,9 @@ mod tests {
             })
             .unwrap();
 
-        let (_, buffer, result) = wait_for_completed(&mut reader);
-        assert_eq!(result.unwrap(), 300);
-        assert_eq!(buffer, expected_bytes(100, 300));
+        let (_, completion) = wait_for_completed(&mut reader);
+        assert!(completion.res.is_ok());
+        assert_eq!(completion.buf, expected_bytes(100, 300));
         assert!(reader.pop_completed().is_none());
     }
 
@@ -230,10 +242,13 @@ mod tests {
                 use_iowq_thread: false,
             })
             .unwrap();
-        let (_, buffer, result) = wait_for_completed(&mut reader);
-        assert_eq!(result.unwrap(), 100);
-        assert_eq!(buffer[..100], expected_bytes(FILE_LEN - 100, 100));
+        let (_, completion) = wait_for_completed(&mut reader);
+        assert_eq!(
+            completion.res.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
 
+        // nothing is in the file at its end
         reader
             .push(TestRead {
                 file,
@@ -242,8 +257,11 @@ mod tests {
                 use_iowq_thread: false,
             })
             .unwrap();
-        let (_, _, result) = wait_for_completed(&mut reader);
-        assert_eq!(result.unwrap(), 0);
+        let (_, completion) = wait_for_completed(&mut reader);
+        assert_eq!(
+            completion.res.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]
@@ -266,9 +284,12 @@ mod tests {
         }
 
         for _ in 0..NUM_READS {
-            let (read, buffer, result) = wait_for_completed(&mut reader);
-            assert_eq!(result.unwrap(), READ_LEN);
-            assert_eq!(buffer, expected_bytes(read.offset as usize, READ_LEN));
+            let (read, completion) = wait_for_completed(&mut reader);
+            assert!(completion.res.is_ok());
+            assert_eq!(
+                completion.buf,
+                expected_bytes(read.offset as usize, READ_LEN)
+            );
         }
         assert!(reader.pop_completed().is_none());
     }

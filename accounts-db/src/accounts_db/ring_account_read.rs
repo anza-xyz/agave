@@ -120,28 +120,20 @@ impl ReadOp {
 
     /// Handles the completed read. Returns the account or its next read, and a meta entry read's
     /// buffer, whose contents are parsed or copied.
-    pub fn complete(
-        self,
-        result: io::Result<usize>,
-        mut buffer: Vec<u8>,
-    ) -> (Completed, Option<Vec<u8>>) {
+    pub fn complete(self, result: io::Result<()>, buffer: Vec<u8>) -> (Completed, Option<Vec<u8>>) {
         let Self {
             account,
             buffer: _,
             pushed: _,
             read,
         } = self;
-        let bytes_read = match result {
-            Ok(bytes_read) => bytes_read,
-            Err(err) => {
-                // a meta entry read's buffer is still reused
-                let buffer = matches!(read, Read::MetaEntry(_)).then_some(buffer);
-                return (Completed::Account(account, Err(err.into())), buffer);
-            }
-        };
-        // SAFETY: the read wrote the first `bytes_read` bytes, which are within the `len` that
-        // `target` gave it, and so within the capacity
-        unsafe { buffer.set_len(bytes_read) };
+
+        if let Err(err) = result {
+            // a meta entry read's buffer is reused
+            let buffer = matches!(read, Read::MetaEntry(_)).then_some(buffer);
+            return (Completed::Account(account, Err(err.into())), buffer);
+        }
+
         match read {
             Read::MetaEntry(op) => op.complete(account, buffer),
             Read::Data(op) => (op.complete(account, buffer), None),
