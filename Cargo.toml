@@ -630,3 +630,27 @@ blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf410
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+# TODO: drop once https://github.com/anza-xyz/solana-sdk/pull/1119 is released.
+# The whole solana-sdk dependency closure of solana-svm-transaction is patched
+# so that its path dependencies unify with the crates.io versions.
+solana-address = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-atomic-u64 = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-define-syscall = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-frozen-abi = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-frozen-abi-macro = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-hash = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-instruction = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-instruction-error = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-message = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-nullable = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-program-error = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-pubkey = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-sanitize = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-sdk-ids = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-sha256-hasher = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-short-vec = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-signature = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-signer = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-svm-transaction = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-transaction = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }
+solana-transaction-error = { git = "https://github.com/DSharifi/solana-sdk.git", rev = "f8f751f072d7a3161cdf79d2b409e2fe0757434a" }

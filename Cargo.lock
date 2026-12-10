@@ -7109,8 +7109,7 @@ dependencies = [
 [[package]]
 name = "solana-address"
 version = "2.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be0593f366326b960d2ec7b1a3d21608e59e2aa85a95211ea5413294affe5af4"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "arbitrary",
  "borsh",
@@ -7153,8 +7152,7 @@ dependencies = [
 [[package]]
 name = "solana-atomic-u64"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "085db4906d89324cef2a30840d59eaecf3d4231c560ec7c9f6614a93c652f501"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "parking_lot 0.12.5",
 ]
@@ -8103,8 +8101,7 @@ checksum = "57e5b1c0bc1d4a4d10c88a4100499d954c09d3fecfae4912c1a074dff68b1738"
 [[package]]
 name = "solana-define-syscall"
 version = "5.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8506988b0997022c4f2801985d9c4dccfb18c16e6a38f30390a47d54efeca805"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 
 [[package]]
 name = "solana-derivation-path"
@@ -8411,8 +8408,7 @@ dependencies = [
 [[package]]
 name = "solana-frozen-abi"
 version = "3.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14408f7b17b6012a21075ffcada1dbc226078214a2566dc49e47f6c19a3bc7b3"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "bincode",
  "boxcar",
@@ -8438,8 +8434,7 @@ dependencies = [
 [[package]]
 name = "solana-frozen-abi-macro"
 version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1b9977653cc6841a1a1192dc1e864226248a43dce611cb8186634b37eb65df7"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8678,8 +8673,7 @@ dependencies = [
 [[package]]
 name = "solana-hash"
 version = "4.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7507df0d2c6350053d125e3df200976fdc68d2a942637d11ac657fe7220949a"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "borsh",
  "bytemuck",
@@ -8727,8 +8721,7 @@ dependencies = [
 [[package]]
 name = "solana-instruction"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ea8442b67a58dd54d5497bfc6cd3106b00f9fe6f6877d33c271c3ec4672eedc"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "borsh",
  "serde",
@@ -8751,8 +8744,7 @@ dependencies = [
 [[package]]
 name = "solana-instruction-error"
 version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeeac4481edb1cbb17aa417bc0945687ac959e3ca26f4541f0ee085a1831b5a1"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "num-traits",
  "serde",
@@ -9140,8 +9132,7 @@ dependencies = [
 [[package]]
 name = "solana-message"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "blake3",
  "serde",
@@ -9262,9 +9253,8 @@ dependencies = [
 
 [[package]]
 name = "solana-nullable"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "889194d8c5faec648f2f6fadddb60566249921ebb074e2707e7095458d5864e2"
+version = "1.4.0"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "borsh",
  "bytemuck",
@@ -9502,8 +9492,7 @@ dependencies = [
 [[package]]
 name = "solana-program-error"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f04fa578707b3612b095f0c8e19b66a1233f7c42ca8082fcb3b745afcc0add6"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "borsh",
  "serde",
@@ -9603,11 +9592,16 @@ dependencies = [
 [[package]]
 name = "solana-pubkey"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2b8ba5d677d77a76d557b59ce7ecf9a8578743089cb25c73990752c5f005885"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
+ "arbitrary",
  "rand 0.9.4",
+ "serde",
+ "serde_derive",
  "solana-address 2.9.1",
+ "solana-frozen-abi",
+ "solana-frozen-abi-macro",
+ "wincode",
 ]
 
 [[package]]
@@ -10175,8 +10169,7 @@ dependencies = [
 [[package]]
 name = "solana-sanitize"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 
 [[package]]
 name = "solana-sbpf"
@@ -10201,8 +10194,7 @@ dependencies = [
 [[package]]
 name = "solana-sdk-ids"
 version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "def234c1956ff616d46c9dd953f251fa7096ddbaa6d52b165218de97882b7280"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "solana-address 2.9.1",
 ]
@@ -10356,11 +10348,10 @@ dependencies = [
 [[package]]
 name = "solana-sha256-hasher"
 version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db7dc3011ea4c0334aaaa7e7128cb390ecf546b28d412e9bf2064680f57f588f"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "sha2 0.10.9",
- "solana-define-syscall 4.0.1",
+ "solana-define-syscall 5.4.0",
  "solana-hash",
 ]
 
@@ -10378,8 +10369,7 @@ dependencies = [
 [[package]]
 name = "solana-short-vec"
 version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c75782529cc4521114c1ecd71c7e2cdebd41a6fe9844b5d088fd36ef08c57c36"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "serde_core",
  "wincode",
@@ -10399,15 +10389,14 @@ dependencies = [
 [[package]]
 name = "solana-signature"
 version = "3.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ea8b3e375e6191ceafca9ca916c395d445caa9c42f13d83d8ee0419944896b0"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "five8",
  "rand 0.9.4",
  "serde",
  "serde-big-array",
  "serde_derive",
- "solana-ed25519 0.2.4",
+ "solana-ed25519 0.3.0",
  "solana-frozen-abi",
  "solana-frozen-abi-macro",
  "solana-sanitize",
@@ -10417,8 +10406,7 @@ dependencies = [
 [[package]]
 name = "solana-signer"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a11c290ae825ea4cd26553873ba220f965c8894c5a4ace5f41ce7106fa6801bc"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "solana-pubkey 4.4.0",
  "solana-signature",
@@ -10782,8 +10770,7 @@ dependencies = [
 [[package]]
 name = "solana-svm-transaction"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd7d666492c0930df25d2def2be8e84a5fcd7a65b5ec36f4247f6add6b71ef8b"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -11155,8 +11142,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "serde",
  "serde_derive",
@@ -11203,8 +11189,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-error"
 version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c60ac567002dcffafed3230769fa41bc57bd8aaa9d61f81a5eb7f83b0f25d94c"
+source = "git+https://github.com/DSharifi/solana-sdk.git?rev=f8f751f072d7a3161cdf79d2b409e2fe0757434a#f8f751f072d7a3161cdf79d2b409e2fe0757434a"
 dependencies = [
  "serde",
  "serde_derive",
