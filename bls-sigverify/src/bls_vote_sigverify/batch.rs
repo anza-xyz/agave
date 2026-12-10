@@ -10,9 +10,8 @@ use {
     agave_votor_transport::endpoint::BanSender,
     rayon::ThreadPool,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
-    solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, epoch_stakes::BLSPubkeyToRankMap},
-    solana_vote_keys::NodePubkey,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::sync::Arc,
 };
 
@@ -25,7 +24,7 @@ impl Batch {
     pub(crate) fn new(
         vote_payload_to_sign: VotePayloadToSign,
         payload: UnverifiedVotePayload,
-        sender_vote_account_pubkey: Pubkey,
+        sender_vote_account_pubkey: VoteAccountAddress,
         rank_map: Arc<BLSPubkeyToRankMap>,
     ) -> Self {
         let unverified_batch =
@@ -44,7 +43,7 @@ impl Batch {
     pub(crate) fn push(
         &mut self,
         payload: UnverifiedVotePayload,
-        sender_vote_account_pubkey: Pubkey,
+        sender_vote_account_pubkey: VoteAccountAddress,
     ) {
         self.batch_state.push(payload, sender_vote_account_pubkey)
     }
@@ -85,7 +84,11 @@ enum BatchState {
 }
 
 impl BatchState {
-    fn push(&mut self, payload: UnverifiedVotePayload, sender_vote_account_pubkey: Pubkey) {
+    fn push(
+        &mut self,
+        payload: UnverifiedVotePayload,
+        sender_vote_account_pubkey: VoteAccountAddress,
+    ) {
         match self {
             Self::Unverified(b) => b.push(payload, sender_vote_account_pubkey),
             Self::Verified(_) => unreachable!("Invalid state"),

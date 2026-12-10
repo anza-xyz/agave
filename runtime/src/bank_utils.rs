@@ -3,14 +3,14 @@ use {
         bank::Bank,
         genesis_utils::{self, GenesisConfigInfo, ValidatorVoteKeypairs},
     },
-    solana_pubkey::Pubkey,
     solana_signer::Signer,
+    solana_vote_keys::VoteAccountAddress,
 };
 
 pub fn setup_bank_and_vote_pubkeys_for_tests(
     num_vote_accounts: usize,
     stake: u64,
-) -> (Bank, Vec<Pubkey>) {
+) -> (Bank, Vec<VoteAccountAddress>) {
     // Create some voters at genesis
     let validator_voting_keypairs: Vec<_> = (0..num_vote_accounts)
         .map(|_| ValidatorVoteKeypairs::new_rand())
@@ -18,7 +18,7 @@ pub fn setup_bank_and_vote_pubkeys_for_tests(
 
     let vote_pubkeys: Vec<_> = validator_voting_keypairs
         .iter()
-        .map(|k| k.vote_keypair.pubkey())
+        .map(|k| VoteAccountAddress(k.vote_keypair.pubkey()))
         .collect();
     let GenesisConfigInfo { genesis_config, .. } =
         genesis_utils::create_genesis_config_with_vote_accounts(
