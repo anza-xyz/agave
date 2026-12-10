@@ -5,9 +5,6 @@ members = [
     "accounts-db",
     "accounts-db/store-histogram",
     "banking-stage-ingress-types",
-    "banks-client",
-    "banks-interface",
-    "banks-server",
     "bloom",
     "bls-cert-verify",
     "bls-sigverify",
@@ -363,9 +360,6 @@ solana-account-view = "3.0.0"
 solana-accounts-db = { path = "accounts-db", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-address = "2.9.1"
 solana-address-lookup-table-interface = "4.0.0"
-solana-banks-client = { path = "banks-client", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-banks-interface = { path = "banks-interface", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-banks-server = { path = "banks-server", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-big-mod-exp = "4.0.0"
 solana-blake3-hasher = "3.1.0"
 solana-bloom = { path = "bloom", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
@@ -555,7 +549,6 @@ strum_macros = "0.28.0"
 sys-info = "0.9.1"
 sysctl = "0.7.1"
 tar = "0.4.46"
-tarpc = "0.38.0"
 tempfile = "3.27.0"
 test-case = "3.4.1"
 thiserror = "2.0.21"
