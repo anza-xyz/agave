@@ -26,5 +26,8 @@ solana-keypair = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signer = { workspace = true }
 
+[dev-dependencies]
+solana-tls-utils = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

@@ -638,6 +638,7 @@ dependencies = [
 name = "agave-votor-transport"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-votor-transport",
  "anza-quinn",
  "anza-quinn-proto",
  "arrayvec",
@@ -11032,6 +11033,7 @@ dependencies = [
  "solana-keypair",
  "solana-pubkey 4.4.0",
  "solana-signer",
+ "solana-tls-utils",
 ]
 
 [[package]]
