@@ -25,7 +25,7 @@ use {
     solana_svm_log_collector::ic_logger_msg,
     solana_svm_measure::measure::Measure,
     solana_transaction_context::IndexOfAccount,
-    std::{cell::RefCell, mem, time::Duration},
+    std::{cell::RefCell, mem, sync::LazyLock, time::Duration},
 };
 
 thread_local! {
@@ -169,6 +169,25 @@ unsafe fn set_memory_context<'b>(
 }
 
 #[cfg_attr(feature = "svm-internal", qualifiers(pub))]
+/// The sBPF backend selected with the `AGAVE_SBPF_BACKEND` environment variable.
+///
+/// `"parrot"` compiles programs with the parrot JIT, `"parrot-interpreter"` runs them with the
+/// parrot interpreter without compiling them. Any other value, or none, selects the original
+/// JIT and interpreter. The variable is read once per process.
+pub fn sbpf_backend() -> &'static str {
+    static BACKEND: LazyLock<String> = LazyLock::new(|| {
+        let backend = std::env::var("AGAVE_SBPF_BACKEND").unwrap_or_default();
+        if backend == "parrot" || backend == "parrot-interpreter" {
+            log::warn!(
+                "AGAVE_SBPF_BACKEND={backend}: This run is using the experimental Parrot backend! \
+                 Feel free to experiment, but avoid running on staked nodes yet!"
+            );
+        }
+        backend
+    });
+    &BACKEND
+}
+
 pub fn execute<'a, 'b: 'a>(
     executable: &'a Executable<InvokeContext<'static, 'static>>,
     invoke_context: &'a mut InvokeContext<'b, 'b>,
@@ -264,7 +283,11 @@ pub fn execute<'a, 'b: 'a>(
     };
 
     let execution_result = {
-        let mut execution_mode = ExecutionMode::PreferJit;
+        let mut execution_mode = match sbpf_backend() {
+            "parrot-interpreter" => ExecutionMode::ParrotInterpreted,
+            // `PreferJit` runs whichever JIT compiled the program.
+            _ => ExecutionMode::PreferJit,
+        };
 
         #[cfg(feature = "sbpf-debugger")]
         if invoke_context.debug_port.is_some() {
@@ -346,7 +369,9 @@ pub fn execute<'a, 'b: 'a>(
         let this_call_us = this_call_ns / 1000;
         invoke_context.timings.execute_us += this_call_us;
         match execution_mode {
-            ExecutionMode::Interpreted => cache_entry.stats.interpreter_executed(this_call_us),
+            ExecutionMode::Interpreted | ExecutionMode::ParrotInterpreted => {
+                cache_entry.stats.interpreter_executed(this_call_us)
+            }
             ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
             ExecutionMode::PreferJit => { /* not actually executed? */ }
         }
