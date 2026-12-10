@@ -11,7 +11,7 @@ pub mod metadata;
 
 pub use file_info::FileInfo;
 #[cfg(target_os = "linux")]
-pub use io_uring::ring_file_reader::{RingFileRead, RingFileReader};
+pub use io_uring::ring_file_reader::{Read, RingFileRead, RingFileReader};
 #[cfg(unix)]
 pub use std::os::unix::fs::symlink;
 #[cfg(windows)]
