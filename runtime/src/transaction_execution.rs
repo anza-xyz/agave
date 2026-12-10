@@ -26,7 +26,7 @@ use {
     solana_transaction::{sanitized::SanitizedTransaction, versioned::VersionedTransaction},
     solana_transaction_error::TransactionResult,
     solana_transaction_status::token_balances::TransactionTokenBalancesSet,
-    std::{borrow::Cow, sync::Arc, time::Instant},
+    std::{sync::Arc, time::Instant},
     thiserror::Error,
 };
 
@@ -95,44 +95,37 @@ impl TransactionHistoryPurgeSource {
     }
 }
 
-pub struct TransactionBatchWithIndexes<'a, 'b, Tx: TransactionWithMeta> {
-    pub batch: TransactionBatch<'a, 'b, Tx>,
-    pub transaction_indexes: Vec<usize>,
-}
-
-pub fn execute_batch<'a>(
-    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+pub fn execute_transaction<'a>(
+    transaction: &'a impl TransactionWithMeta,
+    transaction_index: usize,
     bank: &'a Arc<Bank>,
     transaction_status_sender: Option<&'a TransactionStatusSender>,
     timings: &'a mut ExecuteTimings,
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
-) -> TransactionResult<Vec<TransactionCost>> {
-    let TransactionBatchWithIndexes {
-        batch,
-        transaction_indexes,
-    } = batch;
-
-    let transaction_indexes = Cow::from(transaction_indexes);
+) -> TransactionResult<TransactionCost> {
+    let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
 
     let pre_commit_callback = |processing_results: &_| -> TransactionResult<()> {
         // We're entering into one of the block-verification methods.
-        get_first_error(batch, processing_results)
+        get_first_error(&batch, processing_results)
     };
 
-    let (commit_results, balance_collector) = batch
-        .bank()
+    let (commit_results, balance_collector) = bank
         .load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
+            &batch,
             ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
             timings,
             log_messages_bytes_limit,
             pre_commit_callback,
         )?;
+    let [commit_result] = commit_results.as_slice() else {
+        unreachable!("a batch of one transaction has one commit result");
+    };
 
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
 
-    let tx_costs = get_transaction_costs(bank, &commit_results, batch.sanitized_transactions())?;
+    let tx_cost = get_transaction_cost(bank, commit_result, transaction)?;
 
     check_block_costs_elapsed.stop();
     timings.saturating_add_in_place(
@@ -141,19 +134,10 @@ pub fn execute_batch<'a>(
     );
 
     if let Some(prioritization_fee_cache) = prioritization_fee_cache {
-        let fee_paying_transactions = commit_results
-            .iter()
-            .zip(batch.sanitized_transactions())
-            .filter_map(|(commit_result, tx)| commit_result.was_fee_paying().then_some(tx));
-        prioritization_fee_cache.update(bank, fee_paying_transactions);
+        let fee_paying_transaction = commit_result.was_fee_paying().then_some(transaction);
+        prioritization_fee_cache.update(bank, fee_paying_transaction.into_iter());
     }
     if let Some(transaction_status_sender) = transaction_status_sender {
-        let transactions: Vec<SanitizedTransaction> = batch
-            .sanitized_transactions()
-            .iter()
-            .map(|tx| tx.as_sanitized_transaction().into_owned())
-            .collect();
-
         // There are two cases where balance_collector could be None:
         // * Balance recording is disabled. If that were the case, there would
         //   be no TransactionStatusSender, and we would not be in this branch.
@@ -165,21 +149,19 @@ pub fn execute_batch<'a>(
         let (balances, token_balances) =
             compile_collected_balances(balance_collector.unwrap_or_default());
 
-        let tx_cost_sums = tx_costs.iter().map(|tx_cost| Some(tx_cost.sum())).collect();
-
         transaction_status_sender.send_transaction_status_batch(
             bank.slot(),
             bank.bank_id(),
-            transactions,
+            vec![transaction.as_sanitized_transaction().into_owned()],
             commit_results,
             balances,
             token_balances,
-            tx_cost_sums,
-            transaction_indexes.into_owned(),
+            vec![Some(tx_cost.sum())],
+            vec![transaction_index],
         );
     }
 
-    Ok(tx_costs)
+    Ok(tx_cost)
 }
 
 pub fn check_block_cost_limits(
@@ -191,25 +173,19 @@ pub fn check_block_cost_limits(
     Ok(())
 }
 
-// Get actual transaction execution costs from transaction commit results
-fn get_transaction_costs<Tx: TransactionWithMeta>(
+// Get the actual execution cost of a transaction from its commit result
+fn get_transaction_cost(
     bank: &Bank,
-    commit_results: &[TransactionCommitResult],
-    sanitized_transactions: &[Tx],
-) -> TransactionResult<Vec<TransactionCost>> {
-    assert_eq!(sanitized_transactions.len(), commit_results.len());
-
-    let mut tx_costs = Vec::with_capacity(commit_results.len());
-    for (commit_result, tx) in commit_results.iter().zip(sanitized_transactions) {
-        let committed_tx = commit_result.as_ref().map_err(Clone::clone)?;
-        tx_costs.push(CostModel::calculate_cost_for_executed_transaction(
-            tx,
-            committed_tx.executed_units,
-            committed_tx.loaded_account_stats.loaded_accounts_data_size,
-            &bank.feature_set,
-        ));
-    }
-    Ok(tx_costs)
+    commit_result: &TransactionCommitResult,
+    tx: &impl TransactionWithMeta,
+) -> TransactionResult<TransactionCost> {
+    let committed_tx = commit_result.as_ref().map_err(Clone::clone)?;
+    Ok(CostModel::calculate_cost_for_executed_transaction(
+        tx,
+        committed_tx.executed_units,
+        committed_tx.loaded_account_stats.loaded_accounts_data_size,
+        &bank.feature_set,
+    ))
 }
 
 fn get_first_error<T, Tx: TransactionWithMeta>(
@@ -349,11 +325,8 @@ impl TransactionStatusSender {
 mod tests {
     use {
         super::*,
-        crate::{
-            genesis_utils::{
-                GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
-            },
-            transaction_batch::OwnedOrBorrowed,
+        crate::genesis_utils::{
+            GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
         },
         crossbeam_channel::bounded,
         solana_account::AccountSharedData,
@@ -369,7 +342,7 @@ mod tests {
         solana_signer::Signer as _,
         solana_system_transaction as system_transaction,
         solana_transaction_error::TransactionError,
-        std::{assert_matches, slice},
+        std::assert_matches,
         test_case::test_matrix,
     };
 
@@ -471,7 +444,9 @@ mod tests {
     #[test_matrix(
         [TxResult::ExecutedWithSuccess, TxResult::ExecutedWithFailure, TxResult::NotExecuted]
     )]
-    fn test_execute_batch_cancels_commit_on_processing_error(tx_result: TxResult) {
+    fn test_execute_transaction_cancels_commit_on_processing_error(tx_result: TxResult) {
+        const TRANSACTION_INDEX: usize = 3;
+
         agave_logger::setup();
         let dummy_leader_pubkey = solana_pubkey::new_rand();
         let GenesisConfigInfo {
@@ -513,24 +488,15 @@ mod tests {
                 Err(TransactionError::BlockhashNotFound),
             ),
         };
-        let mut batch = TransactionBatch::new(
-            vec![Ok(()); 1],
-            &bank,
-            OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
-        );
-        batch.set_needs_unlock(false);
-        let batch = TransactionBatchWithIndexes {
-            batch,
-            transaction_indexes: vec![],
-        };
         let mut timing = ExecuteTimings::default();
         let (sender, receiver) = bounded(1024);
 
         assert_eq!(bank.transaction_count(), 0);
         assert_eq!(bank.transaction_error_count(), 0);
 
-        let result = execute_batch(
-            &batch,
+        let result = execute_transaction(
+            &tx,
+            TRANSACTION_INDEX,
             &bank,
             Some(&TransactionStatusSender {
                 sender,
@@ -542,7 +508,7 @@ mod tests {
         );
 
         if expected_tx_result.is_ok() {
-            let tx_costs = result.unwrap();
+            let tx_cost = result.unwrap();
             assert_eq!(bank.transaction_count(), 1);
             if matches!(tx_result, TxResult::ExecutedWithFailure) {
                 assert_eq!(bank.transaction_error_count(), 1);
@@ -552,7 +518,7 @@ mod tests {
             assert_matches!(
                 receiver.try_recv(),
                 Ok(TransactionStatusMessage::Batch((TransactionStatusBatch{transaction_indexes, costs, ..}, _sequence)))
-                    if transaction_indexes.is_empty() && costs == vec![Some(tx_costs[0].sum())]
+                    if transaction_indexes == vec![TRANSACTION_INDEX] && costs == vec![Some(tx_cost.sum())]
             );
         } else {
             assert_eq!(result.err(), expected_tx_result.err());
@@ -607,16 +573,20 @@ mod tests {
         );
         assert_eq!(committed.executed_units, compute);
 
-        let tx_costs =
-            get_transaction_costs(&bank, &commit_results, batch.sanitized_transactions()).unwrap();
+        let tx_cost = get_transaction_cost(
+            &bank,
+            &commit_results[0],
+            &batch.sanitized_transactions()[0],
+        )
+        .unwrap();
 
-        let noop_cost = tx_costs[0].sum();
+        let noop_cost = tx_cost.sum();
         assert_eq!(noop_cost, sig + locks + data + compute + size);
 
         check_block_cost_limits(
             &mut bank.write_cost_tracker().unwrap(),
             &batch.sanitized_transactions()[0],
-            tx_costs[0].tracked_cost(),
+            tx_cost.tracked_cost(),
         )
         .unwrap();
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), noop_cost);

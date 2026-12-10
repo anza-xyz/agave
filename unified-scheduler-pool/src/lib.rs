@@ -7,8 +7,8 @@
 //!
 //! At the highest level, this crate takes [`SanitizedTransaction`]s via its
 //! [`InstalledScheduler::schedule_execution`] and commits any side-effects (i.e. on-chain state
-//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-ledger`'s helper
-//! function called [`execute_batch`].
+//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-runtime`'s helper
+//! function called [`execute_transaction`].
 //!
 //! Refer to [`PooledScheduler`] doc comment for general overview of scheduler state transitions
 //! regarding to pooling and the actual use.
@@ -40,8 +40,7 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender, check_block_cost_limits,
-            execute_batch,
+            TransactionStatusSender, check_block_cost_limits, execute_transaction,
         },
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
@@ -668,23 +667,16 @@ impl TaskHandler for DefaultTaskHandler {
         let transaction = task.transaction();
         let task_id = task.task_id();
 
-        let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
-
-        let transaction_indexes = vec![task_id.try_into().unwrap()];
-        let batch_with_indexes = TransactionBatchWithIndexes {
-            batch,
-            transaction_indexes,
-        };
-
-        let result = execute_batch(
-            &batch_with_indexes,
+        let result = execute_transaction(
+            transaction,
+            task_id.try_into().unwrap(),
             bank,
             handler_context.transaction_status_sender.as_ref(),
             timings,
             handler_context.log_messages_bytes_limit,
             handler_context.prioritization_fee_cache.as_deref(),
         )
-        .map(|tx_costs| tx_costs[0].tracked_cost());
+        .map(|tx_cost| tx_cost.tracked_cost());
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
         result
     }
@@ -1599,9 +1591,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             // unbatched manner of processing.
             //
             // Note that this assumption isn't true as of writing. The current code path
-            // underneath execute_batch() isn't optimized for unified scheduler's load pattern (ie.
-            // batches just with a single transaction) at all. This will be addressed in the
-            // future.
+            // underneath execute_transaction() isn't optimized for unified scheduler's load
+            // pattern (ie. executing transactions one at a time) at all. This will be addressed in
+            // the future.
             //
             // These two key elements of the design philosophy lead to the rather unforgiving
             // implementation burden: Degraded performance would acutely manifest from an even tiny
