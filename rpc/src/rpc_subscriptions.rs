@@ -457,7 +457,6 @@ fn max_complete_slot_for_block_subscription(
 }
 
 struct BlockNotificationContext<'a> {
-    bank_forks: &'a RwLock<BankForks>,
     blockstore: &'a Blockstore,
     alpenglow_enabled: bool,
     max_complete_transaction_status_slot: &'a AtomicU64,
@@ -473,10 +472,6 @@ fn notify_block_subscription(
     slot: Slot,
     context: &BlockNotificationContext,
 ) -> usize {
-    let Some(bank) = context.bank_forks.read().unwrap().get(slot) else {
-        return 0;
-    };
-
     // Block subscriptions store the next slot awaiting notification so later notifications can
     // fill gaps left by transient errors.
     let mut last_unnotified_slot = subscription.last_notified_slot.write().unwrap();
@@ -488,10 +483,17 @@ fn notify_block_subscription(
         last_unnotified_slot.slot = slot;
     }
 
-    let mut slots_to_notify: Vec<_> = (last_unnotified_slot.slot..slot).collect();
-    let ancestors = bank.proper_ancestors_set();
-    slots_to_notify.retain(|slot| ancestors.contains(slot));
-    slots_to_notify.push(slot);
+    // BankForks may prune rooted ancestors before transaction history catches up.
+    let rooted_slots = match context
+        .blockstore
+        .rooted_slot_iterator(last_unnotified_slot.slot)
+    {
+        Ok(rooted_slots) => rooted_slots,
+        Err(err) => {
+            error!("failed to iterate rooted slots for block subscription: {err}");
+            return 0;
+        }
+    };
     let max_transaction_history_slot = max_complete_slot_for_block_subscription(
         params.commitment,
         context.alpenglow_enabled,
@@ -499,7 +501,7 @@ fn notify_block_subscription(
         context.max_complete_and_rooted_transaction_status_slot,
     );
     let mut num_notified = 0;
-    for slot in slots_to_notify {
+    for slot in rooted_slots.take_while(|root| *root <= slot) {
         if slot > max_transaction_history_slot {
             // Leave this slot pending so a later completion event retries it.
             break;
@@ -526,9 +528,9 @@ fn notify_block_subscription(
                         false,
                     );
                     num_notified += 1;
-                    // Resume at the following slot on the next notification.
-                    last_unnotified_slot.slot = slot + 1;
                 }
+                // Advance even when no transactions matched the filter.
+                last_unnotified_slot.slot = slot + 1;
             }
             Err(err) => {
                 // Do not advance the cursor for this error.
@@ -1099,7 +1101,6 @@ impl RpcSubscriptions {
                                 .migration_status()
                                 .is_alpenglow_enabled();
                             let block_notification_context = BlockNotificationContext {
-                                bank_forks: &bank_forks,
                                 blockstore: &blockstore,
                                 alpenglow_enabled,
                                 max_complete_transaction_status_slot:
@@ -1208,7 +1209,6 @@ impl RpcSubscriptions {
             .migration_status()
             .is_alpenglow_enabled();
         let block_notification_context = BlockNotificationContext {
-            bank_forks,
             blockstore,
             alpenglow_enabled,
             max_complete_transaction_status_slot: &max_complete_transaction_status_slot,
@@ -1432,7 +1432,9 @@ pub(crate) mod tests {
         serial_test::serial,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_ledger::get_tmp_ledger_path_auto_delete,
+        solana_ledger::{
+            blockstore_processor::fill_blockstore_slot_with_ticks, get_tmp_ledger_path_auto_delete,
+        },
         solana_message::Message,
         solana_rpc_client_api::config::{
             RpcAccountInfoConfig, RpcBlockSubscribeConfig, RpcBlockSubscribeFilter,
@@ -1882,22 +1884,6 @@ pub(crate) mod tests {
                 .slot
         };
 
-        // Commitment can arrive before transaction status has finished writing.
-        notify();
-        assert!(receiver.try_recv().is_err());
-        assert_eq!(next_slot(), 1);
-
-        complete_slot.store(1, Ordering::SeqCst);
-        notify();
-        let response: serde_json::Value =
-            serde_json::from_str(&receiver.try_recv().unwrap().json.upgrade().unwrap()).unwrap();
-        let update: RpcBlockUpdate =
-            serde_json::from_value(response["params"]["result"]["value"].clone()).unwrap();
-        assert_eq!(update.slot, 1);
-        assert!(update.block.is_none());
-        assert_eq!(update.err, Some(RpcBlockUpdateError::BlockStoreError));
-        assert_eq!(next_slot(), 1);
-
         let keypairs = [Keypair::new(), Keypair::new(), Keypair::new()];
         bank.transfer(
             bank.get_minimum_balance_for_rent_exemption(0),
@@ -1918,9 +1904,29 @@ pub(crate) mod tests {
             entries,
             bank.clone(),
             blockstore.clone(),
-            complete_slot.clone(),
+            Arc::new(AtomicU64::default()),
         );
         bank.freeze();
+
+        // A rooted block still waits for TSS to report its history complete.
+        notify();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(next_slot(), 1);
+
+        // Force a read error while keeping the slot in the rooted index.
+        blockstore.set_dead_slot(1).unwrap();
+        complete_slot.store(1, Ordering::SeqCst);
+        notify();
+        let response: serde_json::Value =
+            serde_json::from_str(&receiver.try_recv().unwrap().json.upgrade().unwrap()).unwrap();
+        let update: RpcBlockUpdate =
+            serde_json::from_value(response["params"]["result"]["value"].clone()).unwrap();
+        assert_eq!(update.slot, 1);
+        assert!(update.block.is_none());
+        assert_eq!(update.err, Some(RpcBlockUpdateError::BlockStoreError));
+        assert_eq!(next_slot(), 1);
+
+        blockstore.remove_dead_slot(1).unwrap();
         notify();
         let response: serde_json::Value =
             serde_json::from_str(&receiver.try_recv().unwrap().json.upgrade().unwrap()).unwrap();
@@ -2470,6 +2476,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_block_subscription_advances_past_unmatched_block_after_read_error() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let ticks_per_slot = genesis_config.ticks_per_slot;
+        let hash =
+            fill_blockstore_slot_with_ticks(&blockstore, ticks_per_slot, 1, 0, Hash::default());
+        fill_blockstore_slot_with_ticks(&blockstore, ticks_per_slot, 2, 1, hash);
+        blockstore.set_roots([1, 2].iter()).unwrap();
+
+        let params = BlockSubscriptionParams {
+            kind: BlockSubscriptionKind::MentionsAccountOrProgram(Pubkey::new_unique()),
+            commitment: CommitmentConfig::finalized(),
+            encoding: UiTransactionEncoding::Json,
+            transaction_details: TransactionDetails::Signatures,
+            show_rewards: false,
+            max_supported_transaction_version: None,
+        };
+        let id = SubscriptionId::from(0);
+        let mut subscriptions = SubscriptionsTracker::new(bank_forks.clone());
+        subscriptions.subscribe(SubscriptionParams::Block(params.clone()), id, || 1.into());
+        let subscription = &subscriptions.commitment_watchers()[&id];
+        let complete_slot = AtomicU64::new(2);
+        let notifier = RpcNotifier {
+            sender: broadcast::channel(1).0,
+            recent_items: Mutex::new(RecentItems::new(1, 1024)),
+        };
+        let context = BlockNotificationContext {
+            blockstore: &blockstore,
+            alpenglow_enabled: true,
+            max_complete_transaction_status_slot: &complete_slot,
+            max_complete_and_rooted_transaction_status_slot: &complete_slot,
+            notifier: &notifier,
+        };
+
+        blockstore.set_dead_slot(1).unwrap();
+        assert_eq!(
+            notify_block_subscription(&params, subscription, 1, &context),
+            0
+        );
+        assert_eq!(subscription.last_notified_slot.read().unwrap().slot, 1);
+
+        // Slot 1 still fails, but the readable slot 2 advances the cursor without a match.
+        assert_eq!(
+            notify_block_subscription(&params, subscription, 2, &context),
+            0
+        );
+        assert_eq!(subscription.last_notified_slot.read().unwrap().slot, 3);
+    }
+
+    #[test]
     #[serial]
     fn test_check_finalized_block_subscribe() {
         let exit = Arc::new(AtomicBool::new(false));
@@ -2595,6 +2653,158 @@ pub(crate) mod tests {
         subscriptions.notify_gossip_subscribers(slot);
         let should_err = receiver.recv_timeout(Duration::from_millis(300));
         assert!(should_err.is_err());
+
+        rpc.slot_unsubscribe(sub_id).unwrap();
+        subscriptions
+            .control
+            .assert_unsubscribed(&SubscriptionParams::Block(params));
+    }
+
+    #[test]
+    #[serial]
+    fn test_finalized_block_subscribe_retries_pruned_roots() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let mut parent_bank = bank_forks.read().unwrap().root_bank();
+        const INTERMEDIATE_ROOT: Slot = 4;
+        const LAST_SLOT: Slot = 6;
+        for slot in 1..=INTERMEDIATE_ROOT {
+            let bank = Bank::new_from_parent(parent_bank, SlotLeader::default(), slot);
+            bank.freeze();
+            parent_bank = bank_forks
+                .write()
+                .unwrap()
+                .insert(bank)
+                .clone_without_scheduler();
+        }
+
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let mut last_entry_hash = Hash::default();
+        for slot in 1..=LAST_SLOT {
+            last_entry_hash = fill_blockstore_slot_with_ticks(
+                &blockstore,
+                genesis_config.ticks_per_slot,
+                slot,
+                slot - 1,
+                last_entry_hash,
+            );
+        }
+        let rooted_slots: Vec<_> = (1..=LAST_SLOT).collect();
+        blockstore.set_roots(rooted_slots.iter()).unwrap();
+
+        let max_complete_transaction_status_slot = Arc::new(AtomicU64::default());
+        let block_commitment_cache = Arc::new(RwLock::new(
+            BlockCommitmentCache::new_for_tests_with_slots(1, 1),
+        ));
+        let optimistically_confirmed_bank =
+            OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
+        let subscriptions = Arc::new(RpcSubscriptions::new_for_tests_with_blockstore(
+            exit,
+            max_complete_transaction_status_slot.clone(),
+            blockstore.clone(),
+            bank_forks.clone(),
+            block_commitment_cache.clone(),
+            optimistically_confirmed_bank,
+        ));
+        let (rpc, mut receiver) = rpc_pubsub_service::test_connection(&subscriptions);
+        let config = RpcBlockSubscribeConfig {
+            commitment: Some(CommitmentConfig::finalized()),
+            encoding: Some(UiTransactionEncoding::Json),
+            transaction_details: Some(TransactionDetails::Signatures),
+            show_rewards: None,
+            max_supported_transaction_version: None,
+        };
+        let params = BlockSubscriptionParams {
+            kind: BlockSubscriptionKind::All,
+            commitment: config.commitment.unwrap(),
+            encoding: config.encoding.unwrap(),
+            transaction_details: config.transaction_details.unwrap(),
+            show_rewards: config.show_rewards.unwrap_or_default(),
+            max_supported_transaction_version: config.max_supported_transaction_version,
+        };
+        let sub_id = rpc
+            .block_subscribe(RpcBlockSubscribeFilter::All, Some(config))
+            .unwrap();
+        subscriptions
+            .control
+            .assert_subscribed(&SubscriptionParams::Block(params.clone()));
+
+        subscriptions.notify_subscribers(CommitmentSlots {
+            slot: 1,
+            bank_id: bank_forks.read().unwrap().get(1).unwrap().bank_id(),
+            root: 1,
+            highest_confirmed_slot: 1,
+            highest_super_majority_root: 1,
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+
+        bank_forks
+            .write()
+            .unwrap()
+            .set_root(INTERMEDIATE_ROOT, None, Some(INTERMEDIATE_ROOT));
+        parent_bank = bank_forks.read().unwrap().root_bank();
+        for slot in INTERMEDIATE_ROOT + 1..=LAST_SLOT {
+            let bank = Bank::new_from_parent(parent_bank, SlotLeader::default(), slot);
+            bank.freeze();
+            parent_bank = bank_forks
+                .write()
+                .unwrap()
+                .insert(bank)
+                .clone_without_scheduler();
+        }
+        bank_forks
+            .write()
+            .unwrap()
+            .set_root(LAST_SLOT, None, Some(LAST_SLOT));
+        assert!(
+            !bank_forks
+                .read()
+                .unwrap()
+                .get(LAST_SLOT)
+                .unwrap()
+                .proper_ancestors_set()
+                .contains(&1)
+        );
+        assert_eq!(
+            blockstore
+                .rooted_slot_iterator(1)
+                .unwrap()
+                .take_while(|slot| *slot <= LAST_SLOT)
+                .collect::<Vec<_>>(),
+            rooted_slots,
+        );
+
+        let bank_id = bank_forks.read().unwrap().root_bank().bank_id();
+        block_commitment_cache
+            .write()
+            .unwrap()
+            .set_all_slots(LAST_SLOT, bank_id, LAST_SLOT);
+        subscriptions.notify_subscribers(CommitmentSlots {
+            slot: LAST_SLOT,
+            bank_id,
+            root: LAST_SLOT,
+            highest_confirmed_slot: LAST_SLOT,
+            highest_super_majority_root: LAST_SLOT,
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+
+        max_complete_transaction_status_slot.store(LAST_SLOT, Ordering::SeqCst);
+        subscriptions.notify_transaction_history_complete(LAST_SLOT);
+
+        let mut notified_slots = Vec::new();
+        while notified_slots.len() < rooted_slots.len()
+            && let Ok(response) = receiver.recv_timeout(Duration::from_millis(300))
+        {
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            notified_slots.push(
+                response["params"]["result"]["context"]["slot"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(notified_slots, rooted_slots);
 
         rpc.slot_unsubscribe(sub_id).unwrap();
         subscriptions
