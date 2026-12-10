@@ -176,7 +176,7 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
             .validator(is_parsable::<usize>)
             .takes_value(true)
             .help("Deprecated limit on the size of account index scan results."),
-        usage_warning: "RPC methods that scan the accounts index have been removed. This option has no effect.",
+        usage_warning: "RPC methods that scan accounts have been removed, rendering this arg useless.",
     );
     add_arg!(
         // deprecated in v4.5.0

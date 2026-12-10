@@ -65,8 +65,7 @@ Release channels have their own copy of this changelog:
   * `--account-indexes`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
-* Deprecated `--accounts-index-scan-results-limit-mb`. The flag is still accepted
-  and has no effect.
+* `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
 
 #### Changes
 

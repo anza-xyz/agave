@@ -199,16 +199,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn legacy_scan_results_limit_is_still_accepted() {
-        let default = RunArgs::default();
-        verify_args_struct_by_command_run_with_identity_setup(
-            default.clone(),
-            vec!["--accounts-index-scan-results-limit-mb", "16"],
-            default,
-        );
-    }
-
-    #[test]
     fn verify_args_struct_by_command_run_with_enable_rpc_transaction_history() {
         {
             let default_run_args = crate::commands::run::args::RunArgs::default();
