@@ -11,6 +11,7 @@ use {
         block_creation_loop::{BlockCreationLoop, BlockCreationLoopConfig, ReplayHighestFrozen},
         completed_data_sets_service::CompletedDataSetsService,
         forwarding_stage::ForwardingClientConfig,
+        record_channels::record_channels,
         repair::{
             self, repair_handler::RepairHandlerType, serve_repair_service::ServeRepairService,
         },
@@ -23,6 +24,7 @@ use {
             verify_net_stats_access,
         },
         tpu::{Tpu, TpuSockets},
+        transaction_recorder::TransactionRecorder,
         tvu::{AlpenglowInitializationState, Tvu, TvuConfig, TvuSockets},
     },
     agave_event_system::{EventSystem, stream_policy::StreamPolicy},
@@ -98,10 +100,7 @@ use {
         PinnedXdpSender, SocketAddrSpace,
         quic_socket::{into_quic_socket, into_quic_sockets},
     },
-    solana_poh::{
-        poh_recorder::PohRecorder, record_channels::record_channels,
-        transaction_recorder::TransactionRecorder,
-    },
+    solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
     solana_rpc::{
         max_slots::MaxSlots,

@@ -4,10 +4,27 @@ use shuttle::sync::{Arc, Mutex};
 use std::sync::{Arc, Mutex};
 use {
     self::channel_state::{ReservationState, SharedChannelState},
-    crate::poh_recorder::Record,
     crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
+    solana_hash::Hash,
     solana_runtime::bank::BankId,
+    solana_transaction::versioned::VersionedTransaction,
 };
+
+pub struct Record {
+    pub mixin: Hash,
+    pub transactions: Vec<VersionedTransaction>,
+    pub bank_id: BankId,
+}
+
+impl Record {
+    pub fn new(mixin: Hash, transactions: Vec<VersionedTransaction>, bank_id: BankId) -> Self {
+        Self {
+            mixin,
+            transactions,
+            bank_id,
+        }
+    }
+}
 
 /// Create a channel pair for communicating [`Record`]s.
 /// Transaction processing threads (workers/vote thread) send records, and
@@ -203,7 +220,10 @@ mod channel_state {
         Arc,
         atomic::{AtomicU64, Ordering},
     };
-    use {super::RecordSenderError, crate::poh_recorder::Record, solana_runtime::bank::BankId};
+    use {
+        super::{Record, RecordSenderError},
+        solana_runtime::bank::BankId,
+    };
 
     #[derive(Clone, Debug)]
     pub(super) struct SharedChannelState(Arc<ChannelState>);
@@ -351,7 +371,7 @@ mod channel_state {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, solana_hash::Hash, solana_transaction::versioned::VersionedTransaction};
+    use super::*;
 
     pub(super) fn test_record(bank_id: BankId, num_transactions: usize) -> Record {
         Record {

@@ -109,22 +109,6 @@ pub(crate) type Result<T> = std::result::Result<T, PohRecorderError>;
 
 pub type WorkingBankMessage = (Arc<Bank>, (RecorderMessage, u64));
 
-pub struct Record {
-    pub mixin: Hash,
-    pub transactions: Vec<VersionedTransaction>,
-    pub bank_id: BankId,
-}
-
-impl Record {
-    pub fn new(mixin: Hash, transactions: Vec<VersionedTransaction>, bank_id: BankId) -> Self {
-        Self {
-            mixin,
-            transactions,
-            bank_id,
-        }
-    }
-}
-
 pub struct WorkingBank {
     pub bank: BankWithScheduler,
     pub start: Arc<Instant>,
