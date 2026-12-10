@@ -16,7 +16,7 @@
 use {
     super::{PrefetchAccountsStats, PrefetchAccountsStatsSub, PrefetchDb, PrefetchesInFlight},
     crate::{
-        account_storage::meta_entry_read::MetaEntryBuffer,
+        account_storage::meta_entry_read::META_ENTRY_BUFFER_SIZE,
         accounts_db::ring_account_read::{AccountRead, Completed, ReadOp},
     },
     agave_fs::RingFileReader,
@@ -58,7 +58,7 @@ pub struct RingPrefetcher {
     pass_stats: PrefetchAccountsStatsSub,
     /// Meta entry read buffers, one per read in flight and allocated once. Data that does not fit
     /// is read into a buffer of its own, which becomes the account's.
-    meta_entry_buffers: Vec<Box<MetaEntryBuffer>>,
+    meta_entry_buffers: Vec<Vec<u8>>,
     db: PrefetchDb,
     stats: Arc<PrefetchAccountsStats>,
     in_flight: PrefetchesInFlight,
@@ -71,7 +71,7 @@ impl RingPrefetcher {
             reader,
             pass_stats: PrefetchAccountsStatsSub::default(),
             meta_entry_buffers: (0..MAX_IN_FLIGHT)
-                .map(|_| Box::new(MetaEntryBuffer::new()))
+                .map(|_| Vec::with_capacity(META_ENTRY_BUFFER_SIZE))
                 .collect(),
             db,
             stats,
@@ -138,7 +138,7 @@ impl RingPrefetcher {
         let buffer = self
             .meta_entry_buffers
             .pop()
-            .unwrap_or_else(|| Box::new(MetaEntryBuffer::new()));
+            .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
             Ok(read) => self.reader.push(read)?,
