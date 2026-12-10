@@ -266,7 +266,6 @@ impl Votor {
             event_sender.clone(),
             exit.clone(),
             validator_exit.clone(),
-            migration_status.clone(),
         )));
 
         let event_handler_context = EventHandlerContext {
