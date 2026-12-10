@@ -1856,49 +1856,10 @@ fn confirm_slot_entries(
         }
     };
     let mut replay_timer = Measure::start("replay_elapsed");
-    let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
-    let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
-    {
-        let builtins = bank.builtin_program_ids();
-        for entry in &entries {
-            if let EntryType::Transactions(transactions) = entry {
-                for tx in transactions {
-                    // Top-level instruction program IDs are known directly from the message,
-                    // so collect them for the first (critical) speculative pass.
-                    top_level_programs.extend(
-                        tx.program_instructions_iter()
-                            .filter(|(program_id, _)| !builtins.contains(program_id))
-                            .map(|(program_id, _)| *program_id),
-                    );
-                    // `tx.program_instructions_iter()` only gives top-level instruction
-                    // program IDs. We want CPI program IDs as well, and the only reliable way
-                    // to retrieve them is to retrieve all account keys. Everything that is not
-                    // a top-level program is a best-effort guess, collected for the second
-                    // (best-effort) speculative pass.
-                    //
-                    // A program passed to a transaction for CPI is not modified by it, so it
-                    // is a read-only, non-signer account. Skip signers and writable accounts,
-                    // which are the vast majority of account keys, to avoid loading them in
-                    // the best-effort pass. A program passed as writable or as a signer is
-                    // just not compiled speculatively, and gets compiled on demand.
-                    guess_program_candidates.extend(
-                        tx.account_keys()
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, key)| {
-                                !builtins.contains(key)
-                                    && !tx.is_signer(*index)
-                                    && !tx.is_writable(*index)
-                            })
-                            .map(|(_, key)| *key),
-                    );
-                }
-            }
-        }
-    }
-    // The job compiles the top-level programs first, so drop them from the guess
-    // set to avoid redundant account loads in the best-effort pass.
-    guess_program_candidates.retain(|key| !top_level_programs.contains(key));
+    let SpeculativeJitCandidates {
+        top_level_programs,
+        guess_program_candidates,
+    } = speculative_jit_candidates(&bank, &entries);
     if !top_level_programs.is_empty() || !guess_program_candidates.is_empty() {
         let bank = Arc::downgrade(bank);
         if let Err(err) = speculative_jit_worker_pool().try_send(SpeculativeJitJob {
@@ -1986,6 +1947,59 @@ fn confirm_slot_entries(
     }
 
     Ok(())
+}
+
+/// Set of program IDs that we attempt to JIT compile speculatively before
+/// executing transactions.
+struct SpeculativeJitCandidates {
+    /// Top-level instruction programs.
+    top_level_programs: IndexSet<Pubkey, AHashRandomState>,
+    /// Possible CPI program IDs.
+    guess_program_candidates: IndexSet<Pubkey, AHashRandomState>,
+}
+
+fn speculative_jit_candidates(
+    bank: &BankWithScheduler,
+    entries: &[EntryType<ReplayTransaction>],
+) -> SpeculativeJitCandidates {
+    let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
+    let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
+    {
+        let builtins = bank.builtin_program_ids();
+        for entry in entries {
+            if let EntryType::Transactions(transactions) = entry {
+                for tx in transactions {
+                    top_level_programs.extend(
+                        tx.program_instructions_iter()
+                            .filter(|(program_id, _)| !builtins.contains(program_id))
+                            .map(|(program_id, _)| *program_id),
+                    );
+                    // `tx.program_instructions_iter()` only gives top-level instruction
+                    // program IDs. We want CPI program IDs as well, and the only reliable way
+                    // to retrieve them is to retrieve all account keys. We assume that every
+                    // read-only, non-signer, non-builtin account might be a CPI program.
+                    guess_program_candidates.extend(
+                        tx.account_keys()
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, key)| {
+                                !builtins.contains(key)
+                                    && !tx.is_signer(*index)
+                                    && !tx.is_writable(*index)
+                            })
+                            .map(|(_, key)| *key),
+                    );
+                }
+            }
+        }
+    }
+    // The job compiles the top-level programs first, so drop them from the guess
+    // set to avoid redundant account loads in the best-effort pass.
+    guess_program_candidates.retain(|key| !top_level_programs.contains(key));
+    SpeculativeJitCandidates {
+        top_level_programs,
+        guess_program_candidates,
+    }
 }
 
 // Special handling required for processing the entries in slot 0
