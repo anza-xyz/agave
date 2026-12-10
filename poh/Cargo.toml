@@ -40,7 +40,6 @@ solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
-solana-runtime-transaction = { workspace = true }
 solana-sha256-hasher = { workspace = true }
 solana-transaction = { workspace = true }
 thiserror = { workspace = true }
