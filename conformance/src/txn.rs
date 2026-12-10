@@ -168,7 +168,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let mut timings = ExecuteTimings::default();
     let mut metrics = TransactionErrorMetrics::default();
     let result = {
-        let batch = bank.prepare_locked_batch_from_single_tx(&runtime_transaction);
+        let batch = bank.prepare_unlocked_batch_from_single_tx(&runtime_transaction);
         bank.load_and_execute_transactions(
             &batch,
             MAX_PROCESSING_AGE,
