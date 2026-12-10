@@ -5,7 +5,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 #[cfg(target_os = "linux")]
-use agave_fs::RingFileRead;
+use agave_fs;
 use {
     crate::{
         account_storage::{
@@ -151,8 +151,8 @@ pub enum Completed {
 }
 
 #[cfg(target_os = "linux")]
-impl RingFileRead for ReadOp {
-    fn target(&mut self) -> agave_fs::Read {
+impl ReadOp {
+    pub fn into_read(mut self) -> agave_fs::Read<ReadOp> {
         let accounts = self.account.accessor.accounts_file();
         let fd = match &self.read {
             Read::MetaEntry(_) => accounts.meta_entry_file().0,
@@ -184,6 +184,7 @@ impl RingFileRead for ReadOp {
             offset,
             buf: mem::take(&mut self.buffer),
             use_iowq_thread: matches!(self.read, Read::Data(_)),
+            token: self,
         }
     }
 }

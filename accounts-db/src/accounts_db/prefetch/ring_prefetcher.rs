@@ -141,7 +141,7 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok(read) => self.reader.push(read)?,
+            Ok(read) => self.reader.push(read.into_read())?,
             Err(_) => {
                 self.pass_stats.num_past_end += 1;
                 self.in_flight
@@ -160,11 +160,11 @@ impl RingPrefetcher {
             return Ok(());
         }
         self.reader.submit()?;
-        while let Some((read, completed)) = self.reader.pop_completed() {
+        while let Some(read) = self.reader.pop_completed() {
             // from push to completion, so it includes time queued
-            let read_us = read.pushed().elapsed().as_micros() as u64;
-            self.count_read(read.is_data_read(), read_us);
-            let (completed, meta_entry_buffer) = read.complete(completed.res, completed.buf);
+            let read_us = read.token.pushed().elapsed().as_micros() as u64;
+            self.count_read(read.token.is_data_read(), read_us);
+            let (completed, meta_entry_buffer) = read.token.complete(read.res, read.buf);
             self.meta_entry_buffers.extend(meta_entry_buffer);
             match completed {
                 Completed::Account(account, account_data) => {
@@ -178,7 +178,7 @@ impl RingPrefetcher {
                     );
                 }
                 Completed::NextRead(next_read) => {
-                    self.reader.push(next_read)?;
+                    self.reader.push(next_read.into_read())?;
                     self.reader.submit()?;
                 }
             }
