@@ -1350,8 +1350,7 @@ impl SchedulingStateMachine {
         // Currently `replay_stage` is always calling
         //`::validate_account_locks()` regardless of whether unified-scheduler
         // is enabled or not at the blockstore
-        // (`Bank::prepare_sanitized_batch()` is called in
-        // `process_entries()`).
+        // (`validate_entry_transactions()` in `blockstore_processor`).
         //
         // As for `banking_stage` with unified scheduler, it will need to run
         // `validate_account_locks()` at least once somewhere in the code path.

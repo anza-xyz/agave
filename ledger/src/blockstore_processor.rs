@@ -3727,7 +3727,7 @@ pub mod tests {
         assert_matches!(
             process_entries_for_tests_with_scheduler(
                 &bank,
-                vec![entry_1_to_mint.clone(), entry_2_to_3_mint_to_1.clone()],
+                vec![entry_1_to_mint, entry_2_to_3_mint_to_1.clone()],
             ),
             Err(BlockstoreProcessorError::InvalidTransaction(
                 TransactionError::BlockhashNotFound
@@ -3739,21 +3739,6 @@ pub mod tests {
         // transaction is guaranteed not to have landed. In production such a block is marked
         // dead and its bank discarded, so any partial commit is never visible.
         assert_eq!(bank.get_balance(&keypair4.pubkey()), 4);
-
-        // Check all accounts are unlocked
-        let txs1 = entry_1_to_mint.transactions;
-        let txs2 = entry_2_to_3_mint_to_1.transactions;
-        let batch1 = bank.prepare_entry_batch(txs1).unwrap();
-        for result in batch1.lock_results() {
-            assert!(result.is_ok());
-        }
-        // txs1 and txs2 have accounts that conflict, so we must drop txs1 first
-        drop(batch1);
-        let batch2 = bank.prepare_entry_batch(txs2).unwrap();
-        for result in batch2.lock_results() {
-            assert!(result.is_ok());
-        }
-        drop(batch2);
 
         // ensure the bank still processes new entries after the aborted scheduler; keypair4's
         // only prior transaction was the one guaranteed to have failed, so this outcome is

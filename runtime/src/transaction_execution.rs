@@ -513,12 +513,11 @@ mod tests {
                 Err(TransactionError::BlockhashNotFound),
             ),
         };
-        let mut batch = TransactionBatch::new(
+        let batch = TransactionBatch::new(
             vec![Ok(()); 1],
             &bank,
             OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
         );
-        batch.set_needs_unlock(false);
         let batch = TransactionBatchWithIndexes {
             batch,
             transaction_indexes: vec![],
@@ -620,8 +619,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), noop_cost);
-
-        drop(batch);
 
         let (commit_results, _) = bank.load_execute_and_commit_transactions(
             &bank.prepare_batch_for_tests(vec![tx]),

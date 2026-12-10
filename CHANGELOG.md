@@ -74,6 +74,14 @@ Release channels have their own copy of this changelog:
   aware that parrot is not yet production ready, so beware of enabling it on nodes with any
   meaningful amount of stake. Feedback is welcome.
 * Changed the default account storage file format to SplitFile.
+* Bank account locks have been removed. Banking stage no longer takes them when executing
+  transactions as leader. The scheduler keeps conflicting batches from running concurrently.
+  External scheduler implementations also have to have the same behaviour. Removed APIs:
+  * `Accounts`: `lock_accounts`, `lock_validated_accounts`, `unlock_accounts`
+  * `Bank`: `try_lock_accounts`, `try_lock_accounts_with_results`, `unlock_accounts`,
+    `prepare_sanitized_batch`, `prepare_sanitized_batch_with_results`,
+    `prepare_locked_batch_from_single_tx`
+  * `TransactionBatch`: `new_unlocked`, `needs_unlock`, `set_needs_unlock`, `unlock_failures`
 
 ### CLI
 

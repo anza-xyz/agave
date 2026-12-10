@@ -1,6 +1,5 @@
 use {
     crate::{
-        account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
             AccountLoadResult, AccountsDb, LoadedAccount, PopulateReadCache,
@@ -12,7 +11,6 @@ use {
         is_loadable::IsLoadable as _,
         storable_accounts::StorableAccounts,
     },
-    log::*,
     solana_account::{AccountSharedData, ReadableAccount},
     solana_address_lookup_table_interface::{
         self as address_lookup_table, error::AddressLookupError, state::AddressLookupTable,
@@ -20,47 +18,21 @@ use {
     solana_clock::Slot,
     solana_message::v0::LoadedAddresses,
     solana_pubkey::Pubkey,
-    solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_slot_hashes::SlotHashes,
     solana_svm_transaction::message_address_table_lookup::SVMMessageAddressTableLookup,
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
-    solana_transaction_error::TransactionResult as Result,
     std::{
         collections::HashMap,
-        sync::{Arc, Mutex, atomic::Ordering},
+        sync::{Arc, atomic::Ordering},
     },
 };
 
-struct TransactionAccountLocksIterator<'a, T: TransactionWithMeta> {
-    transaction: &'a T,
-}
-
-impl<'a, T: TransactionWithMeta> TransactionAccountLocksIterator<'a, T> {
-    pub(crate) fn new(transaction: &'a T) -> Self {
-        Self { transaction }
-    }
-
-    pub(crate) fn accounts_with_is_writable(
-        &self,
-    ) -> impl Iterator<Item = (&'a Pubkey, bool)> + Clone + use<'a, T> {
-        self.transaction
-            .account_keys()
-            .iter()
-            .enumerate()
-            .map(|(index, key)| (key, self.transaction.is_writable(index)))
-    }
-}
-
-/// This structure handles synchronization for db
+/// Accounts loading and storing on top of [`AccountsDb`].
 #[derive(Debug)]
 pub struct Accounts {
     /// Single global AccountsDb
     pub accounts_db: Arc<AccountsDb>,
-
-    /// set of read-only and writable accounts which are currently
-    /// being processed by banking/replay threads
-    pub(crate) account_locks: Mutex<AccountLocks>,
 }
 
 pub enum AccountAddressFilter {
@@ -70,10 +42,7 @@ pub enum AccountAddressFilter {
 
 impl Accounts {
     pub fn new(accounts_db: Arc<AccountsDb>) -> Self {
-        Self {
-            accounts_db,
-            account_locks: Mutex::new(AccountLocks::default()),
-        }
+        Self { accounts_db }
     }
 
     /// Return loaded addresses and the deactivation slot.
@@ -290,52 +259,6 @@ impl Accounts {
         Ok(())
     }
 
-    /// This function will prevent multiple threads from modifying the same account state at the
-    /// same time, possibly excluding transactions based on prior results
-    #[must_use]
-    pub fn lock_accounts<'a>(
-        &self,
-        txs: impl Iterator<Item = &'a (impl TransactionWithMeta + 'a)>,
-        results: impl Iterator<Item = Result<()>>,
-        tx_account_lock_limits: TransactionAccountLockLimits,
-    ) -> Vec<Result<()>> {
-        // Validate the account locks, then get keys and is_writable if successful validation.
-        // We collect to fully evaluate before taking the account_locks mutex.
-        let validated_batch_keys = txs
-            .zip(results)
-            .map(|(tx, result)| {
-                result
-                    .and_then(|_| {
-                        let limit = tx_account_lock_limits.for_version(tx.version())?;
-                        validate_account_locks(tx.account_keys(), limit)
-                    })
-                    .map(|_| TransactionAccountLocksIterator::new(tx).accounts_with_is_writable())
-            })
-            .collect::<Vec<_>>();
-
-        let account_locks = &mut self.account_locks.lock().unwrap();
-        account_locks.try_lock_transaction_batch(validated_batch_keys)
-    }
-
-    /// Once accounts are unlocked, new transactions that modify that state can enter the pipeline
-    pub fn unlock_accounts<'a, Tx: TransactionWithMeta + 'a>(
-        &self,
-        txs_and_results: impl Iterator<Item = (&'a Tx, &'a Result<()>)> + Clone,
-    ) {
-        if !txs_and_results.clone().any(|(_, res)| res.is_ok()) {
-            return;
-        }
-
-        let mut account_locks = self.account_locks.lock().unwrap();
-        debug!("bank unlock accounts");
-        for (tx, res) in txs_and_results {
-            if res.is_ok() {
-                let tx_account_locks = TransactionAccountLocksIterator::new(tx);
-                account_locks.unlock_accounts(tx_account_locks.accounts_with_is_writable());
-            }
-        }
-    }
-
     /// Store `accounts` into the DB
     pub fn store_accounts<'a>(
         &self,
@@ -375,59 +298,11 @@ impl Accounts {
 mod tests {
     use {
         super::*,
-        crate::account_locks::DEFAULT_TX_ACCOUNT_LOCKS,
         solana_account::{AccountSharedData, WritableAccount},
         solana_address_lookup_table_interface::state::LookupTableMeta,
-        solana_hash::Hash,
-        solana_instruction::{AccountMeta, Instruction},
-        solana_keypair::Keypair,
-        solana_message::{
-            Message, MessageHeader, compiled_instruction::CompiledInstruction,
-            v0::MessageAddressTableLookup,
-        },
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-        solana_sdk_ids::native_loader,
-        solana_signer::{Signer, signers::Signers},
-        solana_transaction::Transaction,
-        solana_transaction_error::TransactionError,
-        std::{
-            borrow::Cow,
-            iter,
-            sync::atomic::{AtomicBool, AtomicU64, Ordering},
-            thread, time,
-        },
+        solana_message::v0::MessageAddressTableLookup,
+        std::borrow::Cow,
     };
-
-    const TEST_ACCOUNT_LOCK_LIMITS: TransactionAccountLockLimits = TransactionAccountLockLimits {
-        legacy: DEFAULT_TX_ACCOUNT_LOCKS,
-        v0: DEFAULT_TX_ACCOUNT_LOCKS,
-        v1: DEFAULT_TX_ACCOUNT_LOCKS,
-    };
-
-    fn new_sanitized_tx<T: Signers>(
-        from_keypairs: &T,
-        message: Message,
-        recent_blockhash: Hash,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
-        RuntimeTransaction::from_transaction_for_tests(Transaction::new(
-            from_keypairs,
-            message,
-            recent_blockhash,
-        ))
-    }
-
-    fn sanitized_tx_from_metas(
-        accounts: Vec<AccountMeta>,
-    ) -> RuntimeTransaction<SanitizedTransaction> {
-        let instruction = Instruction {
-            accounts,
-            program_id: Pubkey::default(),
-            data: vec![],
-        };
-
-        let message = Message::new(&[instruction], Some(&Pubkey::new_unique()));
-        RuntimeTransaction::from_transaction_for_tests(Transaction::new_unsigned(message))
-    }
 
     #[test]
     fn test_load_lookup_table_addresses_account_not_found() {
@@ -577,342 +452,6 @@ mod tests {
         assert_eq!(loaded, vec![]);
     }
 
-    #[test]
-    fn test_lock_accounts_with_duplicates() {
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-
-        let keypair = Keypair::new();
-        let message = Message {
-            header: MessageHeader {
-                num_required_signatures: 1,
-                ..MessageHeader::default()
-            },
-            account_keys: vec![keypair.pubkey(), keypair.pubkey()],
-            ..Message::default()
-        };
-
-        let tx = new_sanitized_tx(&[&keypair], message, Hash::default());
-        let results =
-            accounts.lock_accounts([tx].iter(), [Ok(())].into_iter(), TEST_ACCOUNT_LOCK_LIMITS);
-        assert_eq!(results[0], Err(TransactionError::AccountLoadedTwice));
-    }
-
-    #[test]
-    fn test_lock_accounts_with_too_many_accounts() {
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-
-        let keypair = Keypair::new();
-
-        // Allow up to DEFAULT_TX_ACCOUNT_LOCKS
-        {
-            let num_account_keys = DEFAULT_TX_ACCOUNT_LOCKS;
-            let mut account_keys: Vec<_> = (0..num_account_keys)
-                .map(|_| Pubkey::new_unique())
-                .collect();
-            account_keys[0] = keypair.pubkey();
-            let message = Message {
-                header: MessageHeader {
-                    num_required_signatures: 1,
-                    ..MessageHeader::default()
-                },
-                account_keys,
-                ..Message::default()
-            };
-
-            let txs = [new_sanitized_tx(&[&keypair], message, Hash::default())];
-            let results = accounts.lock_accounts(
-                txs.iter(),
-                vec![Ok(()); txs.len()].into_iter(),
-                TEST_ACCOUNT_LOCK_LIMITS,
-            );
-            assert_eq!(results, vec![Ok(())]);
-            accounts.unlock_accounts(txs.iter().zip(&results));
-        }
-
-        // Disallow over DEFAULT_TX_ACCOUNT_LOCKS
-        {
-            let num_account_keys = DEFAULT_TX_ACCOUNT_LOCKS + 1;
-            let mut account_keys: Vec<_> = (0..num_account_keys)
-                .map(|_| Pubkey::new_unique())
-                .collect();
-            account_keys[0] = keypair.pubkey();
-            let message = Message {
-                header: MessageHeader {
-                    num_required_signatures: 1,
-                    ..MessageHeader::default()
-                },
-                account_keys,
-                ..Message::default()
-            };
-
-            let txs = [new_sanitized_tx(&[&keypair], message, Hash::default())];
-            let results = accounts.lock_accounts(
-                txs.iter(),
-                vec![Ok(()); txs.len()].into_iter(),
-                TEST_ACCOUNT_LOCK_LIMITS,
-            );
-            assert_eq!(results[0], Err(TransactionError::TooManyAccountLocks));
-        }
-    }
-
-    #[test]
-    fn test_accounts_locks() {
-        let keypair0 = Keypair::new();
-        let keypair1 = Keypair::new();
-        let keypair2 = Keypair::new();
-        let keypair3 = Keypair::new();
-
-        let account0 = AccountSharedData::empty(1, &Pubkey::default());
-        let account1 = AccountSharedData::empty(2, &Pubkey::default());
-        let account2 = AccountSharedData::empty(3, &Pubkey::default());
-        let account3 = AccountSharedData::empty(4, &Pubkey::default());
-
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-        accounts.store_for_tests(0, &keypair0.pubkey(), &account0);
-        accounts.store_for_tests(0, &keypair1.pubkey(), &account1);
-        accounts.store_for_tests(0, &keypair2.pubkey(), &account2);
-        accounts.store_for_tests(0, &keypair3.pubkey(), &account3);
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair0.pubkey(), keypair1.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx = new_sanitized_tx(&[&keypair0], message, Hash::default());
-        let results0 = accounts.lock_accounts(
-            [tx.clone()].iter(),
-            [Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results0, vec![Ok(())]);
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_readonly(&keypair1.pubkey())
-        );
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair2.pubkey(), keypair1.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx0 = new_sanitized_tx(&[&keypair2], message, Hash::default());
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair1.pubkey(), keypair3.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx1 = new_sanitized_tx(&[&keypair1], message, Hash::default());
-        let txs = [tx0, tx1];
-        let results1 = accounts.lock_accounts(
-            txs.iter(),
-            vec![Ok(()); txs.len()].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-        assert_eq!(
-            results1,
-            vec![
-                Ok(()), // Read-only account (keypair1) can be referenced multiple times
-                Err(TransactionError::AccountInUse), // Read-only account (keypair1) cannot also be locked as writable
-            ],
-        );
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_readonly(&keypair1.pubkey())
-        );
-
-        accounts.unlock_accounts(iter::once(&tx).zip(&results0));
-        accounts.unlock_accounts(txs.iter().zip(&results1));
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair1.pubkey(), keypair3.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx = new_sanitized_tx(&[&keypair1], message, Hash::default());
-        let results2 =
-            accounts.lock_accounts([tx].iter(), [Ok(())].into_iter(), TEST_ACCOUNT_LOCK_LIMITS);
-        assert_eq!(
-            results2,
-            vec![Ok(())] // Now keypair1 account can be locked as writable
-        );
-
-        // Check that read-only lock with zero references is deleted
-        assert!(
-            !accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_readonly(&keypair1.pubkey())
-        );
-    }
-
-    #[test]
-    fn test_accounts_locks_multithreaded() {
-        let counter = Arc::new(AtomicU64::new(0));
-        let exit = Arc::new(AtomicBool::new(false));
-
-        let keypair0 = Keypair::new();
-        let keypair1 = Keypair::new();
-        let keypair2 = Keypair::new();
-
-        let account0 = AccountSharedData::empty(1, &Pubkey::default());
-        let account1 = AccountSharedData::empty(2, &Pubkey::default());
-        let account2 = AccountSharedData::empty(3, &Pubkey::default());
-
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-        accounts.store_for_tests(0, &keypair0.pubkey(), &account0);
-        accounts.store_for_tests(0, &keypair1.pubkey(), &account1);
-        accounts.store_for_tests(0, &keypair2.pubkey(), &account2);
-
-        let accounts_arc = Arc::new(accounts);
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let readonly_message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair0.pubkey(), keypair1.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let readonly_tx = new_sanitized_tx(&[&keypair0], readonly_message, Hash::default());
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let writable_message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair1.pubkey(), keypair2.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let writable_tx = new_sanitized_tx(&[&keypair1], writable_message, Hash::default());
-
-        let counter_clone = counter.clone();
-        let accounts_clone = accounts_arc.clone();
-        let exit_clone = exit.clone();
-        thread::spawn(move || {
-            loop {
-                let txs = [writable_tx.clone()];
-                let results = accounts_clone.clone().lock_accounts(
-                    txs.iter(),
-                    vec![Ok(()); txs.len()].into_iter(),
-                    TEST_ACCOUNT_LOCK_LIMITS,
-                );
-                for result in results.iter() {
-                    if result.is_ok() {
-                        counter_clone.clone().fetch_add(1, Ordering::Release);
-                    }
-                }
-                accounts_clone.unlock_accounts(txs.iter().zip(&results));
-                if exit_clone.clone().load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-        });
-        let counter_clone = counter;
-        for _ in 0..5 {
-            let txs = [readonly_tx.clone()];
-            let results = accounts_arc.clone().lock_accounts(
-                txs.iter(),
-                vec![Ok(()); txs.len()].into_iter(),
-                TEST_ACCOUNT_LOCK_LIMITS,
-            );
-            if results[0].is_ok() {
-                let counter_value = counter_clone.clone().load(Ordering::Acquire);
-                thread::sleep(time::Duration::from_millis(50));
-                assert_eq!(counter_value, counter_clone.clone().load(Ordering::Acquire));
-            }
-            accounts_arc.unlock_accounts(txs.iter().zip(&results));
-            thread::sleep(time::Duration::from_millis(50));
-        }
-        exit.store(true, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn test_demote_program_write_locks() {
-        let keypair0 = Keypair::new();
-        let keypair1 = Keypair::new();
-        let keypair2 = Keypair::new();
-        let keypair3 = Keypair::new();
-
-        let account0 = AccountSharedData::empty(1, &Pubkey::default());
-        let account1 = AccountSharedData::empty(2, &Pubkey::default());
-        let account2 = AccountSharedData::empty(3, &Pubkey::default());
-        let account3 = AccountSharedData::empty(4, &Pubkey::default());
-
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-        accounts.store_for_tests(0, &keypair0.pubkey(), &account0);
-        accounts.store_for_tests(0, &keypair1.pubkey(), &account1);
-        accounts.store_for_tests(0, &keypair2.pubkey(), &account2);
-        accounts.store_for_tests(0, &keypair3.pubkey(), &account3);
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            0, // All accounts marked as writable
-            vec![keypair0.pubkey(), keypair1.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx = new_sanitized_tx(&[&keypair0], message, Hash::default());
-        let results0 =
-            accounts.lock_accounts([tx].iter(), [Ok(())].into_iter(), TEST_ACCOUNT_LOCK_LIMITS);
-
-        assert!(results0[0].is_ok());
-        // Instruction program-id account demoted to readonly
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_readonly(&native_loader::id())
-        );
-        // Non-program accounts remain writable
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_write(&keypair0.pubkey())
-        );
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_write(&keypair1.pubkey())
-        );
-    }
-
     impl Accounts {
         pub fn store_for_tests(&self, slot: Slot, pubkey: &Pubkey, account: &AccountSharedData) {
             self.accounts_db
@@ -925,171 +464,6 @@ mod tests {
             self.accounts_db.add_root_for_tests(slot);
             self.accounts_db.flush_accounts_cache_slot_for_tests(slot);
         }
-    }
-
-    #[test]
-    fn test_accounts_locks_with_results() {
-        let keypair0 = Keypair::new();
-        let keypair1 = Keypair::new();
-        let keypair2 = Keypair::new();
-        let keypair3 = Keypair::new();
-
-        let account0 = AccountSharedData::empty(1, &Pubkey::default());
-        let account1 = AccountSharedData::empty(2, &Pubkey::default());
-        let account2 = AccountSharedData::empty(3, &Pubkey::default());
-        let account3 = AccountSharedData::empty(4, &Pubkey::default());
-
-        let accounts_db = AccountsDb::default_for_tests();
-        let accounts = Accounts::new(Arc::new(accounts_db));
-        accounts.store_for_tests(0, &keypair0.pubkey(), &account0);
-        accounts.store_for_tests(0, &keypair1.pubkey(), &account1);
-        accounts.store_for_tests(0, &keypair2.pubkey(), &account2);
-        accounts.store_for_tests(0, &keypair3.pubkey(), &account3);
-
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair1.pubkey(), keypair0.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx0 = new_sanitized_tx(&[&keypair1], message, Hash::default());
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair2.pubkey(), keypair0.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx1 = new_sanitized_tx(&[&keypair2], message, Hash::default());
-        let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
-        let message = Message::new_with_compiled_instructions(
-            1,
-            0,
-            2,
-            vec![keypair3.pubkey(), keypair0.pubkey(), native_loader::id()],
-            Hash::default(),
-            instructions,
-        );
-        let tx2 = new_sanitized_tx(&[&keypair3], message, Hash::default());
-        let txs = [tx0, tx1, tx2];
-
-        let qos_results = vec![
-            Ok(()),
-            Err(TransactionError::WouldExceedMaxBlockCostLimit),
-            Ok(()),
-        ];
-
-        let results = accounts.lock_accounts(
-            txs.iter(),
-            qos_results.into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(
-            results,
-            vec![
-                Ok(()), // Read-only account (keypair0) can be referenced multiple times
-                Err(TransactionError::WouldExceedMaxBlockCostLimit), // is not locked due to !qos_results[1].is_ok()
-                Ok(()), // Read-only account (keypair0) can be referenced multiple times
-            ],
-        );
-
-        // verify that keypair0 read-only locked
-        assert!(
-            accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_readonly(&keypair0.pubkey())
-        );
-        // verify that keypair2 (for tx1) is not write-locked
-        assert!(
-            !accounts
-                .account_locks
-                .lock()
-                .unwrap()
-                .is_locked_write(&keypair2.pubkey())
-        );
-    }
-
-    #[test]
-    fn test_accounts_locks_intrabatch_conflicts() {
-        let pubkey = Pubkey::new_unique();
-        let account_data = AccountSharedData::empty(1, &Pubkey::default());
-        let accounts_db = Arc::new(AccountsDb::default_for_tests());
-        accounts_db.store_for_tests((
-            0,
-            [
-                (&Pubkey::default(), &account_data),
-                (&pubkey, &account_data),
-            ]
-            .as_slice(),
-        ));
-
-        let r_tx = sanitized_tx_from_metas(vec![AccountMeta {
-            pubkey,
-            is_writable: false,
-            is_signer: false,
-        }]);
-
-        let w_tx = sanitized_tx_from_metas(vec![AccountMeta {
-            pubkey,
-            is_writable: true,
-            is_signer: false,
-        }]);
-
-        // one w tx alone always works
-        let accounts = Accounts::new(accounts_db.clone());
-        let results = accounts.lock_accounts(
-            [w_tx.clone()].iter(),
-            [Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results, vec![Ok(())]);
-
-        // wr conflict cross-batch always fails
-        let results = accounts.lock_accounts(
-            [r_tx.clone()].iter(),
-            [Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results, vec![Err(TransactionError::AccountInUse)]);
-
-        // ww conflict cross-batch always fails
-        let results = accounts.lock_accounts(
-            [w_tx.clone()].iter(),
-            [Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results, vec![Err(TransactionError::AccountInUse)]);
-
-        // wr conflict in-batch succeeds
-        let accounts = Accounts::new(accounts_db.clone());
-        let results = accounts.lock_accounts(
-            [w_tx.clone(), r_tx.clone()].iter(),
-            [Ok(()), Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results, vec![Ok(()), Ok(())]);
-
-        // ww conflict in-batch succeeds
-        let accounts = Accounts::new(accounts_db);
-        let results = accounts.lock_accounts(
-            [w_tx, r_tx].iter(),
-            [Ok(()), Ok(())].into_iter(),
-            TEST_ACCOUNT_LOCK_LIMITS,
-        );
-
-        assert_eq!(results, vec![Ok(()), Ok(())]);
     }
 
     #[test]
