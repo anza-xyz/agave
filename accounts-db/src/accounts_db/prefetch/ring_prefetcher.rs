@@ -160,11 +160,11 @@ impl RingPrefetcher {
             return Ok(());
         }
         self.reader.submit()?;
-        while let Some((read, buf, result)) = self.reader.pop_completed() {
+        while let Some((read, completed)) = self.reader.pop_completed() {
             // from push to completion, so it includes time queued
             let read_us = read.pushed().elapsed().as_micros() as u64;
             self.count_read(read.is_data_read(), read_us);
-            let (completed, meta_entry_buffer) = read.complete(result, buf);
+            let (completed, meta_entry_buffer) = read.complete(completed.res, completed.buf);
             self.meta_entry_buffers.extend(meta_entry_buffer);
             match completed {
                 Completed::Account(account, account_data) => {
