@@ -4,7 +4,6 @@ use {
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_balances::compile_collected_balances,
-        transaction_batch::TransactionBatch,
     },
     log::{trace, warn},
     solana_clock::Slot,
@@ -15,11 +14,11 @@ use {
     },
     solana_measure::measure::Measure,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
-    solana_signature::Signature,
     solana_svm::{
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
+        transaction_processing_result::TransactionProcessingResult,
         transaction_processor::ExecutionRecordingConfig,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
@@ -106,10 +105,25 @@ pub fn execute_transaction<'a>(
 ) -> TransactionResult<TransactionCost> {
     let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
 
-    let pre_commit_callback = |processing_results: &_| -> TransactionResult<()> {
-        // We're entering into one of the block-verification methods.
-        get_first_error(&batch, processing_results)
-    };
+    let pre_commit_callback =
+        |processing_results: &[TransactionProcessingResult]| -> TransactionResult<()> {
+            let [processing_result] = processing_results else {
+                unreachable!("a batch of one transaction has one processing result");
+            };
+            let Err(err) = processing_result else {
+                return Ok(());
+            };
+            warn!("Unexpected validator error: {err:?}, transaction: {transaction:?}");
+            datapoint_error!(
+                "validator_process_entry_error",
+                (
+                    "error",
+                    format!("error: {err:?}, transaction: {transaction:?}"),
+                    String
+                )
+            );
+            Err(err.clone())
+        };
 
     let (commit_results, balance_collector) = bank
         .load_execute_and_commit_transactions_with_pre_commit_callback(
@@ -186,40 +200,6 @@ fn get_transaction_cost(
         committed_tx.loaded_account_stats.loaded_accounts_data_size,
         &bank.feature_set,
     ))
-}
-
-fn get_first_error<T, Tx: TransactionWithMeta>(
-    batch: &TransactionBatch<Tx>,
-    commit_results: &[TransactionResult<T>],
-) -> TransactionResult<()> {
-    do_get_first_error(batch, commit_results)
-        .map(|(error, _signature)| error)
-        .unwrap_or(Ok(()))
-}
-
-// Includes transaction signature for unit-testing
-fn do_get_first_error<T, Tx: TransactionWithMeta>(
-    batch: &TransactionBatch<Tx>,
-    results: &[TransactionResult<T>],
-) -> Option<(TransactionResult<()>, Signature)> {
-    let mut first_err = None;
-    for (result, transaction) in results.iter().zip(batch.sanitized_transactions()) {
-        if let Err(err) = result {
-            if first_err.is_none() {
-                first_err = Some((Err(err.clone()), *transaction.signature()));
-            }
-            warn!("Unexpected validator error: {err:?}, transaction: {transaction:?}");
-            datapoint_error!(
-                "validator_process_entry_error",
-                (
-                    "error",
-                    format!("error: {err:?}, transaction: {transaction:?}"),
-                    String
-                )
-            );
-        }
-    }
-    first_err
 }
 
 #[derive(Debug, Error)]
@@ -329,7 +309,6 @@ mod tests {
             GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
         },
         crossbeam_channel::bounded,
-        solana_account::AccountSharedData,
         solana_compute_budget::compute_budget_limits::MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
         solana_cost_model::{
             block_cost_limits::{INSTRUCTION_DATA_BYTES_COST, SIGNATURE_COST, WRITE_LOCK_UNITS},
@@ -339,7 +318,6 @@ mod tests {
         solana_keypair::Keypair,
         solana_pubkey::Pubkey,
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-        solana_signer::Signer as _,
         solana_system_transaction as system_transaction,
         solana_transaction_error::TransactionError,
         std::assert_matches,
@@ -387,52 +365,6 @@ mod tests {
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
             check_block_cost_limits(&mut cost_tracker, &tx, tracked_cost)
         );
-    }
-
-    #[test]
-    fn test_get_first_error() {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config(1_000_000_000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-
-        let present_account_key = Keypair::new();
-        let present_account = AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default());
-        bank.store_account(&present_account_key.pubkey(), &present_account);
-
-        // Create array of two transactions which throw different errors
-        let already_processed_tx = solana_system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            42,
-            bank.last_blockhash(),
-        );
-        let _ = bank.load_execute_and_commit_transactions(
-            &bank.prepare_batch_for_tests(vec![already_processed_tx.clone()]),
-            ExecutionRecordingConfig::new_single_setting(false),
-            &mut ExecuteTimings::default(),
-            None,
-        );
-        let already_processed_sig = already_processed_tx.signatures[0];
-        let invalid_blockhash_tx = solana_system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            42,
-            Hash::default(),
-        );
-        let txs = vec![already_processed_tx, invalid_blockhash_tx];
-        let batch = bank.prepare_batch_for_tests(txs);
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(false),
-            &mut ExecuteTimings::default(),
-            None,
-        );
-        let (err, signature) = do_get_first_error(&batch, &commit_results).unwrap();
-        assert_eq!(err.unwrap_err(), TransactionError::AlreadyProcessed);
-        assert_eq!(signature, already_processed_sig);
     }
 
     enum TxResult {
