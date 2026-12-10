@@ -49,6 +49,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 solana-pubkey = { workspace = true, features = ["rand"] }
+solana-remote-wallet = { path = "../remote-wallet", features = ["agave-unstable-api", "linux-static-hidraw"] }
 solana-system-interface = { workspace = true, features = ["wincode"] }
 tempfile = { workspace = true }
 
