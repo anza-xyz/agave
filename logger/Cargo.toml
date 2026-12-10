@@ -31,5 +31,8 @@ log = { workspace = true }
 [target."cfg(unix)".dependencies]
 libc = { workspace = true }
 
+[dev-dependencies]
+agave-logger = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

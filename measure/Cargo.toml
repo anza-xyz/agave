@@ -18,5 +18,8 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 agave-unstable-api = []
 
+[dev-dependencies]
+solana-measure = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

@@ -29,6 +29,7 @@ solana-transaction-error = { workspace = true }
 wincode = { workspace = true, optional = true }
 
 [dev-dependencies]
+agave-scheduling-utils = { path = ".", features = ["agave-unstable-api"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 
 [lints]

@@ -46,5 +46,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 wincode = { workspace = true }
 
+[dev-dependencies]
+solana-tpu-client = { path = ".", default-features = false, features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true
