@@ -17,7 +17,7 @@ use {
     solana_account::AccountSharedData,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::{io, mem, os::fd::AsRawFd as _, time::Instant},
+    std::{io, os::fd::AsRawFd as _, time::Instant},
 };
 
 /// The account a read is for
@@ -31,7 +31,6 @@ pub struct AccountRead {
 /// A read of an account's meta entry or data entry
 pub struct ReadOp {
     account: AccountRead,
-    buffer: Vec<u8>,
     pushed: Instant,
     read: Read,
 }
@@ -42,8 +41,9 @@ impl ReadOp {
     pub fn try_new_meta_entry_read(
         account: AccountRead,
         buffer: Vec<u8>,
-    ) -> Result<Self, AccountsFileError> {
-        let (_, file_len) = account.accessor.accounts_file().meta_entry_file();
+    ) -> Result<agave_fs::Read<Self>, AccountsFileError> {
+        let (file, file_len) = account.accessor.accounts_file().meta_entry_file();
+        let fd = file.as_raw_fd();
         let file_offset = account.accessor.meta_entry_file_offset();
         // The entry's size is unknown until it is parsed, so read a whole buffer. Stop at the end
         // of the accounts since the file can extend past them.
@@ -57,14 +57,17 @@ impl ReadOp {
             )
             .into());
         }
-        Ok(Self {
-            account,
-            buffer,
-            pushed: Instant::now(),
-            read: Read::MetaEntry(MetaEntryOp {
-                file_offset,
-                read_len,
-            }),
+        Ok(agave_fs::Read {
+            fd,
+            offset: file_offset,
+            len: read_len,
+            buf: buffer,
+            use_iowq_thread: false,
+            token: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::MetaEntry(MetaEntryOp { file_offset }),
+            },
         })
     }
 
@@ -73,17 +76,28 @@ impl ReadOp {
         account_meta: AccountMetaOwned,
         data_offset: u64,
         data_len: usize,
-    ) -> Self {
-        let buffer = Vec::with_capacity(data_len);
-        Self {
-            account,
-            buffer,
-            pushed: Instant::now(),
-            read: Read::Data(DataOp {
-                account_meta,
-                data_offset,
-                data_len,
-            }),
+    ) -> agave_fs::Read<Self> {
+        let buf = Vec::with_capacity(data_len);
+        let accounts = account.accessor.accounts_file();
+        let fd = accounts
+            .account_data_file()
+            .expect("a data entry read is of the data file")
+            .0
+            .as_raw_fd();
+        agave_fs::Read {
+            fd,
+            offset: data_offset,
+            len: data_len,
+            buf,
+            use_iowq_thread: true,
+            token: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::Data(DataOp {
+                    account_meta,
+                    data_offset,
+                }),
+            },
         }
     }
 
@@ -93,18 +107,29 @@ impl ReadOp {
         account_meta: AccountMetaOwned,
         data: Vec<u8>,
         data_offset: u64,
-    ) -> Self {
-        let buffer = Vec::with_capacity(account.accessor.accounts_file().data_entry_fixed_size());
-        Self {
-            account,
-            buffer,
-            pushed: Instant::now(),
-            read: Read::DataEntryFixed(DataEntryFixedOp {
-                account_meta,
-                data_offset,
-                data_len: data.len(),
-                data,
-            }),
+    ) -> agave_fs::Read<Self> {
+        let data_entry_fixed_size = account.accessor.accounts_file().data_entry_fixed_size();
+        let buf = Vec::with_capacity(data_entry_fixed_size);
+        let accounts = account.accessor.accounts_file();
+        let fd = accounts
+            .account_data_file()
+            .expect("a data entry read is of the data file")
+            .0
+            .as_raw_fd();
+
+        // data_entry_fixed should be after data
+        let offset = data_offset + data.len() as u64;
+        agave_fs::Read {
+            fd,
+            offset,
+            len: data_entry_fixed_size,
+            buf,
+            use_iowq_thread: false,
+            token: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::DataEntryFixed(DataEntryFixedOp { account_meta, data }),
+            },
         }
     }
 
@@ -123,7 +148,6 @@ impl ReadOp {
     pub fn complete(self, result: io::Result<()>, buffer: Vec<u8>) -> (Completed, Option<Vec<u8>>) {
         let Self {
             account,
-            buffer: _,
             pushed: _,
             read,
         } = self;
@@ -147,46 +171,7 @@ pub enum Completed {
     /// the account, or why it could not be read
     Account(AccountRead, Result<AccountSharedData, AccountsFileError>),
     /// another read the account needs
-    NextRead(ReadOp),
-}
-
-#[cfg(target_os = "linux")]
-impl ReadOp {
-    pub fn into_read(mut self) -> agave_fs::Read<ReadOp> {
-        let accounts = self.account.accessor.accounts_file();
-        let fd = match &self.read {
-            Read::MetaEntry(_) => accounts.meta_entry_file().0,
-            Read::Data(_) | Read::DataEntryFixed(_) => {
-                accounts
-                    .account_data_file()
-                    .expect("a data entry read is of the data file")
-                    .0
-            }
-        }
-        .as_raw_fd();
-
-        let offset = match &self.read {
-            Read::MetaEntry(op) => op.file_offset,
-            Read::Data(op) => op.data_offset,
-            Read::DataEntryFixed(op) => op.data_offset + op.data_len as u64,
-        };
-
-        let len = match &self.read {
-            Read::MetaEntry(op) => op.read_len,
-            Read::Data(op) => op.data_len,
-            Read::DataEntryFixed(_) => self.buffer.capacity(),
-        };
-        debug_assert!(len <= self.buffer.capacity());
-
-        agave_fs::Read {
-            fd,
-            len,
-            offset,
-            buf: mem::take(&mut self.buffer),
-            use_iowq_thread: matches!(self.read, Read::Data(_)),
-            token: self,
-        }
-    }
+    NextRead(agave_fs::Read<ReadOp>),
 }
 
 enum Read {
@@ -199,16 +184,12 @@ enum Read {
 struct MetaEntryOp {
     /// the entry's offset in `meta_entry_file()`
     file_offset: u64,
-    read_len: usize,
 }
 
 impl MetaEntryOp {
     /// Finishes the account or returns the read of its data entry, and gives back the buffer
     fn complete(self, account: AccountRead, buffer: Vec<u8>) -> (Completed, Option<Vec<u8>>) {
-        let Self {
-            file_offset,
-            read_len: _,
-        } = self;
+        let Self { file_offset } = self;
         let accounts = account.accessor.accounts_file();
         let from_meta_entry = accounts.account_from_meta_entry(file_offset, &buffer);
         let completed = match from_meta_entry {
@@ -238,7 +219,6 @@ impl MetaEntryOp {
 struct DataOp {
     account_meta: AccountMetaOwned,
     data_offset: u64,
-    data_len: usize,
 }
 
 impl DataOp {
@@ -247,15 +227,7 @@ impl DataOp {
         let Self {
             account_meta,
             data_offset,
-            data_len,
         } = self;
-
-        if data.len() != data_len {
-            return Completed::Account(
-                account,
-                Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-            );
-        }
 
         if account.accessor.accounts_file().data_entry_fixed_size() == 0 {
             Completed::Account(account, Ok(account_meta.into_account_shared_data(data)))
@@ -273,23 +245,16 @@ impl DataOp {
 /// Reads the fixed portion of a split file's data entry, which follows the account's data
 struct DataEntryFixedOp {
     account_meta: AccountMetaOwned,
-    data_offset: u64,
-    data_len: usize,
     data: Vec<u8>,
 }
 
 impl DataEntryFixedOp {
     /// The account, or why the read is incomplete or not its
     fn complete(self, account: AccountRead, data_entry_fixed: Vec<u8>) -> Completed {
-        let Self {
-            account_meta,
-            data_offset: _,
-            data_len,
-            data,
-        } = self;
+        let Self { account_meta, data } = self;
         let accounts = account.accessor.accounts_file();
         let checked =
-            accounts.validate_data_entry_fixed(&account.pubkey, data_len, &data_entry_fixed);
+            accounts.validate_data_entry_fixed(&account.pubkey, data.len(), &data_entry_fixed);
         match checked {
             Ok(()) => Completed::Account(account, Ok(account_meta.into_account_shared_data(data))),
             // Either the read didn't complete, or we found the wrong account
