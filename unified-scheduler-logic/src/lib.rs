@@ -104,7 +104,7 @@ use {
     solana_runtime_transaction::{
         runtime_transaction::ReplayTransaction, transaction_meta::TransactionMeta,
     },
-    solana_svm_transaction::svm_message::SVMMessage,
+    solana_svm_transaction::svm_message::{AccountAccess, SVMMessage},
     static_assertions::const_assert_eq,
     std::{
         assert_matches,
@@ -1366,16 +1366,13 @@ impl SchedulingStateMachine {
         // This redundancy is known. It was just left as-is out of abundance
         // of caution.
         let lock_contexts = transaction
-            .account_keys()
-            .iter()
-            .enumerate()
-            .map(|(task_id, address)| {
+            .account_locks()
+            .map(|(address, access)| {
                 LockContext::new(
                     usage_queue_loader(*address),
-                    if transaction.is_writable(task_id) {
-                        RequestedUsage::Writable
-                    } else {
-                        RequestedUsage::Readonly
+                    match access {
+                        AccountAccess::Write => RequestedUsage::Writable,
+                        AccountAccess::Read => RequestedUsage::Readonly,
                     },
                 )
             })

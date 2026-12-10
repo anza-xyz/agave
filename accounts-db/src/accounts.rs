@@ -22,7 +22,9 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_slot_hashes::SlotHashes,
-    solana_svm_transaction::message_address_table_lookup::SVMMessageAddressTableLookup,
+    solana_svm_transaction::{
+        message_address_table_lookup::SVMMessageAddressTableLookup, svm_message::AccountAccess,
+    },
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
     solana_transaction_error::TransactionResult as Result,
@@ -45,10 +47,8 @@ impl<'a, T: TransactionWithMeta> TransactionAccountLocksIterator<'a, T> {
         &self,
     ) -> impl Iterator<Item = (&'a Pubkey, bool)> + Clone + use<'a, T> {
         self.transaction
-            .account_keys()
-            .iter()
-            .enumerate()
-            .map(|(index, key)| (key, self.transaction.is_writable(index)))
+            .account_locks()
+            .map(|(key, access)| (key, access == AccountAccess::Write))
     }
 }
 

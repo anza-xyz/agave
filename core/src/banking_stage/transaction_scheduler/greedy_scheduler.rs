@@ -21,6 +21,7 @@ use {
     solana_cost_model::block_cost_limits::MAX_BLOCK_UNITS,
     solana_ledger::shred::get_data_shred_bytes_per_batch_typical,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_svm_transaction::svm_message::AccountAccess,
     std::num::Saturating,
 };
 
@@ -256,11 +257,9 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
 ) -> Result<TransactionSchedulingInfo<Tx>, TransactionSchedulingError> {
     // Schedule the transaction if it can be.
     let transaction = transaction_state.transaction();
-    let account_keys = transaction.account_keys();
-    let transaction_account_locks = account_keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| (key, transaction.is_writable(index)));
+    let transaction_account_locks = transaction
+        .account_locks()
+        .map(|(key, access)| (key, access == AccountAccess::Write));
 
     let thread_id = match account_locks.try_lock_accounts(
         transaction_account_locks,
