@@ -1,7 +1,7 @@
 use {
     common::{
-        VoteProgramFeatures, create_test_account_with_authorized, deserialize_vote_state_for_test,
-        process_instruction, process_instruction_with_cu_check,
+        VoteProgramFeatures, create_test_account_with_authorized, process_instruction,
+        process_instruction_with_cu_check,
     },
     solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Clock,
@@ -14,9 +14,7 @@ use {
         id,
         vote_instruction::VoteInstruction,
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{
-            VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
-        },
+        vote_state::{VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -324,7 +322,8 @@ fn test_deposit_delegator_rewards() {
             VoteStateV4::deserialize(vote_account_near_max.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = u64::MAX - deposit_amount + 1;
         vote_account_near_max
-            .set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+            .set_state(&VoteStateVersions::new_v4(vote_state))
+            .unwrap();
     }
 
     let instruction_data = wincode::serialize(&VoteInstruction::DepositDelegatorRewards {
@@ -365,7 +364,7 @@ fn test_deposit_delegator_rewards() {
     let source_account_starting_lamports = source_lamports;
     let resulting_vote_account = &resulting_accounts[0];
     let resulting_source_account = &resulting_accounts[1];
-    let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
+    let vote_state = VoteStateV4::deserialize(resulting_vote_account.data(), &vote_pubkey).unwrap();
     assert_eq!(
         resulting_vote_account.lamports(),
         vote_account_starting_lamports + deposit_amount,
@@ -374,10 +373,7 @@ fn test_deposit_delegator_rewards() {
         resulting_source_account.lamports(),
         source_account_starting_lamports - deposit_amount,
     );
-    assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
-        deposit_amount,
-    );
+    assert_eq!(vote_state.pending_delegator_rewards, deposit_amount);
 
     // Run it again with a new deposit amount.
     let first_deposit_amount = deposit_amount;
@@ -408,7 +404,7 @@ fn test_deposit_delegator_rewards() {
 
     let resulting_vote_account = &resulting_accounts[0];
     let resulting_source_account = &resulting_accounts[1];
-    let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
+    let vote_state = VoteStateV4::deserialize(resulting_vote_account.data(), &vote_pubkey).unwrap();
     assert_eq!(
         resulting_vote_account.lamports(),
         vote_account_starting_lamports + second_deposit_amount,
@@ -418,7 +414,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports - second_deposit_amount,
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         first_deposit_amount + second_deposit_amount,
     );
 
@@ -439,7 +435,7 @@ fn test_deposit_delegator_rewards() {
 
     let resulting_vote_account = &resulting_accounts[0];
     let resulting_source_account = &resulting_accounts[1];
-    let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
+    let vote_state = VoteStateV4::deserialize(resulting_vote_account.data(), &vote_pubkey).unwrap();
     assert_eq!(
         resulting_vote_account.lamports(),
         vote_account_starting_lamports, // No-op
@@ -449,7 +445,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports, // No-op
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         0, // No-op
     );
 }

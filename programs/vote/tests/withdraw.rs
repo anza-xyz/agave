@@ -2,7 +2,7 @@ use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
         create_sysvar_account, create_test_account, create_test_account_with_authorized,
-        process_instruction, vote_state_size_of,
+        process_instruction,
     },
     solana_account::{
         AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -17,9 +17,7 @@ use {
         id,
         vote_error::VoteError,
         vote_instruction::VoteInstruction,
-        vote_state::{
-            VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
-        },
+        vote_state::{VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -39,12 +37,12 @@ fn create_test_account_with_epoch_credits(
     };
     let clock = Clock::default();
 
-    let space = vote_state_size_of();
+    let space = VoteStateV4::size_of();
     let lamports = Rent::default().minimum_balance(space);
 
-    let mut v4 = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
+    let mut vote_state = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
 
-    let epoch_credits = &mut v4.epoch_credits;
+    let epoch_credits = &mut vote_state.epoch_credits;
     epoch_credits.clear();
 
     let mut current_epoch_credits: u64 = 0;
@@ -59,8 +57,13 @@ fn create_test_account_with_epoch_credits(
         previous_epoch_credits = current_epoch_credits;
     }
 
-    let vote_state = VoteStateHandler::new_v4(v4);
-    let account = AccountSharedData::new_with_data(lamports, vote_state.serialize(), &id());
+    let account = AccountSharedData::new_data_with_space(
+        lamports,
+        &VoteStateVersions::new_v4(vote_state),
+        VoteStateV4::size_of(),
+        &id(),
+    )
+    .unwrap();
 
     (vote_pubkey, account)
 }
@@ -266,7 +269,9 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account
+            .set_state(&VoteStateVersions::new_v4(vote_state))
+            .unwrap();
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -337,7 +342,9 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = 0;
-        vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account
+            .set_state(&VoteStateVersions::new_v4(vote_state))
+            .unwrap();
         vote_account.set_lamports(vote_account_lamports);
     };
 

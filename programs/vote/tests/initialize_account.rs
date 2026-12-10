@@ -1,8 +1,7 @@
 use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
-        deserialize_vote_state_for_test, process_instruction, process_instruction_with_cu_check,
-        vote_state_size_of,
+        process_instruction, process_instruction_with_cu_check,
     },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_instruction::AccountMeta,
@@ -34,7 +33,8 @@ mod common;
 #[allow(clippy::arithmetic_side_effects)]
 fn test_initialize_vote_account(block_revenue_sharing: bool, vote_account_initialize_v2: bool) {
     let vote_pubkey = solana_pubkey::new_rand();
-    let vote_account = AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+    let vote_account =
+        AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
     let node_pubkey = solana_pubkey::new_rand();
     let node_account = AccountSharedData::default();
     let instruction_data = wincode::serialize(&VoteInstruction::InitializeAccount(VoteInit {
@@ -106,7 +106,7 @@ fn test_initialize_vote_account(block_revenue_sharing: bool, vote_account_initia
         vec![
             (
                 vote_pubkey,
-                AccountSharedData::new_with_data(100, vec![0; 2 * vote_state_size_of()], &id()),
+                AccountSharedData::new_with_data(100, vec![0; 2 * VoteStateV4::size_of()], &id()),
             ),
             (sysvar::rent::id(), create_default_rent_account()),
             (sysvar::clock::id(), create_default_clock_account()),
@@ -139,7 +139,8 @@ fn test_initialize_vote_account(block_revenue_sharing: bool, vote_account_initia
 #[allow(clippy::arithmetic_side_effects)]
 fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_initialize_v2: bool) {
     let vote_pubkey = solana_pubkey::new_rand();
-    let vote_account = AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+    let vote_account =
+        AccountSharedData::new_with_data(100, vec![0; VoteStateV4::size_of()], &id());
     let node_pubkey = solana_pubkey::new_rand();
     let node_account = AccountSharedData::default();
     let authorized_voter = solana_pubkey::new_rand();
@@ -221,8 +222,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
     let assert_v4_fields = |vote_account: &AccountSharedData,
                             expected_inflation_rewards_collector: Pubkey,
                             expected_block_revenue_collector: Pubkey| {
-        let v4 = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
-        let v4 = v4.as_ref_v4();
+        let v4 = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         assert_eq!(v4.node_pubkey, node_pubkey);
         assert_eq!(v4.authorized_withdrawer, authorized_withdrawer);
         assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));
@@ -301,7 +301,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         vec![
             (
                 vote_pubkey,
-                AccountSharedData::new_with_data(100, vec![0; 2 * vote_state_size_of()], &id()),
+                AccountSharedData::new_with_data(100, vec![0; 2 * VoteStateV4::size_of()], &id()),
             ),
             (node_pubkey, node_account.clone()),
             (
@@ -537,14 +537,14 @@ fn test_create_account_vote_state_current() {
         },
         101,
         CreateVoteAccountConfig {
-            space: vote_state_size_of() as u64,
+            space: VoteStateV4::size_of() as u64,
             ..CreateVoteAccountConfig::default()
         },
     );
     // grab the `space` value from SystemInstruction::CreateAccount by directly indexing, for
     // expediency
     let space = usize::from_le_bytes(instructions[0].data[12..20].try_into().unwrap());
-    assert_eq!(space, vote_state_size_of());
+    assert_eq!(space, VoteStateV4::size_of());
     let empty_vote_account = AccountSharedData::new_with_data(101, vec![0; space], &id());
 
     let transaction_accounts = vec![
