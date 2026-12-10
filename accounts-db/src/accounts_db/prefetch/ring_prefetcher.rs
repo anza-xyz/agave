@@ -141,7 +141,7 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok(read) => self.reader.push(read.into_read())?,
+            Ok(read) => self.reader.push(read)?,
             Err(_) => {
                 self.pass_stats.num_past_end += 1;
                 self.in_flight
@@ -178,7 +178,7 @@ impl RingPrefetcher {
                     );
                 }
                 Completed::NextRead(next_read) => {
-                    self.reader.push(next_read.into_read())?;
+                    self.reader.push(next_read)?;
                     self.reader.submit()?;
                 }
             }
