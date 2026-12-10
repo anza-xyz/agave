@@ -386,7 +386,7 @@ pub fn execute(
         args::accounts_db_config::new_config(matches, &ledger_path, &num_threads, use_direct_io)?;
 
     let vote_history_storage: Arc<dyn vote_history_storage::VoteHistoryStorage> = Arc::new(
-        vote_history_storage::FileVoteHistoryStorage::new(ledger_path.clone()),
+        vote_history_storage::FileVoteHistoryStorage::new(ledger_path.clone())?,
     );
 
     let on_start_geyser_plugin_config_files = if matches.is_present("geyser_plugin_config") {

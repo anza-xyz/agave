@@ -142,20 +142,56 @@ impl VoteHistoryStorage for NullVoteHistoryStorage {
     }
 }
 
+const CORRUPTED_FILENAME: &str = "vote-history-corrupted";
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileVoteHistoryStorage {
     pub vote_history_path: PathBuf,
 }
 
 impl FileVoteHistoryStorage {
-    pub fn new(vote_history_path: PathBuf) -> Self {
-        Self { vote_history_path }
+    pub fn new(vote_history_path: PathBuf) -> Result<Self> {
+        let filename = vote_history_path.join(CORRUPTED_FILENAME);
+        if filename.exists() {
+            error!(
+                "file {} exists indicating that vote history from previous run cannot be used.  \
+                 Consider using `--wait-to-vote-slot` and `--do-not-require-vote-history`.  \
+                 Delete this file when vote history becomes usable again.",
+                filename.display()
+            );
+            return Err(VoteHistoryError::Corrupted);
+        }
+        Ok(Self { vote_history_path })
     }
 
     pub fn filename(&self, node_pubkey: &Pubkey) -> PathBuf {
         self.vote_history_path
             .join(format!("vote_history-{node_pubkey}"))
             .with_extension("bin")
+    }
+
+    fn _store(&self, saved_vote_history: &SavedVoteHistoryVersions) -> Result<()> {
+        let pubkey = saved_vote_history.pubkey();
+        let filename = self.filename(&pubkey);
+        trace!("store: {}", filename.display());
+        let new_filename = filename.with_extension("bin.new");
+
+        {
+            // overwrite anything if exists
+            let mut file = File::create(&new_filename)?;
+            saved_vote_history.serialize_into(&mut file)?;
+            // file.sync_all() hurts performance; pipeline sync-ing and submitting votes to the cluster!
+        }
+        fs::rename(&new_filename, &filename)?;
+        // self.path.parent().sync_all() hurts performance same as the above sync
+        Ok(())
+    }
+
+    fn handle_failed_store(&self) {
+        let filename = self.vote_history_path.join(CORRUPTED_FILENAME);
+        if let Err(e) = File::create(&filename) {
+            error!("creating file {} failed with {e}", filename.display());
+        }
     }
 }
 
@@ -177,20 +213,8 @@ impl VoteHistoryStorage for FileVoteHistoryStorage {
     }
 
     fn store(&self, saved_vote_history: &SavedVoteHistoryVersions) -> Result<()> {
-        let pubkey = saved_vote_history.pubkey();
-        let filename = self.filename(&pubkey);
-        trace!("store: {}", filename.display());
-        let new_filename = filename.with_extension("bin.new");
-
-        {
-            // overwrite anything if exists
-            let mut file = File::create(&new_filename)?;
-            saved_vote_history.serialize_into(&mut file)?;
-            // file.sync_all() hurts performance; pipeline sync-ing and submitting votes to the cluster!
-        }
-        fs::rename(&new_filename, &filename)?;
-        // self.path.parent().sync_all() hurts performance same as the above sync
-        Ok(())
+        self._store(saved_vote_history)
+            .inspect_err(|_e| self.handle_failed_store())
     }
 }
 
@@ -263,7 +287,7 @@ mod test {
     #[test]
     fn test_file_vote_history_storage_30k_normal_slots_without_finalization() {
         let tmp_dir = TempDir::new().unwrap();
-        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
+        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
         let keypair = Keypair::new();
         let mut vote_history = VoteHistory::new(keypair.pubkey(), 0);
 
@@ -294,7 +318,7 @@ mod test {
     fn test_file_vote_history_storage() {
         agave_logger::setup();
         let tmp_dir = TempDir::new().unwrap();
-        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
+        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
         let keypair = Keypair::new();
         let pubkey = keypair.pubkey();
         assert_eq!(
@@ -340,6 +364,34 @@ mod test {
     }
 
     #[test]
+    fn test_file_vote_history_storage_new_fails_after_failed_store() {
+        agave_logger::setup();
+        let tmp_dir = TempDir::new().unwrap();
+        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
+        let keypair = Keypair::new();
+        let pubkey = keypair.pubkey();
+
+        // Make the store fail by occupying the temporary file path with a directory.
+        let new_filename = storage.filename(&pubkey).with_extension("bin.new");
+        fs::create_dir_all(&new_filename).unwrap();
+
+        let vote_history = VoteHistory::new(pubkey, 0);
+        let saved_vote_history = SavedVoteHistory::new(&vote_history, &keypair).unwrap();
+        let error = storage
+            .store(&SavedVoteHistoryVersions::from(saved_vote_history))
+            .err()
+            .unwrap();
+        assert!(matches!(error, VoteHistoryError::IoError(_)));
+        assert!(tmp_dir.path().join(CORRUPTED_FILENAME).exists());
+
+        // The next run must refuse to use the vote history from this directory.
+        let error = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf())
+            .err()
+            .unwrap();
+        assert!(matches!(error, VoteHistoryError::Corrupted));
+    }
+
+    #[test]
     fn test_null_vote_history_storage() {
         let storage = NullVoteHistoryStorage::default();
         let keypair = Keypair::new();
@@ -358,7 +410,7 @@ mod test {
     #[test]
     fn test_load_corrupt_vote_history_storage_returns_deserialize_error() {
         let tmp_dir = TempDir::new().unwrap();
-        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
+        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
         let pubkey = Pubkey::new_unique();
 
         fs::write(storage.filename(&pubkey), [1, 2, 3]).unwrap();
@@ -370,7 +422,7 @@ mod test {
     #[test]
     fn test_load_signed_corrupt_vote_history_data_returns_deserialize_error() {
         let tmp_dir = TempDir::new().unwrap();
-        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
+        let storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
         let keypair = Keypair::new();
         let pubkey = keypair.pubkey();
         let data = Vec::new();

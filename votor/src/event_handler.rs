@@ -1266,7 +1266,7 @@ mod tests {
         let alpenglow_slot_clock = SharedAlpenglowSlotClock::default();
 
         let vote_history_storage =
-            Arc::new(FileVoteHistoryStorage::new(test_dir.path().to_path_buf()));
+            Arc::new(FileVoteHistoryStorage::new(test_dir.path().to_path_buf()).unwrap());
         let shared_context = SharedContext {
             cluster_info: cluster_info.clone(),
             alpenglow_slot_clock,
