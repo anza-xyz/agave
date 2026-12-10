@@ -2,7 +2,7 @@ use {
     crate::transaction_meta::TransactionMeta,
     solana_pubkey::Pubkey,
     solana_svm_transaction::{
-        svm_message::{SVMMessage, SVMStaticMessage},
+        svm_message::{AccountAccess, SVMMessage, SVMStaticMessage},
         svm_transaction::{SVMStaticTransaction, SVMTransaction},
     },
     solana_transaction::{sanitized::SanitizedTransaction, versioned::VersionedTransaction},
@@ -14,10 +14,8 @@ impl<T: TransactionMeta + SVMStaticMessage> StaticMessageWithMeta for T {}
 
 pub fn writable_accounts(transaction: &impl SVMMessage) -> impl Iterator<Item = &Pubkey> + Clone {
     transaction
-        .account_keys()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, key)| transaction.is_writable(index).then_some(key))
+        .account_locks()
+        .filter_map(|(key, access)| (access == AccountAccess::Write).then_some(key))
 }
 
 pub trait StaticTransactionWithMeta: TransactionMeta + SVMStaticTransaction {

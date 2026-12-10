@@ -10,6 +10,7 @@ use {
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_svm_transaction::svm_message::AccountAccess,
     std::{
         collections::{BTreeMap, HashMap},
         sync::{
@@ -238,11 +239,9 @@ impl PrioritizationFeeCache {
                 }
 
                 let writable_accounts = sanitized_transaction
-                    .account_keys()
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| sanitized_transaction.is_writable(*index))
-                    .map(|(_, key)| *key)
+                    .account_locks()
+                    .filter(|(_, access)| *access == AccountAccess::Write)
+                    .map(|(key, _)| *key)
                     .collect();
 
                 let (prioritization_fee, calculate_prioritization_fee_us) =
