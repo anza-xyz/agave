@@ -264,30 +264,30 @@ impl Accounts {
     pub fn load_by_program(
         &self,
         ancestors: &Ancestors,
-        bank_id: BankId,
+        _bank_id: BankId,
         program_id: &Pubkey,
     ) -> ScanResult<Vec<KeyedAccountSharedData>> {
         let mut collector = Vec::new();
         self.accounts_db
-            .scan_accounts(ancestors, bank_id, |some_account_tuple| {
+            .scan_accounts(ancestors, |some_account_tuple| {
                 Self::load_while_filtering(&mut collector, some_account_tuple, |account| {
                     account.owner() == program_id
                 })
-            })
-            .map(|_| collector)
+            });
+        Ok(collector)
     }
 
     pub fn scan_all<F>(
         &self,
         ancestors: &Ancestors,
-        bank_id: BankId,
+        _bank_id: BankId,
         scan_func: F,
     ) -> ScanResult<()>
     where
         F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
     {
-        self.accounts_db
-            .scan_accounts(ancestors, bank_id, scan_func)
+        self.accounts_db.scan_accounts(ancestors, scan_func);
+        Ok(())
     }
 
     /// This function will prevent multiple threads from modifying the same account state at the

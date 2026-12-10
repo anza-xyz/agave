@@ -1226,7 +1226,6 @@ mod tests {
         crate::offline::OfflineArgs,
         clap::{Arg, Command},
         solana_keypair::write_keypair_file,
-        solana_remote_wallet::remote_wallet::initialize_wallet_manager,
         solana_system_interface::instruction::transfer,
         tempfile::TempDir,
     };
@@ -1291,14 +1290,7 @@ mod tests {
         let clap_matches = clap_app.get_matches_from(args);
         let keypair_str: String = clap_matches.value_of_t_or_exit("keypair");
 
-        let wallet_manager = initialize_wallet_manager()?;
-
-        let signer = signer_from_path(
-            &clap_matches,
-            &keypair_str,
-            "signer",
-            &mut Some(wallet_manager),
-        )?;
+        let signer = signer_from_path(&clap_matches, &keypair_str, "signer", &mut None)?;
 
         assert_eq!(keypair.pubkey(), signer.pubkey());
 

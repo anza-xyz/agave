@@ -50,7 +50,6 @@ use {
             AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot, ScanFilter, Startup,
             UpsertReclaim, in_mem_accounts_index::StartupStats,
         },
-        accounts_scan::{ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
         active_stats::{ActiveStatItem, ActiveStats},
         ancestors::Ancestors,
@@ -89,6 +88,7 @@ use {
     std::{
         borrow::Cow,
         boxed::Box,
+        cmp,
         collections::{BTreeMap, HashSet, VecDeque},
         io, iter, mem,
         num::Saturating,
@@ -715,8 +715,6 @@ pub struct AccountsDb {
 
     pub(crate) shrink_ancient_stats: ShrinkAncientStats,
 
-    pub scan_tracker: ScanTracker,
-
     /// Set of unique keys per slot which is used
     /// to drive clean_accounts
     /// Populated when flushing the accounts write cache
@@ -859,7 +857,6 @@ impl AccountsDb {
             max_ancient_storages: accounts_db_config
                 .max_ancient_storages
                 .unwrap_or(DEFAULT_MAX_ANCIENT_STORAGES),
-            scan_tracker: ScanTracker::default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
             read_only_accounts_cache: ReadOnlyAccountsCache::new(
@@ -1087,20 +1084,6 @@ impl AccountsDb {
             .purge_exact_us
             .fetch_add(purge_exact_us, Ordering::Relaxed);
         reclaims
-    }
-
-    fn max_clean_root(&self, proposed_clean_root: Option<Slot>) -> Option<Slot> {
-        match (
-            self.scan_tracker.min_ongoing_scan_root(),
-            proposed_clean_root,
-        ) {
-            (None, None) => None,
-            (Some(min_scan_root), None) => Some(min_scan_root),
-            (None, Some(proposed_clean_root)) => Some(proposed_clean_root),
-            (Some(min_scan_root), Some(proposed_clean_root)) => {
-                Some(std::cmp::min(min_scan_root, proposed_clean_root))
-            }
-        }
     }
 
     /// get the oldest slot that is within one epoch of the highest known root.
@@ -1369,9 +1352,6 @@ impl AccountsDb {
         self.report_store_stats();
 
         let mut measure_all = Measure::start("clean_accounts");
-        let max_clean_root_inclusive = self
-            .max_clean_root(Some(max_clean_root_inclusive))
-            .expect("max_clean_root_inclusive must be Some");
 
         let active_guard = self
             .active_stats
@@ -1594,18 +1574,6 @@ impl AccountsDb {
                 "purge_older_root_entries_one_slot_list",
                 self.accounts_index
                     .purge_older_root_entries_one_slot_list
-                    .swap(0, Ordering::Relaxed),
-                i64
-            ),
-            (
-                "active_scans",
-                self.scan_tracker.active_scans.load(Ordering::Relaxed),
-                i64
-            ),
-            (
-                "max_distance_to_min_scan_slot",
-                self.scan_tracker
-                    .max_distance_to_min_scan_slot
                     .swap(0, Ordering::Relaxed),
                 i64
             ),
@@ -2293,45 +2261,25 @@ impl AccountsDb {
         num_selected
     }
 
-    /// Returns ancestors holding only `root`, with the id of the bank that stored it.
-    /// If `root` was already flushed, so were all older roots, and `BankId::FIRST` hides the rest.
-    fn root_as_ancestors(&self, root: Slot) -> Ancestors {
-        let bank_id = self
-            .accounts_cache
-            .unflushed_root_bank_id(root)
-            .unwrap_or(BankId::FIRST);
-        Ancestors::from(vec![(root, bank_id)])
-    }
-
     /// Scans all accounts visible from `ancestors`, invoking `scan_func` for each.
     /// Pre-scans the write cache to capture entries not yet flushed to the accounts index, then
     /// deduplicates against the index scan, calling `scan_func` with the newest version of each
-    /// account
-    pub(crate) fn scan_accounts<F>(
+    /// account.
+    ///
+    /// # Panics
+    ///
+    /// Calling this fn concurrently with ABS (flush/clean/shrink) or
+    /// transaction processing is UNSUPPORTED and may panic!
+    ///
+    /// For tests, this is usually fine, as those things aren't running.
+    /// For ledger-tool, wait for replay and ABS to complete first.
+    pub(crate) fn scan_accounts(
         &self,
         ancestors: &Ancestors,
-        bank_id: BankId,
-        mut scan_func: F,
-    ) -> ScanResult<()>
-    where
-        F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
-    {
-        // Register this scan so that slots needed by the scan are not cleaned out from under us.
-        let mut scan_guard = ScanGuard::try_new(&self.scan_tracker, bank_id, || self.max_root())
-            .ok_or(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            })?;
-
-        // If the scan's ancestors are all rooted, drop them and scan roots only
-        // Scan Guard max root must be used as the scan guard guarantees that
-        // the account state as of max root is persisted in the database
-        let max_root_ancestors = self.root_as_ancestors(scan_guard.max_root());
-        let ancestors = if scan_guard.should_use_ancestors(ancestors) {
-            ancestors
-        } else {
-            &max_root_ancestors
-        };
+        mut scan_func: impl FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
+    ) {
+        let max_root_at_start = self.max_root();
+        let max_flush_root_at_start = self.accounts_cache.fetch_max_flush_root();
 
         // Step 1: Pre-scan the cache index to find the newest visible cached version of each
         // pubkey. Hold the Arc<CachedAccount> to keep the data alive even if the cache flushes
@@ -2339,10 +2287,6 @@ impl AccountsDb {
         let cached_pubkeys = self.accounts_cache.cached_pubkeys();
         let mut cached_versions = ahash::HashMap::with_capacity(cached_pubkeys.len());
         for pubkey in cached_pubkeys {
-            if scan_guard.is_bank_removed() {
-                break;
-            }
-
             if let Some((cached_account, slot)) =
                 self.accounts_cache.load_latest(&pubkey, ancestors)
             {
@@ -2355,13 +2299,15 @@ impl AccountsDb {
         // to avoid a redundant load from storage.
         // Bound max_root by ancestors.min_slot() so that roots from slots
         // beyond the querying bank's ancestor chain are not visible.
-        let mut max_root = scan_guard.max_root();
-        if let Some(min) = ancestors.min_slot() {
-            max_root = max_root.min(min);
-        }
+        let max_root_for_scan = if let Some(min) = ancestors.min_slot() {
+            cmp::min(max_root_at_start, min)
+        } else {
+            max_root_at_start
+        };
+
         self.accounts_index.scan_accounts(
             ancestors,
-            max_root,
+            max_root_for_scan,
             |pubkey, slot_list_item| {
                 let slot = slot_list_item.slot();
                 if let Some((cached_account, cache_slot)) = cached_versions.remove(pubkey)
@@ -2378,26 +2324,25 @@ impl AccountsDb {
                 });
                 scan_func(Some(account_slot))
             },
-            || scan_guard.is_bank_removed(),
+            || false,
         );
 
         // Step 3: Call scan_func on cache-only entries — pubkeys that exist in the cache but not
         // in the accounts index at all.
         for (pubkey, (cached_account, slot)) in cached_versions {
-            if scan_guard.is_bank_removed() {
-                break;
-            }
             scan_func(Some((&pubkey, cached_account.account.clone(), slot)));
         }
 
-        // Check whether the bank was removed while the scan was in progress.
-        if scan_guard.was_scan_corrupted() {
-            return Err(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            });
-        }
-        Ok(())
+        let max_root_at_end = self.max_root();
+        let max_flush_root_at_end = self.accounts_cache.fetch_max_flush_root();
+        assert!(
+            max_root_at_end == max_root_at_start
+                && max_flush_root_at_end == max_flush_root_at_start,
+            "Calling scan_accounts() concurrently with transaction processing or ABS \
+             (flush/clean/shrink) is unsupported! highest rooted slot at start: \
+             {max_root_at_start}, at end: {max_root_at_end}, highest flushed slot at start: \
+             {max_flush_root_at_start:?}, at end: {max_flush_root_at_end:?}",
+        );
     }
 
     /// Scan a specific slot through all the account storage
@@ -2635,8 +2580,7 @@ impl AccountsDb {
             .store(true, Ordering::Release);
     }
 
-    /// This should only be called after the `Bank::drop()` runs in bank.rs, See BANK_DROP_SAFETY
-    /// comment below for more explanation.
+    /// Purges a dropped bank from accounts-db.
     /// * `is_serialized_with_abs` - indicates whether this call runs sequentially
     ///   with all other accounts_db relevant calls, such as shrinking, purging etc.,
     ///   in accounts background service.
@@ -2647,16 +2591,6 @@ impl AccountsDb {
                  ABS like clean_accounts()"
             )
         }
-
-        // BANK_DROP_SAFETY: Because this function only runs once the bank is dropped,
-        // we know that there are no longer any ongoing scans on this bank, because scans require
-        // and hold a reference to the bank at the tip of the fork they're scanning. Hence it's
-        // safe to remove this bank_id from the `removed_bank_ids` list at this point.
-        self.scan_tracker
-            .removed_bank_ids
-            .lock()
-            .unwrap()
-            .remove(&bank_id);
 
         self.purge_slots(std::iter::once(bank_id));
     }
@@ -2840,10 +2774,6 @@ impl AccountsDb {
             // duplicate slots first. Thus we will not be in a case where we
             // root slot `S`, then try to dump some other version of slot `S`, the
             // dumping has to finish first
-            //
-            // Also note roots are never removed via `mark_banks_removed()`, so
-            // it's safe to filter them out here as they won't need deletion from
-            // self.scan_tracker.removed_bank_ids in `purge_slot()`.
             .filter(|bank_id| {
                 self.accounts_cache.contains(*bank_id)
                     && !self.accounts_cache.contains_unflushed_bank(*bank_id)
@@ -2867,15 +2797,6 @@ impl AccountsDb {
                 !self.accounts_cache.contains_unflushed_bank(*bank_id)
             }),
             "Trying to remove accounts for rooted slots {remove_slots:?}"
-        );
-
-        // Mark down these banks are about to be purged so that new attempts to scan these
-        // banks fail, and any ongoing scans over these banks abort promptly, releasing the
-        // bank references their callers hold. Their write cache is purged when they drop.
-        self.scan_tracker.mark_banks_removed(
-            remove_slots
-                .iter()
-                .map(|(_slot, remove_bank_id)| *remove_bank_id),
         );
     }
 
@@ -3067,20 +2988,12 @@ impl AccountsDb {
 
     /// Flush all rooted slots up to `requested_flush_root` with cleaning. Cleaning stores only
     /// the newest version of any given account when flushing multiple rooted slots. This reduces
-    /// storage space and speeds up background account cleaning. If an ongoing scan is occurring,
-    /// cleaning can only be done up to the minimum scan root to avoid cleaning accounts that may
-    /// be needed by the scan.
+    /// storage space and speeds up background account cleaning.
     fn flush_rooted_accounts_cache_with_clean(
         &self,
         requested_flush_root: Option<Slot>,
     ) -> (usize, usize, FlushStats) {
-        // If there is a long running scan going on, this could prevent any cleaning
-        // based on updates from slots > `max_clean_root`.
-        let max_clean_root = self.max_clean_root(requested_flush_root);
-        self.flush_rooted_accounts_cache(
-            requested_flush_root,
-            FlushShouldClean::Yes { max_clean_root },
-        )
+        self.flush_rooted_accounts_cache(requested_flush_root, FlushShouldClean::Yes)
     }
 
     // Flush all rooted slots without cleaning. This is used when rooted accounts must be flushed
@@ -3094,7 +3007,7 @@ impl AccountsDb {
     /// Flush all rooted slots up to `requested_flush_root`.
     ///
     /// When `should_clean` is `Yes`, only the newest version of each account across the
-    /// flushed roots (at or below its `max_clean_root`) is written to storage; older
+    /// flushed roots is written to storage; older
     /// versions are purged from the index instead. When `No`, every account in
     /// every flushed root is written.
     fn flush_rooted_accounts_cache(
@@ -3109,8 +3022,8 @@ impl AccountsDb {
 
         // For each root being flushed, which of its cached accounts to write to storage.
         let (pubkeys_to_store, select_pubkeys_us) = match should_clean {
-            FlushShouldClean::Yes { max_clean_root } => {
-                measure_us!(self.select_pubkeys_to_store(&flushed_roots, max_clean_root))
+            FlushShouldClean::Yes => {
+                measure_us!(self.select_pubkeys_to_store(&flushed_roots))
             }
             // Not cleaning: every root writes all of its accounts.
             FlushShouldClean::No => (
@@ -3139,13 +3052,10 @@ impl AccountsDb {
     }
 
     /// Determines which of each flushed root's accounts to write to storage when cleaning: each
-    /// root keeps `Only` the newest version of each account, deduped newest-first. A root above
-    /// `max_clean_root` instead flushes `All`, since an in-flight scan may still need those
-    /// versions; `None` means there is no bound and every flushed root is cleaned.
+    /// root keeps `Only` the newest version of each account, deduped newest-first.
     fn select_pubkeys_to_store(
         &self,
         flushed_roots: &BTreeMap<Slot, BankId>,
-        max_clean_root: Option<Slot>,
     ) -> IntMap<Slot, PubkeysToStore> {
         let mut pubkeys_to_store = IntMap::with_capacity(flushed_roots.len());
 
@@ -3160,23 +3070,17 @@ impl AccountsDb {
 
         // Iterate from newest root to oldest root being flushed in this batch
         for (&root, &bank_id) in flushed_roots.iter().rev() {
-            let cleaned = max_clean_root.is_none_or(|max_clean_root| root <= max_clean_root);
-            let to_flush = if !cleaned {
-                PubkeysToStore::All
-            } else {
-                let mut flush_keys = ahash::HashSet::default();
-                if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
-                    for entry in slot_cache.iter() {
-                        let pubkey = *entry.key();
-                        // If not seen in a newer root, this is the newest version, so flush it.
-                        if written_accounts.insert(pubkey) {
-                            flush_keys.insert(pubkey);
-                        }
+            let mut flush_keys = ahash::HashSet::default();
+            if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
+                for entry in slot_cache.iter() {
+                    let pubkey = *entry.key();
+                    // If not seen in a newer root, this is the newest version, so flush it.
+                    if written_accounts.insert(pubkey) {
+                        flush_keys.insert(pubkey);
                     }
                 }
-                PubkeysToStore::Only(flush_keys)
-            };
-            pubkeys_to_store.insert(root, to_flush);
+            }
+            pubkeys_to_store.insert(root, PubkeysToStore::Only(flush_keys));
         }
         pubkeys_to_store
     }
@@ -4997,17 +4901,14 @@ enum FlushShouldClean {
     /// Write every account in every flushed root. Older versions must be preserved (e.g. for
     /// snapshotting).
     No,
-    /// Clean roots at or below `max_clean_root`; roots above it still flush all their accounts
-    /// (`None` means clean every flushed root).
-    Yes { max_clean_root: Option<Slot> },
+    /// Keep only the newest version of each account across the flushed roots.
+    Yes,
 }
 
 /// Which of a slot's cached accounts to write to storage when flushing it.
 #[derive(Debug, PartialEq, Eq)]
 enum PubkeysToStore {
-    /// Store every account in the slot, reclaiming nothing. Used for roots above
-    /// `max_clean_root` and when not cleaning, since an in-flight scan may still need
-    /// those versions.
+    /// Store every account in the slot, reclaiming nothing. Used when not cleaning.
     All,
     /// Store only these pubkeys (the newest version of each, per `select_pubkeys_to_store`),
     /// purging the rest from the index and reclaiming older versions.
