@@ -1,5 +1,6 @@
 use {
     super::Bank,
+    bitvec::vec::BitVec,
     crossbeam_queue::SegQueue,
     crossbeam_utils::{
         CachePadded,
@@ -48,14 +49,18 @@ const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 const OFF_CHAIN_CHUNK_LEN: usize = 8;
 
 impl Bank {
-    /// Enqueues the accounts lt hash updates for `accounts` to the accounts hasher threads.
+    /// Enqueues the accounts lt hash updates for `accounts`, which on-chain
+    /// events, ie. transaction processing, are about to store.
     ///
-    /// This fn is meant to be called by on-chain events, e.g. transaction processing.
-    /// This fn deduplicates from `accounts`, keeping only the latest version of each account.
-    /// It also loads the previous version of each account inline, because we assume the previous
-    /// version of each account is still in the accounts write cache, and thus fast to load.
+    /// The bank defers each account's current version to freeze time, where it
+    /// hashes the version the write cache holds. On an account's first write,
+    /// this function enqueues its _previous_ version to be mixed out.
     ///
-    /// For non-transaction processing callers, consider `enqueue_off_chain_accounts_lt_hash_updates()`.
+    /// It loads previous versions inline, assuming they're still in the write
+    /// cache, and thus fast to load.
+    ///
+    /// For non-transaction processing callers, consider
+    /// `enqueue_off_chain_accounts_lt_hash_updates()`.
     pub fn enqueue_on_chain_accounts_lt_hash_updates<'a>(
         &self,
         accounts: &impl StorableAccounts<'a>,
@@ -64,33 +69,47 @@ impl Bank {
             return;
         }
 
-        let seen_accounts_freelist = seen_accounts_freelist();
-        let mut seen_accounts = seen_accounts_freelist.try_pop().unwrap_or_default();
-
-        // process accounts in reverse because we must only count the latest version of each account
-        let updates = (0..accounts.len()).rev().filter_map(|index| {
-            let address = accounts.pubkey(index);
-            if !seen_accounts.insert(*address) {
-                // we've already enqueued a newer update for the same account; skip this one
-                return None;
+        // Record the batch's written accounts in the tracker, collecting those
+        // the bank hasn't written before.
+        let mut writes: BitVec = BitVec::repeat(false, accounts.len());
+        {
+            // Holding this lock lets us track all the keys without other writes
+            // happening under us.
+            let mut written_accounts = self
+                .accounts_lt_hash_async_progress
+                .written_accounts
+                .lock()
+                .unwrap();
+            if written_accounts.capacity() == 0
+                && let Some(container) = seen_accounts_freelist().try_pop()
+            {
+                *written_accounts = container;
             }
-            let prev_account = self
-                .rc
+            for index in 0..accounts.len() {
+                if written_accounts.insert(*accounts.pubkey(index)) {
+                    writes.set(index, true);
+                }
+            }
+        }
+
+        // Their previous versions, to mix out. An account the bank creates has
+        // none.
+        let updates = writes.iter_ones().filter_map(|index| {
+            let address = accounts.pubkey(index);
+            self.rc
                 .accounts
                 .load_do_not_populate_read_cache(&self.ancestors, address)
-                .map(|(account, _slot)| account);
-            let curr_account = accounts.account(index, |account| {
-                (account.lamports() != 0).then(|| account.take_account())
-            });
-            // include only non-ephemeral accounts
-            (prev_account.is_some() || curr_account.is_some())
-                .then(|| AccountsLtHashUpdate::new(*address, prev_account, curr_account))
+                .map(|(prev_account, _slot)| {
+                    AccountsLtHashUpdate::new(
+                        *address,
+                        Some(prev_account),
+                        None, // current is deferred to freeze time
+                    )
+                })
         });
-        self.accounts_lt_hash_async_progress
-            .enqueue_for_dedup(accounts.len(), updates);
 
-        // reclaim the seen accounts hashset
-        seen_accounts_freelist.try_push(seen_accounts);
+        self.accounts_lt_hash_async_progress
+            .enqueue_for_dedup(writes.count_ones(), updates);
     }
 
     /// Enqueues the accounts lt hash updates for `accounts` to the accounts hasher threads.
@@ -100,6 +119,8 @@ impl Bank {
     /// - Does not deduplicate accounts, requiring the caller to ensure there are no duplicates.
     /// - Does not assume loading the previous version of accounts is fast,
     ///   e.g. when storing stake accounts as part of partitioned epoch rewards.
+    /// - Hashes both versions now, rather than deferring the current version to
+    ///   freeze, except for accounts the bank already wrote on-chain (above).
     ///
     /// If Some, `thread_pool_for_loading_accounts` will be used
     /// to load the previous version of accounts in parallel.
@@ -141,6 +162,20 @@ impl Bank {
         self.accounts_lt_hash_async_progress
             .add_deduped_count(accounts.len());
 
+        let mut is_tracked_write: BitVec = BitVec::repeat(false, accounts.len());
+        {
+            let written_accounts = self
+                .accounts_lt_hash_async_progress
+                .written_accounts
+                .lock()
+                .unwrap();
+            for index in 0..accounts.len() {
+                if written_accounts.contains(accounts.pubkey(index)) {
+                    is_tracked_write.set(index, true);
+                }
+            }
+        }
+
         // A closure that does the loading and spawning for one chunk, so code is
         // shared whether using the thread_pool_for_loading_accounts or not.
         let bank_accounts = &self.rc.accounts;
@@ -148,6 +183,11 @@ impl Bank {
             let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
             let updates = (start..end).map(|index| {
                 let address = accounts.pubkey(index);
+                if is_tracked_write[index] {
+                    // We're tracking this write already. We've already enqueued
+                    // its previous and deferred its current to freeze time.
+                    return AccountsLtHashUpdate::new(*address, None, None);
+                }
                 let prev_account = bank_accounts
                     .load_do_not_populate_read_cache(&self.ancestors, address)
                     .map(|(account, _slot)| account);
@@ -188,8 +228,12 @@ impl Bank {
     ///
     /// This function waits for any queued or in-flight jobs on the accounts hasher threads,
     /// computes their combined delta lt hash, then mixes it into the bank.
+    ///
+    /// For each account the bank wrote on-chain, we first send out its final
+    /// "current version" update, deferred until now, before calling `finish()`.
     pub fn finish_accounts_lt_hash_updates(&self) {
         let timer = Instant::now();
+        let num_written_accounts = self.send_written_accounts_current_versions();
         let num_updates = {
             let mut accounts_lt_hash = self.accounts_lt_hash.lock().unwrap();
             self.accounts_lt_hash_async_progress
@@ -203,6 +247,7 @@ impl Bank {
             ("slot", self.slot(), i64),
             ("num_updates", num_updates, i64),
             ("finish_us", finish_time.as_micros(), i64),
+            ("num_written_accounts", num_written_accounts, i64),
             (
                 "seen_accounts_freelist_num_containers",
                 seen_accounts_freelist_stats.num_containers,
@@ -226,6 +271,36 @@ impl Bank {
                 i64
             ),
         );
+    }
+
+    /// Sends the current version of each account the bank wrote on-chain, as
+    /// the write cache holds it, to be mixed into the bank's lt hash.
+    ///
+    /// Returns the number of written accounts.
+    fn send_written_accounts_current_versions(&self) -> usize {
+        let async_progress = &self.accounts_lt_hash_async_progress;
+        let written_accounts = mem::take(&mut *async_progress.written_accounts.lock().unwrap());
+        let num_written_accounts = written_accounts.len();
+        if num_written_accounts > 0 {
+            let accounts_cache = &self.rc.accounts.accounts_db.accounts_cache;
+            let updates = written_accounts.iter().map(|address| {
+                // An account the bank closed has no version to mix in.
+                let curr_account = accounts_cache
+                    .load(self.bank_id(), address)
+                    .filter(|(cached_account, _slot)| cached_account.account.lamports() != 0)
+                    .map(|(cached_account, _slot)| cached_account.account.clone());
+                // The previous version was enqueued on the first write.
+                AccountsLtHashUpdate::new(*address, None, curr_account)
+            });
+            async_progress.add_deduped_count(num_written_accounts);
+            async_progress.spawn_chunked(
+                accounts_hasher_thread_pool(),
+                updates,
+                chunk_len(num_written_accounts),
+            );
+        }
+        seen_accounts_freelist().try_push(written_accounts);
+        num_written_accounts
     }
 }
 
@@ -260,6 +335,9 @@ pub struct AccountsLtHashAsyncProgress {
     accumulators: [Mutex<CachePadded<LtHash>>; MAX_ACCOUNTS_HASHER_THREADS],
     num_updates_pending: AtomicUsize,
     num_updates_total: AtomicU64,
+    // The accounts the bank wrote on-chain, whose previous versions we've
+    // enqueued and whose current versions we'll hash at freeze time.
+    written_accounts: Mutex<ahash::HashSet<Pubkey>>,
     /// Flag to indicate if the bank has reached the end of the slot.
     /// When true, this causes the manager to send account updates to
     /// the thread pool for processing as quickly as possible.
@@ -274,6 +352,7 @@ impl AccountsLtHashAsyncProgress {
             accumulators: array::from_fn(|_| Mutex::new(CachePadded::new(LtHash::identity()))),
             num_updates_pending: AtomicUsize::new(0),
             num_updates_total: AtomicU64::new(0),
+            written_accounts: Mutex::new(ahash::HashSet::default()),
             is_at_end_of_slot: AtomicBool::new(false),
         }
     }
