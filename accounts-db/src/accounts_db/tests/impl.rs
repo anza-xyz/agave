@@ -3224,7 +3224,6 @@ fn test_flush_accounts_cache_if_needed() {
 
 fn run_test_flush_accounts_cache_if_needed(num_roots: usize, num_unrooted: usize) {
     let mut db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
-    db.write_cache_limit_bytes = Some(max_cache_slots() as u64);
     let space = 1; // # data bytes per account. write cache counts data len
     let account0 = AccountSharedData::new_with_data(1, vec![0; space], &Pubkey::default());
     let mut keys = vec![];
@@ -3232,6 +3231,10 @@ fn run_test_flush_accounts_cache_if_needed(num_roots: usize, num_unrooted: usize
     for i in 0..num_roots + num_unrooted {
         let key = Pubkey::new_unique();
         db.store_for_tests((i as Slot, &[(&key, &account0)][..]));
+        if i == 0 {
+            // Each slot stores one account of the same size.
+            db.write_cache_limit_bytes = Some(db.accounts_cache.size() * max_cache_slots() as u64);
+        }
         keys.push(key);
         db.mark_bank_frozen(BankId::new(i as Slot));
         if i < num_roots {
@@ -4160,9 +4163,9 @@ fn test_accounts_db_cache_clean() {
 
 fn run_test_accounts_db_cache_clean_max_root(num_slots: usize, requested_flush_root: Slot) {
     assert!(requested_flush_root < (num_slots as Slot));
-    let (accounts_db, keys, slots) =
-        setup_accounts_db_cache_clean(num_slots, Some(max_cache_slots() as u64));
     let is_cache_at_limit = num_slots - requested_flush_root as usize - 1 > max_cache_slots();
+    let (accounts_db, keys, slots) =
+        setup_accounts_db_cache_clean(num_slots, is_cache_at_limit.then_some(0));
 
     // If:
     // 1) `requested_flush_root` is specified,
