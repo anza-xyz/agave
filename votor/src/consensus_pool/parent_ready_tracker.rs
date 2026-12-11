@@ -276,7 +276,7 @@ impl ParentReadyTracker {
 
     /// Returns whether the block is notarized or notarized-fallback
     ///
-    /// This includes any special cases like: snapshot root
+    /// This includes special cases such as the snapshot root.
     pub(super) fn has_notar_fallback_or_stronger(&self, block: Block) -> bool {
         self.slot_statuses
             .get(&block.slot)

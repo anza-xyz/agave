@@ -245,18 +245,16 @@ impl StandardBroadcastRun {
             *next_index = (*next_index).max(shred.index() + 1);
         });
 
-        {
-            let fec_set_roots = shreds
-                .iter()
-                .unique_by(|shred| shred.fec_set_index())
-                .sorted_unstable_by_key(|shred| shred.fec_set_index())
-                .map(|shred| shred.merkle_root().expect("no more legacy shreds"));
-            // If necessary for perf, these leaves could start being joined in the background
-            self.double_merkle_leaves.extend(fec_set_roots);
+        let fec_set_roots = shreds
+            .iter()
+            .unique_by(|shred| shred.fec_set_index())
+            .sorted_unstable_by_key(|shred| shred.fec_set_index())
+            .map(|shred| shred.merkle_root().expect("no more legacy shreds"));
+        // If necessary for perf, these leaves could start being joined in the background
+        self.double_merkle_leaves.extend(fec_set_roots);
 
-            if let Some(fec_set_root) = self.double_merkle_leaves.last() {
-                self.chained_merkle_root = *fec_set_root;
-            }
+        if let Some(fec_set_root) = self.double_merkle_leaves.last() {
+            self.chained_merkle_root = *fec_set_root;
         }
         if self.next_shred_index > self.max_data_shreds_per_slot {
             return Err(BroadcastError::TooManyShreds);
@@ -485,22 +483,20 @@ impl StandardBroadcastRun {
             self.completed = true;
 
             // Populate the block id and send for voting
-            let block_id = {
-                // Block id is the double merkle root
-                let fec_set_count = u32::try_from(self.double_merkle_leaves.len()).unwrap();
-                // Add the final leaf (parent info)
-                self.double_merkle_leaves
-                    .push(self.parent_info_leaf(fec_set_count));
+            // The block id is the double merkle root.
+            let fec_set_count = u32::try_from(self.double_merkle_leaves.len()).unwrap();
+            // Add the final leaf (parent info).
+            self.double_merkle_leaves
+                .push(self.parent_info_leaf(fec_set_count));
 
-                // Compute the double merkle root
-                // Blockstore population of the DoubleMerkleMeta happens asynchronously when shreds are inserted
-                let merkle_tree = MerkleTree::try_new_with_len(
-                    self.double_merkle_leaves.drain(..).map(Ok),
-                    fec_set_count as usize + 1,
-                )
-                .expect("Double merkle tree construction cannot fail");
-                *merkle_tree.root()
-            };
+            // Blockstore population of the DoubleMerkleMeta happens asynchronously when shreds
+            // are inserted.
+            let merkle_tree = MerkleTree::try_new_with_len(
+                self.double_merkle_leaves.drain(..).map(Ok),
+                fec_set_count as usize + 1,
+            )
+            .expect("Double merkle tree construction cannot fail");
+            let block_id = *merkle_tree.root();
 
             broadcast_utils::set_block_id_and_send(&self.votor_event_sender, bank, block_id)?;
         }
@@ -978,9 +974,9 @@ mod test {
 
     #[test]
     fn test_slot_interrupt() {
-        let shred_multiplier = 2;
         // Setup
         let num_shreds_per_slot = DATA_SHREDS_PER_FEC_BLOCK as u64;
+        let shred_multiplier = 2;
         let (blockstore, genesis_config, cluster_info, bank0, leader_keypair, socket, bank_forks) =
             setup(num_shreds_per_slot);
 
@@ -1011,7 +1007,7 @@ mod test {
         // When alpenglow is enabled, new slots include both header and component shreds
         assert_eq!(
             standard_broadcast_run.next_shred_index as u64,
-            shred_multiplier * num_shreds_per_slot
+            2 * num_shreds_per_slot
         );
         assert_eq!(standard_broadcast_run.slot, 1);
         assert_eq!(standard_broadcast_run.parent, 0);
