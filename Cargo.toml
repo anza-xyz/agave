@@ -534,7 +534,7 @@ solana-zk-elgamal-proof-program = { path = "programs/zk-elgamal-proof", version 
 solana-zk-sdk = "8.1.0"
 solana-zk-sdk-pod = "0.1.2"
 solana-zk-token-proof-program = { path = "programs/zk-token-proof", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-spl-associated-token-account-interface = "2.0.0"
+spl-associated-token-account-interface = "3.0.0"
 spl-generic-token = "2.0.0"
 spl-memo-interface = "2.1.0"
 spl-token-2022-interface = "4.0.0"
