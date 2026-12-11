@@ -680,11 +680,22 @@ mod tests {
             Err(RecordSenderError::FecLimitReached)
         ));
         let next = BankId::new(3);
-        receiver.restart_for_slot(11, next, 5);
-        send(next, set_bytes - 8).unwrap();
+        receiver.restart_for_slot(11, next, 6);
+        send(next, 1).unwrap();
+        // UpdateParent seals this partial set. Only one fresh set remains after handover.
+        receiver.shutdown();
+        assert!(
+            receiver
+                .drain_after_shutdown()
+                .map(|r| r.ends_batch)
+                .eq([false])
+        );
+        let replacement = BankId::new(4);
+        receiver.restart_for_slot(11, replacement, 6);
+        send(replacement, set_bytes - 8).unwrap();
         assert!(receiver.try_recv().unwrap().ends_batch);
         assert!(matches!(
-            send(next, 1),
+            send(replacement, 1),
             Err(RecordSenderError::FecLimitReached)
         ));
     }
