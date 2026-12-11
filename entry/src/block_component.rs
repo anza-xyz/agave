@@ -263,6 +263,15 @@ pub struct UpdateParentV1 {
     pub new_parent_block_id: BlockId,
 }
 
+impl From<&UpdateParentV1> for BlockHeaderV1 {
+    fn from(update_parent: &UpdateParentV1) -> Self {
+        Self {
+            parent_slot: update_parent.new_parent_slot,
+            parent_block_id: update_parent.new_parent_block_id,
+        }
+    }
+}
+
 /// Attests to genesis block finalization with a BLS aggregate signature.
 #[derive(Clone, PartialEq, Eq, Debug, SchemaWrite, SchemaRead)]
 pub struct GenesisCertBlockMarker {

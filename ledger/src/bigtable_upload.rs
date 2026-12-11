@@ -57,10 +57,7 @@ fn maybe_convert_update_parent_to_block_header(
 
     // Blockstore omits everything before UpdateParent from the uploaded block,
     // so UpdateParent becomes the effective header in Bigtable.
-    VersionedBlockMarker::from_block_header(BlockHeaderV1 {
-        parent_slot: update_parent.new_parent_slot,
-        parent_block_id: update_parent.new_parent_block_id,
-    })
+    VersionedBlockMarker::from_block_header(BlockHeaderV1::from(update_parent))
 }
 
 fn split_components_for_upload(
@@ -350,7 +347,7 @@ mod tests {
     use {
         super::*,
         agave_votor_messages::consensus_message::BlockId,
-        solana_entry::block_component::{BlockFooterV1, UpdateParentV1},
+        solana_entry::block_component::{BlockFooterV1, BlockHeaderV1, UpdateParentV1},
         solana_hash::Hash,
     };
 
