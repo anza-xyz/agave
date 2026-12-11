@@ -166,6 +166,11 @@ pub struct ComputeBudget {
     pub secp256r1_validate_cost: u64,
     /// Number of compute units to perform a secp256r1 point decompression.
     pub secp256r1_decompress_cost: u64,
+    /// Base number of compute units consumed to apply Keccak-p[1600, rounds].
+    /// The total cost is calculated as `keccak_p1600_base_cost + rounds * keccak_p1600_round_cost`.
+    pub keccak_p1600_base_cost: u64,
+    /// Number of compute units consumed per round of Keccak-p[1600, rounds].
+    pub keccak_p1600_round_cost: u64,
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -257,6 +262,8 @@ impl ComputeBudget {
             secp256r1_msm_incremental_cost: cost.secp256r1_msm_incremental_cost,
             secp256r1_validate_cost: cost.secp256r1_validate_cost,
             secp256r1_decompress_cost: cost.secp256r1_decompress_cost,
+            keccak_p1600_base_cost: cost.keccak_p1600_base_cost,
+            keccak_p1600_round_cost: cost.keccak_p1600_round_cost,
         }
     }
 
@@ -333,6 +340,8 @@ impl ComputeBudget {
             secp256r1_msm_incremental_cost: self.secp256r1_msm_incremental_cost,
             secp256r1_validate_cost: self.secp256r1_validate_cost,
             secp256r1_decompress_cost: self.secp256r1_decompress_cost,
+            keccak_p1600_base_cost: self.keccak_p1600_base_cost,
+            keccak_p1600_round_cost: self.keccak_p1600_round_cost,
         }
     }
 

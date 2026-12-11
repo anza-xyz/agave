@@ -9284,6 +9284,7 @@ name = "solana-syscalls"
 version = "5.0.0-alpha.2"
 dependencies = [
  "k256",
+ "keccak 0.1.6",
  "num-traits",
  "solana-account",
  "solana-account-info",

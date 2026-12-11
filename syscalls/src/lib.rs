@@ -321,6 +321,7 @@ pub fn create_program_runtime_environment(
     let enable_big_mod_exp_syscall = feature_set.enable_big_mod_exp_syscall;
     let blake3_syscall_enabled = feature_set.blake3_syscall_enabled;
     let enable_sha512_syscall = feature_set.enable_sha512_syscall;
+    let enable_keccak_p1600_syscall = feature_set.enable_keccak_p1600_syscall;
     let disable_fees_sysvar = feature_set.disable_fees_sysvar;
     let last_restart_slot_syscall_enabled = feature_set.last_restart_slot_sysvar;
     let enable_poseidon_syscall = feature_set.enable_poseidon_syscall;
@@ -397,6 +398,14 @@ pub fn create_program_runtime_environment(
         enable_sha512_syscall,
         "sol_sha512",
         SyscallHash::<Sha512Hasher>
+    )?;
+
+    // Keccak-p[1600]
+    register_feature_gated_function!(
+        result,
+        enable_keccak_p1600_syscall,
+        "sol_keccak_p1600",
+        SyscallKeccakP1600
     )?;
 
     // Elliptic Curve Operations
@@ -2769,6 +2778,73 @@ impl<H: HasherImpl> BuiltinFunctionDefinition<InvokeContext<'_, '_>> for Syscall
         );
         result.write_copy_of_slice(hasher.result().as_ref());
         Ok(0)
+    }
+}
+
+/// Keccak-p[1600, rounds] permutation syscall (SIMD-0579)
+///
+/// Applies Keccak-p[1600, rounds] in place to a 200 byte state of 25
+/// little-endian `u64` lanes, where `state[x + 5 * y]` is lane `A[x, y]`.
+pub struct SyscallKeccakP1600 {}
+impl SyscallKeccakP1600 {
+    const STATE_ALIGN: u64 = 8;
+}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallKeccakP1600 {
+    type Error = Error;
+    fn rust(
+        invoke_context: &mut InvokeContext<'_, '_>,
+        state_addr: u64,
+        rounds: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Error> {
+        // The order of the checks below is consensus critical (SIMD-0579).
+        // `rounds` is compared as a full `u64`, so values with any upper bits
+        // set are rejected.
+        let round_count: usize = match rounds {
+            12 => 12,
+            24 => 24,
+            _ => return Err(SyscallError::InvalidAttribute.into()),
+        };
+
+        let execution_cost = invoke_context.get_execution_cost();
+        let cost = execution_cost.keccak_p1600_base_cost.saturating_add(
+            execution_cost
+                .keccak_p1600_round_cost
+                .saturating_mul(rounds),
+        );
+        invoke_context.consume_checked(cost)?;
+
+        // SIMD-0579 requires the VM address to be aligned for every ABI, which
+        // is why this is checked here rather than left to `translate_mut!`
+        // (that only checks the host address, and only for ABI v1).
+        if !state_addr.is_multiple_of(Self::STATE_ALIGN) {
+            return Err(SyscallError::UnalignedPointer.into());
+        }
+
+        // Translated as bytes: under ABI v0 the host address of an aligned VM
+        // address is not guaranteed to be aligned for `u64`.
+        let abi = invoke_context.abi();
+        translate_mut!(
+            invoke_context,
+            abi,
+            let state: (&mut [[u8; 8]; 25]) = map(state_addr)?;
+        );
+
+        let mut lanes = [0u64; 25];
+        for (lane, bytes) in lanes.iter_mut().zip(state.iter()) {
+            *lane = u64::from_le_bytes(*bytes);
+        }
+        // Applies the last `round_count` round constants of FIPS 202, i.e.
+        // Keccak-p[1600, round_count]. `::keccak` is the `keccak` crate, as
+        // `keccak` alone refers to `solana_keccak_hasher` in this module.
+        ::keccak::p1600(&mut lanes, round_count);
+        for (lane, bytes) in lanes.iter().zip(state.iter_mut()) {
+            *bytes = lane.to_le_bytes();
+        }
+
+        Ok(SUCCESS)
     }
 }
 
@@ -9383,6 +9459,338 @@ mod tests {
                 Some(SyscallError::UnalignedPointer)
             ),
             is_rejected,
+        );
+    }
+
+    // Known-answer values for Keccak-f[1600] applied to the all-zero state,
+    // from the XKCP test vectors (tests/TestVectors/KeccakF-1600-IntermediateValues.txt),
+    // laid out as in the source: row `y` holds lanes `A[0..5, y]`.
+    //
+    // State after rounds 0..=11 of Keccak-f[1600] on the all-zero state.
+    #[rustfmt::skip]
+    const KECCAK_P1600_ZERO_STATE_AFTER_ROUND_11: [u64; 25] = [
+        0x4089b1d2ef5d3a26, 0x8409f6c9be239ecb, 0x12657d5a4568ead5, 0x4d9f3e32387e66d3, 0x3be7f6680bb1c847,
+        0x61ed7fb0ce6ca6af, 0x3671348a3fbd6487, 0x81e9f633f01dcf03, 0xab5eefa38e5546d9, 0x8298d4e430062494,
+        0x3229e84a8e1704c2, 0x56f221867a1b3140, 0xdb7043cf08757bb2, 0x52de6de69935b888, 0x98a1c2d38194eda1,
+        0x9af85d4549fb53c7, 0x667e09de6b59e740, 0xc08877b3d1a7a9f3, 0x5da108d19209739f, 0xe0e096ffe4ff71ea,
+        0x77badafbfd43d602, 0x50a13329b93c785f, 0xf8ae145adffbe076, 0x366d5164bb8f0bb5, 0x438298aa08f16a54,
+    ];
+    // Keccak-f[1600] (24 rounds) of the all-zero state.
+    #[rustfmt::skip]
+    const KECCAK_F1600_ZERO_STATE: [u64; 25] = [
+        0xf1258f7940e1dde7, 0x84d5ccf933c0478a, 0xd598261ea65aa9ee, 0xbd1547306f80494d, 0x8b284e056253d057,
+        0xff97a42d7f8e6fd4, 0x90fee5a0a44647c4, 0x8c5bda0cd6192e76, 0xad30a6f71b19059c, 0x30935ab7d08ffc64,
+        0xeb5aa93f2317d635, 0xa9a6e6260d712103, 0x81a57c16dbcf555f, 0x43b831cd0347c826, 0x01f22f1a11a5569f,
+        0x05e5635a21d9ae61, 0x64befef28cc970f2, 0x613670957bc46611, 0xb87c5a554fd00ecb, 0x8c3ee88a1ccf32c8,
+        0x940c7922ae3a2614, 0x1841f924a2c509e4, 0x16f53526e70465c2, 0x75f644e97f30a13b, 0xeaf1ff7b5ceca249,
+    ];
+    // Keccak-f[1600] (24 rounds) applied twice to the all-zero state.
+    #[rustfmt::skip]
+    const KECCAK_F1600_ZERO_STATE_TWICE: [u64; 25] = [
+        0x2d5c954df96ecb3c, 0x6a332cd07057b56d, 0x093d8d1270d76b6c, 0x8a20d9b25569d094, 0x4f9c4f99e5e7f156,
+        0xf957b9a2da65fb38, 0x85773dae1275af0d, 0xfaf4f247c3d810f7, 0x1f1b9ee6f79a8759, 0xe4fecc0fee98b425,
+        0x68ce61b6b9ce68a1, 0xdeea66c4ba8f974f, 0x33c43d836eafb1f5, 0xe00654042719dbd9, 0x7cf8a9f009831265,
+        0xfd5449a6bf174743, 0x97ddad33d8994b40, 0x48ead5fc5d0be774, 0xe3b8c8ee55b7b03c, 0x91a0226e649e42e9,
+        0x900e3129e7badd7b, 0x202a9ec5faa3cce8, 0x5b3402464e1c3db6, 0x609f4e62a44c1059, 0x20d06cd26a8fbf5c,
+    ];
+
+    const KECCAK_P1600_STATE_VA: u64 = 0x100000000;
+
+    fn keccak_p1600_lanes_to_bytes(lanes: &[u64; 25]) -> [u8; 200] {
+        let mut bytes = [0u8; 200];
+        for (lane, chunk) in lanes.iter().zip(bytes.as_chunks_mut::<8>().0) {
+            *chunk = lane.to_le_bytes();
+        }
+        bytes
+    }
+
+    fn keccak_p1600_cost(invoke_context: &InvokeContext, rounds: u64) -> u64 {
+        let execution_cost = invoke_context.get_execution_cost();
+        execution_cost.keccak_p1600_base_cost + execution_cost.keccak_p1600_round_cost * rounds
+    }
+
+    fn keccak_p1600_mock_mapping(invoke_context: &mut InvokeContext, region: MemoryRegion) {
+        let memory_mapping =
+            unsafe { MemoryMapping::new(vec![region], &Config::default(), SBPFVersion::V3) }
+                .unwrap();
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+    }
+
+    #[test]
+    fn test_syscall_keccak_p1600_cost() {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        // SIMD-0579: cost(rounds) = 10 + 5 * rounds
+        assert_eq!(keccak_p1600_cost(&invoke_context, 12), 70);
+        assert_eq!(keccak_p1600_cost(&invoke_context, 24), 130);
+    }
+
+    #[test_case([0; 25], 24, KECCAK_F1600_ZERO_STATE; "24 rounds zero state")]
+    #[test_case(KECCAK_F1600_ZERO_STATE, 24, KECCAK_F1600_ZERO_STATE_TWICE; "24 rounds chained")]
+    #[test_case(KECCAK_P1600_ZERO_STATE_AFTER_ROUND_11, 12, KECCAK_F1600_ZERO_STATE; "12 rounds")]
+    fn test_syscall_keccak_p1600(input: [u64; 25], rounds: u64, expected: [u64; 25]) {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut state = keccak_p1600_lanes_to_bytes(&input);
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+        );
+        let cost = keccak_p1600_cost(&invoke_context, rounds);
+        invoke_context.mock_set_remaining(cost);
+
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, rounds, 0, 0, 0);
+        assert_eq!(result.unwrap(), SUCCESS);
+        assert_eq!(state, keccak_p1600_lanes_to_bytes(&expected));
+        assert_eq!(invoke_context.get_remaining(), 0);
+    }
+
+    // SHAKE128 (FIPS 202) and TurboSHAKE128 (RFC 9861) of the empty message
+    // differ only in the number of rounds: both use rate 168 and the domain
+    // separation byte 0x1F, so a single permutation produces the output.
+    #[test_case(24, [
+            0x7f, 0x9c, 0x2b, 0xa4, 0xe8, 0x8f, 0x82, 0x7d,
+            0x61, 0x60, 0x45, 0x50, 0x76, 0x05, 0x85, 0x3e,
+            0xd7, 0x3b, 0x80, 0x93, 0xf6, 0xef, 0xbc, 0x88,
+            0xeb, 0x1a, 0x6e, 0xac, 0xfa, 0x66, 0xef, 0x26,
+        ]; "SHAKE128")]
+    #[test_case(12, [
+            0x1e, 0x41, 0x5f, 0x1c, 0x59, 0x83, 0xaf, 0xf2,
+            0x16, 0x92, 0x17, 0x27, 0x7d, 0x17, 0xbb, 0x53,
+            0x8c, 0xd9, 0x45, 0xa3, 0x97, 0xdd, 0xec, 0x54,
+            0x1f, 0x1c, 0xe4, 0x1a, 0xf2, 0xc1, 0xb7, 0x4c,
+        ]; "TurboSHAKE128")]
+    fn test_syscall_keccak_p1600_sponge(rounds: u64, expected: [u8; 32]) {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut state = [0u8; 200];
+        state[0] ^= 0x1f;
+        state[167] ^= 0x80;
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+        );
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, rounds));
+
+        SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, rounds, 0, 0, 0)
+            .unwrap();
+        assert_eq!(state[..32], expected);
+    }
+
+    // Only the VM address has to be aligned: under ABI v0 an aligned VM
+    // address can map to an unaligned host address, and the syscall must not
+    // depend on host alignment under ABI v1 either. The ABI follows the loader
+    // key passed to `prepare_mockup!`; `mock_set_mapping_abi_v1` only names the
+    // memory context type.
+    #[test_case(bpf_loader_deprecated::id(); "abi_v0")]
+    #[test_case(bpf_loader::id(); "abi_v1")]
+    fn test_syscall_keccak_p1600_unaligned_host_buffer(loader_key: Pubkey) {
+        prepare_mockup!(invoke_context, program_id, loader_key);
+        let mut buffer = AlignedMemory::<{ HOST_ALIGN }>::zero_filled(201);
+        let state = &mut buffer.as_slice_mut()[1..];
+        assert!(!state.as_ptr().cast::<u64>().is_aligned());
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut *state, KECCAK_P1600_STATE_VA),
+        );
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+
+        SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, 24, 0, 0, 0).unwrap();
+        assert_eq!(
+            *state,
+            keccak_p1600_lanes_to_bytes(&KECCAK_F1600_ZERO_STATE)
+        );
+    }
+
+    #[test_case(0)]
+    #[test_case(1)]
+    #[test_case(11)]
+    #[test_case(13)]
+    #[test_case(23)]
+    #[test_case(25)]
+    #[test_case(u64::MAX)]
+    #[test_case((1 << 32) | 12; "low 32 bits are 12")]
+    #[test_case((1 << 32) | 24; "low 32 bits are 24")]
+    #[test_case((24 << 8) | 12; "low 8 bits are 12")]
+    #[test_case((1 << 63) | 24; "high bit and 24")]
+    fn test_syscall_keccak_p1600_invalid_rounds(rounds: u64) {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut state = [0u8; 200];
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+        );
+        invoke_context.mock_set_remaining(1_000);
+
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, rounds, 0, 0, 0);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::InvalidAttribute
+        );
+        // Rejected before metering.
+        assert_eq!(invoke_context.get_remaining(), 1_000);
+        assert_eq!(state, [0u8; 200]);
+    }
+
+    #[test_case(12)]
+    #[test_case(24)]
+    fn test_syscall_keccak_p1600_insufficient_compute_units(rounds: u64) {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut state = [0u8; 200];
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+        );
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, rounds) - 1);
+
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, rounds, 0, 0, 0);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+        assert_eq!(invoke_context.get_remaining(), 0);
+        assert_eq!(state, [0u8; 200]);
+    }
+
+    #[test_case(bpf_loader::id(), 1; "abi_v1 offset 1")]
+    #[test_case(bpf_loader::id(), 4; "abi_v1 offset 4")]
+    #[test_case(bpf_loader::id(), 7; "abi_v1 offset 7")]
+    #[test_case(bpf_loader_deprecated::id(), 1; "abi_v0 offset 1")]
+    #[test_case(bpf_loader_deprecated::id(), 4; "abi_v0 offset 4")]
+    #[test_case(bpf_loader_deprecated::id(), 7; "abi_v0 offset 7")]
+    fn test_syscall_keccak_p1600_unaligned(loader_key: Pubkey, offset: u64) {
+        prepare_mockup!(invoke_context, program_id, loader_key);
+        let mut state = [0u8; 208];
+        keccak_p1600_mock_mapping(
+            &mut invoke_context,
+            MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+        );
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+
+        let result = SyscallKeccakP1600::rust(
+            &mut invoke_context,
+            KECCAK_P1600_STATE_VA + offset,
+            24,
+            0,
+            0,
+            0,
+        );
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::UnalignedPointer
+        );
+        // Rejected after metering.
+        assert_eq!(invoke_context.get_remaining(), 0);
+        assert_eq!(state, [0u8; 208]);
+    }
+
+    #[test]
+    fn test_syscall_keccak_p1600_access_violation() {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut state = [0u8; 200];
+        let readonly_state = [0u8; 200];
+        let readonly_va = 0x200000000;
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
+                    MemoryRegion::new(&raw const readonly_state, readonly_va),
+                ],
+                &Config::default(),
+                SBPFVersion::V3,
+            )
+        }
+        .unwrap();
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        for state_va in [
+            // Read-only region.
+            readonly_va,
+            // Runs past the end of the writable region.
+            KECCAK_P1600_STATE_VA + 8,
+            // Unmapped.
+            0x300000000,
+            // `state_va + 200` overflows.
+            u64::MAX - 7,
+        ] {
+            invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+            let result = SyscallKeccakP1600::rust(&mut invoke_context, state_va, 24, 0, 0, 0);
+            assert_access_violation!(result, state_va, 200);
+        }
+        assert_eq!(state, [0u8; 200]);
+
+        // Positive control on the same mapping.
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+        SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, 24, 0, 0, 0).unwrap();
+        assert_eq!(state, keccak_p1600_lanes_to_bytes(&KECCAK_F1600_ZERO_STATE));
+    }
+
+    #[test]
+    fn test_syscall_keccak_p1600_check_order() {
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let unaligned_unmapped_va = 0x300000001;
+
+        // 1. `rounds` is validated before metering.
+        invoke_context.mock_set_remaining(0);
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, unaligned_unmapped_va, 13, 0, 0, 0);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::InvalidAttribute
+        );
+
+        // 2. Metering happens before the alignment check.
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, unaligned_unmapped_va, 12, 0, 0, 0);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+
+        // 3. Alignment is checked before translation.
+        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 12));
+        let result =
+            SyscallKeccakP1600::rust(&mut invoke_context, unaligned_unmapped_va, 12, 0, 0, 0);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::UnalignedPointer
+        );
+    }
+
+    #[test]
+    fn test_sol_keccak_p1600_registration() {
+        let compute_budget = SVMTransactionExecutionBudget::default();
+
+        let mut feature_set = SVMFeatureSet::all_enabled();
+        let env = create_program_runtime_environment(
+            &feature_set,
+            &compute_budget,
+            /* reject_deployment_of_broken_elfs */ false,
+            /* debugging_features */ false,
+        )
+        .unwrap();
+        assert!(
+            env.get_function_registry()
+                .lookup_by_name(b"sol_keccak_p1600")
+                .is_some()
+        );
+
+        feature_set.enable_keccak_p1600_syscall = false;
+        let env = create_program_runtime_environment(
+            &feature_set,
+            &compute_budget,
+            /* reject_deployment_of_broken_elfs */ false,
+            /* debugging_features */ false,
+        )
+        .unwrap();
+        assert!(
+            env.get_function_registry()
+                .lookup_by_name(b"sol_keccak_p1600")
+                .is_none()
         );
     }
 }
