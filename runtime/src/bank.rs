@@ -163,8 +163,8 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionConfiguration,
-        transaction_with_meta::TransactionWithMeta,
+        runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
+        transaction_meta::TransactionConfiguration, transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{bpf_loader_upgradeable, incinerator, native_loader, system_program},
     solana_sha256_hasher::hashv,
@@ -5625,7 +5625,7 @@ impl Bank {
         D: AsRef<[u8]>,
     {
         let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
+            TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
             _ => PACKET_DATA_SIZE,
         };
 
