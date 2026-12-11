@@ -709,19 +709,19 @@ impl Default for ConfirmationTiming {
 #[derive(Debug, Default)]
 pub struct BatchExecutionTiming {
     /// Time used by transaction execution.  Accumulated across multiple threads that are running
-    /// `execute_batch()`.
+    /// `execute_transaction()`.
     pub totals: ExecuteTimings,
 
     /// Wall clock time used by the transaction execution part of pipeline.
     /// [`ConfirmationTiming::replay_elapsed`] includes this time.  In microseconds.
     wall_clock_us: Saturating<u64>,
 
-    /// Time used to execute transactions, via `execute_batch()`, in the thread that consumed the
-    /// most time (in terms of total_thread_us) among rayon threads. Note that the slowest thread
-    /// is determined each time a given group of batches is newly processed. So, this is a coarse
-    /// approximation of wall-time single-threaded linearized metrics, discarding all metrics other
-    /// than the arbitrary set of batches mixed with various transactions, which replayed slowest
-    /// as a whole for each rayon processing session.
+    /// Time used to execute transactions, via `execute_transaction()`, in the thread that consumed
+    /// the most time (in terms of total_thread_us) among rayon threads. Note that the slowest
+    /// thread is determined each time a given group of batches is newly processed. So, this is a
+    /// coarse approximation of wall-time single-threaded linearized metrics, discarding all metrics
+    /// other than the arbitrary set of batches mixed with various transactions, which replayed
+    /// slowest as a whole for each rayon processing session.
     ///
     /// When unified scheduler is enabled, this field isn't maintained, because it's not batched at
     /// all.
