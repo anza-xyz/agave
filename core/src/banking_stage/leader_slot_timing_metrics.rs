@@ -1,6 +1,4 @@
-use {
-    solana_poh::transaction_recorder::RecordTransactionsTimings, solana_svm_timings::ExecuteTimings,
-};
+use {crate::transaction_recorder::RecordTransactionsTimings, solana_svm_timings::ExecuteTimings};
 
 #[derive(Default, Debug)]
 pub struct LeaderExecuteAndCommitTimings {

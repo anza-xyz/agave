@@ -12,6 +12,7 @@ use {
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
+        record_channels::RecordReceiver,
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -34,10 +35,7 @@ use {
     },
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
-    solana_poh::{
-        poh_recorder::{PohRecorder, PohRecorderError},
-        record_channels::RecordReceiver,
-    },
+    solana_poh::poh_recorder::{PohRecorder, PohRecorderError},
     solana_pubkey::Pubkey,
     solana_rpc::{rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier},
     solana_runtime::{
@@ -1484,7 +1482,11 @@ fn create_and_insert_leader_bank(
 mod tests {
     use {
         super::*,
-        crate::{banking_channels, block_creation_loop::rewards::msg_types::RewardRequest},
+        crate::{
+            banking_channels,
+            block_creation_loop::rewards::msg_types::RewardRequest,
+            record_channels::{Record, RecordSender, record_channels},
+        },
         agave_banking_stage_ingress_types::BankingPacketReceiver,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -1492,10 +1494,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
         solana_ledger::{blockstore::Blockstore, get_tmp_ledger_path_auto_delete},
-        solana_poh::{
-            poh_recorder::{PohRecorder, Record, WorkingBankMessage},
-            record_channels::{RecordSender, record_channels},
-        },
+        solana_poh::poh_recorder::{PohRecorder, WorkingBankMessage},
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
             installed_scheduler_pool::BankWithScheduler,
