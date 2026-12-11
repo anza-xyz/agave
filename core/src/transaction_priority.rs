@@ -53,7 +53,7 @@ pub(crate) fn calculate_priority_and_cost<Tx: StaticTransactionWithMeta>(
         .saturating_div(limits.allocated_data_size.max(1));
     let serialized_size_cost = (transaction.serialized_size() as u64)
         .saturating_mul(limits.block_cost)
-        .saturating_div(bank.max_entry_bytes_per_slot().max(1));
+        .saturating_div(crate::record_channels::max_entry_bytes_per_slot(bank).max(1));
     let priority_cost = tx_cost
         .cost
         .saturating_add(allocated_data_size_cost)

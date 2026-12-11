@@ -343,6 +343,7 @@ impl BankingStage {
             GreedySchedulerConfig::default(),
         );
         let exit = exit.clone();
+        let record_sender = self.transaction_recorder.record_sender.clone();
         let shutdown_signal = self.banking_shutdown_signal.clone();
         threads.push(
             Builder::new()
@@ -351,6 +352,7 @@ impl BankingStage {
                     let mut scheduler_controller = SchedulerController::new(
                         exit,
                         scheduler_config,
+                        record_sender,
                         decision_maker,
                         receive_and_buffer,
                         sharable_banks,

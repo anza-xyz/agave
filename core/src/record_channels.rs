@@ -57,6 +57,21 @@ pub struct ReservedRecord {
     pub ends_batch: bool,
 }
 
+// Slot header, optional UpdateParent, footer, and final tick.
+const RESERVED_FEC_SETS: u32 = 4;
+
+fn fec_sets_per_slot(bank: &Bank) -> u32 {
+    let data_sets = bank.max_data_shreds_per_slot() / DATA_SHREDS_PER_FEC_BLOCK as u32;
+    let code_sets = bank.max_code_shreds_per_slot() / CODING_SHREDS_PER_FEC_BLOCK as u32;
+    data_sets.min(code_sets)
+}
+
+/// Entry capacity used for priority and pacing before batch padding.
+pub(crate) fn max_entry_bytes_per_slot(bank: &Bank) -> u64 {
+    u64::from(fec_sets_per_slot(bank).saturating_sub(RESERVED_FEC_SETS))
+        * solana_ledger::shred::get_data_shred_bytes_per_batch_typical()
+}
+
 /// Create a channel pair for communicating [`Record`]s.
 /// Transaction processing threads (workers/vote thread) send records, and
 /// the block creation loop receives them.
@@ -128,6 +143,10 @@ pub struct RecordSender {
 }
 
 impl RecordSender {
+    pub(crate) fn remaining_entry_bytes(&self) -> u64 {
+        self.channel_state.load().remaining_entry_bytes()
+    }
+
     pub fn try_send(&self, record: Record) -> Result<Option<usize>, RecordSenderError> {
         let num_transactions = record.transactions.len();
         assert!(num_transactions > 0);
@@ -190,14 +209,10 @@ impl RecordReceiver {
 
     /// Re-enable the channel after a shutdown.
     pub fn restart(&mut self, bank: &Bank) {
-        let data_sets = bank.max_data_shreds_per_slot() / DATA_SHREDS_PER_FEC_BLOCK as u32;
-        let code_sets = bank.max_code_shreds_per_slot() / CODING_SHREDS_PER_FEC_BLOCK as u32;
-        self.restart_for_slot(bank.slot(), bank.bank_id(), data_sets.min(code_sets));
+        self.restart_for_slot(bank.slot(), bank.bank_id(), fec_sets_per_slot(bank));
     }
 
     fn restart_for_slot(&mut self, slot: Slot, bank_id: BankId, fec_sets: u32) {
-        // Slot header, optional UpdateParent, footer, and final tick.
-        const RESERVED_FEC_SETS: u32 = 4;
         let transaction_indexes_lock = self
             .transaction_indexes
             .as_ref()
@@ -455,6 +470,17 @@ mod channel_state {
             Sequence(((self.0 >> Self::SEQUENCE_SHIFT) as usize) % Sequence::COUNT)
         }
 
+        pub(super) fn remaining_entry_bytes(self) -> u64 {
+            let fec = self.fec_budget();
+            // The open set has already been charged, but its tail is still usable.
+            let tail = if fec.fullness == 0 {
+                0
+            } else {
+                FecBudget::SET_BYTES - fec.fullness
+            };
+            fec.remaining_sets * FecBudget::SET_BYTES + tail
+        }
+
         fn fec_budget(self) -> FecBudget {
             FecBudget {
                 remaining_sets: (self.0 >> Self::FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
@@ -650,10 +676,12 @@ mod tests {
         let set_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
         let bank_id = BankId::new(1);
         receiver.restart_for_slot(10, bank_id, 6); // Two sets available for entries.
+        assert_eq!(sender.remaining_entry_bytes(), 2 * set_bytes);
         // Reserve the first entry but delay publication. Its prefix spills into the second set.
         let mut first = test_record(bank_id, 1);
         first.entry_bytes = set_bytes;
         let first = sender.channel_state.reserve(first).unwrap();
+        assert_eq!(sender.remaining_entry_bytes(), set_bytes - 8);
         assert!(matches!(
             send(bank_id, set_bytes),
             Err(RecordSenderError::FecLimitReached)
@@ -663,6 +691,7 @@ mod tests {
             send(bank_id, 1),
             Err(RecordSenderError::FecLimitReached)
         ));
+        assert_eq!(sender.remaining_entry_bytes(), 0);
         let second = receiver.inner().try_recv().unwrap();
         assert!(receiver.receive(second).is_none());
         sender.sender.try_send(first).unwrap();
