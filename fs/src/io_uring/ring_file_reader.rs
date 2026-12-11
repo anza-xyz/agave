@@ -60,10 +60,12 @@ impl<T> RingFileReader<T> {
         })
     }
 
-    /// Queues `read`. It is not sent to the kernel until `submit`. When the maximum number of
-    /// reads are in flight this first waits for one to complete.
-    pub fn push(&mut self, read: Read<T>) -> io::Result<()> {
-        self.ring.push(ReadOp(Some(read)))
+    /// Queues `read`. It is not sent to the kernel until `submit`. Gives it back when the maximum
+    /// number of reads are in flight.
+    pub fn try_push(&mut self, read: Read<T>) -> Result<(), Read<T>> {
+        self.ring
+            .try_push(ReadOp(Some(read)))
+            .map_err(|ReadOp(read)| read.expect("a read that was not pushed is still held"))
     }
 
     /// Submits queued reads. Reads that complete during the submit are ready for `pop_completed`.
@@ -174,16 +176,18 @@ mod tests {
     fn test_read() {
         let file = new_test_file();
         let mut reader = RingFileReader::new(4).unwrap();
-        reader
-            .push(Read {
-                fd: file.as_raw_fd(),
-                offset: 100,
-                len: 300,
-                buf: Vec::with_capacity(300),
-                use_iowq_thread: false,
-                token: 5,
-            })
-            .unwrap();
+        assert!(
+            reader
+                .try_push(Read {
+                    fd: file.as_raw_fd(),
+                    offset: 100,
+                    len: 300,
+                    buf: Vec::with_capacity(300),
+                    use_iowq_thread: false,
+                    token: 5,
+                })
+                .is_ok()
+        );
 
         let completion = wait_for_completed(&mut reader);
         assert!(completion.res.is_ok());
@@ -197,16 +201,18 @@ mod tests {
         let file = new_test_file();
         let mut reader = RingFileReader::new(4).unwrap();
         // only the first 100 bytes are in the file
-        reader
-            .push(Read {
-                fd: file.as_raw_fd(),
-                offset: (FILE_LEN - 100) as FileSize,
-                len: 300,
-                buf: Vec::with_capacity(300),
-                use_iowq_thread: false,
-                token: 0,
-            })
-            .unwrap();
+        assert!(
+            reader
+                .try_push(Read {
+                    fd: file.as_raw_fd(),
+                    offset: (FILE_LEN - 100) as FileSize,
+                    len: 300,
+                    buf: Vec::with_capacity(300),
+                    use_iowq_thread: false,
+                    token: 0,
+                })
+                .is_ok()
+        );
         let completion = wait_for_completed(&mut reader);
         assert_eq!(
             completion.res.unwrap_err().kind(),
@@ -214,16 +220,18 @@ mod tests {
         );
 
         // nothing is in the file at its end
-        reader
-            .push(Read {
-                fd: file.as_raw_fd(),
-                offset: FILE_LEN as FileSize,
-                len: 1,
-                buf: Vec::with_capacity(300),
-                use_iowq_thread: false,
-                token: 0,
-            })
-            .unwrap();
+        assert!(
+            reader
+                .try_push(Read {
+                    fd: file.as_raw_fd(),
+                    offset: FILE_LEN as FileSize,
+                    len: 1,
+                    buf: Vec::with_capacity(300),
+                    use_iowq_thread: false,
+                    token: 0,
+                })
+                .is_ok()
+        );
         let completion = wait_for_completed(&mut reader);
         assert_eq!(
             completion.res.unwrap_err().kind(),
@@ -238,18 +246,20 @@ mod tests {
         const READ_LEN: usize = 64;
         let file = new_test_file();
         let mut reader = RingFileReader::new(MAX_IN_FLIGHT).unwrap();
-        // pushing waits for a completion once `MAX_IN_FLIGHT` reads are in flight
         for index in 0..NUM_READS {
-            reader
-                .push(Read {
-                    fd: file.as_raw_fd(),
-                    len: READ_LEN,
-                    offset: (index * READ_LEN) as FileSize,
-                    buf: Vec::with_capacity(READ_LEN),
-                    use_iowq_thread: index % 2 == 0,
-                    token: (index * READ_LEN) as u64,
-                })
-                .unwrap();
+            let mut read = Read {
+                fd: file.as_raw_fd(),
+                len: READ_LEN,
+                offset: (index * READ_LEN) as FileSize,
+                buf: Vec::with_capacity(READ_LEN),
+                use_iowq_thread: index % 2 == 0,
+                token: (index * READ_LEN) as u64,
+            };
+            // wait for a completion once `MAX_IN_FLIGHT` reads are in flight
+            while let Err(full) = reader.try_push(read) {
+                read = full;
+                reader.submit_and_wait(Duration::from_millis(10)).unwrap();
+            }
         }
 
         for _ in 0..NUM_READS {
