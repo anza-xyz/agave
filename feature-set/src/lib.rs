@@ -1707,7 +1707,7 @@ pub mod reject_unregistered_static_syscalls {
 }
 
 pub mod enable_keccak_p1600_syscall {
-    solana_pubkey::declare_id!("KeccakPermutationSysca111111111111111111111");
+    solana_pubkey::declare_id!("P1aceho1der11111111111111111111111111111111");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
