@@ -65,6 +65,7 @@ Release channels have their own copy of this changelog:
   * `--account-indexes`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
+* `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
 
 #### Changes
 

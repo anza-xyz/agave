@@ -190,8 +190,6 @@ pub struct JsonRpcConfig {
     pub full_api: bool,
     pub rpc_scan_and_fix_roots: bool,
     pub max_request_body_size: Option<usize>,
-    /// If set, abort index scans whose accumulated results exceed this many bytes.
-    pub scan_results_limit_bytes: Option<usize>,
     /// Disable the health check, used for tests and TestValidator
     pub disable_health_check: bool,
 }
@@ -212,7 +210,6 @@ impl Default for JsonRpcConfig {
             full_api: Default::default(),
             rpc_scan_and_fix_roots: Default::default(),
             max_request_body_size: Option::default(),
-            scan_results_limit_bytes: Option::default(),
             disable_health_check: Default::default(),
         }
     }
