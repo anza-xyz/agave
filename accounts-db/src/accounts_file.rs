@@ -1,9 +1,12 @@
 use {
     crate::{
         account_info::Offset,
-        account_storage::stored_account_info::{StoredAccountInfo, StoredAccountInfoWithoutData},
+        account_storage::{
+            meta_entry_read::AccountFromMetaEntry,
+            stored_account_info::{StoredAccountInfo, StoredAccountInfoWithoutData},
+        },
         accounts_db::AccountsFileId,
-        append_vec::{AppendVec, AppendVecError, MAXIMUM_APPEND_VEC_FILE_SIZE},
+        append_vec::{self, AppendVec, AppendVecError, MAXIMUM_APPEND_VEC_FILE_SIZE},
         split_file::{self, SplitFile, SplitFileError},
         storable_accounts::StorableAccounts,
     },
@@ -245,7 +248,84 @@ impl AccountsFile {
             }
         })
     }
+}
 
+/// The steps of an account read, for reading on a ring
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl AccountsFile {
+    /// The file and length that meta entries are read from. For a split file this is the meta file.
+    pub(crate) fn meta_entry_file(&self) -> (&File, FileSize) {
+        match self {
+            Self::AppendVec(av) => (av.file(), av.len() as FileSize),
+            Self::Split(split) => (split.meta_file(), split.meta_len()),
+        }
+    }
+
+    /// The offset in `meta_entry_file()` of the account at `offset`
+    pub(crate) fn meta_entry_file_offset(&self, offset: Offset) -> FileSize {
+        match self {
+            Self::AppendVec(_) => append_vec::file_offset_from_logical(offset),
+            Self::Split(_) => {
+                split_file::file_offset_from_logical(split_file::LogicalOffset(offset)).0
+            }
+        }
+    }
+
+    /// Parses `bytes` read from `meta_entry_file()` at `offset`. Returns the account if they hold
+    /// all its data, otherwise where to read the data. Errors if they are not a valid meta entry or
+    /// its data entry runs past the end of `account_data_file()`.
+    pub(crate) fn account_from_meta_entry<'a>(
+        &self,
+        offset: FileSize,
+        bytes: &'a [u8],
+    ) -> Result<AccountFromMetaEntry<'a>> {
+        match self {
+            // each format checks that the data is within its file
+            Self::AppendVec(av) => Ok(av
+                .account_from_meta_entry(offset, bytes)
+                .ok_or_else(|| AppendVecError::IncorrectLayout(av.path().to_path_buf()))?),
+            Self::Split(split) => Ok(split.account_from_meta_entry(bytes)?),
+        }
+    }
+
+    /// Size of the fixed portion that follows an account's data in `account_data_file()`. Zero for
+    /// an append vec.
+    pub(crate) fn data_entry_fixed_size(&self) -> usize {
+        match self {
+            Self::AppendVec(_) => 0,
+            Self::Split(_) => split_file::DATA_ENTRY_FIXED_SIZE,
+        }
+    }
+
+    /// Checks that a data entry read is complete and is `address`'s. The read is `data_len` bytes
+    /// of data, then `data_entry_fixed_size()` bytes into `data_entry_fixed`.
+    pub(crate) fn validate_data_entry_read(
+        &self,
+        address: &Pubkey,
+        data_len: usize,
+        num_bytes_read: usize,
+        data_entry_fixed: &[u8],
+    ) -> Result<()> {
+        match self {
+            // an append vec has no fixed portion to check
+            Self::AppendVec(av) => {
+                if num_bytes_read == data_len {
+                    Ok(())
+                } else {
+                    Err(AppendVecError::IncorrectLayout(av.path().to_path_buf()).into())
+                }
+            }
+            Self::Split(split) => Ok(split.validate_data_entry_read(
+                address,
+                data_len,
+                num_bytes_read,
+                data_entry_fixed,
+            )?),
+        }
+    }
+}
+
+impl AccountsFile {
     /// Return the path of the underlying account file.
     pub fn path(&self) -> &Path {
         match self {
@@ -398,7 +478,7 @@ impl AccountsFile {
     }
 
     /// Returns the file holding the account data and its length.
-    fn account_data_file(&self) -> Option<(&File, FileSize)> {
+    pub(crate) fn account_data_file(&self) -> Option<(&File, FileSize)> {
         match self {
             Self::AppendVec(av) => Some((av.file(), av.len() as FileSize)),
             Self::Split(split) => split

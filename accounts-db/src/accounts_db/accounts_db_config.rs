@@ -42,6 +42,8 @@ pub struct AccountsDbConfig {
     pub accounts_file_provider: AccountsFileProvider,
     /// Read storages with direct I/O when generating the index at startup
     pub use_direct_io: bool,
+    /// Start the thread that `prefetch_accounts()` hands pubkeys to. Without it they are dropped.
+    pub enable_accounts_prefetch: bool,
 }
 
 pub const ACCOUNTS_DB_CONFIG_FOR_TESTING: AccountsDbConfig = AccountsDbConfig {
@@ -62,6 +64,7 @@ pub const ACCOUNTS_DB_CONFIG_FOR_TESTING: AccountsDbConfig = AccountsDbConfig {
     num_background_threads: None,
     accounts_file_provider: AccountsFileProvider::Split,
     use_direct_io: false,
+    enable_accounts_prefetch: false,
 };
 
 pub const ACCOUNTS_DB_CONFIG_FOR_BENCHMARKS: AccountsDbConfig = AccountsDbConfig {
@@ -82,4 +85,5 @@ pub const ACCOUNTS_DB_CONFIG_FOR_BENCHMARKS: AccountsDbConfig = AccountsDbConfig
     num_background_threads: None,
     accounts_file_provider: AccountsFileProvider::Split,
     use_direct_io: false,
+    enable_accounts_prefetch: false,
 };

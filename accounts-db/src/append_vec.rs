@@ -608,10 +608,10 @@ impl AppendVec {
     }
 
     /// Parses the account at file `offset` from `bytes`, read at `offset` by
-    /// `read_meta_entry_bytes()`: the account, or the read of the rest of its data. Panics if
-    /// `bytes` is not aligned, as `MetaEntryBuffer` is, since the meta entry's fields are read in
-    /// place.
-    fn account_from_meta_entry<'a>(
+    /// `read_meta_entry_bytes()`: the account, or the read of the rest of its data. `None` if that
+    /// data runs past the end of the accounts. Panics if `bytes` is not aligned, as
+    /// `MetaEntryBuffer` is, since the meta entry's fields are read in place.
+    pub(crate) fn account_from_meta_entry<'a>(
         &self,
         offset: FileOffset,
         bytes: &'a [u8],
@@ -640,10 +640,14 @@ impl AppendVec {
             // not enough was read from file to get `data`
             assert!(data_len <= MAX_PERMITTED_DATA_LENGTH, "{data_len}");
             // Note here `next` is a 0-based offset from the beginning of this account.
+            let data_offset = offset + next as FileOffset;
+            if data_offset.saturating_add(data_len) > self.len() as FileOffset {
+                return None;
+            }
             AccountFromMetaEntry::Partial {
                 address: meta.pubkey,
                 account_meta,
-                data_offset: offset + next as FileOffset,
+                data_offset,
                 data_len: data_len as usize,
             }
         })
@@ -1973,11 +1977,8 @@ mod tests {
         let account = av.get_account_shared_data_if(0, |_, _, _| true);
         assert!(account.is_none()); // Expect None to be returned.
 
-        // the load filter returns false, so ensure no loaded account
-        assert_eq!(
-            av.get_account_shared_data_if(0, |_, _, _| false),
-            Some(None)
-        );
+        // the data runs past the end of the file, so the load fails whatever the load filter says
+        assert_eq!(av.get_account_shared_data_if(0, |_, _, _| false), None);
 
         let result = av.get_stored_account_meta_callback(0, |_| true);
         assert!(result.is_none()); // Expect None to be returned.
