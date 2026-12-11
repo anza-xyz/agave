@@ -49,7 +49,7 @@ impl Sequence {
     }
 }
 
-/// A record and the batch decision committed by its successful reservation.
+/// A record in reservation order, with its FEC batch boundary.
 pub struct ReservedRecord {
     sequence: Sequence,
     pub record: Record,
@@ -95,6 +95,7 @@ pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, Record
                 .take(Sequence::COUNT)
                 .collect(),
             next_sequence: Sequence::default(),
+            flush_boundary: None,
             capacity: CAPACITY as u64,
             slot: None,
             transaction_indexes,
@@ -167,11 +168,26 @@ pub struct RecordReceiver {
     receiver: Receiver<ReservedRecord>,
     pending: Box<[Option<ReservedRecord>]>,
     next_sequence: Sequence,
+    /// First sequence after a batch sealed with reservations still outstanding.
+    flush_boundary: Option<Sequence>,
     /// Optional monotonic transaction index shared with senders.
     transaction_indexes: Option<Arc<Mutex<usize>>>,
 }
 
 impl RecordReceiver {
+    /// Try to seal the partial FEC set. Return true if broadcast needs a
+    /// standalone end-of-batch message because its last record was already delivered.
+    pub(crate) fn end_open_batch(&mut self) -> bool {
+        let Some(boundary) = self.channel_state.end_batch(self.flush_boundary.is_some()) else {
+            return false;
+        };
+        if boundary == self.next_sequence {
+            return true;
+        }
+        self.flush_boundary = Some(boundary);
+        false
+    }
+
     /// Returns a reference to the inner receiver for use in `select!` macros.
     /// Pass each arrival to `receive` for delivery in reservation order.
     pub(crate) fn inner(&self) -> &Receiver<ReservedRecord> {
@@ -210,6 +226,7 @@ impl RecordReceiver {
         self.channel_state
             .restart(bank_id, self.capacity, new_budget);
         self.next_sequence = Sequence::default();
+        self.flush_boundary = None;
         self.slot = Some(slot);
 
         if let Some(mut transaction_indexes) = transaction_indexes_lock {
@@ -280,8 +297,12 @@ impl RecordReceiver {
         Some(self.deliver(record))
     }
 
-    fn deliver(&mut self, record: ReservedRecord) -> ReservedRecord {
+    fn deliver(&mut self, mut record: ReservedRecord) -> ReservedRecord {
         self.next_sequence = self.next_sequence.next();
+        if self.flush_boundary == Some(self.next_sequence) {
+            record.ends_batch = true;
+            self.flush_boundary = None;
+        }
         self.channel_state.release_insertion();
         record
     }
@@ -368,6 +389,30 @@ mod channel_state {
             ReservationState(self.0.reservations.load(Ordering::Acquire))
         }
 
+        pub(super) fn end_batch(&self, flush_pending: bool) -> Option<Sequence> {
+            let mut state = self.load();
+            loop {
+                // A worker already ended a batch this interval. Shutdown always seals the tail.
+                if state.worker_ended_batch() && !state.is_shutdown() {
+                    self.0
+                        .reservations
+                        .fetch_and(!ReservationState::WORKER_ENDED_BATCH_BIT, Ordering::AcqRel);
+                    return None;
+                }
+                if flush_pending || state.fec_budget().fullness == 0 {
+                    return None;
+                }
+                let sealed = ReservationState(
+                    state.0
+                        & !(ReservationState::FULLNESS_MASK << ReservationState::FULLNESS_SHIFT),
+                );
+                match self.try_update(state, sealed) {
+                    Ok(()) => return Some(state.sequence()),
+                    Err(observed) => state = observed,
+                }
+            }
+        }
+
         pub(super) fn shutdown(&self) {
             self.0
                 .reservations
@@ -418,8 +463,8 @@ mod channel_state {
     /// Credits return on ordered delivery. FEC sets are spent for the lifetime of the slot.
     ///
     /// ```text
-    /// | 63       | 62..46 | 45..31       | 30..20        | 19..10   | 9..0    |
-    /// | shutdown | unused | FEC fullness | FEC sets left | sequence | credits |
+    /// | 63       | 62..47 | 46                 | 45..31       | 30..20        | 19..10   | 9..0    |
+    /// | shutdown | unused | worker ended batch | FEC fullness | FEC sets left | sequence | credits |
     /// ```
     #[derive(Clone, Copy, Debug)]
     pub(super) struct ReservationState(u64);
@@ -434,6 +479,7 @@ mod channel_state {
         const FEC_SETS_MASK: u64 = (1 << 11) - 1;
         const FULLNESS_SHIFT: u32 = Self::FEC_SETS_SHIFT + 11;
         const FULLNESS_MASK: u64 = (1 << 15) - 1;
+        const WORKER_ENDED_BATCH_BIT: u64 = 1 << 46;
 
         fn new(allowed_insertions: u64, sequence: Sequence, fec: FecBudget) -> Self {
             const { assert!(FecBudget::SET_BYTES <= Self::FULLNESS_MASK + 1) };
@@ -467,11 +513,17 @@ mod channel_state {
                 .allowed_insertions()
                 .checked_sub(1)
                 .ok_or(RecordSenderError::Full)?;
-            Ok(Self::new(
-                remaining,
-                self.sequence().next(),
-                self.fec_budget().reserve(record.entry_bytes)?,
-            ))
+            let fec = self.fec_budget().reserve(record.entry_bytes)?;
+            let worker_ended_batch = self.worker_ended_batch() || fec.fullness == 0;
+            let mut next = Self::new(remaining, self.sequence().next(), fec);
+            if worker_ended_batch {
+                next.0 |= Self::WORKER_ENDED_BATCH_BIT;
+            }
+            Ok(next)
+        }
+
+        fn worker_ended_batch(self) -> bool {
+            self.0 & Self::WORKER_ENDED_BATCH_BIT != 0
         }
 
         pub(super) fn is_shutdown(self) -> bool {
@@ -637,6 +689,42 @@ mod tests {
                 .eq((1..capacity).map(|i| first.record.entry_bytes + i))
         );
         assert!(receiver.is_safe_to_restart());
+    }
+
+    #[test]
+    fn test_batch_timeout_with_outstanding_reservation() {
+        let (sender, mut receiver) = record_channels(false);
+        let bank_id = BankId::FIRST;
+        receiver.restart_for_slot(10, bank_id, 7); // Three sets available for entries.
+        let send = || sender.try_send(test_record(bank_id, 1));
+        let mut full = test_record(bank_id, 1);
+        full.entry_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical() - 8;
+        let full = sender.channel_state.reserve(full).unwrap();
+        send().unwrap();
+        // The worker closed the first batch but hasn't published it. Leave the second open.
+        assert!(!receiver.end_open_batch());
+        sender.sender.try_send(full).unwrap();
+        assert!(receiver.try_recv().unwrap().ends_batch);
+        assert!(!receiver.try_recv().unwrap().ends_batch);
+
+        let delayed = sender
+            .channel_state
+            .reserve(test_record(bank_id, 1))
+            .unwrap();
+        assert!(!receiver.end_open_batch());
+        // The next entry reserves a fresh set and arrives before the old batch's last entry.
+        send().unwrap();
+        assert!(!receiver.end_open_batch()); // Keep the original flush boundary.
+        let arrival = receiver.inner().try_recv().unwrap();
+        assert!(receiver.receive(arrival).is_none());
+        sender.sender.try_send(delayed).unwrap();
+        assert!(receiver.try_recv().unwrap().ends_batch);
+        assert!(!receiver.try_recv().unwrap().ends_batch);
+
+        // With all reservations delivered, the timeout needs a standalone flush.
+        assert!(receiver.end_open_batch());
+        assert!(!receiver.end_open_batch());
+        assert!(matches!(send(), Err(RecordSenderError::FecLimitReached)));
     }
 
     #[test]
