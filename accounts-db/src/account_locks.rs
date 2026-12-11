@@ -1,12 +1,10 @@
-#[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 use {
-    ahash::{AHashMap, AHashSet},
+    ahash::AHashSet,
     solana_message::AccountKeys,
     solana_pubkey::Pubkey,
     solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
-    std::{cell::RefCell, collections::hash_map},
+    std::cell::RefCell,
 };
 
 /// Default maximum number of accounts a transaction may lock.
@@ -32,137 +30,7 @@ impl TransactionAccountLockLimits {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct AccountLocks {
-    write_locks: AHashMap<Pubkey, u64>,
-    readonly_locks: AHashMap<Pubkey, u64>,
-}
-
-impl AccountLocks {
-    /// Lock accounts for all transactions in a batch which don't conflict
-    /// with existing locks. Returns a vector of `TransactionResult` indicating
-    /// success or failure for each transaction in the batch.
-    pub fn try_lock_transaction_batch<'a>(
-        &mut self,
-        mut validated_batch_keys: Vec<
-            TransactionResult<impl Iterator<Item = (&'a Pubkey, bool)> + Clone>,
-        >,
-    ) -> Vec<TransactionResult<()>> {
-        validated_batch_keys.iter_mut().for_each(|validated_keys| {
-            if let Ok(keys) = validated_keys.as_ref()
-                && let Err(e) = self.can_lock_accounts(keys.clone())
-            {
-                *validated_keys = Err(e);
-            }
-        });
-
-        validated_batch_keys
-            .into_iter()
-            .map(|available_keys| available_keys.map(|keys| self.lock_accounts(keys)))
-            .collect()
-    }
-
-    /// Unlock the account keys in `keys` after a transaction.
-    /// The bool in the tuple indicates if the account is writable.
-    /// In debug-mode this function will panic if an attempt is made to unlock
-    /// an account that wasn't locked in the way requested.
-    pub fn unlock_accounts<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
-        for (k, writable) in keys {
-            if writable {
-                self.unlock_write(k);
-            } else {
-                self.unlock_readonly(k);
-            }
-        }
-    }
-
-    fn can_lock_accounts<'a>(
-        &self,
-        keys: impl Iterator<Item = (&'a Pubkey, bool)>,
-    ) -> TransactionResult<()> {
-        for (key, writable) in keys {
-            if writable {
-                if !self.can_write_lock(key) {
-                    return Err(TransactionError::AccountInUse);
-                }
-            } else if !self.can_read_lock(key) {
-                return Err(TransactionError::AccountInUse);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn lock_accounts<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
-        for (key, writable) in keys {
-            if writable {
-                self.lock_write(key);
-            } else {
-                self.lock_readonly(key);
-            }
-        }
-    }
-
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    fn is_locked_readonly(&self, key: &Pubkey) -> bool {
-        self.readonly_locks.get(key).is_some_and(|count| *count > 0)
-    }
-
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    fn is_locked_write(&self, key: &Pubkey) -> bool {
-        self.write_locks.get(key).is_some_and(|count| *count > 0)
-    }
-
-    fn can_read_lock(&self, key: &Pubkey) -> bool {
-        // If the key is not write-locked, it can be read-locked
-        !self.is_locked_write(key)
-    }
-
-    fn can_write_lock(&self, key: &Pubkey) -> bool {
-        // If the key is not read-locked or write-locked, it can be write-locked
-        !self.is_locked_readonly(key) && !self.is_locked_write(key)
-    }
-
-    fn lock_readonly(&mut self, key: &Pubkey) {
-        *self.readonly_locks.entry(*key).or_default() += 1;
-    }
-
-    fn lock_write(&mut self, key: &Pubkey) {
-        *self.write_locks.entry(*key).or_default() += 1;
-    }
-
-    fn unlock_readonly(&mut self, key: &Pubkey) {
-        if let hash_map::Entry::Occupied(mut occupied_entry) = self.readonly_locks.entry(*key) {
-            let count = occupied_entry.get_mut();
-            *count -= 1;
-            if *count == 0 {
-                occupied_entry.remove_entry();
-            }
-        } else {
-            debug_assert!(
-                false,
-                "Attempted to remove a read-lock for a key that wasn't read-locked"
-            );
-        }
-    }
-
-    fn unlock_write(&mut self, key: &Pubkey) {
-        if let hash_map::Entry::Occupied(mut occupied_entry) = self.write_locks.entry(*key) {
-            let count = occupied_entry.get_mut();
-            *count -= 1;
-            if *count == 0 {
-                occupied_entry.remove_entry();
-            }
-        } else {
-            debug_assert!(
-                false,
-                "Attempted to remove a write-lock for a key that wasn't write-locked"
-            );
-        }
-    }
-}
-
-/// Validate account locks before locking.
+/// Validates the account count limit and rejects duplicate accounts.
 pub fn validate_account_locks(
     account_keys: AccountKeys,
     tx_account_lock_limit: usize,

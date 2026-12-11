@@ -1534,53 +1534,6 @@ fn test_readonly_accounts() {
 }
 
 #[test]
-fn test_interleaving_locks() {
-    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
-    let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-    let alice = Keypair::new();
-    let bob = Keypair::new();
-    let amount = genesis_config.rent.minimum_balance(0);
-
-    let tx1 = system_transaction::transfer(
-        &mint_keypair,
-        &alice.pubkey(),
-        amount,
-        genesis_config.hash(),
-    );
-    let pay_alice = vec![tx1];
-
-    let lock_result = bank.prepare_batch_for_tests(pay_alice);
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &lock_result,
-            ExecutionRecordingConfig::new_single_setting(false),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
-    assert!(commit_results[0].is_ok());
-
-    // try executing an interleaved transfer twice
-    assert_eq!(
-        bank.transfer(amount, &mint_keypair, &bob.pubkey()),
-        Err(TransactionError::AccountInUse)
-    );
-    // the second time should fail as well
-    // this verifies that `unlock_accounts` doesn't unlock `AccountInUse` accounts
-    assert_eq!(
-        bank.transfer(amount, &mint_keypair, &bob.pubkey()),
-        Err(TransactionError::AccountInUse)
-    );
-
-    drop(lock_result);
-
-    assert!(
-        bank.transfer(2 * amount, &mint_keypair, &bob.pubkey())
-            .is_ok()
-    );
-}
-
-#[test]
 fn test_load_and_execute_commit_transactions_fees_only() {
     let GenesisConfigInfo {
         mut genesis_config, ..
@@ -1801,67 +1754,6 @@ fn test_load_and_execute_commit_transactions_success() {
             fee_payer_post_balance: Some(starting_balance - 5000 - transfer_amount),
         })]
     );
-}
-
-#[test]
-fn test_readonly_relaxed_locks() {
-    let (genesis_config, _) = create_genesis_config(3);
-    let bank = Bank::new_for_tests(&genesis_config);
-    let key0 = Keypair::new();
-    let key1 = Keypair::new();
-    let key2 = Keypair::new();
-    let key3 = solana_pubkey::new_rand();
-
-    let message = Message {
-        header: MessageHeader {
-            num_required_signatures: 1,
-            num_readonly_signed_accounts: 0,
-            num_readonly_unsigned_accounts: 1,
-        },
-        account_keys: vec![key0.pubkey(), key3],
-        recent_blockhash: Hash::default(),
-        instructions: vec![],
-    };
-    let tx = Transaction::new(&[&key0], message, genesis_config.hash());
-    let txs = vec![tx];
-
-    let batch0 = bank.prepare_batch_for_tests(txs);
-    assert!(batch0.lock_results()[0].is_ok());
-
-    // Try locking accounts, locking a previously read-only account as writable
-    // should fail
-    let message = Message {
-        header: MessageHeader {
-            num_required_signatures: 1,
-            num_readonly_signed_accounts: 0,
-            num_readonly_unsigned_accounts: 0,
-        },
-        account_keys: vec![key1.pubkey(), key3],
-        recent_blockhash: Hash::default(),
-        instructions: vec![],
-    };
-    let tx = Transaction::new(&[&key1], message, genesis_config.hash());
-    let txs = vec![tx];
-
-    let batch1 = bank.prepare_batch_for_tests(txs);
-    assert!(batch1.lock_results()[0].is_err());
-
-    // Try locking a previously read-only account a 2nd time; should succeed
-    let message = Message {
-        header: MessageHeader {
-            num_required_signatures: 1,
-            num_readonly_signed_accounts: 0,
-            num_readonly_unsigned_accounts: 1,
-        },
-        account_keys: vec![key2.pubkey(), key3],
-        recent_blockhash: Hash::default(),
-        instructions: vec![],
-    };
-    let tx = Transaction::new(&[&key2], message, genesis_config.hash());
-    let txs = vec![tx];
-
-    let batch2 = bank.prepare_batch_for_tests(txs);
-    assert!(batch2.lock_results()[0].is_ok());
 }
 
 #[test]
@@ -4911,6 +4803,49 @@ fn assert_tx_v1_account_lock_limit_activation(
         expected_after_activation
     );
     assert_eq!(bank.get_balance(&recipient), expected_recipient_balance);
+}
+
+#[test]
+fn test_prepare_unlocked_batch_with_results() {
+    let (genesis_config, mint_keypair) = create_genesis_config(500);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    // A transfer locks three accounts: payer, recipient and the system program.
+    bank.transaction_account_lock_limit = Some(3);
+    let transfer =
+        |to: &Pubkey| system_transaction::transfer(&mint_keypair, to, 1, genesis_config.hash());
+
+    let valid = transfer(&Pubkey::new_unique());
+    let mut too_many_accounts = transfer(&Pubkey::new_unique());
+    too_many_accounts
+        .message
+        .account_keys
+        .push(Pubkey::new_unique());
+    let txs: Vec<_> = [
+        valid.clone(),
+        valid,
+        too_many_accounts,
+        transfer(&Pubkey::new_unique()),
+    ]
+    .into_iter()
+    .map(RuntimeTransaction::from_transaction_for_tests)
+    .collect();
+    let earlier_results = [
+        Ok(()),
+        Ok(()),
+        Ok(()),
+        Err(TransactionError::WouldExceedMaxBlockCostLimit),
+    ];
+
+    let batch = bank.prepare_unlocked_batch_with_results(&txs, earlier_results.into_iter());
+    assert_eq!(
+        batch.lock_results(),
+        &vec![
+            Ok(()),
+            Err(TransactionError::AlreadyProcessed),
+            Err(TransactionError::TooManyAccountLocks),
+            Err(TransactionError::WouldExceedMaxBlockCostLimit),
+        ]
+    );
 }
 
 #[test]
@@ -11383,7 +11318,7 @@ fn test_temporary_account_execute_and_commit() {
     };
     let tx2 = RuntimeTransaction::from_transaction_for_tests(tx2);
     let txs = vec![tx1, tx2];
-    let batch = bank.prepare_sanitized_batch(&txs);
+    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
 
     let (commit_results, _) = bank.load_execute_and_commit_transactions(
         &batch,
@@ -11470,7 +11405,7 @@ fn test_temporary_account_recreated_execute_and_commit() {
     };
     let tx3 = RuntimeTransaction::from_transaction_for_tests(tx3);
     let txs = vec![tx1, tx2, tx3];
-    let batch = bank.prepare_sanitized_batch(&txs);
+    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
 
     let (commit_results, _) = bank.load_execute_and_commit_transactions(
         &batch,
