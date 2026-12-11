@@ -55,14 +55,16 @@ impl FinalizedChain {
         bank_forks: &RwLock<BankForks>,
         root: Slot,
     ) -> bool {
-        self.root = root;
-        self.links.retain(|slot, _| *slot > root);
-        if self
-            .latest_finalized_block
-            .as_ref()
-            .is_some_and(|latest| latest.block.slot <= root)
-        {
-            self.latest_finalized_block = None;
+        if root > self.root {
+            self.root = root;
+            self.links = self.links.split_off(&(root + 1));
+            if self
+                .latest_finalized_block
+                .as_ref()
+                .is_some_and(|latest| latest.block.slot <= root)
+            {
+                self.latest_finalized_block = None;
+            }
         }
 
         let mut changed = false;
