@@ -87,8 +87,8 @@ use {
     dead_slots::{DeadSlotContext, DeadSlotNotifications, mark_replay_dead_slot},
     finalized_chain::FinalizedChain,
     update_parent::{
-        ChildBankReplayStart, child_bank_replay_start, handle_abandoned_bank,
-        handle_update_parent_interrupts, process_soft_dead_slots,
+        ChildBankReplayStart, awaits_update_parent_restart, child_bank_replay_start,
+        handle_abandoned_bank, handle_update_parent_interrupts, process_soft_dead_slots,
     },
 };
 
@@ -1442,6 +1442,10 @@ impl ReplayStage {
     /// either frozen or will never be frozen. A cancelled bank stays in bank forks until root
     /// pruning, so that cancelling never waits for its in-flight execution. The exception is an
     /// UpdateParent restart, which clears it so that it is recreated on its new parent.
+    ///
+    /// A bank that has yet to restart from a usable UpdateParent isn't cancelled: finality
+    /// decided on its parent from before the UpdateParent, and replay must still reach the
+    /// marker to restart it. The bank recreated on the new parent is decided again.
     fn process_finalized_blocks(
         finalized_blocks: PendingFinalizedBlocks,
         finalized_chain: &mut FinalizedChain,
@@ -1481,7 +1485,9 @@ impl ReplayStage {
                 continue;
             };
             let slot = bank.slot();
-            if finalized_chain.excludes(slot, &parent) {
+            if finalized_chain.excludes(slot, &parent)
+                && !awaits_update_parent_restart(blockstore, bank, root)
+            {
                 info!("Cancelling replay of slot {slot}, which finality excludes");
                 bank.request_replay_cancel();
                 Self::report_cancelled_bank(slot, finalized_at, progress);

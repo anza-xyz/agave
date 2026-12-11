@@ -2786,3 +2786,77 @@ fn test_update_parent_restarts_cancelled_slot() {
     assert!(bank_forks.read().unwrap().get(slot).is_none());
     assert!(!progress.contains_key(&slot));
 }
+
+#[test_case(3, false; "awaiting_update_parent_restart")]
+#[test_case(0, true; "on_update_parent")]
+fn test_process_finalized_blocks_update_parent(parent_slot: Slot, cancelled: bool) {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1) / tr(2) / tr(3));
+    let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+    let slot = 4;
+
+    // Slot 4 is at its UpdateParent boundary, so the next replay pass reaches the marker.
+    let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+    let bank = bank_forks.write().unwrap().insert(bank);
+    let fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
+    fork_progress.replay_progress.write().unwrap().num_shreds = 32;
+    progress.insert(slot, fork_progress);
+    insert_update_parent_slot(&blockstore, slot, 3, 0, BlockId::new_unique(), 32);
+
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+
+    // Only a bank already recreated on the UpdateParent's parent is cancelled.
+    assert_eq!(bank.is_replay_cancel_requested(), cancelled);
+}
+
+#[test_case(3, true; "on_original_parent")]
+#[test_case(0, false; "on_update_parent")]
+fn test_update_parent_restarts_cancelled_slot_at_boundary(parent_slot: Slot, restarts: bool) {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1) / tr(2) / tr(3));
+    let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+    let slot = 4;
+
+    // Slot 4 is cancelled at its UpdateParent boundary, so replay never reaches the marker.
+    let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+    bank_forks.write().unwrap().insert(bank);
+    let fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
+    fork_progress.replay_progress.write().unwrap().num_shreds = 32;
+    progress.insert(slot, fork_progress);
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+    assert!(
+        bank_forks
+            .read()
+            .unwrap()
+            .get(slot)
+            .unwrap()
+            .is_replay_cancel_requested()
+    );
+
+    insert_update_parent_slot(&blockstore, slot, 3, 0, BlockId::new_unique(), 32);
+    let (sender, receiver) = bounded(1);
+    sender.send(UpdateParentSignal { slot }).unwrap();
+    handle_update_parent_interrupts(
+        &Pubkey::new_unique(),
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        &receiver,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // A bank already recreated on the UpdateParent's parent stays cancelled.
+    assert_eq!(bank_forks.read().unwrap().get(slot).is_none(), restarts);
+    assert_eq!(!progress.contains_key(&slot), restarts);
+}
