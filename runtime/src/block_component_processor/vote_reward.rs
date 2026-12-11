@@ -2,12 +2,10 @@ use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
     log::info,
-    solana_account::{AccountSharedData, ReadableAccount},
+    solana_account::{AccountSharedData, WritableAccount},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
-    solana_vote::vote_account::VoteAccount,
-    solana_vote_interface::state::BlockTimestamp,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote::{vote_account::VoteAccount, vote_state_view_mut::VoteStateViewMut},
     std::{
         collections::{HashMap, HashSet, hash_map::Entry},
         num::NonZero,
@@ -59,19 +57,10 @@ pub enum RewardStateError {
     },
 }
 
-/// Data needed to operate on `VoteStateHandler`.
 #[derive(Debug)]
 struct VoteState {
-    /// The pubkey of the vote account.
     vote_pubkey: Pubkey,
-    /// Reference to actual `VoteStateHandler`.
-    handler: VoteStateHandler,
-    /// How many lamports were stored in the account.
-    lamports: u64,
-    /// How much space the account takes up.
-    space: usize,
-    /// Who owns the account.
-    owner: Pubkey,
+    account_shared_data: AccountSharedData,
 }
 
 impl VoteState {
@@ -83,64 +72,39 @@ impl VoteState {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let versions = match wincode::deserialize(account.account().data()) {
-            Ok(s) => s,
-            Err(e) => {
-                info!("wincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
-        let handler = match VoteStateHandler::try_new_from_vote_state_versions(versions) {
-            Ok(h) => h,
-            Err(e) => {
-                info!("VoteStateHandler::try_new() for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
+        let mut account_shared_data = account.account().clone();
+        // this will be created on demand as needed below. Validate that this succeeds.
+        VoteStateViewMut::new_v4(account_shared_data.data_as_mut_slice()).ok()?;
         Some(Self {
             vote_pubkey,
-            handler,
-            lamports: account.lamports(),
-            space: account.account().data().len(),
-            owner: *account.owner(),
+            account_shared_data,
         })
     }
 
-    fn serialize(self) -> Option<(Pubkey, AccountSharedData)> {
-        match self.handler.serialize_padded(self.space) {
-            Ok(data) => {
-                let updated_account =
-                    AccountSharedData::new_with_data(self.lamports, data, &self.owner);
-                Some((self.vote_pubkey, updated_account))
-            }
-            Err(e) => {
-                info!(
-                    "serializing account vote_pubkey={} failed with {e}",
-                    self.vote_pubkey
-                );
-                None
-            }
-        }
+    fn serialize(self) -> (Pubkey, AccountSharedData) {
+        (self.vote_pubkey, self.account_shared_data)
     }
 
     /// Updates `votes` and `last_timestamp` in the vote state.
     fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
-        let latest_voted_slot = slot
-            .max(self.handler.latest_vote_slot().unwrap_or(0))
-            .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_latest_vote_slot(latest_voted_slot);
-
-        let timestamp = slot_timestamp_ns / 1_000_000_000;
-        if timestamp > self.handler.last_timestamp().timestamp {
-            self.handler
-                .set_last_timestamp(BlockTimestamp { slot, timestamp });
-        }
+        let mut view = VoteStateViewMut::new_v4(self.account_shared_data.data_as_mut_slice())
+            .expect("validated in constructor");
+        view.maybe_update_last_timestamp(slot_timestamp_ns);
+        view.maybe_update_latest_vote_slot(slot);
     }
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
     fn maybe_update_root(&mut self, slot: Slot) {
-        let latest_root = self.handler.root_slot().unwrap_or(slot).max(slot);
-        self.handler.set_root_slot(Some(latest_root));
+        let mut view = VoteStateViewMut::new_v4(self.account_shared_data.data_as_mut_slice())
+            .expect("validated in constructor");
+        // TODO: fix unwrap
+        view.maybe_update_root(slot).unwrap();
+    }
+
+    fn increment_credits(&mut self, epoch: Epoch, reward: NonZero<u64>) {
+        let mut view = VoteStateViewMut::new_v4(self.account_shared_data.data_as_mut_slice())
+            .expect("validated in constructor");
+        view.increment_credits(epoch, reward);
     }
 }
 
@@ -250,9 +214,7 @@ impl<'a> RewardState<'a> {
             let reward =
                 self.calculate_reward(vote_state.vote_pubkey, accumulating_leader_reward)?;
             if let Some(reward) = NonZero::new(reward) {
-                vote_state
-                    .handler
-                    .increment_credits(self.current_epoch, reward);
+                vote_state.increment_credits(self.current_epoch, reward);
             };
             Ok(true)
         } else {
@@ -264,9 +226,7 @@ impl<'a> RewardState<'a> {
     /// `leader_rewards` to the account.
     fn update_leader(&self, vote_state: &mut VoteState, leader_reward: NonZero<u64>) {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
-        vote_state
-            .handler
-            .increment_credits(self.current_epoch, leader_reward);
+        vote_state.increment_credits(self.current_epoch, leader_reward);
     }
 }
 
@@ -394,7 +354,7 @@ fn update_accounts(
 
     Ok(updated_accounts
         .into_values()
-        .filter_map(|vote_state| vote_state.serialize())
+        .map(|vote_state| vote_state.serialize())
         .collect())
 }
 
@@ -526,7 +486,8 @@ mod tests {
         solana_signer::Signer,
         solana_signer_store::encode_base2,
         solana_stake_interface::state::StakeStateV2,
-        solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
+        solana_vote_interface::state::{BlockTimestamp, VoteStateV4, VoteStateVersions},
+        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             collections::HashMap,
             sync::{Arc, RwLock},
