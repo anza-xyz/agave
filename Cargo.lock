@@ -7534,7 +7534,7 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status-client-types",
  "solana-version",
- "solana-vote-program",
+ "solana-vote-interface",
  "spl-memo-interface",
  "tempfile",
  "test-case",

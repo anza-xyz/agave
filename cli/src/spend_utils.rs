@@ -373,9 +373,9 @@ mod tests {
             request::RpcRequest,
             response::{Response, RpcResponseContext},
         },
-        solana_vote_program::{
-            vote_instruction::withdraw,
-            vote_state::{VoteStateV4, VoteStateVersions},
+        solana_vote_interface::{
+            instruction::withdraw,
+            state::{VoteStateV4, VoteStateVersions},
         },
         std::collections::HashMap,
     };

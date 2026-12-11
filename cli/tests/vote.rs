@@ -16,7 +16,7 @@ use {
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_signer::{Signer, null_signer::NullSigner},
     solana_test_validator::TestValidator,
-    solana_vote_program::vote_state::{VoteAuthorize, VoteStateV4},
+    solana_vote_interface::state::{VoteAuthorize, VoteStateV4},
     test_case::test_case,
 };
 
