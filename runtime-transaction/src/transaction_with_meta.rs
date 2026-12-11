@@ -26,13 +26,9 @@ pub trait StaticTransactionWithMeta: TransactionMeta + SVMStaticTransaction {
     /// performs numerous allocations that negatively impact performance.
     fn to_versioned_transaction(&self) -> VersionedTransaction;
 
-    /// Append canonical wire bytes. Transaction views override this to copy directly
-    /// from their input buffer without reconstructing a VersionedTransaction.
-    fn append_transaction_bytes(&self, output: &mut Vec<u8>) {
-        output.extend(
-            wincode::serialize(&self.to_versioned_transaction())
-                .expect("sanitized transaction serialization should succeed"),
-        );
+    /// Appends the canonical wire encoding of this transaction to `output`.
+    fn append_transaction_bytes(&self, output: &mut Vec<u8>) -> wincode::WriteResult<()> {
+        wincode::serialize_into(output, &self.to_versioned_transaction())
     }
 
     /// Returns the serialized transaction size in bytes.

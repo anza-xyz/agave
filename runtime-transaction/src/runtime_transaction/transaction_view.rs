@@ -182,8 +182,9 @@ impl<D: AsRef<[u8]>> StaticTransactionWithMeta for RuntimeTransaction<SanitizedT
         to_versioned_transaction(&self.transaction)
     }
 
-    fn append_transaction_bytes(&self, output: &mut Vec<u8>) {
+    fn append_transaction_bytes(&self, output: &mut Vec<u8>) -> wincode::WriteResult<()> {
         output.extend_from_slice(self.transaction.data());
+        Ok(())
     }
 
     fn serialized_size(&self) -> usize {
@@ -196,8 +197,9 @@ impl<D: AsRef<[u8]>> StaticTransactionWithMeta for RuntimeTransaction<ResolvedTr
         to_versioned_transaction(&self.transaction)
     }
 
-    fn append_transaction_bytes(&self, output: &mut Vec<u8>) {
+    fn append_transaction_bytes(&self, output: &mut Vec<u8>) -> wincode::WriteResult<()> {
         output.extend_from_slice(self.transaction.data());
+        Ok(())
     }
 
     fn serialized_size(&self) -> usize {
@@ -353,7 +355,9 @@ mod tests {
             )
             .unwrap();
             let mut copied = vec![99];
-            runtime_transaction.append_transaction_bytes(&mut copied);
+            runtime_transaction
+                .append_transaction_bytes(&mut copied)
+                .unwrap();
             assert_eq!(&copied[1..], bytes.as_slice());
             assert_eq!(copied[0], 99);
             let runtime_transaction = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
@@ -364,7 +368,9 @@ mod tests {
             .unwrap();
 
             let mut copied = vec![99];
-            runtime_transaction.append_transaction_bytes(&mut copied);
+            runtime_transaction
+                .append_transaction_bytes(&mut copied)
+                .unwrap();
             assert_eq!(&copied[1..], bytes.as_slice());
             assert_eq!(copied[0], 99);
             let versioned_transaction = runtime_transaction.to_versioned_transaction();

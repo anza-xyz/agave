@@ -68,7 +68,7 @@ fn benchmark(c: &mut Criterion) {
                             bytes.len().checked_mul(count).unwrap(),
                         );
                         for _ in 0..count {
-                            batch.push(black_box(&view), Ok(()));
+                            batch.push(black_box(&view), Ok(())).unwrap();
                         }
                         black_box(batch);
                     })
@@ -87,9 +87,9 @@ fn benchmark(c: &mut Criterion) {
                             bytes.len().checked_mul(count).unwrap(),
                         );
                         for _ in 0..count {
-                            batch.push(black_box(&view), Ok(()));
+                            batch.push(black_box(&view), Ok(())).unwrap();
                         }
-                        notifier.notify_transactions(batch, 0);
+                        notifier.notify_transactions(batch).unwrap();
                         black_box(receiver.try_recv().unwrap());
                     })
                 },
