@@ -175,6 +175,7 @@ solana-unified-scheduler-logic = { workspace = true }
 solana-version = { workspace = true }
 solana-vote = { workspace = true }
 solana-vote-interface = { workspace = true, features = ["wincode"] }
+solana-vote-keys = { workspace = true }
 solana-vote-program = { workspace = true }
 spl-generic-token = { workspace = true }
 static_assertions = { workspace = true }
