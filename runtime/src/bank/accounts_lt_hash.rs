@@ -1,10 +1,6 @@
 use {
     super::Bank,
-<<<<<<< HEAD
-=======
-    agave_worker_pool::{WorkerPool, WorkerPoolConfig},
     bitvec::vec::BitVec,
->>>>>>> 750c081 (runtime: perf: defer lt hashing of modified accounts (#17372))
     crossbeam_queue::SegQueue,
     crossbeam_utils::{
         CachePadded,
@@ -296,9 +292,9 @@ impl Bank {
                 // The previous version was enqueued on the first write.
                 AccountsLtHashUpdate::new(*address, None, curr_account)
             });
-            async_progress.add_deduped_count(2 * num_written_accounts);
-            async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
+            async_progress.add_deduped_count(num_written_accounts);
+            async_progress.spawn_chunked(
+                accounts_hasher_thread_pool(),
                 updates,
                 chunk_len(num_written_accounts),
             );
