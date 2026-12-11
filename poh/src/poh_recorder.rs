@@ -272,12 +272,17 @@ impl PohRecorder {
         self.shared_leader_state.store(new_state);
     }
 
+    /// Flush entries already sent to broadcast at a boundary sealed by the record channel.
+    pub fn end_batch(&self) -> Result<()> {
+        self.send_recorder_message(RecorderMessage::EndBatch)
+    }
+
     /// Send the block marker to be broadcast
     pub fn send_marker(&mut self, marker: VersionedBlockMarker) -> Result<()> {
         self.send_recorder_message(RecorderMessage::Marker(marker))
     }
 
-    fn send_recorder_message(&mut self, message: RecorderMessage) -> Result<()> {
+    fn send_recorder_message(&self, message: RecorderMessage) -> Result<()> {
         let working_bank = self
             .working_bank
             .as_ref()
@@ -295,7 +300,7 @@ impl PohRecorder {
         Ok(())
     }
 
-    /// Records a transaction entry with the FEC batch decision made at reservation.
+    /// Records a transaction entry with the FEC batch decision from the record channel.
     pub fn record(
         &mut self,
         bank_id: BankId,
@@ -855,7 +860,9 @@ mod tests {
                     entries.push(entry);
                 }
                 RecorderMessage::Marker(marker) => markers.push((entries.len(), marker)),
-                RecorderMessage::SlotStart => panic!("unexpected slot start"),
+                RecorderMessage::SlotStart | RecorderMessage::EndBatch => {
+                    panic!("unexpected control message")
+                }
             }
         }
 

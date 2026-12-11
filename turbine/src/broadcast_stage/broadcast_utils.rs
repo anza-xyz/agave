@@ -44,6 +44,7 @@ pub(super) fn recv_slot_components(
     let mut entries = Vec::new();
     let item = loop {
         match current.message {
+            RecorderMessage::EndBatch => {} // A flush with no preceding entries.
             RecorderMessage::SlotStart => break BroadcastItem::SlotStart,
             RecorderMessage::Marker(marker) => {
                 break BroadcastItem::Component(BlockComponent::BlockMarker(marker));
@@ -60,12 +61,11 @@ pub(super) fn recv_slot_components(
         if next.bank.slot() != current.bank.slot() {
             warn!("Broadcast for slot: {} interrupted", current.bank.slot());
             entries.clear();
-        } else if matches!(
-            next.message,
-            RecorderMessage::Marker(_) | RecorderMessage::SlotStart
-        ) {
-            // Emit the open batch before its slot's control message.
-            *carryover_message = Some(next);
+        } else if !entries.is_empty() && !matches!(next.message, RecorderMessage::Entry { .. }) {
+            // Consume the flush. Other control messages follow the batch as separate items.
+            if !matches!(next.message, RecorderMessage::EndBatch) {
+                *carryover_message = Some(next);
+            }
             break BroadcastItem::Component(BlockComponent::EntryBatch(entries));
         }
         current = next;
@@ -174,10 +174,17 @@ mod tests {
     #[test]
     fn test_recv_slot_components_respects_ends_batch() {
         let (genesis_config, bank, _bank_forks, tx) = setup_test();
-        let (sender, receiver) = bounded(3);
+        let (sender, receiver) = bounded(5);
+        sender
+            .send(working_bank_message(
+                &bank,
+                RecorderMessage::EndBatch,
+                false,
+            ))
+            .unwrap();
         let mut hash = genesis_config.hash();
         // A large entry can leave a batch open, and a small one can close it.
-        let entries = [(512, false), (1, true), (1, true)].map(|(num_txs, ends_batch)| {
+        let entries = [(512, false), (1, true), (1, false)].map(|(num_txs, ends_batch)| {
             let entry = Entry::new(&hash, 1, vec![tx.clone(); num_txs]);
             hash = entry.hash;
             let message = RecorderMessage::Entry {
@@ -189,6 +196,13 @@ mod tests {
                 .unwrap();
             entry
         });
+        sender
+            .send(working_bank_message(
+                &bank,
+                RecorderMessage::EndBatch,
+                false,
+            ))
+            .unwrap();
         drop(sender);
 
         for expected in [&entries[..2], &entries[2..]] {
