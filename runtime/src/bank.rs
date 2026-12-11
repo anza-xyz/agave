@@ -2468,6 +2468,13 @@ impl Bank {
             != 0
     }
 
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn is_quiesce_requested(&self) -> bool {
+        self.transaction_execution_gate.state.load(Acquire)
+            & TransactionExecutionGate::QUIESCE_REQUESTED
+            != 0
+    }
+
     /// Rejects new transaction execution and waits for admitted execution and commits to finish.
     pub fn quiesce_transaction_execution(&self) {
         // Signal no new work should be started

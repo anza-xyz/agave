@@ -12092,13 +12092,16 @@ fn test_quiesce_and_request_replay_cancel_are_independent() {
     // Quiescing a bank whose replay was cancelled keeps both requests.
     let bank = Bank::new_from_parent(parent.clone(), SlotLeader::default(), 1);
     bank.request_replay_cancel();
+    assert!(!bank.is_quiesce_requested());
     bank.quiesce_transaction_execution();
+    assert!(bank.is_quiesce_requested());
     assert!(bank.is_replay_cancel_requested());
     assert!(bank.try_enter_transaction_execution().is_none());
 
     // Quiescing doesn't request a replay cancel.
     let bank = Bank::new_from_parent(parent, SlotLeader::default(), 2);
     bank.quiesce_transaction_execution();
+    assert!(bank.is_quiesce_requested());
     assert!(!bank.is_replay_cancel_requested());
     assert!(bank.try_enter_transaction_execution().is_none());
 }

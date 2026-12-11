@@ -2707,7 +2707,7 @@ fn test_process_finalized_blocks() {
 }
 
 #[test]
-fn test_cancelled_bank_is_never_completed() {
+fn test_complete_cancelled_bank_is_not_frozen() {
     let AlpenglowReplayComponents {
         blockstore,
         bank_forks,
