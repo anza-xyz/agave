@@ -101,9 +101,6 @@ pub const CLOSE_PROGRAM_WARNING: &str = "WARNING! Closed programs cannot be recr
 /// Time taken by confirmation engine between checks. See
 /// [SendAndConfirmConfigV3::check_interval]
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Time buffer between consequent transaction being sent . See
-/// [SendAndConfirmConfigV3::send_interval]
-const SEND_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProgramCliCommand {
@@ -120,6 +117,7 @@ pub enum ProgramCliCommand {
         skip_fee_check: bool,
         compute_unit_price: Option<u64>,
         max_sign_attempts: usize,
+        send_interval: Duration,
         auto_extend: bool,
         use_rpc: bool,
         generate_ephemeral_program_id: bool,
@@ -145,6 +143,7 @@ pub enum ProgramCliCommand {
         skip_fee_check: bool,
         compute_unit_price: Option<u64>,
         max_sign_attempts: usize,
+        send_interval: Duration,
         use_rpc: bool,
         skip_feature_verification: bool,
     },
@@ -310,6 +309,21 @@ impl ProgramSubCommands for App<'_, '_> {
                                      transactions are confirmed,whichever comes first.",
                                 ),
                         )
+                        .arg(
+                            Arg::with_name("send_interval_ms")
+                                .long("send-interval-ms")
+                                .value_name("MILLISECONDS")
+                                .takes_value(true)
+                                .validator(is_parsable::<u64>)
+                                .default_value("5")
+                                .help(
+                                    "Delay between consecutive write transactions within a send \
+                                     pass, which caps the send rate at 1000 / interval TPS. The \
+                                     default of 5 ms allows about 200 TPS. Applies to both the \
+                                     TPU and --use-rpc transports, and to TPU resends. Use 0 to \
+                                     disable throttling.",
+                                ),
+                        )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
                             "Send write transactions to the configured RPC instead of validator \
                              TPUs",
@@ -436,6 +450,21 @@ impl ProgramSubCommands for App<'_, '_> {
                                      which means using the default value of 5 will lead to \
                                      sending transactions for at least 5 minutes or until all \
                                      transactions are confirmed,whichever comes first.",
+                                ),
+                        )
+                        .arg(
+                            Arg::with_name("send_interval_ms")
+                                .long("send-interval-ms")
+                                .value_name("MILLISECONDS")
+                                .takes_value(true)
+                                .validator(is_parsable::<u64>)
+                                .default_value("5")
+                                .help(
+                                    "Delay between consecutive write transactions within a send \
+                                     pass, which caps the send rate at 1000 / interval TPS. The \
+                                     default of 5 ms allows about 200 TPS. Applies to both the \
+                                     TPU and --use-rpc transports, and to TPU resends. Use 0 to \
+                                     disable throttling.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
@@ -761,6 +790,8 @@ pub fn parse_program_subcommand(
 
             let compute_unit_price = value_of(matches, "compute_unit_price");
             let max_sign_attempts = value_of(matches, "max_sign_attempts").unwrap();
+            let send_interval =
+                Duration::from_millis(value_of(matches, "send_interval_ms").unwrap());
 
             let auto_extend = !matches.is_present("no_auto_extend");
             if !auto_extend {
@@ -788,6 +819,7 @@ pub fn parse_program_subcommand(
                     skip_fee_check,
                     compute_unit_price,
                     max_sign_attempts,
+                    send_interval,
                     use_rpc: matches.is_present("use_rpc"),
                     auto_extend,
                     generate_ephemeral_program_id: matches
@@ -869,6 +901,8 @@ pub fn parse_program_subcommand(
 
             let compute_unit_price = value_of(matches, "compute_unit_price");
             let max_sign_attempts = value_of(matches, "max_sign_attempts").unwrap();
+            let send_interval =
+                Duration::from_millis(value_of(matches, "send_interval_ms").unwrap());
             let skip_feature_verify = matches.is_present("skip_feature_verify");
 
             CliCommandInfo {
@@ -884,6 +918,7 @@ pub fn parse_program_subcommand(
                     skip_fee_check,
                     compute_unit_price,
                     max_sign_attempts,
+                    send_interval,
                     use_rpc: matches.is_present("use_rpc"),
                     skip_feature_verification: skip_feature_verify,
                 }),
@@ -1094,6 +1129,7 @@ pub async fn process_program_subcommand(
             skip_fee_check,
             compute_unit_price,
             max_sign_attempts,
+            send_interval,
             auto_extend,
             use_rpc,
             generate_ephemeral_program_id,
@@ -1114,6 +1150,7 @@ pub async fn process_program_subcommand(
                 *skip_fee_check,
                 *compute_unit_price,
                 *max_sign_attempts,
+                *send_interval,
                 *auto_extend,
                 *use_rpc,
                 *generate_ephemeral_program_id,
@@ -1155,6 +1192,7 @@ pub async fn process_program_subcommand(
             skip_fee_check,
             compute_unit_price,
             max_sign_attempts,
+            send_interval,
             use_rpc,
             skip_feature_verification,
         } => {
@@ -1170,6 +1208,7 @@ pub async fn process_program_subcommand(
                 *skip_fee_check,
                 *compute_unit_price,
                 *max_sign_attempts,
+                *send_interval,
                 *use_rpc,
                 *skip_feature_verification,
             )
@@ -1338,6 +1377,7 @@ async fn process_program_deploy(
     skip_fee_check: bool,
     compute_unit_price: Option<u64>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     auto_extend: bool,
     use_rpc: bool,
     generate_ephemeral_program_id: bool,
@@ -1522,6 +1562,7 @@ async fn process_program_deploy(
             skip_fee_check,
             compute_unit_price,
             max_sign_attempts,
+            send_interval,
             use_rpc,
         )
         .await
@@ -1541,6 +1582,7 @@ async fn process_program_deploy(
             skip_fee_check,
             compute_unit_price,
             max_sign_attempts,
+            send_interval,
             auto_extend,
             use_rpc,
         )
@@ -1735,6 +1777,7 @@ async fn process_write_buffer(
     skip_fee_check: bool,
     compute_unit_price: Option<u64>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     use_rpc: bool,
     skip_feature_verification: bool,
 ) -> ProcessResult {
@@ -1797,6 +1840,7 @@ async fn process_write_buffer(
         skip_fee_check,
         compute_unit_price,
         max_sign_attempts,
+        send_interval,
         use_rpc,
     )
     .await;
@@ -2693,6 +2737,7 @@ async fn do_process_program_deploy(
     skip_fee_check: bool,
     compute_unit_price: Option<u64>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     use_rpc: bool,
 ) -> ProcessResult {
     let blockhash = rpc_client.get_latest_blockhash().await?;
@@ -2792,6 +2837,7 @@ async fn do_process_program_deploy(
         Some(buffer_authority_signer),
         Some(program_signers),
         max_sign_attempts,
+        send_interval,
         use_rpc,
         &compute_unit_limit,
         compute_unit_price,
@@ -2820,6 +2866,7 @@ async fn do_process_write_buffer(
     skip_fee_check: bool,
     compute_unit_price: Option<u64>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     use_rpc: bool,
 ) -> ProcessResult {
     let blockhash = rpc_client.get_latest_blockhash().await?;
@@ -2894,6 +2941,7 @@ async fn do_process_write_buffer(
         Some(buffer_authority_signer),
         None,
         max_sign_attempts,
+        send_interval,
         use_rpc,
         &compute_unit_limit,
         compute_unit_price,
@@ -2922,6 +2970,7 @@ async fn do_process_program_upgrade(
     skip_fee_check: bool,
     compute_unit_price: Option<u64>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     auto_extend: bool,
     use_rpc: bool,
 ) -> ProcessResult {
@@ -3032,6 +3081,7 @@ async fn do_process_program_upgrade(
         Some(upgrade_authority),
         Some(&[upgrade_authority]),
         max_sign_attempts,
+        send_interval,
         use_rpc,
         &compute_unit_limit,
         compute_unit_price,
@@ -3268,6 +3318,7 @@ async fn send_deploy_messages(
     write_signer: Option<&dyn Signer>,
     final_signers: Option<&[&dyn Signer]>,
     max_sign_attempts: usize,
+    send_interval: Duration,
     use_rpc: bool,
     compute_unit_limit: &ComputeUnitLimit,
     compute_unit_price: Option<u64>,
@@ -3359,7 +3410,7 @@ async fn send_deploy_messages(
                     max_sign_attempts: NonZeroUsize::new(max_sign_attempts)
                         .ok_or("--max-sign-attempts must be at least 1")?,
                     check_interval: CHECK_INTERVAL,
-                    send_interval: SEND_INTERVAL,
+                    send_interval,
                 },
             )
             .await
@@ -3585,6 +3636,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3618,6 +3670,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3653,6 +3706,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3690,6 +3744,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3726,6 +3781,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3765,6 +3821,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3800,6 +3857,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3833,6 +3891,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 1,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -3865,6 +3924,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: true,
                     generate_ephemeral_program_id: false,
@@ -3897,6 +3957,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     auto_extend: true,
                     use_rpc: false,
                     generate_ephemeral_program_id: false,
@@ -4006,6 +4067,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false,
                 }),
@@ -4035,6 +4097,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false,
                 }),
@@ -4067,6 +4130,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false,
                 }),
@@ -4102,6 +4166,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false,
                 }),
@@ -4142,6 +4207,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false,
                 }),
@@ -4175,8 +4241,38 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 10,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: false
+                }),
+                signers: vec![Box::new(read_keypair_file(&keypair_file).unwrap())],
+            }
+        );
+
+        let test_command = test_commands.clone().get_matches_from(vec![
+            "test",
+            "program",
+            "write-buffer",
+            "/Users/test/program.so",
+            "--send-interval-ms",
+            "50",
+        ]);
+        assert_eq!(
+            parse_command(&test_command, &default_signer, &mut None).unwrap(),
+            CliCommandInfo {
+                command: CliCommand::Program(ProgramCliCommand::WriteBuffer {
+                    program_location: "/Users/test/program.so".to_string(),
+                    fee_payer_signer_index: 0,
+                    buffer_signer_index: None,
+                    buffer_pubkey: None,
+                    buffer_authority_signer_index: 0,
+                    max_len: None,
+                    skip_fee_check: false,
+                    compute_unit_price: None,
+                    max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(50),
+                    use_rpc: false,
+                    skip_feature_verification: false,
                 }),
                 signers: vec![Box::new(read_keypair_file(&keypair_file).unwrap())],
             }
@@ -4203,6 +4299,7 @@ mod tests {
                     skip_fee_check: false,
                     compute_unit_price: None,
                     max_sign_attempts: 5,
+                    send_interval: Duration::from_millis(5),
                     use_rpc: false,
                     skip_feature_verification: true,
                 }),
@@ -4774,6 +4871,7 @@ mod tests {
                 skip_fee_check: false,
                 compute_unit_price: None,
                 max_sign_attempts: 5,
+                send_interval: Duration::from_millis(5),
                 auto_extend: true,
                 use_rpc: false,
                 generate_ephemeral_program_id: false,
@@ -4841,6 +4939,7 @@ mod tests {
                 skip_fee_check: false,
                 compute_unit_price: None,
                 max_sign_attempts: 5,
+                send_interval: Duration::from_millis(5),
                 auto_extend: true,
                 use_rpc: false,
                 generate_ephemeral_program_id: false,
