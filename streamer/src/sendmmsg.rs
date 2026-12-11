@@ -33,6 +33,60 @@ pub struct mmsghdr {
     pub msg_len: libc::ssize_t,
 }
 
+#[derive(Debug, Default)]
+pub struct SendPktsResult {
+    num_sent: usize,
+    bytes_sent: usize,
+    num_skipped: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_retries: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_max_retried: usize,
+}
+
+impl SendPktsResult {
+    pub fn num_sent(&self) -> usize {
+        self.num_sent
+    }
+
+    pub fn bytes_sent(&self) -> usize {
+        self.bytes_sent
+    }
+
+    pub fn num_skipped(&self) -> usize {
+        self.num_skipped
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub fn bsd_retries(&self) -> usize {
+        self.bsd_retries
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub fn bsd_max_retried(&self) -> usize {
+        self.bsd_max_retried
+    }
+
+    fn accumulate(&mut self, rhs: SendPktsResult) -> &mut Self {
+        self.num_sent += rhs.num_sent;
+        self.bytes_sent += rhs.bytes_sent;
+        self.num_skipped += rhs.num_skipped;
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        {
+            self.bsd_retries += rhs.bsd_retries;
+            self.bsd_max_retried = std::cmp::max(
+                self.bsd_max_retried,
+                if rhs.bsd_max_retried != 0 {
+                    rhs.bsd_max_retried
+                } else {
+                    self.bsd_retries
+                },
+            );
+        }
+        self
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SendPktsError {
     /// Fatal IO error during send, the socket can not be used any more.
@@ -84,19 +138,25 @@ fn check_fatal(err: io::Error) -> Result<(), SendPktsError> {
 pub fn batch_send<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
-) -> Result</*num_sent:*/ usize, SendPktsError>
+) -> Result<SendPktsResult, SendPktsError>
 where
     S: Borrow<SocketAddr>,
     &'a T: AsRef<[u8]>,
 {
-    let mut num_sent = 0;
+    let mut res = SendPktsResult::default();
     for (p, a) in packets {
         match sock.send_to(p.as_ref(), a.borrow()) {
-            Ok(_) => num_sent += 1,
-            Err(err) => check_fatal(err)?,
+            Ok(n) => {
+                res.num_sent += 1;
+                res.bytes_sent += n;
+            }
+            Err(err) => {
+                check_fatal(err)?;
+                res.num_skipped += 1;
+            }
         }
     }
-    Ok(num_sent)
+    Ok(res)
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
@@ -126,7 +186,7 @@ fn mmsghdr_for_packet(
 
 /// Send a single UDP datagram on BSD platforms, retrying in case of ENOBUFS.
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-fn single_sendmsg_retry(sock_fd: BorrowedFd, msg: &libc::msghdr) -> io::Result<(usize, i64)> {
+fn single_sendmsg_retry(sock_fd: BorrowedFd, msg: &libc::msghdr) -> io::Result<SendPktsResult> {
     // On BSD platforms such as FreeBSD and MacOS, sending on UDP sockets works
     // rather differently than Linux. UDP sends (as opposed to receives) are
     // always unbuffered and never block. As such they are always reported as
@@ -155,7 +215,12 @@ fn single_sendmsg_retry(sock_fd: BorrowedFd, msg: &libc::msghdr) -> io::Result<(
         // SAFETY: msg was validly created by batch_send_max_iov()
         let n = unsafe { libc::sendmsg(sock_fd.as_raw_fd(), msg, libc::MSG_DONTWAIT) };
         if n >= 0 {
-            return Ok((n as usize, retries as i64));
+            return Ok(SendPktsResult {
+                num_sent: 1,
+                bytes_sent: n as usize,
+                bsd_retries: retries as usize,
+                ..SendPktsResult::default()
+            });
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error().is_none_or(|e| e != libc::ENOBUFS) {
@@ -174,32 +239,29 @@ fn single_sendmsg_retry(sock_fd: BorrowedFd, msg: &libc::msghdr) -> io::Result<(
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-fn sendmmsg_retry(
-    sock: &UdpSocket,
-    hdrs: &mut [mmsghdr],
-) -> Result</*num_sent:*/ usize, SendPktsError> {
-    let mut num_sent = 0;
+fn sendmmsg_retry(sock: &UdpSocket, hdrs: &mut [mmsghdr]) -> Result<SendPktsResult, SendPktsError> {
+    let mut res = SendPktsResult::default();
 
     for hdr in hdrs.iter_mut() {
         match single_sendmsg_retry(sock.as_fd(), &hdr.msg_hdr) {
-            Ok((n, _retries)) => {
-                hdr.msg_len = n as isize;
-                num_sent += 1;
+            Ok(rhs) => {
+                hdr.msg_len = rhs.bytes_sent as isize;
+                res.accumulate(rhs);
             }
-            Err(err) => check_fatal(err)?,
+            Err(err) => {
+                check_fatal(err)?;
+                res.num_skipped += 1;
+            }
         }
     }
 
-    Ok(num_sent)
+    Ok(res)
 }
 
 #[cfg(target_os = "linux")]
-fn sendmmsg_retry(
-    sock: &UdpSocket,
-    hdrs: &mut [mmsghdr],
-) -> Result</*num_sent:*/ usize, SendPktsError> {
+fn sendmmsg_retry(sock: &UdpSocket, hdrs: &mut [mmsghdr]) -> Result<SendPktsResult, SendPktsError> {
     let sock_fd = sock.as_raw_fd();
-    let mut num_sent = 0;
+    let mut res = SendPktsResult::default();
 
     let mut pkts = &mut *hdrs;
     while !pkts.is_empty() {
@@ -207,19 +269,25 @@ fn sendmmsg_retry(
             -1 => {
                 check_fatal(io::Error::last_os_error())?;
                 // skip over the failing packet
+                res.num_skipped += 1;
                 1_usize
             }
             n => {
                 // if we fail to send all packets we advance to the failing
                 // packet and retry in order to capture the error code
-                num_sent += n as usize;
-                n as usize
+                debug_assert!(n >= 0);
+                let n = n as usize;
+                res.num_sent += n;
+                for pkt in pkts.iter().take(n) {
+                    res.bytes_sent += pkt.msg_len as usize;
+                }
+                n
             }
         };
         pkts = &mut pkts[npkts..];
     }
 
-    Ok(num_sent)
+    Ok(res)
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
@@ -232,7 +300,7 @@ const MAX_IOV: usize = libc::UIO_MAXIOV as usize;
 fn batch_send_max_iov<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
-) -> Result</*num_sent:*/ usize, SendPktsError>
+) -> Result<SendPktsResult, SendPktsError>
 where
     S: Borrow<SocketAddr>,
     &'a T: AsRef<[u8]>,
@@ -281,22 +349,22 @@ where
 pub fn batch_send<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
-) -> Result</*num_sent:*/ usize, SendPktsError>
+) -> Result<SendPktsResult, SendPktsError>
 where
     S: Borrow<SocketAddr>,
     &'a T: AsRef<[u8]>,
 {
     let mut packets = packets.into_iter();
-    let mut num_sent = 0;
+    let mut res = SendPktsResult::default();
     loop {
         let chunk = packets.by_ref().take(MAX_IOV);
         if chunk.len() == 0 {
             break;
         }
         // On error the socket is dead, do not bother with the remaining chunks.
-        num_sent += batch_send_max_iov(sock, chunk)?;
+        res.accumulate(batch_send_max_iov(sock, chunk)?);
     }
-    Ok(num_sent)
+    Ok(res)
 }
 
 /// Send the same `packet` to every destination in `dests`.
@@ -307,7 +375,7 @@ pub fn multi_target_send<S, T>(
     sock: &UdpSocket,
     packet: T,
     dests: &[S],
-) -> Result</*num_sent:*/ usize, SendPktsError>
+) -> Result<SendPktsResult, SendPktsError>
 where
     S: Borrow<SocketAddr>,
     T: AsRef<[u8]>,
@@ -344,7 +412,9 @@ mod tests {
         let packets: Vec<_> = (0..32).map(|_| vec![0u8; PACKET_DATA_SIZE]).collect();
         let packet_refs: Vec<_> = packets.iter().map(|p| (&p[..], &addr)).collect();
 
-        let num_sent = batch_send(&sender, packet_refs).expect("socket should be usable");
+        let num_sent = batch_send(&sender, packet_refs)
+            .expect("socket should be usable")
+            .num_sent;
         assert_eq!(num_sent, 32);
 
         let mut packets = BytesPacketBatch::with_capacity(32);
@@ -375,7 +445,9 @@ mod tests {
             })
             .collect();
 
-        let num_sent = batch_send(&sender, packet_refs).expect("socket should be usable");
+        let num_sent = batch_send(&sender, packet_refs)
+            .expect("socket should be usable")
+            .num_sent;
         assert_eq!(num_sent, 32);
 
         let mut packets = BytesPacketBatch::with_capacity(32);
@@ -405,7 +477,8 @@ mod tests {
 
         let payload: &[u8] = &[];
         let num_sent = multi_target_send(&sender, payload, &[&addr, &addr2, &addr3, &addr4])
-            .expect("socket should be usable");
+            .expect("socket should be usable")
+            .num_sent;
         assert_eq!(num_sent, 4);
 
         let mut packets = BytesPacketBatch::with_capacity(32);
@@ -439,12 +512,12 @@ mod tests {
 
         let sender = bind_to_localhost_unique().expect("should bind - sender");
         assert_matches!(
-            batch_send(&sender, packet_refs),
+            batch_send(&sender, packet_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 2),
             "a destination with a mismatched IP version must be skipped, not fatal"
         );
         assert_matches!(
-            multi_target_send(&sender, &packets[0], &dest_refs),
+            multi_target_send(&sender, &packets[0], &dest_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 2),
             "a destination with a mismatched IP version must be skipped, not fatal"
         );
@@ -466,7 +539,7 @@ mod tests {
             (&packets[4][..], &ipv4local),
         ];
         assert_matches!(
-            batch_send(&sender, packet_refs),
+            batch_send(&sender, packet_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 3),
             "unreachable destinations in the middle of a batch must be skipped, not fatal"
         );
@@ -480,7 +553,7 @@ mod tests {
             (&packets[4][..], &ipv4broadcast),
         ];
         assert_matches!(
-            batch_send(&sender, packet_refs),
+            batch_send(&sender, packet_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 2),
             "unreachable destinations at the edges of a batch must be skipped, not fatal"
         );
@@ -494,7 +567,7 @@ mod tests {
             (&packets[4][..], &ipv4local),
         ];
         assert_matches!(
-            batch_send(&sender, packet_refs),
+            batch_send(&sender, packet_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 3),
             "consecutive unreachable destinations must be skipped, not fatal"
         );
@@ -508,7 +581,7 @@ mod tests {
             &ipv4local,
         ];
         assert_matches!(
-            multi_target_send(&sender, &packets[0], &dest_refs),
+            multi_target_send(&sender, &packets[0], &dest_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 3),
             "unreachable destinations in the middle of a batch must be skipped, not fatal"
         );
@@ -522,7 +595,7 @@ mod tests {
             &ipv4broadcast,
         ];
         assert_matches!(
-            multi_target_send(&sender, &packets[0], &dest_refs),
+            multi_target_send(&sender, &packets[0], &dest_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 2),
             "unreachable destinations at the edges of a batch must be skipped, not fatal"
         );
@@ -536,14 +609,14 @@ mod tests {
 
         let packet_refs: Vec<_> = packets.iter().map(|p| (&p[..], &ipv4broadcast)).collect();
         assert_matches!(
-            batch_send(&sender, packet_refs),
+            batch_send(&sender, packet_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 0),
             "a usable socket must not report an error even if no destination is reachable"
         );
 
         let dest_refs: Vec<_> = vec![&ipv4broadcast, &ipv4broadcast, &ipv4broadcast];
         assert_matches!(
-            multi_target_send(&sender, &packets[0], &dest_refs),
+            multi_target_send(&sender, &packets[0], &dest_refs).map(|r| r.num_sent),
             Ok(/*num_sent:*/ 0),
             "a usable socket must not report an error even if no destination is reachable"
         );
@@ -569,7 +642,10 @@ mod tests {
         let packet_refs: Vec<_> = packets.iter().map(|p| (&p[..], &addr)).collect();
 
         match batch_send(&not_a_socket, packet_refs) {
-            Ok(num_sent) => panic!("a send on a non-socket fd must fail, sent {num_sent}"),
+            Ok(res) => panic!(
+                "a send on a non-socket fd must fail, sent {0}",
+                res.num_sent
+            ),
             Err(SendPktsError::IoError(ioerror)) => {
                 assert_eq!(ioerror.raw_os_error(), Some(libc::ENOTSOCK));
             }
