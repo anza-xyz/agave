@@ -16,12 +16,12 @@ use {
 
 /// The chain of blocks from the latest finalized block down to the root.
 ///
-/// All finalized blocks are on one chain, so only the latest one matters. Its chain is discovered
-/// by following parent links down from it: from the frozen bank of a chain block if there is one,
-/// and from blockstore otherwise. Each link is read once. Ancestry that blockstore doesn't have
-/// yet proves nothing: discovery stops there and resumes on a later update, once turbine or
-/// repair has supplied it. Links already known are kept when a newer block is finalized, since
-/// they are on its chain too.
+/// All finalized blocks are on one chain, which ends at the latest one. The chain is discovered by
+/// following parent links down from every finalized block: from the frozen bank of a chain block
+/// if there is one, and from blockstore otherwise. Each link is read once. Ancestry that
+/// blockstore doesn't have yet proves nothing: discovery stops there and resumes on a later
+/// update, once turbine or repair has supplied it. Older finalized blocks are chain blocks too, so
+/// links below them can be discovered while the ancestry of newer ones is still missing.
 #[derive(Default)]
 pub(crate) struct FinalizedChain {
     root: Slot,
@@ -43,13 +43,14 @@ struct ChainBlock {
 }
 
 impl FinalizedChain {
-    /// Prunes the chain at `root`, switches to `finalized` if it is newer than the latest
-    /// finalized block, and discovers as many links as available.
+    /// Prunes the chain at `root`, adds the `finalized` blocks to it, switches to the newest of
+    /// them if it is newer than the latest finalized block, and discovers as many links as
+    /// available.
     ///
     /// Returns whether the set of excluded blocks may have grown.
     pub(crate) fn update(
         &mut self,
-        finalized: Option<(Block, Instant)>,
+        finalized: impl IntoIterator<Item = (Block, Instant)>,
         blockstore: &Blockstore,
         bank_forks: &RwLock<BankForks>,
         root: Slot,
@@ -65,17 +66,21 @@ impl FinalizedChain {
         }
 
         let mut changed = false;
-        if let Some((block, finalized_at)) = finalized
-            && block.slot > root
-            && self
+        for (block, finalized_at) in finalized {
+            if block.slot <= root {
+                continue;
+            }
+            if self
                 .latest_finalized_block
                 .as_ref()
                 .is_none_or(|latest| block.slot > latest.block.slot)
-        {
-            self.latest_finalized_block = Some(LatestFinalizedBlock {
-                block,
-                finalized_at,
-            });
+            {
+                self.latest_finalized_block = Some(LatestFinalizedBlock {
+                    block,
+                    finalized_at,
+                });
+                changed = true;
+            }
             if self
                 .links
                 .get(&block.slot)
@@ -88,7 +93,6 @@ impl FinalizedChain {
                 block_id: block.block_id,
                 parent_slot: None,
             });
-            changed = true;
         }
 
         let frontier: Vec<Slot> = self
@@ -319,9 +323,9 @@ pub(crate) mod tests {
             }
         }
 
-        fn update(&mut self, finalized: Option<Block>, root: Slot) -> bool {
+        fn update(&mut self, finalized: impl IntoIterator<Item = Block>, root: Slot) -> bool {
             self.chain.update(
-                finalized.map(|block| (block, Instant::now())),
+                finalized.into_iter().map(|block| (block, Instant::now())),
                 &self.blockstore,
                 &self.bank_forks,
                 root,
@@ -395,7 +399,7 @@ pub(crate) mod tests {
         // A parent without a block ID can't be decided.
         assert!(!ctx.chain.excludes(3, &bank2_unknown));
 
-        // Older finalized blocks are ignored.
+        // An older finalized block doesn't replace the latest one.
         assert!(!ctx.update(Some(Block::new_unique(1)), 0));
         assert!(!ctx.chain.excludes(3, &bank2));
         assert!(ctx.chain.excludes(3, &bank1));
@@ -429,5 +433,39 @@ pub(crate) mod tests {
         store_parent(&ctx.blockstore, block8, block4);
         assert!(ctx.update(None, 0));
         assert!(ctx.chain.excludes(5, &ctx.bank0));
+    }
+
+    #[test]
+    fn test_finalized_chain_discovers_links_below_older_finalized_blocks() {
+        let mut ctx = TestContext::new();
+        let block0 = Block {
+            slot: 0,
+            block_id: BlockId::default(),
+        };
+        let [block2, block4, block6, block8, block10] = [2, 4, 6, 8, 10].map(Block::new_unique);
+        let bank0 = ctx.bank0.clone();
+        store_parent(&ctx.blockstore, block8, block6);
+        store_parent(&ctx.blockstore, block6, block4);
+
+        // Blocks 6, 8 and 10 are finalized together, but block 10's ancestry is missing. The links
+        // below block 8 still exclude slots 5 and 7, while slot 9 can't be decided yet.
+        assert!(ctx.update([block6, block8, block10], 0));
+        assert!(ctx.chain.excludes(5, &bank0));
+        assert!(ctx.chain.excludes(7, &bank0));
+        assert!(!ctx.chain.excludes(9, &bank0));
+        assert!(!ctx.chain.excludes(3, &bank0));
+
+        // An older finalized block reported later also supplies links.
+        store_parent(&ctx.blockstore, block2, block0);
+        assert!(ctx.update(Some(block2), 0));
+        assert!(ctx.chain.excludes(1, &bank0));
+        assert!(!ctx.chain.excludes(3, &bank0));
+
+        // The remaining links connect the segments.
+        store_parent(&ctx.blockstore, block4, block2);
+        store_parent(&ctx.blockstore, block10, block8);
+        assert!(ctx.update(None, 0));
+        assert!(ctx.chain.excludes(3, &bank0));
+        assert!(ctx.chain.excludes(9, &bank0));
     }
 }

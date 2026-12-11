@@ -1433,8 +1433,8 @@ impl ReplayStage {
 
     /// Cancels replay of the banks that finality excludes.
     ///
-    /// Only the latest finalized block matters: its chain down to the root is cached, and
-    /// extended as blockstore supplies ancestry whenever a block is finalized, or every
+    /// The finalized chain down to the root is cached, and extended from every finalized block as
+    /// blockstore supplies ancestry, whenever a block is finalized, or every
     /// `FINALIZED_CHAIN_UPDATE_INTERVAL` otherwise. Existing banks are checked whenever the chain
     /// changes. Banks that don't exist yet are checked by `generate_new_bank_forks`.
     ///
@@ -1464,10 +1464,7 @@ impl ReplayStage {
         }
         *last_finalized_chain_update = Instant::now();
         let root = bank_forks.read().unwrap().root();
-        let latest = finalized_blocks
-            .into_iter()
-            .max_by_key(|(block, _)| block.slot);
-        if !finalized_chain.update(latest, blockstore, bank_forks, root) {
+        if !finalized_chain.update(finalized_blocks, blockstore, bank_forks, root) {
             return;
         }
         let Some(finalized_at) = finalized_chain.finalized_at() else {
