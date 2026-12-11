@@ -21,7 +21,7 @@ use {
         consensus_message::{Block, BlockId},
         reward_certificate::{NotarRewardCertificate, SkipRewardCertificate},
     },
-    crossbeam_channel::{Receiver, Sender, select_biased},
+    crossbeam_channel::{Receiver, Sender, select_biased, tick},
     solana_clock::Slot,
     solana_entry::block_component::{BlockFooterV1, UpdateParentV1, VersionedBlockMarker},
     solana_gossip::cluster_info::ClusterInfo,
@@ -771,6 +771,7 @@ fn record_and_complete_block(
     block_timer: &mut Instant,
     block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
+    let flush_timer = tick(Duration::from_millis(50));
     let mut accumulated_txs = vec![];
     let window_has_moved_on = loop {
         if ctx.exit.load(Ordering::Relaxed) {
@@ -825,6 +826,12 @@ fn record_and_complete_block(
                     block_timer,
                 )? {
                     break true;
+                }
+                continue;
+            },
+            recv(flush_timer) -> _ => {
+                if ctx.record_receiver.end_open_batch() {
+                    ctx.poh_recorder.read().unwrap().end_batch()?;
                 }
                 continue;
             },
@@ -1216,6 +1223,10 @@ fn shutdown_and_drain_record_receiver(
         )?;
     }
 
+    // Reward certificates and parent replay can block after the drain.
+    if record_receiver.end_open_batch() {
+        poh_recorder.read().unwrap().end_batch()?;
+    }
     Ok(())
 }
 
@@ -1979,6 +1990,57 @@ mod tests {
         assert!(ctx.bank_forks.read().unwrap().get(2).is_none());
         assert!(ctx.record_receiver.is_shutdown());
         assert!(ctx.record_receiver.is_safe_to_restart());
+    }
+
+    #[test]
+    fn test_open_batch_flushes_while_slot_is_idle() {
+        let leader = Pubkey::new_unique();
+        let TestFixture {
+            mut ctx,
+            root_bank,
+            record_sender,
+            entry_receiver,
+            leader_window_info_sender,
+            ..
+        } = TestFixture::new(leader, leader, None, (1, 1));
+        create_and_insert_leader_bank(1, root_bank, &mut ctx).unwrap();
+        let bank_id = ctx.poh_recorder.read().unwrap().bank().unwrap().bank_id();
+
+        std::thread::scope(|scope| {
+            let recording = scope.spawn(|| {
+                record_and_complete_block(
+                    &mut ctx,
+                    &mut SlotMetrics::new(1, true),
+                    1,
+                    None,
+                    None,
+                    &mut Instant::now(),
+                    Duration::from_secs(10),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let next = || {
+                let (_, (message, _)) = entry_receiver.recv_deadline(deadline).unwrap();
+                message
+            };
+            assert!(matches!(next(), RecorderMessage::SlotStart));
+            for lamports in 1..=2 {
+                record_sender
+                    .try_send(test_record(bank_id, versioned_transfer(lamports)))
+                    .unwrap();
+                let RecorderMessage::Entry { ends_batch, .. } = next() else {
+                    panic!("expected a recorded entry");
+                };
+                if !ends_batch {
+                    assert!(matches!(next(), RecorderMessage::EndBatch));
+                }
+            }
+            drop(leader_window_info_sender);
+            assert!(matches!(
+                recording.join().unwrap(),
+                Err(PohRecorderError::ChannelDisconnected)
+            ));
+        });
     }
 
     #[test]

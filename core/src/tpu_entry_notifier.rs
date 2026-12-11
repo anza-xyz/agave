@@ -101,7 +101,7 @@ impl TpuEntryNotifier {
         let index = *current_index;
 
         match &message {
-            RecorderMessage::SlotStart => {}
+            RecorderMessage::SlotStart | RecorderMessage::EndBatch => {}
             RecorderMessage::Entry { entry, .. } => {
                 let entry_summary = EntrySummary {
                     num_hashes: entry.num_hashes,

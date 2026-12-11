@@ -44,6 +44,7 @@ pub(super) fn recv_slot_components(
     let item = loop {
         assert!(tick_height <= bank.max_tick_height());
         match message {
+            RecorderMessage::EndBatch => {} // A flush with no preceding entries.
             RecorderMessage::SlotStart => break BroadcastItem::SlotStart,
             RecorderMessage::Marker(marker) => {
                 break BroadcastItem::Component(BlockComponent::BlockMarker(marker));
@@ -60,12 +61,11 @@ pub(super) fn recv_slot_components(
         if next_bank.slot() != bank.slot() {
             warn!("Broadcast for slot: {} interrupted", bank.slot());
             entries.clear();
-        } else if matches!(
-            next_message,
-            RecorderMessage::Marker(_) | RecorderMessage::SlotStart
-        ) {
-            // Emit the open batch before its slot's control message.
-            *carryover_message = Some((next_bank, (next_message, next_height)));
+        } else if !entries.is_empty() && !matches!(next_message, RecorderMessage::Entry { .. }) {
+            // Consume the flush. Other control messages follow the batch as separate items.
+            if !matches!(next_message, RecorderMessage::EndBatch) {
+                *carryover_message = Some((next_bank, (next_message, next_height)));
+            }
             break BroadcastItem::Component(BlockComponent::EntryBatch(entries));
         }
         (bank, message, tick_height) = (next_bank, next_message, next_height);
@@ -162,10 +162,13 @@ mod tests {
     #[test]
     fn test_recv_slot_components_respects_ends_batch() {
         let (genesis_config, bank, _bank_forks, tx) = setup_test();
-        let (sender, receiver) = bounded(3);
+        let (sender, receiver) = bounded(5);
+        sender
+            .send((bank.clone(), (RecorderMessage::EndBatch, 1)))
+            .unwrap();
         let mut hash = genesis_config.hash();
         // A large entry can leave a batch open, and a small one can close it.
-        let entries = [(512, false), (1, true), (1, true)].map(|(num_txs, ends_batch)| {
+        let entries = [(512, false), (1, true), (1, false)].map(|(num_txs, ends_batch)| {
             let entry = Entry::new(&hash, 1, vec![tx.clone(); num_txs]);
             hash = entry.hash;
             let message = RecorderMessage::Entry {
@@ -175,12 +178,14 @@ mod tests {
             sender.send((bank.clone(), (message, 1))).unwrap();
             entry
         });
+        sender.send((bank, (RecorderMessage::EndBatch, 2))).unwrap();
         drop(sender);
 
         for expected in [&entries[..2], &entries[2..]] {
             let result =
                 recv_slot_components(&receiver, &mut None, &mut ProcessShredsStats::default())
                     .unwrap();
+            assert_eq!(result.last_tick_height, 1);
             assert!(
                 matches!(result.item, BroadcastItem::Component(BlockComponent::EntryBatch(batch)) if batch == expected)
             );
