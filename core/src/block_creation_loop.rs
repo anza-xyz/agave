@@ -808,7 +808,13 @@ fn record_and_complete_block(
             block_time_left
         };
 
-        select_biased! {
+        // Give leader-window updates priority even when the next record is already buffered.
+        let select_timeout = if ctx.record_receiver.has_ready_record() {
+            Duration::ZERO
+        } else {
+            select_timeout
+        };
+        let record = select_biased! {
             recv(ctx.leader_window_info_receiver) -> msg => {
                 let info = msg.map_err(|_| PohRecorderError::ChannelDisconnected)?;
                 if process_parent_ready(
@@ -822,22 +828,24 @@ fn record_and_complete_block(
                 )? {
                     break true;
                 }
+                continue;
             },
-            recv(ctx.record_receiver.inner()) -> msg => {
-                let record = msg.map_err(|_| PohRecorderError::ChannelDisconnected)?;
-                ctx.record_receiver.on_received_record();
-
-                if optimistic_parent.is_some() {
-                    accumulated_txs.extend(record.transactions.iter().cloned());
-                }
-
-                ctx.poh_recorder.write().unwrap().record(
-                    record.bank_id,
-                    record.mixin,
-                    record.transactions,
-                )?;
+            recv(ctx.record_receiver.inner()) -> msg => match msg {
+                Ok(arrival) => ctx.record_receiver.receive(arrival),
+                Err(_) => Some(ctx.record_receiver.take_ready().ok_or(PohRecorderError::ChannelDisconnected)?),
             },
-            default(select_timeout) => {},
+            default(select_timeout) => ctx.record_receiver.take_ready(),
+        };
+        if let Some(record) = record {
+            if optimistic_parent.is_some() {
+                accumulated_txs.extend(record.transactions.iter().cloned());
+            }
+
+            ctx.poh_recorder.write().unwrap().record(
+                record.bank_id,
+                record.mixin,
+                record.transactions,
+            )?;
         }
     };
 
