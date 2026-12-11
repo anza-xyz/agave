@@ -253,6 +253,47 @@ mod tests {
     }
 
     #[test]
+    fn failed_serialization_keeps_previous_leader_batch_entries() {
+        use crate::leader_transaction_notifier::LeaderTransactionBatch;
+
+        let tx = non_vote_versioned_transaction();
+        let bytes = wincode::serialize(&tx).unwrap();
+        let keys = ReservedAccountKeys::empty_key_set();
+        let mut runtime_tx = RuntimeTransaction::<SanitizedTransaction>::try_from(
+            RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
+                tx.clone(),
+                MessageHash::Compute,
+            )
+            .unwrap(),
+            SimpleAddressLoader::Disabled,
+            &keys,
+        )
+        .unwrap();
+        let mut batch = LeaderTransactionBatch::new(42, 7, 2, bytes.len());
+        batch.push(&runtime_tx, Ok(())).unwrap();
+
+        // The instruction data length exceeds the wire format's u16 length prefix.
+        let VersionedMessage::Legacy(mut message) = tx.message else {
+            unreachable!()
+        };
+        message.instructions[0]
+            .data
+            .resize(usize::from(u16::MAX) + 1, 0);
+        runtime_tx.transaction = SanitizedTransaction::try_new_from_fields(
+            solana_message::SanitizedMessage::try_from_legacy_message(message, &keys).unwrap(),
+            Hash::default(),
+            false,
+            tx.signatures,
+        )
+        .unwrap();
+        assert!(batch.push(&runtime_tx, Ok(())).is_err());
+        assert_eq!(
+            batch.transactions().collect::<Vec<_>>(),
+            vec![(bytes.as_slice(), &Ok(()))]
+        );
+    }
+
+    #[test]
     fn test_constructor_sanitizes_input() {
         let mut invalid_message = non_vote_versioned_transaction();
         let VersionedMessage::Legacy(message) = &mut invalid_message.message else {

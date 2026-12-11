@@ -10110,6 +10110,8 @@ dependencies = [
  "ahash 0.8.12",
  "bytes",
  "criterion",
+ "crossbeam-channel",
+ "solana-clock",
  "solana-compute-budget",
  "solana-compute-budget-instruction",
  "solana-compute-budget-interface",
