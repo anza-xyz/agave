@@ -76,6 +76,7 @@ thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 k256 = { workspace = true }
 openssl = { workspace = true }
 solana-account-info = { workspace = true }
@@ -93,6 +94,10 @@ solana-signer = { workspace = true }
 solana-transaction = { workspace = true, features = ["dev-context-only-utils"] }
 solana-transaction-context = { path = "../transaction-context", features = ["agave-unstable-api"] }
 test-case = { workspace = true }
+
+[[bench]]
+name = "stable_log"
+harness = false
 
 [lints]
 workspace = true
