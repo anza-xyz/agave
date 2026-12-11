@@ -4,11 +4,12 @@
 use {
     agave_votor_messages::consensus_message::{Block, BlockId},
     log::{error, warn},
+    smallvec::SmallVec,
     solana_clock::Slot,
     solana_ledger::blockstore::Blockstore,
     solana_runtime::{bank::Bank, bank_forks::BankForks},
     std::{
-        collections::{BTreeMap, btree_map::Entry},
+        collections::{BTreeMap, BTreeSet, btree_map::Entry},
         sync::RwLock,
         time::Instant,
     },
@@ -28,6 +29,8 @@ pub(crate) struct FinalizedChain {
     latest_finalized_block: Option<LatestFinalizedBlock>,
     /// Blocks known to be on the chain, above the root.
     links: BTreeMap<Slot, ChainBlock>,
+    /// The slots of the chain blocks whose parent is still unknown, where discovery resumes.
+    unresolved_links: BTreeSet<Slot>,
 }
 
 struct LatestFinalizedBlock {
@@ -58,6 +61,7 @@ impl FinalizedChain {
         if root > self.root {
             self.root = root;
             self.links = self.links.split_off(&(root + 1));
+            self.unresolved_links = self.unresolved_links.split_off(&(root + 1));
             if self
                 .latest_finalized_block
                 .as_ref()
@@ -90,20 +94,19 @@ impl FinalizedChain {
             {
                 error!("Finalized {block:?} conflicts with the known finalized chain");
                 self.links.clear();
+                self.unresolved_links.clear();
             }
-            self.links.entry(block.slot).or_insert(ChainBlock {
-                block_id: block.block_id,
-                parent_slot: None,
-            });
+            if let Entry::Vacant(entry) = self.links.entry(block.slot) {
+                entry.insert(ChainBlock {
+                    block_id: block.block_id,
+                    parent_slot: None,
+                });
+                self.unresolved_links.insert(block.slot);
+            }
         }
 
-        let frontier: Vec<Slot> = self
-            .links
-            .iter()
-            .filter(|(_, block)| block.parent_slot.is_none())
-            .map(|(slot, _)| *slot)
-            .collect();
-        for slot in frontier {
+        let unresolved_links: SmallVec<[Slot; 4]> = self.unresolved_links.iter().copied().collect();
+        for slot in unresolved_links {
             changed |= self.discover_links(slot, blockstore, bank_forks);
         }
         changed
@@ -187,6 +190,7 @@ impl FinalizedChain {
                 return discovered;
             }
             self.links.get_mut(&slot).unwrap().parent_slot = Some(parent_slot);
+            self.unresolved_links.remove(&slot);
             discovered = true;
             if parent_slot <= self.root {
                 return discovered;
@@ -207,6 +211,7 @@ impl FinalizedChain {
                         block_id: parent_block_id,
                         parent_slot: None,
                     });
+                    self.unresolved_links.insert(parent_slot);
                 }
             }
             slot = parent_slot;
@@ -326,12 +331,21 @@ pub(crate) mod tests {
         }
 
         fn update(&mut self, finalized: impl IntoIterator<Item = Block>, root: Slot) -> bool {
-            self.chain.update(
+            let changed = self.chain.update(
                 finalized.into_iter().map(|block| (block, Instant::now())),
                 &self.blockstore,
                 &self.bank_forks,
                 root,
-            )
+            );
+            let unresolved_links: BTreeSet<Slot> = self
+                .chain
+                .links
+                .iter()
+                .filter(|(_, block)| block.parent_slot.is_none())
+                .map(|(slot, _)| *slot)
+                .collect();
+            assert_eq!(self.chain.unresolved_links, unresolved_links);
+            changed
         }
     }
 
