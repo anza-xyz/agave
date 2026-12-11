@@ -60,6 +60,10 @@ fn load_transaction_addresses(
     if address_table_lookups.is_empty() {
         return LutLoadResult::NoLookups;
     }
+    // Deshred notifications can arrive before replay validates the message.
+    if tx.message.sanitize().is_err() {
+        return LutLoadResult::Failed;
+    }
 
     match bank.load_addresses_from_ref(
         address_table_lookups
@@ -715,6 +719,81 @@ pub mod test {
                 && notification.completed_data_set_ending_shred_index_exclusive
                     == completed_data_set.indices.end
         }));
+    }
+
+    #[test]
+    fn test_deshred_addresses_require_a_valid_message() {
+        use {
+            solana_account::AccountSharedData,
+            solana_address_lookup_table_interface::{
+                program,
+                state::{AddressLookupTable, LookupTableMeta},
+            },
+            solana_instruction::AccountMeta,
+            solana_message::AddressLookupTableAccount,
+            solana_runtime::{bank::SlotLeader, genesis_utils::create_genesis_config},
+        };
+
+        let (parent, _forks) =
+            Bank::new_with_bank_forks_for_tests(&create_genesis_config(1_000_000).genesis_config);
+        let bank = Bank::new_from_parent(parent, SlotLeader::default(), 1);
+        let address = Pubkey::new_unique();
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![address],
+        };
+        let data = AddressLookupTable {
+            meta: LookupTableMeta::default(),
+            addresses: table.addresses.as_slice().into(),
+        }
+        .serialize_for_tests()
+        .unwrap();
+        bank.store_account(
+            &table.key,
+            &AccountSharedData::new_with_data(1, data, &program::id()),
+        );
+
+        let payer = Keypair::new();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[],
+            vec![AccountMeta::new(address, false)],
+        );
+        let mut message =
+            v0::Message::try_compile(&payer.pubkey(), &[instruction], &[table], Hash::default())
+                .unwrap();
+        let sign = |message| {
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap()
+        };
+        let valid = sign(message.clone());
+        message.header.num_readonly_signed_accounts = 1;
+        let invalid = sign(message);
+        let entries = [next_versioned_entry(
+            &Hash::default(),
+            1,
+            vec![valid, invalid.clone()],
+        )];
+        let notifier = TestDeshredTransactionNotifier::default();
+        let mut stats = DeshredBatchStats::default();
+        CompletedDataSetsService::notify_deshred_transactions_for_completed_data_set(
+            1,
+            0,
+            1,
+            &entries,
+            Some(&notifier),
+            Some(&bank),
+            &mut stats,
+        );
+
+        let notifications = notifier.notifications.lock().unwrap();
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(
+            notifications[0].loaded_addresses.as_ref().unwrap().writable,
+            [address]
+        );
+        assert_eq!(notifications[1].transaction, invalid);
+        assert!(notifications[1].loaded_addresses.is_none());
+        assert_eq!((stats.lut_transactions, stats.lut_failures), (1, 1));
     }
 
     #[test]
