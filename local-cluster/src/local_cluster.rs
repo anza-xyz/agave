@@ -170,7 +170,7 @@ impl LocalCluster {
         config.account_paths = vec![create_accounts_run_dir(ledger_path.join("accounts")).unwrap()];
         config.accounts_db_config.bank_hash_details_dir = ledger_path.to_path_buf();
         config.vote_history_storage =
-            Arc::new(FileVoteHistoryStorage::new(ledger_path.to_path_buf()));
+            Arc::new(FileVoteHistoryStorage::new(ledger_path.to_path_buf()).unwrap());
 
         let snapshot_config = &mut config.snapshot_config;
         let dummy: PathBuf = DUMMY_SNAPSHOT_CONFIG_PATH_MARKER.into();

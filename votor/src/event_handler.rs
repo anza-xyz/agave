@@ -61,6 +61,7 @@ pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block, BankId)>>;
 pub(crate) struct EventHandlerContext {
     pub(crate) exit: Arc<AtomicBool>,
     pub(crate) validator_exit: Arc<std::sync::RwLock<Exit>>,
+    pub(crate) event_loop_finished: Arc<AtomicBool>,
 
     pub(crate) event_receiver: VotorEventReceiver,
     pub(crate) first_shred_receiver: FirstShredReceiver,
@@ -132,10 +133,13 @@ impl EventHandler {
             shared_context: ctx,
             voting_context: mut vctx,
             root_context: rctx,
+            event_loop_finished,
         } = context;
         {
             // consumers have to observe the shutdown before they observe a closed channel.
             let _exit_on_drop = ExitOnDrop::new(validator_exit);
+            // notifies other services when the event loop finishes.
+            let _set_on_drop = SetOnDrop(event_loop_finished);
             let mut local_context = LocalContext {
                 my_pubkey: ctx.cluster_info.keypair().pubkey(),
                 pending_blocks: PendingBlocks::default(),
@@ -695,6 +699,10 @@ impl EventHandler {
         // - set-identity during normal operation, vote_history == my_pubkey != new_pubkey
         if local_context.my_pubkey != new_pubkey || vctx.vote_history.node_pubkey != new_pubkey {
             let my_old_pubkey = vctx.vote_history.node_pubkey;
+            // Flush vote history writes before attempting to restore it.  This
+            // is the only thread that can trigger updates to vote history so
+            // no synchronization is needed between flushing and restoring the history.
+            vctx.pending_vote_history.flush()?;
             local_context.my_pubkey = new_pubkey;
             vctx.vote_history =
                 VoteHistory::restore(ctx.vote_history_storage.as_ref(), &local_context.my_pubkey)
@@ -1055,6 +1063,14 @@ fn request_switch(latest: &LatestSwitchRequest, my_pubkey: Pubkey, block: Block)
     }
 }
 
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -1063,6 +1079,7 @@ mod tests {
             commitment::CommitmentAggregationData,
             event::{FinalizationType, LeaderWindowInfo, RepairEventReceiver, VotorEventReceiver},
             slot_clock::SharedAlpenglowSlotClock,
+            vote_history_service::PendingVoteHistory,
             vote_history_storage::{
                 FileVoteHistoryStorage, SavedVoteHistory, SavedVoteHistoryVersions,
                 VoteHistoryStorage,
@@ -1249,7 +1266,7 @@ mod tests {
         let alpenglow_slot_clock = SharedAlpenglowSlotClock::default();
 
         let vote_history_storage =
-            Arc::new(FileVoteHistoryStorage::new(test_dir.path().to_path_buf()));
+            Arc::new(FileVoteHistoryStorage::new(test_dir.path().to_path_buf()).unwrap());
         let shared_context = SharedContext {
             cluster_info: cluster_info.clone(),
             alpenglow_slot_clock,
@@ -1268,12 +1285,12 @@ mod tests {
             identity_keypair: Arc::new(my_node_keypair.insecure_clone()),
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),
             vote_history,
+            pending_vote_history: Arc::new(PendingVoteHistory::new(vote_history_storage.clone())),
             bls_sender,
             commitment_sender,
             vote_account_pubkey: my_vote_keypair.pubkey(),
             wait_to_vote_slot: None,
             authorized_voter_keypairs: Arc::new(RwLock::new(vec![Arc::new(my_vote_keypair)])),
-            vote_history_storage: vote_history_storage.clone(),
             derived_bls_keypairs: HashMap::new(),
             own_vote_sender,
             own_reward_sender: reward_aggregates_sender,
@@ -1933,6 +1950,7 @@ mod tests {
             shared_context,
             voting_context,
             root_context,
+            event_loop_finished: Arc::new(AtomicBool::new(false)),
         });
 
         // The first crashed leader window has no shreds, so it produces skip votes. Inserting
@@ -2534,6 +2552,49 @@ mod tests {
         for file in files_to_remove {
             let _ = remove_file(file);
         }
+    }
+
+    #[test]
+    fn test_set_identity_round_trip_keeps_unflushed_votes() {
+        let mut test_context = setup();
+        let old_identity = test_context.cluster_info.keypair().insecure_clone();
+        let new_identity = Keypair::new();
+
+        // Vote as the old identity. No vote history service runs here, so this history is only
+        // pending in memory, not on disk.
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let slot = 1;
+        let bank1 = test_context.create_block_and_send_block_event(slot, root_bank);
+        test_context.send_parent_ready_event(slot, Block::default());
+        test_context.check_for_vote(&Vote::new_notarization_vote(Block {
+            slot,
+            block_id: bank1.block_id().unwrap(),
+        }));
+        assert!(test_context.voting_context.vote_history.voted(slot));
+
+        // Switch away. The old identity's pending history must be written out first.
+        test_context.crate_vote_history_storage_and_switch_identity(&new_identity);
+        assert_eq!(test_context.local_context.my_pubkey, new_identity.pubkey());
+        assert!(
+            test_context
+                .vote_history_storage
+                .load(&old_identity.pubkey())
+                .unwrap()
+                .voted(slot)
+        );
+
+        // Switch back without touching the old identity's file: its vote must be restored.
+        test_context
+            .cluster_info
+            .set_keypair(Arc::new(old_identity.insecure_clone()));
+        test_context.send_set_identity_event();
+        assert_eq!(test_context.local_context.my_pubkey, old_identity.pubkey());
+        assert!(test_context.voting_context.vote_history.voted(slot));
     }
 
     #[test]

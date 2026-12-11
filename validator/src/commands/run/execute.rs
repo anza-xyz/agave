@@ -20,7 +20,7 @@ use {
         },
         ledger_lockfile, lock_ledger,
     },
-    agave_votor::vote_history_storage,
+    agave_votor::{vote_history_service::VoteHistoryService, vote_history_storage},
     agave_votor_transport::MAX_ENDPOINTS,
     arc_swap::ArcSwap,
     clap::{ArgMatches, crate_name, value_t, value_t_or_exit, values_t, values_t_or_exit},
@@ -386,7 +386,7 @@ pub fn execute(
         args::accounts_db_config::new_config(matches, &ledger_path, &num_threads, use_direct_io)?;
 
     let vote_history_storage: Arc<dyn vote_history_storage::VoteHistoryStorage> = Arc::new(
-        vote_history_storage::FileVoteHistoryStorage::new(ledger_path.clone()),
+        vote_history_storage::FileVoteHistoryStorage::new(ledger_path.clone())?,
     );
 
     let on_start_geyser_plugin_config_files = if matches.is_present("geyser_plugin_config") {
@@ -541,6 +541,10 @@ pub fn execute(
             ),
             (
                 TransactionStatusService::NAME.to_string(),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            (
+                VoteHistoryService::NAME.to_string(),
                 Arc::new(AtomicBool::new(false)),
             ),
         ]

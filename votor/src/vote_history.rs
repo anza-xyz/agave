@@ -324,6 +324,9 @@ pub enum VoteHistoryError {
 
     #[error("The vote history is useless because of new hard fork: {0}")]
     HardFork(Slot),
+
+    #[error("The vote history is corrupted from previous run")]
+    Corrupted,
 }
 
 impl VoteHistoryError {
@@ -569,7 +572,8 @@ mod test {
         let node_keypair = Keypair::new();
         let mut vote_history = VoteHistory::new(node_keypair.pubkey(), 0);
         let tmp_dir = TempDir::new().unwrap();
-        let vote_history_storage = FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf());
+        let vote_history_storage =
+            FileVoteHistoryStorage::new(tmp_dir.path().to_path_buf()).unwrap();
 
         // Add Notarize on 1 and Skip on 2
         let vote_1 = Vote::new_unique_notar(1);

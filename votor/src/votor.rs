@@ -59,6 +59,7 @@ use {
         slot_clock::SharedAlpenglowSlotClock,
         timer_manager::TimerManager,
         vote_history::VoteHistory,
+        vote_history_service::{PendingVoteHistory, VoteHistoryService},
         vote_history_storage::VoteHistoryStorage,
         voting_service::BLSOp,
         voting_utils::VotingContext,
@@ -121,6 +122,7 @@ impl Drop for ExitOnDrop {
 /// Inputs to Votor
 pub struct VotorConfig {
     pub exit: Arc<AtomicBool>,
+    pub vote_history_service_exit_backpressure: Option<Arc<AtomicBool>>,
     pub validator_exit: Arc<RwLock<Exit>>,
     // Validator config
     pub vote_account: Pubkey,
@@ -180,12 +182,14 @@ pub struct Votor {
     consensus_pool_service: ConsensusPoolService,
     timer_manager: Arc<PlRwLock<TimerManager>>,
     metrics: JoinHandle<()>,
+    vote_history_service: VoteHistoryService,
 }
 
 impl Votor {
     pub fn new(config: VotorConfig) -> Self {
         let VotorConfig {
             exit,
+            vote_history_service_exit_backpressure,
             validator_exit,
             vote_account,
             wait_to_vote_slot,
@@ -227,24 +231,33 @@ impl Votor {
 
         let shared_context = SharedContext {
             blockstore: blockstore.clone(),
+            vote_history_storage: vote_history_storage.clone(),
             bank_forks,
             cluster_info: cluster_info.clone(),
             alpenglow_slot_clock,
             highest_parent_ready,
             leader_window_info_sender,
-            vote_history_storage: vote_history_storage.clone(),
             repair_event_sender: repair_event_sender.clone(),
             latest_switch_request,
         };
+
+        let event_loop_finished = Arc::new(AtomicBool::new(false));
+        let pending_vote_history = Arc::new(PendingVoteHistory::new(vote_history_storage));
+
+        let vote_history_service = VoteHistoryService::new(
+            pending_vote_history.clone(),
+            vote_history_service_exit_backpressure,
+            event_loop_finished.clone(),
+        );
 
         let voting_context = VotingContext {
             cluster_info: cluster_info.clone(),
             leader_schedule: leader_schedule_cache.clone(),
             vote_history,
+            pending_vote_history,
             vote_account_pubkey: vote_account,
             identity_keypair,
             authorized_voter_keypairs,
-            vote_history_storage,
             derived_bls_keypairs: HashMap::new(),
             own_vote_sender,
             own_reward_sender: own_reward_aggregates_sender,
@@ -276,6 +289,7 @@ impl Votor {
             shared_context,
             voting_context,
             root_context,
+            event_loop_finished,
         };
 
         let root_bank = sharable_banks.root();
@@ -312,10 +326,12 @@ impl Votor {
             consensus_pool_service,
             timer_manager,
             metrics,
+            vote_history_service,
         }
     }
 
     pub fn join(self) -> thread::Result<()> {
+        self.vote_history_service.join()?;
         self.consensus_pool_service.join()?;
 
         // Loop till we manage to unwrap the Arc and then we can join.
