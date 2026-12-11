@@ -35,18 +35,10 @@
 //! already been signed and verified.
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample};
-pub use {
-    crate::slot_params::DEFAULT_MAX_ENTRY_BYTES_PER_SLOT,
-    partitioned_epoch_rewards::KeyedRewardsAndNumPartitions,
-    solana_accounts_db::bank_id::{BankId, BankIdGenerator},
-    solana_leader_schedule::SlotLeader,
-    solana_reward_info::RewardType,
-};
 use {
     crate::{
         account_saver::collect_accounts_to_store,
         bank::{
-            entry_bytes_budget::EntryBytesBudget,
             metrics::*,
             partitioned_epoch_rewards::{CachedVoteAccounts, EpochRewardStatus},
         },
@@ -243,13 +235,18 @@ use {
     solana_program_runtime::sysvar_cache::SysvarCache,
     solana_svm::program_loader::load_program_with_pubkey,
 };
+pub use {
+    partitioned_epoch_rewards::KeyedRewardsAndNumPartitions,
+    solana_accounts_db::bank_id::{BankId, BankIdGenerator},
+    solana_leader_schedule::SlotLeader,
+    solana_reward_info::RewardType,
+};
 
 mod accounts_lt_hash;
 mod address_lookup_table;
 pub mod bank_hash_details;
 pub mod builtins;
 mod check_transactions;
-pub mod entry_bytes_budget;
 mod fee_distribution;
 mod metrics;
 pub(crate) mod partitioned_epoch_rewards;
@@ -659,7 +656,6 @@ impl PartialEq for Bank {
             transaction_error_count: _,
             transaction_entries_count: _,
             transactions_per_entry_max: _,
-            entry_bytes_consumed: _,
             tick_height,
             signature_count,
             capitalization,
@@ -864,9 +860,6 @@ pub struct Bank {
 
     /// The max number of transaction in an entry in this slot
     transactions_per_entry_max: AtomicU64,
-
-    /// The number of entry bytes reserved for recording in this slot.
-    entry_bytes_consumed: EntryBytesBudget,
 
     /// Bank tick height
     tick_height: AtomicU64,
@@ -1225,7 +1218,6 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::default(),
             signature_count: AtomicU64::default(),
             capitalization: AtomicU64::default(),
@@ -1478,7 +1470,6 @@ impl Bank {
             transaction_error_count: AtomicU64::new(0),
             transaction_entries_count: AtomicU64::new(0),
             transactions_per_entry_max: AtomicU64::new(0),
-            entry_bytes_consumed: EntryBytesBudget::new(parent.entry_bytes_budget().slot_limit()),
             // we will .clone_with_epoch() this soon after stake data update; so just .clone() for now
             stakes_cache,
             epoch_stakes,
@@ -2220,7 +2211,6 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::new(fields.tick_height),
             signature_count: AtomicU64::new(fields.signature_count),
             capitalization: AtomicU64::new(fields.capitalization),
@@ -5130,18 +5120,11 @@ impl Bank {
                 "snapshot slot-time hashes_per_tick mismatch"
             );
         }
-        assert_eq!(
-            self.entry_bytes_budget().slot_limit(),
-            params.max_entry_bytes_per_slot(),
-            "snapshot slot-time entry byte budget mismatch"
-        );
     }
 
     /// Applies slot-time changes for runtime-only fields. This function is
     /// expected to be idempotent.
     fn apply_slot_time_runtime_changes(&mut self) {
-        self.entry_bytes_consumed =
-            EntryBytesBudget::new(self.current_slot_params().max_entry_bytes_per_slot());
         self.apply_cost_tracker_limits_for_active_features();
         self.apply_partitioned_epoch_rewards_config_for_active_features();
     }
@@ -5406,14 +5389,6 @@ impl Bank {
     /// limit for any slot inside the shred intake window.
     pub fn max_code_shreds_per_slot_for_slot(&self, slot: Slot) -> u32 {
         self.slot_params_at_slot(slot).max_code_shreds_per_slot()
-    }
-
-    pub fn max_entry_bytes_per_slot(&self) -> u64 {
-        self.entry_bytes_budget().slot_limit()
-    }
-
-    pub fn entry_bytes_budget(&self) -> &EntryBytesBudget {
-        &self.entry_bytes_consumed
     }
 
     fn increment_transaction_count(&self, tx_count: u64) {

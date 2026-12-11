@@ -11,9 +11,7 @@ use {
     solana_measure::measure_us,
     solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
-        bank::{
-            Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
-        },
+        bank::{Bank, LoadAndExecuteTransactionsOutput},
         transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
     solana_runtime_transaction::transaction_with_meta::{
@@ -33,8 +31,6 @@ use {
 pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
-
-const ENTRY_BATCH_PREFIX_BYTES: u64 = 8; // Vec<Entry> length
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
@@ -425,39 +421,20 @@ impl Consumer {
         execute_and_commit_timings.freeze_lock_us = freeze_lock_us;
         drop(tx_execution_guard);
 
-        let byte_budget = bank.entry_bytes_budget();
-        let batch_bytes = entry_bytes + ENTRY_BATCH_PREFIX_BYTES;
-        let reserved_bytes = byte_budget.reserve(batch_bytes).map_err(|err| match err {
-            EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::RecordRejected,
-        });
-        let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
-            let summary = self.transaction_recorder.record_transactions(
-                bank.bank_id(),
-                processed_transactions,
-                entry_bytes,
-            );
-            if summary.result.is_err() {
-                byte_budget.release(batch_bytes);
-            }
-            summary
-        }));
+        let (summary, record_us) = measure_us!(self.transaction_recorder.record_transactions(
+            bank.bank_id(),
+            processed_transactions,
+            entry_bytes,
+        ));
         execute_and_commit_timings.record_us = record_us;
-
-        let (recording_result, starting_transaction_index) = match record_transactions_summary {
-            Ok(summary) => {
-                execute_and_commit_timings.record_transactions_timings =
-                    RecordTransactionsTimings {
-                        processing_results_to_transactions_us: Saturating(
-                            processing_results_to_transactions_us,
-                        ),
-                        ..summary.record_transactions_timings
-                    };
-                (summary.result, summary.starting_transaction_index)
-            }
-            Err(err) => (Err(err), None),
+        execute_and_commit_timings.record_transactions_timings = RecordTransactionsTimings {
+            processing_results_to_transactions_us: Saturating(
+                processing_results_to_transactions_us,
+            ),
+            ..summary.record_transactions_timings
         };
 
-        if let Err(recorder_err) = recording_result {
+        if let Err(recorder_err) = summary.result {
             retryable_transaction_indexes.extend(processing_results.iter().enumerate().filter_map(
                 |(index, processing_result)| {
                     processing_result.was_processed().then_some(RetryableIndex {
@@ -485,7 +462,7 @@ impl Consumer {
                 self.committer.commit_transactions(
                     batch,
                     processing_results,
-                    starting_transaction_index,
+                    summary.starting_transaction_index,
                     bank,
                     balance_collector,
                     &mut execute_and_commit_timings,
@@ -809,7 +786,6 @@ mod tests {
 
         // When poh is near end of slot, it will be shutdown.
         record_receiver.shutdown();
-        let recorded_bytes = bank.entry_bytes_budget().consumed();
 
         let record = record_receiver.drain().next().unwrap().record;
         assert_eq!(record.bank_id, bank.bank_id());
@@ -853,7 +829,6 @@ mod tests {
         );
 
         assert_eq!(bank.get_balance(&pubkey), 1);
-        assert_eq!(bank.entry_bytes_budget().consumed(), recorded_bytes);
     }
 
     #[test]
