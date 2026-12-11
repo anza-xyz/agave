@@ -9805,7 +9805,6 @@ dependencies = [
  "solana-account",
  "solana-bls-signatures",
  "solana-clock",
- "solana-epoch-schedule",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-packet",
