@@ -276,7 +276,7 @@ goauth = "0.17.0"
 hashbrown = { version = "0.17.2", default-features = false }
 hex = "0.4.3"
 hidapi = { version = "2.6.7", default-features = false }
-http = "1.5.0"
+http = "1.6.0"
 humantime = "2.4.0"
 hyper-util = "0.1.21"
 imbl = "7.0.2"
