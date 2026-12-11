@@ -190,8 +190,11 @@ impl Consumer {
         flags: &ExecutionFlags,
     ) -> ProcessTransactionBatchOutput {
         if flags.simulate {
-            let batch =
-                TransactionBatch::new(pre_results.collect(), bank, OwnedOrBorrowed::Borrowed(txs));
+            let batch = TransactionBatch::new(
+                pre_results.collect::<Vec<_>>(),
+                bank,
+                OwnedOrBorrowed::Borrowed(txs),
+            );
             // The batch did not acquire account locks.
             let mut batch = batch;
             batch.set_needs_unlock(false);

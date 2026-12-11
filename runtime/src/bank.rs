@@ -3952,7 +3952,7 @@ impl Bank {
         let lock_result =
             limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
         let mut batch = TransactionBatch::new(
-            vec![lock_result],
+            [lock_result],
             self,
             OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
         );

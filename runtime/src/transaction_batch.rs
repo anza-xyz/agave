@@ -1,5 +1,5 @@
 use {
-    crate::bank::Bank, core::ops::Deref,
+    crate::bank::Bank, core::ops::Deref, smallvec::SmallVec,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_transaction_error::TransactionResult as Result,
 };
@@ -22,7 +22,7 @@ impl<T> Deref for OwnedOrBorrowed<'_, T> {
 
 // Represents the results of trying to lock a set of accounts
 pub struct TransactionBatch<'a, 'b, Tx: TransactionWithMeta> {
-    lock_results: Vec<Result<()>>,
+    lock_results: SmallVec<[Result<()>; 1]>,
     bank: &'a Bank,
     sanitized_txs: OwnedOrBorrowed<'b, Tx>,
     needs_unlock: bool,
@@ -30,10 +30,11 @@ pub struct TransactionBatch<'a, 'b, Tx: TransactionWithMeta> {
 
 impl<'a, 'b, Tx: TransactionWithMeta> TransactionBatch<'a, 'b, Tx> {
     pub fn new(
-        lock_results: Vec<Result<()>>,
+        lock_results: impl Into<SmallVec<[Result<()>; 1]>>,
         bank: &'a Bank,
         sanitized_txs: OwnedOrBorrowed<'b, Tx>,
     ) -> Self {
+        let lock_results = lock_results.into();
         assert_eq!(lock_results.len(), sanitized_txs.len());
         Self {
             lock_results,
@@ -43,7 +44,7 @@ impl<'a, 'b, Tx: TransactionWithMeta> TransactionBatch<'a, 'b, Tx> {
         }
     }
 
-    pub fn lock_results(&self) -> &Vec<Result<()>> {
+    pub fn lock_results(&self) -> &[Result<()>] {
         &self.lock_results
     }
 
@@ -93,7 +94,7 @@ impl<'a, 'b, Tx: TransactionWithMeta> TransactionBatch<'a, 'b, Tx> {
         // Record all new errors by overwriting lock results. Note that it's
         // not valid to update from err -> ok and the assertion above enforces
         // that validity constraint.
-        self.lock_results = transaction_results;
+        self.lock_results = SmallVec::from_vec(transaction_results);
     }
 }
 
@@ -169,7 +170,7 @@ mod tests {
 
         // Test getting locked accounts
         let mut batch = bank.prepare_sanitized_batch(&txs);
-        assert_eq!(batch.lock_results, expected_lock_results,);
+        assert_eq!(batch.lock_results(), expected_lock_results);
 
         let qos_results = vec![
             Ok(()),
@@ -177,14 +178,14 @@ mod tests {
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
         ];
         batch.unlock_failures(qos_results.clone());
-        assert_eq!(batch.lock_results, qos_results);
+        assert_eq!(batch.lock_results(), qos_results);
 
         // Dropping the batch should unlock remaining locked transactions
         drop(batch);
 
         // The next batch should be able to take all the same locks as before
         let batch2 = bank.prepare_sanitized_batch(&txs);
-        assert_eq!(batch2.lock_results, expected_lock_results,);
+        assert_eq!(batch2.lock_results(), expected_lock_results);
     }
 
     fn setup(insert_conflicting_tx: bool) -> (Bank, Vec<RuntimeTransaction<SanitizedTransaction>>) {
