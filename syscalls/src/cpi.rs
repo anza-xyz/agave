@@ -42,7 +42,7 @@ impl SyscallInvokeSigned for SyscallInvokeSignedRust {
     fn translate_accounts<'a>(
         account_infos_addr: u64,
         account_infos_len: u64,
-        invoke_context: &InvokeContext,
+        invoke_context: &'a InvokeContext,
     ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
         translate_accounts_rust(account_infos_addr, account_infos_len, invoke_context)
     }
@@ -82,7 +82,7 @@ impl SyscallInvokeSigned for SyscallInvokeSignedC {
     fn translate_accounts<'a>(
         account_infos_addr: u64,
         account_infos_len: u64,
-        invoke_context: &InvokeContext,
+        invoke_context: &'a InvokeContext,
     ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
         translate_accounts_c(account_infos_addr, account_infos_len, invoke_context)
     }
@@ -132,7 +132,7 @@ impl SyscallInvokeSigned for SyscallInvokeSignedV2 {
     fn translate_accounts<'a>(
         account_metas_addr: u64,
         account_metas_len: u64,
-        invoke_context: &InvokeContext,
+        invoke_context: &'a InvokeContext,
     ) -> Result<Vec<TranslatedAccount<'a>>, Error> {
         translate_accounts_v2(account_metas_addr, account_metas_len, invoke_context)
     }
