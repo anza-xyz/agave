@@ -119,33 +119,19 @@ impl ConsensusPoolContext {
     }
 
     /// Finds the initial parent ready that we should use for instantiating the ConsensusPool or kicking off votor
-    /// The max of genesis block, root block, or the restored parent ready from vote history
+    /// The later of the root block or the restored parent ready from vote history
     fn initial_parent_ready(&self) -> ParentReady {
         let root_bank = self.sharable_banks.root();
         let root_block = root_block(&root_bank);
-        let genesis_block = root_bank
-            .get_alpenglow_genesis_certificate()
-            .map(|c| c.block);
-        Self::_initial_parent_ready(
-            genesis_block,
-            root_block,
-            self.vote_history_highest_parent_ready,
-        )
+        Self::_initial_parent_ready(root_block, self.vote_history_highest_parent_ready)
     }
 
     /// Pulled the implementation outside to enable testing.
     fn _initial_parent_ready(
-        genesis_block: Option<Block>,
         root_block: Block,
         vote_history_highest_parent_ready: Option<(Slot, Block)>,
     ) -> ParentReady {
-        let Some(genesis_block) = genesis_block else {
-            // Alpenglow is not yet enabled, start with just the root
-            return (root_block.slot.checked_add(1).unwrap(), root_block);
-        };
-
-        let initial_block = genesis_block.max(root_block);
-        let initial_parent_ready = (initial_block.slot.checked_add(1).unwrap(), initial_block);
+        let initial_parent_ready = (root_block.slot.checked_add(1).unwrap(), root_block);
 
         if let Some(restored @ (restored_slot, _)) = vote_history_highest_parent_ready
             && restored_slot > initial_parent_ready.0
@@ -168,8 +154,6 @@ impl ConsensusPoolService {
             .spawn(move || {
                 // Dropped before `ctx`, so the channel senders it owns outlive the shutdown.
                 let _exit_on_drop = ExitOnDrop::new(ctx.validator_exit.clone());
-                // Unlike the other votor threads, consensus pool starts even before Alpenglow is enabled
-                // because it must track the genesis vote.
                 let mut consensus_pool = ctx.new_consensus_pool();
                 let mut stats = ConsensusPoolServiceStats::new();
                 if let Err(channel_name) =
@@ -279,25 +263,18 @@ impl ConsensusPoolService {
         // Standstill tracking
         let mut standstill_timer = Instant::now();
 
-        // Kick off parent ready
-        let mut kick_off_parent_ready = false;
-
         // Track pending safe-to-notar blocks for intrawindow slots.
         let mut pending_safe_to_notar = HashSet::new();
 
+        // Kick off with the initial parent ready: the root block, or the restored
+        // vote history's highest parent ready if that is farther ahead.
+        // Intentionally do not increment `highest_parent_ready` in case
+        // this is a cluster restart and we are the very first leader.
+        let (slot, parent_block) = ctx.initial_parent_ready();
+        events.push(VotorEvent::ParentReady { slot, parent_block });
+
         // Ingest votes into consensus pool and notify voting loop of new events
         while !ctx.exit.load(Ordering::Relaxed) {
-            // Kick off parent ready event, this either happens:
-            // - When we first migrate to alpenglow from TowerBFT - kick off with genesis block
-            // - If restored vote history is farther ahead, resume from its highest parent-ready
-            if !kick_off_parent_ready {
-                let (slot, parent_block) = ctx.initial_parent_ready();
-                events.push(VotorEvent::ParentReady { slot, parent_block });
-                kick_off_parent_ready = true;
-                // Intentionally do not increment `highest_parent_ready` in case
-                // this is a cluster restart and we are the very first leader.
-            }
-
             Self::add_produce_block_event(
                 &mut highest_parent_ready,
                 consensus_pool,
@@ -307,15 +284,12 @@ impl ConsensusPoolService {
             );
 
             if standstill_timer.elapsed() > DELTA_STANDSTILL {
-                // We still need standstill to refresh the Genesis cert though.
-                if kick_off_parent_ready {
-                    events.push(VotorEvent::Standstill(
-                        consensus_pool
-                            .highest_finalized_slot()
-                            .map(|s| s.slot())
-                            .unwrap_or(ctx.sharable_banks.root().slot()),
-                    ));
-                }
+                events.push(VotorEvent::Standstill(
+                    consensus_pool
+                        .highest_finalized_slot()
+                        .map(|s| s.slot())
+                        .unwrap_or(ctx.sharable_banks.root().slot()),
+                ));
                 stats.standstill = true;
                 standstill_timer = Instant::now();
                 Self::refresh_certs(ctx, consensus_pool.get_certs_for_standstill(), stats)?;
@@ -837,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn test_first_vote_uses_current_root_after_delayed_activation() {
+    fn test_first_vote_uses_current_root_after_root_advances() {
         let mut ctx = TestContext::new(Some(EpochSchedule::without_warmup()));
         let startup_root = ctx.ctx.sharable_banks.root().slot();
         let new_root_slot = startup_root + MAX_VOTE_SLOT_DISTANCE_FROM_ROOT + 1;
@@ -1327,22 +1301,21 @@ mod tests {
 
     #[test]
     fn test_kick_off_parent_ready_uses_restored_vote_history() {
-        let genesis_block = Some(Block::new_unique(10));
         let root_block = Block::new_unique(12);
         assert_eq!(
-            ConsensusPoolContext::_initial_parent_ready(genesis_block, root_block, None),
+            ConsensusPoolContext::_initial_parent_ready(root_block, None),
             (13, root_block)
         );
 
         let restored = (16, Block::new_unique(15));
         assert_eq!(
-            ConsensusPoolContext::_initial_parent_ready(genesis_block, root_block, Some(restored)),
+            ConsensusPoolContext::_initial_parent_ready(root_block, Some(restored)),
             restored
         );
 
         let stale = (12, Block::new_unique(11));
         assert_eq!(
-            ConsensusPoolContext::_initial_parent_ready(genesis_block, root_block, Some(stale)),
+            ConsensusPoolContext::_initial_parent_ready(root_block, Some(stale)),
             (13, root_block)
         );
     }
