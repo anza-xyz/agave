@@ -59,8 +59,7 @@ const _: () = const {
 const CLUSTER_NODES_CACHE_NUM_EPOCH_CAP: usize = MAX_LEADER_SCHEDULE_STAKES as usize;
 const CLUSTER_NODES_CACHE_TTL: Duration = Duration::from_secs(5);
 
-// Capacity in batches. One batch typically packs 1-2 FEC sets worth of bytes
-// (see get_target_batch_bytes_default), so this is at least 4 slots' worth of
+// Each batch consumes at least one FEC set, so this is at least 4 slots' worth of
 // broadcast traffic. Filling the channel means the consumer (blockstore record
 // or socket transmit) has fallen at least 4 slots behind, which means we've
 // been skipped already.
