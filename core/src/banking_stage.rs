@@ -699,7 +699,7 @@ mod tests {
         poh_recorder.set_bank_for_test(bank.clone());
 
         let (record_sender, mut record_receiver) = record_channels(false);
-        record_receiver.restart(bank.bank_id());
+        record_receiver.restart(&bank);
 
         (
             Arc::new(RwLock::new(poh_recorder)),
@@ -1003,7 +1003,7 @@ mod tests {
 
         let (record_sender, mut record_receiver) = record_channels(false);
         let recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
+        record_receiver.restart(&bank);
 
         let pubkey = solana_pubkey::new_rand();
         let keypair2 = Keypair::new();
@@ -1014,7 +1014,8 @@ mod tests {
             system_transaction::transfer(&keypair2, &pubkey2, 1, genesis_config.hash()).into(),
         ];
 
-        let summary = recorder.record_transactions(bank.bank_id(), txs.clone());
+        let entry_bytes = wincode::serialized_size(&(0u64, genesis_config.hash(), &txs)).unwrap();
+        let summary = recorder.record_transactions(bank.bank_id(), txs.clone(), entry_bytes);
         assert!(summary.result.is_ok());
         assert_eq!(
             record_receiver.try_recv().unwrap().transactions,
@@ -1025,7 +1026,7 @@ mod tests {
         // Recording for a different bank ID must fail.
         let next_bank_id = bank.bank_id_generator().next();
         let RecordTransactionsSummary { result, .. } =
-            recorder.record_transactions(next_bank_id, txs);
+            recorder.record_transactions(next_bank_id, txs, entry_bytes);
         assert_matches!(result, Err(PohRecorderError::RecordRejected));
         // Should receive nothing from PohRecorder b/c record failed
         assert!(record_receiver.try_recv().is_err());
