@@ -725,7 +725,10 @@ pub mod test {
     fn test_deshred_addresses_require_a_valid_message() {
         use {
             solana_account::AccountSharedData,
-            solana_address_lookup_table_interface::{program, state::AddressLookupTable},
+            solana_address_lookup_table_interface::{
+                program,
+                state::{AddressLookupTable, LookupTableMeta},
+            },
             solana_instruction::AccountMeta,
             solana_message::AddressLookupTableAccount,
             solana_runtime::{bank::SlotLeader, genesis_utils::create_genesis_config},
@@ -740,7 +743,7 @@ pub mod test {
             addresses: vec![address],
         };
         let data = AddressLookupTable {
-            meta: Default::default(),
+            meta: LookupTableMeta::default(),
             addresses: table.addresses.as_slice().into(),
         }
         .serialize_for_tests()
