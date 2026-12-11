@@ -102,7 +102,7 @@ impl TpuEntryNotifier {
 
         match &message {
             RecorderMessage::SlotStart => {}
-            RecorderMessage::Entry(entry) => {
+            RecorderMessage::Entry { entry, .. } => {
                 let entry_summary = EntrySummary {
                     num_hashes: entry.num_hashes,
                     hash: entry.hash,

@@ -138,7 +138,7 @@ fn recv_slot_components_maybe_empty(
                 last_tick_height,
             }));
         }
-        RecorderMessage::Entry(entry) => {
+        RecorderMessage::Entry { entry, .. } => {
             vec![entry]
         }
     };
@@ -191,13 +191,16 @@ fn recv_slot_components_maybe_empty(
                 *carryover_message = Some((try_bank, (message, tick_height)));
                 break;
             }
-            RecorderMessage::Entry(entry) => {
+            RecorderMessage::Entry { entry, ends_batch } => {
                 let entry_bytes = serialized_size(&entry)?;
 
                 if serialized_batch_byte_count + entry_bytes > max_batch_byte_count {
                     // This entry will push us over the batch byte limit. Save it for
                     // the next batch.
-                    *carryover_message = Some((try_bank, (entry.into(), tick_height)));
+                    *carryover_message = Some((
+                        try_bank,
+                        (RecorderMessage::Entry { entry, ends_batch }, tick_height),
+                    ));
                     process_stats.coalesce_exited_hit_max += 1;
                     break;
                 }
@@ -340,8 +343,11 @@ mod tests {
             .map(|i| {
                 let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
                 last_hash = entry.hash;
-                s.send((bank1.clone(), (RecorderMessage::Entry(entry.clone()), i)))
-                    .unwrap();
+                let message = RecorderMessage::Entry {
+                    entry: entry.clone(),
+                    ends_batch: false,
+                };
+                s.send((bank1.clone(), (message, i))).unwrap();
                 entry
             })
             .collect();
@@ -370,11 +376,11 @@ mod tests {
         let entries: Vec<_> = (1..=3)
             .map(|tick_height| {
                 let entry = oversized_entry(&mut last_hash, &tx);
-                s.send((
-                    bank1.clone(),
-                    (RecorderMessage::Entry(entry.clone()), tick_height),
-                ))
-                .unwrap();
+                let message = RecorderMessage::Entry {
+                    entry: entry.clone(),
+                    ends_batch: false,
+                };
+                s.send((bank1.clone(), (message, tick_height))).unwrap();
                 entry
             })
             .collect();
@@ -420,15 +426,18 @@ mod tests {
                 last_hash = entry.hash;
                 // Interrupt slot 1 right before the last tick
                 if tick_height == expected_last_height {
-                    s.send((
-                        bank2.clone(),
-                        (RecorderMessage::Entry(entry.clone()), tick_height),
-                    ))
-                    .unwrap();
+                    let message = RecorderMessage::Entry {
+                        entry: entry.clone(),
+                        ends_batch: false,
+                    };
+                    s.send((bank2.clone(), (message, tick_height))).unwrap();
                     Some(entry)
                 } else {
-                    s.send((bank1.clone(), (RecorderMessage::Entry(entry), tick_height)))
-                        .unwrap();
+                    let message = RecorderMessage::Entry {
+                        entry,
+                        ends_batch: false,
+                    };
+                    s.send((bank1.clone(), (message, tick_height))).unwrap();
                     None
                 }
             })
@@ -464,8 +473,11 @@ mod tests {
         for tick in 1..=2 {
             let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
             last_hash = entry.hash;
-            s.send((bank1.clone(), (RecorderMessage::Entry(entry), tick)))
-                .unwrap();
+            let message = RecorderMessage::Entry {
+                entry,
+                ends_batch: false,
+            };
+            s.send((bank1.clone(), (message, tick))).unwrap();
         }
 
         let marker = solana_entry::block_component::VersionedBlockMarker::from_block_header(
@@ -507,8 +519,11 @@ mod tests {
 
         let entry1 = Entry::new(&last_hash, 1, vec![tx.clone()]);
         last_hash = entry1.hash;
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry1.clone()), 1)))
-            .unwrap();
+        let message = RecorderMessage::Entry {
+            entry: entry1.clone(),
+            ends_batch: false,
+        };
+        s.send((bank1.clone(), (message, 1))).unwrap();
 
         let marker = solana_entry::block_component::VersionedBlockMarker::from_block_header(
             solana_entry::block_component::BlockHeaderV1 {
@@ -520,8 +535,11 @@ mod tests {
             .unwrap();
 
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry2.clone()), 3)))
-            .unwrap();
+        let message = RecorderMessage::Entry {
+            entry: entry2.clone(),
+            ends_batch: false,
+        };
+        s.send((bank1.clone(), (message, 3))).unwrap();
 
         let mut carryover = None;
 
@@ -579,8 +597,11 @@ mod tests {
         // Send one entry for bank1 with tick_height=5
         let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
         last_hash = entry.hash;
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry), 5)))
-            .unwrap();
+        let message = RecorderMessage::Entry {
+            entry,
+            ends_batch: false,
+        };
+        s.send((bank1.clone(), (message, 5))).unwrap();
 
         // Bank changes to bank2, but the next item is a marker with tick_height=3 — this should
         // leave entries empty after the clear. The stale last_tick_height (5, from bank1) must not
@@ -609,8 +630,11 @@ mod tests {
         // Now send a real entry for bank2 so recv_slot_components has something to return after
         // skipping the empty batch.
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
-        s.send((bank2.clone(), (RecorderMessage::Entry(entry2.clone()), 2)))
-            .unwrap();
+        let message = RecorderMessage::Entry {
+            entry: entry2.clone(),
+            ends_batch: false,
+        };
+        s.send((bank2.clone(), (message, 2))).unwrap();
 
         // Verify that the outer function skips the empty batch and returns the carried-over marker.
         // last_tick_height must be 3 (from the marker), not 5 (stale value from bank1).

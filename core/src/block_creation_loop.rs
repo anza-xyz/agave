@@ -12,7 +12,7 @@ use {
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
-        record_channels::RecordReceiver,
+        record_channels::{RecordReceiver, ReservedRecord},
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -836,7 +836,10 @@ fn record_and_complete_block(
             },
             default(select_timeout) => ctx.record_receiver.take_ready(),
         };
-        if let Some(record) = record {
+        if let Some(ReservedRecord {
+            record, ends_batch, ..
+        }) = record
+        {
             if optimistic_parent.is_some() {
                 accumulated_txs.extend(record.transactions.iter().cloned());
             }
@@ -845,6 +848,7 @@ fn record_and_complete_block(
                 record.bank_id,
                 record.mixin,
                 record.transactions,
+                ends_batch,
             )?;
         }
     };
@@ -1200,15 +1204,20 @@ fn shutdown_and_drain_record_receiver(
 ) -> Result<(), PohRecorderError> {
     record_receiver.shutdown();
 
-    for record in record_receiver.drain_after_shutdown() {
+    for ReservedRecord {
+        record, ends_batch, ..
+    } in record_receiver.drain_after_shutdown()
+    {
         if let Some(accumulated_txs) = accumulated_txs.as_deref_mut() {
             accumulated_txs.extend(record.transactions.iter().cloned());
         }
 
-        poh_recorder
-            .write()
-            .unwrap()
-            .record(record.bank_id, record.mixin, record.transactions)?;
+        poh_recorder.write().unwrap().record(
+            record.bank_id,
+            record.mixin,
+            record.transactions,
+            ends_batch,
+        )?;
     }
 
     Ok(())
