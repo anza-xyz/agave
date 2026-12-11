@@ -22,7 +22,6 @@ name = "solana_poh"
 [features]
 agave-unstable-api = []
 dev-context-only-utils = []
-shuttle-test = ["dep:shuttle"]
 
 [dependencies]
 agave-votor-messages = { workspace = true }
@@ -30,7 +29,6 @@ arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 qualifier_attr = { workspace = true }
-shuttle = { workspace = true, optional = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
 solana-hash = { workspace = true }

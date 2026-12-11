@@ -1303,7 +1303,7 @@ mod tests {
     // bodies spawn no Shuttle threads, so DFS gives no meaningful interleaving
     // coverage; `check_random` is enough to provide the scheduler context.
     // This matches the single-scheduler pattern used in
-    // `net-utils/src/token_bucket.rs` and `poh/src/record_channels.rs`.
+    // `net-utils/src/token_bucket.rs` and `core/src/record_channels.rs`.
     //
     // 100 iterations is intentionally low: the test bodies are single-threaded
     // (no `shuttle::thread::spawn`), so additional iterations validate only

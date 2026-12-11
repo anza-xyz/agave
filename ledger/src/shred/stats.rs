@@ -17,18 +17,6 @@ pub struct ProcessShredsStats {
     pub gen_coding_elapsed: u64,
     pub coding_send_elapsed: u64,
     pub get_leader_schedule_elapsed: u64,
-    pub coalesce_elapsed: u64,
-    // The number of times entry coalescing exited because the maximum number of
-    // bytes was hit.
-    pub coalesce_exited_hit_max: u64,
-    // The number of times entry coalescing exited because we were tightly
-    // aligned to an erasure batch boundary.
-    pub coalesce_exited_tightly_packed: u64,
-    // The number of times entry coalescing exited because the slot ended.
-    pub coalesce_exited_slot_ended: u64,
-    // The number of times entry coalescing exited because the maximum coalesce
-    // duration was reached.
-    pub coalesce_exited_rcv_timeout: u64,
     // Histogram count of num_data_shreds obtained from serializing entries
     // counted in 5 buckets.
     num_data_shreds_hist: [usize; 5],
@@ -116,23 +104,6 @@ impl ProcessShredsStats {
             ("num_data_shreds_31", self.num_data_shreds_hist[2], i64),
             ("num_data_shreds_63", self.num_data_shreds_hist[3], i64),
             ("num_data_shreds_64", self.num_data_shreds_hist[4], i64),
-            ("coalesce_elapsed", self.coalesce_elapsed, i64),
-            ("coalesce_exited_hit_max", self.coalesce_exited_hit_max, i64),
-            (
-                "coalesce_exited_tightly_packed",
-                self.coalesce_exited_tightly_packed,
-                i64
-            ),
-            (
-                "coalesce_exited_slot_ended",
-                self.coalesce_exited_slot_ended,
-                i64
-            ),
-            (
-                "coalesce_exited_rcv_timeout",
-                self.coalesce_exited_rcv_timeout,
-                i64
-            ),
         );
         *self = Self::default();
     }
@@ -241,11 +212,6 @@ impl AddAssign<ProcessShredsStats> for ProcessShredsStats {
             gen_coding_elapsed,
             coding_send_elapsed,
             get_leader_schedule_elapsed,
-            coalesce_elapsed,
-            coalesce_exited_hit_max,
-            coalesce_exited_tightly_packed,
-            coalesce_exited_slot_ended,
-            coalesce_exited_rcv_timeout,
             num_data_shreds_hist,
             num_extant_slots,
             padding_bytes,
@@ -261,11 +227,6 @@ impl AddAssign<ProcessShredsStats> for ProcessShredsStats {
         self.gen_coding_elapsed += gen_coding_elapsed;
         self.coding_send_elapsed += coding_send_elapsed;
         self.get_leader_schedule_elapsed += get_leader_schedule_elapsed;
-        self.coalesce_elapsed += coalesce_elapsed;
-        self.coalesce_exited_hit_max += coalesce_exited_hit_max;
-        self.coalesce_exited_tightly_packed += coalesce_exited_tightly_packed;
-        self.coalesce_exited_slot_ended += coalesce_exited_slot_ended;
-        self.coalesce_exited_rcv_timeout += coalesce_exited_rcv_timeout;
         self.num_extant_slots += num_extant_slots;
         self.padding_bytes += padding_bytes;
         self.data_bytes += data_bytes;

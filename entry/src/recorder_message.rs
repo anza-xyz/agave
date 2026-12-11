@@ -13,8 +13,14 @@ use crate::{block_component::VersionedBlockMarker, entry::Entry};
 pub enum RecorderMessage {
     /// The working bank for a new slot has been installed; tell broadcast to wake up.
     SlotStart,
+    /// Flush the preceding entries. This channel-only message has no ledger representation.
+    EndBatch,
     /// A regular entry containing transactions and/or ticks
-    Entry(Entry),
+    Entry {
+        entry: Entry,
+        /// Whether this entry closes the current FEC batch.
+        ends_batch: bool,
+    },
     /// A block metadata marker (header or footer)
     Marker(VersionedBlockMarker),
 }
@@ -24,16 +30,10 @@ impl RecorderMessage {
     pub fn unwrap_entry(self) -> Entry {
         match self {
             Self::SlotStart => panic!("Attempting to unwrap slot start as entry"),
-            Self::Entry(e) => e,
+            Self::EndBatch => panic!("Attempting to unwrap end of batch as entry"),
+            Self::Entry { entry, .. } => entry,
             Self::Marker(marker) => panic!("Attempting to unwrap marker as entry {marker:?}"),
         }
-    }
-}
-
-/// Converts an Entry into a RecorderMessage.
-impl From<Entry> for RecorderMessage {
-    fn from(entry: Entry) -> Self {
-        RecorderMessage::Entry(entry)
     }
 }
 

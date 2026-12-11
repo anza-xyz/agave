@@ -1,11 +1,9 @@
 use {
-    crate::{
-        poh_recorder::{PohRecorderError, Record},
-        record_channels::{RecordSender, RecordSenderError},
-    },
+    crate::record_channels::{Record, RecordSender, RecordSenderError},
     solana_entry::entry::hash_transactions,
     solana_hash::Hash,
     solana_measure::measure_us,
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::bank::BankId,
     solana_transaction::versioned::VersionedTransaction,
     std::num::Saturating,
@@ -47,12 +45,13 @@ impl TransactionRecorder {
         Self { record_sender }
     }
 
-    /// Hashes `transactions` and sends them to the block creation loop for recording. Waits for
-    /// response up to 1s.
+    /// Hashes `transactions` and sends them to the block creation loop for recording.
+    /// `entry_bytes` is the serialized size of the entry, excluding the batch length prefix.
     pub fn record_transactions(
         &self,
         bank_id: BankId,
         transactions: Vec<VersionedTransaction>,
+        entry_bytes: u64,
     ) -> RecordTransactionsSummary {
         let mut record_transactions_timings = RecordTransactionsTimings::default();
         let mut starting_transaction_index = None;
@@ -61,14 +60,19 @@ impl TransactionRecorder {
             let (hash, hash_us) = measure_us!(hash_transactions(&transactions));
             record_transactions_timings.hash_us = Saturating(hash_us);
 
-            let (res, poh_record_us) = measure_us!(self.record(bank_id, hash, transactions));
+            let (res, poh_record_us) =
+                measure_us!(self.record(bank_id, hash, transactions, entry_bytes));
             record_transactions_timings.poh_record_us = Saturating(poh_record_us);
 
             match res {
                 Ok(starting_index) => {
                     starting_transaction_index = starting_index;
                 }
-                Err(RecordSenderError::InactiveBankId | RecordSenderError::Shutdown) => {
+                Err(
+                    RecordSenderError::InactiveBankId
+                    | RecordSenderError::Shutdown
+                    | RecordSenderError::FecLimitReached,
+                ) => {
                     return RecordTransactionsSummary {
                         record_transactions_timings,
                         result: Err(PohRecorderError::RecordRejected),
@@ -105,8 +109,9 @@ impl TransactionRecorder {
         bank_id: BankId,
         mixin: Hash,
         transactions: Vec<VersionedTransaction>,
+        entry_bytes: u64,
     ) -> Result<Option<usize>, RecordSenderError> {
         self.record_sender
-            .try_send(Record::new(mixin, transactions, bank_id))
+            .try_send(Record::new(mixin, transactions, bank_id, entry_bytes))
     }
 }

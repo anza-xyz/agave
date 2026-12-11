@@ -7,15 +7,11 @@ use {
         qos_service::QosService,
         scheduler_messages::MaxAge,
     },
+    crate::transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     solana_measure::measure_us,
-    solana_poh::{
-        poh_recorder::PohRecorderError,
-        transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
-    },
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
-        bank::{
-            Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
-        },
+        bank::{Bank, LoadAndExecuteTransactionsOutput},
         transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
     solana_runtime_transaction::transaction_with_meta::{
@@ -35,8 +31,6 @@ use {
 pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
-
-const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
@@ -404,7 +398,7 @@ impl Consumer {
             };
         }
 
-        let mut entry_bytes = SERIALIZED_ENTRIES_OVERHEAD;
+        let mut entry_bytes = ENTRY_OVERHEAD_BYTES;
         let (processed_transactions, processing_results_to_transactions_us) = measure_us!({
             let mut processed_transactions =
                 Vec::with_capacity(processed_counts.processed_transactions_count as usize);
@@ -427,33 +421,20 @@ impl Consumer {
         execute_and_commit_timings.freeze_lock_us = freeze_lock_us;
         drop(tx_execution_guard);
 
-        let reserved_bytes =
-            bank.entry_bytes_budget()
-                .reserve(entry_bytes)
-                .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::RecordRejected,
-                });
-        let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
-            self.transaction_recorder
-                .record_transactions(bank.bank_id(), processed_transactions)
-        }));
+        let (summary, record_us) = measure_us!(self.transaction_recorder.record_transactions(
+            bank.bank_id(),
+            processed_transactions,
+            entry_bytes,
+        ));
         execute_and_commit_timings.record_us = record_us;
-
-        let (recording_result, starting_transaction_index) = match record_transactions_summary {
-            Ok(summary) => {
-                execute_and_commit_timings.record_transactions_timings =
-                    RecordTransactionsTimings {
-                        processing_results_to_transactions_us: Saturating(
-                            processing_results_to_transactions_us,
-                        ),
-                        ..summary.record_transactions_timings
-                    };
-                (summary.result, summary.starting_transaction_index)
-            }
-            Err(err) => (Err(err), None),
+        execute_and_commit_timings.record_transactions_timings = RecordTransactionsTimings {
+            processing_results_to_transactions_us: Saturating(
+                processing_results_to_transactions_us,
+            ),
+            ..summary.record_transactions_timings
         };
 
-        if let Err(recorder_err) = recording_result {
+        if let Err(recorder_err) = summary.result {
             retryable_transaction_indexes.extend(processing_results.iter().enumerate().filter_map(
                 |(index, processing_result)| {
                     processing_result.was_processed().then_some(RetryableIndex {
@@ -481,7 +462,7 @@ impl Consumer {
                 self.committer.commit_transactions(
                     batch,
                     processing_results,
-                    starting_transaction_index,
+                    summary.starting_transaction_index,
                     bank,
                     balance_collector,
                     &mut execute_and_commit_timings,
@@ -572,7 +553,10 @@ impl Consumer {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+            record_channels::{RecordReceiver, record_channels},
+        },
         agave_reserved_account_keys::ReservedAccountKeys,
         crossbeam_channel::bounded,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
@@ -596,7 +580,6 @@ mod tests {
         },
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_nonce_account::verify_nonce_account,
-        solana_poh::record_channels::{RecordReceiver, record_channels},
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank_forks::BankForks,
@@ -642,7 +625,7 @@ mod tests {
 
         let (record_sender, mut record_receiver) = record_channels(false);
         let recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
+        record_receiver.restart(&bank);
 
         let committer = Committer::new(transaction_status_sender, None);
         let consumer = Consumer::new(committer, recorder, None);
@@ -664,7 +647,7 @@ mod tests {
 
         let (record_sender, mut record_receiver) = record_channels(false);
         let recorder = TransactionRecorder::new(record_sender);
-        record_receiver.restart(bank.bank_id());
+        record_receiver.restart(&bank);
 
         let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
@@ -804,7 +787,7 @@ mod tests {
         // When poh is near end of slot, it will be shutdown.
         record_receiver.shutdown();
 
-        let record = record_receiver.drain().next().unwrap();
+        let record = record_receiver.drain().next().unwrap().record;
         assert_eq!(record.bank_id, bank.bank_id());
         assert_eq!(record.transactions.len(), 1);
 
@@ -1510,7 +1493,7 @@ mod tests {
             .clone_without_scheduler();
 
         record_receiver.shutdown();
-        record_receiver.restart(bank.bank_id());
+        record_receiver.restart(&bank);
 
         let message = VersionedMessage::V0(v0::Message {
             header: MessageHeader {

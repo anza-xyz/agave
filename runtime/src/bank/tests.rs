@@ -20,9 +20,9 @@ use {
         runtime_config::RuntimeConfig,
         serde_snapshot::fields_from_stream,
         slot_params::{
-            DEFAULT_MAX_ENTRY_BYTES_PER_SLOT, LEGACY_HASHES_PER_TICK, LEGACY_SLOT_PARAMS,
-            SLOT_PARAMS_200MS, SLOT_PARAMS_250MS, SLOT_PARAMS_300MS, SLOT_PARAMS_350MS, SlotParams,
-            slot_time_feature_gates, slot_time_feature_ids,
+            LEGACY_HASHES_PER_TICK, LEGACY_SLOT_PARAMS, SLOT_PARAMS_200MS, SLOT_PARAMS_250MS,
+            SLOT_PARAMS_300MS, SLOT_PARAMS_350MS, SlotParams, slot_time_feature_gates,
+            slot_time_feature_ids,
         },
         snapshot_bank_utils::{bank_from_snapshot_archives, bank_to_full_snapshot_archive},
         snapshot_utils::create_tmp_accounts_dir_for_tests,
@@ -6370,10 +6370,6 @@ fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
         params.partitioned_epoch_rewards_stake_account_stores_per_block()
     );
     assert_eq!(bank.vat_to_burn_per_epoch(), params.vat_to_burn_per_epoch());
-    assert_eq!(
-        bank.entry_bytes_budget().slot_limit(),
-        params.max_entry_bytes_per_slot()
-    );
     let cost_tracker = bank.read_cost_tracker().unwrap();
     let cost_limits = params.cost_limits(&bank.feature_set);
     assert_eq!(cost_tracker.get_limits(), cost_limits);
@@ -7424,10 +7420,6 @@ fn test_slot_params_use_genesis_baseline_without_features() {
     assert_eq!(
         bank.max_code_shreds_per_slot(),
         DEFAULT_MAX_CODE_SHREDS_PER_SLOT
-    );
-    assert_eq!(
-        bank.max_entry_bytes_per_slot(),
-        DEFAULT_MAX_ENTRY_BYTES_PER_SLOT
     );
 }
 
