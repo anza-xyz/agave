@@ -420,6 +420,13 @@ impl BlockComponentProcessor {
         Ok(())
     }
 
+    /// Checks only that a footer may come at this point of the block
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn on_footer_stage(&mut self) -> Result<(), BlockComponentProcessorError> {
+        self.stage.on_footer()
+    }
+
+    #[cfg_attr(feature = "dev-context-only-utils", qualifier_attr::qualifiers(pub))]
     fn on_header(
         &mut self,
         header: &VersionedBlockHeader,
@@ -437,6 +444,7 @@ impl BlockComponentProcessor {
         Ok(())
     }
 
+    #[cfg_attr(feature = "dev-context-only-utils", qualifier_attr::qualifiers(pub))]
     fn on_update_parent(
         &mut self,
         slot: Slot,
