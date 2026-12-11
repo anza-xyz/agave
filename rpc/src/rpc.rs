@@ -3798,6 +3798,7 @@ pub mod rpc_full {
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
             let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
+            check_v0_disabled(&message_view, bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
         }
@@ -3923,10 +3924,17 @@ fn map_transaction_view_error(err: TransactionViewError) -> Error {
     Error::invalid_params(message)
 }
 
+fn check_v0_disabled(tx: &impl SVMStaticMessage, bank: &Bank) -> Result<()> {
+    bank.check_v0_disabled(tx)
+        .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
+}
+
 fn resolve_transaction_view<D: AsRef<[u8]>>(
     transaction: SanitizedTransactionView<D>,
     bank: &Bank,
 ) -> Result<RuntimeTransaction<ResolvedTransactionView<D>>> {
+    check_v0_disabled(&transaction, bank)?;
+
     let loaded_addresses = bank
         .load_addresses_for_view(&transaction)
         .map(|(loaded_addresses, _deactivation_slot)| loaded_addresses)
@@ -4320,6 +4328,19 @@ pub mod tests {
                 enable_rpc_transaction_history: true,
                 ..JsonRpcConfig::default()
             })
+        }
+
+        fn start_with_tx_v0() -> Self {
+            let config = JsonRpcConfig {
+                enable_rpc_transaction_history: true,
+                ..JsonRpcConfig::default()
+            };
+            let mut genesis_config_info = create_genesis_config(TEST_MINT_LAMPORTS);
+            genesis_config_info
+                .genesis_config
+                .accounts
+                .remove(&agave_feature_set::remove_transaction_v0::id());
+            Self::start_with_config_and_genesis(config, genesis_config_info)
         }
 
         fn start_tower() -> Self {
@@ -7592,7 +7613,7 @@ pub mod tests {
 
     #[test]
     fn test_get_block_with_versioned_tx() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
 
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
@@ -9473,7 +9494,7 @@ pub mod tests {
 
     #[test]
     fn test_rpc_simulate_transaction_missing_lookup_table() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
         bank.set_sysvar_for_tests(&SlotHashes::default());
@@ -9557,6 +9578,43 @@ pub mod tests {
     }
 
     #[test]
+    fn test_rpc_rejects_tx_v0() {
+        let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
+        let message = VersionedMessage::V0(v0::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                ..MessageHeader::default()
+            },
+            recent_blockhash: rpc.working_bank().last_blockhash(),
+            account_keys: vec![rpc.mint_keypair.pubkey()],
+            ..v0::Message::default()
+        });
+        let message_data = BASE64_STANDARD.encode(wincode::serialize(&message).unwrap());
+        let tx = VersionedTransaction::try_new(message, &[&rpc.mint_keypair]).unwrap();
+        let tx_data = BASE64_STANDARD.encode(wincode::serialize(&tx).unwrap());
+
+        for request in [
+            create_test_request("getFeeForMessage", Some(json!([message_data]))),
+            create_test_request(
+                "simulateTransaction",
+                Some(json!([tx_data, { "encoding": "base64" }])),
+            ),
+            create_test_request(
+                "sendTransaction",
+                Some(json!([tx_data, { "encoding": "base64", "skipPreflight": true }])),
+            ),
+        ] {
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(code, ErrorCode::InvalidParams.code());
+            assert_eq!(
+                message,
+                "invalid transaction: Transaction version is unsupported"
+            );
+        }
+    }
+
+    #[test]
     fn test_get_fee_for_message_invalid_message() {
         let rpc = RpcHandler::start();
         let request = create_test_request(
@@ -9586,7 +9644,7 @@ pub mod tests {
 
     #[test]
     fn test_get_fee_for_message() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
         bank.set_sysvar_for_tests(&SlotHashes::default());

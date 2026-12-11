@@ -86,6 +86,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub remove_transaction_v0: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -201,6 +202,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             reject_unregistered_static_syscalls: is_active(
                 &reject_unregistered_static_syscalls::ID,
             ),
+            remove_transaction_v0: is_active(&remove_transaction_v0::ID),
         }
     }
 }
@@ -1702,6 +1704,10 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
 }
 
+pub mod remove_transaction_v0 {
+    solana_pubkey::declare_id!("RMVZeKNWg4PFP8c9P2R3kHaHSzZYjNnwu4kSt1xGj9e");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2859,6 +2865,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
+        ),
+        (
+            remove_transaction_v0::id(),
+            "SIMD-0741: Remove Transaction V0",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

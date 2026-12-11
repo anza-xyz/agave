@@ -1482,8 +1482,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_write_persist_loaded_addresses() {
+    #[test_case(false; "allow_tx_v0")]
+    #[test_case(true; "remove_tx_v0")]
+    fn test_write_persist_loaded_addresses(remove_transaction_v0: bool) {
         let (transaction_status_sender, transaction_status_receiver) = bounded(1024);
         let tss = Some(TransactionStatusSender {
             sender: transaction_status_sender,
@@ -1502,7 +1503,10 @@ mod tests {
         let address_table_state = generate_new_address_lookup_table(None, 2);
         store_address_lookup_table(&bank, address_table_key, address_table_state);
 
-        let new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        let mut new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        if !remove_transaction_v0 {
+            new_bank.deactivate_feature(&agave_feature_set::remove_transaction_v0::id());
+        }
         let bank = bank_forks
             .write()
             .unwrap()
@@ -1543,8 +1547,22 @@ mod tests {
 
         bank.transfer(1, &mint_keypair, &keypair.pubkey()).unwrap();
 
-        let _ = consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
+        let output =
+            consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
         drop(consumer); // drop/disconnect transaction_status_sender
+
+        if remove_transaction_v0 {
+            assert_matches!(
+                output
+                    .execute_and_commit_transactions_output
+                    .commit_transactions_result
+                    .as_deref(),
+                Ok([CommitTransactionDetails::NotCommitted(
+                    TransactionError::UnsupportedVersion
+                )])
+            );
+            return;
+        }
 
         let status_messages = transaction_status_receiver.into_iter().collect::<Vec<_>>();
         assert_eq!(status_messages.len(), 1);

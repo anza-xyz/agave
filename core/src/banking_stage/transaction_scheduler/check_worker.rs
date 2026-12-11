@@ -374,6 +374,12 @@ pub(crate) mod external {
                     continue;
                 };
 
+                if working_bank.check_v0_disabled(&transaction).is_err() {
+                    response.parsing_and_sanitization_flags |=
+                        parsing_and_sanitization_flags::FAILED;
+                    continue;
+                }
+
                 if let Some(transaction) = self.check_transaction(
                     transaction,
                     response,
@@ -457,11 +463,13 @@ pub(crate) mod external {
             {
                 return Ok(None);
             }
+            let remove_transaction_v0 = working_bank.feature_set.snapshot().remove_transaction_v0;
             let Ok((transaction, _)) = translate_sanitized_to_runtime_view(
                 transaction,
                 root_bank,
                 root_bank.get_transaction_account_lock_limits(),
                 preloaded_addresses,
+                remove_transaction_v0,
             ) else {
                 if flags & check_message_flags::CALCULATE_SCHEDULING_DETAILS != 0 {
                     response.scheduling_details_flags |= scheduling_details_flags::FAILED;
@@ -871,7 +879,18 @@ pub(crate) mod external {
         }
 
         fn setup_check_worker_test_frame() -> CheckWorkerTestFrame {
-            let GenesisConfigInfo { genesis_config, .. } = create_slow_genesis_config(10_000);
+            setup_check_worker_test_frame_disable_features(&[])
+        }
+
+        fn setup_check_worker_test_frame_disable_features(
+            feature_ids: &[Pubkey],
+        ) -> CheckWorkerTestFrame {
+            let GenesisConfigInfo {
+                mut genesis_config, ..
+            } = create_slow_genesis_config(10_000);
+            for feature_id in feature_ids {
+                genesis_config.accounts.remove(feature_id);
+            }
             let (root_bank, _root_bank_forks) =
                 Bank::new_with_bank_forks_for_tests(&genesis_config);
             let child_bank = Bank::new_from_parent(root_bank, SlotLeader::new_unique(), 1);
@@ -1201,9 +1220,16 @@ pub(crate) mod external {
             test_frame.free_batch(batch);
         }
 
-        #[test]
-        fn test_scheduling_details_failure_keeps_pubkey_resolution() {
-            let mut test_frame = setup_check_worker_test_frame();
+        #[test_case(false; "allow_tx_v0")]
+        #[test_case(true; "remove_tx_v0")]
+        fn test_scheduling_details_failure_keeps_pubkey_resolution(remove_transaction_v0: bool) {
+            let mut test_frame = if remove_transaction_v0 {
+                setup_check_worker_test_frame()
+            } else {
+                setup_check_worker_test_frame_disable_features(&[
+                    agave_feature_set::remove_transaction_v0::id(),
+                ])
+            };
             let fee_payer = Keypair::new();
             let blockhash = test_frame.bank.confirmed_last_blockhash();
             let recipients = [Pubkey::new_unique(), Pubkey::new_unique()];
@@ -1264,6 +1290,17 @@ pub(crate) mod external {
             test_frame.free_batch(batch);
 
             assert_eq!(responses.len(), 2);
+            if remove_transaction_v0 {
+                for response in responses {
+                    assert_eq!(
+                        response.parsing_and_sanitization_flags,
+                        parsing_and_sanitization_flags::FAILED
+                    );
+                    assert_eq!(response.resolve_flags, resolve_flags::REQUESTED);
+                }
+                return;
+            }
+
             assert_eq!(
                 responses[0].scheduling_details_flags,
                 scheduling_details_flags::REQUESTED
@@ -1299,7 +1336,9 @@ pub(crate) mod external {
 
         #[test]
         fn test_missing_lookup_table_still_loads_balance() {
-            let mut frame = setup_check_worker_test_frame();
+            let mut frame = setup_check_worker_test_frame_disable_features(&[
+                agave_feature_set::remove_transaction_v0::id(),
+            ]);
             let payer = Keypair::new();
             let recipient = Pubkey::new_unique();
             let transaction = VersionedTransaction::try_new(

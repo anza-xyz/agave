@@ -54,6 +54,7 @@ pub(crate) enum PacketHandlingError {
     ComputeBudget,
     ALTResolution,
     FilterKey,
+    UnsupportedVersion,
 }
 
 /// Check that each precompile instruction can hold the claimed signature offset table.
@@ -96,9 +97,14 @@ pub(crate) fn precheck_transaction(
     filter_keys: &HashSet<Pubkey>,
 ) -> PrecheckResult {
     let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
-    let (view, deactivation_slot) =
-        translate_to_runtime_view(bytes, root_bank, transaction_account_lock_limits)
-            .map_err(IngressCheckError::PacketHandling)?;
+    let remove_transaction_v0 = working_bank.feature_set.snapshot().remove_transaction_v0;
+    let (view, deactivation_slot) = translate_to_runtime_view(
+        bytes,
+        root_bank,
+        transaction_account_lock_limits,
+        remove_transaction_v0,
+    )
+    .map_err(IngressCheckError::PacketHandling)?;
 
     if !filter_keys.is_empty()
         && view
@@ -144,12 +150,19 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
     data: D,
     bank: &Bank,
     transaction_account_lock_limits: TransactionAccountLockLimits,
+    remove_transaction_v0: bool,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, u64), PacketHandlingError> {
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
         return Err(PacketHandlingError::Sanitization);
     };
 
-    translate_sanitized_to_runtime_view(view, bank, transaction_account_lock_limits, None)
+    translate_sanitized_to_runtime_view(
+        view,
+        bank,
+        transaction_account_lock_limits,
+        None,
+        remove_transaction_v0,
+    )
 }
 
 /// Load runtime metadata and addresses for an already sanitized transaction.
@@ -160,7 +173,9 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
     bank: &Bank,
     transaction_account_lock_limits: TransactionAccountLockLimits,
     preloaded_addresses: Option<(Option<LoadedAddresses>, Slot)>,
+    remove_transaction_v0: bool,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, Slot), PacketHandlingError> {
+    let version = view.version();
     let Ok(view) =
         RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(view, MessageHash::Compute)
     else {
@@ -176,6 +191,10 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
         .map_err(|_| PacketHandlingError::Sanitization)?;
     if usize::from(view.total_num_accounts()) > transaction_account_lock_limit {
         return Err(PacketHandlingError::LockValidation);
+    }
+
+    if remove_transaction_v0 && matches!(version, TransactionVersion::V0) {
+        return Err(PacketHandlingError::UnsupportedVersion);
     }
 
     let (loaded_addresses, deactivation_slot) = match preloaded_addresses {
@@ -269,7 +288,9 @@ impl ReceivingStats {
 
     fn add_packet_handling_error(&mut self, err: &PacketHandlingError) {
         match err {
-            PacketHandlingError::Sanitization | PacketHandlingError::ALTResolution => {
+            PacketHandlingError::Sanitization
+            | PacketHandlingError::ALTResolution
+            | PacketHandlingError::UnsupportedVersion => {
                 self.num_dropped_on_parsing_and_sanitization += 1;
             }
             PacketHandlingError::LockValidation => {
@@ -600,20 +621,29 @@ mod tests {
     };
 
     fn test_bank_forks() -> (Arc<RwLock<BankForks>>, Keypair) {
-        _test_bank_forks(0)
+        _test_bank_forks(0, &[])
     }
 
     fn test_bank_forks_with_fee() -> (Arc<RwLock<BankForks>>, Keypair) {
-        _test_bank_forks(5_000)
+        _test_bank_forks(5_000, &[])
     }
 
-    fn _test_bank_forks(fee: u64) -> (Arc<RwLock<BankForks>>, Keypair) {
+    fn test_bank_forks_disable_features(
+        feature_ids: &[Pubkey],
+    ) -> (Arc<RwLock<BankForks>>, Keypair) {
+        _test_bank_forks(0, feature_ids)
+    }
+
+    fn _test_bank_forks(fee: u64, feature_ids: &[Pubkey]) -> (Arc<RwLock<BankForks>>, Keypair) {
         let GenesisConfigInfo {
             mut genesis_config,
             mint_keypair,
             ..
         } = create_slow_genesis_config(u64::MAX);
         genesis_config.fee_rate_governor = FeeRateGovernor::new(fee, 0);
+        for feature_id in feature_ids {
+            genesis_config.accounts.remove(feature_id);
+        }
 
         let (_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         (bank_forks, mint_keypair)
@@ -1155,7 +1185,8 @@ mod tests {
     #[test]
     fn test_receive_and_buffer_failed_alt_resolve() {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks();
+        let (bank_forks, mint_keypair) =
+            test_bank_forks_disable_features(&[agave_feature_set::remove_transaction_v0::id()]);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
 
