@@ -27,7 +27,6 @@ use {
     agave_votor_messages::{
         certificate::Certificate,
         consensus_message::{Block, VoteMessage},
-        migration::MigrationStatus,
         vote::Vote,
     },
     crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, select_biased},
@@ -86,7 +85,6 @@ const ADDITIONAL_MESSAGES_PER_RECEIVE: u64 = MAX_MESSAGES_PER_RECEIVE - 1;
 pub(crate) struct ConsensusPoolContext {
     pub(crate) exit: Arc<AtomicBool>,
     pub(crate) validator_exit: Arc<RwLock<Exit>>,
-    pub(crate) migration_status: Arc<MigrationStatus>,
     pub(crate) generated_cert_types: Arc<GeneratedCertTypes>,
 
     pub(crate) cluster_info: Arc<ClusterInfo>,
@@ -116,7 +114,6 @@ impl ConsensusPoolContext {
             self.cluster_info.clone(),
             &root_bank,
             self.generated_cert_types.clone(),
-            self.migration_status.clone(),
             initial_parent_ready,
         )
     }
@@ -126,7 +123,9 @@ impl ConsensusPoolContext {
     fn initial_parent_ready(&self) -> ParentReady {
         let root_bank = self.sharable_banks.root();
         let root_block = root_block(&root_bank);
-        let genesis_block = self.migration_status.genesis_block();
+        let genesis_block = root_bank
+            .get_alpenglow_genesis_certificate()
+            .map(|c| c.block);
         Self::_initial_parent_ready(
             genesis_block,
             root_block,
@@ -290,9 +289,8 @@ impl ConsensusPoolService {
         while !ctx.exit.load(Ordering::Relaxed) {
             // Kick off parent ready event, this either happens:
             // - When we first migrate to alpenglow from TowerBFT - kick off with genesis block
-            // - If we startup post alpenglow migration - kick off with root block
             // - If restored vote history is farther ahead, resume from its highest parent-ready
-            if !kick_off_parent_ready && ctx.migration_status.is_alpenglow_enabled() {
+            if !kick_off_parent_ready {
                 let (slot, parent_block) = ctx.initial_parent_ready();
                 events.push(VotorEvent::ParentReady { slot, parent_block });
                 kick_off_parent_ready = true;
@@ -309,9 +307,7 @@ impl ConsensusPoolService {
             );
 
             if standstill_timer.elapsed() > DELTA_STANDSTILL {
-                // No reason to pollute channel with Standstill before the
-                // migration is complete. We still need standstill to refresh the
-                // Genesis cert though.
+                // We still need standstill to refresh the Genesis cert though.
                 if kick_off_parent_ready {
                     events.push(VotorEvent::Standstill(
                         consensus_pool
@@ -764,10 +760,7 @@ mod tests {
     }
 
     impl TestContext {
-        fn new(
-            epoch_schedule: Option<EpochSchedule>,
-            migration_status: Arc<MigrationStatus>,
-        ) -> Self {
+        fn new(epoch_schedule: Option<EpochSchedule>) -> Self {
             let (bls_sender, bls_receiver) = bounded(1024);
             // Create 10 node validatorvotekeypairs vec
             let validator_keypairs = (0..10)
@@ -805,7 +798,6 @@ mod tests {
             let ctx = ConsensusPoolContext {
                 exit: Arc::new(AtomicBool::new(false)),
                 validator_exit: Arc::default(),
-                migration_status,
                 generated_cert_types,
                 cluster_info: cluster_info.clone(),
                 blockstore,
@@ -840,18 +832,13 @@ mod tests {
 
     impl Default for TestContext {
         fn default() -> Self {
-            Self::new(None, Arc::new(MigrationStatus::post_migration_status()))
+            Self::new(None)
         }
     }
 
     #[test]
     fn test_first_vote_uses_current_root_after_delayed_activation() {
-        let migration_status = Arc::new(MigrationStatus::default());
-        let mut ctx = TestContext::new(
-            Some(EpochSchedule::without_warmup()),
-            migration_status.clone(),
-        );
-        assert!(migration_status.is_pre_feature_activation());
+        let mut ctx = TestContext::new(Some(EpochSchedule::without_warmup()));
         let startup_root = ctx.ctx.sharable_banks.root().slot();
         let new_root_slot = startup_root + MAX_VOTE_SLOT_DISTANCE_FROM_ROOT + 1;
         let parent = ctx.ctx.sharable_banks.root();
@@ -864,7 +851,6 @@ mod tests {
         }
         let root_bank = ctx.ctx.sharable_banks.root();
         assert_eq!(root_bank.slot(), new_root_slot);
-        migration_status.enable_alpenglow_for_tests();
 
         let vote = Vote::new_skip_vote(new_root_slot);
         let rank_map = root_bank.get_rank_map(new_root_slot).unwrap();
