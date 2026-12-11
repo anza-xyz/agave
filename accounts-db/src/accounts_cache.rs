@@ -1,6 +1,7 @@
 use {
     crate::{ancestors::Ancestors, bank_id::BankId},
     dashmap::{DashMap, mapref::entry::Entry},
+    modular_bitfield::prelude::*,
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Slot,
     solana_nohash_hasher::BuildNoHashHasher,
@@ -43,10 +44,8 @@ pub struct SlotCache {
     same_account_writes: AtomicU64,
     same_account_writes_size: AtomicU64,
     unique_account_writes_size: AtomicU64,
-    /// The size of account data stored in `cache` (just this slot), in bytes
-    size: AtomicU64,
-    /// The size of account data stored in the whole AccountsCache, in bytes
-    total_size: Arc<AtomicU64>,
+    slot_footprint: AtomicU64, // Atomic<SlotFootprint>
+    total_footprint: Arc<TotalFootprint>,
     is_frozen: AtomicBool,
     /// The number of accounts stored in `cache` (just this slot)
     accounts_count: AtomicU64,
@@ -56,9 +55,16 @@ pub struct SlotCache {
 
 impl Drop for SlotCache {
     fn drop(&mut self) {
+        let slot_footprint = SlotFootprint::from(*self.slot_footprint.get_mut());
+        if slot_footprint.is_rooted() {
+            self.total_footprint
+                .rooted_bytes
+                .fetch_sub(slot_footprint.bytes(), Ordering::Relaxed);
+        }
         // broader cache no longer holds our size/counts in memory
-        self.total_size
-            .fetch_sub(*self.size.get_mut(), Ordering::Relaxed);
+        self.total_footprint
+            .total_bytes
+            .fetch_sub(slot_footprint.bytes(), Ordering::Relaxed);
         self.total_accounts_count
             .fetch_sub(*self.accounts_count.get_mut(), Ordering::Relaxed);
     }
@@ -87,7 +93,11 @@ impl SlotCache {
                 self.unique_account_writes_size.load(Ordering::Relaxed),
                 i64
             ),
-            ("size", self.size.load(Ordering::Relaxed), i64),
+            (
+                "footprint",
+                SlotFootprint::from(self.slot_footprint.load(Ordering::Relaxed)).bytes(),
+                i64
+            ),
             (
                 "accounts_count",
                 self.accounts_count.load(Ordering::Relaxed),
@@ -100,39 +110,44 @@ impl SlotCache {
     ///
     /// Returns the cached account and whether this was a new unique key for this slot
     fn insert(&self, pubkey: &Pubkey, account: AccountSharedData) -> (Arc<CachedAccount>, bool) {
+        let new_elem_size = elem_size(&account) as u64;
         let data_len = account.data().len() as u64;
         let item = Arc::new(CachedAccount {
             account,
             pubkey: *pubkey,
         });
-        let is_new_key = if let Some(old) = self.cache.insert(*pubkey, item.clone()) {
-            self.same_account_writes.fetch_add(1, Ordering::Relaxed);
-            self.same_account_writes_size
-                .fetch_add(data_len, Ordering::Relaxed);
-
-            let old_len = old.account.data().len() as u64;
-            let grow = data_len.saturating_sub(old_len);
-            if grow > 0 {
-                self.size.fetch_add(grow, Ordering::Relaxed);
-                self.total_size.fetch_add(grow, Ordering::Relaxed);
-            } else {
-                let shrink = old_len.saturating_sub(data_len);
-                if shrink > 0 {
-                    self.size.fetch_sub(shrink, Ordering::Relaxed);
-                    self.total_size.fetch_sub(shrink, Ordering::Relaxed);
-                }
+        let (is_new_key, old_elem_size) = match self.cache.entry(*pubkey) {
+            Entry::Occupied(mut entry) => {
+                let old = entry.insert(Arc::clone(&item));
+                (false, elem_size(&old.account) as u64)
             }
-            false
-        } else {
-            self.size.fetch_add(data_len, Ordering::Relaxed);
-            self.total_size.fetch_add(data_len, Ordering::Relaxed);
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(&item));
+                (true, 0)
+            }
+        };
+        if is_new_key {
             self.unique_account_writes_size
                 .fetch_add(data_len, Ordering::Relaxed);
             self.accounts_count.fetch_add(1, Ordering::Release);
             self.total_accounts_count.fetch_add(1, Ordering::Relaxed);
-            true
-        };
+        } else {
+            self.same_account_writes.fetch_add(1, Ordering::Relaxed);
+            self.same_account_writes_size
+                .fetch_add(data_len, Ordering::Relaxed);
+        }
+        self.update_footprint(new_elem_size, old_elem_size);
         (item, is_new_key)
+    }
+
+    fn update_footprint(&self, new: u64, old: u64) {
+        if new != old {
+            let delta = new.wrapping_sub(old);
+            self.slot_footprint.fetch_add(delta, Ordering::Relaxed);
+            self.total_footprint
+                .total_bytes
+                .fetch_add(delta, Ordering::Relaxed);
+        }
     }
 
     fn get_cloned(&self, pubkey: &Pubkey) -> Option<Arc<CachedAccount>> {
@@ -247,8 +262,7 @@ pub struct AccountsCache {
     // slot cache is flushed. Roots form one chain, so bank id order is slot order.
     unflushed_roots: RwLock<BTreeMap<BankId, Slot>>,
     max_flushed_root: MaxFlushedRoot,
-    /// The size of account data stored in the whole AccountsCache, in bytes
-    total_size: Arc<AtomicU64>,
+    total_footprint: Arc<TotalFootprint>,
     /// The number of accounts stored in the whole AccountsCache
     total_accounts_count: Arc<AtomicU64>,
 }
@@ -261,22 +275,37 @@ impl AccountsCache {
             same_account_writes: AtomicU64::default(),
             same_account_writes_size: AtomicU64::default(),
             unique_account_writes_size: AtomicU64::default(),
-            size: AtomicU64::default(),
-            total_size: Arc::clone(&self.total_size),
+            slot_footprint: AtomicU64::default(),
+            total_footprint: Arc::clone(&self.total_footprint),
             is_frozen: AtomicBool::default(),
             accounts_count: AtomicU64::new(0),
             total_accounts_count: Arc::clone(&self.total_accounts_count),
         })
     }
+
     pub fn size(&self) -> u64 {
-        self.total_size.load(Ordering::Relaxed)
+        self.total_footprint()
     }
+
+    fn total_footprint(&self) -> u64 {
+        self.total_footprint.total_bytes.load(Ordering::Relaxed)
+    }
+
+    fn rooted_footprint(&self) -> u64 {
+        self.total_footprint.rooted_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn report_size(&self) {
+        let total_footprint = self.total_footprint();
+        let rooted_footprint = self.rooted_footprint();
+        let unrooted_footprint = total_footprint.saturating_sub(rooted_footprint);
         datapoint_info!(
             "accounts_cache_size",
             ("num_roots", self.unflushed_roots.read().unwrap().len(), i64),
             ("num_slots", self.cache.len(), i64),
-            ("total_size", self.size(), i64),
+            ("total_footprint", total_footprint, i64),
+            ("rooted_footprint", rooted_footprint, i64),
+            ("unrooted_footprint", unrooted_footprint, i64),
             (
                 "total_accounts_count",
                 self.total_accounts_count.load(Ordering::Relaxed),
@@ -403,9 +432,19 @@ impl AccountsCache {
     pub fn add_root(&self, bank_id: BankId) -> Option<Slot> {
         // Held across the lookup so a concurrent `remove_bank` can't leave this root stranded
         let mut unflushed_roots = self.unflushed_roots.write().unwrap();
-        if let Some(slot) = self.cache.get(&bank_id).map(|slot_cache| slot_cache.slot) {
-            unflushed_roots.insert(bank_id, slot);
-            Some(slot)
+        if let Some(cache) = self.cache.get(&bank_id) {
+            let is_new_root = unflushed_roots.insert(bank_id, cache.slot).is_none();
+            if is_new_root {
+                let is_rooted_flag = SlotFootprint::new().with_is_rooted(true);
+                let slot_footprint = cache
+                    .slot_footprint
+                    .fetch_or(is_rooted_flag.into(), Ordering::Relaxed);
+                self.total_footprint.rooted_bytes.fetch_add(
+                    SlotFootprint::from(slot_footprint).bytes(),
+                    Ordering::Relaxed,
+                );
+            }
+            Some(cache.slot)
         } else {
             None
         }
@@ -465,6 +504,67 @@ impl AccountsCache {
     pub fn set_max_flush_root(&self, root: Slot) {
         self.max_flushed_root.fetch_max(root);
     }
+}
+
+/// Approximate memory footprint, in bytes, of the whole cache.
+#[derive(Debug, Default)]
+struct TotalFootprint {
+    /// approximate memory footprint, in bytes, across all banks/slots
+    total_bytes: AtomicU64,
+    /// approximate memory footprint, in bytes, for only *rooted* banks/slots
+    rooted_bytes: AtomicU64,
+}
+
+/// Approximate memory footprint, in bytes, of this bank/slot.
+///
+/// And steals the top bit to indicate if this slot is rooted or not.
+#[bitfield]
+#[repr(u64)]
+#[derive(Debug)]
+struct SlotFootprint {
+    // Keep bytes first so fetch_add can apply byte deltas directly to the atomic word.
+    bytes: B63,
+    is_rooted: bool,
+}
+
+/// Calculates approximate memory usage of inserting `account` into the cache.
+fn elem_size(account: &AccountSharedData) -> usize {
+    // element in the map                      40 B
+    // ├── key: Pubkey                         32 B
+    // └── value: Arc<CachedAccount> pointer    8 B
+    //     │
+    //     ▼
+    // Arc<CachedAccount> allocation          112 B
+    // ├── Arc strong + weak counters          16 B
+    // └── CachedAccount                       96 B
+    //     ├── pubkey: Pubkey                  32 B
+    //     └── account: AccountSharedData      64 B
+    //         ├── owner: Pubkey               32 B
+    //         ├── lamports: u64                8 B
+    //         ├── rent_epoch: u64              8 B
+    //         ├── executable: bool             1 B
+    //         ├── padding                      7 B
+    //         └── data: Arc<Vec<u8>> pointer   8 B
+    //             │
+    //             ▼
+    // Arc<Vec<u8>> allocation                 40 B
+    // ├── Arc strong + weak counters          16 B
+    // └── Vec<u8> header                      24 B
+    //     ├── length                           8 B
+    //     ├── capacity                         8 B
+    //     └── buffer pointer                   8 B
+    //         │
+    //         ▼
+    // buffer allocation                 capacity B
+
+    const MAP_KEY: usize = size_of::<Pubkey>();
+    const MAP_VALUE: usize = size_of::<Arc<CachedAccount>>();
+    const CACHED_ACCOUNT: usize = size_of::<(usize, usize, CachedAccount)>();
+    const DATA_VEC: usize = size_of::<(usize, usize, Vec<u8>)>();
+    const FIXED: usize = MAP_KEY + MAP_VALUE + CACHED_ACCOUNT + DATA_VEC;
+    const _: () = assert!(FIXED == 192);
+
+    FIXED + account.capacity()
 }
 
 #[cfg(test)]
@@ -846,5 +946,78 @@ mod tests {
             cache.roots_to_flush(None).into_keys().collect::<Vec<_>>(),
             [2]
         );
+    }
+
+    #[test]
+    fn test_cache_footprint() {
+        let cache = AccountsCache::default();
+        assert_eq!(cache.total_footprint(), 0);
+        assert_eq!(cache.rooted_footprint(), 0);
+
+        let rooted_slot = 3;
+        let rooted_bank_id = BankId::new(rooted_slot);
+        let unrooted_slot = 5;
+        let unrooted_bank_id = BankId::new(unrooted_slot);
+        let pubkey1 = Pubkey::new_unique();
+        let pubkey2 = Pubkey::new_unique();
+        let account1_old = AccountSharedData::new_with_data(10, vec![1; 100], &Pubkey::default());
+        let account1_new = AccountSharedData::new_with_data(11, vec![2; 500], &Pubkey::default());
+        let account2_old = AccountSharedData::new_with_data(20, vec![3; 40], &Pubkey::default());
+        let account2_new = AccountSharedData::new_with_data(21, vec![4; 20], &Pubkey::default());
+        let empty_account = AccountSharedData::empty(1, &Pubkey::default());
+
+        // grow
+        cache.store(rooted_slot, rooted_bank_id, &pubkey1, account1_old.clone());
+        cache.store(rooted_slot, rooted_bank_id, &pubkey1, account1_new.clone());
+
+        // shrink
+        cache.store(rooted_slot, rooted_bank_id, &pubkey2, account2_old.clone());
+        cache.store(rooted_slot, rooted_bank_id, &pubkey2, account2_new.clone());
+
+        // new, unrooted
+        cache.store(
+            unrooted_slot,
+            unrooted_bank_id,
+            &Pubkey::new_unique(),
+            empty_account.clone(),
+        );
+
+        cache.add_root(rooted_bank_id);
+
+        // ensure rooted slot footprint is correct
+        let rooted_bank_cache = cache.bank_cache(rooted_bank_id).unwrap();
+        let rooted_footprint =
+            SlotFootprint::from(rooted_bank_cache.slot_footprint.load(Ordering::Relaxed));
+        assert!(rooted_footprint.is_rooted());
+        assert_eq!(
+            rooted_footprint.bytes() as usize,
+            elem_size(&account1_new) + elem_size(&account2_new),
+        );
+
+        // ensure unrooted slot footprint is correct
+        let unrooted_bank_cache = cache.bank_cache(unrooted_bank_id).unwrap();
+        let unrooted_footprint =
+            SlotFootprint::from(unrooted_bank_cache.slot_footprint.load(Ordering::Relaxed));
+        assert!(!unrooted_footprint.is_rooted());
+        assert_eq!(unrooted_footprint.bytes(), elem_size(&empty_account) as u64);
+
+        // ensure total footprint is correct
+        assert_eq!(
+            cache.total_footprint(),
+            rooted_footprint.bytes() + unrooted_footprint.bytes()
+        );
+        assert_eq!(cache.rooted_footprint(), rooted_footprint.bytes());
+
+        // ensure dropping a rooted slot properly updates total footprint
+        drop(rooted_bank_cache);
+        cache.remove_bank(rooted_bank_id).unwrap();
+        assert_eq!(cache.total_footprint(), unrooted_footprint.bytes());
+        assert_eq!(cache.rooted_footprint(), 0);
+
+        // ensure dropping an unrooted slot properly updates total footprint
+        drop(unrooted_bank_cache);
+        cache.remove_bank(unrooted_bank_id).unwrap();
+        assert_eq!(cache.total_footprint(), 0);
+        assert_eq!(cache.rooted_footprint(), 0);
     }
 }
