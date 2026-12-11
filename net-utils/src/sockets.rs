@@ -78,8 +78,7 @@ pub fn bind_gossip_port_in_range_with_config(
 }
 
 /// True on platforms that support advanced socket configuration
-const PLATFORM_SUPPORTS_SOCKET_CONFIGS: bool =
-    cfg!(not(any(windows, target_os = "ios")));
+const PLATFORM_SUPPORTS_SOCKET_CONFIGS: bool = cfg!(not(any(windows, target_os = "ios")));
 
 /// Represents a sequence of zero or more contiguous or port numbers.
 /// If base is zero, the sequence will return a sequence of zeros,
