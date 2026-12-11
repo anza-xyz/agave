@@ -659,13 +659,36 @@ impl From<&solana_message::Message> for UiRawMessage {
     }
 }
 
+/// Binary instruction data in an RPC response. A bare string uses the historical
+/// base58 encoding. A tagged pair carries its encoding with it in stored JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UiInstructionData {
+    LegacyBase58(String),
+    Binary(String, TransactionBinaryEncoding),
+}
+
+impl UiInstructionData {
+    /// Decode the instruction into its original bytes.
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::LegacyBase58(data) | Self::Binary(data, TransactionBinaryEncoding::Base58) => {
+                bs58::decode(data).into_vec().ok()
+            }
+            Self::Binary(data, TransactionBinaryEncoding::Base64) => {
+                BASE64_STANDARD.decode(data).ok()
+            }
+        }
+    }
+}
+
 /// A duplicate representation of a CompiledInstruction for pretty JSON serialization
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiCompiledInstruction {
     pub program_id_index: u8,
     pub accounts: Vec<u8>,
-    pub data: String,
+    pub data: UiInstructionData,
     pub stack_height: Option<u32>,
 }
 
@@ -674,7 +697,7 @@ impl UiCompiledInstruction {
         Self {
             program_id_index: instruction.program_id_index,
             accounts: instruction.accounts.clone(),
-            data: bs58::encode(&instruction.data).into_string(),
+            data: UiInstructionData::LegacyBase58(bs58::encode(&instruction.data).into_string()),
             stack_height,
         }
     }
@@ -701,7 +724,7 @@ pub enum UiParsedInstruction {
 pub struct UiPartiallyDecodedInstruction {
     pub program_id: String,
     pub accounts: Vec<String>,
-    pub data: String,
+    pub data: UiInstructionData,
     pub stack_height: Option<u32>,
 }
 
@@ -891,6 +914,39 @@ mod test {
         serde_json::{from_value, json, to_value},
         test_case::test_case,
     };
+
+    #[test]
+    fn instruction_data_round_trips_in_stored_rpc_responses() {
+        use serde_json::json;
+
+        for fields in [
+            json!({"programIdIndex": 0, "accounts": []}),
+            json!({"programId": "program", "accounts": []}),
+        ] {
+            // This string is valid in both alphabets and means different bytes in each.
+            for (data, expected) in [
+                (json!("1111"), Some(vec![0; 4])),
+                (json!(["1111", "base58"]), Some(vec![0; 4])),
+                (json!(["1111", "base64"]), Some(vec![215, 93, 117])),
+                (json!(""), Some(vec![])),
+                (json!(["", "base64"]), Some(vec![])),
+                (json!("0"), None),
+                (json!(["!", "base64"]), None),
+            ] {
+                let mut value = fields.clone();
+                value["data"] = data;
+                value["stackHeight"] = json!(2);
+                let instruction: UiInstruction = serde_json::from_value(value.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&instruction).unwrap(), value);
+                let bytes = match instruction {
+                    UiInstruction::Compiled(ix) => ix.data,
+                    UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(ix)) => ix.data,
+                    _ => panic!("expected raw instruction data"),
+                };
+                assert_eq!(bytes.decode(), expected);
+            }
+        }
+    }
 
     #[test]
     fn test_decode_invalid_transaction() {
