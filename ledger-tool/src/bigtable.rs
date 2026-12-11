@@ -1833,6 +1833,7 @@ fn missing_blocks(reference: &[Slot], owned: &[Slot]) -> MissingBlocksData {
 mod tests {
     use {
         super::*,
+        agave_votor_messages::consensus_message::BlockId,
         solana_entry::block_component::{BlockFooterV1, BlockHeaderV1},
     };
 
@@ -1867,7 +1868,7 @@ mod tests {
         let markers = BlockMarkers {
             header: VersionedBlockMarker::from_block_header(BlockHeaderV1 {
                 parent_slot,
-                parent_block_id: Hash::default().into(),
+                parent_block_id: BlockId::default(),
             }),
             footer: VersionedBlockMarker::from_block_footer(BlockFooterV1 {
                 bank_hash: Hash::new_unique(),

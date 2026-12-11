@@ -794,6 +794,35 @@ mod tests {
     }
 
     #[test]
+    fn length_prefixed_rejects_oversized_deserialized_inner() {
+        let mut footer = sample_footer();
+        footer
+            .block_final_cert
+            .as_mut()
+            .unwrap()
+            .final_aggregate
+            .bitmap = vec![0xAB; usize::from(u16::MAX)];
+        let inner = VersionedBlockFooter::V1(footer);
+        let inner_size = wincode::serialized_size(&inner).unwrap();
+        assert!(inner_size > u64::from(u16::MAX));
+
+        // The bitmap fits its own length field, but the footer exceeds the outer
+        // limit. A reader that truncates the computed size would accept this prefix.
+        let marker = VersionedBlockMarker::new(BlockMarkerV1::BlockFooter(LengthPrefixed {
+            len: inner_size as u16,
+            inner,
+        }));
+        let bytes = wincode::serialize(&marker).unwrap();
+
+        assert!(matches!(
+            wincode::deserialize::<VersionedBlockMarker>(&bytes),
+            Err(wincode::ReadError::Custom(
+                "LengthPrefixed: inner serialized size does not match length prefix"
+            ))
+        ));
+    }
+
+    #[test]
     fn large_entry_batch_round_trips() {
         // Ensure an EntryBatch that exceeds wincode's default 4 MiB prealloc
         // limit can still round-trip.
