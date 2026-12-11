@@ -49,9 +49,12 @@ impl Sequence {
     }
 }
 
-pub(crate) struct ReservedRecord {
+/// A record and the batch decision committed by its successful reservation.
+pub struct ReservedRecord {
     sequence: Sequence,
-    record: Record,
+    pub record: Record,
+    /// True when this entry closes the current FEC batch.
+    pub ends_batch: bool,
 }
 
 /// Create a channel pair for communicating [`Record`]s.
@@ -136,8 +139,8 @@ impl RecordSender {
             .as_ref()
             .map(|transaction_indexes| transaction_indexes.lock().unwrap());
 
-        let sequence = self.channel_state.reserve(&record)?;
-        match self.sender.try_send(ReservedRecord { sequence, record }) {
+        let reserved = self.channel_state.reserve(record)?;
+        match self.sender.try_send(reserved) {
             Ok(_) => Ok(transaction_indexes.map(|mut transaction_indexes| {
                 let transaction_starting_index = *transaction_indexes;
                 *transaction_indexes += num_transactions;
@@ -162,7 +165,7 @@ pub struct RecordReceiver {
     channel_state: SharedChannelState,
     /// Bounded channel carrying reserved records.
     receiver: Receiver<ReservedRecord>,
-    pending: Box<[Option<Record>]>,
+    pending: Box<[Option<ReservedRecord>]>,
     next_sequence: Sequence,
     /// Optional monotonic transaction index shared with senders.
     transaction_indexes: Option<Arc<Mutex<usize>>>,
@@ -215,13 +218,13 @@ impl RecordReceiver {
     }
 
     /// Drain all records that have been enqueued or reserved.
-    pub fn drain(&mut self) -> impl Iterator<Item = Record> + '_ {
+    pub fn drain(&mut self) -> impl Iterator<Item = ReservedRecord> + '_ {
         core::iter::from_fn(|| self.try_recv().ok())
     }
 
     /// Drain all records that were already reserved by senders before shutdown.
     ///
-    pub fn drain_after_shutdown(&mut self) -> impl Iterator<Item = Record> + '_ {
+    pub fn drain_after_shutdown(&mut self) -> impl Iterator<Item = ReservedRecord> + '_ {
         self.drain()
     }
 
@@ -235,7 +238,7 @@ impl RecordReceiver {
     /// If a sender has already reserved capacity for this bank, do not report
     /// `Empty` until that sender either enqueues its record or fails. The block creation loop uses
     /// this to avoid completing a block before processing a record that was already admitted.
-    pub fn try_recv(&mut self) -> Result<Record, TryRecvError> {
+    pub fn try_recv(&mut self) -> Result<ReservedRecord, TryRecvError> {
         if let Some(record) = self.take_ready() {
             return Ok(record);
         }
@@ -262,22 +265,22 @@ impl RecordReceiver {
     }
 
     /// Accept an arrival from the inner channel and deliver the next record if ready.
-    pub(crate) fn receive(&mut self, arrival: ReservedRecord) -> Option<Record> {
+    pub(crate) fn receive(&mut self, arrival: ReservedRecord) -> Option<ReservedRecord> {
         if arrival.sequence == self.next_sequence {
-            return Some(self.deliver(arrival.record));
+            return Some(self.deliver(arrival));
         }
         let slot = &mut self.pending[arrival.sequence.0];
         debug_assert!(slot.is_none());
-        *slot = Some(arrival.record);
+        *slot = Some(arrival);
         self.take_ready()
     }
 
-    pub(crate) fn take_ready(&mut self) -> Option<Record> {
+    pub(crate) fn take_ready(&mut self) -> Option<ReservedRecord> {
         let record = self.pending[self.next_sequence.0].take()?;
         Some(self.deliver(record))
     }
 
-    fn deliver(&mut self, record: Record) -> Record {
+    fn deliver(&mut self, record: ReservedRecord) -> ReservedRecord {
         self.next_sequence = self.next_sequence.next();
         self.channel_state.release_insertion();
         record
@@ -296,7 +299,7 @@ mod channel_state {
         atomic::{AtomicU64, Ordering},
     };
     use {
-        super::{Record, RecordSenderError, Sequence},
+        super::{Record, RecordSenderError, ReservedRecord, Sequence},
         solana_runtime::bank::BankId,
     };
 
@@ -337,7 +340,7 @@ mod channel_state {
             ActiveSender(&self.0.active_senders)
         }
 
-        pub(super) fn reserve(&self, record: &Record) -> Result<Sequence, RecordSenderError> {
+        pub(super) fn reserve(&self, record: Record) -> Result<ReservedRecord, RecordSenderError> {
             let _active = self.enter();
             let mut state = self.load();
             loop {
@@ -347,9 +350,15 @@ mod channel_state {
                 if self.0.bank_id.load(Ordering::Acquire) != u64::from(record.bank_id) {
                     return Err(RecordSenderError::InactiveBankId);
                 }
-                let next = state.reserve_next(record)?;
+                let next = state.reserve_next(&record)?;
                 match self.try_update(state, next) {
-                    Ok(()) => return Ok(state.sequence()),
+                    Ok(()) => {
+                        return Ok(ReservedRecord {
+                            sequence: state.sequence(),
+                            ends_batch: next.fec_budget().fullness == 0,
+                            record,
+                        });
+                    }
                     Err(observed) => state = observed,
                 }
             }
@@ -601,7 +610,7 @@ mod tests {
 
         let record = test_record(bank_id, 1);
         let first_bytes = record.entry_bytes;
-        let sequence = sender.channel_state.reserve(&record).unwrap();
+        let reserved = sender.channel_state.reserve(record).unwrap();
         let capacity = receiver.capacity;
         for index in 1..capacity {
             let mut later = test_record(bank_id, 1);
@@ -616,19 +625,16 @@ mod tests {
         ));
 
         receiver.shutdown();
-        sender
-            .sender
-            .try_send(ReservedRecord { sequence, record })
-            .unwrap();
+        sender.sender.try_send(reserved).unwrap();
         let first = receiver.try_recv().unwrap();
-        assert_eq!(first.entry_bytes, first_bytes);
+        assert_eq!(first.record.entry_bytes, first_bytes);
         assert_eq!(sender.channel_state.load().allowed_insertions(), 1);
         assert!(receiver.has_ready_record());
         assert!(
             receiver
                 .drain_after_shutdown()
-                .map(|r| r.entry_bytes)
-                .eq((1..capacity).map(|i| first.entry_bytes + i))
+                .map(|r| r.record.entry_bytes)
+                .eq((1..capacity).map(|i| first.record.entry_bytes + i))
         );
         assert!(receiver.is_safe_to_restart());
     }
@@ -644,7 +650,10 @@ mod tests {
         let set_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
         let bank_id = BankId::new(1);
         receiver.restart_for_slot(10, bank_id, 6); // Two sets available for entries.
-        send(bank_id, set_bytes).unwrap(); // The batch prefix spills into the second set.
+        // Reserve the first entry but delay publication. Its prefix spills into the second set.
+        let mut first = test_record(bank_id, 1);
+        first.entry_bytes = set_bytes;
+        let first = sender.channel_state.reserve(first).unwrap();
         assert!(matches!(
             send(bank_id, set_bytes),
             Err(RecordSenderError::FecLimitReached)
@@ -654,8 +663,16 @@ mod tests {
             send(bank_id, 1),
             Err(RecordSenderError::FecLimitReached)
         ));
+        let second = receiver.inner().try_recv().unwrap();
+        assert!(receiver.receive(second).is_none());
+        sender.sender.try_send(first).unwrap();
         receiver.shutdown();
-        assert_eq!(receiver.drain_after_shutdown().count(), 2);
+        assert!(
+            receiver
+                .drain_after_shutdown()
+                .map(|record| record.ends_batch)
+                .eq([false, true])
+        );
         let replacement = BankId::new(2);
         receiver.restart_for_slot(10, replacement, 6);
         assert!(matches!(
@@ -665,6 +682,7 @@ mod tests {
         let next = BankId::new(3);
         receiver.restart_for_slot(11, next, 5);
         send(next, set_bytes - 8).unwrap();
+        assert!(receiver.try_recv().unwrap().ends_batch);
         assert!(matches!(
             send(next, 1),
             Err(RecordSenderError::FecLimitReached)
@@ -756,7 +774,10 @@ mod shuttle_tests {
                     }
 
                     if let Ok(record) = receiver.try_recv() {
-                        assert!(record.bank_id == current_bank_id, "bank_id mismatch!");
+                        assert!(
+                            record.record.bank_id == current_bank_id,
+                            "bank_id mismatch!"
+                        );
                         receives += 1;
                         receiver.shutdown();
                     }
@@ -803,22 +824,20 @@ mod shuttle_tests {
                 // Model a sender that reserved capacity before shutdown but
                 // has not yet enqueued its record on the inner channel.
                 let record = test_record(BankId::new(0), 1);
-                let sequence = sender.channel_state.reserve(&record).unwrap();
+                let reserved = sender.channel_state.reserve(record).unwrap();
                 assert!(receiver.inner().is_empty());
                 assert!(!receiver.is_safe_to_restart());
 
                 let inner_sender = sender.sender.clone();
                 shuttle::thread::spawn(move || {
-                    inner_sender
-                        .try_send(ReservedRecord { sequence, record })
-                        .unwrap();
+                    inner_sender.try_send(reserved).unwrap();
                 });
 
                 receiver.shutdown();
                 assert!(!receiver.is_safe_to_restart());
                 let records: Vec<_> = receiver.drain_after_shutdown().collect();
                 assert_eq!(records.len(), 1);
-                assert_eq!(records[0].bank_id, BankId::new(0));
+                assert_eq!(records[0].record.bank_id, BankId::new(0));
                 assert!(receiver.is_safe_to_restart());
             },
             NUM_TEST_RUNS,

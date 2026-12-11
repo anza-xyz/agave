@@ -811,7 +811,7 @@ mod tests {
         record_receiver.shutdown();
         let recorded_bytes = bank.entry_bytes_budget().consumed();
 
-        let record = record_receiver.drain().next().unwrap();
+        let record = record_receiver.drain().next().unwrap().record;
         assert_eq!(record.bank_id, bank.bank_id());
         assert_eq!(record.transactions.len(), 1);
 
