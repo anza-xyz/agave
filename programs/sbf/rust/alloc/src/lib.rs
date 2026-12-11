@@ -73,6 +73,28 @@ pub extern "C" fn entrypoint(_input: *mut u8) -> u64 {
         assert_eq!(v.len(), ITERS);
     }
 
+    {
+        // Alloc to exhaustion - test that we can allocate multiple blocks
+        // In the SBF runtime, this would eventually exhaust memory
+        unsafe {
+            // Test large allocations (1024 bytes each)
+            for _ in 0..31 {
+                let layout = Layout::from_size_align(1024, mem::align_of::<u8>()).unwrap();
+                let ptr = alloc::alloc::alloc(layout);
+                assert!(!ptr.is_null(), "large alloc failed");
+                // Note: not deallocating to test exhaustion behavior
+            }
+
+            // Test small allocations (1 byte each)
+            for _ in 0..760 {
+                let layout = Layout::from_size_align(1, mem::align_of::<u8>()).unwrap();
+                let ptr = alloc::alloc::alloc(layout);
+                assert!(!ptr.is_null(), "small alloc failed");
+                // Note: not deallocating to test exhaustion behavior
+            }
+        }
+    }
+
     SUCCESS
 }
 
