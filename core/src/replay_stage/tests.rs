@@ -2502,17 +2502,22 @@ fn test_finalized_skipped_replay_stops_without_dead_mark() {
     assert!(bank_forks.read().unwrap().get(slot).is_some());
 
     // The retained bank prevents recreation and is excluded from subsequent replay iterations.
-    let mut replay_result = ReplaySlotFromBlockstore::new(slot);
     assert!(
-        ReplayStage::prepare_active_bank_for_replay(
+        bank_forks
+            .read()
+            .unwrap()
+            .active_bank_slots()
+            .next()
+            .is_none()
+    );
+    assert!(
+        ReplayStage::prepare_active_banks_for_replay(
             &process_active_banks_context,
             &mut progress,
             &mut Vec::new(),
-            &mut replay_result,
         )
-        .is_none()
+        .is_empty()
     );
-    assert!(!replay_result.is_slot_dead);
 }
 
 fn new_bank_forks_context<'a>(

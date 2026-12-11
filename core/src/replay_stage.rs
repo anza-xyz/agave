@@ -1209,12 +1209,6 @@ impl ReplayStage {
             return None;
         };
 
-        // Finality excludes this bank. The bank is kept until root pruning or an
-        // UpdateParent restart: removing it now would wait for its in-flight execution.
-        if bank.is_replay_cancel_requested() {
-            return None;
-        }
-
         let parent_slot = bank.parent_slot();
         let Some(stats) = progress.get(&parent_slot) else {
             info!("Abandoning replay of unrooted slot {bank_slot}");
@@ -1245,18 +1239,17 @@ impl ReplayStage {
         progress: &mut ProgressMap,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     ) -> Vec<BankReplayResultTracker> {
-        let active_bank_slots = process_active_banks_context
+        let active_bank_slots: SmallVec<[Slot; 4]> = process_active_banks_context
             .bank_forks
             .read()
             .unwrap()
-            .active_bank_slots();
+            .active_bank_slots()
+            .collect();
+
         trace!(
             "{} active bank(s) to replay: {active_bank_slots:?}",
             active_bank_slots.len()
         );
-        if active_bank_slots.is_empty() {
-            return vec![];
-        }
 
         active_bank_slots
             .iter()
