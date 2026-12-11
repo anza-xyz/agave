@@ -141,7 +141,7 @@ fn recv_slot_components_maybe_empty(
                 is_last_in_slot,
             }));
         }
-        RecorderMessage::Entry(entry) => {
+        RecorderMessage::Entry { entry, .. } => {
             vec![entry]
         }
     };
@@ -200,7 +200,7 @@ fn recv_slot_components_maybe_empty(
                 });
                 break;
             }
-            RecorderMessage::Entry(entry) => {
+            RecorderMessage::Entry { entry, ends_batch } => {
                 let entry_bytes = serialized_size(&entry)?;
 
                 if serialized_batch_byte_count + entry_bytes > max_batch_byte_count {
@@ -208,7 +208,7 @@ fn recv_slot_components_maybe_empty(
                     // the next batch.
                     *carryover_message = Some(WorkingBankMessage {
                         bank: try_bank,
-                        message: entry.into(),
+                        message: RecorderMessage::Entry { entry, ends_batch },
                         is_last_in_slot: try_is_last_in_slot,
                     });
                     process_stats.coalesce_exited_hit_max += 1;
@@ -363,7 +363,10 @@ mod tests {
                 let is_last_in_slot = i == bank1.max_tick_height();
                 s.send(working_bank_message(
                     &bank1,
-                    RecorderMessage::Entry(entry.clone()),
+                    RecorderMessage::Entry {
+                        entry: entry.clone(),
+                        ends_batch: false,
+                    },
                     is_last_in_slot,
                 ))
                 .unwrap();
@@ -397,7 +400,10 @@ mod tests {
                 let entry = oversized_entry(&mut last_hash, &tx);
                 s.send(working_bank_message(
                     &bank1,
-                    RecorderMessage::Entry(entry.clone()),
+                    RecorderMessage::Entry {
+                        entry: entry.clone(),
+                        ends_batch: false,
+                    },
                     false,
                 ))
                 .unwrap();
@@ -449,7 +455,10 @@ mod tests {
                 if tick_height == last_tick_height {
                     s.send(working_bank_message(
                         &bank2,
-                        RecorderMessage::Entry(entry.clone()),
+                        RecorderMessage::Entry {
+                            entry: entry.clone(),
+                            ends_batch: false,
+                        },
                         true,
                     ))
                     .unwrap();
@@ -457,7 +466,10 @@ mod tests {
                 } else {
                     s.send(working_bank_message(
                         &bank1,
-                        RecorderMessage::Entry(entry),
+                        RecorderMessage::Entry {
+                            entry,
+                            ends_batch: false,
+                        },
                         false,
                     ))
                     .unwrap();
@@ -497,7 +509,10 @@ mod tests {
             last_hash = entry.hash;
             s.send(working_bank_message(
                 &bank1,
-                RecorderMessage::Entry(entry),
+                RecorderMessage::Entry {
+                    entry,
+                    ends_batch: false,
+                },
                 false,
             ))
             .unwrap();
@@ -548,7 +563,10 @@ mod tests {
         last_hash = entry1.hash;
         s.send(working_bank_message(
             &bank1,
-            RecorderMessage::Entry(entry1.clone()),
+            RecorderMessage::Entry {
+                entry: entry1.clone(),
+                ends_batch: false,
+            },
             false,
         ))
         .unwrap();
@@ -569,7 +587,10 @@ mod tests {
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
         s.send(working_bank_message(
             &bank1,
-            RecorderMessage::Entry(entry2.clone()),
+            RecorderMessage::Entry {
+                entry: entry2.clone(),
+                ends_batch: false,
+            },
             true,
         ))
         .unwrap();
@@ -632,7 +653,10 @@ mod tests {
         last_hash = entry.hash;
         s.send(working_bank_message(
             &bank1,
-            RecorderMessage::Entry(entry),
+            RecorderMessage::Entry {
+                entry,
+                ends_batch: false,
+            },
             false,
         ))
         .unwrap();
@@ -669,7 +693,10 @@ mod tests {
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
         s.send(working_bank_message(
             &bank2,
-            RecorderMessage::Entry(entry2.clone()),
+            RecorderMessage::Entry {
+                entry: entry2.clone(),
+                ends_batch: false,
+            },
             false,
         ))
         .unwrap();
