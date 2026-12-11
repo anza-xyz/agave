@@ -1455,7 +1455,7 @@ fn create_and_insert_leader_bank(
     // Insert the bank
     let tpu_bank = ctx.bank_forks_controller.insert_bank(tpu_bank)?;
 
-    let bank_id = tpu_bank.bank_id();
+    let channel_bank = tpu_bank.clone_without_scheduler();
 
     // Tell broadcast to produce the header
     let send_result = ctx
@@ -1469,7 +1469,7 @@ fn create_and_insert_leader_bank(
     }
 
     // Wakeup banking stage
-    ctx.record_receiver.restart(bank_id);
+    ctx.record_receiver.restart(&channel_bank);
 
     info!(
         "{}: new fork:{} parent:{} (leader) root:{}",
@@ -1504,6 +1504,13 @@ mod tests {
         std::num::NonZeroUsize,
         tempfile::TempDir,
     };
+
+    fn test_record(bank_id: solana_runtime::bank::BankId, tx: VersionedTransaction) -> Record {
+        let mixin = Hash::new_unique();
+        let transactions = vec![tx];
+        let entry_bytes = wincode::serialized_size(&(0u64, mixin, &transactions)).unwrap();
+        Record::new(mixin, transactions, bank_id, entry_bytes)
+    }
 
     fn versioned_transfer(lamports: u64) -> VersionedTransaction {
         let from = Keypair::new();
@@ -1997,11 +2004,7 @@ mod tests {
         create_and_insert_leader_bank(1, root_bank, 0, &mut ctx).unwrap();
         let bank_id = ctx.poh_recorder.read().unwrap().bank().unwrap().bank_id();
         record_sender
-            .try_send(Record::new(
-                Hash::new_unique(),
-                vec![versioned_transfer(1)],
-                bank_id,
-            ))
+            .try_send(test_record(bank_id, versioned_transfer(1)))
             .unwrap();
 
         let mut slot_metrics = SlotMetrics::new(1, true);
@@ -2093,11 +2096,7 @@ mod tests {
         let accumulated_tx = versioned_transfer(1);
         let drained_tx = versioned_transfer(2);
         record_sender
-            .try_send(Record::new(
-                Hash::new_unique(),
-                vec![drained_tx.clone()],
-                optimistic_bank_id,
-            ))
+            .try_send(test_record(optimistic_bank_id, drained_tx.clone()))
             .unwrap();
 
         // The new parent arrives with the parent ready; when it replaces the optimistic parent at

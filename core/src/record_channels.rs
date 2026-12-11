@@ -4,9 +4,11 @@ use shuttle::sync::{Arc, Mutex};
 use std::sync::{Arc, Mutex};
 use {
     self::channel_state::{ReservationState, SharedChannelState},
+    agave_shred_wire_format::constants::{CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK},
     crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
+    solana_clock::Slot,
     solana_hash::Hash,
-    solana_runtime::bank::BankId,
+    solana_runtime::bank::{Bank, BankId},
     solana_transaction::versioned::VersionedTransaction,
 };
 
@@ -14,14 +16,22 @@ pub struct Record {
     pub mixin: Hash,
     pub transactions: Vec<VersionedTransaction>,
     pub bank_id: BankId,
+    /// Serialized entry size, including its header and excluding the batch length prefix.
+    pub entry_bytes: u64,
 }
 
 impl Record {
-    pub fn new(mixin: Hash, transactions: Vec<VersionedTransaction>, bank_id: BankId) -> Self {
+    pub fn new(
+        mixin: Hash,
+        transactions: Vec<VersionedTransaction>,
+        bank_id: BankId,
+        entry_bytes: u64,
+    ) -> Self {
         Self {
             mixin,
             transactions,
             bank_id,
+            entry_bytes,
         }
     }
 }
@@ -61,6 +71,7 @@ pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, Record
             channel_state,
             receiver,
             capacity: CAPACITY as u64,
+            slot: None,
             transaction_indexes,
         },
     )
@@ -70,6 +81,8 @@ pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, Record
 pub enum RecordSenderError {
     /// The channel is full, the record was not sent.
     Full,
+    /// The entry would exceed the FEC set budget for the slot.
+    FecLimitReached,
     /// The channel is in a shutdown state, it is not valid to
     /// send records for this bank anymore.
     Shutdown,
@@ -123,6 +136,7 @@ impl RecordSender {
 pub struct RecordReceiver {
     /// Maximum number of records that may be reserved for the active bank.
     capacity: u64,
+    slot: Option<Slot>,
     channel_state: SharedChannelState,
     /// Bounded channel carrying reserved records.
     receiver: Receiver<Record>,
@@ -148,13 +162,27 @@ impl RecordReceiver {
     }
 
     /// Re-enable the channel after a shutdown.
-    pub fn restart(&mut self, bank_id: BankId) {
+    pub fn restart(&mut self, bank: &Bank) {
+        let data_sets = bank.max_data_shreds_per_slot() / DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let code_sets = bank.max_code_shreds_per_slot() / CODING_SHREDS_PER_FEC_BLOCK as u32;
+        self.restart_for_slot(bank.slot(), bank.bank_id(), data_sets.min(code_sets));
+    }
+
+    fn restart_for_slot(&mut self, slot: Slot, bank_id: BankId, fec_sets: u32) {
+        // Slot header, optional UpdateParent, footer, and final tick.
+        const RESERVED_FEC_SETS: u32 = 4;
         let transaction_indexes_lock = self
             .transaction_indexes
             .as_ref()
             .map(|transaction_indexes| transaction_indexes.lock().unwrap());
 
-        self.channel_state.restart(bank_id, self.capacity);
+        // A replacement bank starts a new batch in the same slot. Its predecessor's
+        // batches, including any partially filled set, still occupy shreds.
+        let new_budget = (self.slot != Some(slot))
+            .then_some(u64::from(fec_sets.saturating_sub(RESERVED_FEC_SETS)));
+        self.channel_state
+            .restart(bank_id, self.capacity, new_budget);
+        self.slot = Some(slot);
 
         if let Some(mut transaction_indexes) = transaction_indexes_lock {
             *transaction_indexes = 0;
@@ -248,7 +276,11 @@ mod channel_state {
         pub(super) fn new_shutdown(capacity: u64) -> Self {
             Self(Arc::new(ChannelState {
                 bank_id: AtomicU64::new(0),
-                reservations: AtomicU64::new(ReservationState::new(capacity).closed().0),
+                reservations: AtomicU64::new(
+                    ReservationState::new(capacity, FecBudget::new(0))
+                        .closed()
+                        .0,
+                ),
                 active_senders: AtomicU64::new(0),
             }))
         }
@@ -286,7 +318,7 @@ mod channel_state {
                 .fetch_or(ReservationState::SHUTDOWN_BIT, Ordering::AcqRel);
         }
 
-        pub(super) fn restart(&self, bank_id: BankId, capacity: u64) {
+        pub(super) fn restart(&self, bank_id: BankId, capacity: u64, new_budget: Option<u64>) {
             let current = self.load();
             assert_eq!(current.allowed_insertions(), capacity);
 
@@ -301,10 +333,12 @@ mod channel_state {
             while self.0.active_senders.fetch_add(0, Ordering::AcqRel) != 0 {
                 core::hint::spin_loop();
             }
+            let fec_sets = new_budget.unwrap_or_else(|| current.fec_budget().remaining_sets);
             self.0.bank_id.store(u64::from(bank_id), Ordering::Release);
-            self.0
-                .reservations
-                .store(ReservationState::new(capacity).0, Ordering::Release);
+            self.0.reservations.store(
+                ReservationState::new(capacity, FecBudget::new(fec_sets)).0,
+                Ordering::Release,
+            );
         }
 
         /// Replace the state if it matches `current`, or return the observed state.
@@ -325,13 +359,11 @@ mod channel_state {
         }
     }
 
-    /// Packs the shutdown flag and the remaining insertion budget.
+    /// Credits return on receipt. FEC sets are spent for the lifetime of the slot.
     ///
     /// ```text
-    /// +----------+-------------+--------------------+
-    /// | bit 63   | bits 62..10 | bits 9..0          |
-    /// | shutdown | unused      | allowed insertions |
-    /// +----------+-------------+--------------------+
+    /// | 63       | 62..36 | 35..21       | 20..10        | 9..0    |
+    /// | shutdown | unused | FEC fullness | FEC sets left | credits |
     /// ```
     #[derive(Clone, Copy, Debug)]
     pub(super) struct ReservationState(u64);
@@ -341,22 +373,42 @@ mod channel_state {
         pub(super) const MAX_ALLOWED_INSERTIONS: u64 = (1 << Self::ALLOWED_INSERTIONS_BITS) - 1;
         const SHUTDOWN_BIT: u64 = 1 << 63;
 
-        fn new(allowed_insertions: u64) -> Self {
+        const FEC_SETS_SHIFT: u32 = Self::ALLOWED_INSERTIONS_BITS;
+        const FEC_SETS_MASK: u64 = (1 << 11) - 1;
+        const FULLNESS_SHIFT: u32 = Self::FEC_SETS_SHIFT + 11;
+        const FULLNESS_MASK: u64 = (1 << 15) - 1;
+
+        fn new(allowed_insertions: u64, fec: FecBudget) -> Self {
+            const { assert!(FecBudget::SET_BYTES <= Self::FULLNESS_MASK + 1) };
+            assert!(fec.remaining_sets <= Self::FEC_SETS_MASK);
             assert!(allowed_insertions <= Self::MAX_ALLOWED_INSERTIONS);
-            Self(allowed_insertions)
+            Self(
+                allowed_insertions
+                    | (fec.remaining_sets << Self::FEC_SETS_SHIFT)
+                    | (fec.fullness << Self::FULLNESS_SHIFT),
+            )
         }
 
         pub(super) fn allowed_insertions(self) -> u64 {
             self.0 & Self::MAX_ALLOWED_INSERTIONS
         }
 
-        /// Return the snapshot after spending one insertion from the budget.
-        fn reserve_next(self, _record: &Record) -> Result<Self, RecordSenderError> {
+        fn fec_budget(self) -> FecBudget {
+            FecBudget {
+                remaining_sets: (self.0 >> Self::FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
+                fullness: (self.0 >> Self::FULLNESS_SHIFT) & Self::FULLNESS_MASK,
+            }
+        }
+
+        fn reserve_next(self, record: &Record) -> Result<Self, RecordSenderError> {
             let remaining = self
                 .allowed_insertions()
                 .checked_sub(1)
                 .ok_or(RecordSenderError::Full)?;
-            Ok(Self((self.0 & !Self::MAX_ALLOWED_INSERTIONS) | remaining))
+            Ok(Self::new(
+                remaining,
+                self.fec_budget().reserve(record.entry_bytes)?,
+            ))
         }
 
         pub(super) fn is_shutdown(self) -> bool {
@@ -367,17 +419,68 @@ mod channel_state {
             Self(self.0 | Self::SHUTDOWN_BIT)
         }
     }
+
+    struct FecBudget {
+        remaining_sets: u64,
+        // Bytes used in the last charged set, or zero at a batch boundary.
+        fullness: u64,
+    }
+
+    impl FecBudget {
+        const SET_BYTES: u64 = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
+
+        fn new(remaining_sets: u64) -> Self {
+            Self {
+                remaining_sets,
+                fullness: 0,
+            }
+        }
+
+        fn reserve(self, entry_bytes: u64) -> Result<Self, RecordSenderError> {
+            // The first entry in a batch pays the Vec<Entry> length prefix.
+            // A partially filled set was charged by an earlier reservation.
+            let offset = if self.fullness == 0 { 8 } else { self.fullness };
+            let bytes = entry_bytes
+                .checked_add(offset)
+                .ok_or(RecordSenderError::FecLimitReached)?;
+            let additional_sets = bytes.div_ceil(Self::SET_BYTES) - u64::from(self.fullness != 0);
+            let remaining_sets = self
+                .remaining_sets
+                .checked_sub(additional_sets)
+                .ok_or(RecordSenderError::FecLimitReached)?;
+            let tail = bytes % Self::SET_BYTES;
+            // Close the batch when padding costs less than 5% of a set.
+            let fullness = if Self::SET_BYTES - tail < Self::SET_BYTES / 20 {
+                0
+            } else {
+                tail
+            };
+            Ok(Self {
+                remaining_sets,
+                fullness,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    pub(super) fn restart_for_test(receiver: &mut RecordReceiver, bank_id: BankId) {
+        receiver.restart_for_slot(
+            u64::from(bank_id),
+            bank_id,
+            solana_ledger::shred::MAX_FEC_SETS_PER_SLOT,
+        );
+    }
+
     pub(super) fn test_record(bank_id: BankId, num_transactions: usize) -> Record {
         Record {
             bank_id,
             transactions: vec![VersionedTransaction::default(); num_transactions],
             mixin: Hash::default(),
+            entry_bytes: 256, // Synthetic entry size for channel tests.
         }
     }
 
@@ -393,7 +496,7 @@ mod tests {
         ));
 
         // Restart for bank_id 1.
-        receiver.restart(BankId::new(1));
+        restart_for_test(&mut receiver, BankId::new(1));
 
         // Record for bank_id 0 fails.
         assert!(matches!(
@@ -432,6 +535,44 @@ mod tests {
     }
 
     #[test]
+    fn test_fec_admission_across_restarts() {
+        let (sender, mut receiver) = record_channels(false);
+        let send = |bank_id, entry_bytes| {
+            let mut record = test_record(bank_id, 1);
+            record.entry_bytes = entry_bytes;
+            sender.try_send(record)
+        };
+        let set_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
+        let bank_id = BankId::new(1);
+        receiver.restart_for_slot(10, bank_id, 6); // Two sets available for entries.
+        send(bank_id, set_bytes).unwrap(); // The batch prefix spills into the second set.
+        assert!(matches!(
+            send(bank_id, set_bytes),
+            Err(RecordSenderError::FecLimitReached)
+        ));
+        send(bank_id, set_bytes - 9).unwrap(); // One padding byte closes the batch.
+        assert!(matches!(
+            send(bank_id, 1),
+            Err(RecordSenderError::FecLimitReached)
+        ));
+        receiver.shutdown();
+        assert_eq!(receiver.drain_after_shutdown().count(), 2);
+        let replacement = BankId::new(2);
+        receiver.restart_for_slot(10, replacement, 6);
+        assert!(matches!(
+            send(replacement, 1),
+            Err(RecordSenderError::FecLimitReached)
+        ));
+        let next = BankId::new(3);
+        receiver.restart_for_slot(11, next, 5);
+        send(next, set_bytes - 8).unwrap();
+        assert!(matches!(
+            send(next, 1),
+            Err(RecordSenderError::FecLimitReached)
+        ));
+    }
+
+    #[test]
     fn test_record_channels_track_indexes() {
         let (sender, mut receiver) = record_channels(true);
 
@@ -442,7 +583,7 @@ mod tests {
         ));
 
         // Restart for bank_id 1.
-        receiver.restart(BankId::new(1));
+        restart_for_test(&mut receiver, BankId::new(1));
 
         // Record for bank_id 0 fails.
         assert!(matches!(
@@ -469,7 +610,10 @@ mod tests {
 #[cfg(all(test, feature = "shuttle-test"))]
 mod shuttle_tests {
     use {
-        super::{tests::test_record, *},
+        super::{
+            tests::{restart_for_test, test_record},
+            *,
+        },
         solana_runtime::bank::BankIdGenerator,
     };
 
@@ -504,12 +648,12 @@ mod shuttle_tests {
                 // for a bank_id that has already been completed.
                 let bank_ids = BankIdGenerator::default();
                 let mut current_bank_id = bank_ids.next();
-                receiver.restart(current_bank_id);
+                restart_for_test(&mut receiver, current_bank_id);
                 let mut receives = 0;
                 while receives < ITERATIONS_PER_RUN {
                     if receiver.is_shutdown() && receiver.is_safe_to_restart() {
                         current_bank_id = bank_ids.next();
-                        receiver.restart(current_bank_id);
+                        restart_for_test(&mut receiver, current_bank_id);
                     }
 
                     if let Ok(record) = receiver.try_recv() {
@@ -529,7 +673,7 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let (sender, mut receiver) = record_channels(false);
-                receiver.restart(BankId::new(0));
+                restart_for_test(&mut receiver, BankId::new(0));
 
                 {
                     let sender = sender.clone();
@@ -555,7 +699,7 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let (sender, mut receiver) = record_channels(false);
-                receiver.restart(BankId::new(0));
+                restart_for_test(&mut receiver, BankId::new(0));
 
                 // Model a sender that reserved capacity before shutdown but
                 // has not yet enqueued its record on the inner channel.

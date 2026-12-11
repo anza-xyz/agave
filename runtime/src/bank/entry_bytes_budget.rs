@@ -27,6 +27,11 @@ impl EntryBytesBudget {
         self.consumed.load(Ordering::Acquire)
     }
 
+    /// Return a successful reservation when its entry could not be recorded.
+    pub fn release(&self, reserved_bytes: u64) {
+        self.consumed.fetch_sub(reserved_bytes, Ordering::AcqRel);
+    }
+
     pub fn reserve(&self, bytes: u64) -> std::result::Result<(), EntryBytesReserveError> {
         let mut current = self.consumed.load(Ordering::Acquire);
         loop {
