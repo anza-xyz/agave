@@ -14,6 +14,7 @@ pub struct PrefetchAccountsStatsSub {
     pub num_disk_reads: u64,
     pub num_data_reads: u64,
     pub num_past_end: u64,
+    pub num_dropped_io_uring_queue_full: u64,
     pub read_us: u64,
     pub max_read_us: u64,
     pub max_in_flight: usize,
@@ -47,6 +48,8 @@ pub struct PrefetchAccountsStats {
     pub num_data_reads: AtomicU64,
     /// accounts not read because the index put them at or past the end of their file
     pub num_past_end: AtomicU64,
+    /// accounts not read because the reader already had the maximum number of reads in flight
+    pub num_dropped_io_uring_queue_full: AtomicU64,
     /// total time from pushing each read to its completion
     pub read_us: AtomicU64,
     /// the slowest read
@@ -79,6 +82,10 @@ impl PrefetchAccountsStats {
             .fetch_add(pass_stats.num_data_reads, Ordering::Relaxed);
         self.num_past_end
             .fetch_add(pass_stats.num_past_end, Ordering::Relaxed);
+        self.num_dropped_io_uring_queue_full.fetch_add(
+            pass_stats.num_dropped_io_uring_queue_full,
+            Ordering::Relaxed,
+        );
         self.read_us
             .fetch_add(pass_stats.read_us, Ordering::Relaxed);
         self.max_read_us
@@ -153,6 +160,12 @@ impl PrefetchAccountsStats {
             (
                 "num_past_end",
                 self.num_past_end.swap(0, Ordering::Relaxed),
+                i64
+            ),
+            (
+                "num_dropped_io_uring_queue_full",
+                self.num_dropped_io_uring_queue_full
+                    .swap(0, Ordering::Relaxed),
                 i64
             ),
             ("read_us", self.read_us.swap(0, Ordering::Relaxed), i64),

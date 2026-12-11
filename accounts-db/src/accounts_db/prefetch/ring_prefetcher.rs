@@ -44,7 +44,7 @@ const COMPLETION_WAIT: Duration = Duration::from_micros(10);
 /// Maximum number of pubkeys a pass takes from the queue. Completions are handled whenever a read
 /// is pushed and at the end of each pass, so this bounds how long they wait behind pubkeys that
 /// push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
-/// `MAX_IN_FLIGHT` reads are in flight, pushing another waits for a completion.
+/// `MAX_IN_FLIGHT` reads are in flight, the prefetch of another account is dropped.
 const MAX_PUBKEYS_PER_PASS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 /// How long an idle thread waits for pubkeys before checking whether to exit
 const IDLE_WAIT: Duration = Duration::from_millis(10);
@@ -141,7 +141,13 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok(read) => self.reader.push(read)?,
+            Ok(read) => {
+                if let Err(read) = self.reader.try_push(read) {
+                    // the reader is full, so drop this prefetch
+                    self.meta_entry_buffers.push(read.buf);
+                    self.drop_prefetch(read.token);
+                }
+            }
             Err(_) => {
                 self.pass_stats.num_past_end += 1;
                 self.in_flight
@@ -177,13 +183,28 @@ impl RingPrefetcher {
                         &mut self.pass_stats,
                     );
                 }
-                Completed::NextRead(next_read) => {
-                    self.reader.push(next_read)?;
-                    self.reader.submit()?;
-                }
+                Completed::NextRead(next_read) => match self.reader.try_push(next_read) {
+                    Ok(()) => self.reader.submit()?,
+                    // the reader is full, so drop this prefetch
+                    Err(next_read) => self.drop_prefetch(next_read.token),
+                },
             }
         }
         Ok(())
+    }
+
+    /// Finishes the account of a read the reader had no room for. A load on the critical path
+    /// reads it instead.
+    fn drop_prefetch(&mut self, read: ReadOp) {
+        self.pass_stats.num_dropped_io_uring_queue_full += 1;
+        let account = read.into_account();
+        self.in_flight.finish(
+            &self.db,
+            account.pubkey,
+            account.slot,
+            None,
+            &mut self.pass_stats,
+        );
     }
 
     /// Counts a completed read and how long it took

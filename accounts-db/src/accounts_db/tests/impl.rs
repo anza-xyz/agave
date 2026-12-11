@@ -3676,6 +3676,54 @@ fn test_prefetch_accounts_skips_cached() {
     assert_eq!(stats.num_issued.load(Ordering::Relaxed), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_prefetch_accounts_more_than_max_in_flight() {
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            enable_accounts_prefetch: true,
+            ..DEFAULT_ACCOUNTS_DB_CONFIG
+        },
+    );
+
+    // More accounts than reads can be in flight. Each is too large for its meta entry read, so its
+    // data entry is read on an iowq thread. Those reads stay in flight, so the reader fills up.
+    const NUM_ACCOUNTS: usize = 200;
+    let data: Vec<_> = (0..256 * 1024).map(|i| i as u8).collect();
+    let account = AccountSharedData::new_with_data(42, data, &Pubkey::default());
+    let keys: Vec<_> = (0..NUM_ACCOUNTS).map(|_| Pubkey::new_unique()).collect();
+    let accounts: Vec<_> = keys.iter().map(|key| (key, &account)).collect();
+    db.store_for_tests((0, &accounts[..]));
+    db.add_root_and_flush_write_cache(0);
+
+    db.prefetch_accounts(&keys);
+
+    // each account is either prefetched or dropped because the reader was full
+    let stats = &db.prefetcher.stats;
+    let num_finished = || {
+        let num_cached = keys
+            .iter()
+            .filter(|key| db.read_only_accounts_cache.contains_key(key))
+            .count();
+        num_cached
+            + stats
+                .num_dropped_io_uring_queue_full
+                .load(Ordering::Relaxed) as usize
+    };
+    let timer = Instant::now();
+    while num_finished() < NUM_ACCOUNTS {
+        assert!(
+            timer.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the prefetches to finish",
+        );
+        sleep(Duration::from_millis(1));
+    }
+
+    // No guarantee of drops, but at least verify all the reads finish
+    assert_eq!(num_finished(), NUM_ACCOUNTS);
+}
+
 #[test]
 fn test_load_filter_with_open_accounts() {
     let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);

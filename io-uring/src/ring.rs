@@ -51,6 +51,28 @@ impl<T, E: RingOp<T>> Ring<T, E> {
         }
     }
 
+    /// Pushes an operation to the submission queue without processing completions or submitting.
+    /// Gives the operation back if the ring holds the maximum number of operations, or the
+    /// submission queue is full.
+    ///
+    /// Note that the operation is not submitted to the kernel until [Ring::submit] is called.
+    pub fn try_push(&mut self, op: E) -> Result<(), E> {
+        if self.entries.is_full() {
+            return Err(op);
+        }
+        let key = self.entries.insert(op);
+        let entry = self.entries.get_mut(key).unwrap().entry();
+        let entry = entry.user_data(key as u64);
+        // Safety: the entry is stored in self.entries and guaranteed to be valid for the lifetime
+        // of the operation. E implementations must still ensure that the entry
+        // remains valid until the last E::complete call.
+        if unsafe { self.ring.submission().push(&entry) }.is_err() {
+            // the kernel never saw the entry, so the operation can be taken back
+            return Err(self.entries.remove(key));
+        }
+        Ok(())
+    }
+
     /// Registers in-memory fixed buffers for I/O with the kernel.
     ///
     /// # Safety
@@ -222,29 +244,22 @@ impl<T, E: RingOp<T>> RingAccess for Ring<T, E> {
     /// operation.
     ///
     /// See also [Ring::submit].
-    fn push(&mut self, op: E) -> io::Result<()> {
+    fn push(&mut self, mut op: E) -> io::Result<()> {
         loop {
             self.process_completions()?;
-
-            if !self.entries.is_full() {
-                break;
+            op = match self.try_push(op) {
+                Ok(()) => return Ok(()),
+                Err(op) => op,
+            };
+            if self.entries.is_full() {
+                // if the entries slab is full, we need to submit and poll
+                // completions to make room
+                self.submit_and_wait(1, None)?;
+            } else {
+                // the submission queue is full, so submit to make room
+                self.submit()?;
             }
-            // if the entries slab is full, we need to submit and poll
-            // completions to make room
-            self.submit_and_wait(1, None)?;
         }
-        let key = self.entries.insert(op);
-        let entry = self.entries.get_mut(key).unwrap().entry();
-        let entry = entry.user_data(key as u64);
-        // Safety: the entry is stored in self.entries and guaranteed to be valid for the lifetime
-        // of the operation. E implementations must still ensure that the entry
-        // remains valid until the last E::complete call.
-        while unsafe { self.ring.submission().push(&entry) }.is_err() {
-            self.submit()?;
-            self.process_completions()?;
-        }
-
-        Ok(())
     }
 }
 
