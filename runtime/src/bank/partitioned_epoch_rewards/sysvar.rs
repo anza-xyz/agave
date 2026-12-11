@@ -1,9 +1,6 @@
 use {
     super::Bank,
-    crate::{
-        inflation_rewards::points::PointValue,
-        sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
-    },
+    crate::sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
     log::info,
     solana_account::{ReadableAccount, WritableAccount},
     solana_sysvar::{self as sysvar, epoch_rewards::EpochRewards},
@@ -28,10 +25,10 @@ impl Bank {
         distributed_rewards: u64,
         distribution_starting_block_height: u64,
         num_partitions: u64,
-        point_value: &PointValue,
+        total_rewards_for_epoch: u64,
         block_rewards: u64,
     ) {
-        assert!(point_value.rewards >= distributed_rewards);
+        assert!(total_rewards_for_epoch >= distributed_rewards);
 
         let parent_blockhash = self.last_blockhash();
 
@@ -39,8 +36,8 @@ impl Bank {
             distribution_starting_block_height,
             num_partitions,
             parent_blockhash,
-            total_points: point_value.points,
-            total_rewards: point_value.rewards,
+            total_points: 0,
+            total_rewards: total_rewards_for_epoch,
             distributed_rewards,
             active: true,
         };
@@ -163,11 +160,6 @@ mod tests {
 
         let total_rewards = 1_000_000_000;
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = (total_rewards * 42) as u128; // total_points is arbitrary for the purposes of this test
-        let point_value = PointValue {
-            rewards: total_rewards,
-            points: total_points,
-        };
 
         let first_block_rewards = 5_000_000_000;
 
@@ -176,7 +168,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash: bank.last_blockhash(),
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 10,
             active: true,
@@ -191,7 +183,13 @@ mod tests {
         assert_eq!(epoch_rewards, EpochRewards::default());
 
         let pre_capitalization = bank.capitalization();
-        bank.create_epoch_rewards_sysvar(10, 42, num_partitions, &point_value, first_block_rewards);
+        bank.create_epoch_rewards_sysvar(
+            10,
+            42,
+            num_partitions,
+            total_rewards,
+            first_block_rewards,
+        );
         let post_capitalization = bank.capitalization();
 
         let account = bank.get_account(&sysvar::epoch_rewards::id()).unwrap();
@@ -234,7 +232,7 @@ mod tests {
             10,
             42,
             num_partitions,
-            &point_value,
+            total_rewards,
             second_block_rewards,
         );
         let post_capitalization = bank.capitalization();
@@ -248,7 +246,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 10,
             active: true,
@@ -282,7 +280,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 20,
             active: true,
@@ -302,7 +300,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 20,
             active: false,
