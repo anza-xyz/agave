@@ -4,10 +4,10 @@ use {
     crate::{PortRange, test_port_allocator::unique_port_range_for_tests_internal},
     log::{error, info, warn},
     nix::sys::socket::{
-        GetSockOpt, SetSockOpt, setsockopt,
-        sockopt::{RcvBuf, ReusePort, SndBuf},
+        GetSockOpt, SetSockOpt,
+        sockopt::{RcvBuf, SndBuf},
     },
-    socket2::{Domain, SockAddr, Socket, Type},
+    socket2::{Domain, Socket, Type},
     std::{
         io,
         net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
@@ -38,9 +38,9 @@ pub fn localhost_port_range_for_tests() -> (u16, u16) {
 
 /// Bind a `UdpSocket` to a unique port.
 pub fn bind_to_localhost_unique() -> io::Result<UdpSocket> {
-    bind_to(
+    SocketConfiguration::default().bind_udp(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        unique_port_range_for_tests(1).start,
+        unique_port_range_for_tests(1).start.into(),
     )
 }
 
@@ -62,18 +62,106 @@ pub fn bind_gossip_port_in_range_with_config(
     if gossip_addr.port() != 0 {
         (
             gossip_addr.port(),
-            bind_common_with_config(bind_ip_addr, gossip_addr.port(), config).unwrap_or_else(|e| {
-                panic!("gossip_addr bind_to port {}: {}", gossip_addr.port(), e)
-            }),
+            config
+                .bind_udp_tcp(bind_ip_addr, gossip_addr.port().into())
+                .unwrap_or_else(|e| {
+                    panic!("gossip_addr bind_to port {}: {}", gossip_addr.port(), e)
+                }),
         )
     } else {
-        bind_common_in_range_with_config(bind_ip_addr, port_range, config).expect("Failed to bind")
+        let pair = config
+            .bind_udp_tcp(bind_ip_addr, port_range.into())
+            .expect("Failed to bind");
+        let port = pair.0.local_addr().unwrap().port();
+        (port, pair)
     }
 }
 
 /// True on platforms that support advanced socket configuration
-pub(crate) const PLATFORM_SUPPORTS_SOCKET_CONFIGS: bool =
-    cfg!(not(any(windows, target_os = "ios")));
+const PLATFORM_SUPPORTS_SOCKET_CONFIGS: bool = cfg!(not(any(windows, target_os = "ios")));
+
+/// Represents a sequence of zero or more contiguous or port numbers.
+/// If base is zero, the sequence will return a sequence of zeros,
+/// otherwise base will auto-increment over the sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PortSpec {
+    pub base: u16,
+    pub size: u16,
+}
+
+impl PortSpec {
+    /// Construct a new PortSpec with the given base and size.
+    pub fn new(base: u16, size: u16) -> Self {
+        PortSpec { base, size }
+    }
+
+    /// Construct a new PortSpec representing a single port number.
+    pub fn single(port: u16) -> Self {
+        PortSpec {
+            base: port,
+            size: 1,
+        }
+    }
+
+    /// Construct a new PortSpec representing the range from lo to hi inclusive.
+    pub fn range(lo: u16, hi: u16) -> Self {
+        PortSpec {
+            base: lo,
+            size: hi.saturating_add(1).saturating_sub(lo),
+        }
+    }
+
+    /// Return an iterator over the port numbers in the PortSpec.
+    pub fn iter(&self) -> impl Iterator<Item = u16> {
+        *self
+    }
+}
+
+/// Construct a PortSpec representing a single port number.
+impl From<u16> for PortSpec {
+    fn from(port: u16) -> Self {
+        Self::single(port)
+    }
+}
+
+/// Construct a PortSpec from the given PortRange.
+impl From<PortRange> for PortSpec {
+    fn from(range: PortRange) -> Self {
+        PortSpec {
+            base: range.0,
+            size: range.1.saturating_sub(range.0),
+        }
+    }
+}
+
+/// Iterate over the PortSpec. Ports will auto-increment if base is non-zero.
+/// The iterator will not wrap past 65535.
+impl Iterator for PortSpec {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+        #[allow(clippy::arithmetic_side_effects)]
+        if self.size > 0 {
+            let port = self.base;
+            *self = if self.base == Self::Item::MAX {
+                Self { base: 0, size: 0 }
+            } else if self.base > 0 {
+                Self {
+                    base: self.base + 1,
+                    size: self.size - 1,
+                }
+            } else {
+                Self {
+                    base: self.base,
+                    size: self.size - 1,
+                }
+            };
+            Some(port)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SocketConfiguration {
@@ -123,13 +211,116 @@ impl SocketConfiguration {
             if let Some(send_buffer_size) = self.send_buffer_size {
                 sock.set_send_buffer_size(send_buffer_size)?;
             }
-
             if self.reuseport {
-                set_reuse_port(&sock)?;
+                sock.set_reuse_port(true)?;
             }
         }
         sock.set_nonblocking(self.non_blocking)?;
         Ok(sock)
+    }
+
+    /// Create an unbound TCP socket and set the socket options
+    /// Do not set socket buffer sizes; rely on OS buffer management.
+    fn build_tcp_socket(&self) -> io::Result<Socket> {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        if PLATFORM_SUPPORTS_SOCKET_CONFIGS && self.reuseport {
+            sock.set_reuse_port(true)?;
+        }
+        sock.set_nonblocking(self.non_blocking)?;
+        Ok(sock)
+    }
+
+    /// Create a UDP socket bound to a given IP address and port specification.
+    /// Attempt to bind it to the first available port in the given range.
+    /// If no port is available, the socket is closed and an error is returned.
+    pub fn bind_udp(&self, ip_addr: IpAddr, spec: PortSpec) -> io::Result<UdpSocket> {
+        let sock = self.build_udp_socket()?;
+        let mut last_err = None;
+        for port in spec {
+            let addr = SocketAddr::new(ip_addr, port);
+            if let Err(err) = sock.bind(&addr.into()) {
+                last_err = Some(err)
+            } else {
+                return Ok(sock.into());
+            }
+        }
+        Err(io::Error::other(format!(
+            "No available UDP ports in {spec:?}: {last_err:?}",
+        )))
+    }
+
+    /// Create a UDP socket and a TCP listening socket, both bound to the same IP address and port specification.
+    /// Attempt to bind them to the first common available port in the given range.
+    /// If no common port is availble for both UDP and TCP, the sockets are closed and an error is returned.
+    pub fn bind_udp_tcp(
+        &self,
+        ip_addr: IpAddr,
+        spec: PortSpec,
+    ) -> io::Result<(UdpSocket, TcpListener)> {
+        const BACKLOG: core::ffi::c_int = 128;
+        let mut udp = self.build_udp_socket()?;
+        let mut last_err = None;
+        for port in spec {
+            let addr = SocketAddr::new(ip_addr, port);
+            if let Err(err) = udp.bind(&addr.into()) {
+                last_err = Some(err)
+            } else {
+                let tcp = self.build_tcp_socket()?;
+                // set SO_REUSEADDR to allow bind to port in TIME_WAIT state
+                tcp.set_reuse_address(true)?;
+                if let Err(err) = tcp.bind(&addr.into()) {
+                    last_err = Some(err)
+                } else {
+                    tcp.listen(BACKLOG)?;
+                    return Ok((udp.into(), tcp.into()));
+                }
+                // create new UDP socket to free up bound UDP port
+                udp = self.build_udp_socket()?;
+            }
+        }
+        Err(io::Error::other(format!(
+            "No available common UDP/TCP ports in {spec:?}: {last_err:?}",
+        )))
+    }
+
+    /// Take a bound UDP socket, set the SO_REUSEPORT socket option on it, and create N-1 additional
+    /// UDP sockets bound to the same port. Note other socket options are set from the current
+    /// SocketConfiguration object and are not copied from the passed in socket.
+    pub fn bind_udp_reuse(&self, sock: UdpSocket, num: usize) -> io::Result<Vec<UdpSocket>> {
+        if !PLATFORM_SUPPORTS_SOCKET_CONFIGS && num > 1 {
+            warn!("bind_udp_reuse() only supports 1 socket on this platform ({num} requested)");
+        }
+        if !PLATFORM_SUPPORTS_SOCKET_CONFIGS || num <= 1 {
+            Ok(vec![sock])
+        } else {
+            let addr = sock.local_addr()?;
+            let ip = addr.ip();
+            let port = addr.port().into();
+            let config = SocketConfiguration {
+                reuseport: true,
+                ..*self
+            };
+            let sock: Socket = sock.into();
+            sock.set_reuse_port(true)?;
+            std::iter::once(Ok(sock.into()))
+                .chain((1..num).map(|_| config.bind_udp(ip, port)))
+                .collect()
+        }
+    }
+
+    /// Create a vector of N UDP sockets bound to the same IP address and port.
+    /// Attempt to bind them to the first available port in the given range.
+    /// If no port is available, the sockets are closed and an error is returned.
+    /// Note all sockets have the SO_REUSEPORT socket option set (depending on platfrom support).
+    /// If plaform is unsupported, a vector of only one socket will be returned.
+    pub fn multi_bind_udp(
+        &self,
+        ip_addr: IpAddr,
+        spec: PortSpec,
+        num: usize,
+    ) -> io::Result<Vec<UdpSocket>> {
+        let sock = self.bind_udp(ip_addr, spec)?;
+        self.bind_udp_reuse(sock, num)
     }
 }
 
@@ -176,20 +367,6 @@ impl UdpSocketBufferLimits {
                 .map_or(desired_size, |sz| std::cmp::min(desired_size, sz)),
         )
     }
-}
-
-#[cfg(any(windows, target_os = "ios"))]
-fn set_reuse_port<T>(_socket: &T) -> io::Result<()> {
-    Ok(())
-}
-
-/// Sets SO_REUSEPORT on platforms that support it.
-#[cfg(not(any(windows, target_os = "ios")))]
-fn set_reuse_port<T>(socket: &T) -> io::Result<()>
-where
-    T: std::os::fd::AsFd,
-{
-    setsockopt(socket, ReusePort, &true).map_err(io::Error::from)
 }
 
 /// The probe_max_udp_socket_buffer_size() functions below will probe buffer sizes
@@ -284,7 +461,7 @@ pub fn bind_common_in_range_with_config(
     config: SocketConfiguration,
 ) -> io::Result<(u16, (UdpSocket, TcpListener))> {
     for port in range.0..range.1 {
-        if let Ok((sock, listener)) = bind_common_with_config(ip_addr, port, config) {
+        if let Ok((sock, listener)) = config.bind_udp_tcp(ip_addr, port.into()) {
             return Result::Ok((sock.local_addr().unwrap().port(), (sock, listener)));
         }
     }
@@ -299,20 +476,9 @@ pub fn bind_in_range_with_config(
     range: PortRange,
     config: SocketConfiguration,
 ) -> io::Result<(u16, UdpSocket)> {
-    let socket = config.build_udp_socket()?;
-
-    for port in range.0..range.1 {
-        let addr = SocketAddr::new(ip_addr, port);
-
-        if socket.bind(&SockAddr::from(addr)).is_ok() {
-            let udp_socket: UdpSocket = socket.into();
-            return Result::Ok((udp_socket.local_addr().unwrap().port(), udp_socket));
-        }
-    }
-
-    Err(io::Error::other(format!(
-        "No available UDP ports in {range:?}"
-    )))
+    let sock = config.bind_udp(ip_addr, range.into())?;
+    let port = sock.local_addr()?.port();
+    Ok((port, sock))
 }
 
 /// binds num sockets to the same port in a range with config
@@ -320,35 +486,25 @@ pub fn multi_bind_in_range_with_config(
     ip_addr: IpAddr,
     range: PortRange,
     config: SocketConfiguration,
-    mut num: usize,
+    num: usize,
 ) -> io::Result<(u16, Vec<UdpSocket>)> {
-    if !PLATFORM_SUPPORTS_SOCKET_CONFIGS && num != 1 {
-        // See https://github.com/solana-labs/solana/issues/4607
-        warn!(
-            "multi_bind_in_range_with_config() only supports 1 socket on this platform ({num} \
-             requested)"
-        );
-        num = 1;
-    }
-    let (port, socket) = bind_in_range_with_config(ip_addr, range, config)?;
-    let sockets = bind_more_with_config(socket, num, config)?;
+    let sockets = config.multi_bind_udp(ip_addr, range.into(), num)?;
+    let port = sockets
+        .first()
+        .and_then(|sock| sock.local_addr().ok())
+        .map_or(0, |addr| addr.port());
     Ok((port, sockets))
 }
 
 pub fn bind_to(ip_addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
-    let config = SocketConfiguration {
-        ..Default::default()
-    };
-    bind_to_with_config(ip_addr, port, config)
+    SocketConfiguration::default().bind_udp(ip_addr, port.into())
 }
 
 #[cfg(feature = "dev-context-only-utils")]
 pub async fn bind_to_async(ip_addr: IpAddr, port: u16) -> io::Result<TokioUdpSocket> {
-    let config = SocketConfiguration {
-        non_blocking: true,
-        ..Default::default()
-    };
-    let socket = bind_to_with_config(ip_addr, port, config)?;
+    let socket = SocketConfiguration::default()
+        .set_non_blocking(true)
+        .bind_udp(ip_addr, port.into())?;
     TokioUdpSocket::from_std(socket)
 }
 
@@ -363,11 +519,7 @@ pub fn bind_to_with_config(
     port: u16,
     config: SocketConfiguration,
 ) -> io::Result<UdpSocket> {
-    let sock = config.build_udp_socket()?;
-
-    let addr = SocketAddr::new(ip_addr, port);
-
-    sock.bind(&SockAddr::from(addr)).map(|_| sock.into())
+    config.bind_udp(ip_addr, port.into())
 }
 
 /// binds both a UdpSocket and a TcpListener on the same port
@@ -376,36 +528,15 @@ pub fn bind_common_with_config(
     port: u16,
     config: SocketConfiguration,
 ) -> io::Result<(UdpSocket, TcpListener)> {
-    let sock = config.build_udp_socket()?;
-
-    let addr = SocketAddr::new(ip_addr, port);
-    let sock_addr = SockAddr::from(addr);
-    sock.bind(&sock_addr)
-        .and_then(|_| TcpListener::bind(addr).map(|listener| (sock.into(), listener)))
+    config.bind_udp_tcp(ip_addr, port.into())
 }
 
 pub fn bind_more_with_config(
     socket: UdpSocket,
     num: usize,
-    mut config: SocketConfiguration,
+    config: SocketConfiguration,
 ) -> io::Result<Vec<UdpSocket>> {
-    if !PLATFORM_SUPPORTS_SOCKET_CONFIGS {
-        if num > 1 {
-            warn!(
-                "bind_more_with_config() only supports 1 socket on this platform ({num} requested)"
-            );
-        }
-        Ok(vec![socket])
-    } else {
-        set_reuse_port(&socket)?;
-        config.reuseport = true;
-        let addr = socket.local_addr().unwrap();
-        let ip = addr.ip();
-        let port = addr.port();
-        std::iter::once(Ok(socket))
-            .chain((1..num).map(|_| bind_to_with_config(ip, port, config)))
-            .collect()
-    }
+    config.bind_udp_reuse(socket, num)
 }
 
 #[cfg(test)]
@@ -413,7 +544,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            DEFAULT_IP_ECHO_SERVER_THREADS, MAX_PORT_VERIFY_THREADS, bind_in_range,
+            DEFAULT_IP_ECHO_SERVER_THREADS, MAX_PORT_VERIFY_THREADS, PortRange, bind_in_range,
             get_cluster_shred_version, get_public_ip_addr_with_binding, ip_echo_client,
             ip_echo_server, parse_host,
             sockets::{localhost_port_range_for_tests, unique_port_range_for_tests},
@@ -429,6 +560,52 @@ mod tests {
             .enable_all()
             .build()
             .expect("Can not create a runtime")
+    }
+
+    #[test]
+    fn test_port_spec() {
+        assert_eq!(PortSpec::default(), PortSpec::new(0, 0));
+        assert_eq!(PortSpec::single(123), PortSpec::new(123, 1));
+        assert_eq!(PortSpec::range(123, 124), PortSpec::new(123, 2));
+
+        let s = PortSpec::default();
+        assert_eq!(s.iter().next(), None);
+        assert_eq!(s.into_iter().next(), None);
+
+        let s = PortSpec::new(1, 0);
+        assert_eq!(s.iter().next(), None);
+        assert_eq!(s.into_iter().next(), None);
+
+        let s = PortSpec::single(123);
+        let mut i = s.into_iter();
+        assert_eq!(i.next(), Some(123));
+        assert_eq!(i.next(), None);
+
+        let s = PortSpec::range(123, 125);
+        let mut i = s.into_iter();
+        assert_eq!(i.next(), Some(123));
+        assert_eq!(i.next(), Some(124));
+        assert_eq!(i.next(), Some(125));
+        assert_eq!(i.next(), None);
+
+        let s = PortSpec::new(0, 4);
+        let mut i = s.into_iter();
+        assert_eq!(i.next(), Some(0));
+        assert_eq!(i.next(), Some(0));
+        assert_eq!(i.next(), Some(0));
+        assert_eq!(i.next(), Some(0));
+        assert_eq!(i.next(), None);
+
+        let s = PortSpec::new(65534, 4);
+        let mut i = s.into_iter();
+        assert_eq!(i.next(), Some(65534));
+        assert_eq!(i.next(), Some(65535));
+        assert_eq!(i.next(), None);
+        assert_eq!(i.next(), None);
+        assert_eq!(i.next(), None);
+
+        assert_eq!(PortSpec::new(123, 1), 123u16.into());
+        assert_eq!(PortSpec::new(123, 3), PortRange::from((123, 126)).into());
     }
 
     #[test]
