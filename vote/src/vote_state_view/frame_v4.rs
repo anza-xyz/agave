@@ -65,6 +65,15 @@ impl VoteStateFrameV4 {
         }
     }
 
+    pub(crate) fn is_root_slot_some(&self) -> bool {
+        self.root_slot_frame.has_root_slot
+    }
+
+    /// End of the serialized state (excluding trailing padding).
+    pub(crate) fn serialized_size(&self) -> usize {
+        self.last_timestamp_offset() + core::mem::size_of::<BlockTimestamp>()
+    }
+
     const fn node_pubkey_offset() -> usize {
         core::mem::size_of::<u32>() // version
     }
@@ -101,7 +110,7 @@ impl VoteStateFrameV4 {
         Self::bls_pubkey_compressed_offset() + self.bls_pubkey_compressed_frame.total_size()
     }
 
-    fn root_slot_offset(&self) -> usize {
+    pub(crate) fn root_slot_offset(&self) -> usize {
         self.votes_offset() + self.votes_frame.total_size()
     }
 
