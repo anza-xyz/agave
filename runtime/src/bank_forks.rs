@@ -249,12 +249,12 @@ impl BankForks {
             .map(|(&k, b)| (k, b.clone_without_scheduler()))
     }
 
-    pub fn active_bank_slots(&self) -> Vec<Slot> {
+    /// Slots of banks that are neither frozen nor cancelled.
+    pub fn active_bank_slots(&self) -> impl Iterator<Item = Slot> + '_ {
         self.banks
             .iter()
-            .filter(|(_, v)| !v.is_frozen())
-            .map(|(k, _v)| *k)
-            .collect()
+            .filter(|(_, bank)| !bank.is_frozen() && !bank.is_replay_cancel_requested())
+            .map(|(slot, _)| *slot)
     }
 
     pub fn get_with_scheduler(&self, bank_slot: Slot) -> Option<BankWithScheduler> {
@@ -1285,7 +1285,14 @@ mod tests {
         let bank0 = bank_forks.read().unwrap()[0].clone();
         let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
         bank_forks.write().unwrap().insert(child_bank);
-        assert_eq!(bank_forks.read().unwrap().active_bank_slots(), vec![1]);
+        assert_eq!(
+            bank_forks
+                .read()
+                .unwrap()
+                .active_bank_slots()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]

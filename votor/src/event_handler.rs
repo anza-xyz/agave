@@ -179,7 +179,7 @@ impl EventHandler {
                     recv(event_receiver) -> msg => {
                         msg
                     },
-                    default(Duration::from_secs(1))  => continue
+                    default(Duration::from_secs(1)) => continue
                 };
                 let event = event
                     .map_err(|_| EventLoopError::ChannelDisconnected("votor_event_receiver"))?;
@@ -499,6 +499,9 @@ impl EventHandler {
                     local_context.my_pubkey
                 );
                 local_context.finalized_blocks.insert(block);
+                // Replay stops replaying the banks off the block's chain, and the banks above the
+                // block that don't descend from it.
+                rctx.bank_forks_controller.notify_finalized(block);
                 request_repair(&ctx.repair_event_sender, &local_context.my_pubkey, block)?;
 
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
@@ -1097,7 +1100,7 @@ mod tests {
             collections::HashMap,
             fs::remove_file,
             path::PathBuf,
-            sync::{Arc, RwLock},
+            sync::{Arc, Mutex, RwLock},
             time::Instant,
         },
         tempfile::TempDir,
@@ -1128,6 +1131,7 @@ mod tests {
         local_context: LocalContext,
         bls_ops: Vec<BLSOp>,
         vote_history_storage: Arc<FileVoteHistoryStorage>,
+        notified_finalized: Arc<Mutex<Vec<Block>>>,
         // Keep the temp directory alive for vote history and bank hash details.
         _test_dir: TempDir,
     }
@@ -1138,6 +1142,7 @@ mod tests {
         blockstore: Arc<Blockstore>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         drop_bank_sender: Sender<Vec<BankWithScheduler>>,
+        notified_finalized: Arc<Mutex<Vec<Block>>>,
     }
 
     impl BankForksController for DirectBankForksController {
@@ -1172,6 +1177,10 @@ mod tests {
 
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
+        }
+
+        fn notify_finalized(&self, block: Block) {
+            self.notified_finalized.lock().unwrap().push(block);
         }
     }
 
@@ -1238,12 +1247,14 @@ mod tests {
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(
             &bank_forks.read().unwrap().root_bank(),
         ));
+        let notified_finalized = Arc::new(Mutex::new(Vec::new()));
         let bank_forks_controller = Arc::new(DirectBankForksController {
             my_pubkey: my_node_keypair.pubkey(),
             bank_forks: bank_forks.clone(),
             blockstore: blockstore.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             drop_bank_sender: drop_bank_sender.clone(),
+            notified_finalized: notified_finalized.clone(),
         });
         let highest_parent_ready = Arc::new(RwLock::default());
         let alpenglow_slot_clock = SharedAlpenglowSlotClock::default();
@@ -1316,6 +1327,7 @@ mod tests {
             local_context,
             bls_ops: vec![],
             vote_history_storage,
+            notified_finalized,
             _test_dir: test_dir,
         }
     }
@@ -1917,6 +1929,7 @@ mod tests {
             local_context: _local_context,
             bls_ops: _bls_ops,
             vote_history_storage: _vote_history_storage,
+            notified_finalized: _notified_finalized,
             _test_dir,
         } = setup();
         let exit = Arc::new(AtomicBool::new(false));
@@ -2169,6 +2182,14 @@ mod tests {
             },
             FinalizationType::Fast,
         );
+        // Replay is told about the finalized block.
+        assert_eq!(
+            *test_context.notified_finalized.lock().unwrap(),
+            vec![Block {
+                slot: 1,
+                block_id: block_id_1,
+            }]
+        );
         // Listen on drop bank receiver, it should get bank 0
         let dropped_banks = test_context.drop_bank_receiver.try_recv().unwrap();
         assert_eq!(dropped_banks.len(), 1);
@@ -2196,6 +2217,10 @@ mod tests {
 
             fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError> {
                 self.inner.clear_bank(slot)
+            }
+
+            fn notify_finalized(&self, block: Block) {
+                self.inner.notify_finalized(block)
             }
         }
 

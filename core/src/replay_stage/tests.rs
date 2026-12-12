@@ -1,9 +1,10 @@
 use {
-    super::*,
+    super::{finalized_chain::tests::store_parent, *},
     crate::consensus::progress_map::DeadSlotReason,
     crossbeam_channel::bounded,
     solana_account::state_traits::StateMutWincode as _,
     solana_accounts_db::accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
+    solana_cost_model::transaction_cost::TrackedCost,
     solana_entry::{
         block_component::{
             BlockComponent, BlockFooterV1, BlockHeaderV1, UpdateParentV1, VersionedBlockMarker,
@@ -34,6 +35,7 @@ use {
     solana_runtime::{
         bank::{BankId, BankTestConfig},
         genesis_utils::GenesisConfigInfo,
+        installed_scheduler_pool::SchedulingContext,
         loader_utils::create_program_with_elf,
         program_cache_utils::{
             EntryType as CacheEntryType, ExpectedEntry, assert_cache_contents, current_env,
@@ -43,19 +45,28 @@ use {
             TransactionStatusSender,
         },
     },
+    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_sdk_ids::bpf_loader_upgradeable,
     solana_sha256_hasher::hash,
     solana_signature::Signature,
     solana_signer::Signer,
+    solana_svm_timings::ExecuteTimings,
     solana_system_transaction as system_transaction,
     solana_transaction::Transaction,
-    solana_transaction_error::TransactionError,
+    solana_transaction_error::{TransactionError, TransactionResult},
     solana_transaction_status::VersionedTransactionWithStatusMeta,
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
+    solana_unified_scheduler_logic::{OrderedTaskId, Task},
+    solana_unified_scheduler_pool::{
+        DefaultSchedulerPool, DefaultTaskHandler, HandlerContext, PooledScheduler, SchedulerPool,
+        TaskHandler,
+    },
     std::{
         assert_matches,
         collections::HashSet,
-        sync::{Arc, Mutex, atomic::AtomicU64},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize},
+        },
         time::Instant,
     },
     test_case::test_case,
@@ -1602,6 +1613,7 @@ fn test_headerless_update_parent(transaction_status_disconnected: bool) {
             slot_status_notifier: &None,
             transaction_status_sender: Some(&transaction_status_sender),
             my_pubkey: &my_pubkey,
+            finalized_chain: &FinalizedChain::default(),
         },
         &mut progress,
         &mut ReplayLoopTiming::default(),
@@ -2085,6 +2097,7 @@ fn test_replay_own_update_full() {
             slot_status_notifier: &None,
             transaction_status_sender: None,
             my_pubkey: &my_pubkey,
+            finalized_chain: &FinalizedChain::default(),
         },
         &mut progress,
         &mut ReplayLoopTiming::default(),
@@ -2378,4 +2391,470 @@ fn test_switch_bank_purges_equivocated_program_cache() {
     for (program_id, _) in deployments {
         assert_cache_contents(&bank0, &program_id, &[]);
     }
+}
+
+#[test]
+fn test_finalized_skipped_replay_stops_without_dead_mark() {
+    static HANDLED_TASKS: AtomicUsize = AtomicUsize::new(0);
+    const NUM_TXS: usize = 50;
+
+    // Executes every transaction slowly, like a block crafted to be expensive to replay.
+    #[derive(Debug)]
+    struct StallingHandler;
+    impl TaskHandler for StallingHandler {
+        fn handle(
+            timings: &mut ExecuteTimings,
+            scheduling_context: &SchedulingContext,
+            task: &Task,
+            handler_context: &HandlerContext,
+        ) -> TransactionResult<TrackedCost> {
+            HANDLED_TASKS.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            DefaultTaskHandler::handle(timings, scheduling_context, task, handler_context)
+        }
+    }
+
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        mint_keypair: funded_keypair,
+        ..
+    } = alpenglow_replay_components(tr(0));
+
+    let slot = 1;
+    let bank = {
+        let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+        bank_forks
+            .write()
+            .unwrap()
+            .install_scheduler_pool(
+                SchedulerPool::<PooledScheduler<StallingHandler>, _>::new_for_verification(
+                    None, None, None, None,
+                ),
+            );
+        let bank = Bank::new_from_parent(bank0, SlotLeader::default(), slot);
+        bank_forks.write().unwrap().insert(bank)
+    };
+    progress.insert(slot, ForkProgress::new(bank.last_blockhash(), 0, 0, None));
+    blockstore
+        .insert_shreds(alpenglow_complete_slot_shreds(&bank, vec![]), false)
+        .unwrap();
+
+    // Transfers from the same payer conflict, so they are executed one after the other.
+    let txs = (0..NUM_TXS).map(|task_id| {
+        let tx = system_transaction::transfer(
+            &funded_keypair,
+            &Pubkey::new_unique(),
+            1,
+            bank.last_blockhash(),
+        );
+        (ReplayTransaction::from(tx), task_id as OrderedTaskId)
+    });
+    bank.schedule_transaction_executions(txs).unwrap();
+
+    // Replay waits for the scheduler, like it does at the block footer.
+    let replay_wait = {
+        let bank = bank.clone_with_scheduler();
+        std::thread::spawn(move || bank.wait_for_completed_scheduler())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while HANDLED_TASKS.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "scheduler did not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Finality proves that this slot was skipped, and replay cancels it.
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+    assert!(bank.is_replay_cancel_requested());
+
+    // Cancelling unblocks replay before the remaining transactions execute.
+    let (result, _timings) = replay_wait.join().unwrap().unwrap();
+    assert_eq!(result, Err(TransactionError::CommitCancelled));
+    assert!(HANDLED_TASKS.load(Ordering::Relaxed) < NUM_TXS);
+
+    // The replay error of the iteration that was running when the cancellation was requested
+    // doesn't mark the slot dead.
+    let process_active_banks_context =
+        ProcessActiveBanksContext::new_for_tests(bank_forks.clone(), blockstore.clone());
+    let replay_result = ReplaySlotFromBlockstore {
+        is_slot_dead: false,
+        bank_slot: slot,
+        replay_result: Some(Err(BlockstoreProcessorError::InvalidTransaction(
+            TransactionError::CommitCancelled,
+        ))),
+    };
+    let ActiveBanksOutcome {
+        new_frozen_slots, ..
+    } = ReplayStage::process_replay_results(
+        &process_active_banks_context,
+        &mut progress,
+        &mut Vec::new(),
+        &[replay_result],
+        &Pubkey::new_unique(),
+    )
+    .unwrap();
+    assert!(new_frozen_slots.is_empty());
+    assert!(progress.get(&slot).unwrap().dead_reason.is_none());
+    assert!(!blockstore.is_dead(slot));
+    assert!(bank_forks.read().unwrap().get(slot).is_some());
+
+    // The retained bank prevents recreation and is excluded from subsequent replay iterations.
+    assert!(
+        bank_forks
+            .read()
+            .unwrap()
+            .active_bank_slots()
+            .next()
+            .is_none()
+    );
+    assert!(
+        ReplayStage::prepare_active_banks_for_replay(
+            &process_active_banks_context,
+            &mut progress,
+            &mut Vec::new(),
+        )
+        .is_empty()
+    );
+}
+
+fn new_bank_forks_context<'a>(
+    blockstore: &'a Blockstore,
+    bank_forks: &'a RwLock<BankForks>,
+    leader_schedule_cache: &'a LeaderScheduleCache,
+    my_pubkey: &'a Pubkey,
+    finalized_chain: &'a FinalizedChain,
+) -> NewBankForksContext<'a> {
+    NewBankForksContext {
+        blockstore,
+        bank_forks,
+        leader_schedule_cache,
+        rpc_subscriptions: None,
+        slot_status_notifier: &None,
+        transaction_status_sender: None,
+        my_pubkey,
+        finalized_chain,
+    }
+}
+
+/// Finalizes a block whose parent link crosses only `slot`, and lets replay process it.
+fn finalize_skipping_slot(
+    slot: Slot,
+    blockstore: &Blockstore,
+    bank_forks: &RwLock<BankForks>,
+    progress: &ProgressMap,
+) {
+    let block = Block::new_unique(slot + 1);
+    store_parent(blockstore, block, Block::new_unique(slot - 1));
+    ReplayStage::process_finalized_blocks(
+        PendingFinalizedBlocks::from([(block, Instant::now())]),
+        &mut FinalizedChain::default(),
+        &mut Instant::now(),
+        blockstore,
+        bank_forks,
+        progress,
+    );
+}
+
+#[test]
+fn test_process_finalized_blocks_retries_missing_ancestry() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1));
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let bank2 = bank_forks
+        .write()
+        .unwrap()
+        .insert(Bank::new_from_parent(bank0, SlotLeader::default(), 2))
+        .clone_without_scheduler();
+    let block3 = Block::new_unique(3);
+    let mut finalized_chain = FinalizedChain::default();
+    let mut last_finalized_chain_update = Instant::now();
+    let mut process = |finalized_blocks: PendingFinalizedBlocks,
+                       last_finalized_chain_update: &mut Instant| {
+        ReplayStage::process_finalized_blocks(
+            finalized_blocks,
+            &mut finalized_chain,
+            last_finalized_chain_update,
+            &blockstore,
+            &bank_forks,
+            &progress,
+        )
+    };
+
+    // Block 3 is finalized before its shreds arrive, so nothing is cancelled yet. Processing it
+    // resets the timer.
+    let finalized_at = Instant::now();
+    process(
+        PendingFinalizedBlocks::from([(block3, finalized_at)]),
+        &mut last_finalized_chain_update,
+    );
+    assert!(!bank2.is_replay_cancel_requested());
+    assert!(last_finalized_chain_update >= finalized_at);
+
+    // Its shreds arrive: block 3's parent is the root, which skips slot 2. Without a new finalized
+    // block, the chain isn't updated before the interval elapses.
+    store_parent(
+        &blockstore,
+        block3,
+        Block {
+            slot: 0,
+            block_id: BlockId::default(),
+        },
+    );
+    last_finalized_chain_update = Instant::now();
+    process(
+        PendingFinalizedBlocks::new(),
+        &mut last_finalized_chain_update,
+    );
+    assert!(!bank2.is_replay_cancel_requested());
+
+    // Once the interval elapses, the chain is updated and slot 2 is cancelled.
+    last_finalized_chain_update = Instant::now()
+        .checked_sub(FINALIZED_CHAIN_UPDATE_INTERVAL)
+        .unwrap();
+    let retried_at = Instant::now();
+    process(
+        PendingFinalizedBlocks::new(),
+        &mut last_finalized_chain_update,
+    );
+    assert!(bank2.is_replay_cancel_requested());
+    assert!(last_finalized_chain_update >= retried_at);
+}
+
+#[test]
+fn test_process_finalized_blocks() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        my_pubkey,
+        leader_schedule_cache,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1));
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let new_bank = |slot| Bank::new_from_parent(bank0.clone(), SlotLeader::default(), slot);
+
+    // Slot 1 is frozen, slots 2 and 8 are being replayed, slot 3 is our leader bank, and slots
+    // 4 and 5 have shreds but no bank yet. All of them are children of the root.
+    for bank in [new_bank(2), new_bank(3).mark_leader_bank(), new_bank(8)] {
+        bank_forks.write().unwrap().insert(bank);
+    }
+    progress.insert(2, ForkProgress::new(Hash::default(), 0, 0, None));
+    for slot in [2, 4, 5] {
+        blockstore
+            .insert_shreds(
+                alpenglow_complete_slot_shreds(&new_bank(slot), vec![]),
+                false,
+            )
+            .unwrap();
+    }
+    let get_bank = |slot| bank_forks.read().unwrap().get(slot).unwrap();
+
+    // Blocks 5 and 7 are finalized. Block 7's parent is block 5, whose parent is the root.
+    let block5 = Block {
+        slot: 5,
+        block_id: BlockId::from(
+            blockstore
+                .get_double_merkle_root(5, BlockLocation::Original)
+                .unwrap()
+                .unwrap(),
+        ),
+    };
+    let block7 = Block::new_unique(7);
+    store_parent(&blockstore, block7, block5);
+    let mut finalized_chain = FinalizedChain::default();
+    ReplayStage::process_finalized_blocks(
+        PendingFinalizedBlocks::from([(block5, Instant::now()), (block7, Instant::now())]),
+        &mut finalized_chain,
+        &mut Instant::now(),
+        &blockstore,
+        &bank_forks,
+        &progress,
+    );
+    // The bank skipped by the finalized chain, and the bank above the latest finalized block that
+    // doesn't descend from it, stop executing.
+    assert!(get_bank(2).is_replay_cancel_requested());
+    assert!(get_bank(2).try_enter_transaction_execution().is_none());
+    assert!(get_bank(8).is_replay_cancel_requested());
+    // Frozen banks and our leader banks are left alone.
+    assert!(!get_bank(1).is_replay_cancel_requested());
+    assert!(!get_bank(3).is_replay_cancel_requested());
+
+    // Replay doesn't create banks that finality excludes, even for a cleared cancelled bank, but
+    // creates the banks of the finalized chain.
+    ReplayStage::clear_slots([2], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::generate_new_bank_forks(
+        new_bank_forks_context(
+            &blockstore,
+            &bank_forks,
+            &leader_schedule_cache,
+            &my_pubkey,
+            &finalized_chain,
+        ),
+        &mut progress,
+        &mut ReplayLoopTiming::default(),
+    )
+    .unwrap();
+    assert!(bank_forks.read().unwrap().get(2).is_none());
+    assert!(bank_forks.read().unwrap().get(4).is_none());
+    assert!(bank_forks.read().unwrap().get(5).is_some());
+}
+
+#[test]
+fn test_complete_cancelled_bank_is_not_frozen() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0));
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let slot = 1;
+
+    // All of the bank's entries were replayed before its replay was cancelled.
+    let bank = Bank::new_from_parent(bank0, SlotLeader::default(), slot);
+    bank.fill_bank_with_ticks_for_tests();
+    let bank = bank_forks.write().unwrap().insert(bank);
+    assert!(bank.is_complete());
+    progress.insert(slot, ForkProgress::new(Hash::default(), 0, 0, None));
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+
+    let ActiveBanksOutcome {
+        new_frozen_slots, ..
+    } = ReplayStage::process_replay_results(
+        &ProcessActiveBanksContext::new_for_tests(bank_forks.clone(), blockstore),
+        &mut progress,
+        &mut Vec::new(),
+        &[ReplaySlotFromBlockstore::new(slot)],
+        &Pubkey::new_unique(),
+    )
+    .unwrap();
+    assert!(new_frozen_slots.is_empty());
+    assert!(!bank.is_frozen());
+}
+
+#[test]
+fn test_update_parent_restarts_cancelled_slot() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1) / tr(2) / tr(3));
+    let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+    let slot = 4;
+
+    // Like in `test_update_parent_restart`, slot 4 is eligible to restart from its UpdateParent.
+    let bank = Bank::new_from_parent(bank0, SlotLeader::default(), slot);
+    bank_forks.write().unwrap().insert(bank);
+    let fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
+    fork_progress.replay_progress.write().unwrap().num_shreds = 5;
+    progress.insert(slot, fork_progress);
+    insert_update_parent_slot(&blockstore, slot, 3, 0, BlockId::new_unique(), 32);
+
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+    assert!(
+        bank_forks
+            .read()
+            .unwrap()
+            .get(slot)
+            .unwrap()
+            .is_replay_cancel_requested()
+    );
+    let (sender, receiver) = bounded(1);
+    sender.send(UpdateParentSignal { slot }).unwrap();
+    handle_update_parent_interrupts(
+        &Pubkey::new_unique(),
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        &receiver,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // The cancelled bank is cleared, so that it is recreated on its new parent, and excluded
+    // again only if finality excludes that.
+    assert!(bank_forks.read().unwrap().get(slot).is_none());
+    assert!(!progress.contains_key(&slot));
+}
+
+#[test_case(3, false; "awaiting_update_parent_restart")]
+#[test_case(0, true; "on_update_parent")]
+fn test_process_finalized_blocks_update_parent(parent_slot: Slot, cancelled: bool) {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1) / tr(2) / tr(3));
+    let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+    let slot = 4;
+
+    // Slot 4 is at its UpdateParent boundary, so the next replay pass reaches the marker.
+    let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+    let bank = bank_forks.write().unwrap().insert(bank);
+    let fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
+    fork_progress.replay_progress.write().unwrap().num_shreds = 32;
+    progress.insert(slot, fork_progress);
+    insert_update_parent_slot(&blockstore, slot, 3, 0, BlockId::new_unique(), 32);
+
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+
+    // Only a bank already recreated on the UpdateParent's parent is cancelled.
+    assert_eq!(bank.is_replay_cancel_requested(), cancelled);
+}
+
+#[test_case(3, true; "on_original_parent")]
+#[test_case(0, false; "on_update_parent")]
+fn test_update_parent_restarts_cancelled_slot_at_boundary(parent_slot: Slot, restarts: bool) {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(1) / tr(2) / tr(3));
+    let parent = bank_forks.read().unwrap().get(parent_slot).unwrap();
+    let slot = 4;
+
+    // Slot 4 is cancelled at its UpdateParent boundary, so replay never reaches the marker.
+    let bank = Bank::new_from_parent(parent, SlotLeader::default(), slot);
+    bank_forks.write().unwrap().insert(bank);
+    let fork_progress = ForkProgress::new(Hash::default(), 0, 0, None);
+    fork_progress.replay_progress.write().unwrap().num_shreds = 32;
+    progress.insert(slot, fork_progress);
+    finalize_skipping_slot(slot, &blockstore, &bank_forks, &progress);
+    assert!(
+        bank_forks
+            .read()
+            .unwrap()
+            .get(slot)
+            .unwrap()
+            .is_replay_cancel_requested()
+    );
+
+    insert_update_parent_slot(&blockstore, slot, 3, 0, BlockId::new_unique(), 32);
+    let (sender, receiver) = bounded(1);
+    sender.send(UpdateParentSignal { slot }).unwrap();
+    handle_update_parent_interrupts(
+        &Pubkey::new_unique(),
+        &blockstore,
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        &receiver,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // A bank already recreated on the UpdateParent's parent stays cancelled.
+    assert_eq!(bank_forks.read().unwrap().get(slot).is_none(), restarts);
+    assert_eq!(!progress.contains_key(&slot), restarts);
 }

@@ -6,6 +6,7 @@ use {
     solana_clock::Slot,
     solana_metrics::datapoint_info,
     std::{
+        collections::BTreeMap,
         fmt,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
@@ -73,31 +74,46 @@ pub trait BankForksController: Send + Sync {
     fn enqueue_set_root(&self, new_root: Block);
 
     fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError>;
+
+    /// Tells replay that `block` is finalized, so that replay stops replaying the banks that
+    /// finality excludes: banks off its chain, i.e. in slots that its ancestry proves were
+    /// skipped or with a different parent than the chain's block in their slot, and banks above
+    /// it that don't descend from it. Does not wait for replay to process it.
+    fn notify_finalized(&self, block: Block);
 }
+
+/// Finalized blocks that votor notified, but that replay hasn't taken yet, with the time each
+/// block was first notified.
+pub type PendingFinalizedBlocks = BTreeMap<Block, Instant>;
 
 /// Handle used by non-replay threads to serialize BankForks writes onto ReplayStage.
 #[derive(Clone)]
 pub struct BankForksControllerHandle {
     sender: Sender<BankForksCommand>,
     pending_set_root: Arc<Mutex<Option<SetRootCommand>>>,
-    set_root_signal_sender: Sender<()>,
+    pending_finalized_blocks: Arc<Mutex<PendingFinalizedBlocks>>,
+    /// Wakes replay up when a pending request is updated.
+    pending_signal_sender: Sender<()>,
 }
 
 impl BankForksControllerHandle {
     pub fn new() -> (Self, BankForksCommandReceiver) {
         let (sender, receiver) = bounded(CHANNEL_SIZE);
-        let (set_root_signal_sender, set_root_signal_receiver) = bounded(1);
+        let (pending_signal_sender, pending_signal_receiver) = bounded(1);
         let pending_set_root = Arc::new(Mutex::new(None));
+        let pending_finalized_blocks = Arc::new(Mutex::new(PendingFinalizedBlocks::new()));
         (
             Self {
                 sender,
                 pending_set_root: pending_set_root.clone(),
-                set_root_signal_sender,
+                pending_finalized_blocks: pending_finalized_blocks.clone(),
+                pending_signal_sender,
             },
             BankForksCommandReceiver {
                 receiver,
                 pending_set_root,
-                set_root_signal_receiver,
+                pending_finalized_blocks,
+                pending_signal_receiver,
             },
         )
     }
@@ -176,7 +192,7 @@ impl BankForksController for BankForksControllerHandle {
                 *pending_set_root = Some(command);
             }
         }
-        let _ = self.set_root_signal_sender.try_send(());
+        let _ = self.pending_signal_sender.try_send(());
 
         let total_us = total_start.elapsed().as_micros() as i64;
 
@@ -198,12 +214,23 @@ impl BankForksController for BankForksControllerHandle {
             response_receiver,
         )
     }
+
+    fn notify_finalized(&self, block: Block) {
+        // Keep the time of the first notification.
+        self.pending_finalized_blocks
+            .lock()
+            .unwrap()
+            .entry(block)
+            .or_insert_with(Instant::now);
+        let _ = self.pending_signal_sender.try_send(());
+    }
 }
 
 pub struct BankForksCommandReceiver {
     receiver: Receiver<BankForksCommand>,
     pending_set_root: Arc<Mutex<Option<SetRootCommand>>>,
-    set_root_signal_receiver: Receiver<()>,
+    pending_finalized_blocks: Arc<Mutex<PendingFinalizedBlocks>>,
+    pending_signal_receiver: Receiver<()>,
 }
 
 impl BankForksCommandReceiver {
@@ -211,12 +238,16 @@ impl BankForksCommandReceiver {
         &self.receiver
     }
 
-    pub fn set_root_signal_receiver(&self) -> &Receiver<()> {
-        &self.set_root_signal_receiver
+    pub fn pending_signal_receiver(&self) -> &Receiver<()> {
+        &self.pending_signal_receiver
     }
 
     pub fn take_set_root_command(&self) -> Option<SetRootCommand> {
         self.pending_set_root.lock().unwrap().take()
+    }
+
+    pub fn take_finalized_blocks(&self) -> PendingFinalizedBlocks {
+        std::mem::take(&mut self.pending_finalized_blocks.lock().unwrap())
     }
 }
 
@@ -258,7 +289,7 @@ mod tests {
 
         controller.enqueue_set_root(Block::new_unique(1));
         receiver
-            .set_root_signal_receiver()
+            .pending_signal_receiver()
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         assert_eq!(receiver.take_set_root_command().unwrap().new_root.slot, 1);
@@ -266,11 +297,37 @@ mod tests {
         controller.enqueue_set_root(Block::new_unique(2));
         controller.enqueue_set_root(Block::new_unique(3));
         receiver
-            .set_root_signal_receiver()
+            .pending_signal_receiver()
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        assert!(receiver.set_root_signal_receiver().try_recv().is_err());
+        assert!(receiver.pending_signal_receiver().try_recv().is_err());
         assert_eq!(receiver.take_set_root_command().unwrap().new_root.slot, 3);
+    }
+
+    #[test]
+    fn test_bank_forks_controller_signals_pending_finalized_blocks() {
+        let (controller, receiver) = BankForksControllerHandle::new();
+        let block1 = Block::new_unique(1);
+        let block3 = Block::new_unique(3);
+
+        controller.notify_finalized(block3);
+        let first_notified_at = receiver.pending_finalized_blocks.lock().unwrap()[&block3];
+        controller.notify_finalized(block1);
+        controller.notify_finalized(block3);
+        receiver
+            .pending_signal_receiver()
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(receiver.pending_signal_receiver().try_recv().is_err());
+
+        // Repeated notifications keep the time of the first one.
+        let finalized = receiver.take_finalized_blocks();
+        assert_eq!(
+            finalized.keys().copied().collect::<Vec<_>>(),
+            vec![block1, block3]
+        );
+        assert_eq!(finalized[&block3], first_notified_at);
+        assert!(receiver.take_finalized_blocks().is_empty());
     }
 
     #[test]
