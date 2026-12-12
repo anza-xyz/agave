@@ -11,9 +11,9 @@ pub use {
         TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionDetails,
         TransactionStatus, TransactionStatusMeta, TransactionTokenBalance, UiAccountsList,
         UiAddressTableLookup, UiCompiledInstruction, UiConfirmedBlock, UiInnerInstructions,
-        UiInstruction, UiLoadedAddresses, UiMessage, UiParsedInstruction, UiParsedMessage,
-        UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiTransaction,
-        UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
+        UiInstruction, UiInstructionData, UiLoadedAddresses, UiMessage, UiParsedInstruction,
+        UiParsedMessage, UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding,
+        UiTransaction, UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
         UiTransactionTokenBalance, option_serializer,
     },
 };
@@ -104,7 +104,7 @@ fn make_ui_partially_decoded_instruction(
             .iter()
             .map(|&i| account_keys[i as usize].to_string())
             .collect(),
-        data: bs58::encode(instruction.data.clone()).into_string(),
+        data: UiInstructionData::LegacyBase58(bs58::encode(&instruction.data).into_string()),
         stack_height,
     }
 }
