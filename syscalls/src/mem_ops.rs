@@ -1,4 +1,7 @@
-use {super::*, crate::translate_mut};
+use {
+    super::*,
+    crate::{translate, translate_mut},
+};
 
 fn mem_op_consume(invoke_context: &mut InvokeContext, n: u64) -> Result<(), Error> {
     let compute_cost = invoke_context.get_execution_cost();
@@ -78,9 +81,12 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallMemcmp {
     ) -> Result<u64, Error> {
         mem_op_consume(invoke_context, n)?;
         let abi = invoke_context.abi();
-        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let s1 = translate_slice::<u8>(memory_mapping, s1_addr, n, abi)?;
-        let s2 = translate_slice::<u8>(memory_mapping, s2_addr, n, abi)?;
+        translate!(
+            invoke_context,
+            abi,
+            let s1: (&[u8]) = map(s1_addr, n)?;
+            let s2: (&[u8]) = map(s2_addr, n)?;
+        );
 
         debug_assert_eq!(s1.len(), n as usize);
         debug_assert_eq!(s2.len(), n as usize);
@@ -137,6 +143,7 @@ fn memmove(
     // In a rare exception to the rule we manually translate addresses to a raw pointer rather than
     // using `translate_mut!` because the src and dst memory regions may overlap for this syscall.
     touch_slice_mut::<MaybeUninit<u8>>(invoke_context, dst_addr, n)?;
+    touch_slice::<u8>(invoke_context, src_addr, n)?;
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
     let slice = translate_slice_inner!(
         memory_mapping,
