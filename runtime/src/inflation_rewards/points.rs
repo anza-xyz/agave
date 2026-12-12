@@ -11,16 +11,6 @@ use {
     std::cmp::Ordering,
 };
 
-/// captures a rewards round as lamports to be awarded
-///  and the total points over which those lamports
-///  are to be distributed
-//  basically read as rewards/points, but in integers instead of as an f64
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PointValue {
-    pub rewards: u64, // lamports to split
-    pub points: u128, // over these points
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CalculatedStakePoints {
     pub(crate) ag_points: u128,
@@ -31,7 +21,7 @@ pub(crate) struct CalculatedStakePoints {
 /// Combination of info needed to calculate rewards
 pub(crate) struct CalculationEnvironment<'a> {
     pub(crate) rewarded_epoch: Epoch,
-    pub(crate) point_value: &'a PointValue,
+    pub(crate) total_rewards_for_epoch: u64,
     pub(crate) stake_history: &'a StakeHistory,
     pub(crate) new_rate_activation_epoch: Option<Epoch>,
 }
@@ -39,7 +29,7 @@ pub(crate) struct CalculationEnvironment<'a> {
 #[derive(Debug)]
 pub enum InflationPointCalculationEvent {
     CalculatedPoints(u64, u128, u128, u128),
-    SplitRewards(u64, u64, u64, PointValue),
+    SplitRewards(u64, u64, u64, u64),
     EffectiveStakeAtRewardedEpoch(u64),
     PriorTotalLamports(u64),
     Delegation(Delegation, Pubkey),

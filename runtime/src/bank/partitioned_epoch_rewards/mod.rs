@@ -5,10 +5,7 @@ mod sysvar;
 
 use {
     super::Bank,
-    crate::{
-        inflation_rewards::points::PointValue, reward_info::RewardInfo,
-        stake_account::StakeAccount, stake_history::StakeHistory,
-    },
+    crate::{reward_info::RewardInfo, stake_account::StakeAccount, stake_history::StakeHistory},
     solana_account::{AccountSharedData, ReadableAccount},
     solana_accounts_db::{
         stake_rewards::StakeReward,
@@ -326,7 +323,7 @@ pub(super) struct PartitionedRewardsCalculation {
     reward_commissions: RewardCommissions,
     stake_rewards: StakeRewardCalculation,
     capitalization: u64,
-    point_value: PointValue,
+    total_rewards_for_epoch: u64,
     /// Number of vote accounts in the distribution-epoch snapshot after
     /// SIMD-0357 VAT filtering.
     /// Surfaced for the `epoch_rewards` datapoint without re-running the

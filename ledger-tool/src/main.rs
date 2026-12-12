@@ -69,7 +69,7 @@ use {
             bank_hash_details::{self, SlotDetails, TransactionDetails},
         },
         bank_forks::BankForks,
-        inflation_rewards::points::{InflationPointCalculationEvent, PointValue},
+        inflation_rewards::points::InflationPointCalculationEvent,
         installed_scheduler_pool::BankWithScheduler,
         snapshot_bank_utils,
         snapshot_minimizer::SnapshotMinimizer,
@@ -2739,14 +2739,13 @@ fn main() {
                             stake_rewards: u64,
                             activation_epoch: Epoch,
                             deactivation_epoch: Option<Epoch>,
-                            point_value: Option<PointValue>,
                             old_credits_observed: Option<u64>,
                             new_credits_observed: Option<u64>,
                             skipped_reasons: String,
                         }
                         let stake_calculation_details: DashMap<Pubkey, CalculationDetail> =
                             DashMap::new();
-                        let last_point_value = Arc::new(RwLock::new(None));
+                        let last_total_rewards_for_epoch = Arc::new(RwLock::new(None));
                         let tracer = |event: &RewardCalculationEvent| {
                             // Currently RewardCalculationEvent enum has only Staking variant
                             // because only staking tracing is supported!
@@ -2775,19 +2774,20 @@ fn main() {
                                     all,
                                     voter,
                                     staker,
-                                    point_value,
+                                    total_rewards_for_epoch,
                                 ) => {
                                     detail.base_rewards = *all;
                                     detail.vote_rewards = *voter;
                                     detail.stake_rewards = *staker;
-                                    detail.point_value = Some(point_value.clone());
-                                    // we have duplicate copies of `PointValue`s for possible
-                                    // miscalculation; do some minimum sanity check
-                                    let mut last_point_value = last_point_value.write().unwrap();
-                                    if let Some(last_point_value) = last_point_value.as_ref() {
-                                        assert_eq!(last_point_value, point_value);
+                                    // every stake reports the same epoch total; do some
+                                    // minimum sanity check for possible miscalculation
+                                    let mut last_total_rewards_for_epoch =
+                                        last_total_rewards_for_epoch.write().unwrap();
+                                    if let Some(last) = last_total_rewards_for_epoch.as_ref() {
+                                        assert_eq!(last, total_rewards_for_epoch);
                                     } else {
-                                        *last_point_value = Some(point_value.clone());
+                                        *last_total_rewards_for_epoch =
+                                            Some(*total_rewards_for_epoch);
                                     }
                                 }
                                 InflationPointCalculationEvent::EffectiveStakeAtRewardedEpoch(
@@ -2991,13 +2991,8 @@ fn main() {
                                     }
 
                                     for point_detail in point_details {
-                                        let (cluster_rewards, cluster_points) = last_point_value
-                                            .read()
-                                            .unwrap()
-                                            .clone()
-                                            .map_or((None, None), |pv| {
-                                                (Some(pv.rewards), Some(pv.points))
-                                            });
+                                        let cluster_rewards =
+                                            *last_total_rewards_for_epoch.read().unwrap();
                                         let record = InflationRecord {
                                             cluster_type: format!("{:?}", base_bank.cluster_type()),
                                             rewarded_epoch: base_bank.epoch(),
@@ -3060,7 +3055,11 @@ fn main() {
                                                 detail.map(|d| d.commission_bps),
                                             ),
                                             cluster_rewards: format_or_na(cluster_rewards),
-                                            cluster_points: format_or_na(cluster_points),
+                                            // points are no longer tracked; kept so the
+                                            // CSV columns stay stable
+                                            cluster_points: format_or_na(
+                                                cluster_rewards.map(|_| 0),
+                                            ),
                                             old_capitalization: base_bank.capitalization(),
                                             new_capitalization: warped_bank.capitalization(),
                                         };

@@ -15,7 +15,7 @@ use {
         block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
         inflation_rewards::{
             delegation_may_need_adjustment,
-            points::{CalculationEnvironment, DelegatedVoteState, PointValue},
+            points::{CalculationEnvironment, DelegatedVoteState},
             redeem_rewards,
         },
         reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
@@ -283,7 +283,7 @@ impl Bank {
 
         let PartitionedRewardsCalculation {
             stake_rewards,
-            point_value,
+            total_rewards_for_epoch,
             ..
         } = rewards_calculation;
 
@@ -296,7 +296,7 @@ impl Bank {
             distributed_lamports + distributed_to_incinerator_lamports + burned_lamports,
             distribution_starting_block_height,
             num_partitions,
-            point_value,
+            *total_rewards_for_epoch,
             block_rewards,
         );
 
@@ -381,7 +381,7 @@ impl Bank {
             reward_commissions,
             stake_rewards,
             capitalization,
-            point_value,
+            total_rewards_for_epoch,
             num_filtered_vote_accounts,
             ..
         } = rewards_calculation;
@@ -421,12 +421,12 @@ impl Bank {
 
         // verify that we didn't pay any more than we expected to
         assert!(
-            point_value.rewards
+            *total_rewards_for_epoch
                 >= distributed_lamports
                     + distributed_to_incinerator_lamports
                     + burned_lamports
                     + total_stake_rewards_lamports,
-            "point_value={point_value:?}, distributed_lamports={distributed_lamports}, \
+            "rewards={total_rewards_for_epoch}, distributed_lamports={distributed_lamports}, \
              distributed_to_incinerator_lamports={distributed_to_incinerator_lamports} \
              burned_lamports={burned_lamports}, \
              total_stake_rewards_lamports={total_stake_rewards_lamports}"
@@ -434,7 +434,7 @@ impl Bank {
         info!(
             "distributed reward commissions: {} out of {}, remaining {}",
             distributed_lamports + distributed_to_incinerator_lamports + burned_lamports,
-            point_value.rewards,
+            total_rewards_for_epoch,
             total_stake_rewards_lamports
         );
 
@@ -506,7 +506,7 @@ impl Bank {
         metrics: &mut RewardsMetrics,
     ) -> PartitionedRewardsCalculation {
         let capitalization = self.capitalization();
-        let epoch_inflation_rewards = EpochInflationAccountState::new_from_bank(self)
+        let total_rewards_for_epoch = EpochInflationAccountState::new_from_bank(self)
             .and_then(|state| state.inflation_rewards_for_epoch(rewarded_epoch))
             .unwrap_or_else(|| {
                 panic!("Missing epoch inflation state for reward epoch {rewarded_epoch}")
@@ -517,16 +517,12 @@ impl Bank {
         let num_filtered_vote_accounts =
             cached_vote_accounts.distribution_epoch_vote_accounts.len();
 
-        let point_value = PointValue {
-            rewards: epoch_inflation_rewards,
-            points: 0,
-        };
         let (reward_commissions, stake_rewards) = self.calculate_stake_rewards_and_commissions(
             stake_history,
             stake_delegations,
             cached_vote_accounts,
             rewarded_epoch,
-            &point_value,
+            total_rewards_for_epoch,
             reward_epoch_delegated_stakes,
             thread_pool,
             reward_calc_tracer,
@@ -542,7 +538,7 @@ impl Bank {
             reward_commissions,
             stake_rewards,
             capitalization,
-            point_value,
+            total_rewards_for_epoch,
             num_filtered_vote_accounts,
         }
     }
@@ -583,7 +579,7 @@ impl Bank {
         rewarded_epoch: Epoch,
         stake_pubkey: &Pubkey,
         stake_account: &StakeAccount<Delegation>,
-        point_value: &PointValue,
+        total_rewards_for_epoch: u64,
         stake_history: &StakeHistory,
         cached_vote_accounts: &CachedVoteAccounts<'_>,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
@@ -675,7 +671,7 @@ impl Bank {
             DelegatedVoteState::from(vote_state),
             CalculationEnvironment {
                 rewarded_epoch,
-                point_value,
+                total_rewards_for_epoch,
                 stake_history,
                 new_rate_activation_epoch,
             },
@@ -721,7 +717,7 @@ impl Bank {
         stake_delegations: Vec<(&'a Pubkey, &'a StakeAccount<Delegation>)>,
         cached_vote_accounts: CachedVoteAccounts<'_>,
         rewarded_epoch: Epoch,
-        point_value: &PointValue,
+        total_rewards_for_epoch: u64,
         reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
         thread_pool: &ThreadPool,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
@@ -778,7 +774,7 @@ impl Bank {
                         rewarded_epoch,
                         stake_pubkey,
                         stake_account,
-                        point_value,
+                        total_rewards_for_epoch,
                         stake_history,
                         &cached_vote_accounts,
                         reward_calc_tracer.as_ref(),
@@ -912,10 +908,8 @@ impl Bank {
         // preceding epoch.
         let rewarded_epoch = self.epoch().saturating_sub(1);
 
-        let point_value = PointValue {
-            rewards: epoch_rewards_sysvar.total_rewards,
-            points: epoch_rewards_sysvar.total_points,
-        };
+        let total_rewards_for_epoch = epoch_rewards_sysvar.total_rewards;
+        debug_assert_eq!(epoch_rewards_sysvar.total_points, 0);
 
         let stakes = self.stakes_cache.stakes();
         let EpochRewardCalculateParamInfo {
@@ -945,7 +939,7 @@ impl Bank {
                 stake_delegations,
                 cached_vote_accounts,
                 rewarded_epoch,
-                &point_value,
+                total_rewards_for_epoch,
                 &reward_epoch_delegated_stakes,
                 thread_pool,
                 null_tracer(),
@@ -1265,10 +1259,7 @@ mod tests {
         .unwrap();
         let stake_account = StakeAccount::try_from(account).unwrap();
         let stake_pubkey = Pubkey::new_unique();
-        let point_value = PointValue {
-            rewards: 1_000_000_000,
-            points: 1,
-        };
+        let total_rewards_for_epoch = 1_000_000_000;
         // there are two distinct paths that can hit `delegation_may_need_adjustment()`:
         // * vote account: standard rewards path
         // * no vote account: early exit that goes to adjustment-detection directly
@@ -1293,7 +1284,7 @@ mod tests {
                 rewarded_epoch,
                 &stake_pubkey,
                 &stake_account,
-                &point_value,
+                total_rewards_for_epoch,
                 &stake_history,
                 &cached_vote_accounts,
                 null_tracer(),
@@ -1431,10 +1422,7 @@ mod tests {
                 total_stake_rewards_lamports: stake_reward_lamports,
             },
             capitalization: bank.capitalization(),
-            point_value: PointValue {
-                rewards: commission_lamports + stake_reward_lamports,
-                points: 1,
-            },
+            total_rewards_for_epoch: commission_lamports + stake_reward_lamports,
             num_filtered_vote_accounts: 1,
         };
         let reward_epoch_delegated_stakes =
@@ -1490,14 +1478,12 @@ mod tests {
 
     fn recalculate_reward_commissions_for_tests(bank: &Bank) -> RewardCommissions {
         let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
+        assert_eq!(epoch_rewards_sysvar.total_points, 0);
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         assert!(epoch_rewards_sysvar.active);
         let rewarded_epoch = bank.epoch().saturating_sub(1);
 
-        let point_value = PointValue {
-            rewards: epoch_rewards_sysvar.total_rewards,
-            points: epoch_rewards_sysvar.total_points,
-        };
+        let total_rewards_for_epoch = epoch_rewards_sysvar.total_rewards;
 
         let stakes = bank.stakes_cache.stakes();
         let EpochRewardCalculateParamInfo {
@@ -1513,7 +1499,7 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
             rewarded_epoch,
-            &point_value,
+            total_rewards_for_epoch,
             &reward_epoch_delegated_stakes,
             &thread_pool,
             null_tracer(),
@@ -3957,10 +3943,7 @@ mod tests {
                 total_stake_rewards_lamports: stake_reward_lamports,
             },
             capitalization: bank.capitalization(),
-            point_value: PointValue {
-                rewards: commission_lamports * 3 + stake_reward_lamports,
-                points: 3,
-            },
+            total_rewards_for_epoch: commission_lamports * 3 + stake_reward_lamports,
             num_filtered_vote_accounts: 5,
         };
         let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes {
