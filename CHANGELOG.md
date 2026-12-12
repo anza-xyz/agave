@@ -90,6 +90,8 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* RPC client errors that wrap an HTTP (`reqwest`) error now name only the scheme, host and port of
+  the RPC URL. The path and query, where providers put API keys, are no longer printed
 
 ### solana-client
 
