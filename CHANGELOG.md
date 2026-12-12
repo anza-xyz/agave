@@ -90,6 +90,8 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* `solana program close` now returns an error when the account address isn't valid, instead of
+  closing every buffer account that matches the authority
 
 ### solana-client
 
