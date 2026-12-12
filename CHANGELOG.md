@@ -90,6 +90,7 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* Added `solana blockhash`, which prints the latest blockhash at the configured commitment so it can be passed to `--blockhash` when signing offline. `--output json` also returns the last valid block height.
 
 ### solana-client
 
