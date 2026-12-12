@@ -10,7 +10,7 @@ use {
     solana_instruction::Instruction,
     solana_msg::msg,
     solana_program::{
-        compute_units::sol_remaining_compute_units,
+        log::sol_log_compute_units,
         program::{get_return_data, invoke, invoke_signed, set_return_data},
         syscalls::{
             MAX_CPI_ACCOUNT_INFOS, MAX_CPI_INSTRUCTION_ACCOUNTS, MAX_CPI_INSTRUCTION_DATA_LEN,
@@ -1465,14 +1465,10 @@ fn process_instruction<'a>(
             let instruction =
                 create_instruction(*accounts[NOOP_PROGRAM_INDEX].key, &account_metas, vec![]);
 
-            let before_cpi = sol_remaining_compute_units();
+            // The host side of the test checks the CUs consumed between these two logs
+            sol_log_compute_units();
             invoke_signed(&instruction, &account_infos, &[])?;
-            let after_cpi = sol_remaining_compute_units();
-            let cu_used = before_cpi - after_cpi;
-            //need to use upper bound here, as different versions of sbpf add/remove speciliazed intructions hence leading to different CU usage
-            if cu_used > 1756 {
-                panic!("CU used more than baseline");
-            }
+            sol_log_compute_units();
         }
         TEST_CU_USAGE_BASELINE => {
             msg!(
@@ -1501,13 +1497,10 @@ fn process_instruction<'a>(
             let instruction =
                 create_instruction(*accounts[NOOP_PROGRAM_INDEX].key, &account_metas, vec![]);
 
-            let before_cpi = sol_remaining_compute_units();
+            // The host side of the test checks the CUs consumed between these two logs
+            sol_log_compute_units();
             invoke_signed(&instruction, &account_infos, &[])?;
-            let after_cpi = sol_remaining_compute_units();
-            let cu_used = before_cpi - after_cpi;
-            if cu_used > 48212 {
-                panic!("CU used more than baseline");
-            }
+            sol_log_compute_units();
         }
         TEST_CU_USAGE_MAX => {
             msg!(
@@ -1534,14 +1527,10 @@ fn process_instruction<'a>(
             let instruction =
                 create_instruction(*accounts[NOOP_PROGRAM_INDEX].key, &account_metas, vec![]);
 
-            let before_cpi = sol_remaining_compute_units();
+            // The host side of the test checks the CUs consumed between these two logs
+            sol_log_compute_units();
             invoke_signed(&instruction, &account_infos, &[])?;
-            let after_cpi = sol_remaining_compute_units();
-            let cu_used = before_cpi - after_cpi;
-            // previous test + 61
-            if cu_used > 48212 {
-                panic!("CU usedmore than baseline");
-            }
+            sol_log_compute_units();
         }
         _ => panic!("unexpected program data"),
     }

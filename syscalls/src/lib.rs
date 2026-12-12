@@ -324,8 +324,6 @@ pub fn create_program_runtime_environment(
     let disable_fees_sysvar = feature_set.disable_fees_sysvar;
     let last_restart_slot_syscall_enabled = feature_set.last_restart_slot_sysvar;
     let enable_poseidon_syscall = feature_set.enable_poseidon_syscall;
-    let remaining_compute_units_syscall_enabled =
-        feature_set.remaining_compute_units_syscall_enabled;
     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
@@ -486,14 +484,6 @@ pub fn create_program_runtime_environment(
         enable_poseidon_syscall,
         "sol_poseidon",
         SyscallPoseidon
-    )?;
-
-    // Accessing remaining compute units
-    register_feature_gated_function!(
-        result,
-        remaining_compute_units_syscall_enabled,
-        "sol_remaining_compute_units",
-        SyscallRemainingComputeUnits
     )?;
 
     // Alt_bn128_compression
@@ -2506,26 +2496,6 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
         result.write_copy_of_slice(&hash.to_bytes());
 
         Ok(SUCCESS)
-    }
-}
-
-/// Read remaining compute units
-pub struct SyscallRemainingComputeUnits {}
-impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallRemainingComputeUnits {
-    type Error = Error;
-    fn rust(
-        invoke_context: &mut InvokeContext<'_, '_>,
-        _arg1: u64,
-        _arg2: u64,
-        _arg3: u64,
-        _arg4: u64,
-        _arg5: u64,
-    ) -> Result<u64, Error> {
-        let execution_cost = invoke_context.get_execution_cost();
-        invoke_context.consume_checked(execution_cost.syscall_base_cost)?;
-
-        use solana_sbpf::vm::ContextObject;
-        Ok(invoke_context.get_remaining())
     }
 }
 

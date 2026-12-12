@@ -30,7 +30,6 @@ pub struct FeatureSnapshot {
     pub account_data_direct_mapping: bool,
     pub last_restart_slot_sysvar: bool,
     pub enable_poseidon_syscall: bool,
-    pub remaining_compute_units_syscall_enabled: bool,
     pub enable_alt_bn128_compression_syscall: bool,
     pub get_sysvar_syscall_enabled: bool,
     pub enable_get_epoch_stake_syscall: bool,
@@ -115,9 +114,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             account_data_direct_mapping: is_active(&account_data_direct_mapping::ID),
             last_restart_slot_sysvar: is_active(&last_restart_slot_sysvar::ID),
             enable_poseidon_syscall: is_active(&enable_poseidon_syscall::ID),
-            remaining_compute_units_syscall_enabled: is_active(
-                &remaining_compute_units_syscall_enabled::ID,
-            ),
             enable_alt_bn128_compression_syscall: is_active(
                 &enable_alt_bn128_compression_syscall::ID,
             ),
@@ -325,8 +321,6 @@ impl FeatureSet {
             disable_sbpf_v0_v1_v2_deployment: snapshot.disable_sbpf_v0_v1_v2_deployment,
             get_sysvar_syscall_enabled: snapshot.get_sysvar_syscall_enabled,
             last_restart_slot_sysvar: snapshot.last_restart_slot_sysvar,
-            remaining_compute_units_syscall_enabled: snapshot
-                .remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id: snapshot.remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs: snapshot.move_stake_and_move_lamports_ixs,
             simplify_alt_bn128_syscall_error_codes: snapshot.simplify_alt_bn128_syscall_error_codes,
@@ -400,7 +394,6 @@ impl FeatureSet {
             disable_sbpf_v0_v1_v2_deployment,
             get_sysvar_syscall_enabled,
             last_restart_slot_sysvar,
-            remaining_compute_units_syscall_enabled,
             remove_bpf_loader_incorrect_program_id,
             move_stake_and_move_lamports_ixs,
             simplify_alt_bn128_syscall_error_codes,
@@ -1090,10 +1083,6 @@ pub mod enable_poseidon_syscall {
 
 pub mod timely_vote_credits {
     solana_pubkey::declare_id!("tvcF6b1TRz353zKuhBjinZkKzjmihXmBAHJdjNYw1sQ");
-}
-
-pub mod remaining_compute_units_syscall_enabled {
-    solana_pubkey::declare_id!("69bSxfXrYacbC6zCSf4D9iAqtyQsSVC2mRGbFV3q6Pkd");
 }
 
 pub mod enable_loader_v4 {
@@ -2289,10 +2278,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             timely_vote_credits::id(),
             "use timeliness of votes in determining credits to award",
-        ),
-        (
-            remaining_compute_units_syscall_enabled::id(),
-            "enable the remaining_compute_units syscall",
         ),
         (enable_loader_v4::id(), "SIMD-0167: Enable Loader-v4"),
         (
