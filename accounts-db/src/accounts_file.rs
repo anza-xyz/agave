@@ -85,7 +85,14 @@ impl AccountsFile {
     /// This fn is only intended to be called at startup, since
     /// it may perform large amounts of disk io.
     pub fn open_append_vec_for_startup(file_info: FileInfo) -> Result<Self> {
-        if file_info.size <= MAXIMUM_APPEND_VEC_FILE_SIZE {
+        Self::open_append_vec_for_startup_with_max_size(file_info, MAXIMUM_APPEND_VEC_FILE_SIZE)
+    }
+
+    fn open_append_vec_for_startup_with_max_size(
+        file_info: FileInfo,
+        max_size: FileSize,
+    ) -> Result<Self> {
+        if file_info.size <= max_size {
             Self::open_append_vec(file_info)
         } else {
             log::info!(
@@ -578,14 +585,19 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let append_vec_path = temp_dir.path().join("56.78");
 
-        let append_vec_file = File::create_new(&append_vec_path).unwrap();
-        append_vec_file
-            .set_len(MAXIMUM_APPEND_VEC_FILE_SIZE + 1)
+        let append_vec = AppendVec::new(&append_vec_path, AppendVec::calculate_stored_size(0));
+        let account = AccountSharedData::empty(1, &Pubkey::default());
+        let accounts = [(Pubkey::new_unique(), account)];
+        append_vec
+            .append_accounts(&(0, accounts.as_slice()))
             .unwrap();
+        append_vec.disable_remove_on_drop();
+        drop(append_vec);
 
-        let append_vec_file_info = FileInfo::new_from_path(&append_vec_path).unwrap();
+        let file_info = FileInfo::new_from_path(&append_vec_path).unwrap();
+        let max_size = file_info.size - 1;
         let accounts_file =
-            AccountsFile::open_append_vec_for_startup(append_vec_file_info).unwrap();
+            AccountsFile::open_append_vec_for_startup_with_max_size(file_info, max_size).unwrap();
 
         assert!(matches!(accounts_file, AccountsFile::Split(_)));
         assert!(!fs::exists(&append_vec_path).unwrap());
