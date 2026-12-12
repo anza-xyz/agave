@@ -11,7 +11,7 @@ use {
         rank_map_cache::RankMapCache,
         rewards::{RewardInput, rewards_wants_vote},
         sig_verified_messages::SigVerifiedBatch,
-        stats::SigVerifierStats,
+        stats::{SigVerifierStats, SigVerifyCertStats, SigVerifyVoteStats},
         unverified_votes_batch::UnverifiedVotePayload,
         vote_pool::{VotePool, VotePoolError},
     },
@@ -251,30 +251,35 @@ impl SigVerifier {
             .extract_filter_msgs_us
             .add_sample(extract_msgs_us);
 
-        let (votes_result, certs_result) = self.thread_pool.join(
-            || {
-                verify_and_send_votes(
-                    votes_buffer,
-                    &root_bank,
-                    my_pubkey,
-                    &self.leader_schedule,
-                    &self.ban_sender,
-                    &self.thread_pool,
-                    &self.channels,
-                )
-            },
-            || {
-                verify_and_send_certificates(
-                    my_pubkey,
-                    &mut self.verified_certs,
-                    certs,
-                    &root_bank,
-                    &self.channels.channel_to_pool,
-                    &self.ban_sender,
-                    &self.thread_pool,
-                )
-            },
-        );
+        let (has_votes, has_certs) = (!votes_buffer.is_empty(), !certs.is_empty());
+        let mut verify_votes = || {
+            verify_and_send_votes(
+                votes_buffer,
+                &root_bank,
+                my_pubkey,
+                &self.leader_schedule,
+                &self.ban_sender,
+                &self.thread_pool,
+                &self.channels,
+            )
+        };
+        let verify_certs = || {
+            verify_and_send_certificates(
+                my_pubkey,
+                &mut self.verified_certs,
+                certs,
+                &root_bank,
+                &self.channels.channel_to_pool,
+                &self.ban_sender,
+                &self.thread_pool,
+            )
+        };
+        let (votes_result, certs_result) = match (has_votes, has_certs) {
+            (false, false) => return Ok(()),
+            (true, false) => (verify_votes(), Ok(SigVerifyCertStats::default())),
+            (false, true) => (Ok(SigVerifyVoteStats::default()), verify_certs()),
+            (true, true) => self.thread_pool.join(verify_votes, verify_certs),
+        };
 
         let vote_stats = votes_result?;
         let cert_stats = certs_result?;
