@@ -90,6 +90,9 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
+  upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
+  could be deployed.
 
 ### solana-client
 
