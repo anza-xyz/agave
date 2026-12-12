@@ -1544,6 +1544,60 @@ fn test_update_parent_restart() {
     assert_eq!(update_parent.parent_block_id, slot_meta.parent_block_id);
 }
 
+#[test]
+fn test_generate_new_bank_forks_requires_consecutive_parent_within_leader_window() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        leader_schedule_cache,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(4));
+
+    let parent = bank_forks.read().unwrap().get(4).unwrap();
+    for (slot, parent_slot, parent_block_id) in [
+        (1, 0, BlockId::default()),
+        (5, 4, parent.block_id().unwrap()),
+        (6, 4, parent.block_id().unwrap()),
+        (7, 0, BlockId::default()),
+        (8, 0, BlockId::default()),
+    ] {
+        let header = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot,
+            parent_block_id,
+        });
+        blockstore
+            .insert_shreds(block_marker_shreds(slot, parent_slot, header, 0), true)
+            .unwrap();
+    }
+
+    ReplayStage::generate_new_bank_forks(
+        NewBankForksContext {
+            blockstore: &blockstore,
+            bank_forks: &bank_forks,
+            leader_schedule_cache: &leader_schedule_cache,
+            rpc_subscriptions: None,
+            slot_status_notifier: &None,
+            transaction_status_sender: None,
+            my_pubkey: &Pubkey::new_unique(),
+        },
+        &mut progress,
+        &mut ReplayLoopTiming::default(),
+    )
+    .unwrap();
+
+    let forks = bank_forks.read().unwrap();
+    for (slot, parent_slot) in [(1, 0), (5, 4), (8, 0)] {
+        assert_eq!(forks.get(slot).unwrap().parent_slot(), parent_slot);
+        assert!(!blockstore.is_dead(slot));
+    }
+    for slot in [6, 7] {
+        assert!(forks.get(slot).is_none());
+        assert!(!progress.contains_key(&slot));
+        assert!(blockstore.is_dead(slot));
+    }
+}
+
 #[test_case(false; "transaction_status_connected")]
 #[test_case(true; "transaction_status_disconnected")]
 fn test_headerless_update_parent(transaction_status_disconnected: bool) {
