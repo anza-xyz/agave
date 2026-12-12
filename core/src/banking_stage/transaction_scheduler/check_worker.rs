@@ -611,7 +611,8 @@ pub(crate) mod external {
             response.fee_payer_balance_flags |= fee_payer_balance_flags::PERFORMED;
             response.fee_payer_balance = working_bank
                 .get_account_if(transaction.fee_payer(), fee_payer_load_filter)
-                .map(|account| account.lamports())
+                .into_option()
+                .map(|(account, _)| account.lamports())
                 .unwrap_or(0);
             response.balance_slot = working_bank.slot();
         }

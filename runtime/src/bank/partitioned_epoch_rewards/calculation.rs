@@ -7,11 +7,7 @@ use {
         epoch_rewards_hasher::hash_rewards_into_partitions,
     },
     crate::{
-        bank::{
-            RewardCalcTracer, RewardCalculationEvent, RewardsMetrics,
-            fee_distribution::{ExternalCollectorType, default_system_account},
-            null_tracer,
-        },
+        bank::{RewardCalcTracer, RewardCalculationEvent, RewardsMetrics, null_tracer},
         block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
         inflation_rewards::{
             delegation_may_need_adjustment,
@@ -33,6 +29,7 @@ use {
     solana_measure::{measure::Measure, measure_us},
     solana_pubkey::Pubkey,
     solana_reward_info::RewardType,
+    solana_sdk_ids::incinerator,
     solana_stake_history::StakeHistory,
     solana_stake_interface::state::Delegation,
     solana_sysvar::epoch_rewards::EpochRewards,
@@ -999,63 +996,46 @@ impl Bank {
                                 is_vote_account,
                             },
                         )| {
-                            let maybe_commission_account =
-                                self.get_account_do_not_populate_read_cache(commission_pubkey);
-                            // If the account doesn't exist, the vote commission
-                            // may be enough lamports to cover rent-exemption
-                            // and properly create the commission account.
-                            let mut commission_account =
-                                maybe_commission_account.unwrap_or_else(default_system_account);
+                            let mut commission_account = self
+                                .load_collector_checked(
+                                    commission_pubkey,
+                                    *commission_lamports,
+                                    reserved_account_keys,
+                                    rent,
+                                    *is_vote_account,
+                                )
+                                .inspect_err(|err| {
+                                    debug!(
+                                        "reward redemption failed for {commission_pubkey} due to \
+                                         commission account error: {err:?}"
+                                    );
+                                    total_non_incinerator_burned_lamports
+                                        .fetch_add(*commission_lamports, Relaxed);
+                                })
+                                .ok()?;
+
+                            if commission_pubkey == &incinerator::id() {
+                                total_incinerator_lamports.fetch_add(*commission_lamports, Relaxed);
+                            }
                             if *burned_lamports != 0 {
                                 total_non_incinerator_burned_lamports
                                     .fetch_add(*burned_lamports, Relaxed);
                             }
-                            let pre_lamports = commission_account.lamports();
-                            if let Err(err) =
-                                commission_account.checked_add_lamports(*commission_lamports)
-                            {
-                                debug!("reward redemption failed for {commission_pubkey}: {err:?}");
-                                total_non_incinerator_burned_lamports
-                                    .fetch_add(*commission_lamports, Relaxed);
-                                return None;
-                            }
-                            if *is_vote_account {
-                                if block_revenue_sharing {
-                                    let maybe_stake = reward_epoch_delegated_stakes
-                                        .delegated_stakes
-                                        .get(commission_pubkey);
-                                    // result doesn't matter since this account
-                                    // will get stored regardless
-                                    let _ = sweep_vote_account(
-                                        commission_pubkey,
-                                        &mut commission_account,
-                                        maybe_stake,
-                                        &total_block_reward_lamports,
-                                    );
-                                }
-                            } else {
-                                match Self::collector_type_checked(
+                            commission_account
+                                .checked_add_lamports(*commission_lamports)
+                                .expect("Updated account lamports were checked during load");
+                            if block_revenue_sharing && *is_vote_account {
+                                let maybe_stake = reward_epoch_delegated_stakes
+                                    .delegated_stakes
+                                    .get(commission_pubkey);
+                                // result doesn't matter since this account will
+                                // get stored regardless
+                                let _ = sweep_vote_account(
                                     commission_pubkey,
-                                    pre_lamports,
-                                    &commission_account,
-                                    reserved_account_keys,
-                                    rent,
-                                ) {
-                                    Ok(ExternalCollectorType::SystemAccount) => {}
-                                    Ok(ExternalCollectorType::Incinerator) => {
-                                        total_incinerator_lamports
-                                            .fetch_add(*commission_lamports, Relaxed);
-                                    }
-                                    Err(err) => {
-                                        debug!(
-                                            "reward redemption failed for {commission_pubkey} due \
-                                             to commission account error: {err:?}"
-                                        );
-                                        total_non_incinerator_burned_lamports
-                                            .fetch_add(*commission_lamports, Relaxed);
-                                        return None;
-                                    }
-                                }
+                                    &mut commission_account,
+                                    maybe_stake,
+                                    &total_block_reward_lamports,
+                                );
                             }
                             Some((
                                 *commission_pubkey,
@@ -1179,7 +1159,6 @@ mod tests {
         solana_keypair::Keypair,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_rent::Rent,
-        solana_sdk_ids::incinerator,
         solana_signer::Signer,
         solana_stake_history::{StakeHistory, StakeHistoryEntry},
         solana_stake_interface::{
@@ -1529,32 +1508,24 @@ mod tests {
         let reward_commissions = recalculate_reward_commissions_for_tests(bank);
         reward_commissions.get(commission_pubkey).and_then(|rc| {
             let commission_account = bank.get_account(commission_pubkey).unwrap_or_default();
-            // In the recalculation path, commissions have already been
-            // distributed — so the current account balance already includes
-            // them. We report that balance as the post_balance.
-            let post_balance = commission_account.lamports();
 
             // This is artificial, but mimics the actual distribution logic a
             // bit better
-            if *commission_account.owner() != solana_vote_program::id()
-                && Bank::collector_type_checked(
+            let commission_account = bank
+                .load_collector_checked(
                     commission_pubkey,
-                    post_balance.saturating_sub(rc.commission_lamports),
-                    &commission_account,
+                    0, // perform rent check based on the current balance
                     &bank.reserved_account_keys,
                     &bank.rent_collector().rent,
+                    *commission_account.owner() == solana_vote_program::id(),
                 )
-                .is_err()
-            {
-                None
-            } else {
-                Some(RewardInfo {
-                    reward_type: RewardType::Voting,
-                    lamports: rc.commission_lamports as i64,
-                    post_balance,
-                    commission_bps: rc.commission_bps,
-                })
-            }
+                .ok()?;
+            Some(RewardInfo {
+                reward_type: RewardType::Voting,
+                lamports: rc.commission_lamports as i64,
+                post_balance: commission_account.lamports(),
+                commission_bps: rc.commission_bps,
+            })
         })
     }
 
