@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-context-only-utils")]
 //! A UDP proxy for tests which need to emulate packet losses.
 use {
     crate::sockets::bind_to_localhost_unique,

@@ -21,7 +21,9 @@ name = "solana_faucet"
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = []
+dev-context-only-utils = [
+    "solana-net-utils/dev-context-only-utils",
+]
 
 [dependencies]
 crossbeam-channel = { workspace = true }
