@@ -1096,10 +1096,6 @@ pub mod remaining_compute_units_syscall_enabled {
     solana_pubkey::declare_id!("69bSxfXrYacbC6zCSf4D9iAqtyQsSVC2mRGbFV3q6Pkd");
 }
 
-pub mod enable_loader_v4 {
-    solana_pubkey::declare_id!("LoaderV4WasAbandoned11111111111111111111111");
-}
-
 pub mod require_rent_exempt_split_destination {
     solana_pubkey::declare_id!("D2aip4BBr8NPWtU9vLrwrBvbuaQ8w1zV38zFLxx4pfBV");
 }
@@ -1136,10 +1132,6 @@ pub mod disable_rent_fees_collection {
     solana_pubkey::declare_id!("CJzY83ggJHqPGDq8VisV3U91jDJLuEaALZooBrXtnnLU");
 }
 
-pub mod enable_zk_transfer_with_fee {
-    solana_pubkey::declare_id!("zkNLP7EQALfC1TYeB3biDU7akDckj8iPkvh9y2Mt2K3");
-}
-
 pub mod drop_legacy_shreds {
     solana_pubkey::declare_id!("GV49KKQdBNaiv2pgqhS2Dy3GWYJGXMTVYbYkdk91orRy");
 }
@@ -1166,10 +1158,6 @@ pub mod merkle_conflict_duplicate_proofs {
 
 pub mod disable_bpf_loader_instructions {
     solana_pubkey::declare_id!("7WeS1vfPRgeeoXArLh7879YcB9mgE9ktjPDtajXeWfXn");
-}
-
-pub mod enable_zk_proof_from_account {
-    solana_pubkey::declare_id!("zkiTNuzBKxrCLMKehzuQeKZyLtX2yvFcEKMML8nExU8");
 }
 
 pub mod cost_model_requested_write_lock_cost {
@@ -1338,10 +1326,6 @@ pub mod raise_block_limits_to_60m {
 
 pub mod mask_out_rent_epoch_in_vm_serialization {
     solana_pubkey::declare_id!("RENtePQcDLrAbxAsP3k8dwVcnNYQ466hi2uKvALjnXx");
-}
-
-pub mod enable_extend_program_checked {
-    solana_pubkey::declare_id!("ExtendProgCheckedWi11BeDe1eted11111111111111");
 }
 
 pub mod formalize_loaded_transaction_data_size {
@@ -2294,7 +2278,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             remaining_compute_units_syscall_enabled::id(),
             "enable the remaining_compute_units syscall",
         ),
-        (enable_loader_v4::id(), "SIMD-0167: Enable Loader-v4"),
         (
             require_rent_exempt_split_destination::id(),
             "Require stake split destination account to be rent exempt",
@@ -2335,10 +2318,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             disable_rent_fees_collection::id(),
             "SIMD-0084: Disable rent fees collection",
         ),
-        (
-            enable_zk_transfer_with_fee::id(),
-            "enable Zk Token proof program transfer with fee",
-        ),
         (drop_legacy_shreds::id(), "drops legacy shreds #34328"),
         (
             allow_commission_decrease_at_any_time::id(),
@@ -2363,11 +2342,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             disable_bpf_loader_instructions::id(),
             "disable bpf loader management instructions #34194",
-        ),
-        (
-            enable_zk_proof_from_account::id(),
-            "Enable zk token proof program to read proof from accounts instead of instruction \
-             data #34750",
         ),
         (
             curve25519_restrict_msm_length::id(),
@@ -2547,10 +2521,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             mask_out_rent_epoch_in_vm_serialization::id(),
             "SIMD-0267: Sets rent_epoch to a constant in the VM",
-        ),
-        (
-            enable_extend_program_checked::id(),
-            "Enable ExtendProgramChecked instruction",
         ),
         (
             formalize_loaded_transaction_data_size::id(),
