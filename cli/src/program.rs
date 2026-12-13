@@ -2989,6 +2989,26 @@ async fn do_process_program_upgrade(
             );
 
             (initial_message, write_messages, balance_needed)
+        } else if !program_data.is_empty() {
+            // Only the buffer's address was provided. Write whatever the buffer is missing, so that
+            // the program is never upgraded from a partially written buffer.
+            let buffer_program_data = buffer_program_data
+                .ok_or("Buffer account not created yet, must provide a key pair")?;
+            let write_messages = build_write_messages(
+                is_unbound_loader_v3_instruction_data_active(&rpc_client).await,
+                program_data,
+                &buffer_program_data,
+                buffer_pubkey,
+                &upgrade_authority.pubkey(),
+                &fee_payer_signer.pubkey(),
+                blockhash,
+                &ComputeUnitConfig {
+                    compute_unit_price,
+                    compute_unit_limit,
+                },
+            );
+
+            (None, write_messages, 0)
         } else {
             (None, vec![], 0)
         };
@@ -3153,6 +3173,7 @@ fn verify_elf(
     let deployment_program_runtime_environment = Arc::new(morph_into_deployment_environment(
         program_runtime_environment,
         runtime_features.disable_sbpf_v0_v1_v2_deployment,
+        runtime_features.reject_unregistered_static_syscalls,
     )?);
     let config = deployment_program_runtime_environment.get_config();
     let executable = Executable::<InvokeContext>::from_elf(

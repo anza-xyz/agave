@@ -39,6 +39,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyToRankMap},
     solana_streamer::evicting_sender::EvictingSender,
+    solana_vote_keys::NodePubkey,
     std::{
         cmp,
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -210,8 +211,9 @@ impl SigVerifier {
                 continue;
             }
 
+            let my_pubkey = NodePubkey(self.cluster_info.id());
             let (verify_res, verify_time_us) = measure_us!(self.verify_and_send_inputs(
-                &self.cluster_info.id(),
+                &my_pubkey,
                 &datagrams_buffer,
                 &mut votes_buffer,
                 certificates
@@ -230,7 +232,7 @@ impl SigVerifier {
 
     fn verify_and_send_inputs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -297,7 +299,7 @@ impl SigVerifier {
         &mut self,
         cert_groups: &mut HashMap<CertificateType, Vec<CertPayload>>,
         cert: UnverifiedCertificate,
-        sender_identity_pubkey: Pubkey,
+        sender_identity_pubkey: NodePubkey,
     ) {
         if let CertificateType::Genesis(_) = cert.cert_type {
             return;
@@ -321,7 +323,7 @@ impl SigVerifier {
 
     fn extract_and_filter_msgs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -339,6 +341,7 @@ impl SigVerifier {
             ..
         } in datagrams
         {
+            let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
                 message.as_ref(),
@@ -354,7 +357,7 @@ impl SigVerifier {
                 DecodedWireConsensusMessage::Vote(unverified_vote) => {
                     self.extract_and_filter_vote(
                         my_pubkey,
-                        *sender_identity_pubkey,
+                        sender_identity_pubkey,
                         max_vote_slot,
                         root_bank,
                         votes_buffer,
@@ -371,7 +374,7 @@ impl SigVerifier {
                         self.stats.cert_too_far_in_future += 1;
                         continue;
                     }
-                    self.add_certificate_to_group(&mut cert_groups, cert, *sender_identity_pubkey);
+                    self.add_certificate_to_group(&mut cert_groups, cert, sender_identity_pubkey);
                 }
             }
         }
@@ -398,7 +401,11 @@ impl SigVerifier {
             else {
                 continue;
             };
-            self.add_certificate_to_group(&mut cert_groups, certificate, sender_identity_pubkey);
+            self.add_certificate_to_group(
+                &mut cert_groups,
+                certificate,
+                NodePubkey(sender_identity_pubkey),
+            );
         }
         self.stats.num_pkts += num_pkts;
         cert_groups
@@ -406,8 +413,8 @@ impl SigVerifier {
 
     fn extract_and_filter_vote(
         &mut self,
-        my_pubkey: &Pubkey,
-        sender_identity_pubkey: Pubkey,
+        my_pubkey: &NodePubkey,
+        sender_identity_pubkey: NodePubkey,
         max_vote_slot: Slot,
         root_bank: &Bank,
         votes: &mut HashMap<VotePayloadToSign, Batch>,
@@ -433,7 +440,7 @@ impl SigVerifier {
             // Votes are allowed at or below the root if they are useful for rewards
             cmp::Ordering::Less | cmp::Ordering::Equal => {
                 if !rewards_wants_vote(
-                    my_pubkey,
+                    &my_pubkey.0,
                     &self.leader_schedule,
                     root_slot,
                     &unverified_vote.vote,
@@ -492,10 +499,10 @@ impl SigVerifier {
         &mut self,
         rank_map: &BLSPubkeyToRankMap,
         msg: UnverifiedVoteMessage,
-        sender_identity_pubkey: Pubkey,
+        sender_identity_pubkey: NodePubkey,
     ) -> Option<(UnverifiedVotePayload, Pubkey)> {
         let (rank, entry) = rank_map
-            .get_ranked_entry_for_node(&sender_identity_pubkey)
+            .get_ranked_entry_for_node(&sender_identity_pubkey.0)
             .or_else(|| {
                 self.stats.discard_vote_invalid_rank += 1;
                 None
@@ -517,7 +524,7 @@ impl SigVerifier {
             }
             Err(VotePoolError::Invalid) => {
                 self.stats.invalid_vote_banning_validator += 1;
-                self.ban_sender.ban(sender_identity_pubkey, BAN_TIMEOUT);
+                self.ban_sender.ban(sender_identity_pubkey.0, BAN_TIMEOUT);
                 info!(
                     "bls_sigverifier: banned sender={sender_identity_pubkey} due to invalid vote"
                 );

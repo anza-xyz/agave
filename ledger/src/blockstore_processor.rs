@@ -709,19 +709,19 @@ impl Default for ConfirmationTiming {
 #[derive(Debug, Default)]
 pub struct BatchExecutionTiming {
     /// Time used by transaction execution.  Accumulated across multiple threads that are running
-    /// `execute_batch()`.
+    /// `execute_transaction()`.
     pub totals: ExecuteTimings,
 
     /// Wall clock time used by the transaction execution part of pipeline.
     /// [`ConfirmationTiming::replay_elapsed`] includes this time.  In microseconds.
     wall_clock_us: Saturating<u64>,
 
-    /// Time used to execute transactions, via `execute_batch()`, in the thread that consumed the
-    /// most time (in terms of total_thread_us) among rayon threads. Note that the slowest thread
-    /// is determined each time a given group of batches is newly processed. So, this is a coarse
-    /// approximation of wall-time single-threaded linearized metrics, discarding all metrics other
-    /// than the arbitrary set of batches mixed with various transactions, which replayed slowest
-    /// as a whole for each rayon processing session.
+    /// Time used to execute transactions, via `execute_transaction()`, in the thread that consumed
+    /// the most time (in terms of total_thread_us) among rayon threads. Note that the slowest
+    /// thread is determined each time a given group of batches is newly processed. So, this is a
+    /// coarse approximation of wall-time single-threaded linearized metrics, discarding all metrics
+    /// other than the arbitrary set of batches mixed with various transactions, which replayed
+    /// slowest as a whole for each rayon processing session.
     ///
     /// When unified scheduler is enabled, this field isn't maintained, because it's not batched at
     /// all.
@@ -1977,7 +1977,7 @@ fn process_next_slots(
                 let parent_block_id = bank.block_id();
                 if migration_status.should_allow_block_markers(*next_slot)
                     && bank.slot() != 0
-                    && parent_block_id != Some(BlockId::from(next_meta.parent_block_id))
+                    && parent_block_id != Some(next_meta.parent_block_id)
                 {
                     warn!(
                         "startup replay deferring slot {next_slot}: parent {} has block id {:?}, \
@@ -6005,7 +6005,7 @@ pub mod tests {
             meta.consumed = 1;
             meta.received = 1;
             meta.last_index = Some(0);
-            meta.parent_block_id = block_id.to_hash();
+            meta.parent_block_id = block_id;
             meta.replay_fec_set_index = 32;
             blockstore.put_meta(slot, &meta).unwrap();
         }
