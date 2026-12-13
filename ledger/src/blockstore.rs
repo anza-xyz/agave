@@ -3190,6 +3190,18 @@ impl Blockstore {
         just_inserted_shreds.insert((location, shred.id()), shred);
         index_meta_working_set_entry.did_insert_occur = true;
         slot_meta_entry.did_insert_occur = true;
+        self.load_erasure_meta(erasure_metas, erasure_set, pinnable_slice);
+        Ok(())
+    }
+
+    /// Loads the erasure meta of `erasure_set` into `erasure_metas`, if it is
+    /// in blockstore and not loaded yet.
+    fn load_erasure_meta<'db>(
+        &'db self,
+        erasure_metas: &mut BTreeMap<ErasureSetId, WorkingEntry<ErasureMeta>>,
+        erasure_set: ErasureSetId,
+        pinnable_slice: &mut DBPinnableSlice<'db>,
+    ) {
         if let BTreeMapEntry::Vacant(entry) = erasure_metas.entry(erasure_set)
             && let Some(meta) = {
                 let (slot, fec_set_index) = erasure_set.store_key();
@@ -3200,7 +3212,6 @@ impl Blockstore {
         {
             entry.insert(WorkingEntry::Clean(meta));
         }
-        Ok(())
     }
 
     fn should_insert_coding_shred(shred: &Shred, max_root: Slot) -> bool {
