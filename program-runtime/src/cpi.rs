@@ -164,6 +164,24 @@ mod stable {
         }
     }
 
+    // The 64-bit guest ABI, independent of the host.
+    const _: () = const {
+        use std::mem::{align_of, offset_of, size_of};
+        assert!(offset_of!(AccountInfo, key_addr) == 0);
+        assert!(offset_of!(AccountInfo, lamports_addr) == 8);
+        assert!(offset_of!(AccountInfo, data_addr) == 16);
+        assert!(offset_of!(AccountInfo, owner_addr) == 24);
+        assert!(offset_of!(AccountInfo, _unused) == 32);
+        assert!(offset_of!(AccountInfo, _is_signer) == 40);
+        assert!(offset_of!(AccountInfo, _is_writable) == 41);
+        assert!(offset_of!(AccountInfo, _executable) == 42);
+        assert!(size_of::<AccountInfo>() == 48);
+        assert!(align_of::<AccountInfo>() == 8);
+    };
+
+    // On 64-bit hosts the SDK type has the guest layout, so keep both in sync. On 32-bit hosts
+    // (e.g. wasm32) the SDK type is smaller, which is why it cannot be used to read guest memory.
+    #[cfg(target_pointer_width = "64")]
     const _FOR_NOW_THESE_ARE_THE_SAME_BUT_IF_ACCOUNT_INFO_CHANGES_SDK_HAS_TO_FIX_IT: () = const {
         use {
             solana_account_info::AccountInfo as SdkAccountInfo,
