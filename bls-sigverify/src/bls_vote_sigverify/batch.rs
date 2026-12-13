@@ -12,6 +12,7 @@ use {
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, epoch_stakes::BLSPubkeyToRankMap},
+    solana_vote_keys::NodePubkey,
     std::sync::Arc,
 };
 
@@ -62,7 +63,7 @@ impl Batch {
         self,
         root_bank: &Bank,
         leader_schedule: &LeaderScheduleCache,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         channels: &SigVerifierChannels,
         sender_stats: &mut VoteSenderStats,
     ) -> Result<(), SigVerifyVoteError> {
@@ -114,7 +115,7 @@ impl BatchState {
         self,
         root_bank: &Bank,
         leader_schedule: &LeaderScheduleCache,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         channels: &SigVerifierChannels,
         sender_stats: &mut VoteSenderStats,
     ) -> Result<(), SigVerifyVoteError> {

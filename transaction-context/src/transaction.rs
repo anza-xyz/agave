@@ -678,11 +678,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
     }
 
     /// Returns a new account data write access handler
-    pub fn access_violation_handler(
-        &self,
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) -> AccessViolationHandler {
+    pub fn access_violation_handler(&self) -> AccessViolationHandler {
         let accounts = Rc::clone(&self.accounts);
         Box::new(
             move |_context_object: &mut dyn ContextObject,
@@ -748,48 +744,20 @@ impl<'ix_data> TransactionContext<'ix_data> {
                 }
 
                 if let Some(new_len) = new_len {
+                    // SAFETY:
+                    // We redirect the region to the buffer stored in the account later on.
                     account.resize(new_len, 0);
-                    let data_ptr = region.host_buffer().ptr() as *mut u8;
-                    let new_buffer = std::ptr::slice_from_raw_parts_mut(data_ptr, new_len);
-                    unsafe {
-                        // SAFETY:
-                        //
-                        // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
-                        // valid object live for the duration of this `MemoryMapping`.
-                        //
-                        // Evidence: There are two distinct cases, when the account buffer is
-                        // serialized and when the account buffer is directly mapped.
-                        // * In the serialization case we continue pointing at the same buffer as
-                        // before, and the original buffer must have satisfied the liveness
-                        // condition before.
-                        // * In the direct mapping case `account.resize` invalidates the buffer this
-                        // region has been pointing at, but this is fixed up later in the "unshare"
-                        // branch later.
-                        // * In the serialization case the section of serialized buffer has the
-                        // necessary padding after the account payload proper for resize. This
-                        // padding is a part of the originally constructed `MemoryRegion` and is
-                        // only later subsliced to not expose it before the first access to the
-                        // area (which invokes this handler.)
-                        //
-                        // Contract from `MemoryRegion::redirect`: For `MemoryRegion`s marked
-                        // writable, the host buffer must accept arbitrary bytes being overwritten
-                        // without it resulting in unsoundness.
-                        //
-                        // Evidence: The account payloads dont have any internal soundness
-                        // invariants. The buffer in the serialization case starts off and remains
-                        // writable (even though the HostBuffer might have been initially created as
-                        // immutable.) In the direct mapping case we redirect the region to the
-                        // buffer stored in the account later on.
-                        region.redirect(new_buffer);
-                    }
                 }
 
                 // Potentially unshare / make the account shared data unique (CoW logic).
-                if virtual_address_space_adjustments && account_data_direct_mapping {
-                    unsafe {
-                        // SAFETY: refer to the comment above.
-                        region.redirect(account.raw_mut_data_slice());
-                    }
+                unsafe {
+                    // SAFETY:
+                    //
+                    // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
+                    // valid object live for the duration of this `MemoryMapping`. For
+                    // `MemoryRegion`s marked writable, the host buffer must accept arbitrary
+                    // bytes being overwritten without it resulting in unsoundness.
+                    region.redirect(account.raw_mut_data_slice());
                 }
             },
         )
@@ -2010,7 +1978,6 @@ mod access_violation_handler_tests {
     struct Setup {
         transaction_context: TransactionContext<'static>,
         vm: MockVm,
-        direct_mapping: bool,
         /// Keeps the account's buffer shared, if requested.
         _other_owner: Option<AccountSharedData>,
         /// Backing memory of the serialized region (without direct mapping) and of the next region.
@@ -2029,7 +1996,7 @@ mod access_violation_handler_tests {
     impl Setup {
         /// One writable account of `len` bytes, mapped at `VADDR` with a reserved window of
         /// `len + REALLOC_PADDING`, followed by the next region.
-        fn new(len: usize, shared: bool, direct_mapping: bool, resize_delta: i64) -> Self {
+        fn new(len: usize, shared: bool, resize_delta: i64) -> Self {
             let account =
                 AccountSharedData::new_with_data(1, vec![0xAB_u8; len], &Pubkey::new_unique());
             let other_owner = shared.then(|| account.clone());
@@ -2045,24 +2012,19 @@ mod access_violation_handler_tests {
                 .update_accounts_resize_delta(0, resize_delta as usize)
                 .unwrap();
 
-            let mut serialized = Vec::new();
-            let mut region = if direct_mapping {
-                // As `create_memory_region_of_account` in program-runtime.
-                let account = accounts.try_borrow(0).unwrap();
-                if shared {
-                    MemoryRegion::new(&raw const account.data()[..], VADDR)
-                } else {
-                    let data = account.data();
-                    MemoryRegion::new(
-                        std::ptr::slice_from_raw_parts_mut(data.as_ptr() as *mut u8, data.len()),
-                        VADDR,
-                    )
-                }
+            let serialized = Vec::new();
+            // As `create_memory_region_of_account` in program-runtime.
+            let account = accounts.try_borrow(0).unwrap();
+            let mut region = if shared {
+                MemoryRegion::new(&raw const account.data()[..], VADDR)
             } else {
-                // Serialized copy with the padding the handler may grow into.
-                serialized = vec![0xAB_u8; len + REALLOC_PADDING];
-                MemoryRegion::new(&raw mut serialized[..len], VADDR)
+                let data = account.data();
+                MemoryRegion::new(
+                    std::ptr::slice_from_raw_parts_mut(data.as_ptr() as *mut u8, data.len()),
+                    VADDR,
+                )
             };
+            drop(account);
             region.access_violation_handler_payload = Some(0);
             let mut next = Box::new([0_u8; 16]);
             let next_region =
@@ -2072,7 +2034,7 @@ mod access_violation_handler_tests {
                 aligned_memory_mapping: false,
                 ..Config::default()
             };
-            let handler = transaction_context.access_violation_handler(true, direct_mapping);
+            let handler = transaction_context.access_violation_handler();
             let mapping = unsafe {
                 MemoryMapping::new_with_access_violation_handler(
                     vec![MemoryRegion::new_empty(0), region, next_region],
@@ -2087,7 +2049,6 @@ mod access_violation_handler_tests {
                 vm: MockVm {
                     mapping: Some(mapping),
                 },
-                direct_mapping,
                 _other_owner: other_owner,
                 _serialized: serialized,
                 _next: next,
@@ -2133,13 +2094,11 @@ mod access_violation_handler_tests {
                 account.data().len(),
                 "region length differs from the account's data length",
             );
-            if self.direct_mapping {
-                assert_eq!(
-                    region.host_buffer().ptr() as *const u8,
-                    account.data().as_ptr(),
-                    "region does not map the account's data buffer",
-                );
-            }
+            assert_eq!(
+                region.host_buffer().ptr() as *const u8,
+                account.data().as_ptr(),
+                "region does not map the account's data buffer",
+            );
         }
 
         fn into_touched(self) -> bool {
@@ -2152,19 +2111,16 @@ mod access_violation_handler_tests {
     #[derive(Clone, Copy, Debug)]
     enum Mapping {
         /// Direct mapping of the account's own (unique) buffer, writable.
-        Direct,
+        Unique,
         /// Direct mapping of a buffer shared with another owner (copy-on-write), read-only.
-        DirectShared,
-        /// No direct mapping: a serialized copy with padding to grow into.
-        Serialized,
+        Shared,
     }
 
     impl Setup {
         fn with(len: usize, mapping: Mapping, resize_delta: i64) -> Self {
             match mapping {
-                Mapping::Direct => Self::new(len, false, true, resize_delta),
-                Mapping::DirectShared => Self::new(len, true, true, resize_delta),
-                Mapping::Serialized => Self::new(len, false, false, resize_delta),
+                Mapping::Unique => Self::new(len, false, resize_delta),
+                Mapping::Shared => Self::new(len, true, resize_delta),
             }
         }
     }
@@ -2172,15 +2128,12 @@ mod access_violation_handler_tests {
     /// Growth beyond the limits: the store is inside the reserved window but does not fit within
     /// `MAX_ACCOUNT_DATA_LEN` or the remaining growth budget of the transaction. The store fails,
     /// and the account, the budget and the touched flag are left as they were.
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Direct ; "max account len, direct")]
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::DirectShared ; "max account len, direct shared")]
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Serialized ; "max account len, serialized")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Direct ; "budget partially left, direct")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::DirectShared ; "budget partially left, direct shared")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Serialized ; "budget partially left, serialized")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Direct ; "budget exhausted, direct")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::DirectShared ; "budget exhausted, direct shared")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Serialized ; "budget exhausted, serialized")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Unique ; "max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Shared ; "max account len, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Unique ; "budget partially left, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Shared ; "budget partially left, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Unique ; "budget exhausted, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Shared ; "budget exhausted, shared")]
     fn test_growth_beyond_limits(len: usize, resize_delta: i64, offset: usize, mapping: Mapping) {
         assert!(offset < len + REALLOC_PADDING); // Inside the reserved window.
         let mut setup = Setup::with(len, mapping, resize_delta);
@@ -2193,7 +2146,7 @@ mod access_violation_handler_tests {
     /// Growth beyond the limits, for an account that a previous store has un-shared.
     #[test]
     fn test_growth_beyond_limits_after_unshare() {
-        let mut setup = Setup::with(MAX_LEN - 2, Mapping::DirectShared, 0);
+        let mut setup = Setup::with(MAX_LEN - 2, Mapping::Shared, 0);
         assert!(setup.store(0, 1));
         let before = setup.state();
         assert!(!before.is_shared);
@@ -2204,15 +2157,12 @@ mod access_violation_handler_tests {
     /// Growth within the limits: the account grows to the largest length the limits allow, the
     /// budget is charged, the account is touched, and the region in the mapping covers the grown
     /// data.
-    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Direct ; "to the window, direct")]
-    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::DirectShared ; "to the window, direct shared")]
-    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Serialized ; "to the window, serialized")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Direct ; "to the budget, direct")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::DirectShared ; "to the budget, direct shared")]
-    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Serialized ; "to the budget, serialized")]
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Direct ; "to max account len, direct")]
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::DirectShared ; "to max account len, direct shared")]
-    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Serialized ; "to max account len, serialized")]
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Unique ; "to the window, unique")]
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Shared ; "to the window, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Unique ; "to the budget, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Shared ; "to the budget, shared")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Unique ; "to max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Shared ; "to max account len, shared")]
     fn test_growth_within_limits(
         len: usize,
         resize_delta: i64,
@@ -2232,7 +2182,7 @@ mod access_violation_handler_tests {
     /// A store inside the current length of a shared account un-shares it and is served.
     #[test]
     fn test_store_to_shared_account_unshares() {
-        let mut setup = Setup::with(0x100, Mapping::DirectShared, 0);
+        let mut setup = Setup::with(0x100, Mapping::Shared, 0);
         assert!(setup.store(0x10, 8));
         let after = setup.state();
         assert_eq!(after.data_len, 0x100);

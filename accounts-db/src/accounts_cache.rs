@@ -415,15 +415,6 @@ impl AccountsCache {
         self.unflushed_roots.read().unwrap().len()
     }
 
-    /// Returns the id of the bank rooted at `slot`, if that root has not yet been flushed.
-    pub fn unflushed_root_bank_id(&self, slot: Slot) -> Option<BankId> {
-        self.unflushed_roots
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|(bank_id, root)| (*root == slot).then_some(*bank_id))
-    }
-
     /// Returns whether `bank_id` is a root that has been added but not yet flushed to storage.
     pub fn contains_unflushed_bank(&self, bank_id: BankId) -> bool {
         self.unflushed_roots.read().unwrap().contains_key(&bank_id)

@@ -908,6 +908,11 @@ mod tests {
             ),
         ]);
         acct_states.push(system_program_account());
+        let (address, reward_account) = solana_runtime::genesis_utils::genesis_vote_reward_account(
+            epoch_schedule.slots_per_epoch,
+            &Rent::default(),
+        );
+        acct_states.push(input_account(address, reward_account));
         let capitalization = acct_states.iter().map(|account| account.lamports).sum();
 
         ProtoBlockContext {

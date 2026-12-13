@@ -324,8 +324,6 @@ pub fn create_program_runtime_environment(
     let disable_fees_sysvar = feature_set.disable_fees_sysvar;
     let last_restart_slot_syscall_enabled = feature_set.last_restart_slot_sysvar;
     let enable_poseidon_syscall = feature_set.enable_poseidon_syscall;
-    let remaining_compute_units_syscall_enabled =
-        feature_set.remaining_compute_units_syscall_enabled;
     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
@@ -486,14 +484,6 @@ pub fn create_program_runtime_environment(
         enable_poseidon_syscall,
         "sol_poseidon",
         SyscallPoseidon
-    )?;
-
-    // Accessing remaining compute units
-    register_feature_gated_function!(
-        result,
-        remaining_compute_units_syscall_enabled,
-        "sol_remaining_compute_units",
-        SyscallRemainingComputeUnits
     )?;
 
     // Alt_bn128_compression
@@ -738,6 +728,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAllocFree {
         _: u64,
         _: u64,
     ) -> Result<u64, Error> {
+        if invoke_context
+            .get_feature_set()
+            .reject_unregistered_static_syscalls
+        {
+            // SIMD-0706: discourage remaining users of this syscall.
+            // Remove this comment when cleaning up the gate.
+            let syscall_base_cost = invoke_context.get_execution_cost().syscall_base_cost;
+            invoke_context.consume_checked(syscall_base_cost)?;
+        }
         let align = invoke_context.abi().alignment();
         let Ok(layout) = Layout::from_size_align(size as usize, align) else {
             return Ok(0);
@@ -2500,26 +2499,6 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
     }
 }
 
-/// Read remaining compute units
-pub struct SyscallRemainingComputeUnits {}
-impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallRemainingComputeUnits {
-    type Error = Error;
-    fn rust(
-        invoke_context: &mut InvokeContext<'_, '_>,
-        _arg1: u64,
-        _arg2: u64,
-        _arg3: u64,
-        _arg4: u64,
-        _arg5: u64,
-    ) -> Result<u64, Error> {
-        let execution_cost = invoke_context.get_execution_cost();
-        invoke_context.consume_checked(execution_cost.syscall_base_cost)?;
-
-        use solana_sbpf::vm::ContextObject;
-        Ok(invoke_context.get_remaining())
-    }
-}
-
 /// alt_bn128 g1 and g2 compression and decompression
 pub struct SyscallAltBn128Compression {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compression {
@@ -2864,7 +2843,7 @@ mod tests {
             error::EbpfError,
             memory_region::{MemoryMapping, MemoryRegion},
             program::SBPFVersion,
-            vm::Config,
+            vm::{Config, ContextObject},
         },
         solana_sdk_ids::{
             bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, native_loader, sysvar,
@@ -3409,6 +3388,59 @@ mod tests {
                 ))
                 .unwrap();
         };
+    }
+
+    #[test_case(false, 0; "feature inactive")]
+    #[test_case(true, 100; "feature active")]
+    fn test_syscall_sol_alloc_free_cu_charge(feature_active: bool, expected_charge: u64) {
+        let feature_set = &SVMFeatureSet {
+            reject_unregistered_static_syscalls: feature_active,
+            ..SVMFeatureSet::default()
+        };
+        let program_id = Pubkey::new_unique();
+        let transaction_accounts = vec![
+            (
+                bpf_loader::id(),
+                AccountSharedData::empty(0, &native_loader::id()),
+            ),
+            (program_id, AccountSharedData::empty(0, &bpf_loader::id())),
+        ];
+        with_mock_invoke_context_with_feature_set!(
+            invoke_context,
+            transaction_context,
+            feature_set,
+            1,
+            transaction_accounts
+        );
+        invoke_context
+            .transaction_context
+            .configure_top_level_instruction_for_tests(1, vec![], vec![])
+            .unwrap();
+        invoke_context.push().unwrap();
+        let config = Config {
+            aligned_memory_mapping: false,
+            ..Config::default()
+        };
+        let mut heap = AlignedMemory::<{ HOST_ALIGN }>::zero_filled(MAX_HEAP_FRAME_BYTES as usize);
+        let regions = vec![MemoryRegion::new(&mut heap, ebpf::MM_HEAP_START)];
+        let mapping = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+        invoke_context
+            .memory_contexts
+            .set_memory_context_abi_v1(MemoryContext::new(
+                BpfAllocator::new(solana_program_entrypoint::HEAP_LENGTH as u64),
+                Vec::new(),
+                mapping,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            invoke_context.get_execution_cost().syscall_base_cost,
+            100,
+            "update the expected charge"
+        );
+        let before = invoke_context.get_remaining();
+        SyscallAllocFree::rust(&mut invoke_context, 8, 0, 0, 0, 0).unwrap();
+        assert_eq!(before - invoke_context.get_remaining(), expected_charge);
     }
 
     #[test]

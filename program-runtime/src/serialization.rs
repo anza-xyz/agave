@@ -1638,7 +1638,7 @@ mod tests {
                     regions,
                     &config,
                     *config.enabled_sbpf_versions.end(),
-                    transaction_context.access_violation_handler(true, true),
+                    transaction_context.access_violation_handler(),
                 )
                 .unwrap()
             }

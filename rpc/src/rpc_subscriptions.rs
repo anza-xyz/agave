@@ -850,7 +850,13 @@ impl RpcSubscriptions {
 
         let subscriptions = SubscriptionsTracker::new(bank_forks.clone());
 
-        let (broadcast_sender, _) = broadcast::channel(config.queue_capacity_items);
+        // Nothing sends on the broadcast queue without notification threads
+        let queue_capacity_items = if config.notification_threads.is_some() {
+            config.queue_capacity_items
+        } else {
+            1
+        };
+        let (broadcast_sender, _) = broadcast::channel(queue_capacity_items);
 
         let notifier = RpcNotifier {
             sender: broadcast_sender.clone(),

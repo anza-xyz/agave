@@ -53,8 +53,17 @@ jobs:
           CRATE_NAME: ${{ needs.metadata.outputs.crate_name }}
           OLD_VERSION: ${{ needs.metadata.outputs.old_version }}
           NEW_VERSION: ${{ needs.metadata.outputs.new_version }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           echo "crate_name: $CRATE_NAME, old_version: $OLD_VERSION, new_version: $NEW_VERSION"
+
+          # Dependabot's own lock edit re-resolves unrelated edges; start from the
+          # merge-base locks so bump-dependency sees the pre-bump state to preserve.
+          merge_base=$(gh api "repos/$REPO/compare/$BASE_SHA...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
+          git fetch --depth=1 origin "$merge_base"
+          git ls-files -z '*Cargo.lock' | xargs -0 git checkout "$merge_base" --
 
           cargo anza-xtask bump-dependency --package "$CRATE_NAME" --from "$OLD_VERSION" --to "$NEW_VERSION"
 

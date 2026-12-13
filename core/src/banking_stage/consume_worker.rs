@@ -782,12 +782,8 @@ pub(crate) mod external {
 
         impl ExternalTestFrame {
             fn set_active_bank(&mut self) {
-                self.shared_leader_state.store(Arc::new(LeaderState::new(
-                    Some(self.bank.clone()),
-                    self.bank.tick_height(),
-                    None,
-                    None,
-                )));
+                self.shared_leader_state
+                    .store(Arc::new(LeaderState::new(Some(self.bank.clone()), None)));
             }
 
             fn enable_execution(&mut self) {
@@ -946,7 +942,7 @@ pub(crate) mod external {
             let recorder = TransactionRecorder::new(record_sender);
             let committer = Committer::new(None, None);
             let consumer = Consumer::new(committer, recorder, None);
-            let shared_leader_state = SharedLeaderState::new(0, None, None);
+            let shared_leader_state = SharedLeaderState::new(None);
             let exit = Arc::new(AtomicBool::new(false));
 
             let worker = ExternalWorker::new(
@@ -2393,7 +2389,7 @@ mod tests {
 
         let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
-        let shared_leader_state = SharedLeaderState::new(0, None, None);
+        let shared_leader_state = SharedLeaderState::new(None);
 
         let (consume_sender, consume_receiver) = bounded(1024);
         let (consumed_sender, consumed_receiver) = bounded(1024);
@@ -2534,12 +2530,7 @@ mod tests {
             consumed_receiver,
             ..
         } = &mut test_frame;
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         let worker_thread = std::thread::spawn(move || worker.run());
 
         let transactions = sanitize_transactions(vec![system_transaction::transfer(
@@ -2593,12 +2584,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2647,12 +2633,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2705,12 +2686,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2786,12 +2762,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
         assert!(bank.slot() > 0);
         assert!(bank.epoch() > 0);
