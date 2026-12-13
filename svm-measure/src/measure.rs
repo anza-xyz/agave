@@ -1,6 +1,6 @@
-use std::{
-    fmt,
-    time::{Duration, Instant},
+use {
+    crate::Instant,
+    std::{fmt, time::Duration},
 };
 
 #[derive(Debug)]
