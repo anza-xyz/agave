@@ -186,11 +186,16 @@ mod test {
             AccountType, BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
             confidential_transfer::ConfidentialTransferMint,
             confidential_transfer_fee::ConfidentialTransferFeeConfig,
-            group_member_pointer::GroupMemberPointer, group_pointer::GroupPointer,
-            immutable_owner::ImmutableOwner, interest_bearing_mint::InterestBearingConfig,
-            memo_transfer::MemoTransfer, metadata_pointer::MetadataPointer,
-            mint_close_authority::MintCloseAuthority, pausable::PausableConfig,
-            permanent_delegate::PermanentDelegate, permissioned_burn::PermissionedBurnConfig,
+            group_member_pointer::GroupMemberPointer,
+            group_pointer::GroupPointer,
+            immutable_owner::ImmutableOwner,
+            interest_bearing_mint::InterestBearingConfig,
+            memo_transfer::MemoTransfer,
+            metadata_pointer::MetadataPointer,
+            mint_close_authority::MintCloseAuthority,
+            pausable::PausableConfig,
+            permanent_delegate::PermanentDelegate,
+            permissioned_burn::PermissionedBurnConfig,
             scaled_ui_amount::ScaledUiAmountConfig,
             transfer_fee::{TransferFee, TransferFeeConfig},
             transfer_hook::TransferHook,
@@ -884,9 +889,7 @@ mod test {
 
         // Rate authority set.
         let mint_data = build_mint_data(size, |state| {
-            let ext = state
-                .init_extension::<InterestBearingConfig>(true)
-                .unwrap();
+            let ext = state.init_extension::<InterestBearingConfig>(true).unwrap();
             ext.rate_authority = rate_authority.into();
             ext.initialization_timestamp = 100i64.into();
             ext.pre_update_average_rate = 200i16.into();
@@ -908,9 +911,7 @@ mod test {
 
         // Rate authority left at its null default.
         let mint_data = build_mint_data(size, |state| {
-            state
-                .init_extension::<InterestBearingConfig>(true)
-                .unwrap();
+            state.init_extension::<InterestBearingConfig>(true).unwrap();
         });
         assert_eq!(
             parse_token_v3(&mint_data, None).unwrap(),
@@ -1215,10 +1216,9 @@ mod test {
     fn test_parse_mint_group_member_pointer() {
         let authority = Pubkey::new_from_array([4; 32]);
         let member_address = Pubkey::new_from_array([5; 32]);
-        let size = ExtensionType::try_calculate_account_len::<Mint>(&[
-            ExtensionType::GroupMemberPointer,
-        ])
-        .unwrap();
+        let size =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::GroupMemberPointer])
+                .unwrap();
 
         let mint_data = build_mint_data(size, |state| {
             let ext = state.init_extension::<GroupMemberPointer>(true).unwrap();
@@ -1227,10 +1227,12 @@ mod test {
         });
         assert_eq!(
             parse_token_v3(&mint_data, None).unwrap(),
-            expected_mint(vec![UiExtension::GroupMemberPointer(UiGroupMemberPointer {
-                authority: Some(authority.to_string()),
-                member_address: Some(member_address.to_string()),
-            })]),
+            expected_mint(vec![UiExtension::GroupMemberPointer(
+                UiGroupMemberPointer {
+                    authority: Some(authority.to_string()),
+                    member_address: Some(member_address.to_string()),
+                }
+            )]),
         );
 
         let mint_data = build_mint_data(size, |state| {
@@ -1238,10 +1240,12 @@ mod test {
         });
         assert_eq!(
             parse_token_v3(&mint_data, None).unwrap(),
-            expected_mint(vec![UiExtension::GroupMemberPointer(UiGroupMemberPointer {
-                authority: None,
-                member_address: None,
-            })]),
+            expected_mint(vec![UiExtension::GroupMemberPointer(
+                UiGroupMemberPointer {
+                    authority: None,
+                    member_address: None,
+                }
+            )]),
         );
     }
 
