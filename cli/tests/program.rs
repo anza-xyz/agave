@@ -648,6 +648,88 @@ async fn test_cli_program_deploy_no_authority() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_deploy_final_with_fee_payer() {
+    agave_logger::setup();
+
+    let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    noop_path.push("tests");
+    noop_path.push("fixtures");
+    noop_path.push("noop");
+    noop_path.set_extension("so");
+
+    let mint_keypair = Keypair::new();
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+
+    // Only the fee payer is funded, so a transaction paid for by any other signer fails
+    let default_signer = Keypair::new();
+    let fee_payer = Keypair::new();
+    let upgrade_authority = Keypair::new();
+    let program_signer = Keypair::new();
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: 100 * LAMPORTS_PER_SOL,
+    };
+    config.signers = vec![&fee_payer];
+    process_command(&config).await.unwrap();
+
+    config.signers = vec![
+        &default_signer,
+        &fee_payer,
+        &upgrade_authority,
+        &program_signer,
+    ];
+    config.command = CliCommand::Program(ProgramCliCommand::Deploy {
+        program_location: Some(noop_path.to_str().unwrap().to_string()),
+        fee_payer_signer_index: 1,
+        program_signer_index: Some(3),
+        program_pubkey: Some(program_signer.pubkey()),
+        buffer_signer_index: None,
+        buffer_pubkey: None,
+        upgrade_authority_signer_index: 2,
+        is_final: true,
+        max_len: None,
+        skip_fee_check: false,
+        compute_unit_price: None,
+        max_sign_attempts: 5,
+        auto_extend: true,
+        use_rpc: false,
+        generate_ephemeral_program_id: false,
+        skip_feature_verification: true,
+    });
+    config.output_format = OutputFormat::JsonCompact;
+    let result = process_command(&config).await;
+
+    // The program must not be left upgradeable
+    let programdata_account = rpc_client
+        .get_account(&get_program_data_address(&program_signer.pubkey()))
+        .await
+        .unwrap();
+    let UpgradeableLoaderState::ProgramData {
+        upgrade_authority_address,
+        ..
+    } = programdata_account.state().unwrap()
+    else {
+        panic!("not a program data account");
+    };
+    assert_eq!(upgrade_authority_address, None, "deploy result: {result:?}");
+    result.unwrap();
+}
+
 #[test_case(true, true; "Feature enabled, skip preflight")]
 #[test_case(true, false; "Feature enabled, don't skip preflight")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
