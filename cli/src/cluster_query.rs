@@ -51,7 +51,7 @@ use {
     solana_transaction_status_client_types::{
         EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding,
     },
-    solana_vote_program::vote_state::VoteStateV4,
+    solana_vote_interface::state::VoteStateV4,
     std::{
         collections::{BTreeMap, HashMap, HashSet},
         fmt,

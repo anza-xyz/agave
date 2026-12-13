@@ -3169,6 +3169,135 @@ async fn test_cli_program_mismatch_buffer_authority() {
     process_command(&config).await.unwrap();
 }
 
+/// Upgrading with a program file and the address of a partially written buffer, as when resuming a
+/// failed upgrade, must complete the buffer before upgrading
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_upgrade_completes_partial_buffer() {
+    agave_logger::setup();
+
+    let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    noop_path.push("tests");
+    noop_path.push("fixtures");
+    noop_path.push("noop");
+    noop_path.set_extension("so");
+    let program_data = std::fs::read(&noop_path).unwrap();
+
+    let mint_keypair = Keypair::new();
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+    config.output_format = OutputFormat::JsonCompact;
+
+    let keypair = Keypair::new();
+    let program_keypair = Keypair::new();
+    config.signers = vec![&keypair];
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: 10 * LAMPORTS_PER_SOL,
+    };
+    process_command(&config).await.unwrap();
+
+    let deploy_command = |program_signer_index, buffer_pubkey| {
+        CliCommand::Program(ProgramCliCommand::Deploy {
+            program_location: Some(noop_path.to_str().unwrap().to_string()),
+            fee_payer_signer_index: 0,
+            program_signer_index,
+            program_pubkey: Some(program_keypair.pubkey()),
+            buffer_signer_index: None,
+            buffer_pubkey,
+            upgrade_authority_signer_index: 0,
+            is_final: false,
+            max_len: None,
+            skip_fee_check: false,
+            compute_unit_price: None,
+            max_sign_attempts: 5,
+            auto_extend: true,
+            use_rpc: true,
+            generate_ephemeral_program_id: false,
+            skip_feature_verification: true,
+        })
+    };
+
+    // Initial deploy
+    config.signers = vec![&keypair, &program_keypair];
+    config.command = deploy_command(Some(1), None);
+    process_command(&config).await.unwrap();
+
+    // Create a buffer and write only the first bytes of the program
+    let buffer_keypair = Keypair::new();
+    let buffer_len = UpgradeableLoaderState::size_of_buffer(program_data.len());
+    let mut instructions = loader_v3_instruction::create_buffer(
+        &keypair.pubkey(),
+        &buffer_keypair.pubkey(),
+        &keypair.pubkey(),
+        rpc_client
+            .get_minimum_balance_for_rent_exemption(buffer_len)
+            .await
+            .unwrap(),
+        program_data.len(),
+    )
+    .unwrap();
+    instructions.push(loader_v3_instruction::write(
+        &buffer_keypair.pubkey(),
+        &keypair.pubkey(),
+        0,
+        program_data[..512].to_vec(),
+    ));
+    let mut message = Message::new(&instructions, Some(&keypair.pubkey()));
+    message.recent_blockhash = rpc_client.get_latest_blockhash().await.unwrap();
+    let transaction = VersionedTransaction::try_new(
+        VersionedMessage::Legacy(message),
+        &[&keypair, &buffer_keypair],
+    )
+    .unwrap();
+    rpc_client
+        .send_and_confirm_transaction(&transaction)
+        .await
+        .unwrap();
+
+    // Upgrade from the buffer's address
+    config.command = deploy_command(None, Some(buffer_keypair.pubkey()));
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client
+        .get_account(&get_program_data_address(&program_keypair.pubkey()))
+        .await
+        .unwrap();
+    assert_eq!(
+        programdata_account.data[UpgradeableLoaderState::size_of_programdata_metadata()..],
+        program_data[..],
+    );
+    assert!(
+        rpc_client
+            .get_account(&buffer_keypair.pubkey())
+            .await
+            .is_err(),
+        "the upgrade should have consumed the buffer",
+    );
+
+    // A buffer that doesn't exist can't be completed without its keypair
+    config.signers = vec![&keypair];
+    config.command = deploy_command(None, Some(Pubkey::new_unique()));
+    expect_command_failure(
+        &config,
+        "Upgrading from a missing buffer should fail",
+        "Buffer account not created yet, must provide a key pair",
+    )
+    .await;
+}
+
 // Assume fee payer will be either online signer or offline signer (could be completely
 // separate signer too, but that option is unlikely to be chosen often, so don't bother
 // testing for it), we want to test for most common choices.

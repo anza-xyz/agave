@@ -234,7 +234,7 @@ impl AccountsFile {
     pub(crate) fn get_account_shared_data_if(
         &self,
         offset: Offset,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Result<Option<AccountSharedData>> {
         Ok(match self {
             Self::AppendVec(av) => av

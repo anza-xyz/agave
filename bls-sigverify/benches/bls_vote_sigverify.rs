@@ -21,6 +21,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::{Bank, SlotLeader},
     solana_signer::Signer,
+    solana_vote_keys::NodePubkey,
     std::hint::black_box,
 };
 
@@ -55,7 +56,7 @@ fn generate_test_data(
                 UnverifiedVotePayload {
                     vote_message,
                     sender_bls_pubkey: bls_keypair.public,
-                    sender_identity_pubkey: Keypair::new().pubkey(),
+                    sender_identity_pubkey: NodePubkey(Keypair::new().pubkey()),
                     rank: 0,
                     stake: NonZeroStake::new(1234).unwrap(),
                 },

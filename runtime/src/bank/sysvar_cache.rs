@@ -5,7 +5,7 @@ use super::Bank;
 mod tests {
     use {
         super::*,
-        crate::{genesis_utils::activate_all_features, inflation_rewards::points::PointValue},
+        crate::genesis_utils::activate_all_features,
         solana_epoch_schedule::{EpochSchedule, MINIMUM_SLOTS_PER_EPOCH},
         solana_genesis_config::create_genesis_config,
         solana_leader_schedule::SlotLeader,
@@ -123,13 +123,12 @@ mod tests {
 
         // inject a reward sysvar for test
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = 42_000; // total_points is arbitrary for the purposes of this test
         let block_rewards = 42_000_000; // block_rewards are arbitrary for this test
         let expected_epoch_rewards = EpochRewards {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash: bank1.parent().unwrap().last_blockhash(),
-            total_points,
+            total_points: 0,
             total_rewards: 100,
             distributed_rewards: 10,
             active: true,
@@ -138,10 +137,7 @@ mod tests {
             expected_epoch_rewards.distributed_rewards,
             expected_epoch_rewards.distribution_starting_block_height,
             num_partitions,
-            &PointValue {
-                rewards: 100,
-                points: total_points,
-            },
+            expected_epoch_rewards.total_rewards,
             block_rewards,
         );
 

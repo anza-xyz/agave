@@ -309,7 +309,6 @@ fn test_program_sbf_sanity() {
             ("solana_sbf_rust_param_passing", true),
             ("solana_sbf_rust_poseidon", true),
             ("solana_sbf_rust_rand", true),
-            ("solana_sbf_rust_remaining_compute_units", true),
             ("solana_sbf_rust_sanity", true),
             ("solana_sbf_rust_secp256k1_recover", true),
             ("solana_sbf_rust_sha", true),
@@ -424,28 +423,24 @@ fn test_program_sbf_loader_deprecated() {
     }
 }
 
-#[test]
-#[cfg(all(feature = "sbf_rust", not(feature = "sbpf-v3")))]
-// In SBPFv3, we don't have a verification step for undefined syscalls, and we don't do dynamic
-// symbol resolution, so this test would pass.
-fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
-    agave_logger::setup();
-
-    // Populate loader account with `solana_sbf_rust_deprecated_loader` elf, which
-    // depends on `sol_alloc_free_` syscall. This can be verified with
-    // $ elfdump solana_sbf_rust_deprecated_loader.so
-    // : 0000000000001ab8  000000070000000a R_BPF_64_32            0000000000000000 sol_alloc_free_
-    // In the symbol table, there is `sol_alloc_free_`.
-    // In fact, `sol_alloc_free_` is called from sbf allocator, which is originated from
-    // AccountInfo::realloc() in the program code.
-
+/// Attempts to deploy `solana_sbf_rust_deprecated_loader` with `DeployWithMaxDataLen`.
+///
+/// The program depends on the `sol_alloc_free_` syscall:
+///
+/// $ elfdump solana_sbf_rust_deprecated_loader.so
+/// : 0000000000001ab8  000000070000000a R_BPF_64_32            0000000000000000 sol_alloc_free_
+///
+/// `sol_alloc_free_` is called from sbf allocator, which is originated from AccountInfo::realloc()
+/// in the program code.
+#[cfg(feature = "sbf_rust")]
+fn deploy_deprecated_loader_program(
+    feature_set: SVMFeatureSet,
+) -> solana_svm::conformance::instr::effects::InstrEffects {
     let program_elf = load_program_elf("solana_sbf_rust_deprecated_loader");
     let program_id = Pubkey::new_unique();
     let authority_pubkey = Pubkey::new_unique();
     let buffer_pubkey = Pubkey::new_unique();
     let payer_pubkey = Pubkey::new_unique();
-
-    let feature_set = SVMFeatureSet::all_enabled();
 
     let (programdata_address, _) =
         Pubkey::find_program_address(&[program_id.as_ref()], &bpf_loader_upgradeable::id());
@@ -458,7 +453,7 @@ fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
     let mut buffer_account = Account::new_data_with_space(
         1_000_000_000,
         &buffer_state,
-        buffer_metadata_size + program_elf.len(),
+        buffer_metadata_size.saturating_add(program_elf.len()),
         &bpf_loader_upgradeable::id(),
     )
     .unwrap();
@@ -504,7 +499,7 @@ fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
         &buffer_pubkey,
         &authority_pubkey,
         1,
-        program_elf.len() * 2,
+        program_elf.len().saturating_mul(2),
     )
     .unwrap()
     .pop()
@@ -512,14 +507,30 @@ fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    // Expect that deployment to fail. B/C during deployment, there is an elf
-    // verification step, which uses the runtime to look up relocatable symbols
-    // in elf inside syscall table. In this case, `sol_alloc_free_` can't be
-    // found in syscall table. Hence, the verification fails and the deployment
-    // fails.
-    let effects = execute_instr(&context);
+    execute_instr(&context)
+}
 
+#[test]
+#[cfg(feature = "sbf_rust")]
+fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
+    agave_logger::setup();
+
+    // Before SBPFv3 verification uses relocations to look up `sol_alloc_free_` in the syscall table
+    // of the deployment environment, where it is not registered. With SBPFv3 static syscalls there
+    // are no relocations. Either way the syscall mustn't be found and the deployment should fail.
+    let effects = deploy_deprecated_loader_program(SVMFeatureSet::all_enabled());
     assert_eq!(effects.result, Some(InstructionError::InvalidAccountData));
+}
+
+#[test]
+#[cfg(all(feature = "sbf_rust", feature = "sbpf-v3"))]
+fn test_sol_alloc_free_deployable_without_simd_0706() {
+    agave_logger::setup();
+    let effects = deploy_deprecated_loader_program(SVMFeatureSet {
+        reject_unregistered_static_syscalls: false,
+        ..SVMFeatureSet::all_enabled()
+    });
+    assert_eq!(effects.result, None);
 }
 
 #[test]
@@ -1030,26 +1041,47 @@ fn test_program_sbf_invoke_sanity() {
             &bank,
         );
 
-        do_invoke_success(
-            TEST_CU_USAGE_MINIMUM,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+        // The program logs the remaining CUs right before and right after a CPI to the noop
+        // program; the difference is the cost of the CPI.
+        let do_invoke_cu_usage =
+            |test: u8, expected_cu_used: std::ops::RangeInclusive<u64>, bank: &Bank| {
+                println!("Running CU usage test #{:?}", test);
 
-        do_invoke_success(
-            TEST_CU_USAGE_BASELINE,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+                let (result, log_messages, _executed_units, invoked_programs, no_invoked_programs) =
+                    do_invoke(test, &[], bank);
 
-        do_invoke_success(
-            TEST_CU_USAGE_MAX,
-            &[],
-            std::slice::from_ref(&noop_program_id),
-            &bank,
-        );
+                assert_eq!(result, Ok(()));
+                assert_eq!(invoked_programs, std::slice::from_ref(&noop_program_id));
+                assert_eq!(no_invoked_programs.len(), 0);
+
+                let remaining: Vec<u64> = log_messages
+                    .iter()
+                    .filter_map(|log| {
+                        log.strip_prefix("Program consumption: ")?
+                            .strip_suffix(" units remaining")?
+                            .parse()
+                            .ok()
+                    })
+                    .collect();
+                let [before_cpi, after_cpi] = remaining[..] else {
+                    panic!("expected two compute unit logs, got {log_messages:?}");
+                };
+                let cu_used = before_cpi - after_cpi;
+                assert!(
+                    expected_cu_used.contains(&cu_used),
+                    "CPI used {cu_used} CUs, expected {expected_cu_used:?}"
+                );
+            };
+
+        // Rust uses upper bounds only, as different versions of sbpf add/remove specialized
+        // instructions, leading to different CU usage
+        let (cu_usage_minimum, cu_usage_baseline, cu_usage_max) = match program.0 {
+            Languages::C => (1060..=1061, 1114..=1115, 1175..=1176),
+            Languages::Rust => (0..=1756, 0..=48212, 0..=48212),
+        };
+        do_invoke_cu_usage(TEST_CU_USAGE_MINIMUM, cu_usage_minimum, &bank);
+        do_invoke_cu_usage(TEST_CU_USAGE_BASELINE, cu_usage_baseline, &bank);
+        do_invoke_cu_usage(TEST_CU_USAGE_MAX, cu_usage_max, &bank);
 
         do_invoke_success(
             TEST_MAX_ACCOUNT_INFOS_OK_BEFORE_INCREASE_TX_ACCOUNT_LOCK_BEFORE_SIMD_0339,

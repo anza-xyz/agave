@@ -1020,12 +1020,11 @@ mod tests {
         );
         assert!(record_receiver.try_recv().is_err());
 
-        // Once bank is set to a new bank (next bank id in record_transactions),
-        // record_transactions should throw MaxHeightReached
+        // Recording for a different bank ID must fail.
         let next_bank_id = bank.bank_id_generator().next();
         let RecordTransactionsSummary { result, .. } =
             recorder.record_transactions(next_bank_id, txs);
-        assert_matches!(result, Err(PohRecorderError::MaxHeightReached));
+        assert_matches!(result, Err(PohRecorderError::RecordRejected));
         // Should receive nothing from PohRecorder b/c record failed
         assert!(record_receiver.try_recv().is_err());
     }
