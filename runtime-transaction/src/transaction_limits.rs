@@ -17,7 +17,7 @@ use {
 /// Maximum serialized transaction size for legacy and v0 transactions, in bytes.
 const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
 const MAX_V1_SIGNATURES: usize = 12;
-const MAX_V1_ACCOUNTS: usize = 96;
+const MAX_V1_ACCOUNTS: usize = 128;
 
 pub(crate) fn validate_unique_account_keys(account_keys: AccountKeys) -> TransactionResult<()> {
     if has_duplicates(&account_keys) {
@@ -54,19 +54,36 @@ pub(crate) fn validate_transaction_limits(
     transaction: &impl SVMStaticTransaction,
     serialized_size: u64,
 ) -> TransactionResult<()> {
-    let (max_transaction_size, max_signatures, max_accounts) = match transaction.version() {
+    validate_transaction_size(transaction.version(), serialized_size)?;
+    validate_transaction_count_limits(transaction)
+}
+
+fn validate_transaction_size(
+    version: TransactionVersion,
+    serialized_size: u64,
+) -> TransactionResult<()> {
+    let max_transaction_size = match version {
         TransactionVersion::Legacy(_) | TransactionVersion::Number(0) => {
-            (MAX_LEGACY_AND_V0_TRANSACTION_SIZE, None, None)
+            MAX_LEGACY_AND_V0_TRANSACTION_SIZE
         }
-        TransactionVersion::Number(1) => (
-            v1::MAX_TRANSACTION_SIZE,
-            Some(MAX_V1_SIGNATURES),
-            Some(MAX_V1_ACCOUNTS),
-        ),
+        TransactionVersion::Number(1) => v1::MAX_TRANSACTION_SIZE,
         TransactionVersion::Number(_) => return Err(TransactionError::SanitizeFailure),
     };
-    if serialized_size > max_transaction_size as u64
-        || max_signatures.is_some_and(|max| transaction.signatures().len() > max)
+    if serialized_size > max_transaction_size as u64 {
+        return Err(TransactionError::SanitizeFailure);
+    }
+    Ok(())
+}
+
+fn validate_transaction_count_limits(
+    transaction: &impl SVMStaticTransaction,
+) -> TransactionResult<()> {
+    let (max_signatures, max_accounts) = match transaction.version() {
+        TransactionVersion::Legacy(_) | TransactionVersion::Number(0) => (None, None),
+        TransactionVersion::Number(1) => (Some(MAX_V1_SIGNATURES), Some(MAX_V1_ACCOUNTS)),
+        TransactionVersion::Number(_) => return Err(TransactionError::SanitizeFailure),
+    };
+    if max_signatures.is_some_and(|max| transaction.signatures().len() > max)
         || max_accounts.is_some_and(|max| transaction.static_account_keys().len() > max)
         || transaction.num_instructions() > MAX_INSTRUCTION_TRACE_LENGTH
     {
@@ -125,6 +142,7 @@ mod tests {
             versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
         },
         std::collections::HashSet,
+        test_case::test_case,
     };
 
     fn transaction(
@@ -317,25 +335,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_v1_signature_and_account_limits() {
-        for (signatures, accounts, valid) in [
-            (12, 64, true),
-            (13, 64, false),
-            (12, 65, true),
-            (12, 96, true),
-            (12, 97, false),
-        ] {
-            let mut tx = transaction(TransactionVersion::V1, vec![]);
-            let VersionedMessage::V1(message) = &mut tx.message else {
-                unreachable!();
-            };
-            message.header.num_required_signatures = signatures;
-            message.account_keys = (0..accounts).map(|_| Pubkey::new_unique()).collect();
-            tx.signatures = vec![Signature::default(); usize::from(signatures)];
-            assert_view_constructors(&wincode::serialize(&tx).unwrap(), valid);
-            assert_sdk_constructor(tx, valid);
-        }
+    fn v1_transaction(signatures: u8, accounts: usize) -> VersionedTransaction {
+        let mut tx = transaction(TransactionVersion::V1, vec![]);
+        let VersionedMessage::V1(message) = &mut tx.message else {
+            unreachable!();
+        };
+        message.header.num_required_signatures = signatures;
+        message.account_keys = (0..accounts).map(|_| Pubkey::new_unique()).collect();
+        tx.signatures = vec![Signature::default(); usize::from(signatures)];
+        tx
+    }
+
+    #[test_case(12, 64, true; "max_signatures")]
+    #[test_case(13, 64, false; "too_many_signatures")]
+    #[test_case(12, 65, true; "above_legacy_account_limit")]
+    #[test_case(12, 97, true; "above_simd_0596_account_limit")]
+    #[test_case(1, 128, true; "max_accounts")]
+    #[test_case(1, 129, false; "too_many_accounts")]
+    fn test_validate_transaction_count_limits(signatures: u8, accounts: usize, valid: bool) {
+        let tx =
+            SanitizedVersionedTransaction::try_from(v1_transaction(signatures, accounts)).unwrap();
+        assert_eq!(validate_transaction_count_limits(&tx).is_ok(), valid);
+    }
+
+    #[test_case(1, 10, v1::MAX_TRANSACTION_SIZE as u64, true; "within_limits")]
+    #[test_case(1, 10, v1::MAX_TRANSACTION_SIZE as u64 + 1, false; "too_large")]
+    #[test_case(13, 64, 0, false; "too_many_signatures")]
+    #[test_case(1, 129, 0, false; "too_many_accounts")]
+    fn test_validate_transaction_limits(
+        signatures: u8,
+        accounts: usize,
+        serialized_size: u64,
+        valid: bool,
+    ) {
+        let tx =
+            SanitizedVersionedTransaction::try_from(v1_transaction(signatures, accounts)).unwrap();
+        assert_eq!(
+            validate_transaction_limits(&tx, serialized_size).is_ok(),
+            valid
+        );
+    }
+
+    #[test_case(12, 97, true; "within_limits")]
+    #[test_case(13, 64, false; "too_many_signatures")]
+    fn test_constructors_enforce_count_limits(signatures: u8, accounts: usize, valid: bool) {
+        let tx = v1_transaction(signatures, accounts);
+        assert_view_constructors(&wincode::serialize(&tx).unwrap(), valid);
+        assert_sdk_constructor(tx, valid);
     }
 
     #[test]

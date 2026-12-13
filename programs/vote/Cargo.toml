@@ -34,7 +34,6 @@ qualifier_attr = { workspace = true, optional = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bls-signatures = { workspace = true }
 solana-clock = { workspace = true }
-solana-epoch-schedule = { workspace = true }
 solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-instruction = { workspace = true }
@@ -50,7 +49,7 @@ solana-vote-interface = { workspace = true, features = ["wincode"] }
 wincode = { workspace = true }
 
 [dev-dependencies]
-agave-logger = { path = "../../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../../logger", features = ["agave-unstable-api", "auto-color"] }
 arbitrary = { workspace = true }
 criterion = { workspace = true }
 rand = { workspace = true }

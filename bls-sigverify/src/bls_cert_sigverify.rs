@@ -19,19 +19,19 @@ use {
         iter::{IntoParallelIterator, ParallelIterator},
     },
     solana_measure::measure::Measure,
-    solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
+    solana_vote_keys::NodePubkey,
     std::collections::{HashMap, HashSet},
 };
 
 pub(super) struct CertPayload {
     pub(super) cert: UnverifiedCertificate,
-    pub(super) sender_identity_pubkey: Pubkey,
+    pub(super) sender_identity_pubkey: NodePubkey,
 }
 
 struct CertVerifyOutcome {
     verified_cert: Option<Certificate>,
-    failures: Vec<(BlsCertVerifyError, Pubkey)>,
+    failures: Vec<(BlsCertVerifyError, NodePubkey)>,
 }
 
 /// Verifies certificates and sends the verified certificates to the consensus pool.
@@ -42,7 +42,7 @@ struct CertVerifyOutcome {
 /// [`verified_certs_set`] and grouped certs with the same [`CertificateType`]. Each group is
 /// verified until the first valid candidate is found.
 pub(super) fn verify_and_send_certificates(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     verified_certs_set: &mut HashSet<CertificateType>,
     cert_groups: HashMap<CertificateType, Vec<CertPayload>>,
     root_bank: &Bank,
@@ -119,7 +119,7 @@ fn verify_cert_groups(
 
         for (err, sender_identity_pubkey) in outcome.failures {
             stats.banning_validator += 1;
-            ban_sender.ban(sender_identity_pubkey, BAN_TIMEOUT);
+            ban_sender.ban(sender_identity_pubkey.0, BAN_TIMEOUT);
             info!("bls_cert_sigverify: banned sender={sender_identity_pubkey} due to error {err}");
             stats.certificate_verification_failed += 1;
         }
@@ -144,14 +144,6 @@ fn verify_cert_group(
     let mut failures = Vec::new();
 
     for cert_payload in certs {
-        // Agave 4.4 can accept a compressed encoding in this uncompressed
-        // Signature field and relay the original certificate bytes. The sender
-        // may therefore be an honest 4.4 relay. Agave 4.5 rejects this encoding,
-        // so reject without banning during rollout. Remove this exception in 5.0.
-        let signature_has_compression_or_sort_flag = cert_payload.cert.signature.0[0] & 0xA0 != 0;
-        if signature_has_compression_or_sort_flag {
-            continue;
-        }
         match verify_cert(cert_payload.cert, root_bank, thread_pool) {
             Ok(cert) => {
                 return CertVerifyOutcome {

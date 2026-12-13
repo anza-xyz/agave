@@ -2,6 +2,7 @@ use {
     agave_feature_set::FeatureSet,
     agave_precompiles::secp256k1::verify,
     criterion::{Criterion, criterion_group, criterion_main},
+    k256::ecdsa::SigningKey,
     rand::Rng,
     solana_instruction::Instruction,
     solana_secp256k1_program::{
@@ -26,14 +27,12 @@ fn create_test_instructions(message_length: u16) -> Vec<Instruction> {
     (0..ix_count)
         .map(|_| {
             let secret_bytes: [u8; 32] = rand::random();
-            let secp_privkey = libsecp256k1::SecretKey::parse(&secret_bytes).unwrap();
+            let signing_key = SigningKey::from_slice(&secret_bytes).unwrap();
             let mut message = vec![0u8; usize::from(message_length)];
             rng.fill(message.as_mut_slice());
-            let secp_pubkey = libsecp256k1::PublicKey::from_secret_key(&secp_privkey);
-            let eth_address =
-                eth_address_from_pubkey(&secp_pubkey.serialize()[1..].try_into().unwrap());
-            let (signature, recovery_id) =
-                sign_message(&secp_privkey.serialize(), &message).unwrap();
+            let pubkey = signing_key.verifying_key().to_sec1_point(false);
+            let eth_address = eth_address_from_pubkey(&pubkey.as_bytes()[1..].try_into().unwrap());
+            let (signature, recovery_id) = sign_message(&secret_bytes, &message).unwrap();
             new_secp256k1_instruction_with_signature(
                 &message,
                 &signature,

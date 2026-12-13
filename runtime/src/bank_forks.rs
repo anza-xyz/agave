@@ -11,6 +11,7 @@ use {
     agave_feature_set,
     agave_votor_messages::{consensus_message::BlockId, migration::MigrationStatus},
     arc_swap::ArcSwap,
+    crossbeam_channel::{Receiver, Sender, bounded},
     log::*,
     solana_clock::Slot,
     solana_hash::Hash,
@@ -81,6 +82,13 @@ pub struct BankForks {
     sharable_banks: SharableBanks,
     scheduler_pool: Option<InstalledSchedulerPoolArc>,
 
+    /// Notified whenever a scheduler session from the installed pool may have ended. See
+    /// [`InstalledSchedulerPool::register_session_completion_notifier`].
+    ///
+    /// [`InstalledSchedulerPool::register_session_completion_notifier`]: crate::installed_scheduler_pool::InstalledSchedulerPool::register_session_completion_notifier
+    session_completion_sender: Sender<()>,
+    session_completion_receiver: Receiver<()>,
+
     /// The status tracker for the Alpenglow migration. Initialized via either
     /// the genesis or snapshot bank and then updated via block replay.
     migration_status: Arc<MigrationStatus>,
@@ -123,6 +131,7 @@ impl BankForks {
             descendants.entry(parent).or_default().insert(root_slot);
         }
         let migration_status = Arc::new(Self::initialize_migration_status(&root_bank));
+        let (session_completion_sender, session_completion_receiver) = bounded(1);
 
         let bank_forks = Arc::new(RwLock::new(Self {
             root: root_slot,
@@ -136,6 +145,8 @@ impl BankForks {
             banks,
             descendants,
             scheduler_pool: None,
+            session_completion_sender,
+            session_completion_receiver,
             migration_status,
         }));
 
@@ -288,10 +299,21 @@ impl BankForks {
 
     pub fn install_scheduler_pool(&mut self, pool: InstalledSchedulerPoolArc) {
         info!("Installed new scheduler_pool into bank_forks: {pool:?}");
+        pool.register_session_completion_notifier(self.session_completion_sender.clone());
         assert!(
             self.scheduler_pool.replace(pool).is_none(),
             "Reinstalling scheduler pool isn't supported"
         );
+    }
+
+    /// Returns a receiver which is woken whenever a bank's scheduler session may have ended, i.e.
+    /// a previously pending [`BankWithScheduler::poll_scheduler_session_ending`] may now be ready.
+    ///
+    /// Notifications are coalesced and not associated with any particular bank. All clones share
+    /// one queue, so there should be a single consumer (replay); otherwise notifications may be
+    /// stolen.
+    pub fn session_completion_receiver(&self) -> Receiver<()> {
+        self.session_completion_receiver.clone()
     }
 
     pub fn insert(&mut self, bank: Bank) -> BankWithScheduler {
@@ -859,6 +881,14 @@ mod tests {
         }
 
         fn pause_for_recent_blockhash(&mut self) {}
+
+        fn request_session_ending(&self) {
+            unimplemented!()
+        }
+
+        fn is_session_ended(&self) -> bool {
+            unimplemented!()
+        }
 
         fn unpause_after_taken(&self) {}
     }

@@ -419,7 +419,6 @@ mod tests {
     use {
         super::*,
         crate::{
-            alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
             bank::{
                 SlotLeader,
                 partitioned_epoch_rewards::{
@@ -429,9 +428,10 @@ mod tests {
                 tests::create_genesis_config,
             },
             inflation_rewards::{
-                points::{CalculationEnvironment, DelegatedVoteState, PointValue, null_tracer},
+                points::{CalculationEnvironment, DelegatedVoteState, null_tracer},
                 redeem_rewards,
             },
+            reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
             stake_utils,
             sysvar_account::from_account,
         },
@@ -449,7 +449,7 @@ mod tests {
         solana_sysvar as sysvar,
         solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
         solana_vote_program::vote_state::{self, VoteStateV4, handler::VoteStateHandler},
-        std::sync::Arc,
+        std::{num::NonZero, sync::Arc},
     };
 
     #[test]
@@ -564,7 +564,6 @@ mod tests {
         let inflation_rewards = 1_000_000_000;
 
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = (inflation_rewards * 42) as u128; // total_points is arbitrary for the purposes of this test
 
         // Set up a partition of rewards to distribute
         let stake_rewards = (0..expected_num)
@@ -584,16 +583,7 @@ mod tests {
             &stake_rewards,
         );
 
-        bank.create_epoch_rewards_sysvar(
-            0,
-            42,
-            num_partitions,
-            &PointValue {
-                rewards: inflation_rewards,
-                points: total_points,
-            },
-            block_rewards,
-        );
+        bank.create_epoch_rewards_sysvar(0, 42, num_partitions, inflation_rewards, block_rewards);
         let pre_epoch_rewards_account = bank.get_account(&sysvar::epoch_rewards::id()).unwrap();
         let expected_balance = bank
             .get_minimum_balance_for_rent_exemption(pre_epoch_rewards_account.data().len())
@@ -1140,18 +1130,8 @@ mod tests {
         // Set up epoch_rewards sysvar with rewards with 10e9 lamports to distribute.
         let total_rewards = 10 * LAMPORTS_PER_SOL;
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = (total_rewards * 42) as u128; // total_points is arbitrary for the purposes of this test
 
-        bank.create_epoch_rewards_sysvar(
-            0,
-            42,
-            num_partitions,
-            &PointValue {
-                rewards: total_rewards,
-                points: total_points,
-            },
-            block_rewards,
-        );
+        bank.create_epoch_rewards_sysvar(0, 42, num_partitions, total_rewards, block_rewards);
         let pre_epoch_rewards_account = bank.get_account(&sysvar::epoch_rewards::id()).unwrap();
         let expected_balance = bank
             .get_minimum_balance_for_rent_exemption(pre_epoch_rewards_account.data().len())
@@ -1199,17 +1179,7 @@ mod tests {
         let total_rewards = 10 * LAMPORTS_PER_SOL;
         let block_rewards = 0;
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = (total_rewards * 42) as u128; // total_points is arbitrary for the purposes of this test
-        bank.create_epoch_rewards_sysvar(
-            0,
-            42,
-            num_partitions,
-            &PointValue {
-                rewards: total_rewards,
-                points: total_points,
-            },
-            block_rewards,
-        );
+        bank.create_epoch_rewards_sysvar(0, 42, num_partitions, total_rewards, block_rewards);
         let pre_epoch_rewards_account = bank.get_account(&sysvar::epoch_rewards::id()).unwrap();
         let expected_balance =
             bank.get_minimum_balance_for_rent_exemption(pre_epoch_rewards_account.data().len());
@@ -1274,14 +1244,17 @@ mod tests {
         pre_stake: Stake,
         pre_lamports: u64,
         new_minimum_balance: u64,
-        total_rewards: u64,
+        total_rewards_for_epoch: u64,
         reward_info: Option<(u64, Stake)>,
     ) {
         let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::default());
         // This delegation is the vote account's entire stake, so its reward is
         // the vote account's reward credits. Keep one credit when inflation is
         // disabled to also exercise advancing credits without paying rewards.
-        vote_state.increment_credits(rewarded_epoch, total_rewards.max(1));
+        vote_state.increment_credits(
+            rewarded_epoch,
+            NonZero::new(total_rewards_for_epoch.max(1)).unwrap(),
+        );
         let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes {
             epoch: rewarded_epoch,
             delegated_stakes: [(
@@ -1290,10 +1263,6 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-        };
-        let ag_epoch_type = AlpenglowEpochType::Alpenglow {
-            migration_epoch: rewarded_epoch - 1,
-            reward_epoch_delegated_stakes: &reward_epoch_delegated_stakes,
         };
         let stake_history: &StakeHistory = &StakeHistory::default();
         let new_rate_activation_epoch = None;
@@ -1304,15 +1273,12 @@ mod tests {
             DelegatedVoteState::from(vote_state.as_ref_v4()),
             CalculationEnvironment {
                 rewarded_epoch,
-                point_value: &PointValue {
-                    rewards: total_rewards,
-                    points: 0,
-                },
+                total_rewards_for_epoch,
                 stake_history,
                 new_rate_activation_epoch,
             },
             null_tracer(),
-            &ag_epoch_type,
+            &reward_epoch_delegated_stakes,
             pre_lamports,
             new_minimum_balance,
         );

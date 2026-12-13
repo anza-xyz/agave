@@ -26,10 +26,6 @@ use {
     std::{collections::HashSet, net::SocketAddr, path::PathBuf},
 };
 
-const EXCLUDE_KEY: &str = "account-index-exclude-key";
-const INCLUDE_KEY: &str = "account-index-include-key";
-
-pub mod account_secondary_indexes;
 pub(super) mod accounts_db_config;
 pub mod blockstore_options;
 pub mod json_rpc_config;
@@ -643,37 +639,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Process the local ledger fully before starting networking services"),
     )
     .arg(
-        Arg::with_name("account_indexes")
-            .long("account-index")
-            .takes_value(true)
-            .multiple(true)
-            .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
-            .value_name("INDEX")
-            .help("Enable an accounts index, indexed by the selected account field"),
-    )
-    .arg(
-        Arg::with_name("account_index_exclude_key")
-            .long(EXCLUDE_KEY)
-            .takes_value(true)
-            .validator(is_pubkey)
-            .multiple(true)
-            .value_name("KEY")
-            .help("When account indexes are enabled, exclude this key from the index."),
-    )
-    .arg(
-        Arg::with_name("account_index_include_key")
-            .long(INCLUDE_KEY)
-            .takes_value(true)
-            .validator(is_pubkey)
-            .conflicts_with("account_index_exclude_key")
-            .multiple(true)
-            .value_name("KEY")
-            .help(
-                "When account indexes are enabled, only include specific keys in the index. This \
-                 overrides --account-index-exclude-key.",
-            ),
-    )
-    .arg(
         Arg::with_name("no_accounts_db_snapshots_direct_io")
             .long("no-accounts-db-snapshots-direct-io")
             .help("Disable direct I/O use for accounts-db snapshot operations")
@@ -699,20 +664,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(is_parsable::<usize>)
             .value_name("BYTES")
             .help("Maximum number of bytes written to the program log before truncation"),
-    )
-    .arg(
-        Arg::with_name("no_delay_leader_block_for_pending_fork")
-            .hidden(hidden_unless_forced())
-            .long("no-delay-leader-block-for-pending-fork")
-            .takes_value(false)
-            .help(
-                "Disable delaying leader block creation while replaying a block which descends \
-                 from the current fork and has a lower slot than our next leader slot. If we \
-                 don't delay here, our new leader block will be on a different fork from the \
-                 block we are replaying and there is a high chance that the cluster will confirm \
-                 that block's fork rather than our leader block's fork because it was created \
-                 before we started creating ours.",
-            ),
     )
     .arg(
         Arg::with_name("block_verification_method")
@@ -819,7 +770,7 @@ fn validators_set(
 mod tests {
     use {
         super::*,
-        crate::cli::thread_args::thread_args,
+        crate::cli,
         std::{
             net::{IpAddr, Ipv4Addr},
             path::PathBuf,
@@ -887,8 +838,7 @@ mod tests {
         args: Vec<&str>,
         expected_args: RunArgs,
     ) {
-        let app = add_args(App::new("run_command"), default_args)
-            .args(&thread_args(&default_args.thread_args));
+        let app = cli::app("test", default_args);
 
         crate::commands::tests::verify_args_struct_by_command::<RunArgs>(
             app,
@@ -961,8 +911,7 @@ mod tests {
         let keypair = default_run_args.identity_keypair.insecure_clone();
         solana_keypair::write_keypair_file(&keypair, &file).unwrap();
 
-        let app = add_args(App::new("run_command"), &default_args)
-            .args(&thread_args(&default_args.thread_args));
+        let app = cli::app("test", &default_args);
 
         crate::commands::tests::verify_args_struct_by_command_is_error::<RunArgs>(
             app,

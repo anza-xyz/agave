@@ -122,7 +122,7 @@ pub trait RepairHandler {
 
         let response = BlockIdRepairResponse::ParentFecSetCount {
             fec_set_count: double_merkle_meta.fec_set_count(),
-            parent_info: (parent_slot, parent_block_id),
+            parent_info: (parent_slot, parent_block_id.to_hash()),
             parent_proof,
         };
         create_response_packet_batch(&response, from_addr, nonce)

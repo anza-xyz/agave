@@ -46,6 +46,7 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         enforce_ulimit_nofile: config.enforce_ulimit_nofile,
         warp_slot: config.warp_slot,
         staked_nodes_overrides: config.staked_nodes_overrides.clone(),
+        block_user_agent_override: config.block_user_agent_override.clone(),
         validator_exit: Arc::new(RwLock::new(Exit::default())),
         validator_exit_backpressure: config
             .validator_exit_backpressure
@@ -72,7 +73,6 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         replay_transactions_threads: config.replay_transactions_threads,
         tvu_shred_sigverify_threads: config.tvu_shred_sigverify_threads,
         tvu_bls_sigverify_threads: config.tvu_bls_sigverify_threads,
-        delay_leader_block_for_pending_fork: config.delay_leader_block_for_pending_fork,
         votor_peer_overrides: config.votor_peer_overrides.clone(),
         repair_handler_type: config.repair_handler_type.clone(),
         snapshot_packager_niceness_adj: config.snapshot_packager_niceness_adj,

@@ -31,14 +31,15 @@ pub async fn run(args: CommandArgs) -> Result<()> {
 }
 
 pub async fn resolve() -> Result<ChannelInfo> {
-    let mut heads = fetch::release_heads()?;
-    let tags = fetch::release_tags()?;
+    let token = pick_env("GH_TOKEN").or_else(|| pick_env("GITHUB_TOKEN"));
+    let mut heads = fetch::release_heads(token.as_deref())?;
+    let tags = fetch::release_tags(token.as_deref())?;
 
     heads.sort();
     heads.reverse();
     heads.truncate(3);
 
-    let client = reqwest::Client::new();
+    let client = fetch::http_client(token.as_deref())?;
     let fetched = try_join_all(
         heads
             .iter()

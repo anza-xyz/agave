@@ -126,7 +126,7 @@ fn test_bank_creation_from_snapshot() {
         let mut buf = Vec::new();
         crate::serde_snapshot::bank_to_stream(&mut std::io::BufWriter::new(&mut buf), bank)
             .unwrap();
-        let (mut fields, _) =
+        let mut fields =
             fields_from_stream(&mut std::io::BufReader::new(Cursor::new(buf))).unwrap();
         let epoch_stakes = std::mem::take(&mut fields.versioned_epoch_stakes)
             .into_iter()

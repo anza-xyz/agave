@@ -33,11 +33,8 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<SanitizedTransactionView<D>> {
         transaction: SanitizedTransactionView<D>,
         message_hash: MessageHash,
     ) -> Result<Self> {
-        from_sanitized_transaction_view(&transaction, message_hash).map(|meta| RuntimeTransaction {
-            implicit_read_locks: Vec::new(),
-            transaction,
-            meta,
-        })
+        from_sanitized_transaction_view(&transaction, message_hash)
+            .map(|meta| RuntimeTransaction { transaction, meta })
     }
 }
 
@@ -46,11 +43,8 @@ impl<'a, D: AsRef<[u8]>> RuntimeTransaction<&'a SanitizedTransactionView<D>> {
         transaction: &'a SanitizedTransactionView<D>,
         message_hash: MessageHash,
     ) -> Result<Self> {
-        from_sanitized_transaction_view(transaction, message_hash).map(|meta| RuntimeTransaction {
-            implicit_read_locks: Vec::new(),
-            transaction,
-            meta,
-        })
+        from_sanitized_transaction_view(transaction, message_hash)
+            .map(|meta| RuntimeTransaction { transaction, meta })
     }
 }
 
@@ -106,11 +100,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
         loaded_addresses: Option<LoadedAddresses>,
         reserved_account_keys: &HashSet<Pubkey>,
     ) -> Result<Self> {
-        let RuntimeTransaction {
-            transaction,
-            meta,
-            implicit_read_locks,
-        } = statically_loaded_runtime_tx;
+        let RuntimeTransaction { transaction, meta } = statically_loaded_runtime_tx;
         // transaction-view does not distinguish between different types of errors here.
         // return generic sanitize failure error here.
         // these transactions should be immediately dropped, and we generally
@@ -119,11 +109,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
             ResolvedTransactionView::try_new(transaction, loaded_addresses, reserved_account_keys)
                 .map_err(|_| TransactionError::SanitizeFailure)?;
         crate::transaction_limits::validate_unique_account_keys(transaction.account_keys())?;
-        Ok(Self {
-            implicit_read_locks,
-            transaction,
-            meta,
-        })
+        Ok(Self { transaction, meta })
     }
 }
 
@@ -226,14 +212,12 @@ where
             MessageHash::Compute,
         )
         .expect("failed to create RuntimeTransaction from Transaction");
-        let mut tx = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+        RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
             static_runtime_tx,
             None,
             &HashSet::new(),
         )
-        .expect("failed to create RuntimeTransaction from Transaction");
-        tx.load_implicit_read_locks();
-        tx
+        .expect("failed to create RuntimeTransaction from Transaction")
     }
 }
 

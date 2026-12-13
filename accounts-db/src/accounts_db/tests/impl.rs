@@ -3,9 +3,7 @@ use {
     crate::{
         accounts_file::{self, AccountsFileProvider},
         accounts_index::{
-            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountIndex, AccountSecondaryIndexes,
-            AccountSecondaryIndexesIncludeExclude, AccountsIndexConfig, IndexLimit,
-            IndexLimitThreshold, test_utils::*,
+            ACCOUNTS_INDEX_CONFIG_FOR_TESTING, AccountsIndexConfig, IndexLimit, IndexLimitThreshold,
         },
         append_vec::MAXIMUM_APPEND_VEC_FILE_SIZE,
     },
@@ -14,7 +12,7 @@ use {
     solana_account::{Account, AccountSharedData, WritableAccount as _},
     solana_clock::Slot,
     solana_lattice_hash::lt_hash::Checksum as LtHashChecksum,
-    solana_pubkey::{PUBKEY_BYTES, Pubkey},
+    solana_pubkey::Pubkey,
     std::{
         collections::{HashMap, HashSet},
         iter,
@@ -24,7 +22,7 @@ use {
             Arc, RwLock,
             atomic::{AtomicBool, Ordering},
         },
-        thread::{self, Builder, JoinHandle, sleep},
+        thread::{JoinHandle, sleep},
     },
     tempfile::TempDir,
     test_case::test_case,
@@ -338,17 +336,11 @@ fn test_accountsdb_latest_ancestor() {
     );
 
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-        &ScanConfig::default(),
-    )
-    .expect("should scan accounts");
+    db.scan_accounts(&ancestors, |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    });
     assert_eq!(accounts, vec![account1]);
 }
 
@@ -787,167 +779,6 @@ fn test_purge_slot_keeps_other_bank_at_same_slot() {
         db.do_load_for_tests(&kept_ancestors, &key),
         Some((kept_account, slot))
     );
-}
-
-/// Cache writes populate the secondary indexes but not the primary index. When a cache-only
-/// account's bank is removed and dropped before it is ever flushed, its secondary-index
-/// entry must be reclaimed; otherwise it leaks because there is no primary entry to drive the
-/// usual `handle_dead_keys` purge.
-#[test]
-fn test_remove_unrooted_slot_purges_secondary_index_for_cache_only_account() {
-    let db = AccountsDb {
-        account_indexes: program_id_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
-
-    let owner = Pubkey::new_unique();
-    let pubkey = Pubkey::new_unique();
-    let slot = 1;
-    let bank_id = BankId::new(slot);
-    let account = AccountSharedData::empty(1, &owner);
-
-    // Write only to the cache at an unrooted slot: this populates the secondary index keyed by
-    // the account owner, but leaves the primary index untouched.
-    db.store_for_tests((slot, &[(&pubkey, &account)][..]));
-    assert!(!db.accounts_index.contains(&pubkey));
-    assert_eq!(
-        db.accounts_index
-            .get_index_key_size(&AccountIndex::ProgramId, &owner),
-        Some(1)
-    );
-
-    // Dropping the unrooted slot must reclaim the secondary entry, not leak it.
-    db.mark_banks_removed(&[(slot, bank_id)]);
-    db.purge_slot(bank_id, false);
-    assert!(!db.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        db.accounts_index
-            .get_index_key_size(&AccountIndex::ProgramId, &owner),
-        None
-    );
-}
-
-/// A scan whose bank is removed via `mark_banks_removed` mid-scan aborts at the next account
-/// instead of scanning to completion.
-/// Removing some *other* bank must not abort the scan.
-#[test_case(BankId::new(1), Err(ScanError::SlotRemoved { slot: 1, bank_id: BankId::new(1) }), 1; "abort_bank_aborts_scan")]
-#[test_case(BankId::new(2), Ok(()), 10; "abort_other_bank_no_effect")]
-fn test_mark_banks_removed_aborts_ongoing_scan(
-    removed_bank_id: BankId,
-    expected_result: Result<(), ScanError>,
-    expected_visits: usize,
-) {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
-    let slot = 1;
-    let bank_id = BankId::new(1);
-    let num_accounts = 10;
-    let account = AccountSharedData::empty(1, &Pubkey::default());
-    let pubkeys: Vec<_> = (0..num_accounts).map(|_| Pubkey::new_unique()).collect();
-    let accounts: Vec<_> = pubkeys.iter().map(|pubkey| (pubkey, &account)).collect();
-    db.store_for_tests((slot, accounts.as_slice()));
-    // Another version of the slot, stored by a different bank
-    let other_bank_id = BankId::new(2);
-    db.store_accounts_unfrozen(
-        (slot, accounts.as_slice()),
-        other_bank_id,
-        &Ancestors::from(vec![(slot, other_bank_id)]),
-    );
-
-    let mut visited = 0;
-    let result = db.scan_accounts(
-        &Ancestors::from(vec![slot, 0]),
-        bank_id,
-        |scan_result| {
-            if scan_result.is_some() {
-                visited += 1;
-                if visited == 1 {
-                    // dump the fork mid-scan, as ReplayStage does for a duplicate fork
-                    db.mark_banks_removed(&[(slot, removed_bank_id)]);
-                }
-            }
-        },
-        &ScanConfig::default(),
-    );
-    assert_eq!(result, expected_result);
-    assert_eq!(visited, expected_visits);
-}
-
-/// A scan whose bank is removed while walking the index must not go on to emit the cache-only
-/// accounts of the next step.
-#[test]
-fn test_scan_accounts_stays_aborted_across_steps() {
-    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
-    let account = AccountSharedData::empty(1, &Pubkey::default());
-    let rooted: Vec<_> = (0..5).map(|_| Pubkey::new_unique()).collect();
-    let rooted: Vec<_> = rooted.iter().map(|pubkey| (pubkey, &account)).collect();
-    db.store_for_tests((1, rooted.as_slice()));
-    db.add_root_and_flush_write_cache(1);
-    let cached: Vec<_> = (0..5).map(|_| Pubkey::new_unique()).collect();
-    let cached: Vec<_> = cached.iter().map(|pubkey| (pubkey, &account)).collect();
-    db.store_for_tests((2, cached.as_slice()));
-
-    let bank_id = BankId::new(2);
-    let mut visited = 0;
-    let result = db.scan_accounts(
-        &Ancestors::from(vec![2, 1]),
-        bank_id,
-        |scan_result| {
-            if scan_result.is_some() {
-                visited += 1;
-                if visited == 1 {
-                    db.scan_tracker.mark_banks_removed([bank_id]);
-                }
-            }
-        },
-        &ScanConfig::default(),
-    );
-    assert_eq!(result, Err(ScanError::SlotRemoved { slot: 2, bank_id }));
-    assert_eq!(visited, 1);
-}
-
-/// An index scan whose bank is removed via `mark_banks_removed` mid-scan aborts at the next account
-/// instead of scanning to completion.
-#[test]
-fn test_index_scan_accounts_aborts_when_bank_removed() {
-    let db = AccountsDb {
-        account_indexes: program_id_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
-    let slot = 1;
-    let bank_id = BankId::new(1);
-    let num_accounts = 10;
-    let owner = Pubkey::new_unique();
-    let account = AccountSharedData::empty(1, &owner);
-    let pubkeys: Vec<_> = (0..num_accounts).map(|_| Pubkey::new_unique()).collect();
-    let accounts: Vec<_> = pubkeys.iter().map(|pubkey| (pubkey, &account)).collect();
-    db.store_for_tests((slot, accounts.as_slice()));
-    db.add_root_and_flush_write_cache(slot);
-    // all of them are reachable through the secondary index, so a scan that doesn't abort
-    // visits every one
-    assert_eq!(
-        db.accounts_index
-            .get_index_key_size(&AccountIndex::ProgramId, &owner),
-        Some(num_accounts as usize)
-    );
-
-    let mut visited = 0;
-    let result = db.index_scan_accounts(
-        &Ancestors::from(vec![slot]),
-        bank_id,
-        IndexKey::ProgramId(owner),
-        |scan_result| {
-            if scan_result.is_some() {
-                visited += 1;
-                if visited == 1 {
-                    db.scan_tracker.mark_banks_removed([bank_id]);
-                }
-            }
-        },
-        &ScanConfig::default(),
-    );
-    assert_eq!(result, Err(ScanError::SlotRemoved { slot, bank_id }));
-    // Guarantee that the abort occurred without visiting all pubkeys
-    assert_eq!(visited, 1);
 }
 
 // Test that removing a rooted storage works correctly. This is behaviour specific to
@@ -1940,31 +1771,13 @@ fn test_clean_zero_lamport_and_old_roots() {
 
 #[test]
 fn test_clean_old_with_both_normal_and_zero_lamport_accounts() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     accounts.set_latest_full_snapshot_slot(0);
     let pubkey1 = solana_pubkey::new_rand();
     let pubkey2 = solana_pubkey::new_rand();
 
-    // Set up account to be added to secondary index
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-
-    let normal_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
+    let normal_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
     //store an account
     accounts.store_for_tests((0, [(&pubkey1, &normal_account)].as_slice()));
@@ -1982,25 +1795,6 @@ fn test_clean_old_with_both_normal_and_zero_lamport_accounts() {
     assert_eq!(accounts.alive_account_count_in_slot(1), 1);
     assert_eq!(accounts.alive_account_count_in_slot(2), 1);
 
-    // Secondary index finds pubkey2, but not zero-lamport pubkey1
-    let mut found_accounts = HashSet::new();
-    let index_key = IndexKey::SplTokenMint(mint_key);
-    let bank_id = BankId::new(0);
-    accounts
-        .index_scan_accounts(
-            &Ancestors::default(),
-            bank_id,
-            index_key,
-            |account| {
-                found_accounts.insert(*account.unwrap().0);
-            },
-            &ScanConfig::default(),
-        )
-        .unwrap();
-    assert_eq!(found_accounts.len(), 1);
-    assert!(!found_accounts.contains(&pubkey1));
-    assert!(found_accounts.contains(&pubkey2));
-
     accounts.clean_accounts_for_tests();
 
     //both zero lamport and normal accounts are cleaned up
@@ -2011,182 +1805,7 @@ fn test_clean_old_with_both_normal_and_zero_lamport_accounts() {
     // `pubkey1`, a zero lamport account, should no longer exist in accounts database
     // because it has been removed by the clean
     assert!(!accounts.contains(&pubkey1));
-
-    // Secondary index should have purged `pubkey1` as well
-    let mut found_accounts = vec![];
-    accounts
-        .index_scan_accounts(
-            &Ancestors::default(),
-            bank_id,
-            IndexKey::SplTokenMint(mint_key),
-            |account| {
-                found_accounts.push(*account.unwrap().0);
-            },
-            &ScanConfig::default(),
-        )
-        .unwrap();
-    assert_eq!(found_accounts, vec![pubkey2]);
-}
-
-/// An index scan for a key included in the secondary index uses the index, while a scan for an
-/// excluded key falls back to a full scan
-#[test]
-fn test_index_scan_accounts_excluded_key_does_full_scan() {
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    // A token account for `excluded_mint`
-    let excluded_mint = Pubkey::new_unique();
-    let mut excluded_mint_data = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    excluded_mint_data[..PUBKEY_BYTES].clone_from_slice(&excluded_mint.to_bytes());
-    excluded_mint_data[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-    let excluded_mint_account =
-        AccountSharedData::new_with_data(1, excluded_mint_data, &spl_generic_token::token::id());
-
-    // A token account for `included_mint`
-    let included_mint = Pubkey::new_unique();
-    let mut included_mint_data = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    included_mint_data[..PUBKEY_BYTES].clone_from_slice(&included_mint.to_bytes());
-    included_mint_data[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-    let included_mint_account =
-        AccountSharedData::new_with_data(1, included_mint_data, &spl_generic_token::token::id());
-
-    // An account with no mint, which a lookup in the mint index would never return
-    let other_account = AccountSharedData::empty(1, &Pubkey::default());
-
-    // Enable the mint index, but exclude `excluded_mint` from it
-    let accounts = AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        AccountsDbConfig {
-            account_indexes: Some(AccountSecondaryIndexes {
-                keys: Some(AccountSecondaryIndexesIncludeExclude {
-                    exclude: true,
-                    keys: HashSet::from([excluded_mint]),
-                }),
-                ..spl_token_mint_index_enabled()
-            }),
-            ..DEFAULT_ACCOUNTS_DB_CONFIG
-        },
-    );
-    let excluded_mint_pubkey = Pubkey::new_unique();
-    let included_mint_pubkey = Pubkey::new_unique();
-    let other_pubkey = Pubkey::new_unique();
-    // Store all accounts in a rooted slot
-    accounts.store_for_tests((
-        0,
-        [
-            (&excluded_mint_pubkey, &excluded_mint_account),
-            (&included_mint_pubkey, &included_mint_account),
-            (&other_pubkey, &other_account),
-        ]
-        .as_slice(),
-    ));
-    accounts.add_root_and_flush_write_cache(0);
-
-    // `included_mint` is in the index, so the scan returns only its account
-    let mut found_accounts = HashSet::new();
-    let used_index = accounts
-        .index_scan_accounts(
-            &Ancestors::default(),
-            BankId::new(0),
-            IndexKey::SplTokenMint(included_mint),
-            |account| {
-                found_accounts.insert(*account.unwrap().0);
-            },
-            &ScanConfig::default(),
-        )
-        .unwrap();
-    assert!(used_index);
-    assert_eq!(found_accounts, HashSet::from([included_mint_pubkey]));
-
-    // `excluded_mint` is not, so the scan visits every account instead
-    let mut found_accounts = HashSet::new();
-    let used_index = accounts
-        .index_scan_accounts(
-            &Ancestors::default(),
-            BankId::new(0),
-            IndexKey::SplTokenMint(excluded_mint),
-            |account| {
-                found_accounts.insert(*account.unwrap().0);
-            },
-            &ScanConfig::default(),
-        )
-        .unwrap();
-    assert!(!used_index);
-    assert_eq!(
-        found_accounts,
-        HashSet::from([excluded_mint_pubkey, included_mint_pubkey, other_pubkey])
-    );
-}
-
-// Verify that purge_keys_exact does not remove pubkeys from the secondary index if the pubkey
-// is still present in the write cache
-#[test]
-fn test_clean_retains_secondary_index_for_still_cached_key() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
-    let pubkey = solana_pubkey::new_rand();
-    let index_slot = 1;
-    let cache_slot = 2;
-
-    // Set up a token account to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-    let token_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
-
-    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
-
-    // Slot 0: a rooted non-zero version so the tombstone below reaches storage and the index
-    store_rooted_nonzero_accounts(&accounts, 0, [&pubkey]);
-
-    // Slot 1: a rooted zero-lamport tombstone. Store with `PubkeysToStore::All` so it is not
-    // reclaimed
-    accounts.store_for_tests((index_slot, [(&pubkey, &zero_account)].as_slice()));
-    accounts.add_root_for_tests(index_slot);
-    accounts.flush_accounts_cache_slot_for_tests(index_slot);
-
-    // Slot 2: the account is written to the write cache,
-    accounts.store_for_tests((cache_slot, [(&pubkey, &token_account)].as_slice()));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        Some(1),
-    );
-
-    // Clean removes the entry from the accounts index (as the newest rooted version is zero
-    // lamport)
-    accounts.clean_accounts_for_tests();
-
-    // The pubkey is still live in the write cache, so its secondary index entry must survive.
-    assert!(accounts.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        Some(1),
-        "clean purged the secondary index entry for a live cached account",
-    );
-
-    accounts.purge_slots_from_cache(iter::once(BankId::new(cache_slot)), &PurgeStats::default());
-
-    // The pubkey has been removed from both the index and the write cache, so the purge must
-    // remove it from the secondary index as well.
-    assert!(!accounts.accounts_cache.contains_pubkey(&pubkey));
-    assert_eq!(
-        accounts
-            .accounts_index
-            .get_index_key_size(&AccountIndex::SplTokenMint, &mint_key),
-        None,
-        "Entry should be removed from the secondary index, but it is not",
-    );
+    assert!(accounts.contains(&pubkey2));
 }
 
 #[test]
@@ -2348,7 +1967,7 @@ fn test_accounts_db_purge1() {
 }
 
 #[test]
-fn test_accountsdb_scan_accounts() {
+fn test_scan_accounts() {
     let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let key = Pubkey::default();
     let key0 = solana_pubkey::new_rand();
@@ -2362,33 +1981,51 @@ fn test_accountsdb_scan_accounts() {
 
     let ancestors = Ancestors::from(vec![0]);
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-        &ScanConfig::default(),
-    )
-    .expect("should scan accounts");
+    db.scan_accounts(&ancestors, |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    });
     assert_eq!(accounts, vec![account0]);
 
     let ancestors = Ancestors::from(vec![1, 0]);
     let mut accounts = Vec::new();
-    db.scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        |scan_result| {
-            if let Some((_, account, _)) = scan_result {
-                accounts.push(account);
-            }
-        },
-        &ScanConfig::default(),
-    )
-    .expect("should scan accounts");
+    db.scan_accounts(&ancestors, |scan_result| {
+        if let Some((_, account, _)) = scan_result {
+            accounts.push(account);
+        }
+    });
     assert_eq!(accounts.len(), 2);
+}
+
+/// Ensures that scan_accounts() panics if slots are rooted while it is running.
+#[test]
+#[should_panic(expected = "highest rooted slot at start: 0, at end: 1")]
+fn test_scan_accounts_panics_if_root_changes() {
+    let accounts_db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let slot = 1;
+    let pubkey = Pubkey::new_unique();
+    let account = AccountSharedData::empty(1, &Pubkey::default());
+    accounts_db.store_for_tests((slot, [(&pubkey, &account)].as_slice()));
+    accounts_db.scan_accounts(&Ancestors::from(vec![slot]), |_| {
+        accounts_db.add_root_for_tests(slot);
+    });
+}
+
+/// Ensures that scan_accounts() panics if slots are flushed while it is running.
+#[test]
+#[should_panic(expected = "highest flushed slot at start: None, at end: Some(1)")]
+fn test_scan_accounts_panics_if_flush_root_changes() {
+    let accounts_db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let slot = 1;
+    let pubkey = Pubkey::new_unique();
+    let account = AccountSharedData::empty(1, &Pubkey::default());
+    accounts_db.store_for_tests((slot, [(&pubkey, &account)].as_slice()));
+    accounts_db.add_root_for_tests(slot);
+
+    accounts_db.scan_accounts(&Ancestors::from(vec![slot]), |_| {
+        accounts_db.flush_accounts_cache(true, Some(slot));
+    });
 }
 
 #[test]
@@ -3404,37 +3041,17 @@ fn test_clean_does_not_tombstone_zero_lamport_above_clean_root() {
 }
 
 /// A zero-lamport account that is not in the accounts index is purged at flush rather than
-/// written to storage. The secondary index entries created when it was stored into the write
-/// cache must be purged at flush, unless the key is still alive in another cached slot.
+/// written to storage.
 #[test]
-fn test_flush_purged_zero_lamport_account_purges_secondary_index() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+fn test_flush_purged_zero_lamport_account() {
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let pubkey_purged = Pubkey::new_unique();
     let pubkey_cached = Pubkey::new_unique();
     let pubkey_live = Pubkey::new_unique();
 
-    // Set up token accounts to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
-    let live_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
-
-    // Storing into the cache adds the secondary index entries for all three accounts
     accounts.store_for_tests((
         0,
         [
@@ -3458,44 +3075,17 @@ fn test_flush_purged_zero_lamport_account_purges_secondary_index() {
     assert!(!accounts.contains(&pubkey_purged));
     assert!(accounts.accounts_cache.contains_pubkey(&pubkey_cached));
     assert!(accounts.accounts_index.contains(&pubkey_live));
-
-    // The purged key left the cache, so its secondary index entries were purged. The other
-    // keys are still alive (cached and flushed respectively) and must be retained
-    let mint_index_pubkeys = accounts
-        .accounts_index
-        .get_index_key_pubkeys(&IndexKey::SplTokenMint(mint_key));
-    assert!(!mint_index_pubkeys.contains(&pubkey_purged));
-    assert!(mint_index_pubkeys.contains(&pubkey_cached));
-    assert!(mint_index_pubkeys.contains(&pubkey_live));
 }
 
 /// When clean converts a zero-lamport single-ref account to a tombstone, the pubkey's
-/// secondary index entries are purged along with its primary index entry.
+/// index entry is purged.
 #[test]
-fn test_clean_tombstone_purges_secondary_index() {
-    let accounts = AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    };
+fn test_clean_removes_tombstone_from_index_and_storage() {
+    let accounts = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let pubkey = Pubkey::new_unique();
 
-    // Set up token account data to be added to the secondary index.
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data_with_mint = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data_with_mint[..PUBKEY_BYTES].clone_from_slice(&(mint_key.to_bytes()));
-    account_data_with_mint[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-
-    let live_account = AccountSharedData::new_with_data(
-        1,
-        account_data_with_mint.clone(),
-        &spl_generic_token::token::id(),
-    );
-    let zero_account = AccountSharedData::new_with_data(
-        0,
-        account_data_with_mint,
-        &spl_generic_token::token::id(),
-    );
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
 
     // Slot 1: nonzero version; slot 2: zero-lamport version. Flush without clean so the
     // slot 1 entry stays in the slot list for clean to reclaim
@@ -3512,12 +3102,6 @@ fn test_clean_tombstone_purges_secondary_index() {
     accounts.clean_accounts_for_tests();
     assert!(!accounts.accounts_index.contains(&pubkey));
     assert_no_storages_at_slot(&accounts, 2);
-
-    // The secondary index entry must be purged with it
-    let mint_index_pubkeys = accounts
-        .accounts_index
-        .get_index_key_pubkeys(&IndexKey::SplTokenMint(mint_key));
-    assert!(!mint_index_pubkeys.contains(&pubkey));
 }
 
 #[test]
@@ -3756,6 +3340,7 @@ fn test_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .map(|(account, _)| account)
         .unwrap();
     assert_eq!(account.lamports(), 1);
@@ -3767,6 +3352,7 @@ fn test_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .map(|(account, _)| account)
         .unwrap();
     assert_eq!(account.lamports(), 1);
@@ -3774,15 +3360,13 @@ fn test_read_only_accounts_cache() {
     db.store_for_tests((2, &[(&account_key, &zero_lamport_account)][..]));
     db.add_root_for_tests(2);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
-    let account = db
-        .load(
-            &Ancestors::default(),
-            &account_key,
-            PopulateReadCache::True,
-            NO_LOAD_FILTER,
-        )
-        .map(|(account, _)| account);
-    assert!(account.is_none());
+    let result = db.load(
+        &Ancestors::default(),
+        &account_key,
+        PopulateReadCache::True,
+        NO_LOAD_FILTER,
+    );
+    assert_eq!(result, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 }
 
@@ -3904,6 +3488,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::False,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 1);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
@@ -3916,6 +3501,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 1);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
@@ -3929,7 +3515,7 @@ fn test_load_with_read_only_accounts_cache() {
         PopulateReadCache::False,
         NO_LOAD_FILTER,
     );
-    assert!(account.is_none());
+    assert_eq!(account, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 
     db.read_only_accounts_cache.reset_for_tests();
@@ -3940,7 +3526,7 @@ fn test_load_with_read_only_accounts_cache() {
         PopulateReadCache::True,
         NO_LOAD_FILTER,
     );
-    assert!(account.is_none());
+    assert_eq!(account, AccountLoadResult::NotFound);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     let slot3_account = AccountSharedData::new_with_data(3, vec![0; 1], &Pubkey::default());
@@ -3953,6 +3539,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::False,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 3);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
@@ -3965,6 +3552,7 @@ fn test_load_with_read_only_accounts_cache() {
             PopulateReadCache::True,
             NO_LOAD_FILTER,
         )
+        .into_option()
         .unwrap();
     assert_eq!(account.lamports(), 3);
     // The account shouldn't be added to read_only_cache because it is in write_cache.
@@ -3990,48 +3578,64 @@ fn test_load_filter_with_open_accounts() {
         db: &AccountsDb,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
-    ) -> Option<AccountSharedData> {
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
+    ) -> AccountLoadResult {
         db.load(
             ancestors,
             pubkey,
             PopulateReadCache::True,
             Some(load_filter),
         )
-        .map(|(account, _slot)| account)
     }
 
     // storing the account puts it in write cache
     db.store_for_tests((0, &[(&account_key, &account)][..]));
 
-    // load from write cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    let expected = AccountLoadResult::Loaded { account, slot: 0 };
 
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    // load from write cache
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
+
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
 
     // never populate from write to read
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     // storage. rejected loads do not enter the read cache
     db.add_root_and_flush_write_cache(0);
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
     // load from storage succeeds and populates read cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 
     // load from read cache
-    let loaded = load_if(&db, &ancestors, &account_key, satisfied).unwrap();
-    assert_eq!(loaded, account);
+    assert_eq!(load_if(&db, &ancestors, &account_key, satisfied), expected);
 
     // account remains despite rejection
-    assert!(load_if(&db, &ancestors, &account_key, wrong_owner).is_none());
-    assert!(load_if(&db, &ancestors, &account_key, wrong_size).is_none());
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_owner),
+        AccountLoadResult::FilteredOut,
+    );
+    assert_eq!(
+        load_if(&db, &ancestors, &account_key, wrong_size),
+        AccountLoadResult::FilteredOut,
+    );
     assert_eq!(db.read_only_accounts_cache.cache_len(), 1);
 }
 
@@ -4045,25 +3649,23 @@ fn test_load_filter_with_closed_accounts() {
     let stored_key = Pubkey::new_unique();
     let owner = Pubkey::new_unique();
     let data_size = 40;
-    let always_load = |_, _: &_, _| true;
 
     // this always becomes AccountSharedData::default() on readback
     let zero_lamport_account = AccountSharedData::new_with_data(0, vec![0; data_size], &owner);
 
     let assert_absent = |pubkey: &Pubkey| {
-        assert!(
+        assert_eq!(
             db.load(
                 &ancestors,
                 pubkey,
                 PopulateReadCache::True,
-                Some(&always_load),
-            )
-            .is_none()
+                Some(|_lamports, _owner: &_, _data_len| panic!("load_filter must not be called")),
+            ),
+            AccountLoadResult::NotFound,
         );
-
-        assert!(
-            db.load(&ancestors, pubkey, PopulateReadCache::True, NO_LOAD_FILTER,)
-                .is_none()
+        assert_eq!(
+            db.load(&ancestors, pubkey, PopulateReadCache::True, NO_LOAD_FILTER),
+            AccountLoadResult::NotFound,
         );
     };
 
@@ -4072,6 +3674,13 @@ fn test_load_filter_with_closed_accounts() {
 
     // zero lamports, from write cache
     db.store_for_tests((0, &[(&cached_key, &zero_lamport_account)][..]));
+    assert_eq!(
+        db.do_load_for_tests(&ancestors, &cached_key)
+            .unwrap()
+            .0
+            .lamports(),
+        0
+    );
     assert_absent(&cached_key);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 
@@ -4098,12 +3707,19 @@ fn test_load_filter_with_closed_accounts() {
     db.add_root_for_tests(slot);
 
     // Since accounts are zero lamport, they are not inserted into the read cache
+    assert_eq!(
+        db.do_load_for_tests(&ancestors, &stored_key)
+            .unwrap()
+            .0
+            .lamports(),
+        0
+    );
     assert_absent(&stored_key);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 }
 
 /// `select_pubkeys_to_store` stores only the newest version of each account across the
-/// cleaned roots and stores roots above `max_clean_root` in full.
+/// flushed-with-clean roots.
 #[test]
 fn test_select_pubkeys_to_store() {
     let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
@@ -4120,24 +3736,11 @@ fn test_select_pubkeys_to_store() {
     let shared_only = PubkeysToStore::Only([shared].into_iter().collect());
     let deduped = PubkeysToStore::Only(HashSet::default());
 
-    // No bound: every flushed root is cleaned, so `shared` is written only at its newest root
+    // every flushed root is cleaned, so `shared` is written only at its newest root
     // (15), deduped from 5 and 10.
-    let plans = db.select_pubkeys_to_store(&roots, None);
+    let plans = db.select_pubkeys_to_store(&roots);
     assert_eq!(plans[&15], shared_only);
     assert_eq!(plans[&10], deduped);
-    assert_eq!(plans[&5], deduped);
-
-    // max_clean_root = 15 (== newest root): same result, every root is at or below the bound.
-    let plans = db.select_pubkeys_to_store(&roots, Some(15));
-    assert_eq!(plans[&15], shared_only);
-    assert_eq!(plans[&10], deduped);
-    assert_eq!(plans[&5], deduped);
-
-    // max_clean_root = 10: root 15 is above the boundary and flushes `All` (no dedup), so
-    // `shared` is not dropped from root 10 — a scan at root 10 may still need that version.
-    let plans = db.select_pubkeys_to_store(&roots, Some(10));
-    assert_eq!(plans[&15], PubkeysToStore::All);
-    assert_eq!(plans[&10], shared_only);
     assert_eq!(plans[&5], deduped);
 }
 
@@ -4227,14 +3830,14 @@ fn test_flush_cache_dont_clean_zero_lamport_account() {
     // clean must retain its storage rather than dropping it.
     assert!(db.storage.get_slot_storage_entry(2).is_some());
 
-    assert!(
+    assert_eq!(
         db.do_load(
             &Ancestors::default(),
             &zero_lamport_account_key,
             PopulateReadCache::True,
-            NO_LOAD_FILTER,
-        )
-        .is_none()
+            |_, _, _| true,
+        ),
+        AccountLoadResult::NotFound,
     );
 }
 
@@ -4259,141 +3862,6 @@ fn test_flush_cache_without_clean_populates_uncleaned_pubkeys() {
     // ...and then clean removes the slot from uncleaned_pubkeys
     accounts_db.clean_accounts_for_tests();
     assert_eq!(accounts_db.get_len_of_slots_with_uncleaned_pubkeys(), 0);
-}
-
-struct ScanTracker {
-    t_scan: JoinHandle<()>,
-    exit: Arc<AtomicBool>,
-}
-
-impl ScanTracker {
-    fn exit(self) -> thread::Result<()> {
-        self.exit.store(true, Ordering::Relaxed);
-        self.t_scan.join()
-    }
-}
-
-fn setup_scan(
-    db: Arc<AccountsDb>,
-    scan_ancestors: Arc<Ancestors>,
-    bank_id: BankId,
-    stall_key: Pubkey,
-) -> ScanTracker {
-    let exit = Arc::new(AtomicBool::new(false));
-    let exit_ = exit.clone();
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_ = ready.clone();
-
-    let t_scan = Builder::new()
-        .name("scan".to_string())
-        .spawn(move || {
-            db.scan_accounts(
-                &scan_ancestors,
-                bank_id,
-                |maybe_account| {
-                    ready_.store(true, Ordering::Relaxed);
-                    if let Some((pubkey, _, _)) = maybe_account
-                        && *pubkey == stall_key
-                    {
-                        loop {
-                            if exit_.load(Ordering::Relaxed) {
-                                break;
-                            } else {
-                                sleep(Duration::from_millis(10));
-                            }
-                        }
-                    }
-                },
-                &ScanConfig::default(),
-            )
-            .unwrap();
-        })
-        .unwrap();
-
-    // Wait for scan to start
-    while !ready.load(Ordering::Relaxed) {
-        sleep(Duration::from_millis(10));
-    }
-
-    ScanTracker { t_scan, exit }
-}
-
-#[test]
-fn test_scan_flush_accounts_cache_then_clean_drop() {
-    let db = Arc::new(AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        DEFAULT_ACCOUNTS_DB_CONFIG,
-    ));
-    let account_key = Pubkey::new_unique();
-    let account_key2 = Pubkey::new_unique();
-    let slot0_account = AccountSharedData::empty(1, &Pubkey::default());
-    let slot1_account = AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::default());
-    let slot2_account = AccountSharedData::new_with_data(3, vec![0; 1], &Pubkey::default());
-
-    /*
-        Store account into slots 0, 1, 2 where
-        root slots are 0, 2, and slot 1 is unrooted.
-                                0 (root)
-                            /        \
-                          1            2 (root)
-    */
-    db.store_for_tests((0, &[(&account_key, &slot0_account)][..]));
-    db.store_for_tests((1, &[(&account_key, &slot1_account)][..]));
-    // Fodder for the scan so that the lock on `account_key` is not held
-    db.store_for_tests((1, &[(&account_key2, &slot1_account)][..]));
-    db.store_for_tests((2, &[(&account_key, &slot2_account)][..]));
-
-    let max_scan_root = 0;
-    db.add_root_for_tests(max_scan_root);
-    let scan_ancestors: Arc<Ancestors> = Arc::new(Ancestors::from(vec![0, 1]));
-    let bank_id = BankId::new(0);
-    let scan_tracker = setup_scan(db.clone(), scan_ancestors.clone(), bank_id, account_key2);
-
-    // Add a new root 2
-    let new_root = 2;
-    db.add_root_for_tests(new_root);
-
-    // Check that the scan is properly set up
-    assert_eq!(
-        db.scan_tracker.min_ongoing_scan_root().unwrap(),
-        max_scan_root
-    );
-
-    // If we specify a requested_flush_root == 2, then `slot 2 <= max_flush_slot` will
-    // be flushed even though `slot 2 > max_scan_root`. The unrooted slot 1 should
-    // remain in the cache
-    db.flush_accounts_cache(true, Some(new_root));
-    assert_eq!(db.accounts_cache.num_slots(), 1);
-    assert!(db.slot_cache_for_tests(1).is_some());
-
-    // Intra cache cleaning should not clean the entry for `account_key` from slot 0,
-    // even though it was updated in slot `2` because of the ongoing scan
-    let account = db
-        .get_account_at_slot(&account_key, 0)
-        .expect("account should exist");
-    assert_eq!(account.lamports(), slot0_account.lamports());
-
-    // Run clean, unrooted slot 1 should not be purged, and still readable from the cache,
-    // because we're still doing a scan on it.
-    db.clean_accounts_for_tests();
-    let account = db
-        .get_account_at_slot(&account_key, 1)
-        .expect("account should exist");
-    assert_eq!(account.lamports(), slot1_account.lamports());
-
-    // When the scan is over, clean should not panic and should not purge something
-    // still in the cache.
-    scan_tracker.exit().unwrap();
-    db.clean_accounts_for_tests();
-    let account = db
-        .get_account_at_slot(&account_key, 1)
-        .expect("account should exist");
-    assert_eq!(account.lamports(), slot1_account.lamports());
-
-    // Simulate dropping the bank, which finally removes the slot from the cache
-    let bank_id = BankId::new(1);
-    db.purge_slot(bank_id, false);
-    assert!(db.get_account_at_slot(&account_key, 1).is_none());
 }
 
 #[test]
@@ -4559,35 +4027,18 @@ fn test_zero_lamport_single_ref_resweep_respects_last_swept(set_last_swept: bool
 
 fn setup_accounts_db_cache_clean(
     num_slots: usize,
-    scan_slot: Option<Slot>,
     write_cache_limit_bytes: Option<u64>,
-) -> (Arc<AccountsDb>, Vec<Pubkey>, Vec<Slot>, Option<ScanTracker>) {
+) -> (AccountsDb, Vec<Pubkey>, Vec<Slot>) {
     let mut accounts_db =
         AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     accounts_db.write_cache_limit_bytes = write_cache_limit_bytes;
-    let accounts_db = Arc::new(accounts_db);
 
     let slots: Vec<_> = (0..num_slots as Slot).collect();
-    let stall_slot = num_slots as Slot;
-    let scan_stall_key = Pubkey::new_unique();
     let keys: Vec<Pubkey> = std::iter::repeat_with(Pubkey::new_unique)
         .take(num_slots)
         .collect();
-    if scan_slot.is_some() {
-        accounts_db.store_for_tests(
-            // Store it in a slot that isn't returned in `slots`
-            (
-                stall_slot,
-                &[(
-                    &scan_stall_key,
-                    &AccountSharedData::empty(1, &Pubkey::default()),
-                )][..],
-            ),
-        );
-    }
 
     // Store some subset of the keys in slots 0..num_slots
-    let mut scan_tracker = None;
     for slot in &slots {
         for key in &keys[*slot as usize..] {
             let space = 1; // 1 byte allows us to track by size
@@ -4600,25 +4051,7 @@ fn setup_accounts_db_cache_clean(
             ));
         }
         accounts_db.add_root_for_tests(*slot as Slot);
-        if Some(*slot) == scan_slot {
-            let ancestors = Arc::new(Ancestors::from(vec![stall_slot, *slot]));
-            let bank_id = BankId::new(0);
-            scan_tracker = Some(setup_scan(
-                accounts_db.clone(),
-                ancestors,
-                bank_id,
-                scan_stall_key,
-            ));
-            assert_eq!(
-                accounts_db.scan_tracker.min_ongoing_scan_root().unwrap(),
-                *slot
-            );
-        }
     }
-
-    let _ = accounts_db
-        .accounts_cache
-        .remove_bank(BankId::new(stall_slot));
 
     // If there's <= max_cache_slots(), no slots should be flushed
     if accounts_db.accounts_cache.num_slots() <= max_cache_slots() {
@@ -4626,13 +4059,13 @@ fn setup_accounts_db_cache_clean(
         assert_eq!(accounts_db.accounts_cache.num_slots(), num_slots);
     }
 
-    (accounts_db, keys, slots, scan_tracker)
+    (accounts_db, keys, slots)
 }
 
 #[test]
 fn test_accounts_db_cache_clean_dead_slots() {
     let num_slots = 10;
-    let (accounts_db, keys, mut slots, _) = setup_accounts_db_cache_clean(num_slots, None, None);
+    let (accounts_db, keys, mut slots) = setup_accounts_db_cache_clean(num_slots, None);
     let last_dead_slot = (num_slots - 1) as Slot;
     assert_eq!(*slots.last().unwrap(), last_dead_slot);
     let alive_slot = last_dead_slot as Slot + 1;
@@ -4693,7 +4126,7 @@ fn test_accounts_db_cache_clean_dead_slots() {
 
 #[test]
 fn test_accounts_db_cache_clean() {
-    let (accounts_db, keys, slots, _) = setup_accounts_db_cache_clean(10, None, None);
+    let (accounts_db, keys, slots) = setup_accounts_db_cache_clean(10, None);
 
     // If no `max_clean_root` is specified, cleaning should purge all flushed slots
     accounts_db.flush_accounts_cache(true, None);
@@ -4725,14 +4158,10 @@ fn test_accounts_db_cache_clean() {
     }
 }
 
-fn run_test_accounts_db_cache_clean_max_root(
-    num_slots: usize,
-    requested_flush_root: Slot,
-    scan_root: Option<Slot>,
-) {
+fn run_test_accounts_db_cache_clean_max_root(num_slots: usize, requested_flush_root: Slot) {
     assert!(requested_flush_root < (num_slots as Slot));
-    let (accounts_db, keys, slots, scan_tracker) =
-        setup_accounts_db_cache_clean(num_slots, scan_root, Some(max_cache_slots() as u64));
+    let (accounts_db, keys, slots) =
+        setup_accounts_db_cache_clean(num_slots, Some(max_cache_slots() as u64));
     let is_cache_at_limit = num_slots - requested_flush_root as usize - 1 > max_cache_slots();
 
     // If:
@@ -4777,8 +4206,7 @@ fn run_test_accounts_db_cache_clean_max_root(
                     !is_cache_at_limit,
                     "When cache is at limit, all roots should have been flushed to storage"
                 );
-                // All slots <= requested_flush_root should have been flushed, regardless
-                // of ongoing scans
+                // All slots <= requested_flush_root should have been flushed
                 assert!(*slot > requested_flush_root);
                 Some(*loaded_account.pubkey())
             },
@@ -4802,56 +4230,34 @@ fn run_test_accounts_db_cache_clean_max_root(
             }
         };
 
-        let expected_accounts =
-            if *slot >= requested_flush_root || *slot >= scan_root.unwrap_or(Slot::MAX) {
-                // 1) If slot > `requested_flush_root`, then  either:
-                //   a) If `is_cache_at_limit == false`, still in the cache
-                //   b) if `is_cache_at_limit == true`, were not cleaned before being flushed to storage.
-                //
-                // In both cases all the *original* updates at index `slot` were uncleaned and thus
-                // should be discoverable by this scan.
-                //
-                // 2) If slot == `requested_flush_root`, the slot was not cleaned before being flushed to storage,
-                // so it also contains all the original updates.
-                //
-                // 3) If *slot >= scan_root, then we should not clean it either
-                keys[*slot as usize..]
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<Pubkey>>()
-            } else {
-                // Slots less than `requested_flush_root` and `scan_root` were cleaned in the cache before being flushed
-                // to storage, should only contain one account
-                std::iter::once(keys[*slot as usize]).collect::<HashSet<Pubkey>>()
-            };
+        let expected_accounts = if *slot >= requested_flush_root {
+            // 1) If slot > `requested_flush_root`, then  either:
+            //   a) If `is_cache_at_limit == false`, still in the cache
+            //   b) if `is_cache_at_limit == true`, were not cleaned before being flushed to storage.
+            //
+            // In both cases all the *original* updates at index `slot` were uncleaned and thus
+            // should be discoverable by this scan.
+            //
+            // 2) If slot == `requested_flush_root`, the slot was not cleaned before being flushed to storage,
+            // so it also contains all the original updates.
+            keys[*slot as usize..]
+                .iter()
+                .cloned()
+                .collect::<HashSet<Pubkey>>()
+        } else {
+            // Slots less than `requested_flush_root` were cleaned in the cache
+            // before being flushed to storage, should only contain one account.
+            std::iter::once(keys[*slot as usize]).collect::<HashSet<Pubkey>>()
+        };
 
         assert_eq!(slot_accounts, expected_accounts);
-    }
-
-    if let Some(scan_tracker) = scan_tracker {
-        scan_tracker.exit().unwrap();
     }
 }
 
 #[test]
 fn test_accounts_db_cache_clean_max_root() {
     let requested_flush_root = 5;
-    run_test_accounts_db_cache_clean_max_root(10, requested_flush_root, None);
-}
-
-#[test]
-fn test_accounts_db_cache_clean_max_root_with_scan() {
-    let requested_flush_root = 5;
-    run_test_accounts_db_cache_clean_max_root(
-        10,
-        requested_flush_root,
-        Some(requested_flush_root - 1),
-    );
-    run_test_accounts_db_cache_clean_max_root(
-        10,
-        requested_flush_root,
-        Some(requested_flush_root + 1),
-    );
+    run_test_accounts_db_cache_clean_max_root(10, requested_flush_root);
 }
 
 #[test]
@@ -4862,30 +4268,12 @@ fn test_accounts_db_cache_clean_max_root_with_cache_limit_hit() {
     run_test_accounts_db_cache_clean_max_root(
         max_cache_slots() + requested_flush_root as usize + 2,
         requested_flush_root,
-        None,
-    );
-}
-
-#[test]
-fn test_accounts_db_cache_clean_max_root_with_cache_limit_hit_and_scan() {
-    let requested_flush_root = 5;
-    // Test that if there are > max_cache_slots() in the cache after flush, then more roots
-    // will be flushed
-    run_test_accounts_db_cache_clean_max_root(
-        max_cache_slots() + requested_flush_root as usize + 2,
-        requested_flush_root,
-        Some(requested_flush_root - 1),
-    );
-    run_test_accounts_db_cache_clean_max_root(
-        max_cache_slots() + requested_flush_root as usize + 2,
-        requested_flush_root,
-        Some(requested_flush_root + 1),
     );
 }
 
 fn run_flush_rooted_accounts_cache(should_clean: bool) {
     let num_slots = 10;
-    let (accounts_db, keys, slots, _) = setup_accounts_db_cache_clean(num_slots, None, None);
+    let (accounts_db, keys, slots) = setup_accounts_db_cache_clean(num_slots, None);
 
     // If no cleaning is specified, then flush everything
     if should_clean {
@@ -5230,9 +4618,7 @@ fn start_load_thread(
                     return;
                 }
                 // Load should never be unable to find this key
-                let loaded_account = db
-                    .do_load(&ancestors, &pubkey, PopulateReadCache::True, NO_LOAD_FILTER)
-                    .unwrap();
+                let loaded_account = db.do_load_for_tests(&ancestors, &pubkey).unwrap();
                 // slot + 1 == account.lamports because of the account-cache-flush thread
                 assert_eq!(
                     loaded_account.0.lamports(),
@@ -5382,7 +4768,7 @@ fn test_load_account_and_shrink_race() {
             (
                 slot_list_item.slot(),
                 slot_list_item.info().storage_location(),
-                db.get_account_accessor(slot_list_item),
+                db.storage.get_account_accessor(slot_list_item),
             )
         })
         .unwrap();
@@ -5397,7 +4783,7 @@ fn test_load_account_and_shrink_race() {
 
     // The original accessor must keep the old storage alive and readable.
     assert_eq!(
-        accessor.get_account_shared_data_if(NO_LOAD_FILTER).unwrap(),
+        accessor.get_account_shared_data_if(|_, _, _| true).unwrap(),
         account
     );
 }
@@ -7012,97 +6398,6 @@ fn test_load_does_not_return_data_from_non_ancestor_root() {
     assert_eq!(account.lamports(), 100);
 }
 
-/// Verifies that `index_scan_accounts` does not surface accounts whose slot was
-/// rooted *after* the scan guard was created.
-#[test]
-fn test_index_scan_accounts_excludes_roots_added_during_scan() {
-    const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-    let mint_key = Pubkey::new_unique();
-    let mut account_data = vec![0; spl_generic_token::token::Account::get_packed_len()];
-    account_data[..PUBKEY_BYTES].clone_from_slice(&mint_key.to_bytes());
-    account_data[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-
-    let make_token_account = |lamports: u64| {
-        AccountSharedData::new_with_data(
-            lamports,
-            account_data.clone(),
-            &spl_generic_token::token::id(),
-        )
-    };
-
-    let db = Arc::new(AccountsDb {
-        account_indexes: spl_token_mint_index_enabled(),
-        ..AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG)
-    });
-
-    // 50 accounts in rooted slot 1 make it very likely (~98%) that pubkey_new
-    // is visited after the handshake fires and slot 3 is rooted mid-scan.
-    for _ in 0..50 {
-        let pubkey = Pubkey::new_unique();
-        db.store_for_tests((1, &[(&pubkey, &make_token_account(1))][..]));
-    }
-    db.add_root_and_flush_write_cache(1);
-
-    // Store pubkey_new at slot 3, which is not yet a root.
-    let pubkey_new = Pubkey::new_unique();
-    db.store_for_tests((3, &[(&pubkey_new, &make_token_account(99))][..]));
-
-    // Root slot 2 last — the scan guard will capture max_root = 2 because slot 3
-    // is still unrooted when index_scan_accounts is called below.
-    db.add_root_and_flush_write_cache(2);
-
-    // The root thread waits for a signal from inside the scan callback, then
-    // roots slot 3 mid-scan. The scan must not surface pubkey_new despite slot 3
-    // becoming a root before the scan finishes.
-    let start_rooting = Arc::new(AtomicBool::new(false));
-    let done_rooting = Arc::new(AtomicBool::new(false));
-
-    let root_thread = {
-        let rooting_db = db.clone();
-        let start_rooting = start_rooting.clone();
-        let done_rooting = done_rooting.clone();
-        Builder::new()
-            .name("root-slot-3".into())
-            .spawn(move || {
-                while !start_rooting.load(Ordering::Acquire) {
-                    thread::yield_now();
-                }
-                rooting_db.add_root_and_flush_write_cache(3);
-                done_rooting.store(true, Ordering::Release);
-            })
-            .unwrap()
-    };
-
-    let ancestors = Ancestors::from(vec![0, 1]);
-    let mut found_pubkeys = vec![];
-    let mut signalled = false;
-
-    db.index_scan_accounts(
-        &ancestors,
-        BankId::new(0),
-        IndexKey::SplTokenMint(mint_key),
-        |maybe_account| {
-            if let Some((pubkey, _, _)) = maybe_account {
-                if !signalled {
-                    signalled = true;
-                    start_rooting.store(true, Ordering::Release);
-                    while !done_rooting.load(Ordering::Acquire) {
-                        thread::yield_now();
-                    }
-                }
-                found_pubkeys.push(*pubkey);
-            }
-        },
-        &ScanConfig::default(),
-    )
-    .unwrap();
-
-    root_thread.join().unwrap();
-
-    // slot 3 was rooted after the scan guard's max_root (= 2) was established.
-    assert!(!found_pubkeys.contains(&pubkey_new));
-}
-
 #[test_case(MAXIMUM_APPEND_VEC_FILE_SIZE, false; "at_append_vec_limit")]
 #[test_case(MAXIMUM_APPEND_VEC_FILE_SIZE - 1, false; "below_append_vec_limit")]
 #[test_case(MAXIMUM_APPEND_VEC_FILE_SIZE + 1, true; "above_append_vec_limit")]
@@ -7138,4 +6433,19 @@ fn test_lt_hash_account_matches_streamed_input() {
             "data_len={data_len}",
         );
     }
+}
+
+#[test]
+fn test_lt_hash_input_len_matches_written_input() {
+    let pubkey = Pubkey::new_unique();
+    for data_len in [0, 1, 1000] {
+        let account = AccountSharedData::new_with_data(1, vec![0; data_len], &pubkey);
+        let sink = blake3::Hasher::new();
+        let hasher = AccountsDb::write_account_hash_input(&account, &pubkey, sink);
+        let input_len = AccountsDb::lt_hash_input_len(&account);
+        assert_eq!(input_len, hasher.count() as usize);
+    }
+
+    let zero_lamport_account = AccountSharedData::new_with_data(0, vec![0; 1000], &pubkey);
+    assert_eq!(AccountsDb::lt_hash_input_len(&zero_lamport_account), 0);
 }

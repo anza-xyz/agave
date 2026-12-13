@@ -28,6 +28,7 @@ use {
     },
     solana_measure::{measure::Measure, measure_us},
     solana_pubkey::Pubkey,
+    solana_vote_keys::NodePubkey,
 };
 
 /// A batch of votes to verify.
@@ -78,7 +79,7 @@ impl UnverifiedBatch {
         if let [unverified_vote] = self.batch.as_slice() {
             let ((verification_result, sender_identity_pubkey), time_us) = measure_us!({
                 let serialized_vote = wincode::serialize(&self.vote_payload_to_sign).unwrap();
-                let sender_identity_pubkey = unverified_vote.sender_identity_pubkey;
+                let sender_identity_pubkey = unverified_vote.sender_identity_pubkey.clone();
                 (
                     unverified_vote.verify(max_validators, Either::Left(&serialized_vote)),
                     sender_identity_pubkey,
@@ -161,11 +162,11 @@ impl UnverifiedBatch {
 fn ban_invalid_vote_sender(
     ban_sender: &BanSender,
     stats: &mut VoteVerificationStats,
-    sender_identity_pubkey: Pubkey,
+    sender_identity_pubkey: NodePubkey,
     error: BlsError,
 ) {
     stats.banning_validator += 1;
-    ban_sender.ban(sender_identity_pubkey, BAN_TIMEOUT);
+    ban_sender.ban(sender_identity_pubkey.0, BAN_TIMEOUT);
     info!(
         "bls_vote_sigverify: banned sender={sender_identity_pubkey} due to failed verification \
          {error:?}"
@@ -271,8 +272,8 @@ fn aggregate_pubkeys_by_payload(
 /// Verifies votes individually on a thread pool.
 ///
 /// Returns:
-/// - `Vec<VotePayload>`: votes that passed verification.
-/// - `Vec<Pubkey>`: senders' identity pubkeys for votes that failed verification.
+/// - `Option<VerifiedBatch>`: A batch containing all the votes that verified. None, if all failed.
+/// - `Vec<(NodePubkey, BlsError)>`: senders' identity pubkeys and error for votes that failed verification.
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn verify_individual_votes(
     vote: Vote,
@@ -281,7 +282,7 @@ fn verify_individual_votes(
     sender_vote_account_pubkeys: Vec<Pubkey>,
     hashed_msg: &HashedMessage,
     thread_pool: &ThreadPool,
-) -> (Option<VerifiedBatch>, Vec<(Pubkey, BlsError)>) {
+) -> (Option<VerifiedBatch>, Vec<(NodePubkey, BlsError)>) {
     let prepared_msg = PreparedHashedMessage::from_hashed_message(hashed_msg);
     let (aggregates, sender_vote_account_pubkeys, failed) = thread_pool.install(|| {
         unverified_votes
@@ -291,7 +292,7 @@ fn verify_individual_votes(
                 || (vec![], vec![], vec![]),
                 |(mut verified, mut sender_vote_account_pubkeys, mut failed),
                  (unverified_vote, sender_vote_account_pubkey)| {
-                    let sender_identity_pubkey = unverified_vote.sender_identity_pubkey;
+                    let sender_identity_pubkey = unverified_vote.sender_identity_pubkey.clone();
                     match unverified_vote.verify(max_validators, Either::Right(&prepared_msg)) {
                         Ok(aggregate) => {
                             verified.push(aggregate);
@@ -325,7 +326,7 @@ fn verify_individual_votes(
 pub(super) struct UnverifiedVotePayload {
     pub vote_message: UnverifiedVoteMessage,
     pub sender_bls_pubkey: PopVerified<PubkeyAffine>,
-    pub sender_identity_pubkey: Pubkey,
+    pub sender_identity_pubkey: NodePubkey,
     pub rank: u16,
     pub stake: NonZeroStake,
 }

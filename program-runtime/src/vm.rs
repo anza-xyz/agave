@@ -25,7 +25,7 @@ use {
     solana_svm_log_collector::ic_logger_msg,
     solana_svm_measure::measure::Measure,
     solana_transaction_context::IndexOfAccount,
-    std::{cell::RefCell, mem, time::Duration},
+    std::{cell::RefCell, mem, sync::LazyLock, time::Duration},
 };
 
 thread_local! {
@@ -88,17 +88,7 @@ unsafe fn configure_program_regions<C: ContextObject>(
         panic!("the regions vector must have at least three entries")
     };
     *ro_area = executable.get_ro_region();
-    let sbpf_version = executable.get_sbpf_version();
-    let config = executable.get_config();
-    *stack_area = MemoryRegion::new_gapped(
-        stack,
-        MM_STACK_START,
-        if sbpf_version.stack_frame_gaps() && config.enable_stack_frame_gaps {
-            config.stack_frame_size as u64
-        } else {
-            0
-        },
-    );
+    *stack_area = MemoryRegion::new(stack, MM_STACK_START);
     *heap_area = MemoryRegion::new(heap, MM_HEAP_START);
     mapping
         .initialize()
@@ -145,8 +135,6 @@ unsafe fn set_memory_context<'b>(
     accounts_metadata: Vec<SerializedAccountMetadata>,
     invoke_context: &mut InvokeContext<'b, 'b>,
     executable: &Executable<InvokeContext<'b, 'b>>,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
     let regions = [
@@ -164,10 +152,9 @@ unsafe fn set_memory_context<'b>(
             regions,
             executable.get_config(),
             executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
+            invoke_context
+                .transaction_context
+                .access_violation_handler(),
         )
     };
 
@@ -182,6 +169,25 @@ unsafe fn set_memory_context<'b>(
 }
 
 #[cfg_attr(feature = "svm-internal", qualifiers(pub))]
+/// The sBPF backend selected with the `AGAVE_SBPF_BACKEND` environment variable.
+///
+/// `"parrot"` compiles programs with the parrot JIT, `"parrot-interpreter"` runs them with the
+/// parrot interpreter without compiling them. Any other value, or none, selects the original
+/// JIT and interpreter. The variable is read once per process.
+pub fn sbpf_backend() -> &'static str {
+    static BACKEND: LazyLock<String> = LazyLock::new(|| {
+        let backend = std::env::var("AGAVE_SBPF_BACKEND").unwrap_or_default();
+        if backend == "parrot" || backend == "parrot-interpreter" {
+            log::warn!(
+                "AGAVE_SBPF_BACKEND={backend}: This run is using the experimental Parrot backend! \
+                 Feel free to experiment, but avoid running on staked nodes yet!"
+            );
+        }
+        backend
+    });
+    &BACKEND
+}
+
 pub fn execute<'a, 'b: 'a>(
     executable: &'a Executable<InvokeContext<'static, 'static>>,
     invoke_context: &'a mut InvokeContext<'b, 'b>,
@@ -273,18 +279,15 @@ pub fn execute<'a, 'b: 'a>(
         // SAFETY: The memory pointed to by regions is valid for the useful lifetime of
         // `invoke_context`, which in turn contains the `MemoryMapping` that allows access to this
         // memory.
-        set_memory_context(
-            regions,
-            accounts_metadata,
-            invoke_context,
-            executable,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )?
+        set_memory_context(regions, accounts_metadata, invoke_context, executable)?
     };
 
     let execution_result = {
-        let mut execution_mode = ExecutionMode::PreferJit;
+        let mut execution_mode = match sbpf_backend() {
+            "parrot-interpreter" => ExecutionMode::ParrotInterpreted,
+            // `PreferJit` runs whichever JIT compiled the program.
+            _ => ExecutionMode::PreferJit,
+        };
 
         #[cfg(feature = "sbpf-debugger")]
         if invoke_context.debug_port.is_some() {
@@ -366,7 +369,9 @@ pub fn execute<'a, 'b: 'a>(
         let this_call_us = this_call_ns / 1000;
         invoke_context.timings.execute_us += this_call_us;
         match execution_mode {
-            ExecutionMode::Interpreted => cache_entry.stats.interpreter_executed(this_call_us),
+            ExecutionMode::Interpreted | ExecutionMode::ParrotInterpreted => {
+                cache_entry.stats.interpreter_executed(this_call_us)
+            }
             ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
             ExecutionMode::PreferJit => { /* not actually executed? */ }
         }

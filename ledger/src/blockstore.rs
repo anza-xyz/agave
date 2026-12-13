@@ -3,6 +3,8 @@
 //! access read to a persistent file-based ledger.
 
 #[cfg(feature = "dev-context-only-utils")]
+use crossbeam_channel::bounded;
+#[cfg(feature = "dev-context-only-utils")]
 use trees::{Tree, TreeWalk};
 use {
     crate::{
@@ -36,7 +38,7 @@ use {
         unverified_vote_message::UnverifiedCertificate,
     },
     bytes::Bytes,
-    crossbeam_channel::{Receiver, Sender, TrySendError, bounded},
+    crossbeam_channel::{Receiver, Sender, TrySendError},
     dashmap::DashSet,
     itertools::Itertools,
     log::*,
@@ -119,7 +121,7 @@ pub use {
     rocksdb::properties as RocksProperties,
 };
 
-pub const MAX_REPLAY_WAKE_UP_SIGNALS: usize = 1;
+pub const SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY: usize = 1;
 pub const MAX_COMPLETED_SLOTS_IN_CHANNEL: usize = 100_000;
 /// Maximum queued UpdateParent notifications from blockstore insertion to replay.
 ///
@@ -149,7 +151,7 @@ type UpdateParentShredParentCache =
     LruCache<UpdateParentShredParentKey, /* parent used for shred filtering */ Slot>;
 
 struct SignalUpdates {
-    should_signal: bool,
+    has_shred_progress: bool,
     newly_completed_slots_with_last_index: Vec<(u64, u64)>,
     update_parent_signals: Vec<UpdateParentSignal>,
     /// Slots with a block location that had no shreds before this batch and
@@ -265,52 +267,6 @@ enum InsertCodingShredError {
     BlockstoreError(#[from] BlockstoreError),
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-pub enum PossibleDuplicateShred {
-    // The index of this shred conflicts with `slot_meta.last_index`
-    LastIndexConflict(
-        Shred,          // original
-        shred::Payload, // conflict
-    ),
-    // The coding shred has a conflict in the erasure_meta
-    ErasureConflict(
-        Shred,          // original
-        shred::Payload, // conflict
-    ),
-    // Merkle root conflict in the same fec set
-    MerkleRootConflict(
-        Shred,          // original
-        shred::Payload, // conflict
-    ),
-    // Same Merkle root but a different payload at the same index, before
-    // SIMD-0504 is effective for the slot
-    PayloadConflict(
-        Shred,          // incoming
-        shred::Payload, // stored
-    ),
-}
-
-impl PossibleDuplicateShred {
-    pub fn slot(&self) -> Slot {
-        match self {
-            Self::LastIndexConflict(shred, _) => shred.slot(),
-            Self::ErasureConflict(shred, _) => shred.slot(),
-            Self::MerkleRootConflict(shred, _) => shred.slot(),
-            Self::PayloadConflict(shred, _) => shred.slot(),
-        }
-    }
-
-    /// Returns the duplicate proof: the shred and the conflicting payload.
-    pub fn into_proof(self) -> (Shred, shred::Payload) {
-        match self {
-            Self::LastIndexConflict(shred, conflict)
-            | Self::ErasureConflict(shred, conflict)
-            | Self::MerkleRootConflict(shred, conflict)
-            | Self::PayloadConflict(shred, conflict) => (shred, conflict),
-        }
-    }
-}
-
 enum WorkingEntry<T> {
     Dirty(T), // Value has been modified with respect to the blockstore column
     Clean(T), // Value matches what is currently in the blockstore column
@@ -331,11 +287,6 @@ impl<T> AsRef<T> for WorkingEntry<T> {
     }
 }
 
-pub struct InsertResults {
-    completed_data_set_infos: Vec<CompletedDataSetInfo>,
-    duplicate_shreds: Vec<PossibleDuplicateShred>,
-}
-
 #[allow(clippy::large_enum_variant)]
 pub enum ConfirmedBlockComponent {
     EntryBatch(Vec<EntrySummary>),
@@ -352,7 +303,7 @@ pub struct VersionedConfirmedBlockWithComponents {
 ///
 /// Services such as the `WindowService` for a TVU, and `ReplayStage` for a TPU, piece together
 /// these sets by inserting shreds via direct or indirect calls to
-/// [`Blockstore::insert_shreds_handle_duplicate()`].
+/// [`Blockstore::insert_shreds_with_recovery()`].
 ///
 /// `solana_core::completed_data_sets_service::CompletedDataSetsService` is the main receiver of
 /// `CompletedDataSetInfo`.
@@ -364,9 +315,10 @@ pub struct CompletedDataSetInfo {
     pub indices: Range<u32>,
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 pub struct BlockstoreSignals {
     pub blockstore: Blockstore,
-    pub ledger_signal_receiver: Receiver<bool>,
+    pub shred_progress_receiver: Receiver<()>,
     pub completed_slots_receiver: CompletedSlotsReceiver,
     pub update_parent_receiver: UpdateParentReceiver,
 }
@@ -425,7 +377,8 @@ pub struct Blockstore {
     max_root: AtomicU64,
     insert_shreds_lock: Mutex<()>,
     switch_block_lock: SwitchBlockLock,
-    new_shreds_signals: Mutex<Vec<Sender<bool>>>,
+    /// Signals when an insert advances the contiguous shreds of a parent-connected slot.
+    shred_progress_signal: OnceLock<Sender<()>>,
     completed_slots_senders: Mutex<Vec<CompletedSlotsSender>>,
     slot_meta_topology_generation: AtomicU64,
     update_parent_signals: Mutex<Vec<UpdateParentSender>>,
@@ -487,7 +440,6 @@ struct ShredInsertionTracker<'batch> {
     // In-memory map that maintains the dirty copy of the index meta.  It will
     // later be written to `cf::Index` or `cf::AlternateIndex`
     index_working_set: HashMap<(BlockLocation, Slot), IndexMetaWorkingSetEntry>,
-    duplicate_shreds: Vec<PossibleDuplicateShred>,
     // Collection of the current blockstore writes which will be committed
     // atomically.
     write_batch: &'batch mut WriteBatch,
@@ -507,7 +459,6 @@ impl<'batch> ShredInsertionTracker<'batch> {
             merkle_root_metas: HashMap::new(),
             slot_meta_working_set: HashMap::new(),
             index_working_set: HashMap::new(),
-            duplicate_shreds: vec![],
             write_batch,
             index_meta_time_us: 0,
             newly_completed_data_sets: vec![],
@@ -592,7 +543,7 @@ impl ParentInfo {
         let parent_info = ParentInfo {
             parent_block: Block {
                 slot: parent_slot,
-                block_id: BlockId::from(slot_meta.parent_block_id),
+                block_id: slot_meta.parent_block_id,
             },
             replay_fec_set_index: slot_meta.replay_fec_set_index,
         };
@@ -727,6 +678,14 @@ impl Blockstore {
         &self.ledger_path
     }
 
+    /// Wires the channel used to signal when an insert advances the contiguous shreds of a
+    /// parent-connected slot.
+    pub fn set_shred_progress_signal(&self, sender: Sender<()>) {
+        self.shred_progress_signal
+            .set(sender)
+            .expect("shred progress signal already set");
+    }
+
     /// Wires the channel used to hand certificates recovered from blockstore to the BLS
     /// sigverifier.
     ///
@@ -757,6 +716,12 @@ impl Blockstore {
         self.first_shred_sender
             .set(sender)
             .expect("first shred sender already set");
+    }
+
+    /// Returns whether a first-shred notification sender has been registered.
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn has_first_shred_sender(&self) -> bool {
+        self.first_shred_sender.get().is_some()
     }
 
     /// Opens a Ledger in directory, provides "infinite" window of shreds
@@ -843,7 +808,7 @@ impl Blockstore {
             alt_data_shred_cf,
             alt_merkle_root_meta_cf,
 
-            new_shreds_signals: Mutex::default(),
+            shred_progress_signal: OnceLock::new(),
             completed_slots_senders: Mutex::default(),
             slot_meta_topology_generation: AtomicU64::default(),
             update_parent_signals: Mutex::default(),
@@ -863,23 +828,25 @@ impl Blockstore {
         Ok(blockstore)
     }
 
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn open_with_signal(
         ledger_path: &Path,
         options: BlockstoreOptions,
     ) -> Result<BlockstoreSignals> {
+        let (shred_progress_signal, shred_progress_receiver) =
+            bounded(SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY);
         let blockstore = Self::open_with_options(ledger_path, options)?;
-        let (ledger_signal_sender, ledger_signal_receiver) = bounded(MAX_REPLAY_WAKE_UP_SIGNALS);
+        blockstore.set_shred_progress_signal(shred_progress_signal);
         let (completed_slots_sender, completed_slots_receiver) =
             bounded(MAX_COMPLETED_SLOTS_IN_CHANNEL);
         let (update_parent_sender, update_parent_receiver) = bounded(MAX_UPDATE_PARENT_SIGNALS);
 
-        blockstore.add_new_shred_signal(ledger_signal_sender);
         blockstore.add_completed_slots_signal(completed_slots_sender);
         blockstore.add_update_parent_signal(update_parent_sender);
 
         Ok(BlockstoreSignals {
             blockstore,
-            ledger_signal_receiver,
+            shred_progress_receiver,
             completed_slots_receiver,
             update_parent_receiver,
         })
@@ -2159,7 +2126,7 @@ impl Blockstore {
             // leaf to be hashed with itself during tree construction).
             .chain(std::iter::once(Ok(hashv(&[
                 &parent_slot.to_le_bytes(),
-                parent_block_id.as_ref(),
+                parent_block_id.as_bytes(),
                 &fec_set_count.to_le_bytes(),
             ]))));
 
@@ -2235,7 +2202,7 @@ impl Blockstore {
         slot: Slot,
         location: BlockLocation,
         slot_metas: Option<&HashMap<(BlockLocation, Slot), SlotMetaWorkingSetEntry>>,
-    ) -> Result<Option<(Option<Slot>, Hash)>> {
+    ) -> Result<Option<(Option<Slot>, BlockId)>> {
         if let Some(working_entry) = slot_metas.and_then(|sm| sm.get(&(location, slot))) {
             // First check the tracker if available
             let entry = RefCell::borrow(&*working_entry.new_slot_meta);
@@ -2377,7 +2344,7 @@ impl Blockstore {
         pinnable_slice: &mut DBPinnableSlice<'db>,
         write_batch: &mut WriteBatch,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> Result<InsertResults> {
+    ) -> Result<Vec<CompletedDataSetInfo>> {
         let mut total_start = Measure::start("Total elapsed");
         write_batch.clear();
 
@@ -2423,7 +2390,7 @@ impl Blockstore {
         pinnable_slice: &mut DBPinnableSlice<'db>,
         write_batch: &mut WriteBatch,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> Result<InsertResults> {
+    ) -> Result<Vec<CompletedDataSetInfo>> {
         let shreds = shreds.into_iter();
         let mut shred_insertion_tracker = ShredInsertionTracker::new(shreds.len(), write_batch);
         shred_insertion_tracker.stricter_shred_validation_from = shred_recovery_context
@@ -2458,7 +2425,7 @@ impl Blockstore {
         self.compute_double_merkle_meta_for_newly_completed_slots(&mut shred_insertion_tracker)?;
 
         let SignalUpdates {
-            should_signal,
+            has_shred_progress,
             newly_completed_slots_with_last_index,
             update_parent_signals,
             first_shred_slots,
@@ -2481,11 +2448,11 @@ impl Blockstore {
         }
 
         send_signals(
-            &self.new_shreds_signals.lock().unwrap(),
+            self.shred_progress_signal.get(),
             &self.completed_slots_senders.lock().unwrap(),
             &self.update_parent_signals.lock().unwrap(),
             self.first_shred_sender.get(),
-            should_signal,
+            has_shred_progress,
             newly_completed_slots_with_last_index,
             update_parent_signals,
             first_shred_slots,
@@ -2493,32 +2460,22 @@ impl Blockstore {
 
         metrics.index_meta_time_us += shred_insertion_tracker.index_meta_time_us;
 
-        Ok(InsertResults {
-            completed_data_set_infos: shred_insertion_tracker.newly_completed_data_sets,
-            duplicate_shreds: shred_insertion_tracker.duplicate_shreds,
-        })
+        Ok(shred_insertion_tracker.newly_completed_data_sets)
     }
 
-    /// Simlar to `insert_shreds_at_location_handle_duplicate`  but always inserts
+    /// Similar to `insert_shreds_at_location` but always inserts
     /// shreds in the original column specified by `BlockLocation::Original`
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn insert_shreds_handle_duplicate<F>(
+    pub fn insert_shreds_with_recovery(
         &self,
         shreds: impl IntoIterator<Item = (Shred, /*is_repaired:*/ bool), IntoIter: ExactSizeIterator>,
         is_trusted: bool,
         shred_recovery_context: &mut ShredRecoveryContext,
-        handle_duplicate: &F,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> Result<Vec<CompletedDataSetInfo>>
-    where
-        F: Fn(PossibleDuplicateShred),
-    {
+    ) -> Result<Vec<CompletedDataSetInfo>> {
         let mut pinnable_slice = self.new_pinnable_slice();
         let mut write_batch = self.get_write_batch();
-        let InsertResults {
-            completed_data_set_infos,
-            duplicate_shreds,
-        } = self.do_insert_shreds(
+        self.do_insert_shreds(
             shreds
                 .into_iter()
                 .map(|(shred, is_repaired)| (shred, is_repaired, BlockLocation::Original, None)),
@@ -2527,13 +2484,7 @@ impl Blockstore {
             &mut pinnable_slice,
             &mut write_batch,
             metrics,
-        )?;
-
-        for shred in duplicate_shreds {
-            handle_duplicate(shred);
-        }
-
-        Ok(completed_data_set_infos)
+        )
     }
 
     /// Inserts `shreds` into the column specified by  the `BlockLocation`.
@@ -2542,23 +2493,16 @@ impl Blockstore {
     /// and handling duplicate shreds). Broadcast stage should instead call
     /// Blockstore::insert_shreds when inserting own shreds during leader slots.
     /// The pinnable slice and write batch can be reused across calls.
-    pub fn insert_shreds_at_location_handle_duplicate<'db, F>(
+    pub fn insert_shreds_at_location<'db>(
         &'db self,
         shreds: impl IntoIterator<Item = VerifiedShred, IntoIter: ExactSizeIterator>,
         is_trusted: bool,
         shred_recovery_context: &mut ShredRecoveryContext,
         pinnable_slice: &mut DBPinnableSlice<'db>,
         write_batch: &mut WriteBatch,
-        handle_duplicate: &F,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> Result<Vec<CompletedDataSetInfo>>
-    where
-        F: Fn(PossibleDuplicateShred),
-    {
-        let InsertResults {
-            completed_data_set_infos,
-            duplicate_shreds,
-        } = self.do_insert_shreds(
+    ) -> Result<Vec<CompletedDataSetInfo>> {
+        self.do_insert_shreds(
             shreds.into_iter().map(
                 |VerifiedShred {
                      shred,
@@ -2572,17 +2516,7 @@ impl Blockstore {
             pinnable_slice,
             write_batch,
             metrics,
-        )?;
-
-        for shred in duplicate_shreds {
-            handle_duplicate(shred);
-        }
-
-        Ok(completed_data_set_infos)
-    }
-
-    pub fn add_new_shred_signal(&self, s: Sender<bool>) {
-        self.new_shreds_signals.lock().unwrap().push(s);
+        )
     }
 
     pub fn add_completed_slots_signal(&self, s: CompletedSlotsSender) {
@@ -2605,16 +2539,7 @@ impl Blockstore {
         self.update_parent_signals.lock().unwrap().push(s);
     }
 
-    pub fn get_new_shred_signals_len(&self) -> usize {
-        self.new_shreds_signals.lock().unwrap().len()
-    }
-
-    pub fn get_new_shred_signal(&self, index: usize) -> Option<Sender<bool>> {
-        self.new_shreds_signals.lock().unwrap().get(index).cloned()
-    }
-
     pub fn drop_signal(&self) {
-        self.new_shreds_signals.lock().unwrap().clear();
         self.completed_slots_senders.lock().unwrap().clear();
         self.update_parent_signals.lock().unwrap().clear();
     }
@@ -2622,7 +2547,7 @@ impl Blockstore {
     /// Clear `slot` from the Blockstore
     ///
     /// This function currently requires `insert_shreds_lock`, as both
-    /// `clear_unconfirmed_slot()` and `insert_shreds_handle_duplicate()`
+    /// `clear_unconfirmed_slot()` and `insert_shreds_at_location()`
     /// try to perform read-modify-write operation on [`cf::SlotMeta`] column
     /// family.
     pub fn clear_unconfirmed_slot(&self, slot: Slot) {
@@ -2804,15 +2729,14 @@ impl Blockstore {
                 /*precomputed_merkle_root:*/ None,
             )
         });
-        let insert_results = self.do_insert_shreds(
+        self.do_insert_shreds(
             shreds,
             /*is_trusted:*/ true,
             /*shred_recovery_context:*/ None,
             pinnable_slice,
             write_batch,
             &mut BlockstoreInsertionMetrics::default(),
-        )?;
-        Ok(insert_results.completed_data_set_infos)
+        )
     }
 
     // Test-only function.
@@ -2831,15 +2755,14 @@ impl Blockstore {
                 /*precomputed_merkle_root:*/ None,
             )
         });
-        let insert_results = self.do_insert_shreds(
+        self.do_insert_shreds(
             shreds,
             is_trusted,
             /*shred_recovery_context:*/ None,
             &mut pinnable_slice,
             &mut write_batch,
             &mut BlockstoreInsertionMetrics::default(),
-        )?;
-        Ok(insert_results.completed_data_set_infos)
+        )
     }
 
     /// Create an entry to the specified `write_batch` that performs coding shred
@@ -2882,7 +2805,6 @@ impl Blockstore {
             merkle_root_metas,
             index_working_set,
             index_meta_time_us,
-            duplicate_shreds,
             write_batch,
             stricter_shred_validation_from,
             ..
@@ -2925,7 +2847,6 @@ impl Blockstore {
                         &shred,
                         merkle_root,
                         *stricter_shred_validation_from,
-                        duplicate_shreds,
                     ) {
                         return Err(InsertCodingShredError::InvalidShred);
                     }
@@ -2956,7 +2877,6 @@ impl Blockstore {
                     merkle_root_meta.as_ref(),
                     &shred,
                     merkle_root,
-                    duplicate_shreds,
                 ) {
                     return Err(InsertCodingShredError::InvalidShred);
                 }
@@ -2990,11 +2910,6 @@ impl Blockstore {
                              {erasure_set:?} {e}"
                         );
                     }
-
-                    duplicate_shreds.push(PossibleDuplicateShred::ErasureConflict(
-                        shred.clone(),
-                        conflicting_shred,
-                    ));
                 } else {
                     error!(
                         "Unable to find the conflicting coding shred that set {erasure_meta:?}. \
@@ -3115,7 +3030,6 @@ impl Blockstore {
             slot_meta_working_set,
             just_inserted_shreds,
             merkle_root_metas,
-            duplicate_shreds,
             index_meta_time_us,
             erasure_metas,
             write_batch,
@@ -3172,7 +3086,6 @@ impl Blockstore {
                         &shred,
                         merkle_root,
                         *stricter_shred_validation_from,
-                        duplicate_shreds,
                     ) {
                         return Err(InsertDataShredError::InvalidShred);
                     }
@@ -3210,7 +3123,6 @@ impl Blockstore {
                 just_inserted_shreds,
                 self.max_root(),
                 shred_source,
-                duplicate_shreds,
             ) {
                 return Err(InsertDataShredError::InvalidShred);
             }
@@ -3226,7 +3138,6 @@ impl Blockstore {
                     merkle_root_meta.as_ref(),
                     &shred,
                     merkle_root,
-                    duplicate_shreds,
                 ) {
                     // This indicates there is an alternate version of this block.
                     // Similar to the last index case above, we might never get all the
@@ -3356,8 +3267,7 @@ impl Blockstore {
     /// Returns true if there is no merkle root conflict between
     /// the existing `merkle_root_meta` and `shred`
     ///
-    /// Otherwise return false and if not already present, add duplicate proof to
-    /// `duplicate_shreds`.
+    /// Otherwise return false and, if not already present, store a duplicate proof.
     fn check_merkle_root_consistency(
         &self,
         just_inserted_shreds: &HashMap<(BlockLocation, ShredId), Shred>,
@@ -3366,7 +3276,6 @@ impl Blockstore {
         merkle_root_meta: &MerkleRootMeta,
         shred: &Shred,
         new_merkle_root: Option<Hash>,
-        duplicate_shreds: &mut Vec<PossibleDuplicateShred>,
     ) -> bool {
         if merkle_root_meta.merkle_root() == new_merkle_root {
             // No conflict, either both merkle shreds with same merkle root
@@ -3413,10 +3322,6 @@ impl Blockstore {
                     shred.erasure_set(),
                 );
             }
-            duplicate_shreds.push(PossibleDuplicateShred::MerkleRootConflict(
-                shred.clone(),
-                conflicting_shred,
-            ));
         }
         false
     }
@@ -3438,7 +3343,6 @@ impl Blockstore {
         shred: &Shred,
         new_merkle_root: Option<Hash>,
         stricter_shred_validation_from: Option<Slot>,
-        duplicate_shreds: &mut Vec<PossibleDuplicateShred>,
     ) -> bool {
         // The FEC set is fixed by the shred index, so a shred with a different
         // Merkle root than its FEC set is a duplicate.
@@ -3449,7 +3353,6 @@ impl Blockstore {
             merkle_root_meta,
             shred,
             new_merkle_root,
-            duplicate_shreds,
         ) {
             return false;
         }
@@ -3472,16 +3375,11 @@ impl Blockstore {
         {
             return true;
         }
-        if !self.has_duplicate_shreds_in_slot(slot) {
-            if let Err(err) =
+        if !self.has_duplicate_shreds_in_slot(slot)
+            && let Err(err) =
                 self.store_duplicate_slot(slot, existing_shred.clone(), shred.payload().clone())
-            {
-                warn!("Unable to store conflicting payload duplicate proof for {slot}: {err}");
-            }
-            duplicate_shreds.push(PossibleDuplicateShred::PayloadConflict(
-                shred.clone(),
-                existing_shred.clone(),
-            ));
+        {
+            warn!("Unable to store conflicting payload duplicate proof for {slot}: {err}");
         }
         false
     }
@@ -3494,7 +3392,6 @@ impl Blockstore {
         just_inserted_shreds: &HashMap<(BlockLocation, ShredId), Shred>,
         max_root: Slot,
         shred_source: ShredSource,
-        duplicate_shreds: &mut Vec<PossibleDuplicateShred>,
     ) -> bool {
         let shred_index = u64::from(shred.index());
         let slot = shred.slot();
@@ -3536,10 +3433,6 @@ impl Blockstore {
                 {
                     warn!("store duplicate error");
                 }
-                duplicate_shreds.push(PossibleDuplicateShred::LastIndexConflict(
-                    shred.clone(),
-                    ending_shred,
-                ));
             }
 
             datapoint_error!(
@@ -3585,10 +3478,6 @@ impl Blockstore {
                 {
                     warn!("store duplicate error");
                 }
-                duplicate_shreds.push(PossibleDuplicateShred::LastIndexConflict(
-                    shred.clone(),
-                    ending_shred,
-                ));
             }
 
             datapoint_error!(
@@ -5611,33 +5500,8 @@ impl Blockstore {
         self.dead_slots_cf.put(slot, &true)
     }
 
-    /// Marks a duplicate slot dead unless it is full, for external use.
-    pub fn set_dead_slot_if_duplicate_and_not_full(&self, slot: Slot) -> Result<()> {
-        let _lock = self.insert_shreds_lock.lock().unwrap();
-        if self.has_duplicate_shreds_in_slot(slot)
-            && !self.meta(slot)?.is_some_and(|meta| meta.is_full())
-        {
-            self.set_dead_slot(slot)?;
-        }
-        Ok(())
-    }
-
     pub fn remove_dead_slot(&self, slot: Slot) -> Result<()> {
         self.dead_slots_cf.delete(slot)
-    }
-
-    pub fn remove_slot_duplicate_proof(&self, slot: Slot) -> Result<()> {
-        self.duplicate_slots_cf.delete(slot)
-    }
-
-    pub fn get_first_duplicate_proof(&self) -> Option<(Slot, DuplicateSlotProof)> {
-        let mut iter = self
-            .duplicate_slots_cf
-            .iter(IteratorMode::From(0, IteratorDirection::Forward))
-            .unwrap();
-        iter.next().map(|(slot, proof_bytes)| {
-            (slot, cf::DuplicateSlots::deserialize(&proof_bytes).unwrap())
-        })
     }
 
     pub fn store_duplicate_slot<S, T>(&self, slot: Slot, shred1: S, shred2: T) -> Result<()>
@@ -6196,17 +6060,19 @@ impl Blockstore {
     /// - `write_batch`: the write batch which includes all the updates of the
     ///   the current write and ensures their atomicity.
     ///
-    /// On success, the function returns an Ok result with <should_signal,
-    /// newly_completed_slots> pair where:
-    ///  - `should_signal`: a boolean flag indicating whether to send signal.
-    ///  - `newly_completed_slots`: a subset of slot_meta_working_set which are
-    ///    newly completed.
+    /// On success, the function returns an Ok result with [`SignalUpdates`]:
+    ///  - `has_shred_progress`: whether an insert advanced the contiguous
+    ///    shreds of any parent-connected slot.
+    ///  - `newly_completed_slots_with_last_index`: slots in the original
+    ///    column that are newly completed, with their last shred index.
+    ///  - `update_parent_signals`: slots in the original column with a new
+    ///    `UpdateParent`.
     fn commit_slot_meta_working_set(
         &self,
         slot_meta_working_set: &HashMap<(BlockLocation, u64), SlotMetaWorkingSetEntry>,
         write_batch: &mut WriteBatch,
     ) -> Result<SignalUpdates> {
-        let mut should_signal = false;
+        let mut has_shred_progress = false;
         let mut newly_completed_slots_with_last_index = vec![];
         let mut update_parent_signals = Vec::new();
         let completed_slots_senders = self.completed_slots_senders.lock().unwrap();
@@ -6232,7 +6098,8 @@ impl Blockstore {
             }
             // Check if the working copy of the metadata has changed
             if Some(meta) != meta_backup.as_ref() {
-                should_signal = should_signal || slot_has_updates(meta, meta_backup);
+                has_shred_progress =
+                    has_shred_progress || slot_has_shred_progress(meta, meta_backup);
                 self.put_meta_in_batch(write_batch, slot, location, meta)?;
             }
 
@@ -6249,7 +6116,7 @@ impl Blockstore {
         }
 
         Ok(SignalUpdates {
-            should_signal,
+            has_shred_progress,
             newly_completed_slots_with_last_index,
             update_parent_signals,
             first_shred_slots: Vec::new(),
@@ -6536,25 +6403,23 @@ fn update_slot_meta<'a>(
 }
 
 fn send_signals(
-    new_shreds_signals: &[Sender<bool>],
+    shred_progress_signal: Option<&Sender<()>>,
     completed_slots_senders: &[Sender<Vec<u64>>],
     update_parent_senders: &[UpdateParentSender],
     first_shred_sender: Option<&FirstShredSender>,
-    should_signal: bool,
+    has_shred_progress: bool,
     newly_completed_slots: Vec<(u64, u64)>,
     update_parent_signals: Vec<UpdateParentSignal>,
     first_shred_slots: Vec<Slot>,
 ) {
-    if should_signal {
-        for signal in new_shreds_signals {
-            match signal.try_send(true) {
-                Ok(_) => {}
-                Err(TrySendError::Full(_)) => {
-                    trace!("replay wake up signal channel is full.")
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    trace!("replay wake up signal channel is disconnected.")
-                }
+    if has_shred_progress && let Some(sender) = shred_progress_signal {
+        match sender.try_send(()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                trace!("shred progress signal channel is full.")
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                trace!("shred progress signal channel is disconnected.")
             }
         }
     }
@@ -6648,19 +6513,19 @@ fn is_newly_completed_slot(slot_meta: &SlotMeta, backup_slot_meta: &Option<SlotM
             || slot_meta.consumed != backup_slot_meta.as_ref().unwrap().consumed)
 }
 
-/// Returns a boolean indicating whether a slot has received additional shreds
-/// that can be replayed since the previous update to the slot's SlotMeta.
-fn slot_has_updates(slot_meta: &SlotMeta, slot_meta_backup: &Option<SlotMeta>) -> bool {
-    // First, this slot's parent must be connected in order to even consider
-    // starting replay; otherwise, the replayed results may not be valid.
+/// Returns whether a parent-connected slot's contiguous shred range has advanced
+/// since the previous update to its SlotMeta.
+fn slot_has_shred_progress(slot_meta: &SlotMeta, slot_meta_backup: &Option<SlotMeta>) -> bool {
+    // First, this slot's parent must be connected so its shreds belong to a
+    // connected chain.
     slot_meta.is_parent_connected() &&
         // Then,
         // If the slot didn't exist in the db before, any consecutive shreds
-        // at the start of the slot are ready to be replayed.
+        // at the start of the slot count as progress.
         ((slot_meta_backup.is_none() && slot_meta.consumed != 0) ||
         // Or,
         // If the slot has more consecutive shreds than it last did from the
-        // last update, those shreds are new and also ready to be replayed.
+        // last update, those shreds also count as progress.
         (slot_meta_backup.is_some() && slot_meta_backup.as_ref().unwrap().consumed != slot_meta.consumed))
 }
 

@@ -12,7 +12,6 @@ edition = { workspace = true }
 crate-type = ["cdylib"]
 
 [dependencies]
-libsecp256k1 = { workspace = true }
 solana-hash = { workspace = true }
 solana-msg = { workspace = true }
 solana-program-entrypoint = { workspace = true }
