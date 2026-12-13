@@ -10265,6 +10265,7 @@ dependencies = [
  "solana-runtime",
  "solana-signature",
  "solana-signer",
+ "solana-streamer",
  "solana-system-interface",
  "solana-system-transaction",
  "solana-time-utils",

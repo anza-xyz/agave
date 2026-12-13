@@ -47,6 +47,7 @@ solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
 solana-nonce = { workspace = true, features = ["wincode"] }
 solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signer = { workspace = true }
+solana-streamer = { path = "../streamer", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-system-interface = { workspace = true }
 solana-system-transaction = { workspace = true }
 
