@@ -524,18 +524,17 @@ pub(crate) fn new_scan_accounts_reader<'a>() -> impl RequiredLenBufFileRead<'a> 
 
 #[cfg(test)]
 mod tests {
-    use {super::*, solana_account::accounts_equal, std::fs, tempfile::TempDir};
+    use {
+        super::*,
+        solana_account::{ReadableAccount, accounts_equal},
+        std::fs,
+        tempfile::TempDir,
+    };
 
     #[test]
     fn test_new_split_from_append_vec() {
         let temp_dir = TempDir::new().unwrap();
         let append_vec_path = temp_dir.path().join("12.34");
-        let file_size = [0, 0, 10_000, 222]
-            .into_iter()
-            .map(AppendVec::calculate_stored_size)
-            .sum();
-        let append_vec = AppendVec::new(&append_vec_path, file_size);
-
         let owner = Pubkey::default();
         let accounts = [
             (Pubkey::new_unique(), AccountSharedData::empty(1, &owner)),
@@ -557,6 +556,11 @@ mod tests {
                 ),
             ),
         ];
+        let file_size = accounts
+            .iter()
+            .map(|(_, account)| AppendVec::calculate_stored_size(account.data().len()))
+            .sum();
+        let append_vec = AppendVec::new(&append_vec_path, file_size);
         let dummy_slot = 12; // value isn't used
         append_vec
             .append_accounts(&(dummy_slot, accounts.as_slice()))

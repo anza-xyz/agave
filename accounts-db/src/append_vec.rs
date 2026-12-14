@@ -1547,6 +1547,41 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_accounts_includes_zero_lamport_default_pubkey() {
+        let temp_dir = TempDir::new().unwrap();
+        let owner = Pubkey::default();
+        let accounts = [
+            (Pubkey::new_unique(), AccountSharedData::empty(1, &owner)),
+            (Pubkey::default(), AccountSharedData::default()),
+            (Pubkey::new_unique(), AccountSharedData::empty(2, &owner)),
+        ];
+        let file_size = accounts
+            .iter()
+            .map(|(_, account)| AppendVec::calculate_stored_size(account.data().len()))
+            .sum();
+        let av = AppendVec::new(temp_dir.path().join("append_vec"), file_size);
+        av.append_accounts(&(0, accounts.as_slice())).unwrap();
+
+        let expected = accounts
+            .each_ref()
+            .map(|(key, account)| (*key, account.lamports()));
+        let mut with_data = Vec::new();
+        av.scan_accounts_stored_meta(|account| {
+            with_data.push((*account.pubkey(), account.lamports()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let mut without_data = Vec::new();
+        av.scan_stored_accounts_no_data(|account| {
+            without_data.push((*account.pubkey(), account.lamports()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(with_data, expected);
+        assert_eq!(without_data, expected);
+    }
+
+    #[test]
     fn test_append_vec_append_many() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("append_vec");
