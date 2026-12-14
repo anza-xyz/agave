@@ -4,7 +4,7 @@ use {
         transaction_state_container::StateContainer,
     },
     crate::banking_stage::{
-        consumer::ENTRY_OVERHEAD_BYTES,
+        consumer::{ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD},
         scheduler_messages::{
             ConsumeWork, FinishedConsumeWork, MaxAge, TransactionBatchId, TransactionId,
         },
@@ -215,11 +215,14 @@ impl<Tx> SchedulingCommon<Tx> {
             return Ok(0);
         }
 
+        let entry_bytes = self.batches.entry_bytes()[thread_index]
+            .saturating_sub(ENTRY_OVERHEAD_BYTES)
+            .saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
         let (ids, transactions, max_ages, cost) = self.batches.take_batch(thread_index);
 
-        let batch_id = self
-            .in_flight_tracker
-            .track_batch(ids.len(), cost, thread_index);
+        let batch_id =
+            self.in_flight_tracker
+                .track_batch(ids.len(), cost, entry_bytes, thread_index);
 
         let num_scheduled = ids.len();
         let work = ConsumeWork {

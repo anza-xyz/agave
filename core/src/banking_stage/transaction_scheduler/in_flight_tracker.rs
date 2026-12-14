@@ -10,6 +10,7 @@ pub struct InFlightTracker {
     num_in_flight_per_thread: Vec<usize>,
     cus_in_flight_per_thread: Vec<u64>,
     allocation_in_flight: u64,
+    entry_bytes_in_flight: u64,
     batches: HashMap<TransactionBatchId, BatchEntry>,
     batch_id_generator: BatchIdGenerator,
 }
@@ -18,6 +19,7 @@ struct BatchEntry {
     thread_id: ThreadId,
     num_transactions: usize,
     cost: TrackedCost,
+    entry_bytes: u64,
 }
 
 impl InFlightTracker {
@@ -26,6 +28,7 @@ impl InFlightTracker {
             num_in_flight_per_thread: vec![0; num_threads],
             cus_in_flight_per_thread: vec![0; num_threads],
             allocation_in_flight: 0,
+            entry_bytes_in_flight: 0,
             batches: HashMap::new(),
             batch_id_generator: BatchIdGenerator::default(),
         }
@@ -57,6 +60,7 @@ impl InFlightTracker {
         &mut self,
         num_transactions: usize,
         cost: TrackedCost,
+        entry_bytes: u64,
         thread_id: ThreadId,
     ) -> TransactionBatchId {
         let batch_id = self.batch_id_generator.next();
@@ -65,12 +69,14 @@ impl InFlightTracker {
         self.allocation_in_flight = self
             .allocation_in_flight
             .saturating_add(cost.allocated_accounts_data_size);
+        self.entry_bytes_in_flight = self.entry_bytes_in_flight.saturating_add(entry_bytes);
         self.batches.insert(
             batch_id,
             BatchEntry {
                 thread_id,
                 num_transactions,
                 cost,
+                entry_bytes,
             },
         );
 
@@ -88,6 +94,7 @@ impl InFlightTracker {
             thread_id,
             num_transactions,
             cost,
+            entry_bytes,
         }) = self.batches.remove(&batch_id)
         else {
             panic!("batch id {batch_id} is not being tracked");
@@ -97,6 +104,7 @@ impl InFlightTracker {
         self.allocation_in_flight = self
             .allocation_in_flight
             .saturating_sub(cost.allocated_accounts_data_size);
+        self.entry_bytes_in_flight = self.entry_bytes_in_flight.saturating_sub(entry_bytes);
 
         thread_id
     }
@@ -125,6 +133,7 @@ mod tests {
                 cost: 10_000,
                 allocated_accounts_data_size: 100,
             },
+            300,
             0,
         );
         assert!(in_flight_tracker.has_in_flight_transactions());
@@ -138,16 +147,19 @@ mod tests {
                 cost: 15_000,
                 allocated_accounts_data_size: 200,
             },
+            500,
             1,
         );
         assert_eq!(in_flight_tracker.num_in_flight_per_thread(), &[2, 1]);
         assert_eq!(in_flight_tracker.allocation_in_flight, 300);
+        assert_eq!(in_flight_tracker.entry_bytes_in_flight, 800);
         assert_eq!(
             in_flight_tracker.cus_in_flight_per_thread(),
             &[10_000, 15_000]
         );
 
         in_flight_tracker.complete_batch(batch_id_0);
+        assert_eq!(in_flight_tracker.entry_bytes_in_flight, 500);
         assert_eq!(in_flight_tracker.num_in_flight_per_thread(), &[0, 1]);
         assert_eq!(in_flight_tracker.cus_in_flight_per_thread(), &[0, 15_000]);
 
