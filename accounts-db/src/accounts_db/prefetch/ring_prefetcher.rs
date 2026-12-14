@@ -166,6 +166,7 @@ impl RingPrefetcher {
             return Ok(());
         }
         self.reader.submit()?;
+        self.reader.reap()?;
         while let Some(read) = self.reader.pop_completed() {
             // from push to completion, so it includes time queued
             let read_us = read.token.pushed().elapsed().as_micros() as u64;
@@ -184,7 +185,10 @@ impl RingPrefetcher {
                     );
                 }
                 Completed::NextRead(next_read) => match self.reader.try_push(next_read) {
-                    Ok(()) => self.reader.submit()?,
+                    Ok(()) => {
+                        self.reader.submit()?;
+                        self.reader.reap()?;
+                    }
                     // the reader is full, so drop this prefetch
                     Err(next_read) => self.drop_prefetch(next_read.token),
                 },

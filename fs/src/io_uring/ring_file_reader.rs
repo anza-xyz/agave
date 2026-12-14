@@ -68,15 +68,18 @@ impl<T> RingFileReader<T> {
             .map_err(|ReadOp(read)| read.expect("a read that was not pushed is still held"))
     }
 
-    /// Submits queued reads. Reads that complete during the submit are ready for `pop_completed`.
+    /// Submits queued reads
     pub fn submit(&mut self) -> io::Result<()> {
-        self.ring.submit()?;
-        self.ring.process_completions()
+        self.ring.submit()
     }
 
     /// Submits queued reads and waits up to `timeout` for a read to complete
     pub fn submit_and_wait(&mut self, timeout: Duration) -> io::Result<()> {
-        self.ring.submit_and_wait(1, Some(timeout))?;
+        self.ring.submit_and_wait(1, Some(timeout)).map(|_| ())
+    }
+
+    /// Takes the reads that completed, so they are ready for `pop_completed`
+    pub fn reap(&mut self) -> io::Result<()> {
         self.ring.process_completions()
     }
 
@@ -169,6 +172,7 @@ mod tests {
                 return completed;
             }
             reader.submit_and_wait(Duration::from_millis(10)).unwrap();
+            reader.reap().unwrap();
         }
     }
 
@@ -259,6 +263,7 @@ mod tests {
             while let Err(full) = reader.try_push(read) {
                 read = full;
                 reader.submit_and_wait(Duration::from_millis(10)).unwrap();
+                reader.reap().unwrap();
             }
         }
 
