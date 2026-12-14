@@ -523,8 +523,6 @@ mod tests {
         .unwrap();
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), noop_cost);
 
-        drop(batch);
-
         let (commit_results, _) = bank.load_execute_and_commit_transactions(
             &bank.prepare_batch_for_tests(vec![tx]),
             ExecutionRecordingConfig::new_single_setting(false),

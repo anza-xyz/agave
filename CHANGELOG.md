@@ -77,6 +77,8 @@ Release channels have their own copy of this changelog:
   aware that parrot is not yet production ready, so beware of enabling it on nodes with any
   meaningful amount of stake. Feedback is welcome.
 * Changed the default account storage file format to SplitFile.
+* Banking stage no longer takes bank account locks when executing transactions as leader.
+  External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
 
 ### CLI
 
