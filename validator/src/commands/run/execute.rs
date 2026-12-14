@@ -138,6 +138,13 @@ pub fn execute(
     let use_progress_bar = log_config.is_none();
     agave_logger::initialize_logging(logfile);
 
+    if matches.is_present("experimental_parrot_jit") {
+        solana_program_runtime::vm::enable_parrot_jit();
+    }
+    if matches.is_present("experimental_parrot_interpreter") {
+        solana_program_runtime::vm::enable_parrot_interpreter();
+    }
+
     cli::warn_for_deprecated_arguments(matches);
 
     info!("{} {}", crate_name!(), solana_version);

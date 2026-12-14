@@ -524,6 +524,7 @@ dependencies = [
  "solana-native-token",
  "solana-net-utils",
  "solana-perf",
+ "solana-program-runtime",
  "solana-pubkey 4.4.0",
  "solana-rayon-threadlimit",
  "solana-rent",

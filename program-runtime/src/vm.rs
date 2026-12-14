@@ -25,7 +25,12 @@ use {
     solana_svm_log_collector::ic_logger_msg,
     solana_svm_measure::measure::Measure,
     solana_transaction_context::IndexOfAccount,
-    std::{cell::RefCell, mem, sync::LazyLock, time::Duration},
+    std::{
+        cell::RefCell,
+        mem,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    },
 };
 
 thread_local! {
@@ -168,24 +173,37 @@ unsafe fn set_memory_context<'b>(
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
 }
 
-#[cfg_attr(feature = "svm-internal", qualifiers(pub))]
-/// The sBPF backend selected with the `AGAVE_SBPF_BACKEND` environment variable.
+static PARROT_JIT: AtomicBool = AtomicBool::new(false);
+static PARROT_INTERPRETER: AtomicBool = AtomicBool::new(false);
+
+const PARROT_WARNING: &str = "This run is using the experimental Parrot backend! Feel free to \
+                              experiment, but avoid running on staked nodes yet!";
+
+/// Compile programs with the experimental parrot JIT.
 ///
-/// `"parrot"` compiles programs with the parrot JIT, `"parrot-interpreter"` runs them with the
-/// parrot interpreter without compiling them. Any other value, or none, selects the original
-/// JIT and interpreter. The variable is read once per process.
-pub fn sbpf_backend() -> &'static str {
-    static BACKEND: LazyLock<String> = LazyLock::new(|| {
-        let backend = std::env::var("AGAVE_SBPF_BACKEND").unwrap_or_default();
-        if backend == "parrot" || backend == "parrot-interpreter" {
-            log::warn!(
-                "AGAVE_SBPF_BACKEND={backend}: This run is using the experimental Parrot backend! \
-                 Feel free to experiment, but avoid running on staked nodes yet!"
-            );
-        }
-        backend
-    });
-    &BACKEND
+/// Must be called before any program is loaded or executed.
+pub fn enable_parrot_jit() {
+    log::warn!("--experimental-parrot-jit: {PARROT_WARNING}");
+    PARROT_JIT.store(true, Ordering::Relaxed);
+}
+
+/// Run programs with the experimental parrot interpreter without compiling them. Takes precedence
+/// over [`enable_parrot_jit`].
+///
+/// Must be called before any program is loaded or executed.
+pub fn enable_parrot_interpreter() {
+    log::warn!("--experimental-parrot-interpreter: {PARROT_WARNING}");
+    PARROT_INTERPRETER.store(true, Ordering::Relaxed);
+}
+
+/// Whether programs should be compiled with the parrot JIT.
+pub fn parrot_jit_enabled() -> bool {
+    PARROT_JIT.load(Ordering::Relaxed) && !parrot_interpreter_enabled()
+}
+
+/// Whether programs should be run with the parrot interpreter (and not compiled at all).
+pub fn parrot_interpreter_enabled() -> bool {
+    PARROT_INTERPRETER.load(Ordering::Relaxed)
 }
 
 pub fn execute<'a, 'b: 'a>(
@@ -283,10 +301,11 @@ pub fn execute<'a, 'b: 'a>(
     };
 
     let execution_result = {
-        let mut execution_mode = match sbpf_backend() {
-            "parrot-interpreter" => ExecutionMode::ParrotInterpreted,
+        let mut execution_mode = if parrot_interpreter_enabled() {
+            ExecutionMode::ParrotInterpreted
+        } else {
             // `PreferJit` runs whichever JIT compiled the program.
-            _ => ExecutionMode::PreferJit,
+            ExecutionMode::PreferJit
         };
 
         #[cfg(feature = "sbpf-debugger")]

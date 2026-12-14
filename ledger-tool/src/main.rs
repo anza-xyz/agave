@@ -1581,6 +1581,21 @@ fn main() {
                 .help("Mode to recovery the ledger db write ahead log"),
         )
         .arg(
+            Arg::with_name("experimental_parrot_jit")
+                .long("experimental-parrot-jit")
+                .takes_value(false)
+                .global(true)
+                .conflicts_with("experimental_parrot_interpreter")
+                .help("Compile programs with the experimental Parrot JIT"),
+        )
+        .arg(
+            Arg::with_name("experimental_parrot_interpreter")
+                .long("experimental-parrot-interpreter")
+                .takes_value(false)
+                .global(true)
+                .help("Execute programs with the experimental Parrot interpreter"),
+        )
+        .arg(
             Arg::with_name("force_update_to_open")
                 .long("force-update-to-open")
                 .takes_value(false)
@@ -2252,6 +2267,13 @@ fn main() {
     agave_logger::initialize_logging(logfile);
 
     info!("{} {}", crate_name!(), solana_version::version!());
+
+    if matches.is_present("experimental_parrot_jit") {
+        solana_program_runtime::vm::enable_parrot_jit();
+    }
+    if matches.is_present("experimental_parrot_interpreter") {
+        solana_program_runtime::vm::enable_parrot_interpreter();
+    }
 
     let ledger_path = PathBuf::from(value_t_or_exit!(matches, "ledger_path", String));
 

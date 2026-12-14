@@ -729,6 +729,25 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(|s| is_within_range(s, 1..))
             .help("Number of jemalloc arenas shared by replay and banking."),
     )
+    .arg(
+        Arg::with_name("experimental_parrot_jit")
+            .long("experimental-parrot-jit")
+            .takes_value(false)
+            .conflicts_with("experimental_parrot_interpreter")
+            .help(
+                "Compile programs with the experimental Parrot JIT. Not production ready; avoid \
+                 enabling on staked nodes",
+            ),
+    )
+    .arg(
+        Arg::with_name("experimental_parrot_interpreter")
+            .long("experimental-parrot-interpreter")
+            .takes_value(false)
+            .help(
+                "Execute programs with the experimental Parrot interpreter. Not production ready; \
+                 avoid enabling on staked nodes",
+            ),
+    )
     .args(&pub_sub_config::args(/*test_validator:*/ false))
     .args(&json_rpc_config::args())
     .args(&rpc_bigtable_config::args())
