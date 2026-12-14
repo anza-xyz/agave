@@ -134,6 +134,17 @@ default_cargo_audit_extra_args=(
   # Solution:  Upgrade to >=1.0.156
   # Agave Ok:  nothing deserializes JSON into a map with a bool key type.
   --ignore RUSTSEC-2026-0659
+
+  # Crate:     ecdsa
+  # Version:   0.17.0
+  # Title:     P-521 prehash signing reuses the RFC 6979 nonce and discloses the private key
+  # Date:      2026-12-09
+  # ID:        RUSTSEC-2026-0675
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0675
+  # Solution:  Upgrade to >=0.17.1
+  # Agave Ok:  ecdsa is only used through k256 (secp256k1). Its order is byte-aligned, so the
+  # prehash bit-window bug cannot occur; it needs P-521, which is not in the build.
+  --ignore RUSTSEC-2026-0675
 )
 
 xtask_cargo_audit_extra_args=(
