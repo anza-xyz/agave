@@ -53,7 +53,6 @@ mod sysvar_account;
 pub mod sysvar_account;
 pub mod test_utils;
 pub mod transaction_balances;
-pub mod transaction_batch;
 pub mod transaction_execution;
 pub mod validated_block_finalization;
 pub mod validated_reward_certificate;

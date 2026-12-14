@@ -78,7 +78,6 @@ use {
         },
         status_cache::{SlotDelta, StatusCache},
         sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
-        transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
     accounts_lt_hash::AccountsLtHashAsyncProgress,
     agave_bls_cert_verify::cert_verify::{self, Error as CertVerifyError},
@@ -201,8 +200,7 @@ use {
     solana_sysvar::{self as sysvar, last_restart_slot::LastRestartSlot},
     solana_sysvar_id::SysvarId,
     solana_transaction::{
-        Transaction, TransactionVerificationMode,
-        sanitized::{MessageHash, SanitizedTransaction},
+        Transaction, TransactionVerificationMode, sanitized::MessageHash,
         versioned::VersionedTransaction,
     },
     solana_transaction_context::{
@@ -372,6 +370,18 @@ pub struct LoadAndExecuteTransactionsOutput {
     pub processed_counts: ProcessedTransactionCounts,
     // Balances accumulated for TransactionStatusSender when transaction
     // balance recording is enabled.
+    pub balance_collector: Option<BalanceCollector>,
+}
+
+pub struct LoadAndExecuteTransactionOutput {
+    pub processing_result: TransactionProcessingResult,
+    pub balance_collector: Option<BalanceCollector>,
+}
+
+pub struct LoadExecuteAndCommitTransactionOutput {
+    // Holds the transaction's one commit result, kept in a `Vec` so it can be passed to
+    // `TransactionStatusSender` without reallocating.
+    pub commit_results: Vec<TransactionCommitResult>,
     pub balance_collector: Option<BalanceCollector>,
 }
 
@@ -1043,18 +1053,56 @@ pub struct TxExecutionGuard<'a> {
     _lock_guard: RwLockReadGuard<'a, ()>,
 }
 
+pub struct ValidatedBatch<'a, Tx> {
+    transactions: &'a [Tx],
+    validation_results: Vec<Result<()>>,
+}
+
+impl<Tx> ValidatedBatch<'_, Tx> {
+    pub fn transactions(&self) -> &[Tx] {
+        self.transactions
+    }
+
+    pub fn validation_results(&self) -> &[Result<()>] {
+        &self.validation_results
+    }
+}
+
 impl TxExecutionGuard<'_> {
     /// Loads and executes transactions against the Bank that admitted this guard.
     pub fn load_and_execute_transactions(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        batch: &ValidatedBatch<impl TransactionWithMeta>,
         max_age: usize,
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
     ) -> LoadAndExecuteTransactionsOutput {
         self.bank.do_load_and_execute_transactions(
-            batch,
+            batch.transactions,
+            &batch.validation_results,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+        )
+    }
+
+    fn load_and_execute_transaction(
+        &self,
+        transaction: &impl TransactionWithMeta,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+    ) -> LoadAndExecuteTransactionsOutput {
+        let tx_account_lock_limits = self.bank.get_transaction_account_lock_limits();
+        let lock_result = tx_account_lock_limits
+            .for_version(transaction.version())
+            .and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
+        self.bank.do_load_and_execute_transactions(
+            slice::from_ref(transaction),
+            slice::from_ref(&lock_result),
             max_age,
             timings,
             error_counters,
@@ -3860,86 +3908,33 @@ impl Bank {
         }
     }
 
-    /// Prepare a transaction batch from a list of versioned transactions from
-    /// an entry. Used for tests only.
-    pub fn prepare_entry_batch(
+    /// Validates account locks, failing transactions that duplicate a prior message hash in the
+    /// batch. The caller must ensure no conflicting transactions execute concurrently.
+    pub fn validate_batch<'a, Tx: TransactionWithMeta>(
         &self,
-        txs: impl IntoIterator<Item = VersionedTransaction>,
-    ) -> Result<TransactionBatch<'_, '_, RuntimeTransaction<SanitizedTransaction>>> {
-        let sanitized_txs = txs
-            .into_iter()
-            .map(|tx| {
-                RuntimeTransaction::try_create(
-                    tx,
-                    MessageHash::Compute,
-                    self,
-                    self.get_reserved_account_keys(),
-                )
+        transactions: &'a [Tx],
+        earlier_results: impl Iterator<Item = Result<()>>,
+    ) -> ValidatedBatch<'a, Tx> {
+        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
+        let mut batch_message_hashes = AHashSet::with_capacity(transactions.len());
+        let validation_results = transactions
+            .iter()
+            .zip(earlier_results)
+            .map(|(tx, earlier_result)| {
+                earlier_result?;
+                // `HashSet::insert()` returns `true` when the value does *not* already exist
+                if !batch_message_hashes.insert(tx.message_hash()) {
+                    return Err(TransactionError::AlreadyProcessed);
+                }
+                let limit = tx_account_lock_limits.for_version(tx.version())?;
+                validate_account_locks(tx.account_keys(), limit)
             })
-            .collect::<Result<Vec<_>>>()?;
-        let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
-            .collect();
-        Ok(TransactionBatch::new(
-            lock_results,
-            self,
-            OwnedOrBorrowed::Owned(sanitized_txs),
-        ))
-    }
-
-    /// Validates account locks without taking them, failing transactions that duplicate a prior
-    /// message hash in the batch.
-    fn validate_account_locks_with_results<'a>(
-        &self,
-        txs: &'a [impl TransactionWithMeta],
-        tx_results: impl Iterator<Item = Result<()>> + 'a,
-    ) -> impl Iterator<Item = Result<()>> + 'a {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-        let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
-        txs.iter().zip(tx_results).map(move |(tx, tx_result)| {
-            tx_result?;
-            // `HashSet::insert()` returns `true` when the value does *not* already exist
-            if !batch_message_hashes.insert(tx.message_hash()) {
-                return Err(TransactionError::AlreadyProcessed);
-            }
-            let limit = tx_account_lock_limits.for_version(tx.version())?;
-            validate_account_locks(tx.account_keys(), limit)
-        })
-    }
-
-    /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
-    /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
-    /// concurrently.
-    pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
-        &'a self,
-        transactions: &'b [Tx],
-        transaction_results: impl Iterator<Item = Result<()>>,
-    ) -> TransactionBatch<'a, 'b, Tx> {
-        TransactionBatch::new(
-            self.validate_account_locks_with_results(transactions, transaction_results)
-                .collect(),
-            self,
-            OwnedOrBorrowed::Borrowed(transactions),
-        )
-    }
-
-    /// Prepare a transaction batch from a single transaction without locking accounts
-    pub fn prepare_unlocked_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
-        &'a self,
-        transaction: &'a Tx,
-    ) -> TransactionBatch<'a, 'a, Tx> {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-        let limit = tx_account_lock_limits.for_version(transaction.version());
-        let lock_result =
-            limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
-        TransactionBatch::new(
-            vec![lock_result],
-            self,
-            OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
-        )
+            .collect::<Vec<_>>();
+        assert_eq!(transactions.len(), validation_results.len());
+        ValidatedBatch {
+            transactions,
+            validation_results,
+        }
     }
 
     pub fn resanitize_transaction_minimally(
@@ -3998,15 +3993,13 @@ impl Bank {
         let account_keys = transaction.account_keys();
         let number_of_accounts = account_keys.len();
         let account_overrides = self.get_account_overrides_for_simulation(&account_keys);
-        let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
         let mut timings = ExecuteTimings::default();
 
-        let LoadAndExecuteTransactionsOutput {
-            mut processing_results,
+        let LoadAndExecuteTransactionOutput {
+            processing_result,
             balance_collector,
-            ..
-        } = self.load_and_execute_transactions(
-            &batch,
+        } = self.load_and_execute_transaction(
+            transaction,
             // After simulation, transactions will need to be forwarded to the leader
             // for processing. During forwarding, the transaction could expire if the
             // delay is not accounted for.
@@ -4034,9 +4027,6 @@ impl Bank {
 
         debug!("simulate_transaction: {timings:?}");
 
-        let processing_result = processing_results
-            .pop()
-            .unwrap_or(Err(TransactionError::InvalidProgramForExecution));
         let (
             post_simulation_accounts,
             result,
@@ -4167,10 +4157,10 @@ impl Bank {
 
     pub fn collect_balances(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transactions: &[impl TransactionWithMeta],
     ) -> TransactionBalances {
         let mut balances: TransactionBalances = vec![];
-        for transaction in batch.sanitized_transactions() {
+        for transaction in transactions {
             let mut transaction_balances: Vec<u64> = vec![];
             for account_key in transaction.account_keys().iter() {
                 transaction_balances.push(self.get_balance(account_key));
@@ -4180,52 +4170,54 @@ impl Bank {
         balances
     }
 
-    fn cancelled_load_and_execute_tx_batch(
-        batch: &TransactionBatch<impl TransactionWithMeta>,
-    ) -> LoadAndExecuteTransactionsOutput {
-        LoadAndExecuteTransactionsOutput {
-            processing_results: std::iter::repeat_with(|| Err(TransactionError::CommitCancelled))
-                .take(batch.sanitized_transactions().len())
-                .collect(),
-            processed_counts: ProcessedTransactionCounts::default(),
-            balance_collector: None,
-        }
-    }
-
-    /// Loads and executes transactions after acquiring an execution token for this Bank.
-    pub fn load_and_execute_transactions(
+    /// Loads and executes a transaction after acquiring an execution token for this Bank.
+    pub fn load_and_execute_transaction(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transaction: &impl TransactionWithMeta,
         max_age: usize,
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
-    ) -> LoadAndExecuteTransactionsOutput {
+    ) -> LoadAndExecuteTransactionOutput {
         let Some(execution_guard) = self.try_enter_transaction_execution() else {
-            return Self::cancelled_load_and_execute_tx_batch(batch);
+            return LoadAndExecuteTransactionOutput {
+                processing_result: Err(TransactionError::CommitCancelled),
+                balance_collector: None,
+            };
         };
-        execution_guard.load_and_execute_transactions(
-            batch,
+        let LoadAndExecuteTransactionsOutput {
+            processing_results,
+            balance_collector,
+            ..
+        } = execution_guard.load_and_execute_transaction(
+            transaction,
             max_age,
             timings,
             error_counters,
             processing_config,
-        )
+        );
+        let processing_result = processing_results
+            .into_iter()
+            .next()
+            .expect("one transaction was executed");
+        LoadAndExecuteTransactionOutput {
+            processing_result,
+            balance_collector,
+        }
     }
 
     fn do_load_and_execute_transactions(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        sanitized_txs: &[impl TransactionWithMeta],
+        validation_results: &[Result<()>],
         max_age: usize,
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
     ) -> LoadAndExecuteTransactionsOutput {
-        let sanitized_txs = batch.sanitized_transactions();
-
         let (check_results, check_us) = measure_us!(self.check_transactions_before_execution(
             sanitized_txs,
-            batch.lock_results(),
+            validation_results,
             max_age,
             error_counters,
         ));
@@ -4715,35 +4707,39 @@ impl Bank {
         self.cluster_type.unwrap()
     }
 
-    /// Process a batch of transactions.
-    #[must_use]
-    pub fn load_execute_and_commit_transactions(
+    /// Process a transaction.
+    pub fn load_execute_and_commit_transaction(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transaction: &impl TransactionWithMeta,
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
-    ) -> (Vec<TransactionCommitResult>, Option<BalanceCollector>) {
-        self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
-            recording_config,
-            timings,
-            log_messages_bytes_limit,
-            None::<fn(&_) -> _>,
-        )
-        .unwrap()
+    ) -> TransactionCommitResult {
+        let LoadExecuteAndCommitTransactionOutput { commit_results, .. } = self
+            .do_load_execute_and_commit_transaction_with_pre_commit_callback(
+                transaction,
+                recording_config,
+                timings,
+                log_messages_bytes_limit,
+                None::<fn(&_) -> _>,
+            )
+            .unwrap();
+        commit_results
+            .into_iter()
+            .next()
+            .expect("one transaction was committed")
     }
 
-    pub fn load_execute_and_commit_transactions_with_pre_commit_callback(
+    pub fn load_execute_and_commit_transaction_with_pre_commit_callback(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transaction: &impl TransactionWithMeta,
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
-        pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
-    ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
-        self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
+        pre_commit_callback: impl FnOnce(&TransactionProcessingResult) -> Result<()>,
+    ) -> Result<LoadExecuteAndCommitTransactionOutput> {
+        self.do_load_execute_and_commit_transaction_with_pre_commit_callback(
+            transaction,
             recording_config,
             timings,
             log_messages_bytes_limit,
@@ -4751,63 +4747,80 @@ impl Bank {
         )
     }
 
-    fn do_load_execute_and_commit_transactions_with_pre_commit_callback(
+    fn do_load_execute_and_commit_transaction_with_pre_commit_callback(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transaction: &impl TransactionWithMeta,
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
         log_messages_bytes_limit: Option<usize>,
-        pre_commit_callback: Option<impl FnOnce(&[TransactionProcessingResult]) -> Result<()>>,
-    ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
-        let execution_guard = self.try_enter_transaction_execution();
+        pre_commit_callback: Option<impl FnOnce(&TransactionProcessingResult) -> Result<()>>,
+    ) -> Result<LoadExecuteAndCommitTransactionOutput> {
+        let Some(execution_guard) = self.try_enter_transaction_execution() else {
+            if let Some(pre_commit_callback) = pre_commit_callback {
+                let () = pre_commit_callback(&Err(TransactionError::CommitCancelled))?;
+            }
+            return Ok(LoadExecuteAndCommitTransactionOutput {
+                commit_results: vec![Err(TransactionError::CommitCancelled)],
+                balance_collector: None,
+            });
+        };
         let LoadAndExecuteTransactionsOutput {
             processing_results,
             processed_counts,
             balance_collector,
-        } = if let Some(execution_guard) = execution_guard.as_ref() {
-            execution_guard.load_and_execute_transactions(
-                batch,
-                self.max_processing_age(),
-                timings,
-                &mut TransactionErrorMetrics::default(),
-                TransactionProcessingConfig {
-                    account_overrides: None,
-                    log_messages_bytes_limit,
-                    limit_to_load_programs: false,
-                    recording_config,
-                    drop_on_failure: false,
-                    all_or_nothing: false,
-                    strict_nonce_size_check: false,
-                    drop_noop_transactions: false,
-                    drop_bail_out_transactions: false,
-                },
-            )
-        } else {
-            Self::cancelled_load_and_execute_tx_batch(batch)
-        };
+        } = execution_guard.load_and_execute_transaction(
+            transaction,
+            self.max_processing_age(),
+            timings,
+            &mut TransactionErrorMetrics::default(),
+            TransactionProcessingConfig {
+                account_overrides: None,
+                log_messages_bytes_limit,
+                limit_to_load_programs: false,
+                recording_config,
+                drop_on_failure: false,
+                all_or_nothing: false,
+                strict_nonce_size_check: false,
+                drop_noop_transactions: false,
+                drop_bail_out_transactions: false,
+            },
+        );
 
         if let Some(pre_commit_callback) = pre_commit_callback {
-            let () = pre_commit_callback(&processing_results)?;
+            let processing_result = processing_results
+                .first()
+                .expect("one transaction was executed");
+            let () = pre_commit_callback(processing_result)?;
         }
 
-        let commit_results = if let Some(execution_guard) = execution_guard.as_ref() {
-            execution_guard.commit_transactions(
-                batch.sanitized_transactions(),
-                processing_results,
-                &processed_counts,
-                timings,
-            )
-        } else {
-            Self::create_commit_results(processing_results)
-        };
+        let commit_results = execution_guard.commit_transactions(
+            slice::from_ref(transaction),
+            processing_results,
+            &processed_counts,
+            timings,
+        );
         drop(execution_guard);
-        Ok((commit_results, balance_collector))
+        Ok(LoadExecuteAndCommitTransactionOutput {
+            commit_results,
+            balance_collector,
+        })
     }
 
-    /// Process a Transaction. This is used for unit tests and simply calls the vector
-    /// Bank::process_transactions method.
+    /// Process a Transaction. This is used for unit tests.
     pub fn process_transaction(&self, tx: &Transaction) -> Result<()> {
-        self.try_process_transactions(std::iter::once(tx))?[0].clone()
+        let transaction = RuntimeTransaction::try_create(
+            VersionedTransaction::from(tx.clone()),
+            MessageHash::Compute,
+            self,
+            self.get_reserved_account_keys(),
+        )?;
+        let commit_result = self.load_execute_and_commit_transaction(
+            &transaction,
+            ExecutionRecordingConfig::new_single_setting(false),
+            &mut ExecuteTimings::default(),
+            None,
+        );
+        commit_result.and_then(|committed_tx| committed_tx.status)
     }
 
     /// Process a Transaction and store metadata. This is used for tests and the banks services. It
@@ -4816,10 +4829,15 @@ impl Bank {
         &self,
         tx: impl Into<VersionedTransaction>,
     ) -> Result<CommittedTransaction> {
-        let batch = self.prepare_entry_batch(std::iter::once(tx.into()))?;
+        let transaction = RuntimeTransaction::try_create(
+            tx.into(),
+            MessageHash::Compute,
+            self,
+            self.get_reserved_account_keys(),
+        )?;
 
-        let (mut commit_results, ..) = self.load_execute_and_commit_transactions(
-            &batch,
+        self.load_execute_and_commit_transaction(
+            &transaction,
             ExecutionRecordingConfig {
                 enable_cpi_recording: false,
                 enable_log_recording: true,
@@ -4828,12 +4846,10 @@ impl Bank {
             },
             &mut ExecuteTimings::default(),
             Some(1000 * 1000),
-        );
-
-        commit_results.remove(0)
+        )
     }
 
-    /// Process multiple transaction in a single batch. This is used for benches and unit tests.
+    /// Process multiple transactions one at a time. This is used for benches and unit tests.
     /// Short circuits if any of the transactions do not pass sanitization checks.
     pub fn try_process_transactions<'a>(
         &self,
@@ -4842,31 +4858,36 @@ impl Bank {
         self.try_process_entry_transactions(txs.map(|tx| VersionedTransaction::from(tx.clone())))
     }
 
-    /// Process multiple transaction in a single batch. This is used for benches and unit tests.
+    /// Process multiple transactions one at a time. This is used for benches and unit tests.
     /// Short circuits if any of the transactions do not pass sanitization checks.
     pub fn try_process_entry_transactions(
         &self,
         txs: impl IntoIterator<Item = VersionedTransaction>,
     ) -> Result<Vec<Result<()>>> {
-        let batch = self.prepare_entry_batch(txs)?;
-        Ok(self.process_transaction_batch(&batch))
-    }
-
-    #[must_use]
-    fn process_transaction_batch(
-        &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
-    ) -> Vec<Result<()>> {
-        self.load_execute_and_commit_transactions(
-            batch,
-            ExecutionRecordingConfig::new_single_setting(false),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0
-        .into_iter()
-        .map(|commit_result| commit_result.and_then(|committed_tx| committed_tx.status))
-        .collect()
+        let transactions = txs
+            .into_iter()
+            .map(|tx| {
+                RuntimeTransaction::try_create(
+                    tx,
+                    MessageHash::Compute,
+                    self,
+                    self.get_reserved_account_keys(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let results = transactions
+            .iter()
+            .map(|transaction| {
+                let commit_result = self.load_execute_and_commit_transaction(
+                    transaction,
+                    ExecutionRecordingConfig::new_single_setting(false),
+                    &mut ExecuteTimings::default(),
+                    None,
+                );
+                commit_result.and_then(|committed_tx| committed_tx.status)
+            })
+            .collect();
+        Ok(results)
     }
 
     /// Create, sign, and process a Transaction from `keypair` to `to` of
@@ -6852,7 +6873,7 @@ impl Bank {
     /// execution.
     ///
     /// **Important:** The returned bank must be inserted into a
-    /// [`BankForks`] before calling `load_and_execute_transactions`,
+    /// [`BankForks`] before calling `load_and_execute_transaction`,
     /// because the program cache requires a `ForkGraph` to be present.
     pub fn new_for_txn_tests(
         bank_rc: BankRc,
@@ -6888,7 +6909,7 @@ impl Bank {
     /// (epoch processing, sysvar updates, LT hash cache).
     ///
     /// **Important:** The returned bank must be inserted into a
-    /// [`BankForks`] before calling `load_and_execute_transactions`,
+    /// [`BankForks`] before calling `load_execute_and_commit_transaction`,
     /// because the program cache requires a `ForkGraph` to be present.
     pub fn new_for_block_tests(
         bank_rc: BankRc,
@@ -7057,24 +7078,6 @@ impl Bank {
             .clone_without_scheduler()
     }
 
-    /// Prepare a transaction batch from a list of legacy transactions. Used for tests only.
-    pub fn prepare_batch_for_tests(
-        &self,
-        txs: Vec<Transaction>,
-    ) -> TransactionBatch<'_, '_, RuntimeTransaction<SanitizedTransaction>> {
-        let sanitized_txs = txs
-            .into_iter()
-            .map(RuntimeTransaction::from_transaction_for_tests)
-            .collect::<Vec<_>>();
-        let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
-            .collect();
-        TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Owned(sanitized_txs))
-    }
-
     /// Set the initial accounts data size
     /// NOTE: This fn is *ONLY FOR TESTS*
     pub fn set_accounts_data_size_initial_for_tests(&mut self, amount: u64) {
@@ -7087,7 +7090,7 @@ impl Bank {
         self.update_accounts_data_size_delta_off_chain(amount)
     }
 
-    /// Process multiple transaction in a single batch. This is used for benches and unit tests.
+    /// Process multiple transactions one at a time. This is used for benches and unit tests.
     ///
     /// # Panics
     ///
@@ -7100,7 +7103,7 @@ impl Bank {
         self.try_process_transactions(txs).unwrap()
     }
 
-    /// Process entry transactions in a single batch. This is used for benches and unit tests.
+    /// Process entry transactions one at a time. This is used for benches and unit tests.
     ///
     /// # Panics
     ///

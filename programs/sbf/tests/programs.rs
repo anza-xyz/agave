@@ -73,6 +73,7 @@ use {
         genesis_utils::{GenesisConfigInfo, create_genesis_config_with_default_rent},
         loader_utils::create_program,
     },
+    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
     solana_sbf_rust_invoke_dep::*,
     solana_sdk_ids::sysvar::{self, clock, rent},
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable},
@@ -191,22 +192,17 @@ fn process_transaction_and_record_inner(
 
 #[cfg(any(feature = "sbf_c", feature = "sbf_rust"))]
 fn load_execute_and_commit_transaction(bank: &Bank, tx: Transaction) -> TransactionCommitResult {
-    let txs = vec![tx];
-    let tx_batch = bank.prepare_batch_for_tests(txs);
-    let mut commit_results = bank
-        .load_execute_and_commit_transactions(
-            &tx_batch,
-            ExecutionRecordingConfig {
-                enable_cpi_recording: true,
-                enable_log_recording: true,
-                enable_return_data_recording: false,
-                enable_transaction_balance_recording: false,
-            },
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
-    commit_results.pop().unwrap()
+    bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(tx),
+        ExecutionRecordingConfig {
+            enable_cpi_recording: true,
+            enable_log_recording: true,
+            enable_return_data_recording: false,
+            enable_transaction_balance_recording: false,
+        },
+        &mut ExecuteTimings::default(),
+        None,
+    )
 }
 
 #[cfg(feature = "sbf_rust")]
@@ -5032,21 +5028,17 @@ fn test_function_call_args() {
 
     let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
 
-    let txs = vec![tx];
-    let tx_batch = bank.prepare_batch_for_tests(txs);
-    let result = bank
-        .load_execute_and_commit_transactions(
-            &tx_batch,
-            ExecutionRecordingConfig {
-                enable_cpi_recording: false,
-                enable_log_recording: false,
-                enable_return_data_recording: true,
-                enable_transaction_balance_recording: false,
-            },
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let result = bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(tx),
+        ExecutionRecordingConfig {
+            enable_cpi_recording: false,
+            enable_log_recording: false,
+            enable_return_data_recording: true,
+            enable_transaction_balance_recording: false,
+        },
+        &mut ExecuteTimings::default(),
+        None,
+    );
 
     fn verify_many_args(input: &InputData) -> i64 {
         let a = input
@@ -5066,13 +5058,7 @@ fn test_function_call_args() {
             .0
     }
 
-    let return_data = &result[0]
-        .as_ref()
-        .unwrap()
-        .return_data
-        .as_ref()
-        .unwrap()
-        .data;
+    let return_data = &result.as_ref().unwrap().return_data.as_ref().unwrap().data;
     let decoded: OutputData = from_slice::<OutputData>(return_data).unwrap();
     assert_eq!(
         decoded.res_128,

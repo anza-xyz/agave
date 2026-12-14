@@ -1,6 +1,6 @@
 use {
     crate::{
-        bank::{Bank, BankId, TransactionBalancesSet},
+        bank::{Bank, BankId, LoadExecuteAndCommitTransactionOutput, TransactionBalancesSet},
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_balances::compile_collected_balances,
@@ -103,13 +103,8 @@ pub fn execute_transaction<'a>(
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<TransactionCost> {
-    let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
-
     let pre_commit_callback =
-        |processing_results: &[TransactionProcessingResult]| -> TransactionResult<()> {
-            let [processing_result] = processing_results else {
-                unreachable!("a batch of one transaction has one processing result");
-            };
+        |processing_result: &TransactionProcessingResult| -> TransactionResult<()> {
             let Err(err) = processing_result else {
                 return Ok(());
             };
@@ -125,16 +120,18 @@ pub fn execute_transaction<'a>(
             Err(err.clone())
         };
 
-    let (commit_results, balance_collector) = bank
-        .load_execute_and_commit_transactions_with_pre_commit_callback(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
-            timings,
-            log_messages_bytes_limit,
-            pre_commit_callback,
-        )?;
+    let LoadExecuteAndCommitTransactionOutput {
+        commit_results,
+        balance_collector,
+    } = bank.load_execute_and_commit_transaction_with_pre_commit_callback(
+        transaction,
+        ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
+        timings,
+        log_messages_bytes_limit,
+        pre_commit_callback,
+    )?;
     let [commit_result] = commit_results.as_slice() else {
-        unreachable!("a batch of one transaction has one commit result");
+        unreachable!("one transaction was committed");
     };
 
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
@@ -155,8 +152,8 @@ pub fn execute_transaction<'a>(
         // There are two cases where balance_collector could be None:
         // * Balance recording is disabled. If that were the case, there would
         //   be no TransactionStatusSender, and we would not be in this branch.
-        // * The batch was aborted in its entirety in SVM. In that case, nothing
-        //   would have been committed.
+        // * The transaction was aborted in SVM. In that case, nothing would
+        //   have been committed.
         // Therefore this should always be true.
         debug_assert!(balance_collector.is_some());
 
@@ -478,12 +475,11 @@ mod tests {
         let locks = 2 * WRITE_LOCK_UNITS;
         let data = tx.message.instructions[0].data.len() as u64 / INSTRUCTION_DATA_BYTES_COST;
 
-        let batch = bank.prepare_batch_for_tests(vec![tx.clone()]);
+        let transaction = RuntimeTransaction::from_transaction_for_tests(tx.clone());
 
         // 3k compute for calling a builtin
         let compute =
-            CostModel::calculate_cost(&batch.sanitized_transactions()[0], &bank.feature_set)
-                .programs_execution_cost();
+            CostModel::calculate_cost(&transaction, &bank.feature_set).programs_execution_cost();
 
         // 64mb default loaded transaction data size limit
         let size = CostModel::calculate_loaded_accounts_data_size_cost(
@@ -491,49 +487,41 @@ mod tests {
             &bank.feature_set,
         );
 
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
-            &batch,
+        let commit_result = bank.load_execute_and_commit_transaction(
+            &transaction,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
             None,
         );
 
-        let committed = commit_results[0].as_ref().unwrap();
+        let committed = commit_result.as_ref().unwrap();
         assert_eq!(
             committed.status,
             Err(TransactionError::InvalidAccountForFee)
         );
         assert_eq!(committed.executed_units, compute);
 
-        let tx_cost = get_transaction_cost(
-            &bank,
-            &commit_results[0],
-            &batch.sanitized_transactions()[0],
-        )
-        .unwrap();
+        let tx_cost = get_transaction_cost(&bank, &commit_result, &transaction).unwrap();
 
         let noop_cost = tx_cost.sum();
         assert_eq!(noop_cost, sig + locks + data + compute + size);
 
         check_block_cost_limits(
             &mut bank.write_cost_tracker().unwrap(),
-            &batch.sanitized_transactions()[0],
+            &transaction,
             tx_cost.tracked_cost(),
         )
         .unwrap();
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), noop_cost);
 
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
-            &bank.prepare_batch_for_tests(vec![tx]),
+        let commit_result = bank.load_execute_and_commit_transaction(
+            &RuntimeTransaction::from_transaction_for_tests(tx),
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
             None,
         );
 
         // no-ops are added to StatusCache and cannot be re-executed
-        assert_eq!(
-            commit_results,
-            vec![Err(TransactionError::AlreadyProcessed)]
-        );
+        assert_eq!(commit_result, Err(TransactionError::AlreadyProcessed));
     }
 }

@@ -35,7 +35,9 @@ use {
         stake_history::StakeHistory,
         stakes::{SerdeStakesToStakeFormat, Stakes},
     },
-    solana_runtime_transaction::transaction_with_meta::writable_accounts,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction, transaction_with_meta::writable_accounts,
+    },
     solana_sdk_ids::sysvar,
     solana_stake_interface::state::Delegation,
     solana_svm::{
@@ -47,6 +49,7 @@ use {
         transaction_processor::ExecutionRecordingConfig,
     },
     solana_svm_timings::ExecuteTimings,
+    solana_transaction::sanitized::MessageHash,
     solana_vote::vote_account::{VoteAccount, VoteAccounts},
     solana_vote_interface::state::{VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions},
     std::{
@@ -235,8 +238,6 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
     // Sequentially load+execute+commit each txn against the bank.  Bypasses
     // the block-replay scheduler so cross-txn lock conflicts can't gate one
     // txn on another's outcome.
-    // Each batch contains one transaction; a future context format can group
-    // transactions to exercise intra-batch write-lock conflicts.
     let mut has_err = false;
     for proto_txn in &context.txns {
         let Some(message) = proto_txn.message.as_ref() else {
@@ -246,38 +247,40 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
         validate_transaction_message(message);
         let versioned_tx = versioned_transaction_from_proto(proto_txn);
 
-        let Ok(batch) = bank.prepare_entry_batch(vec![versioned_tx]) else {
+        let Ok(transaction) = RuntimeTransaction::try_create(
+            versioned_tx,
+            MessageHash::Compute,
+            bank.as_ref(),
+            bank.get_reserved_account_keys(),
+        ) else {
             has_err = true;
             continue;
         };
 
-        let (commit_results, _) = bank.load_execute_and_commit_transactions(
-            &batch,
+        let commit_result = bank.load_execute_and_commit_transaction(
+            &transaction,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
             None,
         );
 
-        for (commit_result, sanitized) in commit_results.iter().zip(batch.sanitized_transactions())
+        let Ok(committed) = commit_result else {
+            has_err = true;
+            continue;
+        };
+        let tx_cost = CostModel::calculate_cost_for_executed_transaction(
+            &transaction,
+            committed.executed_units,
+            committed.loaded_account_stats.loaded_accounts_data_size,
+            &bank.feature_set,
+        );
+        if bank
+            .write_cost_tracker()
+            .unwrap()
+            .try_add(&tx_cost, writable_accounts(&transaction))
+            .is_err()
         {
-            let Ok(committed) = commit_result else {
-                has_err = true;
-                continue;
-            };
-            let tx_cost = CostModel::calculate_cost_for_executed_transaction(
-                sanitized,
-                committed.executed_units,
-                committed.loaded_account_stats.loaded_accounts_data_size,
-                &bank.feature_set,
-            );
-            if bank
-                .write_cost_tracker()
-                .unwrap()
-                .try_add(&tx_cost, writable_accounts(sanitized))
-                .is_err()
-            {
-                has_err = true;
-            }
+            has_err = true;
         }
     }
 

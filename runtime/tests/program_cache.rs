@@ -1252,7 +1252,11 @@ fn test_quiesce_waits_for_in_flight_cooperative_loads() {
 
             // The batch loads the other programs itself, then blocks on our
             // claim while holding the guard.
-            let batch = bank.prepare_batch_for_tests(transactions);
+            let transactions = transactions
+                .into_iter()
+                .map(RuntimeTransaction::from_transaction_for_tests)
+                .collect::<Vec<_>>();
+            let batch = bank.validate_batch(&transactions, transactions.iter().map(|_| Ok(())));
             guard.load_and_execute_transactions(
                 &batch,
                 bank.max_processing_age(),
@@ -1362,9 +1366,8 @@ fn test_quiesce_turns_away_new_work(case: Case) {
 
     let refused = match case {
         Case::Execute => {
-            let batch = bank.prepare_batch_for_tests(vec![transaction]);
-            let mut output = bank.load_and_execute_transactions(
-                &batch,
+            let output = bank.load_and_execute_transaction(
+                &RuntimeTransaction::from_transaction_for_tests(transaction),
                 bank.max_processing_age(),
                 &mut ExecuteTimings::default(),
                 &mut TransactionErrorMetrics::default(),
@@ -1374,8 +1377,7 @@ fn test_quiesce_turns_away_new_work(case: Case) {
                     ..TransactionProcessingConfig::default()
                 },
             );
-            assert_eq!(output.processing_results.len(), 1);
-            output.processing_results.pop().unwrap().err()
+            output.processing_result.err()
         }
         Case::Simulate => {
             let transaction = RuntimeTransaction::from_transaction_for_tests(transaction);
@@ -1384,15 +1386,13 @@ fn test_quiesce_turns_away_new_work(case: Case) {
                 .err()
         }
         Case::Commit => {
-            let batch = bank.prepare_batch_for_tests(vec![transaction]);
-            let (mut commit_results, _) = bank.load_execute_and_commit_transactions(
-                &batch,
+            let commit_result = bank.load_execute_and_commit_transaction(
+                &RuntimeTransaction::from_transaction_for_tests(transaction),
                 ExecutionRecordingConfig::new_single_setting(false),
                 &mut ExecuteTimings::default(),
                 None,
             );
-            assert_eq!(commit_results.len(), 1);
-            commit_results.pop().unwrap().err()
+            commit_result.err()
         }
     };
     assert_eq!(

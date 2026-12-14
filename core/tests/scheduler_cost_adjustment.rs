@@ -86,16 +86,12 @@ impl TestSetup {
         )
         .programs_execution_cost();
 
-        let batch = bank.prepare_batch_for_tests(vec![tx]);
-        let commit_result = bank
-            .load_execute_and_commit_transactions(
-                &batch,
-                ExecutionRecordingConfig::new_single_setting(false),
-                &mut ExecuteTimings::default(),
-                None,
-            )
-            .0
-            .remove(0);
+        let commit_result = bank.load_execute_and_commit_transaction(
+            &RuntimeTransaction::from_transaction_for_tests(tx),
+            ExecutionRecordingConfig::new_single_setting(false),
+            &mut ExecuteTimings::default(),
+            None,
+        );
 
         match commit_result {
             Ok(committed_tx) => TestResult {

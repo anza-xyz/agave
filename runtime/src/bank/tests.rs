@@ -835,7 +835,7 @@ fn test_two_payments_to_one_party() {
 }
 
 #[test]
-fn test_one_source_two_tx_one_batch() {
+fn test_one_source_two_tx() {
     let (genesis_config, mint_keypair) = create_genesis_config_no_tx_fee(LAMPORTS_PER_SOL);
     let key1 = solana_pubkey::new_rand();
     let key2 = solana_pubkey::new_rand();
@@ -1534,7 +1534,7 @@ fn test_readonly_accounts() {
 }
 
 #[test]
-fn test_load_and_execute_commit_transactions_fees_only() {
+fn test_load_and_execute_commit_transaction_fees_only() {
     let GenesisConfigInfo {
         mut genesis_config, ..
     } = genesis_utils::create_genesis_config(100 * LAMPORTS_PER_SOL);
@@ -1587,19 +1587,16 @@ fn test_load_and_execute_commit_transactions_fees_only() {
         }
     }
 
-    let batch = bank.prepare_batch_for_tests(vec![transaction]);
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(true),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let commit_result = bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(transaction),
+        ExecutionRecordingConfig::new_single_setting(true),
+        &mut ExecuteTimings::default(),
+        None,
+    );
 
     assert_eq!(
-        commit_results,
-        vec![Ok(CommittedTransaction {
+        commit_result,
+        Ok(CommittedTransaction {
             status: Err(TransactionError::ProgramAccountNotFound),
             log_messages: None,
             inner_instructions: None,
@@ -1611,12 +1608,12 @@ fn test_load_and_execute_commit_transactions_fees_only() {
                 loaded_accounts_data_size,
             },
             fee_payer_post_balance: Some(fee_payer_initial_balance - 5000),
-        })]
+        })
     );
 }
 
 #[test]
-fn test_load_and_execute_commit_transactions_failure() {
+fn test_load_and_execute_commit_transaction_failure() {
     let GenesisConfigInfo {
         mut genesis_config, ..
     } = genesis_utils::create_genesis_config(100 * LAMPORTS_PER_SOL);
@@ -1652,19 +1649,16 @@ fn test_load_and_execute_commit_transactions_failure() {
         &bank.last_blockhash(),
     ));
 
-    let batch = bank.prepare_batch_for_tests(vec![transaction]);
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(true),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let commit_result = bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(transaction),
+        ExecutionRecordingConfig::new_single_setting(true),
+        &mut ExecuteTimings::default(),
+        None,
+    );
 
     assert_eq!(
-        commit_results,
-        vec![Ok(CommittedTransaction {
+        commit_result,
+        Ok(CommittedTransaction {
             status: Err(TransactionError::InstructionError(
                 1,
                 InstructionError::InvalidInstructionData
@@ -1685,12 +1679,12 @@ fn test_load_and_execute_commit_transactions_failure() {
                 loaded_accounts_data_size: 149, // size of system account (initially recipient does not exist)
             },
             fee_payer_post_balance: Some(starting_balance - 5000),
-        })]
+        })
     );
 }
 
 #[test]
-fn test_load_and_execute_commit_transactions_success() {
+fn test_load_and_execute_commit_transaction_success() {
     let GenesisConfigInfo {
         mut genesis_config, ..
     } = genesis_utils::create_genesis_config(100 * LAMPORTS_PER_SOL);
@@ -1725,19 +1719,16 @@ fn test_load_and_execute_commit_transactions_success() {
         &bank.last_blockhash(),
     ));
 
-    let batch = bank.prepare_batch_for_tests(vec![transaction]);
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(true),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let commit_result = bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(transaction),
+        ExecutionRecordingConfig::new_single_setting(true),
+        &mut ExecuteTimings::default(),
+        None,
+    );
 
     assert_eq!(
-        commit_results,
-        vec![Ok(CommittedTransaction {
+        commit_result,
+        Ok(CommittedTransaction {
             status: Ok(()),
             log_messages: Some(vec![
                 "Program 11111111111111111111111111111111 invoke [1]".to_string(),
@@ -1752,7 +1743,7 @@ fn test_load_and_execute_commit_transactions_success() {
                 loaded_accounts_data_size: 149, // size of system account (initially recipient does not exist)
             },
             fee_payer_post_balance: Some(starting_balance - 5000 - transfer_amount),
-        })]
+        })
     );
 }
 
@@ -4316,18 +4307,58 @@ fn test_collect_balances() {
         instructions,
     );
     let txs = vec![tx0, tx1];
-    let batch = bank0.prepare_batch_for_tests(txs.clone());
-    let balances = bank0.collect_balances(&batch);
+    let transactions = txs
+        .iter()
+        .cloned()
+        .map(RuntimeTransaction::from_transaction_for_tests)
+        .collect::<Vec<_>>();
+    let balances = bank0.collect_balances(&transactions);
     assert_eq!(balances.len(), 2);
     assert_eq!(balances[0], vec![8, 11, 1]);
     assert_eq!(balances[1], vec![8, 0, 1]);
 
     let txs: Vec<_> = txs.into_iter().rev().collect();
-    let batch = bank0.prepare_batch_for_tests(txs);
-    let balances = bank0.collect_balances(&batch);
+    let transactions = txs
+        .into_iter()
+        .map(RuntimeTransaction::from_transaction_for_tests)
+        .collect::<Vec<_>>();
+    let balances = bank0.collect_balances(&transactions);
     assert_eq!(balances.len(), 2);
     assert_eq!(balances[0], vec![8, 0, 1]);
     assert_eq!(balances[1], vec![8, 11, 1]);
+}
+
+fn execute_and_commit_batch(
+    bank: &Bank,
+    transactions: &[impl TransactionWithMeta],
+    recording_config: ExecutionRecordingConfig,
+) -> (Vec<TransactionCommitResult>, Option<BalanceCollector>) {
+    let batch = bank.validate_batch(transactions, transactions.iter().map(|_| Ok(())));
+    let mut timings = ExecuteTimings::default();
+    let execution_guard = bank
+        .try_enter_transaction_execution()
+        .expect("execution is admitted");
+    let LoadAndExecuteTransactionsOutput {
+        processing_results,
+        processed_counts,
+        balance_collector,
+    } = execution_guard.load_and_execute_transactions(
+        &batch,
+        bank.max_processing_age(),
+        &mut timings,
+        &mut TransactionErrorMetrics::default(),
+        TransactionProcessingConfig {
+            recording_config,
+            ..TransactionProcessingConfig::default()
+        },
+    );
+    let commit_results = bank.commit_transactions(
+        transactions,
+        processing_results,
+        &processed_counts,
+        &mut timings,
+    );
+    (commit_results, balance_collector)
 }
 
 #[test]
@@ -4357,17 +4388,19 @@ fn test_pre_post_transaction_balances() {
     let tx2 = system_transaction::transfer(&keypair1, &pubkey2, 912_000, blockhash);
     let txs = vec![tx0, tx1, tx2];
 
-    let lock_result = bank0.prepare_batch_for_tests(txs);
-    let (commit_results, balance_collector) = bank0.load_execute_and_commit_transactions(
-        &lock_result,
+    let transactions = txs
+        .into_iter()
+        .map(RuntimeTransaction::from_transaction_for_tests)
+        .collect::<Vec<_>>();
+    let (commit_results, balance_collector) = execute_and_commit_batch(
+        &bank0,
+        &transactions,
         ExecutionRecordingConfig {
             enable_cpi_recording: false,
             enable_log_recording: false,
             enable_return_data_recording: false,
             enable_transaction_balance_recording: true,
         },
-        &mut ExecuteTimings::default(),
-        None,
     );
 
     let (native_pre, native_post, _, _) = balance_collector.unwrap().into_vecs();
@@ -4806,7 +4839,7 @@ fn assert_tx_v1_account_lock_limit_activation(
 }
 
 #[test]
-fn test_prepare_unlocked_batch_with_results() {
+fn test_validate_batch() {
     let (genesis_config, mint_keypair) = create_genesis_config(500);
     let mut bank = Bank::new_for_tests(&genesis_config);
     // A transfer locks three accounts: payer, recipient and the system program.
@@ -4836,10 +4869,10 @@ fn test_prepare_unlocked_batch_with_results() {
         Err(TransactionError::WouldExceedMaxBlockCostLimit),
     ];
 
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, earlier_results.into_iter());
+    let batch = bank.validate_batch(&txs, earlier_results.into_iter());
     assert_eq!(
-        batch.lock_results(),
-        &vec![
+        batch.validation_results(),
+        [
             Ok(()),
             Err(TransactionError::AlreadyProcessed),
             Err(TransactionError::TooManyAccountLocks),
@@ -8009,22 +8042,17 @@ fn test_tx_log_order() {
     let tx1 = system_transaction::transfer(&sender1, &recipient1, 110, blockhash); // Should produce insufficient funds log
     let failure_sig = tx1.signatures[0];
     let tx2 = system_transaction::transfer(&sender0, &recipient0, 1, blockhash);
-    let txs = vec![tx0, tx1, tx2];
-    let batch = bank.prepare_batch_for_tests(txs);
-
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig {
-                enable_cpi_recording: false,
-                enable_log_recording: true,
-                enable_return_data_recording: false,
-                enable_transaction_balance_recording: false,
-            },
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let transactions = [tx0, tx1, tx2].map(RuntimeTransaction::from_transaction_for_tests);
+    let (commit_results, _) = execute_and_commit_batch(
+        &bank,
+        &transactions,
+        ExecutionRecordingConfig {
+            enable_cpi_recording: false,
+            enable_log_recording: true,
+            enable_return_data_recording: false,
+            enable_transaction_balance_recording: false,
+        },
+    );
 
     assert_eq!(commit_results.len(), 3);
 
@@ -8115,7 +8143,7 @@ fn test_tx_return_data() {
         } else {
             Vec::new()
         };
-        let txs = vec![Transaction::new_signed_with_payer(
+        let transaction = Transaction::new_signed_with_payer(
             &[Instruction {
                 program_id: mock_program_id,
                 data,
@@ -8124,22 +8152,19 @@ fn test_tx_return_data() {
             Some(&mint_keypair.pubkey()),
             &[&mint_keypair],
             blockhash,
-        )];
-        let batch = bank.prepare_batch_for_tests(txs);
-        let commit_results = bank
-            .load_execute_and_commit_transactions(
-                &batch,
-                ExecutionRecordingConfig {
-                    enable_cpi_recording: false,
-                    enable_log_recording: false,
-                    enable_return_data_recording: true,
-                    enable_transaction_balance_recording: false,
-                },
-                &mut ExecuteTimings::default(),
-                None,
-            )
-            .0;
-        let return_data = commit_results[0].as_ref().unwrap().return_data.clone();
+        );
+        let commit_result = bank.load_execute_and_commit_transaction(
+            &RuntimeTransaction::from_transaction_for_tests(transaction),
+            ExecutionRecordingConfig {
+                enable_cpi_recording: false,
+                enable_log_recording: false,
+                enable_return_data_recording: true,
+                enable_transaction_balance_recording: false,
+            },
+            &mut ExecuteTimings::default(),
+            None,
+        );
+        let return_data = commit_result.as_ref().unwrap().return_data.clone();
         if let Some(index) = index {
             let return_data = return_data.unwrap();
             assert_eq!(return_data.program_id, mock_program_id);
@@ -11318,14 +11343,8 @@ fn test_temporary_account_execute_and_commit() {
     };
     let tx2 = RuntimeTransaction::from_transaction_for_tests(tx2);
     let txs = vec![tx1, tx2];
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
-
-    let (commit_results, _) = bank.load_execute_and_commit_transactions(
-        &batch,
-        ExecutionRecordingConfig::default(),
-        &mut ExecuteTimings::default(),
-        None,
-    );
+    let (commit_results, _) =
+        execute_and_commit_batch(&bank, &txs, ExecutionRecordingConfig::default());
 
     assert_eq!(commit_results.len(), 2);
     assert!(commit_results[0].is_ok());
@@ -11405,14 +11424,8 @@ fn test_temporary_account_recreated_execute_and_commit() {
     };
     let tx3 = RuntimeTransaction::from_transaction_for_tests(tx3);
     let txs = vec![tx1, tx2, tx3];
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
-
-    let (commit_results, _) = bank.load_execute_and_commit_transactions(
-        &batch,
-        ExecutionRecordingConfig::default(),
-        &mut ExecuteTimings::default(),
-        None,
-    );
+    let (commit_results, _) =
+        execute_and_commit_batch(&bank, &txs, ExecutionRecordingConfig::default());
 
     assert_eq!(commit_results.len(), 3);
     assert!(commit_results[0].is_ok());
@@ -11952,30 +11965,24 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
     let transaction =
         system_transaction::transfer(&unfunded, &Pubkey::new_unique(), 1, bank.last_blockhash());
 
-    let batch = bank.prepare_batch_for_tests(vec![transaction]);
-    let commit_results = bank
-        .load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(false),
-            &mut ExecuteTimings::default(),
-            None,
-        )
-        .0;
+    let commit_result = bank.load_execute_and_commit_transaction(
+        &RuntimeTransaction::from_transaction_for_tests(transaction),
+        ExecutionRecordingConfig::new_single_setting(false),
+        &mut ExecuteTimings::default(),
+        None,
+    );
 
     // with relax_fee_payer_constraint, this is committed as a no-op
     // otherwise, it is discarded as an error
     if relax_fee_payer_constraint {
-        let committed = commit_results[0].as_ref().unwrap();
+        let committed = commit_result.as_ref().unwrap();
         assert_eq!(
             committed.status,
             Err(TransactionError::InvalidAccountForFee)
         );
         assert_eq!(committed.fee_details, FeeDetails::default());
     } else {
-        assert_eq!(
-            commit_results[0],
-            Err(TransactionError::InvalidAccountForFee)
-        );
+        assert_eq!(commit_result, Err(TransactionError::InvalidAccountForFee));
     }
 
     // no fees have been accumulated
