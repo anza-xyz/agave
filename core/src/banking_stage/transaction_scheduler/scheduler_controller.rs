@@ -4,7 +4,7 @@
 use {
     super::{
         receive_and_buffer::{DisconnectedError, ReceiveAndBuffer},
-        scheduler::Scheduler,
+        scheduler::{Scheduler, SchedulingBudget},
         scheduler_error::SchedulerError,
         scheduler_metrics::{SchedulerCountMetrics, SchedulerTimingMetrics, SchedulingDetails},
     },
@@ -23,12 +23,12 @@ use {
     },
     agave_banking_stage_ingress_types::SchedulerPriorityFloor,
     solana_clock::DEFAULT_MS_PER_SLOT,
-    solana_cost_model::{
-        cost_tracker::{SharedAllocatedAccountsDataSize, SharedBlockCost},
-        transaction_cost::TrackedCost,
-    },
+    solana_cost_model::cost_tracker::{SharedAllocatedAccountsDataSize, SharedBlockCost},
     solana_measure::measure_us,
-    solana_runtime::{bank::BankId, bank_forks::SharableBanks},
+    solana_runtime::{
+        bank::{BankId, entry_bytes_budget::EntryBytesBudget},
+        bank_forks::SharableBanks,
+    },
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     std::{
         num::{NonZeroU64, Saturating},
@@ -369,7 +369,7 @@ where
             BufferedPacketsDecision::Consume(bank) => {
                 let scheduling_budget = cost_pacer
                     .expect("cost pacer must be set for Consume")
-                    .scheduling_budget(now);
+                    .scheduling_budget(now, bank.entry_bytes_budget());
                 let (scheduling_summary, schedule_time_us) = measure_us!(self.scheduler.schedule(
                     &mut self.container,
                     bank.slot(),
@@ -594,11 +594,16 @@ struct CostPacer {
 }
 
 impl CostPacer {
-    fn scheduling_budget(&self, current_time: &Instant) -> TrackedCost {
+    fn scheduling_budget(
+        &self,
+        current_time: &Instant,
+        entry_bytes_budget: &EntryBytesBudget,
+    ) -> SchedulingBudget {
         let elapsed = current_time.saturating_duration_since(self.detection_time);
-        let (block_target, allocation_target) = match self.fill_time {
+        let entry_bytes_limit = entry_bytes_budget.slot_limit();
+        let (block_target, allocation_target, entry_bytes_target) = match self.fill_time {
             Some(fill_time) if elapsed < fill_time => {
-                // Pace both budgets linearly at millisecond granularity.
+                // Pace the budgets linearly at millisecond granularity.
                 let fill_millis = (fill_time.as_millis() as u64).max(1);
                 let elapsed_millis = elapsed.as_millis() as u64;
                 (
@@ -608,15 +613,19 @@ impl CostPacer {
                     self.allocation_limit
                         .saturating_div(fill_millis)
                         .saturating_mul(elapsed_millis),
+                    entry_bytes_limit
+                        .saturating_div(fill_millis)
+                        .saturating_mul(elapsed_millis),
                 )
             }
-            _ => (self.block_limit, self.allocation_limit),
+            _ => (self.block_limit, self.allocation_limit, entry_bytes_limit),
         };
 
-        TrackedCost {
-            cost: block_target.saturating_sub(self.shared_block_cost.load()),
+        SchedulingBudget {
+            compute_units: block_target.saturating_sub(self.shared_block_cost.load()),
             allocated_accounts_data_size: allocation_target
                 .saturating_sub(self.shared_allocation.load()),
+            entry_bytes: entry_bytes_target.saturating_sub(entry_bytes_budget.consumed()),
         }
     }
 }
@@ -667,7 +676,7 @@ mod tests {
     };
 
     #[test]
-    fn test_cost_pacer_allocation_budget() {
+    fn test_cost_pacer_budgets() {
         let now = Instant::now();
         let mut pacer = CostPacer {
             block_limit: 100,
@@ -678,24 +687,34 @@ mod tests {
             fill_time: Some(Duration::from_millis(100)),
         };
 
-        assert_eq!(pacer.scheduling_budget(&now), TrackedCost::default());
+        let entry_bytes_budget = EntryBytesBudget::new(10_000);
+        entry_bytes_budget.reserve(1_000).unwrap();
         assert_eq!(
-            pacer.scheduling_budget(&(now + Duration::from_millis(50))),
-            TrackedCost {
-                cost: 50,
+            pacer.scheduling_budget(&now, &entry_bytes_budget),
+            SchedulingBudget::default(),
+        );
+        assert_eq!(
+            pacer.scheduling_budget(&(now + Duration::from_millis(50)), &entry_bytes_budget),
+            SchedulingBudget {
+                compute_units: 50,
                 allocated_accounts_data_size: 300,
+                entry_bytes: 4_000,
             },
         );
-        let full_budget = TrackedCost {
-            cost: 100,
+        let full_budget = SchedulingBudget {
+            compute_units: 100,
             allocated_accounts_data_size: 800,
+            entry_bytes: 9_000,
         };
         assert_eq!(
-            pacer.scheduling_budget(&(now + Duration::from_millis(100))),
+            pacer.scheduling_budget(&(now + Duration::from_millis(100)), &entry_bytes_budget),
             full_budget,
         );
         pacer.fill_time = None;
-        assert_eq!(pacer.scheduling_budget(&now), full_budget);
+        assert_eq!(
+            pacer.scheduling_budget(&now, &entry_bytes_budget),
+            full_budget,
+        );
     }
 
     #[test]

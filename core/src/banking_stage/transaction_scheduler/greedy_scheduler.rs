@@ -1,6 +1,6 @@
 use {
     super::{
-        scheduler::{Scheduler, SchedulingSummary},
+        scheduler::{Scheduler, SchedulingBudget, SchedulingSummary},
         scheduler_common::{
             SchedulingCommon, TransactionSchedulingError, TransactionSchedulingInfo, select_thread,
         },
@@ -10,7 +10,9 @@ use {
         transaction_state_container::StateContainer,
     },
     crate::banking_stage::{
-        consumer::{ENTRY_OVERHEAD_BYTES, TARGET_NUM_TRANSACTIONS_PER_BATCH},
+        consumer::{
+            ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD, TARGET_NUM_TRANSACTIONS_PER_BATCH,
+        },
         scheduler_messages::{ConsumeWork, FinishedConsumeWork},
     },
     agave_scheduling_utils::thread_aware_account_locks::{
@@ -18,7 +20,7 @@ use {
     },
     crossbeam_channel::{Receiver, Sender},
     solana_clock::Slot,
-    solana_cost_model::{block_cost_limits::MAX_BLOCK_UNITS, transaction_cost::TrackedCost},
+    solana_cost_model::block_cost_limits::MAX_BLOCK_UNITS,
     solana_ledger::shred::get_data_shred_bytes_per_batch_typical,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     std::num::Saturating,
@@ -84,10 +86,10 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         &mut self,
         container: &mut S,
         slot: Slot,
-        budget: TrackedCost,
+        budget: SchedulingBudget,
     ) -> Result<SchedulingSummary, SchedulerError> {
         // Subtract any in-flight compute units from the budget.
-        let mut compute_budget = budget.cost.saturating_sub(
+        let mut compute_budget = budget.compute_units.saturating_sub(
             self.common
                 .in_flight_tracker
                 .cus_in_flight_per_thread()
@@ -99,6 +101,9 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         let mut allocation_budget = budget
             .allocated_accounts_data_size
             .saturating_sub(self.common.in_flight_tracker.allocation_in_flight());
+        let mut entry_bytes_budget = budget
+            .entry_bytes
+            .saturating_sub(self.common.in_flight_tracker.entry_bytes_in_flight());
 
         let starting_queue_size = container.queue_size();
         let starting_buffer_size = container.buffer_size();
@@ -137,6 +142,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         let mut num_unschedulable_threads: usize = 0;
 
         while compute_budget > 0
+            && entry_bytes_budget > SERIALIZED_ENTRIES_OVERHEAD
             && num_scanned < self.config.max_scanned_transactions_per_scheduling_pass
             && !schedulable_threads.is_empty()
             && !container.is_empty()
@@ -155,6 +161,12 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
 
             let cost = transaction_state.cost();
             if cost.allocated_accounts_data_size > allocation_budget {
+                self.unschedulables.push(id);
+                continue;
+            }
+            let transaction_bytes = transaction_state.transaction().serialized_size() as u64;
+            // Leave room to start a new batch before choosing a thread and locking accounts.
+            if transaction_bytes.saturating_add(SERIALIZED_ENTRIES_OVERHEAD) > entry_bytes_budget {
                 self.unschedulables.push(id);
                 continue;
             }
@@ -187,12 +199,16 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                     transaction,
                     max_age,
                 }) => {
-                    let transaction_bytes = transaction.serialized_size() as u64;
                     if self.common.batches.entry_bytes()[thread_id] + transaction_bytes
                         > self.config.target_entry_bytes_per_batch
                     {
                         num_sent += self.common.send_batches(slot)?;
                     }
+                    if self.common.batches.transactions()[thread_id].is_empty() {
+                        entry_bytes_budget =
+                            entry_bytes_budget.saturating_sub(SERIALIZED_ENTRIES_OVERHEAD);
+                    }
+                    entry_bytes_budget = entry_bytes_budget.saturating_sub(transaction_bytes);
 
                     num_scheduled += 1;
                     self.common.batches.add_transaction_to_batch(
@@ -308,6 +324,7 @@ mod test {
         crossbeam_channel::bounded,
         itertools::Itertools,
         solana_compute_budget_interface::ComputeBudgetInstruction,
+        solana_cost_model::transaction_cost::TrackedCost,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
@@ -324,9 +341,10 @@ mod test {
     };
 
     const TEST_SLOT: Slot = 42;
-    const UNLIMITED_BUDGET: TrackedCost = TrackedCost {
-        cost: u64::MAX,
+    const UNLIMITED_BUDGET: SchedulingBudget = SchedulingBudget {
+        compute_units: u64::MAX,
         allocated_accounts_data_size: u64::MAX,
+        entry_bytes: u64::MAX,
     };
 
     #[allow(clippy::type_complexity)]
@@ -517,7 +535,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, TrackedCost::default())
+            .schedule(&mut container, TEST_SLOT, SchedulingBudget::default())
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 0);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -543,11 +561,11 @@ mod test {
             container.push_ids_into_queue(std::iter::once(id));
         }
 
-        let budget = TrackedCost {
-            cost: u64::MAX,
+        let budget = SchedulingBudget {
             allocated_accounts_data_size: 100,
+            ..UNLIMITED_BUDGET
         };
-        let initial_budget = TrackedCost {
+        let initial_budget = SchedulingBudget {
             allocated_accounts_data_size: 99,
             ..budget
         };
@@ -564,6 +582,63 @@ mod test {
         assert_eq!(summary.num_scheduled, 1);
         let work = receivers[0].try_recv().unwrap();
         assert_eq!(work.ids, [2]);
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+        assert_eq!(container.queue_size(), 1);
+
+        finished
+            .send(FinishedConsumeWork {
+                work,
+                retryable_indexes: vec![],
+            })
+            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [1]);
+    }
+
+    #[test]
+    fn test_schedule_entry_bytes_budget() {
+        let (mut scheduler, receivers, finished) =
+            create_test_frame(1, GreedySchedulerConfig::default());
+        let small = prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1, 1);
+        let large = prioritized_tranfers(
+            &Keypair::new(),
+            [Pubkey::new_unique(), Pubkey::new_unique()],
+            1,
+            2,
+        );
+        let small_bytes =
+            (small.serialized_size() as u64).saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
+        let large_bytes =
+            (large.serialized_size() as u64).saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
+        let mut container = TransactionStateContainer::with_capacity(2);
+        container.insert_new_transaction(small, MaxAge::MAX, 1, 5_000);
+        container.insert_new_transaction(large, MaxAge::MAX, 2, 5_000);
+
+        let mut budget = SchedulingBudget {
+            entry_bytes: small_bytes.saturating_sub(1),
+            ..UNLIMITED_BUDGET
+        };
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+
+        budget.entry_bytes = small_bytes;
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        let work = receivers[0].try_recv().unwrap();
+        assert_eq!(work.ids, [0]);
+
+        budget.entry_bytes = large_bytes;
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();

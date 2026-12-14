@@ -48,6 +48,10 @@ impl InFlightTracker {
         self.allocation_in_flight
     }
 
+    pub fn entry_bytes_in_flight(&self) -> u64 {
+        self.entry_bytes_in_flight
+    }
+
     /// Returns true if any batches are still in flight.
     pub fn has_in_flight_transactions(&self) -> bool {
         !self.batches.is_empty()
