@@ -62,12 +62,14 @@ for file in "${TARBALL_BASENAME}"-$TARGET.tar.bz2 "${TARBALL_BASENAME}"-$TARGET.
       ci/upload-github-release-asset.sh "$file"
     fi
   elif [[ -n $GITHUB_ACTIONS ]]; then
-    mkdir -p github-action-s3-upload/"$CHANNEL_OR_TAG"
-    cp -v "$file" github-action-s3-upload/"$CHANNEL_OR_TAG"/
+    echo --- GCS Store: "$file"
+    upload-gcs-artifact "$file" gs://anza-release/"$CHANNEL_OR_TAG"/"$file"
+
+    echo Published to:
+    $DRYRUN ci/format-url.sh https://release.anza.xyz/"$CHANNEL_OR_TAG"/"$file"
 
     if [[ -n $TAG ]]; then
-      mkdir -p github-action-release-upload/
-      cp -v "$file" github-action-release-upload/
+      ci/upload-github-release-asset.sh "$file"
     fi
   fi
 done
