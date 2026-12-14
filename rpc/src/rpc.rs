@@ -28,7 +28,6 @@ use {
         parse_account_data::SplTokenAdditionalDataV2,
         parse_token::{UiTokenAmount, is_known_spl_token_id, token_amount_to_ui_amount_v3},
     },
-    solana_accounts_db::accounts_index::AccountSecondaryIndexes,
     solana_clock::{Epoch, Slot, UnixTimestamp},
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
     solana_entry::entry::Entry,
@@ -185,15 +184,12 @@ pub struct JsonRpcConfig {
     pub skip_preflight_health_check: bool,
     pub rpc_bigtable_config: Option<RpcBigtableConfig>,
     pub max_multiple_accounts: Option<usize>,
-    pub account_indexes: AccountSecondaryIndexes,
     pub rpc_threads: usize,
     pub rpc_blocking_threads: usize,
     pub rpc_niceness_adj: i8,
     pub full_api: bool,
     pub rpc_scan_and_fix_roots: bool,
     pub max_request_body_size: Option<usize>,
-    /// If set, abort index scans whose accumulated results exceed this many bytes.
-    pub scan_results_limit_bytes: Option<usize>,
     /// Disable the health check, used for tests and TestValidator
     pub disable_health_check: bool,
 }
@@ -208,14 +204,12 @@ impl Default for JsonRpcConfig {
             skip_preflight_health_check: bool::default(),
             rpc_bigtable_config: Option::default(),
             max_multiple_accounts: Option::default(),
-            account_indexes: AccountSecondaryIndexes::default(),
             rpc_threads: 1,
             rpc_blocking_threads: 1,
             rpc_niceness_adj: Default::default(),
             full_api: Default::default(),
             rpc_scan_and_fix_roots: Default::default(),
             max_request_body_size: Option::default(),
-            scan_results_limit_bytes: Option::default(),
             disable_health_check: Default::default(),
         }
     }
@@ -4065,7 +4059,7 @@ pub mod tests {
         jsonrpc_core_client::transports::local,
         serde::de::DeserializeOwned,
         solana_account::{Account, WritableAccount, state_traits::StateMutWincode as _},
-        solana_accounts_db::accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
             state::{AddressLookupTable, LookupTableMeta},
@@ -4353,10 +4347,7 @@ pub mod tests {
             let (bank_forks, mint_keypair, leader_vote_keypair) =
                 new_bank_forks_with_config_and_genesis(
                     BankTestConfig {
-                        accounts_db_config: AccountsDbConfig {
-                            account_indexes: Some(config.account_indexes.clone()),
-                            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                        },
+                        accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
                     },
                     genesis_config_info,
                 );
@@ -5764,8 +5755,12 @@ pub mod tests {
             .set_highest_super_majority_root(260);
 
         let num_partitions = 3;
-        let blockhash = Hash::default(); // the test doesn't fill a real parent blockhash
-        let hasher = EpochRewardsHasher::new(num_partitions, &blockhash);
+        let epoch_boundary_block = rpc
+            .blockstore
+            .get_rooted_block(first_slot_of_epoch, true)
+            .unwrap();
+        let parent_blockhash = Hash::from_str(&epoch_boundary_block.previous_blockhash).unwrap();
+        let hasher = EpochRewardsHasher::new(num_partitions, &parent_blockhash);
         let mut all_partition_rewards = [vec![], vec![], vec![]];
         let stake_only_partition = hasher
             .clone()

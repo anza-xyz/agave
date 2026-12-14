@@ -864,7 +864,7 @@ impl BlockIdRepairService {
         state.push_pending_repair_event(RepairEvent::FetchBlock {
             block: Block {
                 slot: meta.parent_slot.expect("Parent must exist for full slots"),
-                block_id: BlockId::from(meta.parent_block_id),
+                block_id: meta.parent_block_id,
             },
         });
 

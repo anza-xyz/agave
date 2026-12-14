@@ -9,9 +9,6 @@ update_solana_dependencies() {
   crates=(
     solana-account-decoder
     solana-account-decoder-client-types
-    solana-banks-client
-    solana-banks-interface
-    solana-banks-server
     solana-bloom
     solana-bucket-map
     solana-builtins-default-costs
@@ -38,7 +35,6 @@ update_solana_dependencies() {
     solana-perf
     solana-poh
     solana-program-runtime
-    solana-program-test
     solana-bpf-loader-program
     solana-compute-budget-program
     solana-stake-program
@@ -92,9 +88,6 @@ patch_crates_io_solana_no_header() {
   crates_map=()
   crates_map+=("solana-account-decoder account-decoder")
   crates_map+=("solana-account-decoder-client-types account-decoder-client-types")
-  crates_map+=("solana-banks-client banks-client")
-  crates_map+=("solana-banks-interface banks-interface")
-  crates_map+=("solana-banks-server banks-server")
   crates_map+=("solana-bloom bloom")
   crates_map+=("solana-bucket-map bucket_map")
   crates_map+=("solana-builtins-default-costs builtins-default-costs")
@@ -121,7 +114,6 @@ patch_crates_io_solana_no_header() {
   crates_map+=("solana-perf perf")
   crates_map+=("solana-poh poh")
   crates_map+=("solana-program-runtime program-runtime")
-  crates_map+=("solana-program-test program-test")
   crates_map+=("solana-bpf-loader-program programs/bpf_loader")
   crates_map+=("solana-compute-budget-program programs/compute-budget")
   crates_map+=("solana-stake-program programs/stake")

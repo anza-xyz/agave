@@ -31,7 +31,7 @@ use {
         ebpf::MM_HEAP_START,
         elf::{ElfError, Executable as GenericExecutable},
         error::{EbpfError, ProgramResult},
-        memory_region::MemoryMapping,
+        memory_region::{AccessType, MemoryMapping, MemoryRegion},
         program::{BuiltinProgram, SBPFVersion},
         vm::{Config, ContextObject, EbpfVm},
     },
@@ -54,7 +54,6 @@ use {
         borrow::Cow,
         cell::RefCell,
         fmt::{self, Debug},
-        ptr,
         rc::Rc,
         time::Duration,
     },
@@ -113,12 +112,27 @@ impl ContextObject for InvokeContext<'_, '_> {
         self.transaction_context.compute_meter.get_remaining()
     }
 
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
-        let memory = self
-            .memory_contexts
+    fn active_mapping(&mut self) -> &mut MemoryMapping {
+        self.memory_contexts
             .memory_mapping_mut()
-            .expect("The memory context must have been set for the current instruction");
-        ptr::NonNull::from_mut(memory)
+            .expect("The memory context must have been set for the current instruction")
+    }
+
+    fn handle_access_violation(
+        &mut self,
+        region: &mut MemoryRegion,
+        region_max_len: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        self.transaction_context.handle_access_violation(
+            region,
+            region_max_len,
+            access_type,
+            vm_addr,
+            len,
+        );
     }
 }
 
@@ -2558,11 +2572,12 @@ mod tests {
     fn secp256k1_instruction_for_test() -> Instruction {
         let message = b"hello";
         let bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&bytes).unwrap();
-        let pubkey = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&pubkey.serialize()[1..].try_into().unwrap());
+        let secret_key = k256::ecdsa::SigningKey::from_slice(&bytes).unwrap();
+        let pubkey = secret_key.verifying_key().to_sec1_point(false);
+        let eth_address =
+            eth_address_from_pubkey(&pubkey.as_bytes().get(1..).unwrap().try_into().unwrap());
         let (signature, recovery_id) =
-            solana_secp256k1_program::sign_message(&secret_key.serialize(), &message[..]).unwrap();
+            solana_secp256k1_program::sign_message(&bytes, &message[..]).unwrap();
         new_secp256k1_instruction_with_signature(
             &message[..],
             &signature,

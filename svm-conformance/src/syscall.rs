@@ -18,7 +18,7 @@ use {
                 MM_STACK_START,
             },
             error::{EbpfError, ProgramResult, StableResult},
-            memory_region::{AccessViolationHandler, MemoryMapping, MemoryRegion},
+            memory_region::{MemoryMapping, MemoryRegion},
             program::{BuiltinProgram, SBPFVersion},
             vm::{Config, ContextObject, EbpfVm},
         },
@@ -59,9 +59,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
     };
 
     let feature_set = instr_context.feature_set;
-    let virtual_address_space_adjustments = feature_set.virtual_address_space_adjustments;
-    let account_data_direct_mapping = feature_set.account_data_direct_mapping;
-
     let mut compute_budget = compute_budget(&feature_set);
     compute_budget.compute_unit_limit = instr_context.cu_avail; // Clamp budget for execution by cu_avail
 
@@ -119,11 +116,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             .expect("failed to set return data");
     }
 
-    let access_violation_handler = transaction_context.access_violation_handler(
-        virtual_address_space_adjustments,
-        account_data_direct_mapping,
-    );
-
     let mut invoke_context = InvokeContext::new(
         &mut transaction_context,
         &mut program_cache,
@@ -149,7 +141,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             input_memory_regions,
             &config,
             sbpf_version,
-            access_violation_handler,
         )
     };
     let memory_context = MemoryContext::new(
@@ -186,11 +177,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         (program_result, call_depth)
     };
 
-    let input_data_regions = extract_input_data_regions(
-        &invoke_context,
-        &program_result,
-        virtual_address_space_adjustments,
-    );
+    let input_data_regions = extract_input_data_regions(&invoke_context, &program_result);
 
     let cu_avail = invoke_context.get_remaining();
     let mut program_result = program_result;
@@ -276,13 +263,7 @@ unsafe fn create_memory_mapping(
     input_memory_regions: Vec<MemoryRegion>,
     config: &Config,
     sbpf_version: SBPFVersion,
-    acces_violation_handler: AccessViolationHandler,
 ) -> MemoryMapping {
-    let stack_frame_gap = if sbpf_version.stack_frame_gaps() && config.enable_stack_frame_gaps {
-        config.stack_frame_size as u64
-    } else {
-        0
-    };
     // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
     let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
         MM_RODATA_START
@@ -291,36 +272,24 @@ unsafe fn create_memory_mapping(
     };
     let regions = [
         MemoryRegion::new(rodata.as_slice() as *const [u8], rodata_start),
-        MemoryRegion::new_gapped(
-            stack.as_slice_mut() as *mut [u8],
-            MM_STACK_START,
-            stack_frame_gap,
-        ),
+        MemoryRegion::new(stack.as_slice_mut() as *mut [u8], MM_STACK_START),
         MemoryRegion::new(heap.as_slice_mut() as *mut [u8], MM_HEAP_START),
     ]
     .into_iter()
     .chain(input_memory_regions)
     .collect();
     unsafe {
-        MemoryMapping::new_with_access_violation_handler(
-            regions,
-            config,
-            sbpf_version,
-            acces_violation_handler,
-        )
-        .expect("failed to create memory mapping")
+        MemoryMapping::new(regions, config, sbpf_version).expect("failed to create memory mapping")
     }
 }
 
 fn extract_input_data_regions(
     invoke_context: &InvokeContext,
     program_result: &ProgramResult,
-    virtual_address_space_adjustments: bool,
 ) -> Vec<ProtoInputDataRegion> {
-    // When virtual_address_space_adjustments is enabled, Agave calls
-    // update_caller_account_region only after a _successful_ CPI execution, so
-    // on failure the input regions can hold stale data — return empty instead.
-    if virtual_address_space_adjustments && matches!(program_result, StableResult::Err(_)) {
+    // Agave calls update_caller_account_region only after a _successful_ CPI execution,
+    // so on failure the input regions can hold stale data — return empty instead.
+    if matches!(program_result, StableResult::Err(_)) {
         return Vec::new();
     }
     invoke_context

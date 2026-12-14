@@ -28,6 +28,15 @@ Release channels have their own copy of this changelog:
   * `getTokenAccountsByOwner`
   * `getTokenAccountsByDelegate`
 * Geyser account update notifications use `ReplicaAccountInfoV5`.
+* RPC will now fail to parse the following Tower related instructions as they are no longer supported:
+  * `Vote`
+  * `VoteSwitch`
+  * `UpdateVoteState`
+  * `UpdateVoteStateSwitch`
+  * `CompactUpdateVoteState`
+  * `CompactUpdateVoteStateSwitch`
+  * `TowerSync`
+  * `TowerSyncSwitch`
 
 #### Changes
 
@@ -38,6 +47,8 @@ Release channels have their own copy of this changelog:
 * Multihoming support has been removed. `--bind-address` accepts a single IP address, and the `selectActiveInterface` admin RPC method has been removed.
 * The following TowerBFT/PoH related flags have been removed `--tower`, `--no-poh-speed-test`,
   `--no-wait-for-vote-to-start-leader`, `--poh-pinned-cpu-core`, and `--poh-hashes-per-batch`
+* Removed `--no-delay-leader-block-for-pending-fork` from the validator CLI. Remove it from
+  validator startup arguments when upgrading to v5.0.
 * Removed deprecated arguments
   * `--account-shrink-path`
   * `--accounts-db-access-storages-method`
@@ -56,10 +67,18 @@ Release channels have their own copy of this changelog:
   * `--account-indexes`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
+* `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
 
 #### Changes
 
+* Initial implementation of a new backend for executing programs – **Parrot** – has been
+  implemented. Those wishing to try it out, may set `AGAVE_SBPF_BACKEND=parrot` (for AOT JIT) or
+  `AGAVE_SBPF_BACKEND=parrot-interpreter` environment variables before starting agave. However, be
+  aware that parrot is not yet production ready, so beware of enabling it on nodes with any
+  meaningful amount of stake. Feedback is welcome.
 * Changed the default account storage file format to SplitFile.
+* Banking stage no longer takes bank account locks when executing transactions as leader.
+  External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
 
 ### CLI
 
@@ -73,6 +92,9 @@ Release channels have their own copy of this changelog:
 
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
+  upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
+  could be deployed.
 
 ### solana-client
 
@@ -92,6 +114,12 @@ Release channels have their own copy of this changelog:
 #### Breaking
 
 * UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
+
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
+
+The `solana-banks-client`, `solana-banks-interface`, and `solana-banks-server` crates have also been removed.
 
 ## 4.5.0
 

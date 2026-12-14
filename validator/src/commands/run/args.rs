@@ -26,7 +26,6 @@ use {
     std::{collections::HashSet, net::SocketAddr, path::PathBuf},
 };
 
-pub mod account_secondary_indexes;
 pub(super) mod accounts_db_config;
 pub mod blockstore_options;
 pub mod json_rpc_config;
@@ -665,20 +664,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(is_parsable::<usize>)
             .value_name("BYTES")
             .help("Maximum number of bytes written to the program log before truncation"),
-    )
-    .arg(
-        Arg::with_name("no_delay_leader_block_for_pending_fork")
-            .hidden(hidden_unless_forced())
-            .long("no-delay-leader-block-for-pending-fork")
-            .takes_value(false)
-            .help(
-                "Disable delaying leader block creation while replaying a block which descends \
-                 from the current fork and has a lower slot than our next leader slot. If we \
-                 don't delay here, our new leader block will be on a different fork from the \
-                 block we are replaying and there is a high chance that the cluster will confirm \
-                 that block's fork rather than our leader block's fork because it was created \
-                 before we started creating ours.",
-            ),
     )
     .arg(
         Arg::with_name("block_verification_method")

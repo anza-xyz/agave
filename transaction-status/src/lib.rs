@@ -44,7 +44,7 @@ use {
         versioned::{TransactionVersion, VersionedTransaction},
     },
     solana_transaction_error::TransactionError,
-    solana_transaction_status_client_types::UiTransactionConfig,
+    solana_transaction_status_client_types::{UiTransactionConfig, base58},
     std::collections::HashSet,
     thiserror::Error,
 };
@@ -104,7 +104,7 @@ fn make_ui_partially_decoded_instruction(
             .iter()
             .map(|&i| account_keys[i as usize].to_string())
             .collect(),
-        data: bs58::encode(instruction.data.clone()).into_string(),
+        data: base58::encode(&instruction.data),
         stack_height,
     }
 }

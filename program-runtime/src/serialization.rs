@@ -1634,13 +1634,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             unsafe {
-                MemoryMapping::new_with_access_violation_handler(
-                    regions,
-                    &config,
-                    *config.enabled_sbpf_versions.end(),
-                    transaction_context.access_violation_handler(true, true),
-                )
-                .unwrap()
+                MemoryMapping::new(regions, &config, *config.enabled_sbpf_versions.end()).unwrap()
             }
         };
         invoke_context
@@ -1660,24 +1654,28 @@ mod tests {
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
 
         // Reading readonly account is allowed
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[0])
-            .unwrap();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[0])
+                .is_some()
+        );
 
         // Reading writable account is allowed
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[1])
-            .unwrap();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[1])
+                .is_some()
+        );
 
         // Reading beyond readonly accounts current size is denied
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[0] + 4)
-            .unwrap_err();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[0] + 4)
+                .is_none()
+        );
 
         // Writing to readonly account is denied
-        memory_mapping
-            .store_first_attempt::<u32>(0, account_start_offsets[0])
-            .unwrap_err();
+        assert!(!memory_mapping.store_first_attempt::<u32>(0, account_start_offsets[0]));
 
         // Writing to shared writable account makes it unique (CoW logic.)
         // It has been previously been made non-unique at the beginning of
@@ -1686,8 +1684,7 @@ mod tests {
         let accounts = vm.context().transaction_context.accounts();
         assert!(accounts.try_borrow_mut(1).unwrap().is_shared());
         let encrypted_vm = vm.encrypted_host_address();
-        let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping.store_second_attempt::<u32, _>(0, account_start_offsets[1], encrypted_vm);
+        MemoryMapping::store_second_attempt::<u32, _>(0, account_start_offsets[1], encrypted_vm);
         assert!(vm.program_result.is_ok());
         let accounts = vm.context().transaction_context.accounts();
         assert!(!accounts.try_borrow_mut(1).unwrap().is_shared());
@@ -1696,13 +1693,15 @@ mod tests {
         // Reading beyond writable accounts current size grows is denied
         let encrypted_vm = vm.encrypted_host_address();
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[1] + 4)
-            .unwrap_err();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[1] + 4)
+                .is_none()
+        );
 
         // Writing beyond writable accounts current size grows it
         // to original length plus MAX_PERMITTED_DATA_INCREASE
-        memory_mapping.store_second_attempt::<u32, _>(
+        MemoryMapping::store_second_attempt::<u32, _>(
             0,
             account_start_offsets[1] + 4,
             encrypted_vm,
@@ -1718,8 +1717,7 @@ mod tests {
         // Writing beyond almost max sized writable accounts current size only grows it
         // to MAX_PERMITTED_DATA_LENGTH
         let encrypted_vm = vm.encrypted_host_address();
-        let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping.store_second_attempt::<u32, _>(
+        MemoryMapping::store_second_attempt::<u32, _>(
             0,
             account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH - 4,
             encrypted_vm,
@@ -1735,10 +1733,12 @@ mod tests {
         // the almost max sized writable account is denied
         let encrypted_vm = vm.encrypted_host_address();
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH)
-            .unwrap_err();
-        memory_mapping.store_second_attempt::<u32, _>(
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH)
+                .is_none()
+        );
+        MemoryMapping::store_second_attempt::<u32, _>(
             0,
             account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH,
             encrypted_vm,
@@ -1769,8 +1769,7 @@ mod tests {
         // Writing beyond empty writable accounts current size
         // only grows it to fill up MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION
         let encrypted_vm = vm.encrypted_host_address();
-        let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping.store_second_attempt::<u32, _>(
+        MemoryMapping::store_second_attempt::<u32, _>(
             0,
             account_start_offsets[2] + 0x500,
             encrypted_vm,

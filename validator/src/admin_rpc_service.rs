@@ -1207,10 +1207,7 @@ mod tests {
         agave_votor::event::VotorEventSender,
         crossbeam_channel::bounded,
         serde_json::Value,
-        solana_accounts_db::{
-            accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
-            accounts_index::AccountSecondaryIndexes,
-        },
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_core::{
             admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
             validator::{Validator, ValidatorConfig, ValidatorTpuConfig},
@@ -1237,7 +1234,6 @@ mod tests {
 
     #[derive(Default)]
     struct TestConfig {
-        account_indexes: AccountSecondaryIndexes,
         votor_event_sender: Option<VotorEventSender>,
     }
 
@@ -1265,10 +1261,7 @@ mod tests {
             let exit = Arc::new(AtomicBool::new(false));
             let validator_exit = create_validator_exit(exit);
             let (bank_forks, vote_keypair) = new_bank_forks_with_config(BankTestConfig {
-                accounts_db_config: AccountsDbConfig {
-                    account_indexes: Some(config.account_indexes),
-                    ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                },
+                accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             });
 
             let (snapshot_request_sender, _) = bounded(1024);
@@ -1385,7 +1378,6 @@ mod tests {
     fn test_set_identity() {
         let (votor_event_sender, votor_event_receiver) = bounded(1024);
         let rpc = RpcHandler::start_with_config(TestConfig {
-            account_indexes: AccountSecondaryIndexes::default(),
             votor_event_sender: Some(votor_event_sender),
         });
 

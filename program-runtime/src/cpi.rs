@@ -6,14 +6,14 @@ use {
         invoke_context::InvokeContext,
         memory::{translate_slice, translate_type, translate_type_mut_for_cpi, translate_vm_slice},
         memory_context::SerializedAccountMetadata,
-        serialization::{create_memory_region_of_account, modify_memory_region_of_account},
+        serialization::create_memory_region_of_account,
     },
     solana_account_view::RuntimeAccount,
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_loader_v3_interface::instruction as bpf_loader_upgradeable,
     solana_pubkey::{MAX_SEEDS, Pubkey, PubkeyError},
-    solana_sbpf::{ebpf, memory_region::MemoryMapping},
+    solana_sbpf::{ebpf::MM_INPUT_START, memory_region::MemoryMapping},
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, native_loader},
     solana_stable_layout::stable_instruction::StableInstruction,
     solana_svm_log_collector::ic_msg,
@@ -273,12 +273,6 @@ pub struct CallerAccount<'a> {
     // grown before or after CPI, and to derive the vm address of the realloc
     // region.
     pub original_data_len: usize,
-    // This points to the data section for this account, as serialized and
-    // mapped inside the vm (see serialize_parameters() in
-    // BpfExecutor::execute).
-    //
-    // This is only set when account_data_direct_mapping is off.
-    pub serialized_data: &'a mut [u8],
     // Given the corresponding input AccountInfo::data, vm_data_addr points to
     // the pointer field and ref_to_len_in_vm points to the length field.
     pub vm_data_addr: u64,
@@ -292,63 +286,6 @@ impl<'a> CallerAccount<'a> {
             .saturating_add(abi.account_realloc_padding())
     }
 
-    /// # Safety
-    ///
-    /// * The caller must ensure that this function does not violate mutable reference uniqueness
-    ///   constraints;
-    /// * The caller must ensure that the lifetime of the returned slice does not outlive the
-    ///   backing data;
-    /// * If `virtual_address_space_adjustments` is enabled and
-    ///   `account_data_direct_mapping` is disabled, the caller must ensure that the full
-    ///   `[vm_addr, vm_addr + len)` range is valid for the account.
-    pub unsafe fn get_serialized_data(
-        memory_mapping: &solana_sbpf::memory_region::MemoryMapping,
-        abi: ABI,
-        vm_addr: u64,
-        original_data_len: usize,
-        len: usize,
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) -> Result<&'a mut [u8], Error> {
-        use crate::memory::translate_slice_mut_for_cpi;
-
-        let address_space_reserved_for_account =
-            original_data_len.saturating_add(abi.account_realloc_padding());
-        if len > address_space_reserved_for_account {
-            return Err(InstructionError::InvalidRealloc.into());
-        }
-        if virtual_address_space_adjustments && account_data_direct_mapping {
-            Ok(&mut [])
-        } else if virtual_address_space_adjustments {
-            // Workaround the memory permissions (as these are from the PoV of being inside the VM)
-            unsafe {
-                // SAFETY: Invariants for constructing a mutable reference delegated to the caller.
-                let serialization_ptr: &'a mut [u8] = translate_slice_mut_for_cpi::<u8>(
-                    memory_mapping,
-                    solana_sbpf::ebpf::MM_INPUT_START,
-                    1,
-                    ABI::V0, // Don't care since it is byte aligned
-                )?;
-                Ok(std::slice::from_raw_parts_mut(
-                    serialization_ptr
-                        .as_mut_ptr()
-                        .add(vm_addr.saturating_sub(solana_sbpf::ebpf::MM_INPUT_START) as usize),
-                    len,
-                ))
-            }
-        } else {
-            unsafe {
-                // SAFETY: Invariants for constructing a mutable reference delegated to the caller.
-                translate_slice_mut_for_cpi::<u8>(
-                    memory_mapping,
-                    vm_addr,
-                    len as u64,
-                    ABI::V0, // Don't care since it is byte aligned
-                )
-            }
-        }
-    }
-
     // Create a CallerAccount given an AccountInfo.
     pub fn from_account_info(
         invoke_context: &InvokeContext,
@@ -359,12 +296,6 @@ impl<'a> CallerAccount<'a> {
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
         use crate::memory::{translate_type, translate_type_mut_for_cpi};
-
-        let virtual_address_space_adjustments = invoke_context
-            .get_feature_set()
-            .virtual_address_space_adjustments;
-        let account_data_direct_mapping =
-            invoke_context.get_feature_set().account_data_direct_mapping;
 
         check_account_info_pointer(
             invoke_context,
@@ -384,7 +315,7 @@ impl<'a> CallerAccount<'a> {
         let lamports = {
             // Double dereference lamports out
             let ptr = translate_type::<u64>(memory_mapping, account_info.lamports_addr(), abi)?;
-            if account_info.lamports_addr() >= solana_sbpf::ebpf::MM_INPUT_START {
+            if account_info.lamports_addr() >= MM_INPUT_START {
                 return Err(Box::new(CpiError::InvalidPointer));
             }
 
@@ -401,8 +332,8 @@ impl<'a> CallerAccount<'a> {
         let owner =
             translate_type_mut_for_cpi::<Pubkey>(memory_mapping, account_info.owner_addr(), abi)?;
 
-        let (serialized_data, vm_data_addr, ref_to_len_in_vm) = {
-            if account_info.data_addr() >= solana_sbpf::ebpf::MM_INPUT_START {
+        let (vm_data_addr, ref_to_len_in_vm) = {
+            if account_info.data_addr() >= MM_INPUT_START {
                 return Err(Box::new(CpiError::InvalidPointer));
             }
 
@@ -421,7 +352,7 @@ impl<'a> CallerAccount<'a> {
             // In the same vein as the other check_account_info_pointer() checks, we don't lock
             // this pointer to a specific address but we don't want it to be inside accounts, or
             // callees might be able to write to the pointed memory.
-            if account_info.data_len_addr() >= solana_sbpf::ebpf::MM_INPUT_START {
+            if account_info.data_len_addr() >= MM_INPUT_START {
                 return Err(Box::new(CpiError::InvalidPointer));
             }
             let ref_to_len_in_vm = translate_type_mut_for_cpi::<u64>(
@@ -429,25 +360,13 @@ impl<'a> CallerAccount<'a> {
                 account_info.data_len_addr(),
                 ABI::V0,
             )?;
-            let serialized_data = unsafe {
-                CallerAccount::get_serialized_data(
-                    memory_mapping,
-                    abi,
-                    data_slice.ptr(),
-                    account_metadata.original_data_len,
-                    *ref_to_len_in_vm as usize,
-                    virtual_address_space_adjustments,
-                    account_data_direct_mapping,
-                )?
-            };
-            (serialized_data, data_slice.ptr(), ref_to_len_in_vm)
+            (data_slice.ptr(), ref_to_len_in_vm)
         };
 
         Ok(CallerAccount {
             lamports,
             owner,
             original_data_len: account_metadata.original_data_len,
-            serialized_data,
             vm_data_addr,
             ref_to_len_in_vm,
         })
@@ -463,12 +382,6 @@ impl<'a> CallerAccount<'a> {
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
         use crate::memory::translate_type_mut_for_cpi;
-
-        let virtual_address_space_adjustments = invoke_context
-            .get_feature_set()
-            .virtual_address_space_adjustments;
-        let account_data_direct_mapping =
-            invoke_context.get_feature_set().account_data_direct_mapping;
 
         check_account_info_pointer(
             invoke_context,
@@ -515,28 +428,15 @@ impl<'a> CallerAccount<'a> {
         // In the same vein as the other check_account_info_pointer() checks, we don't lock
         // this pointer to a specific address but we don't want it to be inside accounts, or
         // callees might be able to write to the pointed memory.
-        if vm_len_addr >= solana_sbpf::ebpf::MM_INPUT_START {
+        if vm_len_addr >= MM_INPUT_START {
             return Err(Box::new(CpiError::InvalidPointer));
         }
         let ref_to_len_in_vm =
             translate_type_mut_for_cpi::<u64>(memory_mapping, vm_len_addr, ABI::V0)?;
-        let serialized_data = unsafe {
-            CallerAccount::get_serialized_data(
-                memory_mapping,
-                abi,
-                account_info.data_addr,
-                account_metadata.original_data_len,
-                *ref_to_len_in_vm as usize,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            )?
-        };
-
         Ok(CallerAccount {
             lamports,
             owner,
             original_data_len: account_metadata.original_data_len,
-            serialized_data,
             vm_data_addr: account_info.data_addr,
             ref_to_len_in_vm,
         })
@@ -552,12 +452,6 @@ impl<'a> CallerAccount<'a> {
         account_metadata: &crate::memory_context::SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error> {
         use crate::memory::translate_type_mut_for_cpi;
-
-        let virtual_address_space_adjustments = invoke_context
-            .get_feature_set()
-            .virtual_address_space_adjustments;
-        let account_data_direct_mapping =
-            invoke_context.get_feature_set().account_data_direct_mapping;
 
         let accounts_metadata = &invoke_context
             .memory_contexts
@@ -580,23 +474,10 @@ impl<'a> CallerAccount<'a> {
         let lamports = &mut runtime_account.lamports;
         let owner = &mut runtime_account.owner;
 
-        let serialized_data = unsafe {
-            CallerAccount::get_serialized_data(
-                memory_mapping,
-                abi,
-                account.vm_data_addr,
-                account_metadata.original_data_len,
-                runtime_account.data_len as usize,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            )?
-        };
-
         Ok(CallerAccount {
             lamports,
             owner,
             original_data_len: account_metadata.original_data_len,
-            serialized_data,
             vm_data_addr: account.vm_data_addr,
             ref_to_len_in_vm: &mut runtime_account.data_len,
         })
@@ -962,10 +843,6 @@ pub fn cpi_common<S: SyscallInvokeSigned>(
     // changes so the callee can see them.
     let amount = invoke_context.get_execution_cost().invoke_units;
     invoke_context.consume_checked(amount)?;
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
     let abi = invoke_context.abi();
 
     let instruction = S::translate_instruction(instruction_addr, invoke_context)?;
@@ -992,18 +869,11 @@ pub fn cpi_common<S: SyscallInvokeSigned>(
     // changes.
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
-    let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
     for translated_account in accounts.iter_mut() {
         let callee_account = instruction_context
             .try_borrow_instruction_account(translated_account.index_in_caller)?;
-        let update_caller = update_callee_account(
-            memory_mapping,
-            abi,
-            &translated_account.caller_account,
-            callee_account,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )?;
+        let update_caller =
+            update_callee_account(&translated_account.caller_account, callee_account)?;
         translated_account.update_caller_account_region =
             translated_account.update_caller_account_info || update_caller;
     }
@@ -1029,31 +899,26 @@ pub fn cpi_common<S: SyscallInvokeSigned>(
                 abi,
                 &mut translated_account.caller_account,
                 &mut callee_account,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
             )?;
         }
     }
 
-    if virtual_address_space_adjustments {
-        let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-        for translated_account in accounts.iter() {
-            let mut callee_account = instruction_context
-                .try_borrow_instruction_account(translated_account.index_in_caller)?;
-            if translated_account.update_caller_account_region {
-                unsafe {
-                    // SAFETY: lifetime is valid by construction: we're resetting the caller memory
-                    // region back to the account that was here before the CPI call, meaning that
-                    // the memory region was guaranteed to be live for sufficient duration upon
-                    // call of this function.
-                    update_caller_account_region(
-                        memory_mapping,
-                        abi,
-                        &translated_account.caller_account,
-                        &mut callee_account,
-                        account_data_direct_mapping,
-                    )?;
-                }
+    let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
+    for translated_account in accounts.iter() {
+        let mut callee_account = instruction_context
+            .try_borrow_instruction_account(translated_account.index_in_caller)?;
+        if translated_account.update_caller_account_region {
+            unsafe {
+                // SAFETY: lifetime is valid by construction: we're resetting the caller memory
+                // region back to the account that was here before the CPI call, meaning that
+                // the memory region was guaranteed to be live for sufficient duration upon
+                // call of this function.
+                update_caller_account_region(
+                    memory_mapping,
+                    abi,
+                    &translated_account.caller_account,
+                    &mut callee_account,
+                )?;
             }
         }
     }
@@ -1062,6 +927,7 @@ pub fn cpi_common<S: SyscallInvokeSigned>(
 }
 
 /// Account data and metadata that has been translated from caller space.
+#[derive(Debug)]
 pub struct TranslatedAccount<'a> {
     pub index_in_caller: IndexOfAccount,
     pub caller_account: CallerAccount<'a>,
@@ -1083,7 +949,7 @@ fn translate_account_infos<T, R>(
     // callees might be able to write to the pointed memory.
     if account_infos_addr
         .saturating_add(account_infos_len.saturating_mul(std::mem::size_of::<T>() as u64))
-        >= ebpf::MM_INPUT_START
+        >= MM_INPUT_START
     {
         return Err(CpiError::InvalidPointer.into());
     }
@@ -1202,6 +1068,11 @@ where
                     &account_infos[caller_account_index],
                     serialized_metadata,
                 )?;
+            if *caller_account.ref_to_len_in_vm as usize
+                > caller_account.address_space_reserved_for_account(abi)
+            {
+                return Err(InstructionError::InvalidRealloc.into());
+            }
 
             let amount = (*caller_account.ref_to_len_in_vm)
                 .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
@@ -1236,15 +1107,10 @@ where
 // This method updates callee_account so the CPI callee can see the caller's
 // changes.
 //
-// When true is returned, the caller account must be updated after CPI. This
-// is only set for virtual_address_space_adjustments when the pointer may have changed.
+// When true is returned, the caller account must be updated after CPI.
 fn update_callee_account(
-    memory_mapping: &MemoryMapping,
-    abi: ABI,
     caller_account: &CallerAccount,
     mut callee_account: BorrowedInstructionAccount<'_, '_>,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<bool, Error> {
     let mut must_update_caller = false;
 
@@ -1252,45 +1118,12 @@ fn update_callee_account(
         callee_account.set_lamports(*caller_account.lamports)?;
     }
 
-    if virtual_address_space_adjustments {
-        let prev_len = callee_account.get_data().len();
-        let post_len = *caller_account.ref_to_len_in_vm as usize;
-        if prev_len != post_len {
-            if !account_data_direct_mapping && post_len < prev_len {
-                // If the account has been shrunk, we're going to zero the unused memory
-                // *that was previously used*.
-                let serialized_data = unsafe {
-                    CallerAccount::get_serialized_data(
-                        memory_mapping,
-                        abi,
-                        caller_account.vm_data_addr,
-                        caller_account.original_data_len,
-                        prev_len,
-                        virtual_address_space_adjustments,
-                        account_data_direct_mapping,
-                    )?
-                };
-                serialized_data
-                    .get_mut(post_len..)
-                    .ok_or_else(|| Box::new(InstructionError::AccountDataTooSmall) as Error)?
-                    .fill(0);
-            }
-            callee_account.set_data_length(post_len)?;
-            // pointer to data may have changed, so caller must be updated
-            must_update_caller = true;
-        }
-        if !account_data_direct_mapping && callee_account.can_data_be_changed().is_ok() {
-            callee_account.set_data_from_slice(caller_account.serialized_data)?;
-        }
-    } else {
-        // The redundant check helps to avoid the expensive data comparison if we can
-        match callee_account.can_data_be_resized(caller_account.serialized_data.len()) {
-            Ok(()) => callee_account.set_data_from_slice(caller_account.serialized_data)?,
-            Err(err) if callee_account.get_data() != caller_account.serialized_data => {
-                return Err(Box::new(err));
-            }
-            _ => {}
-        }
+    let prev_len = callee_account.get_data().len();
+    let post_len = *caller_account.ref_to_len_in_vm as usize;
+    if prev_len != post_len {
+        callee_account.set_data_length(post_len)?;
+        // pointer to data may have changed, so caller must be updated
+        must_update_caller = true;
     }
 
     // Change the owner at the end so that we are allowed to change the lamports and data before
@@ -1312,7 +1145,6 @@ unsafe fn update_caller_account_region(
     abi: ABI,
     caller_account: &CallerAccount,
     callee_account: &mut BorrowedInstructionAccount<'_, '_>,
-    account_data_direct_mapping: bool,
 ) -> Result<(), Error> {
     let address_space_reserved_for_account = caller_account.address_space_reserved_for_account(abi);
 
@@ -1325,13 +1157,7 @@ unsafe fn update_caller_account_region(
         // vm_data_addr must always point to the beginning of the region
         let region_start_vm_addr = region.vm_addr_range().start;
         debug_assert_eq!(region_start_vm_addr, caller_account.vm_data_addr);
-        let mut new_region;
-        if !account_data_direct_mapping {
-            new_region = region.clone();
-            modify_memory_region_of_account(callee_account, &mut new_region);
-        } else {
-            new_region = create_memory_region_of_account(callee_account, region_start_vm_addr)?;
-        }
+        let new_region = create_memory_region_of_account(callee_account, region_start_vm_addr)?;
         unsafe {
             // SAFETY: the lifetime invariants are delegated to the callers of this function. Both
             // `modify_memory_region_of_account` and `create_memory_region_of_account` create memory
@@ -1357,8 +1183,6 @@ fn update_caller_account(
     abi: ABI,
     caller_account: &mut CallerAccount<'_>,
     callee_account: &mut BorrowedInstructionAccount<'_, '_>,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<(), Error> {
     *caller_account.lamports = callee_account.get_lamports();
     *caller_account.owner = *callee_account.get_owner();
@@ -1379,31 +1203,6 @@ fn update_caller_account(
 
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
     if prev_len != post_len {
-        // when virtual_address_space_adjustments is enabled we don't cache the serialized data in
-        // caller_account.serialized_data. See CallerAccount::from_account_info.
-        if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-            // If the account has been shrunk, we're going to zero the unused memory
-            // *that was previously used*.
-            if post_len < prev_len {
-                caller_account
-                    .serialized_data
-                    .get_mut(post_len..)
-                    .ok_or_else(|| Box::new(InstructionError::AccountDataTooSmall) as Error)?
-                    .fill(0);
-            }
-            // Set the length of caller_account.serialized_data to post_len.
-            unsafe {
-                caller_account.serialized_data = CallerAccount::get_serialized_data(
-                    memory_mapping,
-                    abi,
-                    caller_account.vm_data_addr,
-                    caller_account.original_data_len,
-                    post_len,
-                    virtual_address_space_adjustments,
-                    account_data_direct_mapping,
-                )?;
-            }
-        }
         // this is the len field in the AccountInfo::data slice
         *caller_account.ref_to_len_in_vm = post_len as u64;
 
@@ -1416,19 +1215,6 @@ fn update_caller_account(
             abi,
         )?;
         *serialized_len_ptr = post_len as u64;
-    }
-
-    if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-        // Propagate changes in the callee up to the caller.
-        let to_slice = &mut caller_account.serialized_data;
-        let from_slice = callee_account
-            .get_data()
-            .get(0..post_len)
-            .ok_or(CpiError::InvalidLength)?;
-        if to_slice.len() != from_slice.len() {
-            return Err(Box::new(InstructionError::AccountDataTooSmall));
-        }
-        to_slice.copy_from_slice(from_slice);
     }
 
     Ok(())
@@ -1450,7 +1236,7 @@ mod tests {
         solana_account_info::AccountInfo,
         solana_program_entrypoint::MAX_PERMITTED_DATA_INCREASE,
         solana_sbpf::{
-            ebpf::{MM_INPUT_START, MM_STACK_START},
+            ebpf::{MM_HEAP_START, MM_STACK_START},
             memory_region::MemoryRegion,
             program::SBPFVersion,
             vm::Config,
@@ -1493,10 +1279,7 @@ mod tests {
                 .into_iter()
                 .map(|a| (a.0, a.1))
                 .collect::<Vec<KeyedAccountSharedData>>();
-            let mut feature_set = SVMFeatureSet::all_enabled();
-            feature_set.virtual_address_space_adjustments = false;
-            feature_set.account_data_direct_mapping = false;
-            let feature_set = &feature_set;
+            let feature_set = &SVMFeatureSet::all_enabled();
             with_mock_invoke_context_with_feature_set!(
                 $invoke_context,
                 $transaction_context,
@@ -1527,97 +1310,47 @@ mod tests {
         };
     }
 
-    fn is_zeroed(data: &[u8]) -> bool {
-        data.iter().all(|b| *b == 0)
-    }
-
     struct MockCallerAccount {
         lamports: u64,
         owner: Pubkey,
         vm_addr: u64,
-        data: Vec<u8>,
+        /// Backing memory for MemoryRegion, must be retained.
+        _data: Vec<u8>,
         len: u64,
         regions: Vec<MemoryRegion>,
-        virtual_address_space_adjustments: bool,
     }
 
     impl MockCallerAccount {
-        fn new(
-            lamports: u64,
-            owner: Pubkey,
-            data: &[u8],
-            virtual_address_space_adjustments: bool,
-        ) -> MockCallerAccount {
+        fn new(lamports: u64, owner: Pubkey, data: &[u8]) -> MockCallerAccount {
             let vm_addr = MM_INPUT_START;
-            let mut region_addr = vm_addr;
-            let region_len = mem::size_of::<u64>()
-                + if virtual_address_space_adjustments {
-                    0
-                } else {
-                    data.len() + MAX_PERMITTED_DATA_INCREASE
-                };
-            let mut d = vec![0; region_len];
+            let region_len = mem::size_of::<u64>();
+            let mut serialized = vec![0; region_len];
             let mut regions = vec![];
 
-            // always write the [len] part even when virtual_address_space_adjustments
-            unsafe { ptr::write_unaligned::<u64>(d.as_mut_ptr().cast(), data.len() as u64) };
-
-            // write the account data when not virtual_address_space_adjustments
-            if !virtual_address_space_adjustments {
-                d[mem::size_of::<u64>()..][..data.len()].copy_from_slice(data);
-            }
-
-            // create a region for [len][data+realloc if !virtual_address_space_adjustments]
-            regions.push(MemoryRegion::new(&raw mut d[..region_len], vm_addr));
-            region_addr += region_len as u64;
-
-            if virtual_address_space_adjustments {
-                // create a region for the directly mapped data
-                regions.push(MemoryRegion::new(&raw const data[..], region_addr));
-                region_addr += data.len() as u64;
-
-                // create a region for the realloc padding
-                regions.push(MemoryRegion::new(
-                    &raw mut d[mem::size_of::<u64>()..],
-                    region_addr,
-                ));
-            } else {
-                // caller_account.serialized_data must have the actual data length
-                d.truncate(mem::size_of::<u64>() + data.len());
-            }
+            // create a region for the metadata
+            unsafe {
+                ptr::write_unaligned::<u64>(serialized.as_mut_ptr().cast(), data.len() as u64)
+            };
+            regions.push(MemoryRegion::new(
+                &raw mut serialized[..region_len],
+                vm_addr,
+            ));
 
             MockCallerAccount {
                 lamports,
                 owner,
                 vm_addr,
-                data: d,
+                _data: serialized,
                 len: data.len() as u64,
                 regions,
-                virtual_address_space_adjustments,
-            }
-        }
-
-        fn data_slice<'a>(&self) -> &'a [u8] {
-            // lifetime crimes
-            unsafe {
-                slice::from_raw_parts(
-                    self.data[mem::size_of::<u64>()..].as_ptr(),
-                    self.data.capacity() - mem::size_of::<u64>(),
-                )
             }
         }
 
         fn caller_account(&mut self) -> CallerAccount<'_> {
-            let data = if self.virtual_address_space_adjustments {
-                &mut []
-            } else {
-                &mut self.data[mem::size_of::<u64>()..]
-            };
             CallerAccount {
                 lamports: &mut self.lamports,
                 owner: &mut self.owner,
                 original_data_len: self.len as usize,
-                serialized_data: data,
                 vm_data_addr: self.vm_addr + mem::size_of::<u64>() as u64,
                 ref_to_len_in_vm: &mut self.len,
             }
@@ -2122,11 +1855,19 @@ mod tests {
             )
             .unwrap();
 
-        let accounts = translate_accounts_rust(vm_addr, 1, &invoke_context).unwrap();
+        let mut accounts = translate_accounts_rust(vm_addr, 1, &invoke_context).unwrap();
         assert_eq!(accounts.len(), 1);
-        let caller_account = &accounts[0].caller_account;
-        assert_eq!(caller_account.serialized_data, account.data());
+        let caller_account = &mut accounts[0].caller_account;
         assert_eq!(caller_account.original_data_len, original_data_len);
+
+        *caller_account.ref_to_len_in_vm = caller_account
+            .original_data_len
+            .saturating_add(MAX_PERMITTED_DATA_INCREASE)
+            .saturating_add(1) as u64;
+        assert_matches!(
+            translate_accounts_rust(vm_addr, 1, &invoke_context),
+            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc,
+        );
     }
 
     #[test]
@@ -2136,7 +1877,7 @@ mod tests {
         let account = transaction_accounts[1].1.clone();
         let key = transaction_accounts[1].0;
         let original_data_len = account.data().len();
-        let account_metas_addr = solana_sbpf::ebpf::MM_HEAP_START;
+        let account_metas_addr = MM_HEAP_START;
         let (_runtime_memory, _account_metas, regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
 
@@ -2175,14 +1916,22 @@ mod tests {
             )
             .unwrap();
 
-        let accounts = translate_accounts_v2(account_metas_addr, 1, &invoke_context).unwrap();
+        let mut accounts = translate_accounts_v2(account_metas_addr, 1, &invoke_context).unwrap();
         assert_eq!(accounts.len(), 1);
-        let caller_account = &accounts[0].caller_account;
+        let caller_account = &mut accounts[0].caller_account;
         assert_eq!(*caller_account.lamports, account.lamports());
         assert_eq!(caller_account.owner, account.owner());
-        assert_eq!(caller_account.serialized_data, account.data());
         assert_eq!(caller_account.original_data_len, original_data_len);
         assert_eq!(*caller_account.ref_to_len_in_vm as usize, original_data_len);
+
+        *caller_account.ref_to_len_in_vm = caller_account
+            .original_data_len
+            .saturating_add(MAX_PERMITTED_DATA_INCREASE)
+            .saturating_add(1) as u64;
+        assert_matches!(
+            translate_accounts_v2(account_metas_addr, 1, &invoke_context),
+            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc,
+        );
     }
 
     #[test]
@@ -2194,7 +1943,7 @@ mod tests {
         let other_key = Pubkey::new_unique();
         transaction_accounts.push((other_key, account.clone(), true));
 
-        let account_metas_addr = solana_sbpf::ebpf::MM_HEAP_START;
+        let account_metas_addr = MM_HEAP_START;
         let (_runtime_memory, account_metas, mut regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
 
@@ -2278,7 +2027,7 @@ mod tests {
             transaction_with_one_writable_instruction_account(b"foobar".to_vec());
         let account = transaction_accounts[1].1.clone();
         let key = transaction_accounts[1].0;
-        let account_metas_addr = solana_sbpf::ebpf::MM_HEAP_START;
+        let account_metas_addr = MM_HEAP_START;
         let (_runtime_memory, mut account_metas, regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
 
@@ -2325,48 +2074,6 @@ mod tests {
                 &account_metadata,
             ),
             Err(error) if error.downcast_ref::<InstructionError>() == Some(&InstructionError::MissingAccount)
-        );
-    }
-
-    #[test]
-    fn test_get_serialized_data() {
-        let transaction_accounts =
-            transaction_with_one_writable_instruction_account(b"foo".to_vec());
-        let account = transaction_accounts[1].1.clone();
-        mock_invoke_context!(
-            invoke_context,
-            transaction_context,
-            b"instruction data",
-            transaction_accounts,
-            0,
-            &[1]
-        );
-
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping =
-            unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3).unwrap() };
-        let serialized_data = unsafe {
-            CallerAccount::get_serialized_data(
-                &memory_mapping,
-                ABI::V1,
-                MM_INPUT_START,
-                account.data().len(),
-                account
-                    .data()
-                    .len()
-                    .saturating_add(MAX_PERMITTED_DATA_INCREASE)
-                    .saturating_add(1),
-                true,  // virtual_address_space_adjustments
-                false, // account_data_direct_mapping
-            )
-        };
-
-        assert_matches!(
-            serialized_data,
-            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc
         );
     }
 
@@ -2420,16 +2127,10 @@ mod tests {
             *caller_account.ref_to_len_in_vm as usize,
             account.data().len()
         );
-        assert_eq!(caller_account.serialized_data, account.data());
     }
 
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(true, true)]
-    fn test_update_caller_account_lamports_owner(
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) {
+    #[test]
+    fn test_update_caller_account_lamports_owner() {
         let transaction_accounts = transaction_with_one_writable_instruction_account(vec![]);
         let account = transaction_accounts[1].1.clone();
         mock_invoke_context!(
@@ -2442,7 +2143,7 @@ mod tests {
         );
 
         let mut mock_caller_account =
-            MockCallerAccount::new(1234, *account.owner(), account.data(), false);
+            MockCallerAccount::new(1234, *account.owner(), account.data());
 
         let config = Config {
             aligned_memory_mapping: false,
@@ -2478,8 +2179,6 @@ mod tests {
             ABI::V1,
             &mut caller_account,
             &mut callee_account,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
         )
         .unwrap();
 
@@ -2488,142 +2187,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_caller_account_data() {
-        let transaction_accounts =
-            transaction_with_one_writable_instruction_account(b"foobar".to_vec());
-        let account = transaction_accounts[1].1.clone();
-        let original_data_len = account.data().len();
-
-        mock_invoke_context!(
-            invoke_context,
-            transaction_context,
-            b"instruction data",
-            transaction_accounts,
-            0,
-            &[1]
-        );
-
-        let mut mock_caller_account =
-            MockCallerAccount::new(account.lamports(), *account.owner(), account.data(), false);
-
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping = unsafe {
-            MemoryMapping::new(
-                mock_caller_account.regions.clone(),
-                &config,
-                SBPFVersion::V3,
-            )
-            .unwrap()
-        };
-        invoke_context
-            .memory_contexts
-            .mock_set_mapping_abi_v1(memory_mapping);
-
-        let data_slice = mock_caller_account.data_slice();
-        let len_ptr = unsafe {
-            data_slice
-                .as_ptr()
-                .offset(-(mem::size_of::<u64>() as isize))
-        };
-        let serialized_len = || unsafe { *len_ptr.cast::<u64>() as usize };
-        let mut caller_account = mock_caller_account.caller_account();
-        let instruction_context = invoke_context
-            .transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        let mut callee_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        for (new_value, expected_realloc_size) in [
-            (b"foo".to_vec(), MAX_PERMITTED_DATA_INCREASE + 3),
-            (b"foobaz".to_vec(), MAX_PERMITTED_DATA_INCREASE),
-            (b"foobazbad".to_vec(), MAX_PERMITTED_DATA_INCREASE - 3),
-        ] {
-            assert_eq!(caller_account.serialized_data, callee_account.get_data());
-            callee_account.set_data_from_slice(&new_value).unwrap();
-
-            update_caller_account(
-                &invoke_context,
-                ABI::V1,
-                &mut caller_account,
-                &mut callee_account,
-                false, // virtual_address_space_adjustments
-                false, // account_data_direct_mapping
-            )
-            .unwrap();
-
-            let data_len = callee_account.get_data().len();
-            assert_eq!(data_len, *caller_account.ref_to_len_in_vm as usize);
-            assert_eq!(data_len, serialized_len());
-            assert_eq!(data_len, caller_account.serialized_data.len());
-            assert_eq!(
-                callee_account.get_data(),
-                &caller_account.serialized_data[..data_len]
-            );
-            assert_eq!(data_slice[data_len..].len(), expected_realloc_size);
-            assert!(is_zeroed(&data_slice[data_len..]));
-        }
-
-        callee_account
-            .set_data_length(original_data_len + MAX_PERMITTED_DATA_INCREASE)
-            .unwrap();
-        update_caller_account(
-            &invoke_context,
-            ABI::V1,
-            &mut caller_account,
-            &mut callee_account,
-            false, // virtual_address_space_adjustments
-            false, // account_data_direct_mapping
-        )
-        .unwrap();
-        let data_len = callee_account.get_data().len();
-        assert_eq!(data_slice[data_len..].len(), 0);
-        assert!(is_zeroed(&data_slice[data_len..]));
-
-        callee_account
-            .set_data_length(original_data_len + MAX_PERMITTED_DATA_INCREASE + 1)
-            .unwrap();
-        assert_matches!(
-            update_caller_account(
-                &invoke_context,
-                ABI::V1,
-                &mut caller_account,
-                &mut callee_account,
-                false, // virtual_address_space_adjustments
-                false, // account_data_direct_mapping
-            ),
-            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc
-        );
-
-        // close the account
-        callee_account.set_data_length(0).unwrap();
-        callee_account
-            .set_owner(system_program::id().as_ref())
-            .unwrap();
-        update_caller_account(
-            &invoke_context,
-            ABI::V1,
-            &mut caller_account,
-            &mut callee_account,
-            false, // virtual_address_space_adjustments
-            false, // account_data_direct_mapping
-        )
-        .unwrap();
-        let data_len = callee_account.get_data().len();
-        assert_eq!(data_len, 0);
-    }
-
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(true, true)]
-    fn test_update_callee_account_lamports_owner(
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) {
+    fn test_update_callee_account_lamports_owner() {
         let transaction_accounts = transaction_with_one_writable_instruction_account(vec![]);
         let account = transaction_accounts[1].1.clone();
 
@@ -2637,48 +2201,21 @@ mod tests {
         );
 
         let mut mock_caller_account =
-            MockCallerAccount::new(1234, *account.owner(), account.data(), false);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping = unsafe {
-            MemoryMapping::new(
-                mock_caller_account.regions.clone(),
-                &config,
-                SBPFVersion::V3,
-            )
-            .unwrap()
-        };
+            MockCallerAccount::new(1234, *account.owner(), account.data());
         let caller_account = mock_caller_account.caller_account();
-
-        borrow_instruction_account!(callee_account, invoke_context, 0);
 
         *caller_account.lamports = 42;
         *caller_account.owner = Pubkey::new_unique();
-
-        update_callee_account(
-            &memory_mapping,
-            ABI::V1,
-            &caller_account,
-            callee_account,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )
-        .unwrap();
+        borrow_instruction_account!(callee_account, invoke_context, 0);
+        update_callee_account(&caller_account, callee_account).unwrap();
 
         borrow_instruction_account!(callee_account, invoke_context, 0);
         assert_eq!(callee_account.get_lamports(), 42);
         assert_eq!(caller_account.owner, callee_account.get_owner());
     }
 
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(true, true)]
-    fn test_update_callee_account_data_writable(
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) {
+    #[test]
+    fn test_update_callee_account_data_writable() {
         let transaction_accounts =
             transaction_with_one_writable_instruction_account(b"foobar".to_vec());
         let account = transaction_accounts[1].1.clone();
@@ -2693,98 +2230,31 @@ mod tests {
         );
 
         let mut mock_caller_account =
-            MockCallerAccount::new(1234, *account.owner(), account.data(), false);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping = unsafe {
-            MemoryMapping::new(
-                mock_caller_account.regions.clone(),
-                &config,
-                SBPFVersion::V3,
-            )
-            .unwrap()
-        };
+            MockCallerAccount::new(1234, *account.owner(), account.data());
         let mut caller_account = mock_caller_account.caller_account();
         borrow_instruction_account!(callee_account, invoke_context, 0);
 
-        // Data is not copied in update_callee_account() with virtual_address_space_adjustments
-        caller_account.serialized_data[0] = b'b';
-        update_callee_account(
-            &memory_mapping,
-            ABI::V1,
-            &caller_account,
-            callee_account,
-            false, // virtual_address_space_adjustments,
-            false, // account_data_direct_mapping
-        )
-        .unwrap();
-        borrow_instruction_account!(callee_account, invoke_context, 0);
-        assert_eq!(callee_account.get_data(), b"boobar");
-
         // growing resize
-        let mut data = b"foobarbaz".to_vec();
-        *caller_account.ref_to_len_in_vm = data.len() as u64;
-        caller_account.serialized_data = &mut data;
-        assert_eq!(
-            update_callee_account(
-                &memory_mapping,
-                ABI::V1,
-                &caller_account,
-                callee_account,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            )
-            .unwrap(),
-            virtual_address_space_adjustments,
-        );
+        *caller_account.ref_to_len_in_vm = 9;
+        assert!(update_callee_account(&caller_account, callee_account,).unwrap(),);
 
         // truncating resize
-        let mut data = b"baz".to_vec();
-        *caller_account.ref_to_len_in_vm = data.len() as u64;
-        caller_account.serialized_data = &mut data;
+        *caller_account.ref_to_len_in_vm = 3;
         borrow_instruction_account!(callee_account, invoke_context, 0);
-        assert_eq!(
-            update_callee_account(
-                &memory_mapping,
-                ABI::V1,
-                &caller_account,
-                callee_account,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            )
-            .unwrap(),
-            virtual_address_space_adjustments,
-        );
+        assert!(update_callee_account(&caller_account, callee_account,).unwrap(),);
 
         // close the account
-        let mut data = Vec::new();
-        caller_account.serialized_data = &mut data;
         *caller_account.ref_to_len_in_vm = 0;
         let mut owner = system_program::id();
         caller_account.owner = &mut owner;
         borrow_instruction_account!(callee_account, invoke_context, 0);
-        update_callee_account(
-            &memory_mapping,
-            ABI::V1,
-            &caller_account,
-            callee_account,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )
-        .unwrap();
+        update_callee_account(&caller_account, callee_account).unwrap();
         borrow_instruction_account!(callee_account, invoke_context, 0);
         assert_eq!(callee_account.get_data(), b"");
     }
 
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(true, true)]
-    fn test_update_callee_account_data_readonly(
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) {
+    #[test]
+    fn test_update_callee_account_data_readonly() {
         let transaction_accounts =
             transaction_with_one_readonly_instruction_account(b"foobar".to_vec());
         let account = transaction_accounts[1].1.clone();
@@ -2799,111 +2269,36 @@ mod tests {
         );
 
         let mut mock_caller_account =
-            MockCallerAccount::new(1234, *account.owner(), account.data(), false);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping = unsafe {
-            MemoryMapping::new(
-                mock_caller_account.regions.clone(),
-                &config,
-                SBPFVersion::V3,
-            )
-            .unwrap()
-        };
-        let mut caller_account = mock_caller_account.caller_account();
-        borrow_instruction_account!(callee_account, invoke_context, 0);
-
-        // Data is not copied in update_callee_account() with virtual_address_space_adjustments
-        caller_account.serialized_data[0] = b'b';
-        assert_matches!(
-            update_callee_account(
-                &memory_mapping,
-                ABI::V1,
-                &caller_account,
-                callee_account,
-                false, // virtual_address_space_adjustments,
-                false, // account_data_direct_mapping
-            ),
-            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ExternalAccountDataModified
-        );
+            MockCallerAccount::new(1234, *account.owner(), account.data());
+        let caller_account = mock_caller_account.caller_account();
 
         // growing resize
-        let mut data = b"foobarbaz".to_vec();
-        *caller_account.ref_to_len_in_vm = data.len() as u64;
-        caller_account.serialized_data = &mut data;
+        *caller_account.ref_to_len_in_vm = 9;
         borrow_instruction_account!(callee_account, invoke_context, 0);
         assert_matches!(
             update_callee_account(
-                &memory_mapping,
-                ABI::V1,
                 &caller_account,
                 callee_account,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
             ),
             Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ExternalAccountDataModified
         );
 
         // truncating resize
-        let mut data = b"baz".to_vec();
-        *caller_account.ref_to_len_in_vm = data.len() as u64;
-        caller_account.serialized_data = &mut data;
+        *caller_account.ref_to_len_in_vm = 3;
         borrow_instruction_account!(callee_account, invoke_context, 0);
         assert_matches!(
             update_callee_account(
-                &memory_mapping,
-                ABI::V1,
                 &caller_account,
                 callee_account,
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
             ),
             Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ExternalAccountDataModified
         );
     }
 
+    // `address_space_reserved_for_account` enforces the limit
     #[test_case(ABI::V0, 0; "abi_v0")]
     #[test_case(ABI::V1, MAX_PERMITTED_DATA_INCREASE; "abi_v1")]
-    fn test_get_serialized_data_realloc_limit(abi: ABI, realloc_padding: usize) {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping =
-            unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3).unwrap() };
-        let original_data_len = 3;
-        let serialized_data = |len| unsafe {
-            CallerAccount::get_serialized_data(
-                &memory_mapping,
-                abi,
-                MM_INPUT_START,
-                original_data_len,
-                len,
-                true, // virtual_address_space_adjustments
-                true, // account_data_direct_mapping
-            )
-        };
-
-        let limit = original_data_len + realloc_padding;
-        assert!(serialized_data(limit).is_ok());
-        assert_matches!(
-            serialized_data(limit + 1),
-            Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc
-        );
-    }
-
-    // With direct mapping, only `address_space_reserved_for_account` enforces the limit.
-    #[test_case(ABI::V0, 0, false; "abi_v0")]
-    #[test_case(ABI::V0, 0, true; "abi_v0_direct_mapping")]
-    #[test_case(ABI::V1, MAX_PERMITTED_DATA_INCREASE, false; "abi_v1")]
-    #[test_case(ABI::V1, MAX_PERMITTED_DATA_INCREASE, true; "abi_v1_direct_mapping")]
-    fn test_update_caller_account_realloc_limit(
-        abi: ABI,
-        realloc_padding: usize,
-        direct_mapping: bool,
-    ) {
+    fn test_update_caller_account_realloc_limit(abi: ABI, realloc_padding: usize) {
         let transaction_accounts =
             transaction_with_one_writable_instruction_account(b"foobar".to_vec());
         let account = transaction_accounts[1].1.clone();
@@ -2918,12 +2313,8 @@ mod tests {
             &[1]
         );
 
-        let mut mock_caller_account = MockCallerAccount::new(
-            account.lamports(),
-            *account.owner(),
-            account.data(),
-            direct_mapping,
-        );
+        let mut mock_caller_account =
+            MockCallerAccount::new(account.lamports(), *account.owner(), account.data());
         let config = Config {
             aligned_memory_mapping: false,
             ..Config::default()
@@ -2955,8 +2346,6 @@ mod tests {
             abi,
             &mut caller_account,
             &mut callee_account,
-            direct_mapping, // virtual_address_space_adjustments
-            direct_mapping, // account_data_direct_mapping
         )
         .unwrap();
 
@@ -2967,8 +2356,6 @@ mod tests {
                 abi,
                 &mut caller_account,
                 &mut callee_account,
-                direct_mapping, // virtual_address_space_adjustments
-                direct_mapping, // account_data_direct_mapping
             ),
             Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc
         );

@@ -257,6 +257,37 @@ fn try_transform_program_data(
     }
 }
 
+fn find_file(filename: &str) -> Option<PathBuf> {
+    let mut search_path = vec![];
+    if let Ok(bpf_out_dir) = std::env::var("BPF_OUT_DIR") {
+        search_path.push(PathBuf::from(bpf_out_dir));
+    } else if let Ok(bpf_out_dir) = std::env::var("SBF_OUT_DIR") {
+        search_path.push(PathBuf::from(bpf_out_dir));
+    }
+    search_path.push(PathBuf::from("tests/fixtures"));
+    if let Ok(dir) = std::env::current_dir() {
+        search_path.push(dir);
+    }
+    for dir in search_path {
+        let candidate = dir.join(filename);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn read_file<P: AsRef<Path>>(path: P) -> Vec<u8> {
+    let path = path.as_ref();
+    let mut file = File::open(path)
+        .unwrap_or_else(|err| panic!("Failed to open \"{}\": {}", path.display(), err));
+
+    let mut file_data = Vec::new();
+    file.read_to_end(&mut file_data)
+        .unwrap_or_else(|err| panic!("Failed to read \"{}\": {}", path.display(), err));
+    file_data
+}
+
 impl TestValidatorGenesis {
     /// Adds features to deactivate to a set, eliminating redundancies
     /// during `initialize_ledger`, if member of the set is not a Feature
@@ -554,7 +585,7 @@ impl TestValidatorGenesis {
         accounts: &[AccountInfo],
     ) -> Result<&mut Self, String> {
         for account in accounts {
-            let Some(account_path) = solana_program_test::find_file(account.filename) else {
+            let Some(account_path) = find_file(account.filename) else {
                 return Err(format!("Unable to locate {}", account.filename));
             };
             let mut file = File::open(&account_path).unwrap();
@@ -633,11 +664,9 @@ impl TestValidatorGenesis {
             address,
             AccountSharedData::new_with_data(
                 lamports,
-                solana_program_test::read_file(
-                    solana_program_test::find_file(filename).unwrap_or_else(|| {
-                        panic!("Unable to locate {filename}");
-                    }),
-                ),
+                read_file(find_file(filename).unwrap_or_else(|| {
+                    panic!("Unable to locate {filename}");
+                })),
                 &owner,
             ),
         )
@@ -669,7 +698,7 @@ impl TestValidatorGenesis {
     /// `program_name` will also used to locate the SBF shared object in the current or fixtures
     /// directory.
     pub fn add_program(&mut self, program_name: &str, program_id: Pubkey) -> &mut Self {
-        let program_path = solana_program_test::find_file(&format!("{program_name}.so"))
+        let program_path = find_file(&format!("{program_name}.so"))
             .unwrap_or_else(|| panic!("Unable to locate program {program_name}"));
 
         self.upgradeable_programs.push(UpgradeableProgramInfo {
@@ -917,7 +946,7 @@ impl TestValidator {
             accounts.entry(address).or_insert(account);
         }
         for upgradeable_program in &config.upgradeable_programs {
-            let data = solana_program_test::read_file(&upgradeable_program.program_path);
+            let data = read_file(&upgradeable_program.program_path);
             let executable = Executable::<InvokeContext>::from_elf(
                 &data,
                 Arc::clone(&*program_runtime_environment),
@@ -1117,7 +1146,6 @@ impl TestValidator {
 
         let accounts_db_config = AccountsDbConfig {
             index: Some(AccountsIndexConfig::default()),
-            account_indexes: Some(config.rpc_config.account_indexes.clone()),
             scan_filter_for_shrinking: ScanFilter::All,
             ..ACCOUNTS_DB_CONFIG_FOR_TESTING
         };

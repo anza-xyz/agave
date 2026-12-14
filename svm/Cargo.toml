@@ -125,8 +125,7 @@ wincode = { workspace = true }
 xxhash-rust = { workspace = true, optional = true, features = ["xxh64"] }
 
 [dev-dependencies]
-env_logger = { workspace = true }
-libsecp256k1 = { workspace = true }
+env_logger = { workspace = true, features = ["auto-color"] }
 rand = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bpf-loader-program = { path = "../programs/bpf_loader", default-features = false, features = ["agave-unstable-api"] }

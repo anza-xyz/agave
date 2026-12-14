@@ -45,7 +45,6 @@ pub use {
 use {
     crate::{
         account_saver::collect_accounts_to_store,
-        alpenglow_epoch_type::{AlpenglowEpochType, RewardEpochDelegatedStakes},
         bank::{
             entry_bytes_budget::EntryBytesBudget,
             metrics::*,
@@ -64,6 +63,7 @@ use {
         installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
         leader_schedule_utils::leader_schedule_from_vote_accounts,
         rent_collector::RentCollector,
+        reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
         runtime_config::RuntimeConfig,
         slot_params::{SlotParams, SlotParamsArchive},
@@ -1835,9 +1835,7 @@ impl Bank {
                 self.minimum_vote_account_balance_for_vat(),
                 self.feature_set.snapshot().block_revenue_sharing,
             );
-        if AlpenglowEpochType::is_alpenglow_or_migration_epoch(self, rewarded_epoch) {
-            reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
-        }
+        reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         let cached_vote_accounts =
             self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
         let (rewards_calculation, update_rewards_with_thread_pool_time_us) =
@@ -1927,16 +1925,12 @@ impl Bank {
                 thread_pool,
             ));
 
-        // the vote reward account state should be created at the epoch boundary in which we
-        // activate alpenglow as it will need info from the previous epoch.
-        if self.feature_set.snapshot().alpenglow {
-            let epoch_start_capitalization = parent_capitalization;
-            EpochInflationAccountState::new_epoch_update_account(
-                self,
-                epoch_start_capitalization,
-                epoch_rewards,
-            );
-        }
+        let epoch_start_capitalization = parent_capitalization;
+        EpochInflationAccountState::new_epoch_update_account(
+            self,
+            epoch_start_capitalization,
+            epoch_rewards,
+        );
 
         report_new_epoch_metrics(
             epoch,
@@ -2755,16 +2749,11 @@ impl Bank {
         }
     }
 
-    /// Burn the Validator Admission ticket from each vote account if Alpenglow is enabled
+    /// Burn the Validator Admission ticket from each vote account.
     ///
     /// Note: This must ONLY be called after the vote accounts have been filtered (`clone_and_filter_for_vat`)
     /// to the top `MAX_ALPENGLOW_VOTE_ACCOUNTS` that contain enough balance for admission.
     fn maybe_burn_vat_from_staked_accounts(&mut self, epoch_stakes: &VersionedEpochStakes) {
-        let feature_snapshot = self.feature_set.snapshot();
-        if !feature_snapshot.alpenglow {
-            return;
-        }
-
         let vat_to_burn_per_epoch = self.vat_to_burn_per_epoch();
         let vote_accounts = epoch_stakes.stakes().vote_accounts();
         debug_assert!(vote_accounts.len() <= 2000);
@@ -3258,7 +3247,7 @@ impl Bank {
 
     pub fn freeze(&self) {
         // This lock prevents any new commits from BankingStage
-        // `Consumer::execute_and_commit_transactions_locked()` from
+        // `Consumer::execute_and_commit_transactions()` from
         // coming in after the last tick is observed. This is because in
         // BankingStage, any transaction successfully recorded in
         // `record_transactions()` is recorded after this `hash` lock
@@ -3387,7 +3376,7 @@ impl Bank {
         // Bootstrap validator collects fees until `new_from_parent` is called.
         self.fee_rate_governor = genesis_config.fee_rate_governor.clone();
 
-        for (pubkey, account) in genesis_config.accounts.iter() {
+        for (pubkey, account) in &genesis_config.accounts {
             assert!(
                 self.get_account(pubkey).is_none(),
                 "{pubkey} repeated in genesis config"
@@ -3836,6 +3825,11 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// Returns whether the bank's block is complete, i.e. its final tick (the "alpentick") has been
+    /// registered.
+    ///
+    /// This implies that all of the bank's transactions have finished executing, since the final
+    /// tick is only registered after they have.
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -3849,20 +3843,20 @@ impl Bank {
         let limit = self
             .transaction_account_lock_limit
             .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
+        let features = self.feature_set.snapshot();
         TransactionAccountLockLimits {
             legacy: limit,
             v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or_else(|| {
-                if self
-                    .feature_set
-                    .snapshot()
-                    .increase_tx_v1_account_lock_limit
-                {
-                    96
-                } else {
-                    DEFAULT_TX_ACCOUNT_LOCKS
-                }
-            }),
+            v1: self.transaction_account_lock_limit.unwrap_or(
+                match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                },
+            ),
         }
     }
 
@@ -3883,66 +3877,50 @@ impl Bank {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let lock_results = self
+            .validate_account_locks_with_results(
+                &sanitized_txs,
+                sanitized_txs.iter().map(|_| Ok(())),
+            )
+            .collect();
         Ok(TransactionBatch::new(
-            self.try_lock_accounts(&sanitized_txs),
+            lock_results,
             self,
             OwnedOrBorrowed::Owned(sanitized_txs),
         ))
     }
 
-    /// Attempt to take locks on the accounts in a transaction batch
-    pub fn try_lock_accounts(&self, txs: &[impl TransactionWithMeta]) -> Vec<Result<()>> {
-        self.try_lock_accounts_with_results(txs, txs.iter().map(|_| Ok(())))
-    }
-
-    /// Attempt to take locks on the accounts in a transaction batch, and their cost
-    /// limited packing status and duplicate transaction conflict status
-    pub fn try_lock_accounts_with_results(
+    /// Validates account locks without taking them, failing transactions that duplicate a prior
+    /// message hash in the batch.
+    fn validate_account_locks_with_results<'a>(
         &self,
-        txs: &[impl TransactionWithMeta],
-        tx_results: impl Iterator<Item = Result<()>>,
-    ) -> Vec<Result<()>> {
+        txs: &'a [impl TransactionWithMeta],
+        tx_results: impl Iterator<Item = Result<()>> + 'a,
+    ) -> impl Iterator<Item = Result<()>> + 'a {
         let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-
-        // we must fail transactions that duplicate a prior message hash
         let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
-        let tx_results = tx_results
-            .enumerate()
-            .map(|(i, tx_result)| match tx_result {
-                Ok(()) => {
-                    // `HashSet::insert()` returns `true` when the value does *not* already exist
-                    if batch_message_hashes.insert(txs[i].message_hash()) {
-                        Ok(())
-                    } else {
-                        Err(TransactionError::AlreadyProcessed)
-                    }
-                }
-                Err(e) => Err(e),
-            });
-
-        self.rc
-            .accounts
-            .lock_accounts(txs.iter(), tx_results, tx_account_lock_limits)
+        txs.iter().zip(tx_results).map(move |(tx, tx_result)| {
+            tx_result?;
+            // `HashSet::insert()` returns `true` when the value does *not* already exist
+            if !batch_message_hashes.insert(tx.message_hash()) {
+                return Err(TransactionError::AlreadyProcessed);
+            }
+            let limit = tx_account_lock_limits.for_version(tx.version())?;
+            validate_account_locks(tx.account_keys(), limit)
+        })
     }
 
-    /// Prepare a locked transaction batch from a list of sanitized transactions.
-    pub fn prepare_sanitized_batch<'a, 'b, Tx: TransactionWithMeta>(
-        &'a self,
-        txs: &'b [Tx],
-    ) -> TransactionBatch<'a, 'b, Tx> {
-        self.prepare_sanitized_batch_with_results(txs, txs.iter().map(|_| Ok(())))
-    }
-
-    /// Prepare a locked transaction batch from a list of sanitized transactions, and their cost
-    /// limited packing status
-    pub fn prepare_sanitized_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
+    /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
+    /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
+    /// concurrently.
+    pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
         &'a self,
         transactions: &'b [Tx],
         transaction_results: impl Iterator<Item = Result<()>>,
     ) -> TransactionBatch<'a, 'b, Tx> {
-        // this lock_results could be: Ok, AccountInUse, WouldExceedBlockMaxLimit or WouldExceedAccountMaxLimit
         TransactionBatch::new(
-            self.try_lock_accounts_with_results(transactions, transaction_results),
+            self.validate_account_locks_with_results(transactions, transaction_results)
+                .collect(),
             self,
             OwnedOrBorrowed::Borrowed(transactions),
         )
@@ -3957,21 +3935,11 @@ impl Bank {
         let limit = tx_account_lock_limits.for_version(transaction.version());
         let lock_result =
             limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
-        let mut batch = TransactionBatch::new(
+        TransactionBatch::new(
             vec![lock_result],
             self,
             OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
-        );
-        batch.set_needs_unlock(false);
-        batch
-    }
-
-    /// Prepare a transaction batch from a single transaction after locking accounts
-    pub fn prepare_locked_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
-        &'a self,
-        transaction: &'a Tx,
-    ) -> TransactionBatch<'a, 'a, Tx> {
-        self.prepare_sanitized_batch(slice::from_ref(transaction))
+        )
     }
 
     pub fn resanitize_transaction_minimally(
@@ -4180,13 +4148,6 @@ impl Bank {
             }
         }
         account_overrides
-    }
-
-    pub fn unlock_accounts<'a, Tx: TransactionWithMeta + 'a>(
-        &self,
-        txs_and_results: impl Iterator<Item = (&'a Tx, &'a Result<()>)> + Clone,
-    ) {
-        self.rc.accounts.unlock_accounts(txs_and_results)
     }
 
     pub fn mark_banks_removed(&self, slots: &[(Slot, BankId)]) {
@@ -5284,11 +5245,12 @@ impl Bank {
     pub fn get_account_if(
         &self,
         pubkey: &Pubkey,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
         self.rc
             .accounts
             .load_with_filter(&self.ancestors, pubkey, Some(load_filter))
+            .into_option()
             .map(|(acc, _slot)| acc)
     }
 
@@ -5307,10 +5269,6 @@ impl Bank {
         self.rc
             .accounts
             .load_by_program(&self.ancestors, self.bank_id, program_id)
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.rc.accounts.account_indexes_include_key(key)
     }
 
     // Scans all the accounts this bank can load, applying `scan_func`
@@ -6676,19 +6634,14 @@ impl Bank {
         self.collector_fee_details.read().unwrap().clone()
     }
 
-    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering
-    /// under the current feature set. When `alpenglow` is active the threshold
-    /// also includes one epoch's worth of VAT burn.
+    /// Minimum balance a vote account must hold to survive SIMD-0357 filtering.
+    /// The threshold includes one epoch's worth of VAT burn.
     pub fn minimum_vote_account_balance_for_vat(&self) -> u64 {
         let vote_account_rent_exempt_minimum = self
             .rent_collector
             .rent
             .minimum_balance(VoteStateV4::size_of());
-        if self.feature_set.snapshot().alpenglow {
-            vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
-        } else {
-            vote_account_rent_exempt_minimum
-        }
+        vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
     }
 
     /// Returns the `Stakes` as filtered by SIMD-0357
@@ -6740,11 +6693,6 @@ impl Bank {
             bank.hash().as_ref(),
         ]));
         bank.set_block_id(Some(block_id));
-    }
-
-    pub(crate) fn get_alpenglow_migration_slot(&self) -> Option<Slot> {
-        let genesis_cert = self.get_alpenglow_genesis_certificate()?;
-        Some(genesis_cert.block.slot)
     }
 
     /// Signals to the accounts lt hash manager that this bank has reached the end
@@ -7118,11 +7066,13 @@ impl Bank {
             .into_iter()
             .map(RuntimeTransaction::from_transaction_for_tests)
             .collect::<Vec<_>>();
-        TransactionBatch::new(
-            self.try_lock_accounts(&sanitized_txs),
-            self,
-            OwnedOrBorrowed::Owned(sanitized_txs),
-        )
+        let lock_results = self
+            .validate_account_locks_with_results(
+                &sanitized_txs,
+                sanitized_txs.iter().map(|_| Ok(())),
+            )
+            .collect();
+        TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Owned(sanitized_txs))
     }
 
     /// Set the initial accounts data size

@@ -60,6 +60,7 @@ solana-signer = { workspace = true }
 solana-system-interface = { workspace = true, features = ["wincode"] }
 solana-system-transaction = { workspace = true }
 solana-transaction = { workspace = true, features = ["blake3"] }
+test-case = { workspace = true }
 
 [[bench]]
 name = "get_signature_details"

@@ -18,10 +18,8 @@ pub struct SVMFeatureSet {
     pub get_sysvar_syscall_enabled: bool,
     pub last_restart_slot_sysvar: bool,
     pub reenable_sbpf_v0_execution: bool,
-    pub remaining_compute_units_syscall_enabled: bool,
     pub remove_bpf_loader_incorrect_program_id: bool,
     pub move_stake_and_move_lamports_ixs: bool,
-    pub deprecate_legacy_vote_ixs: bool,
     pub simplify_alt_bn128_syscall_error_codes: bool,
     pub fix_alt_bn128_multiplication_input_length: bool,
     pub formalize_loaded_transaction_data_size: bool,
@@ -48,6 +46,7 @@ pub struct SVMFeatureSet {
     pub loader_v3_allow_prefunded_programdata: bool,
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
+    pub reject_unregistered_static_syscalls: bool,
 }
 
 impl SVMFeatureSet {
@@ -70,10 +69,8 @@ impl SVMFeatureSet {
             get_sysvar_syscall_enabled: true,
             last_restart_slot_sysvar: true,
             reenable_sbpf_v0_execution: true,
-            remaining_compute_units_syscall_enabled: true,
             remove_bpf_loader_incorrect_program_id: true,
             move_stake_and_move_lamports_ixs: true,
-            deprecate_legacy_vote_ixs: true,
             simplify_alt_bn128_syscall_error_codes: true,
             fix_alt_bn128_multiplication_input_length: true,
             formalize_loaded_transaction_data_size: true,
@@ -100,6 +97,7 @@ impl SVMFeatureSet {
             loader_v3_allow_prefunded_programdata: true,
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
+            reject_unregistered_static_syscalls: true,
         }
     }
 }

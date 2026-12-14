@@ -49,7 +49,6 @@ impl TransactionRecorder {
 
     /// Hashes `transactions` and sends them to the block creation loop for recording. Waits for
     /// response up to 1s.
-    /// Panics on unexpected (non-`MaxHeightReached`) errors.
     pub fn record_transactions(
         &self,
         bank_id: BankId,
@@ -72,7 +71,7 @@ impl TransactionRecorder {
                 Err(RecordSenderError::InactiveBankId | RecordSenderError::Shutdown) => {
                     return RecordTransactionsSummary {
                         record_transactions_timings,
-                        result: Err(PohRecorderError::MaxHeightReached),
+                        result: Err(PohRecorderError::RecordRejected),
                         starting_transaction_index: None,
                     };
                 }
