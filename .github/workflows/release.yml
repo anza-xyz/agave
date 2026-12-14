@@ -109,7 +109,6 @@ jobs:
       - name: Publish tarball
         shell: bash
         env:
-          # used by ci/upload-github-release-asset.sh on a tag
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           source ci/env.sh
