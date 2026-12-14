@@ -5,8 +5,8 @@ use {
     solana_runtime_transaction::{
         runtime_transaction::RuntimeTransaction,
         transaction_meta::{TransactionConfiguration, TransactionMeta},
+        transaction_with_meta::StaticTransactionWithMeta,
     },
-    solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction::sanitized::MessageHash,
 };
 
@@ -19,11 +19,11 @@ use {
 /// The priority is calculated as:
 /// P = R / (1 + C)
 /// where P is the priority, R is the reward,
-/// and C is the estimated CU cost plus the CU-equivalent cost of the
-/// transaction's share of the block allocation limit.
+/// and C is the estimated CU cost plus the CU-equivalent costs for the
+/// transaction's shares of the block allocation and entry-byte limits.
 ///
 /// The returned cost contains the original CU and allocation estimates used for scheduling budgets.
-pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage>(
+pub(crate) fn calculate_priority_and_cost<Tx: StaticTransactionWithMeta>(
     bank: &Bank,
     transaction: &Tx,
     transaction_configuration: &TransactionConfiguration,
@@ -51,7 +51,13 @@ pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage
         .allocated_accounts_data_size
         .saturating_mul(limits.block_cost)
         .saturating_div(limits.allocated_data_size.max(1));
-    let priority_cost = tx_cost.cost.saturating_add(allocated_data_size_cost);
+    let serialized_size_cost = (transaction.serialized_size() as u64)
+        .saturating_mul(limits.block_cost)
+        .saturating_div(bank.max_entry_bytes_per_slot().max(1));
+    let priority_cost = tx_cost
+        .cost
+        .saturating_add(allocated_data_size_cost)
+        .saturating_add(serialized_size_cost);
 
     // We need a multiplier here to avoid rounding down too aggressively.
     // For many transactions, the cost will be greater than the fees in terms of raw lamports.
