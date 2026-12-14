@@ -31,7 +31,7 @@ use {
         ebpf::MM_HEAP_START,
         elf::{ElfError, Executable as GenericExecutable},
         error::{EbpfError, ProgramResult},
-        memory_region::MemoryMapping,
+        memory_region::{AccessType, MemoryMapping, MemoryRegion},
         program::{BuiltinProgram, SBPFVersion},
         vm::{Config, ContextObject, EbpfVm},
     },
@@ -54,7 +54,6 @@ use {
         borrow::Cow,
         cell::RefCell,
         fmt::{self, Debug},
-        ptr,
         rc::Rc,
         time::Duration,
     },
@@ -113,12 +112,27 @@ impl ContextObject for InvokeContext<'_, '_> {
         self.transaction_context.compute_meter.get_remaining()
     }
 
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
-        let memory = self
-            .memory_contexts
+    fn active_mapping(&mut self) -> &mut MemoryMapping {
+        self.memory_contexts
             .memory_mapping_mut()
-            .expect("The memory context must have been set for the current instruction");
-        ptr::NonNull::from_mut(memory)
+            .expect("The memory context must have been set for the current instruction")
+    }
+
+    fn handle_access_violation(
+        &mut self,
+        region: &mut MemoryRegion,
+        region_max_len: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        self.transaction_context.handle_access_violation(
+            region,
+            region_max_len,
+            access_type,
+            vm_addr,
+            len,
+        );
     }
 }
 

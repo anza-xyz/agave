@@ -18,7 +18,7 @@ use {
                 MM_STACK_START,
             },
             error::{EbpfError, ProgramResult, StableResult},
-            memory_region::{AccessViolationHandler, MemoryMapping, MemoryRegion},
+            memory_region::{MemoryMapping, MemoryRegion},
             program::{BuiltinProgram, SBPFVersion},
             vm::{Config, ContextObject, EbpfVm},
         },
@@ -116,8 +116,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             .expect("failed to set return data");
     }
 
-    let access_violation_handler = transaction_context.access_violation_handler();
-
     let mut invoke_context = InvokeContext::new(
         &mut transaction_context,
         &mut program_cache,
@@ -143,7 +141,6 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             input_memory_regions,
             &config,
             sbpf_version,
-            access_violation_handler,
         )
     };
     let memory_context = MemoryContext::new(
@@ -266,7 +263,6 @@ unsafe fn create_memory_mapping(
     input_memory_regions: Vec<MemoryRegion>,
     config: &Config,
     sbpf_version: SBPFVersion,
-    acces_violation_handler: AccessViolationHandler,
 ) -> MemoryMapping {
     // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
     let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
@@ -283,13 +279,7 @@ unsafe fn create_memory_mapping(
     .chain(input_memory_regions)
     .collect();
     unsafe {
-        MemoryMapping::new_with_access_violation_handler(
-            regions,
-            config,
-            sbpf_version,
-            acces_violation_handler,
-        )
-        .expect("failed to create memory mapping")
+        MemoryMapping::new(regions, config, sbpf_version).expect("failed to create memory mapping")
     }
 }
 

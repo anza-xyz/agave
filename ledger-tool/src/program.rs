@@ -542,9 +542,6 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             regions,
             verified_executable.get_config(),
             verified_executable.get_sbpf_version(),
-            invoke_context
-                .transaction_context
-                .access_violation_handler(),
         )
     };
 
