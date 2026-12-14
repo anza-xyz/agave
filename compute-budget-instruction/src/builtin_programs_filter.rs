@@ -22,10 +22,6 @@ pub(crate) enum ProgramKind {
     },
 }
 
-// A ProgramKind stored in one non-zero byte. Because 0 is never a valid code,
-// `Option<EncodedProgramKind>` is also one byte with `None` as 0, so `new()` is
-// a single 256-byte zero fill; it runs for every transaction that doesn't set a
-// compute unit limit.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EncodedProgramKind(NonZeroU8);
@@ -62,11 +58,15 @@ impl From<ProgramKind> for EncodedProgramKind {
         Self(match kind {
             ProgramKind::NotBuiltin => const { non_zero(Self::NOT_BUILTIN) },
             ProgramKind::Builtin => const { non_zero(Self::BUILTIN) },
-            // Fits in a byte: checked by the const assertion above.
             ProgramKind::MigratingBuiltin {
                 core_bpf_migration_feature_index,
-            } => const { non_zero(Self::FIRST_MIGRATING) }
-                .saturating_add(core_bpf_migration_feature_index as u8),
+            } => u8::try_from(core_bpf_migration_feature_index)
+                .ok()
+                .and_then(|index| const { non_zero(Self::FIRST_MIGRATING) }.checked_add(index))
+                .expect(
+                    "migrating builtin index fits in an EncodedProgramKind from compile time \
+                     assertion above",
+                ),
         })
     }
 }
