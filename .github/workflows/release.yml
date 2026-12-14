@@ -2,12 +2,15 @@ name: Release
 
 on:
   push:
+    branches:
+      - master
+      - v[0-9]+.[0-9]+
     tags:
       - "*"
 
 jobs:
   trigger-buildkite-pipeline:
-    if: github.repository_owner == 'anza-xyz'
+    if: github.ref_type == 'tag' && github.repository_owner == 'anza-xyz'
     runs-on: ubuntu-26.04
     steps:
       - name: Build env vars JSON
@@ -29,7 +32,7 @@ jobs:
           message: ":github: Triggered from a GitHub Action"
 
   draft-release:
-    if: github.repository_owner == 'anza-xyz'
+    if: github.ref_type == 'tag' && github.repository_owner == 'anza-xyz'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -52,9 +55,16 @@ jobs:
             })
 
   publish-crates:
-    if: github.repository == 'anza-xyz/agave'
+    if: github.ref_type == 'tag' && github.repository == 'anza-xyz/agave'
     permissions:
       contents: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/publish-crates.yml
+
+  # Runs on every push, not only on tags.
+  publish-macos-tarball:
+    if: github.repository_owner == 'anza-xyz'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-macos-tarball.yml
