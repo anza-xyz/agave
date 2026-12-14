@@ -17,7 +17,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 90
     permissions:
-      contents: read
+      # to attach the tarball to the GitHub release on a tag
+      contents: write
       # to exchange a GitHub OIDC token for Google Cloud credentials
       id-token: write
     steps:
@@ -54,6 +55,9 @@ jobs:
       # channel or tag to publish into.
       - name: Publish tarball
         shell: bash
+        env:
+          # used by ci/upload-github-release-asset.sh on a tag
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           source ci/env.sh
           ci/publish-tarball.sh
