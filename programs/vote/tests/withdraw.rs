@@ -251,6 +251,62 @@ fn test_vote_state_withdraw() {
 
 #[test]
 #[allow(clippy::arithmetic_side_effects)]
+fn test_vote_withdraw_rent_exempt_boundary() {
+    let rent = Rent::default();
+    let rent_minimum_balance = rent.minimum_balance(VoteStateV4::size_of());
+
+    // Withdraws `withdraw_lamports` from a vote account funded with
+    // `surplus_lamports` above the rent-exempt minimum.
+    let withdraw_with_surplus =
+        |surplus_lamports: u64,
+         withdraw_lamports: u64,
+         expected_result: Result<(), InstructionError>| {
+            let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
+                create_test_account_with_authorized();
+            vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
+            process_instruction(
+                VoteProgramFeatures::default(),
+                &wincode::serialize(&VoteInstruction::Withdraw(withdraw_lamports)).unwrap(),
+                vec![
+                    (vote_pubkey, vote_account),
+                    (authorized_withdrawer, AccountSharedData::default()),
+                    (sysvar::clock::id(), create_default_clock_account()),
+                    (sysvar::rent::id(), create_sysvar_account(&rent)),
+                ],
+                vec![
+                    AccountMeta {
+                        pubkey: vote_pubkey,
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: authorized_withdrawer,
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                ],
+                expected_result,
+            )
+        };
+
+    // Should fail - account at exact rent-exempt minimum, withdraw 1.
+    withdraw_with_surplus(0, 1, Err(InstructionError::InsufficientFunds));
+
+    // Should pass - account at exact rent-exempt minimum, withdraw all
+    // (deinitialize).
+    let accounts = withdraw_with_surplus(0, rent_minimum_balance, Ok(()));
+    assert_eq!(accounts[0].lamports(), 0);
+
+    // Should pass - account at rent-exempt minimum + 100, withdraw 100.
+    let accounts = withdraw_with_surplus(100, 100, Ok(()));
+    assert_eq!(accounts[0].lamports(), rent_minimum_balance);
+
+    // Should fail - account at rent-exempt minimum + 100, withdraw 101.
+    withdraw_with_surplus(100, 101, Err(InstructionError::InsufficientFunds));
+}
+
+#[test]
+#[allow(clippy::arithmetic_side_effects)]
 fn test_withdraw_pending_delegator_rewards() {
     let rent_sysvar = Rent::default();
     let rent_minimum_balance = rent_sysvar.minimum_balance(VoteStateV4::size_of());
@@ -359,4 +415,75 @@ fn test_withdraw_pending_delegator_rewards() {
     assert_eq!(accounts[0].lamports(), 0);
     assert_eq!(accounts[0].data(), vec![0; VoteStateV4::size_of()]);
     assert_eq!(accounts[1].lamports(), vote_account_lamports);
+}
+
+#[test]
+#[allow(clippy::arithmetic_side_effects)]
+fn test_withdraw_pending_delegator_rewards_boundary() {
+    // Withdrawable balance is `lamports - rent_exempt_minimum -
+    // pending_delegator_rewards`, and full close is blocked while any rewards
+    // are pending (SIMD-0123).
+    let rent = Rent::default();
+    let rent_minimum_balance = rent.minimum_balance(VoteStateV4::size_of());
+
+    // Withdraws `withdraw_lamports` from a vote account holding
+    // `pending_delegator_rewards`, funded with `surplus_lamports` above the
+    // rent-exempt minimum.
+    let withdraw_with_pending =
+        |pending_delegator_rewards: u64,
+         surplus_lamports: u64,
+         withdraw_lamports: u64,
+         expected_result: Result<(), InstructionError>| {
+            let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
+                create_test_account_with_authorized();
+            let mut vote_state =
+                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
+            vote_state.pending_delegator_rewards = pending_delegator_rewards;
+            vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+            vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
+            process_instruction(
+                VoteProgramFeatures::default(),
+                &wincode::serialize(&VoteInstruction::Withdraw(withdraw_lamports)).unwrap(),
+                vec![
+                    (vote_pubkey, vote_account),
+                    (authorized_withdrawer, AccountSharedData::default()),
+                    (sysvar::clock::id(), create_default_clock_account()),
+                    (sysvar::rent::id(), create_sysvar_account(&rent)),
+                ],
+                vec![
+                    AccountMeta {
+                        pubkey: vote_pubkey,
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: authorized_withdrawer,
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                ],
+                expected_result,
+            )
+        };
+
+    // Should fail - pending = 1,000, surplus = 1,000, so withdrawable = 0.
+    withdraw_with_pending(1_000, 1_000, 1, Err(InstructionError::InsufficientFunds));
+
+    // Should pass - pending = 1,000, surplus = 1,001, so withdrawable = 1.
+    withdraw_with_pending(1_000, 1_001, 1, Ok(()));
+
+    // Should fail - pending = 1,000, surplus = 1,001, withdraw 2.
+    withdraw_with_pending(1_000, 1_001, 2, Err(InstructionError::InsufficientFunds));
+
+    // Should fail - full close blocked when pending > 0.
+    withdraw_with_pending(
+        1,
+        1_000_000,
+        rent_minimum_balance + 1_000_000,
+        Err(InstructionError::InsufficientFunds),
+    );
+
+    // Should pass - full close when pending = 0.
+    let accounts = withdraw_with_pending(0, 100, rent_minimum_balance + 100, Ok(()));
+    assert_eq!(accounts[0].lamports(), 0);
 }
