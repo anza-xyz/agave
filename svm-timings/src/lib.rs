@@ -95,7 +95,7 @@ impl core::fmt::Debug for Metrics {
 eager_macro_rules! { $eager_1
     #[macro_export]
     macro_rules! report_execute_timings {
-        ($self: expr, $is_unified_scheduler_enabled: expr) => {
+        ($self: expr, $transactions_are_not_batched: expr) => {
             (
                 "validate_transactions_us",
                 $self
@@ -175,7 +175,7 @@ eager_macro_rules! { $eager_1
             ),
             (
                 "total_batches_len",
-                (if $is_unified_scheduler_enabled {
+                (if $transactions_are_not_batched {
                     None
                 } else {
                     Some($self
@@ -186,7 +186,7 @@ eager_macro_rules! { $eager_1
             ),
             (
                 "num_execute_batches",
-                (if $is_unified_scheduler_enabled {
+                (if $transactions_are_not_batched {
                     None
                 } else {
                     Some($self
