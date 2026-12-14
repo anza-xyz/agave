@@ -1,13 +1,15 @@
 use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
-    log::info,
-    solana_account::{AccountSharedData, ReadableAccount},
+    log::{error, info},
+    solana_account::{Account, AccountSharedData},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
-    solana_vote::vote_account::VoteAccount,
+    solana_vote::{
+        vote_account::VoteAccount, vote_state_view::VoteStateViewError,
+        vote_state_view_mut::VoteStateViewMut,
+    },
     solana_vote_interface::state::BlockTimestamp,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
         collections::{HashMap, HashSet, hash_map::Entry},
         num::NonZero,
@@ -43,7 +45,6 @@ pub enum AllocateAccountsError {
 ///
 /// These errors should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
-#[expect(clippy::enum_variant_names)]
 pub enum RewardStateError {
     #[error("missing epoch stakes for reward_slot {reward_slot} in bank_slot {bank_slot}")]
     MissingEpochStakes { reward_slot: Slot, bank_slot: Slot },
@@ -57,21 +58,15 @@ pub enum RewardStateError {
         reward_slot: Slot,
         bank_slot: Slot,
     },
+    #[error("Updating validator vailed with {0:?}")]
+    UpdatingValidator(VoteStateViewError),
 }
 
-/// Data needed to operate on `VoteStateHandler`.
 #[derive(Debug)]
 struct VoteState {
-    /// The pubkey of the vote account.
     vote_pubkey: Pubkey,
-    /// Reference to actual `VoteStateHandler`.
-    handler: VoteStateHandler,
-    /// How many lamports were stored in the account.
-    lamports: u64,
-    /// How much space the account takes up.
-    space: usize,
-    /// Who owns the account.
-    owner: Pubkey,
+    /// A copy of the vote account, updated in place via `VoteStateViewMut`.
+    account: Account,
 }
 
 impl VoteState {
@@ -79,68 +74,56 @@ impl VoteState {
         vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
         vote_pubkey: Pubkey,
     ) -> Option<Self> {
-        let Some((_, account)) = vote_accounts.get(&vote_pubkey) else {
+        let Some((_, vote_account)) = vote_accounts.get(&vote_pubkey) else {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let versions = match wincode::deserialize(account.account().data()) {
-            Ok(s) => s,
-            Err(e) => {
-                info!("wincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
-        let handler = match VoteStateHandler::try_new_from_vote_state_versions(versions) {
-            Ok(h) => h,
-            Err(e) => {
-                info!("VoteStateHandler::try_new() for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
+        let mut account = Account::from(vote_account.account().clone());
+        if let Err(e) = VoteStateViewMut::new_v4(&mut account.data) {
+            info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
+            return None;
+        }
         Some(Self {
             vote_pubkey,
-            handler,
-            lamports: account.lamports(),
-            space: account.account().data().len(),
-            owner: *account.owner(),
+            account,
         })
     }
 
-    fn serialize(self) -> Option<(Pubkey, AccountSharedData)> {
-        match self.handler.serialize_padded(self.space) {
-            Ok(data) => {
-                let updated_account =
-                    AccountSharedData::new_with_data(self.lamports, data, &self.owner);
-                Some((self.vote_pubkey, updated_account))
-            }
-            Err(e) => {
-                info!(
-                    "serializing account vote_pubkey={} failed with {e}",
-                    self.vote_pubkey
-                );
-                None
-            }
-        }
+    fn serialize(self) -> (Pubkey, AccountSharedData) {
+        (self.vote_pubkey, AccountSharedData::from(self.account))
     }
 
     /// Updates `votes` and `last_timestamp` in the vote state.
-    fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
-        let latest_voted_slot = slot
-            .max(self.handler.latest_vote_slot().unwrap_or(0))
-            .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_latest_vote_slot(latest_voted_slot);
-
-        let timestamp = slot_timestamp_ns / 1_000_000_000;
-        if timestamp > self.handler.last_timestamp().timestamp {
-            self.handler
-                .set_last_timestamp(BlockTimestamp { slot, timestamp });
-        }
+    fn maybe_update_votes(
+        &mut self,
+        slot: Slot,
+        slot_timestamp_ns: i64,
+    ) -> Result<(), VoteStateViewError> {
+        let mut view =
+            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+        let timestamp = BlockTimestamp {
+            slot,
+            timestamp: slot_timestamp_ns / 1_000_000_000,
+        };
+        view.maybe_update_last_timestamp(timestamp)?;
+        view.maybe_update_latest_vote_slot(slot)
     }
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
-    fn maybe_update_root(&mut self, slot: Slot) {
-        let latest_root = self.handler.root_slot().unwrap_or(slot).max(slot);
-        self.handler.set_root_slot(Some(latest_root));
+    fn maybe_update_root(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
+        let view =
+            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+        view.maybe_update_root(slot)
+    }
+
+    fn increment_credits(
+        &mut self,
+        epoch: Epoch,
+        reward: NonZero<u64>,
+    ) -> Result<(), VoteStateViewError> {
+        let view =
+            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+        view.increment_credits(epoch, reward)
     }
 }
 
@@ -235,38 +218,41 @@ impl<'a> RewardState<'a> {
         Ok(validator_reward)
     }
 
-    fn update_votes(&self, vote_state: &mut VoteState) {
+    fn update_votes(&self, vote_state: &mut VoteState) -> Result<(), VoteStateViewError> {
         debug_assert!(self.reward_validators.contains(&vote_state.vote_pubkey));
-        vote_state.maybe_update_votes(self.reward_slot, self.reward_slot_timestamp_ns);
+        vote_state.maybe_update_votes(self.reward_slot, self.reward_slot_timestamp_ns)
     }
 
     fn update_account(
         &self,
         vote_state: &mut VoteState,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<bool, RewardStateError> {
+    ) -> Result<(), RewardStateError> {
         if self.reward_validators.contains(&vote_state.vote_pubkey) {
-            self.update_votes(vote_state);
+            // Calculate the reward first so that the leader's share is counted
+            // even if updating the validator's account fails.
             let reward =
                 self.calculate_reward(vote_state.vote_pubkey, accumulating_leader_reward)?;
+            self.update_votes(vote_state)
+                .map_err(RewardStateError::UpdatingValidator)?;
             if let Some(reward) = NonZero::new(reward) {
                 vote_state
-                    .handler
-                    .increment_credits(self.current_epoch, reward);
+                    .increment_credits(self.current_epoch, reward)
+                    .map_err(RewardStateError::UpdatingValidator)?;
             };
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(())
     }
 
     /// Assumes that `Self::update_account` was already called and pays the additional
     /// `leader_rewards` to the account.
-    fn update_leader(&self, vote_state: &mut VoteState, leader_reward: NonZero<u64>) {
+    fn update_leader(
+        &self,
+        vote_state: &mut VoteState,
+        leader_reward: NonZero<u64>,
+    ) -> Result<(), VoteStateViewError> {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
-        vote_state
-            .handler
-            .increment_credits(self.current_epoch, leader_reward);
+        vote_state.increment_credits(self.current_epoch, leader_reward)
     }
 }
 
@@ -295,81 +281,48 @@ impl<'a> FinalCertState<'a> {
     }
 
     /// Updates the `root_slot` and the `votes` fields in the `VoteStateHandler`.
-    #[must_use]
-    fn update_account(&self, vote_state: &mut VoteState) -> bool {
+    fn update_account(&self, vote_state: &mut VoteState) -> Result<(), RewardStateError> {
         if self.signers.contains(&vote_state.vote_pubkey) {
-            vote_state.maybe_update_root(self.final_slot);
             // If a validator is included in the finalization cert, it must have voted for it.
             // So even if the reward cert is absent, we can still update votes.
-            vote_state.maybe_update_votes(self.final_slot, self.final_slot_timestamp_ns);
-            true
-        } else {
-            false
+            vote_state
+                .maybe_update_votes(self.final_slot, self.final_slot_timestamp_ns)
+                .map_err(RewardStateError::UpdatingValidator)?;
+            vote_state
+                .maybe_update_root(self.final_slot)
+                .map_err(RewardStateError::UpdatingValidator)?;
         }
+        Ok(())
     }
-}
-
-/// Allocates storage for updated accounts.
-fn allocate_updated_accounts(
-    bank: &Bank,
-    reward_cert: &Option<ValidatedRewardCert>,
-    final_cert_input: &Option<(&HashSet<Pubkey>, Slot)>,
-) -> Result<Option<HashMap<Pubkey, VoteState>>, AllocateAccountsError> {
-    let max_validators = match (&reward_cert, &final_cert_input) {
-        (None, None) => return Ok(None),
-        (Some(cert), None) => {
-            // Adding one in the off chance that the current leader is not in the cert.
-            cert.validators().len() + 1
-        }
-        (None, Some((signers, _))) => signers.len(),
-        (Some(reward_cert), Some((_, slot))) => {
-            // Both finalization cert and reward cert are present.  Instead of computing overlap,
-            // use max validators.
-            let final_cert_slot_max_validators = bank
-                .get_rank_map(*slot)
-                .ok_or(AllocateAccountsError::FinalCert {
-                    bank_slot: bank.slot(),
-                    final_slot: *slot,
-                })?
-                .len();
-            let reward_cert_slot_max_validators = bank
-                .get_rank_map(reward_cert.slot())
-                .ok_or(AllocateAccountsError::RewardCert {
-                    bank_slot: bank.slot(),
-                    reward_slot: reward_cert.slot(),
-                })?
-                .len();
-            final_cert_slot_max_validators.max(reward_cert_slot_max_validators)
-        }
-    };
-    Ok(Some(HashMap::with_capacity(max_validators)))
 }
 
 fn update_accounts(
     reward_state: &Option<RewardState>,
     final_cert_state: &Option<FinalCertState>,
     vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
-    mut updated_accounts: HashMap<Pubkey, VoteState>,
     validators: impl Iterator<Item = Pubkey>,
 ) -> Result<Vec<(Pubkey, AccountSharedData)>, CalcVoteRewardUpdateVoteStatesError> {
+    let mut updated_accounts = HashMap::new();
     let mut leader_reward = 0;
     for validator in validators {
         let Some(mut vote_state) = VoteState::try_new(vote_accounts, validator) else {
             continue;
         };
-        let account_updated = match (reward_state, final_cert_state) {
-            (None, None) => false,
-            (Some(state), None) => state.update_account(&mut vote_state, &mut leader_reward)?,
+        let res = match (reward_state, final_cert_state) {
+            (None, None) => Ok(()),
+            (Some(state), None) => state.update_account(&mut vote_state, &mut leader_reward),
             (None, Some(state)) => state.update_account(&mut vote_state),
-            (Some(reward_state), Some(final_state)) => {
-                let reward_updated =
-                    reward_state.update_account(&mut vote_state, &mut leader_reward)?;
-                let final_cert_updated = final_state.update_account(&mut vote_state);
-                reward_updated || final_cert_updated
-            }
+            (Some(reward_state), Some(final_state)) => reward_state
+                .update_account(&mut vote_state, &mut leader_reward)
+                .and_then(|()| final_state.update_account(&mut vote_state)),
         };
-        if account_updated {
-            updated_accounts.insert(vote_state.vote_pubkey, vote_state);
+        match res {
+            Ok(()) => {
+                updated_accounts.insert(vote_state.vote_pubkey, vote_state);
+            }
+            Err(e) => {
+                error!("Updating vote account for validator {validator} failed with {e:?}");
+            }
         }
     }
 
@@ -378,15 +331,29 @@ fn update_accounts(
         && let Some(leader_reward) = NonZero::new(leader_reward)
     {
         match updated_accounts.entry(state.leader_vote_pubkey) {
-            Entry::Occupied(e) => {
-                state.update_leader(e.into_mut(), leader_reward);
+            Entry::Occupied(mut entry) => {
+                if let Err(err) = state.update_leader(entry.get_mut(), leader_reward) {
+                    error!(
+                        "Updating vote account for leader {} failed with {err:?}",
+                        state.leader_vote_pubkey
+                    );
+                }
             }
             Entry::Vacant(e) => {
                 if let Some(mut vote_state) =
                     VoteState::try_new(vote_accounts, state.leader_vote_pubkey)
                 {
-                    state.update_leader(&mut vote_state, leader_reward);
-                    e.insert(vote_state);
+                    match state.update_leader(&mut vote_state, leader_reward) {
+                        Ok(()) => {
+                            e.insert(vote_state);
+                        }
+                        Err(e) => {
+                            error!(
+                                "Updating vote account for leader {} failed with {e:?}",
+                                state.leader_vote_pubkey
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -394,7 +361,7 @@ fn update_accounts(
 
     Ok(updated_accounts
         .into_values()
-        .filter_map(|vote_state| vote_state.serialize())
+        .map(VoteState::serialize)
         .collect())
 }
 
@@ -408,10 +375,6 @@ pub(super) fn calc_vote_rewards_update_vote_states(
     final_cert_input: Option<(&HashSet<Pubkey>, Slot)>,
     block_producer_time_nanos: i64,
 ) -> Result<usize, CalcVoteRewardUpdateVoteStatesError> {
-    let Some(updated_accounts) = allocate_updated_accounts(bank, &reward_cert, &final_cert_input)?
-    else {
-        return Ok(0);
-    };
     let reward_state = match &reward_cert {
         Some(c) => Some(RewardState::try_new(
             bank,
@@ -432,21 +395,18 @@ pub(super) fn calc_vote_rewards_update_vote_states(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             state.reward_validators.iter().cloned(),
         )?,
         (None, Some(state)) => update_accounts(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             state.signers.iter().cloned(),
         )?,
         (Some(r_state), Some(f_state)) => update_accounts(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             r_state.reward_validators.union(f_state.signers).cloned(),
         )?,
     };
@@ -526,7 +486,10 @@ mod tests {
         solana_signer::Signer,
         solana_signer_store::encode_base2,
         solana_stake_interface::state::StakeStateV2,
-        solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
+        solana_vote_interface::state::{
+            BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, VoteStateV4, VoteStateVersions,
+        },
+        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             collections::HashMap,
             sync::{Arc, RwLock},
@@ -612,6 +575,57 @@ mod tests {
         assert_eq!(got_epoch, epoch);
         assert_eq!(got_final_credits, credits);
         assert_eq!(got_initial_credits, 0);
+    }
+
+    /// `VoteStateViewMut::increment_credits` must produce exactly the same
+    /// bytes as `VoteStateHandler::increment_credits`.
+    #[test]
+    fn view_increment_credits_matches_handler() {
+        const MARKER: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
+        let full: Vec<_> = (0..MAX_EPOCH_CREDITS_HISTORY as u64)
+            .map(|i| (i, (i + 1) * 10, i * 10))
+            .collect();
+        let full_with_marker = {
+            let mut v = full[..MAX_EPOCH_CREDITS_HISTORY - 1].to_vec();
+            v.push(MARKER);
+            v
+        };
+        let initial_states = [
+            vec![],
+            vec![MARKER],
+            vec![(3, 20, 0), MARKER],
+            vec![(3, 20, 0), (4, 20, 20)],
+            vec![(3, u64::MAX - 5, 0)],
+            full,
+            full_with_marker,
+        ];
+
+        for initial in initial_states {
+            let vote_state = VoteStateV4 {
+                epoch_credits: initial.clone(),
+                ..VoteStateV4::default()
+            };
+            let mut handler = VoteStateHandler::new_v4(vote_state);
+            let mut bytes = handler.serialize_padded(VoteStateV4::size_of()).unwrap();
+
+            // Mix of repeated epochs, consecutive epochs and gaps, enough to
+            // exceed MAX_EPOCH_CREDITS_HISTORY.
+            let mut epoch = 3;
+            for i in 0u64..300 {
+                epoch += [0, 0, 1, 3][(i % 4) as usize];
+                let credits = NonZero::new(i.wrapping_mul(7919) % 1000 + 1).unwrap();
+
+                handler.increment_credits(epoch, credits);
+                let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+                view.increment_credits(epoch, credits).unwrap();
+
+                assert_eq!(
+                    bytes,
+                    handler.serialize_padded(VoteStateV4::size_of()).unwrap(),
+                    "initial={initial:?} step={i} epoch={epoch} credits={credits}"
+                );
+            }
+        }
     }
 
     fn calc_reward_for_test(
