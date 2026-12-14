@@ -37,6 +37,10 @@ Release channels have their own copy of this changelog:
   * `CompactUpdateVoteStateSwitch`
   * `TowerSync`
   * `TowerSyncSwitch`
+* `sendTransaction` and `simulateTransaction` reject transactions that reference more accounts than
+  the account lock limit with an invalid params error (`-32602`), also when `skipPreflight` is set.
+  Previously `simulateTransaction` returned `TooManyAccountLocks` in `result.err`, and
+  `sendTransaction` failed preflight (`-32002`) or forwarded the transaction to the leader.
 
 #### Changes
 

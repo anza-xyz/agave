@@ -111,9 +111,6 @@ use {
         state_traits::StateMutWincode as _,
     },
     solana_accounts_db::{
-        account_locks::{
-            DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
-        },
         account_storage_entry::AccountStorageEntry,
         accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
@@ -163,7 +160,9 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionConfiguration,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_count},
+        transaction_meta::TransactionConfiguration,
         transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{bpf_loader_upgradeable, incinerator, native_loader, system_program},
@@ -3840,24 +3839,7 @@ impl Bank {
 
     /// Get the account lock limits for each transaction format in this block.
     pub fn get_transaction_account_lock_limits(&self) -> TransactionAccountLockLimits {
-        let limit = self
-            .transaction_account_lock_limit
-            .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
-        let features = self.feature_set.snapshot();
-        TransactionAccountLockLimits {
-            legacy: limit,
-            v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or(
-                match (
-                    features.increase_tx_v1_account_lock_limit_96,
-                    features.increase_tx_v1_account_lock_limit_128,
-                ) {
-                    (true, true) => 128,
-                    (true, false) => 96,
-                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
-                },
-            ),
-        }
+        TransactionAccountLockLimits::new(self.transaction_account_lock_limit, &self.feature_set)
     }
 
     /// Prepare a transaction batch from a list of versioned transactions from
@@ -3874,14 +3856,12 @@ impl Bank {
                     MessageHash::Compute,
                     self,
                     self.get_reserved_account_keys(),
+                    self.get_transaction_account_lock_limits(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
+            .check_batch_message_hashes(&sanitized_txs, sanitized_txs.iter().map(|_| Ok(())))
             .collect();
         Ok(TransactionBatch::new(
             lock_results,
@@ -3890,14 +3870,12 @@ impl Bank {
         ))
     }
 
-    /// Validates account locks without taking them, failing transactions that duplicate a prior
-    /// message hash in the batch.
-    fn validate_account_locks_with_results<'a>(
+    /// Fails transactions that duplicate a prior message hash in the batch.
+    fn check_batch_message_hashes<'a>(
         &self,
         txs: &'a [impl TransactionWithMeta],
         tx_results: impl Iterator<Item = Result<()>> + 'a,
     ) -> impl Iterator<Item = Result<()>> + 'a {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
         let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
         txs.iter().zip(tx_results).map(move |(tx, tx_result)| {
             tx_result?;
@@ -3905,13 +3883,12 @@ impl Bank {
             if !batch_message_hashes.insert(tx.message_hash()) {
                 return Err(TransactionError::AlreadyProcessed);
             }
-            let limit = tx_account_lock_limits.for_version(tx.version())?;
-            validate_account_locks(tx.account_keys(), limit)
+            Ok(())
         })
     }
 
     /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
-    /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
+    /// locks are not taken, so the caller must ensure no conflicting batch executes
     /// concurrently.
     pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
         &'a self,
@@ -3919,7 +3896,7 @@ impl Bank {
         transaction_results: impl Iterator<Item = Result<()>>,
     ) -> TransactionBatch<'a, 'b, Tx> {
         TransactionBatch::new(
-            self.validate_account_locks_with_results(transactions, transaction_results)
+            self.check_batch_message_hashes(transactions, transaction_results)
                 .collect(),
             self,
             OwnedOrBorrowed::Borrowed(transactions),
@@ -3931,12 +3908,8 @@ impl Bank {
         &'a self,
         transaction: &'a Tx,
     ) -> TransactionBatch<'a, 'a, Tx> {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-        let limit = tx_account_lock_limits.for_version(transaction.version());
-        let lock_result =
-            limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
         TransactionBatch::new(
-            vec![lock_result],
+            vec![Ok(())],
             self,
             OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
         )
@@ -3954,6 +3927,12 @@ impl Bank {
             // Reserved key set may have changed, so we must verify that
             // no writable keys are reserved.
             self.check_reserved_keys(transaction)?;
+
+            // Account count limits may have changed.
+            let limit = self
+                .get_transaction_account_lock_limits()
+                .for_version(transaction.version())?;
+            validate_account_count(transaction.account_keys(), limit)?;
 
             for instr in transaction.instructions_iter() {
                 if instr.accounts.len() > solana_transaction_context::MAX_ACCOUNTS_PER_INSTRUCTION {
@@ -5625,6 +5604,7 @@ impl Bank {
                 sanitized_tx,
                 loaded_addresses,
                 self.get_reserved_account_keys(),
+                self.get_transaction_account_lock_limits(),
             )
         }
     }
@@ -7067,10 +7047,7 @@ impl Bank {
             .map(RuntimeTransaction::from_transaction_for_tests)
             .collect::<Vec<_>>();
         let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
+            .check_batch_message_hashes(&sanitized_txs, sanitized_txs.iter().map(|_| Ok(())))
             .collect();
         TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Owned(sanitized_txs))
     }

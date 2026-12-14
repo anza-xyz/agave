@@ -3945,6 +3945,7 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
         sanitized_runtime_tx,
         loaded_addresses,
         bank.get_reserved_account_keys(),
+        bank.get_transaction_account_lock_limits(),
     )
     .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
 }

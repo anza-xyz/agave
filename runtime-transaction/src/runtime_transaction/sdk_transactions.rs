@@ -2,6 +2,7 @@ use {
     super::RuntimeTransaction,
     crate::{
         instruction_meta::InstructionMeta,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_keys},
         transaction_meta::{
             CachedTransactionMeta, TransactionMeta, VersionedTransactionConfiguration,
         },
@@ -9,7 +10,7 @@ use {
     },
     solana_message::{AddressLoader, TransactionSignatureDetails},
     solana_pubkey::Pubkey,
-    solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage},
+    solana_svm_transaction::instruction::SVMInstruction,
     solana_transaction::{
         sanitized::{MessageHash, SanitizedTransaction},
         versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
@@ -85,6 +86,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
         message_hash: MessageHash,
         address_loader: impl AddressLoader,
         reserved_account_keys: &HashSet<Pubkey>,
+        account_lock_limits: TransactionAccountLockLimits,
     ) -> Result<Self> {
         if tx.message.instructions().len()
             > solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH
@@ -104,16 +106,19 @@ impl RuntimeTransaction<SanitizedTransaction> {
             statically_loaded_runtime_tx,
             address_loader,
             reserved_account_keys,
+            account_lock_limits,
         )
     }
 
     /// Create a new `RuntimeTransaction<SanitizedTransaction>` from a
     /// `RuntimeTransaction<SanitizedVersionedTransaction>` that already has
-    /// static metadata loaded.
+    /// static metadata loaded. Rejects transactions that reference more accounts than
+    /// `account_lock_limits` allow or reference an account twice.
     pub fn try_from(
         statically_loaded_runtime_tx: RuntimeTransaction<SanitizedVersionedTransaction>,
         address_loader: impl AddressLoader,
         reserved_account_keys: &HashSet<Pubkey>,
+        account_lock_limits: TransactionAccountLockLimits,
     ) -> Result<Self> {
         let hash = *statically_loaded_runtime_tx.message_hash();
         let sanitized_transaction = SanitizedTransaction::try_new(
@@ -123,9 +128,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
             address_loader,
             reserved_account_keys,
         )?;
-        crate::transaction_limits::validate_unique_account_keys(
-            sanitized_transaction.account_keys(),
-        )?;
+        validate_account_keys(&sanitized_transaction, account_lock_limits)?;
 
         Ok(Self {
             transaction: sanitized_transaction,
@@ -291,6 +294,7 @@ mod tests {
             statically_loaded_transaction,
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         );
         let dynamically_loaded_transaction =
             dynamically_loaded_transaction.expect("created from statically loaded tx");
@@ -353,6 +357,7 @@ mod tests {
             .unwrap(),
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         )
         .unwrap();
 
@@ -392,6 +397,7 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         );
         assert!(result.is_ok());
 
@@ -412,6 +418,7 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         );
         assert_eq!(
             result.err(),

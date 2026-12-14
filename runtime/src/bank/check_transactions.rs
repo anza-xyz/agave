@@ -321,6 +321,7 @@ mod tests {
                 setup_nonce_with_bank,
             },
         },
+        agave_feature_set::FeatureSet,
         solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
         solana_hash::Hash,
         solana_instruction::{AccountMeta, Instruction},
@@ -334,7 +335,8 @@ mod tests {
         },
         solana_nonce::{state::State as NonceState, versions::Versions as NonceVersions},
         solana_runtime_transaction::{
-            runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits, transaction_meta::TransactionMeta,
         },
         solana_sdk_ids::sysvar,
         solana_signer::Signer,
@@ -667,6 +669,7 @@ mod tests {
             MessageHash::Compute,
             address_loader,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         );
         rt.unwrap()
     }

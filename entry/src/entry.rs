@@ -745,7 +745,10 @@ mod tests {
         },
         solana_perf::test_tx::test_tx,
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::{ReplayTransaction, RuntimeTransaction},
+        solana_runtime_transaction::{
+            runtime_transaction::{ReplayTransaction, RuntimeTransaction},
+            transaction_limits::TransactionAccountLockLimits,
+        },
         solana_sha256_hasher::hash,
         solana_signature::Signature,
         solana_signer::Signer,
@@ -852,6 +855,7 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
+                    TransactionAccountLockLimits::default(),
                 )
             }
         };
@@ -886,6 +890,7 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
+                    TransactionAccountLockLimits::default(),
                 )
             };
         let txs =

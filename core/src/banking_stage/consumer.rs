@@ -1484,6 +1484,7 @@ mod tests {
             MessageHash::Compute,
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
+            bank.get_transaction_account_lock_limits(),
         )
         .unwrap();
         let batch_transactions_inner = [&sanitized_tx]
