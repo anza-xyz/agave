@@ -69,7 +69,7 @@ for file in "${TARBALL_BASENAME}"-$TARGET.tar.bz2 "${TARBALL_BASENAME}"-$TARGET.
     $DRYRUN ci/format-url.sh https://release.anza.xyz/"$CHANNEL_OR_TAG"/"$file"
 
     if [[ -n $TAG ]]; then
-      ci/upload-github-release-asset.sh "$file"
+      gh release upload "$TAG" "$file" --repo anza-xyz/agave
     fi
   fi
 done
