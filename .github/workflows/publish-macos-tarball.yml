@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      # to exchange a GitHub OIDC token for Google Cloud credentials
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -37,6 +39,15 @@ jobs:
           brew install coreutils
           # persist LIBCLANG_PATH for later steps
           echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
+
+      # Keyless login to Google Cloud, so ci/publish-tarball.sh can upload to the
+      # release bucket with gcloud.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_RELEASE_BUCKET_WRITER_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
 
       # same entrypoint as the buildkite "publish tarball (x86_64-unknown-linux-gnu)" step.
       # ci/env.sh sets CI_BRANCH / CI_TAG, which the script needs to resolve the

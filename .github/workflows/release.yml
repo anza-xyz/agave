@@ -67,4 +67,5 @@ jobs:
     if: github.repository_owner == 'anza-xyz'
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/publish-macos-tarball.yml
