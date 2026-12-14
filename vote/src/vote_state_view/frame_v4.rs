@@ -65,6 +65,25 @@ impl VoteStateFrameV4 {
         }
     }
 
+    pub(crate) fn is_root_slot_some(&self) -> bool {
+        self.root_slot_frame.has_root_slot
+    }
+
+    /// Number of entries in the `votes` list.
+    pub(crate) fn votes_len(&self) -> usize {
+        self.votes_frame.len()
+    }
+
+    /// Number of entries in the `epoch_credits` list.
+    pub(crate) fn epoch_credits_len(&self) -> usize {
+        self.epoch_credits_frame.len()
+    }
+
+    /// End of the serialized state (excluding trailing padding).
+    pub(crate) fn serialized_size(&self) -> usize {
+        self.last_timestamp_offset() + core::mem::size_of::<BlockTimestamp>()
+    }
+
     const fn node_pubkey_offset() -> usize {
         core::mem::size_of::<u32>() // version
     }
@@ -97,11 +116,11 @@ impl VoteStateFrameV4 {
         Self::pending_delegator_rewards_offset() + core::mem::size_of::<u64>()
     }
 
-    fn votes_offset(&self) -> usize {
+    pub(crate) fn votes_offset(&self) -> usize {
         Self::bls_pubkey_compressed_offset() + self.bls_pubkey_compressed_frame.total_size()
     }
 
-    fn root_slot_offset(&self) -> usize {
+    pub(crate) fn root_slot_offset(&self) -> usize {
         self.votes_offset() + self.votes_frame.total_size()
     }
 
@@ -109,11 +128,11 @@ impl VoteStateFrameV4 {
         self.root_slot_offset() + self.root_slot_frame.total_size()
     }
 
-    fn epoch_credits_offset(&self) -> usize {
+    pub(crate) fn epoch_credits_offset(&self) -> usize {
         self.authorized_voters_offset() + self.authorized_voters_frame.total_size()
     }
 
-    fn last_timestamp_offset(&self) -> usize {
+    pub(crate) fn last_timestamp_offset(&self) -> usize {
         self.epoch_credits_offset() + self.epoch_credits_frame.total_size()
     }
 }
