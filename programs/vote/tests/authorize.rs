@@ -770,3 +770,88 @@ fn test_vote_authorize_checked() {
         Ok(()),
     );
 }
+
+#[test]
+fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let inflation_rewards_collector = solana_pubkey::new_rand();
+    let block_revenue_collector = solana_pubkey::new_rand();
+    let pending_delegator_rewards = 1_000;
+
+    let mut vote_state = VoteStateV4::new_with_defaults(
+        &vote_pubkey,
+        &VoteInit {
+            node_pubkey: solana_pubkey::new_rand(),
+            authorized_voter: vote_pubkey,
+            authorized_withdrawer: vote_pubkey,
+            commission: 0,
+        },
+        &Clock::default(),
+    );
+    vote_state.inflation_rewards_collector = inflation_rewards_collector;
+    vote_state.block_revenue_collector = block_revenue_collector;
+    vote_state.pending_delegator_rewards = pending_delegator_rewards;
+    let vote_account = AccountSharedData::new_data_with_space(
+        Rent::default().minimum_balance(VoteStateV4::size_of()) + pending_delegator_rewards,
+        &VoteStateVersions::V4(Box::new(vote_state)),
+        VoteStateV4::size_of(),
+        &id(),
+    )
+    .unwrap();
+
+    let (bls_pubkey, bls_proof_of_possession) =
+        create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+
+    for (vote_authorize, expected_cus) in [
+        (VoteAuthorize::Voter, DEFAULT_COMPUTE_UNITS),
+        (VoteAuthorize::Withdrawer, DEFAULT_COMPUTE_UNITS),
+        (
+            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                bls_pubkey,
+                bls_proof_of_possession,
+            }),
+            DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+        ),
+    ] {
+        let accounts = process_instruction_with_cu_check(
+            VoteProgramFeatures::default(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                solana_pubkey::new_rand(),
+                vote_authorize,
+            ))
+            .unwrap(),
+            vec![
+                (vote_pubkey, vote_account.clone()),
+                (sysvar::clock::id(), create_default_clock_account()),
+            ],
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            Ok(()),
+            expected_cus,
+        );
+
+        let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_collector,
+            inflation_rewards_collector,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().block_revenue_collector,
+            block_revenue_collector,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().pending_delegator_rewards,
+            pending_delegator_rewards,
+        );
+    }
+}
