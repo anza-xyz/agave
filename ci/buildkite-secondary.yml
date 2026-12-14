@@ -25,7 +25,6 @@ steps:
     command: >-
       cargo xtask sync-release-channels
       --target x86_64-unknown-linux-gnu
-      --target aarch64-apple-darwin
     agents:
       queue: "release-build"
     retry:

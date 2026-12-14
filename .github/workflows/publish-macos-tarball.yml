@@ -62,6 +62,17 @@ jobs:
           source ci/env.sh
           ci/publish-tarball.sh
 
+      # stable and beta are copies of their latest tag. Each target is synced by
+      # the job that built it; buildkite syncs the linux target.
+      - name: Sync release channels
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::$GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN"
+          export GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN
+          cargo xtask sync-release-channels --target aarch64-apple-darwin
+
       - name: Inspect outputs
         if: always()
         shell: bash
