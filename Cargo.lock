@@ -11228,6 +11228,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "bs58",
+ "criterion",
  "serde",
  "serde_json",
  "solana-account-decoder-client-types",
