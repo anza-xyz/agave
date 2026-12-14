@@ -58,8 +58,8 @@ impl<Tx> TransactionState<Tx> {
     }
 
     /// Return the cost of the transaction.
-    pub(crate) fn cost(&self) -> u64 {
-        self.cost.cost
+    pub(crate) fn cost(&self) -> TrackedCost {
+        self.cost
     }
 
     /// Return the nonce address of the transaction, if one exists.

@@ -148,6 +148,8 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                 panic!("transaction state must exist")
             };
 
+            let cost = transaction_state.cost();
+
             // Now check if the transaction can actually be scheduled.
             match try_schedule_transaction(
                 transaction_state,
@@ -175,7 +177,6 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                     thread_id,
                     transaction,
                     max_age,
-                    cost,
                 }) => {
                     let transaction_bytes = transaction.serialized_size() as u64;
                     if self.common.batches.entry_bytes()[thread_id] + transaction_bytes
@@ -193,7 +194,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                         cost,
                         transaction_bytes,
                     );
-                    budget = budget.saturating_sub(cost);
+                    budget = budget.saturating_sub(cost.cost);
 
                     // If a hard batch target is reached, send all the batches.
                     if self.common.batches.transactions()[thread_id].len()
@@ -277,13 +278,11 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
     };
 
     let (transaction, max_age) = transaction_state.take_transaction_for_scheduling();
-    let cost = transaction_state.cost();
 
     Ok(TransactionSchedulingInfo {
         thread_id,
         transaction,
         max_age,
-        cost,
     })
 }
 

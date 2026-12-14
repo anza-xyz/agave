@@ -1,13 +1,15 @@
 use {
     super::batch_id_generator::BatchIdGenerator,
     crate::banking_stage::scheduler_messages::TransactionBatchId,
-    agave_scheduling_utils::thread_aware_account_locks::ThreadId, std::collections::HashMap,
+    agave_scheduling_utils::thread_aware_account_locks::ThreadId,
+    solana_cost_model::transaction_cost::TrackedCost, std::collections::HashMap,
 };
 
 /// Tracks the number of transactions that are in flight for each thread.
 pub struct InFlightTracker {
     num_in_flight_per_thread: Vec<usize>,
     cus_in_flight_per_thread: Vec<u64>,
+    allocation_in_flight: u64,
     batches: HashMap<TransactionBatchId, BatchEntry>,
     batch_id_generator: BatchIdGenerator,
 }
@@ -15,7 +17,7 @@ pub struct InFlightTracker {
 struct BatchEntry {
     thread_id: ThreadId,
     num_transactions: usize,
-    total_cus: u64,
+    cost: TrackedCost,
 }
 
 impl InFlightTracker {
@@ -23,6 +25,7 @@ impl InFlightTracker {
         Self {
             num_in_flight_per_thread: vec![0; num_threads],
             cus_in_flight_per_thread: vec![0; num_threads],
+            allocation_in_flight: 0,
             batches: HashMap::new(),
             batch_id_generator: BatchIdGenerator::default(),
         }
@@ -43,24 +46,27 @@ impl InFlightTracker {
         !self.batches.is_empty()
     }
 
-    /// Tracks number of transactions and CUs in-flight for the `thread_id`.
+    /// Tracks the transactions and their reserved costs in flight for the `thread_id`.
     /// Returns a `TransactionBatchId` that can be used to stop tracking the batch
     /// when it is complete.
     pub fn track_batch(
         &mut self,
         num_transactions: usize,
-        total_cus: u64,
+        cost: TrackedCost,
         thread_id: ThreadId,
     ) -> TransactionBatchId {
         let batch_id = self.batch_id_generator.next();
         self.num_in_flight_per_thread[thread_id] += num_transactions;
-        self.cus_in_flight_per_thread[thread_id] += total_cus;
+        self.cus_in_flight_per_thread[thread_id] += cost.cost;
+        self.allocation_in_flight = self
+            .allocation_in_flight
+            .saturating_add(cost.allocated_accounts_data_size);
         self.batches.insert(
             batch_id,
             BatchEntry {
                 thread_id,
                 num_transactions,
-                total_cus,
+                cost,
             },
         );
 
@@ -77,13 +83,16 @@ impl InFlightTracker {
         let Some(BatchEntry {
             thread_id,
             num_transactions,
-            total_cus,
+            cost,
         }) = self.batches.remove(&batch_id)
         else {
             panic!("batch id {batch_id} is not being tracked");
         };
         self.num_in_flight_per_thread[thread_id] -= num_transactions;
-        self.cus_in_flight_per_thread[thread_id] -= total_cus;
+        self.cus_in_flight_per_thread[thread_id] -= cost.cost;
+        self.allocation_in_flight = self
+            .allocation_in_flight
+            .saturating_sub(cost.allocated_accounts_data_size);
 
         thread_id
     }
@@ -106,14 +115,29 @@ mod tests {
         assert!(!in_flight_tracker.has_in_flight_transactions());
 
         // Add a batch with 2 transactions, 10 kCUs to thread 0.
-        let batch_id_0 = in_flight_tracker.track_batch(2, 10_000, 0);
+        let batch_id_0 = in_flight_tracker.track_batch(
+            2,
+            TrackedCost {
+                cost: 10_000,
+                allocated_accounts_data_size: 100,
+            },
+            0,
+        );
         assert!(in_flight_tracker.has_in_flight_transactions());
         assert_eq!(in_flight_tracker.num_in_flight_per_thread(), &[2, 0]);
         assert_eq!(in_flight_tracker.cus_in_flight_per_thread(), &[10_000, 0]);
 
         // Add a batch with 1 transaction, 15 kCUs to thread 1.
-        let batch_id_1 = in_flight_tracker.track_batch(1, 15_000, 1);
+        let batch_id_1 = in_flight_tracker.track_batch(
+            1,
+            TrackedCost {
+                cost: 15_000,
+                allocated_accounts_data_size: 200,
+            },
+            1,
+        );
         assert_eq!(in_flight_tracker.num_in_flight_per_thread(), &[2, 1]);
+        assert_eq!(in_flight_tracker.allocation_in_flight, 300);
         assert_eq!(
             in_flight_tracker.cus_in_flight_per_thread(),
             &[10_000, 15_000]
@@ -125,6 +149,7 @@ mod tests {
 
         in_flight_tracker.complete_batch(batch_id_1);
         assert!(!in_flight_tracker.has_in_flight_transactions());
+        assert_eq!(in_flight_tracker.allocation_in_flight, 0);
         assert_eq!(in_flight_tracker.num_in_flight_per_thread(), &[0, 0]);
         assert_eq!(in_flight_tracker.cus_in_flight_per_thread(), &[0, 0]);
     }
