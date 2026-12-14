@@ -16,6 +16,7 @@ use {
     itertools::izip,
     solana_clock::Slot,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_svm_transaction::svm_message::AccountAccess,
 };
 
 const MAX_RECYCLED_BATCHES: usize = 1024;
@@ -306,11 +307,9 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
     fn complete_batch(&mut self, batch_id: TransactionBatchId, transactions: &[Tx]) {
         let thread_id = self.in_flight_tracker.complete_batch(batch_id);
         for transaction in transactions {
-            let account_keys = transaction.account_keys();
-            let account_locks = account_keys
-                .iter()
-                .enumerate()
-                .map(|(index, key)| (key, transaction.is_writable(index)));
+            let account_locks = transaction
+                .account_locks()
+                .map(|(key, access)| (key, access == AccountAccess::Write));
             self.account_locks.unlock_accounts(account_locks, thread_id);
         }
     }
@@ -372,11 +371,9 @@ mod tests {
             .unwrap()
             .take_transaction_for_scheduling();
 
-        let account_keys = transaction.account_keys();
-        let account_locks = account_keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| (key, transaction.is_writable(index)));
+        let account_locks = transaction
+            .account_locks()
+            .map(|(key, access)| (key, access == AccountAccess::Write));
 
         common
             .account_locks

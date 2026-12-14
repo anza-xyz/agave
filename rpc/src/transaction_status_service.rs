@@ -20,6 +20,7 @@ use {
         },
     },
     solana_svm::transaction_commit_result::CommittedTransaction,
+    solana_svm_transaction::svm_message::{AccountAccess, SVMMessage},
     solana_transaction_status::{
         Reward, RewardsAndNumPartitions, TransactionStatusMeta, extract_and_fmt_memos,
         map_inner_instructions,
@@ -358,10 +359,8 @@ impl TransactionStatusService {
 
                         let message = transaction.message();
                         let keys_with_writable = message
-                            .account_keys()
-                            .iter()
-                            .enumerate()
-                            .map(|(index, key)| (key, message.is_writable(index)));
+                            .account_locks()
+                            .map(|(key, access)| (key, access == AccountAccess::Write));
 
                         blockstore.add_transaction_status_to_batch(
                             slot,

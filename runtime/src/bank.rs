@@ -195,7 +195,7 @@ use {
         AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
-    solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
+    solana_svm_transaction::svm_message::{AccountAccess, SVMMessage, SVMStaticMessage},
     solana_syscalls::create_program_runtime_environment,
     solana_system_transaction as system_transaction,
     solana_sysvar::{self as sysvar, last_restart_slot::LastRestartSlot},
@@ -5685,8 +5685,8 @@ impl Bank {
         // Check keys against the reserved set - these failures simply require us
         // to re-sanitize the transaction. We do not need to drop the transaction.
         let reserved_keys = self.get_reserved_account_keys();
-        for (index, key) in tx.account_keys().iter().enumerate() {
-            if tx.is_writable(index) && reserved_keys.contains(key) {
+        for (key, access) in tx.account_locks() {
+            if access == AccountAccess::Write && reserved_keys.contains(key) {
                 return Err(TransactionError::ResanitizationNeeded);
             }
         }
