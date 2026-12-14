@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 90
     concurrency:
       group: publish-macos-tarball-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     permissions:
       # to attach the tarball to the GitHub release on a tag
       contents: write
