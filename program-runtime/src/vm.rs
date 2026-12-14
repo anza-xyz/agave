@@ -152,9 +152,6 @@ unsafe fn set_memory_context<'b>(
             regions,
             executable.get_config(),
             executable.get_sbpf_version(),
-            invoke_context
-                .transaction_context
-                .access_violation_handler(),
         )
     };
 

@@ -16,11 +16,8 @@ use {
     solana_instruction_error::InstructionError,
     solana_instructions_sysvar as instructions,
     solana_rent::Rent,
-    solana_sbpf::{
-        memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
-        vm::ContextObject,
-    },
-    std::{borrow::Cow, cell::Cell, rc::Rc},
+    solana_sbpf::memory_region::{AccessType, MemoryRegion},
+    std::{borrow::Cow, cell::Cell},
 };
 use {
     crate::{instruction_accounts::InstructionAccount, vm_slice::VmSlice},
@@ -122,7 +119,7 @@ impl TransactionFrame {
 #[derive(Debug)]
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionContext<'ix_data> {
-    pub(crate) accounts: Rc<TransactionAccounts>,
+    pub(crate) accounts: TransactionAccounts,
     instruction_stack_capacity: usize,
     instruction_trace_capacity: usize,
     instruction_stack: Vec<usize>,
@@ -191,10 +188,10 @@ impl<'ix_data> TransactionContext<'ix_data> {
         );
 
         Self {
-            accounts: Rc::new(TransactionAccounts::new_with_feature_flags(
+            accounts: TransactionAccounts::new_with_feature_flags(
                 transaction_accounts,
                 drop_on_bail_out,
-            )),
+            ),
             instruction_stack_capacity,
             instruction_trace_capacity,
             instruction_stack: Vec::with_capacity(instruction_stack_capacity),
@@ -232,14 +229,12 @@ impl<'ix_data> TransactionContext<'ix_data> {
     }
 
     /// Used in mock_process_instruction
-    pub fn deconstruct_without_keys(self) -> Result<Vec<AccountSharedData>, InstructionError> {
+    pub fn deconstruct_without_keys(mut self) -> Result<Vec<AccountSharedData>, InstructionError> {
         if !self.instruction_stack.is_empty() {
             return Err(InstructionError::CallDepth);
         }
 
-        let accounts = Rc::try_unwrap(self.accounts)
-            .expect("transaction_context.accounts has unexpected outstanding refs")
-            .deconstruct_into_account_shared_data();
+        let accounts = self.accounts.deconstruct_into_account_shared_data();
 
         Ok(accounts)
     }
@@ -254,7 +249,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
         Ok(())
     }
 
-    pub fn accounts(&self) -> &Rc<TransactionAccounts> {
+    pub fn accounts(&self) -> &TransactionAccounts {
         &self.accounts
     }
 
@@ -677,90 +672,87 @@ impl<'ix_data> TransactionContext<'ix_data> {
         Ok(())
     }
 
-    /// Returns a new account data write access handler
-    pub fn access_violation_handler(&self) -> AccessViolationHandler {
-        let accounts = Rc::clone(&self.accounts);
-        Box::new(
-            move |_context_object: &mut dyn ContextObject,
-                  region: &mut MemoryRegion,
-                  address_space_reserved_for_account: u64,
-                  access_type: AccessType,
-                  vm_addr: u64,
-                  len: u64| {
-                if access_type == AccessType::Load {
-                    return;
-                }
-                let Some(index_in_transaction) = region.access_violation_handler_payload else {
-                    // This region is not a writable account.
-                    return;
-                };
-                let region_vm_addr_start = region.vm_addr_range().start;
-                let requested_length = vm_addr
-                    .saturating_add(len)
-                    .saturating_sub(region_vm_addr_start)
-                    as usize;
-                if requested_length > address_space_reserved_for_account as usize {
-                    // Requested access goes further than the account region.
-                    return;
-                }
+    /// Makes unique and grows (if needed) the writable account mapped by `region`, if allowed.
+    pub fn handle_access_violation(
+        &self,
+        region: &mut MemoryRegion,
+        address_space_reserved_for_account: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        if access_type == AccessType::Load {
+            return;
+        }
+        let Some(index_in_transaction) = region.access_violation_handler_payload else {
+            // This region is not a writable account.
+            return;
+        };
+        let region_vm_addr_start = region.vm_addr_range().start;
+        let requested_length = vm_addr
+            .saturating_add(len)
+            .saturating_sub(region_vm_addr_start) as usize;
+        if requested_length > address_space_reserved_for_account as usize {
+            // Requested access goes further than the account region.
+            return;
+        }
 
-                // The four calls below can't really fail. If they fail because of a bug,
-                // whatever is writing will trigger an EbpfError::AccessViolation like
-                // if the region was readonly, and the transaction will fail gracefully.
-                let Ok(mut account) = accounts.try_borrow_mut(index_in_transaction) else {
-                    debug_assert!(false);
-                    return;
-                };
+        // The four calls below can't really fail. If they fail because of a bug,
+        // whatever is writing will trigger an EbpfError::AccessViolation like
+        // if the region was readonly, and the transaction will fail gracefully.
+        let Ok(mut account) = self.accounts.try_borrow_mut(index_in_transaction) else {
+            debug_assert!(false);
+            return;
+        };
 
-                let remaining_allowed_growth = MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION
-                    .saturating_sub(accounts.resize_delta())
-                    .max(0) as usize;
+        let remaining_allowed_growth = MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION
+            .saturating_sub(self.accounts.resize_delta())
+            .max(0) as usize;
 
-                let new_len = if requested_length > region.len() {
-                    // Realloc immediately here to fit the requested access,
-                    // then later in CPI or deserialization realloc again to the
-                    // account length the program stored in AccountInfo.
-                    let old_len = account.data().len();
-                    let new_len = (address_space_reserved_for_account as usize)
-                        .min(MAX_ACCOUNT_DATA_LEN as usize)
-                        .min(old_len.saturating_add(remaining_allowed_growth));
-                    // The last two min operations ensure the following:
-                    debug_assert!(accounts.can_data_be_resized(old_len, new_len).is_ok());
-                    if requested_length > new_len
-                        || accounts
-                            .update_accounts_resize_delta(old_len, new_len)
-                            .is_err()
-                    {
-                        return;
-                    }
-                    Some(new_len)
-                } else {
-                    None
-                };
+        let new_len = if requested_length > region.len() {
+            // Realloc immediately here to fit the requested access,
+            // then later in CPI or deserialization realloc again to the
+            // account length the program stored in AccountInfo.
+            let old_len = account.data().len();
+            let new_len = (address_space_reserved_for_account as usize)
+                .min(MAX_ACCOUNT_DATA_LEN as usize)
+                .min(old_len.saturating_add(remaining_allowed_growth));
+            // The last two min operations ensure the following:
+            debug_assert!(self.accounts.can_data_be_resized(old_len, new_len).is_ok());
+            if requested_length > new_len
+                || self
+                    .accounts
+                    .update_accounts_resize_delta(old_len, new_len)
+                    .is_err()
+            {
+                return;
+            }
+            Some(new_len)
+        } else {
+            None
+        };
 
-                if accounts.touch(index_in_transaction).is_err() {
-                    debug_assert!(false);
-                    return;
-                }
+        if self.accounts.touch(index_in_transaction).is_err() {
+            debug_assert!(false);
+            return;
+        }
 
-                if let Some(new_len) = new_len {
-                    // SAFETY:
-                    // We redirect the region to the buffer stored in the account later on.
-                    account.resize(new_len, 0);
-                }
+        if let Some(new_len) = new_len {
+            // SAFETY:
+            // We redirect the region to the buffer stored in the account later on.
+            account.resize(new_len, 0);
+        }
 
-                // Potentially unshare / make the account shared data unique (CoW logic).
-                unsafe {
-                    // SAFETY:
-                    //
-                    // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
-                    // valid object live for the duration of this `MemoryMapping`. For
-                    // `MemoryRegion`s marked writable, the host buffer must accept arbitrary
-                    // bytes being overwritten without it resulting in unsoundness.
-                    region.redirect(account.raw_mut_data_slice());
-                }
-            },
-        )
+        // Potentially unshare / make the account shared data unique (CoW logic).
+        unsafe {
+            // SAFETY:
+            //
+            // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
+            // valid object live for the duration of this `MemoryMapping`. For
+            // `MemoryRegion`s marked writable, the host buffer must accept arbitrary
+            // bytes being overwritten without it resulting in unsoundness.
+            region.redirect(account.raw_mut_data_slice());
+        }
     }
 
     /// Take ownership of the instruction trace
@@ -820,9 +812,7 @@ pub struct ExecutionRecord {
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl From<TransactionContext<'_>> for ExecutionRecord {
     fn from(context: TransactionContext) -> Self {
-        let (accounts, touched_flags, resize_delta) = Rc::try_unwrap(context.accounts)
-            .expect("transaction_context.accounts has unexpected outstanding refs")
-            .take();
+        let (accounts, touched_flags, resize_delta) = context.accounts.take();
 
         // The flags only needed interior mutability while the VM was running.
         // Now that we own them, unwrap the per-element `Cell`s into a plain
@@ -1950,9 +1940,8 @@ mod access_violation_handler_tests {
             ebpf::MM_INPUT_START,
             memory_region::{MemoryMapping, map_with_access_violation_handler},
             program::SBPFVersion,
-            vm::Config,
+            vm::{Config, ContextObject},
         },
-        std::ptr::NonNull,
         test_case::test_case,
     };
 
@@ -1962,6 +1951,7 @@ mod access_violation_handler_tests {
     const VADDR: u64 = MM_INPUT_START;
 
     struct MockVm {
+        transaction_context: TransactionContext<'static>,
         mapping: Option<MemoryMapping>,
     }
 
@@ -1970,13 +1960,28 @@ mod access_violation_handler_tests {
         fn get_remaining(&self) -> u64 {
             u64::MAX
         }
-        fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping> {
-            NonNull::from(self.mapping.as_mut().unwrap())
+        fn active_mapping(&mut self) -> &mut MemoryMapping {
+            self.mapping.as_mut().unwrap()
+        }
+        fn handle_access_violation(
+            &mut self,
+            region: &mut MemoryRegion,
+            region_max_len: u64,
+            access_type: AccessType,
+            vm_addr: u64,
+            len: u64,
+        ) {
+            self.transaction_context.handle_access_violation(
+                region,
+                region_max_len,
+                access_type,
+                vm_addr,
+                len,
+            );
         }
     }
 
     struct Setup {
-        transaction_context: TransactionContext<'static>,
         vm: MockVm,
         /// Keeps the account's buffer shared, if requested.
         _other_owner: Option<AccountSharedData>,
@@ -2034,19 +2039,17 @@ mod access_violation_handler_tests {
                 aligned_memory_mapping: false,
                 ..Config::default()
             };
-            let handler = transaction_context.access_violation_handler();
             let mapping = unsafe {
-                MemoryMapping::new_with_access_violation_handler(
+                MemoryMapping::new(
                     vec![MemoryRegion::new_empty(0), region, next_region],
                     &config,
                     SBPFVersion::V3,
-                    handler,
                 )
                 .unwrap()
             };
             Self {
-                transaction_context,
                 vm: MockVm {
+                    transaction_context,
                     mapping: Some(mapping),
                 },
                 _other_owner: other_owner,
@@ -2069,7 +2072,7 @@ mod access_violation_handler_tests {
         }
 
         fn state(&self) -> State {
-            let accounts = self.transaction_context.accounts();
+            let accounts = self.vm.transaction_context.accounts();
             let account = accounts.try_borrow_mut(0).unwrap();
             State {
                 data_ptr: account.data().as_ptr(),
@@ -2087,7 +2090,7 @@ mod access_violation_handler_tests {
                 .unwrap()
                 .find_region(VADDR)
                 .unwrap();
-            let accounts = self.transaction_context.accounts();
+            let accounts = self.vm.transaction_context.accounts();
             let account = accounts.try_borrow(0).unwrap();
             assert_eq!(
                 region.len(),
@@ -2102,8 +2105,7 @@ mod access_violation_handler_tests {
         }
 
         fn into_touched(self) -> bool {
-            drop(self.vm); // Drops the handler, which holds a reference to the accounts.
-            ExecutionRecord::from(self.transaction_context).touched_flags[0]
+            ExecutionRecord::from(self.vm.transaction_context).touched_flags[0]
         }
     }
 
