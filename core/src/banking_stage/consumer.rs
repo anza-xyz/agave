@@ -211,7 +211,7 @@ impl Consumer {
 
         // No bank account locks, the scheduler must never send conflicting batches
         // to different workers.
-        let (batch, validate_us) = measure_us!(bank.prepare_unlocked_batch_with_results(
+        let (batch, validate_us) = measure_us!(bank.prepare_batch_with_results(
             txs,
             transaction_qos_cost_results.iter().map(|r| match r {
                 Ok(_cost) => Ok(()),

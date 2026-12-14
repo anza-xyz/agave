@@ -4806,7 +4806,7 @@ fn assert_tx_v1_account_lock_limit_activation(
 }
 
 #[test]
-fn test_prepare_unlocked_batch_with_results() {
+fn test_prepare_batch_with_results() {
     let (genesis_config, mint_keypair) = create_genesis_config(500);
     let mut bank = Bank::new_for_tests(&genesis_config);
     // A transfer locks three accounts: payer, recipient and the system program.
@@ -4836,7 +4836,7 @@ fn test_prepare_unlocked_batch_with_results() {
         Err(TransactionError::WouldExceedMaxBlockCostLimit),
     ];
 
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, earlier_results.into_iter());
+    let batch = bank.prepare_batch_with_results(&txs, earlier_results.into_iter());
     assert_eq!(
         batch.lock_results(),
         &vec![
@@ -11318,7 +11318,7 @@ fn test_temporary_account_execute_and_commit() {
     };
     let tx2 = RuntimeTransaction::from_transaction_for_tests(tx2);
     let txs = vec![tx1, tx2];
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
+    let batch = bank.prepare_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
 
     let (commit_results, _) = bank.load_execute_and_commit_transactions(
         &batch,
@@ -11405,7 +11405,7 @@ fn test_temporary_account_recreated_execute_and_commit() {
     };
     let tx3 = RuntimeTransaction::from_transaction_for_tests(tx3);
     let txs = vec![tx1, tx2, tx3];
-    let batch = bank.prepare_unlocked_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
+    let batch = bank.prepare_batch_with_results(&txs, txs.iter().map(|_| Ok(())));
 
     let (commit_results, _) = bank.load_execute_and_commit_transactions(
         &batch,

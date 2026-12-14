@@ -3910,10 +3910,10 @@ impl Bank {
         })
     }
 
-    /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
+    /// Prepare a transaction batch, keeping errors from `transaction_results`. Account
     /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
     /// concurrently.
-    pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
+    pub fn prepare_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
         &'a self,
         transactions: &'b [Tx],
         transaction_results: impl Iterator<Item = Result<()>>,
@@ -3927,7 +3927,7 @@ impl Bank {
     }
 
     /// Prepare a transaction batch from a single transaction without locking accounts
-    pub fn prepare_unlocked_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
+    pub fn prepare_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
         &'a self,
         transaction: &'a Tx,
     ) -> TransactionBatch<'a, 'a, Tx> {
@@ -3998,7 +3998,7 @@ impl Bank {
         let account_keys = transaction.account_keys();
         let number_of_accounts = account_keys.len();
         let account_overrides = self.get_account_overrides_for_simulation(&account_keys);
-        let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
+        let batch = self.prepare_batch_from_single_tx(transaction);
         let mut timings = ExecuteTimings::default();
 
         let LoadAndExecuteTransactionsOutput {

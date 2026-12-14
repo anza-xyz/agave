@@ -103,7 +103,7 @@ pub fn execute_transaction<'a>(
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<TransactionCost> {
-    let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
+    let batch = bank.prepare_batch_from_single_tx(transaction);
 
     let pre_commit_callback =
         |processing_results: &[TransactionProcessingResult]| -> TransactionResult<()> {
