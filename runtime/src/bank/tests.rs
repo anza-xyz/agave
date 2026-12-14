@@ -1528,7 +1528,7 @@ fn test_readonly_accounts() {
     );
     let txs = [tx0, tx1];
     let results = bank.process_transactions(txs.iter());
-    // An account can be locked as read-only and writable at the same time
+    // An account can be read-only in one transaction and writable in the next
     assert_eq!(results[0], Ok(()));
     assert_eq!(results[1], Ok(()));
 }

@@ -38,8 +38,8 @@ const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry>
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
-    /// Execute against the current bank without reserving costs, locking accounts,
-    /// recording entries, or committing results.
+    /// Execute against the current bank without reserving costs, recording entries, or committing
+    /// results.
     pub simulate: bool,
     /// Should failing transactions within the batch be dropped (no fee charged
     /// & not committed).
@@ -269,18 +269,6 @@ impl Consumer {
             .enumerate()
             .filter_map(|(index, res)| match res {
                 // following are retryable errors
-                Err(TransactionError::AccountInUse) => {
-                    // Batches are unlocked, so a lock conflict means a bug elsewhere.
-                    error!(
-                        "Unexpected AccountInUse in unlocked batch for slot {}",
-                        bank.slot()
-                    );
-                    error_counters.account_in_use += 1;
-                    Some(RetryableIndex {
-                        index,
-                        immediately_retryable: true,
-                    })
-                }
                 Err(TransactionError::WouldExceedMaxBlockCostLimit) => {
                     error_counters.would_exceed_max_block_cost_limit += 1;
                     Some(RetryableIndex {
@@ -527,7 +515,7 @@ impl Consumer {
             .0
     }
 
-    pub fn check_fee_payer_unlocked(
+    pub fn check_fee_payer(
         bank: &Bank,
         transaction: &impl StaticMessageWithMeta,
         error_counters: &mut TransactionErrorMetrics,

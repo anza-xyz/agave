@@ -1942,7 +1942,7 @@ impl ConsumeWorkerMetrics {
         &self,
         TransactionErrorMetrics {
             total,
-            account_in_use,
+            account_in_use: _,
             too_many_account_locks,
             account_loaded_twice,
             account_not_found,
@@ -1970,9 +1970,6 @@ impl ConsumeWorkerMetrics {
         self.error_metrics
             .total
             .fetch_add(total.0, Ordering::Relaxed);
-        self.error_metrics
-            .account_in_use
-            .fetch_add(account_in_use.0, Ordering::Relaxed);
         self.error_metrics
             .too_many_account_locks
             .fetch_add(too_many_account_locks.0, Ordering::Relaxed);
@@ -2169,7 +2166,6 @@ impl ConsumeWorkerTimingMetrics {
 #[derive(Default)]
 struct ConsumeWorkerTransactionErrorMetrics {
     total: AtomicUsize,
-    account_in_use: AtomicUsize,
     too_many_account_locks: AtomicUsize,
     account_loaded_twice: AtomicUsize,
     account_not_found: AtomicUsize,
@@ -2200,11 +2196,6 @@ impl ConsumeWorkerTransactionErrorMetrics {
             @point "banking_stage_worker_error_metrics",
             "id" => id,
             ("total", self.total.swap(0, Ordering::Relaxed), i64),
-            (
-                "account_in_use",
-                self.account_in_use.swap(0, Ordering::Relaxed),
-                i64
-            ),
             (
                 "too_many_account_locks",
                 self.too_many_account_locks.swap(0, Ordering::Relaxed),
