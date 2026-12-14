@@ -128,7 +128,7 @@ use {
     },
     solana_cluster_type::ClusterType,
     solana_compute_budget::compute_budget::ComputeBudget,
-    solana_cost_model::cost_tracker::CostTracker,
+    solana_cost_model::cost_tracker::{CostTracker, CostTrackerLimits},
     solana_epoch_info::EpochInfo,
     solana_epoch_schedule::EpochSchedule,
     solana_feature_gate_interface as feature,
@@ -5017,6 +5017,11 @@ impl Bank {
 
     pub fn accounts(&self) -> Arc<Accounts> {
         self.rc.accounts.clone()
+    }
+
+    /// Returns the cost limits configured for this slot and its active features.
+    pub fn slot_cost_limits(&self) -> CostTrackerLimits {
+        self.current_slot_params().cost_limits(&self.feature_set)
     }
 
     /// Recomputes cost tracker limits from active feature state.

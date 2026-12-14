@@ -19,27 +19,22 @@ use {
 /// The priority is calculated as:
 /// P = R / (1 + C)
 /// where P is the priority, R is the reward,
-/// and C is the cost towards block-limits.
+/// and C is the estimated CU cost plus the CU-equivalent cost of the
+/// transaction's share of the block allocation limit.
 ///
-/// Current minimum costs are on the order of several hundred,
-/// so the denominator is effectively C, and the +1 is simply
-/// to avoid any division by zero due to a bug - these costs
-/// are calculated by the cost-model and are not direct
-/// from user input. They should never be zero.
-/// Any difference in the prioritization is negligible for
-/// the current transaction costs.
+/// The returned cost is the original CU estimate used for scheduling budgets.
 pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage>(
     bank: &Bank,
     transaction: &Tx,
     transaction_configuration: &TransactionConfiguration,
 ) -> (u64, u64) {
-    let cost = CostModel::calculate_cost_for_executed_transaction(
+    let tx_cost = CostModel::calculate_cost_for_executed_transaction(
         transaction,
         u64::from(transaction_configuration.compute_unit_limit),
         transaction_configuration.loaded_accounts_data_size_limit,
         &bank.feature_set,
-    )
-    .sum();
+    );
+    let cost = tx_cost.sum();
     let fee_details = solana_fee::calculate_fee_details(
         transaction,
         bank.fee_structure().lamports_per_signature,
@@ -49,6 +44,14 @@ pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage
     let reward = bank
         .calculate_reward_and_burn_fee_details(&CollectorFeeDetails::from(fee_details))
         .get_deposit();
+    let limits = bank.slot_cost_limits();
+    // Charge the same fraction of the block's CU limit as the transaction uses
+    // of the block's account allocation limit.
+    let allocated_data_size_cost = tx_cost
+        .allocated_accounts_data_size()
+        .saturating_mul(limits.block_cost)
+        .saturating_div(limits.allocated_data_size.max(1));
+    let priority_cost = cost.saturating_add(allocated_data_size_cost);
 
     // We need a multiplier here to avoid rounding down too aggressively.
     // For many transactions, the cost will be greater than the fees in terms of raw lamports.
@@ -59,7 +62,7 @@ pub(crate) fn calculate_priority_and_cost<Tx: TransactionMeta + SVMStaticMessage
     (
         reward
             .saturating_mul(MULTIPLIER)
-            .saturating_div(cost.saturating_add(1)),
+            .saturating_div(priority_cost.saturating_add(1)),
         cost,
     )
 }
