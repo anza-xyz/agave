@@ -53,6 +53,13 @@ fn test_vote_update_commission() {
         ..Default::default()
     };
 
+    let (original_inflation_rewards_collector, original_block_revenue_collector) = {
+        let vote_state =
+            deserialize_vote_state_for_test(transaction_accounts[0].1.data(), &vote_pubkey);
+        let v4 = vote_state.as_ref_v4();
+        (v4.inflation_rewards_collector, v4.block_revenue_collector)
+    };
+
     // should pass
     let accounts = process_instruction(
         features,
@@ -63,6 +70,15 @@ fn test_vote_update_commission() {
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
     assert_eq!(vote_state.commission(), 200);
+    // Collectors are untouched.
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_collector,
+        original_inflation_rewards_collector,
+    );
+    assert_eq!(
+        vote_state.as_ref_v4().block_revenue_collector,
+        original_block_revenue_collector,
+    );
 
     // should pass
     let accounts = process_instruction(
@@ -248,6 +264,69 @@ fn test_vote_update_commission_bps() {
     let stored_commission_bps = get_commission_bps(&accounts[0], &CommissionKind::InflationRewards);
     assert_eq!(stored_commission_bps, original_commission_bps); // Matches original
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
+}
+
+#[test]
+fn test_vote_update_commission_bps_sequential_updates() {
+    // Unlike `UpdateCommission`, SIMD-0291 has no timing restrictions (per
+    // SIMD-0249). Updates are always allowed regardless of epoch position.
+    let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
+        create_test_account_with_authorized();
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: authorized_withdrawer,
+            is_signer: true,
+            is_writable: false,
+        },
+    ];
+
+    let mut commission_bps_roundtrip = |commission_bps: u16| {
+        for kind in [
+            CommissionKind::InflationRewards,
+            CommissionKind::BlockRevenue,
+        ] {
+            let accounts = process_instruction(
+                VoteProgramFeatures::all_enabled(),
+                &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
+                    commission_bps,
+                    kind,
+                })
+                .unwrap(),
+                vec![
+                    (vote_pubkey, vote_account.clone()),
+                    (authorized_withdrawer, AccountSharedData::default()),
+                ],
+                instruction_accounts.clone(),
+                Ok(()),
+            );
+            vote_account = accounts[0].clone();
+        }
+        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_commission_bps,
+            commission_bps,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().block_revenue_commission_bps,
+            commission_bps,
+        );
+    };
+
+    // There's no timing check for SIMD-0291, so just go back and forth
+    // with new values.
+    commission_bps_roundtrip(1_100); // Increase to 11%
+    commission_bps_roundtrip(5_000); // Increase to 50%
+    commission_bps_roundtrip(4_400); // Decrease to 44%
+    commission_bps_roundtrip(4_600); // Increase to 46%
+
+    // Values > 10,000 bps are allowed at program level.
+    commission_bps_roundtrip(15_000); // 150%
+    commission_bps_roundtrip(50_000); // 500%
 }
 
 #[test]

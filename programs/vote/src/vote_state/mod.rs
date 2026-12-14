@@ -839,194 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_commission() {
-        let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-
-        // Set commission to start.
-        vote_state.set_commission(10);
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        // Create a fake TransactionContext with a fake InstructionContext with a single account which is the
-        // vote account that was just created
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-
-        // Get the BorrowedAccount from the InstructionContext which is what is used to manipulate and inspect account
-        // state
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
-
-        // Increase commission
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            10
-        );
-        update_commission(&mut borrowed_account, 11, &signers).unwrap();
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            11
-        );
-
-        // Decrease commission
-        update_commission(&mut borrowed_account, 10, &signers).unwrap();
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            10
-        );
-    }
-
-    /// Test update_commission_bps (SIMD-0291).
-    ///
-    /// Unlike test_update_commission, SIMD-0291 has no timing restrictions
-    /// (per SIMD-0249). Updates are always allowed regardless of epoch position.
-    ///
-    /// This test only uses V4 since SIMD-0291 depends on SIMD-0185 (VoteStateV4).
-    #[test]
-    fn test_update_commission_bps() {
-        let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
-
-        // Set initial commission.
-        vote_state.set_commission(10); // 10%
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
-        let non_signers: HashSet<Pubkey> = HashSet::new();
-
-        // `CommissionKind::BlockRevenue` returns `InvalidInstructionData` when
-        // block_revenue_sharing is disabled.
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::BlockRevenue,
-                &signers,
-                false, // block_revenue_sharing disabled
-            ),
-            Err(InstructionError::InvalidInstructionData)
-        );
-
-        // Missing signature returns `MissingRequiredSignature`.
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::InflationRewards,
-                &non_signers,
-                false,
-            ),
-            Err(InstructionError::MissingRequiredSignature)
-        );
-
-        // Incorrect signature for withdraw authority returns `MissingRequiredSignature`.
-        let wrong_signers: HashSet<Pubkey> = vec![Pubkey::new_unique()].into_iter().collect();
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::InflationRewards,
-                &wrong_signers,
-                false,
-            ),
-            Err(InstructionError::MissingRequiredSignature)
-        );
-
-        let mut commission_bps_roundtrip = |new_commission_bps: u16| {
-            update_commission_bps(
-                &mut borrowed_account,
-                new_commission_bps,
-                CommissionKind::InflationRewards,
-                &signers,
-                false,
-            )
-            .unwrap();
-            update_commission_bps(
-                &mut borrowed_account,
-                new_commission_bps,
-                CommissionKind::BlockRevenue,
-                &signers,
-                true,
-            )
-            .unwrap();
-            let handler = get_vote_state_handler_checked(&borrowed_account).unwrap();
-            assert_eq!(
-                handler.as_ref_v4().inflation_rewards_commission_bps,
-                new_commission_bps
-            );
-            assert_eq!(
-                handler.as_ref_v4().block_revenue_commission_bps,
-                new_commission_bps
-            );
-        };
-
-        // There's no timing check for SIMD-0291, so just go back and forth
-        // with new values.
-
-        commission_bps_roundtrip(1_100); // Increase to 11%
-        commission_bps_roundtrip(5_000); // Increase to 50%
-        commission_bps_roundtrip(4_400); // Decrease to 44%
-        commission_bps_roundtrip(4_600); // Increase to 46%
-
-        // Values > 10,000 bps are allowed at program level.
-        commission_bps_roundtrip(15_000); // 150%
-        commission_bps_roundtrip(50_000); // 500%
-    }
-
-    #[test]
     fn test_create_v4_account_with_authorized() {
         let node_pubkey = Pubkey::new_unique();
         let authorized_voter = Pubkey::new_unique();
@@ -3065,7 +2877,7 @@ mod tests {
     #[test]
     fn test_collector_fields_immutable_in_v4_only_scope() {
         // Verify `inflation_rewards_collector` and `block_revenue_collector`
-        // are not modified by `Authorize` or `UpdateCommission` post-v4.
+        // are not modified by `Authorize` post-v4.
         let vote_pubkey = solana_pubkey::new_rand();
         let vote_state = vote_state_new_for_test(&vote_pubkey);
         let withdrawer = *vote_state.authorized_withdrawer();
@@ -3100,14 +2912,6 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
-
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-            .unwrap();
-        assert_eq!(v4.inflation_rewards_collector, original_inflation_collector);
-        assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
-
-        // UpdateCommission: should not change collectors.
-        update_commission(&mut borrowed, 50, &signers).unwrap();
 
         let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
             .unwrap();
