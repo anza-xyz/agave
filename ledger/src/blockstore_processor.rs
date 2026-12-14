@@ -25,9 +25,7 @@ use {
     scopeguard::defer,
     smallvec::SmallVec,
     solana_accounts_db::{
-        account_locks::{TransactionAccountLockLimits, validate_account_locks},
-        accounts_db::AccountsDbConfig,
-        accounts_update_notifier_interface::AccountsUpdateNotifier,
+        accounts_db::AccountsDbConfig, accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
     solana_clock::Slot,
     solana_entry::{
@@ -55,7 +53,10 @@ use {
             TransactionStatusSenderError,
         },
     },
-    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::ReplayTransaction,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
+    },
     solana_shred_version::compute_shred_version,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
     solana_svm_transaction::svm_message::SVMMessage,

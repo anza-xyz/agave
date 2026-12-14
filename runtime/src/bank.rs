@@ -111,9 +111,6 @@ use {
         state_traits::StateMutWincode as _,
     },
     solana_accounts_db::{
-        account_locks::{
-            DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
-        },
         account_storage_entry::AccountStorageEntry,
         accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
@@ -163,7 +160,9 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionConfiguration,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
+        transaction_meta::TransactionConfiguration,
         transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{bpf_loader_upgradeable, incinerator, native_loader, system_program},
@@ -3840,24 +3839,7 @@ impl Bank {
 
     /// Get the account lock limits for each transaction format in this block.
     pub fn get_transaction_account_lock_limits(&self) -> TransactionAccountLockLimits {
-        let limit = self
-            .transaction_account_lock_limit
-            .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
-        let features = self.feature_set.snapshot();
-        TransactionAccountLockLimits {
-            legacy: limit,
-            v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or(
-                match (
-                    features.increase_tx_v1_account_lock_limit_96,
-                    features.increase_tx_v1_account_lock_limit_128,
-                ) {
-                    (true, true) => 128,
-                    (true, false) => 96,
-                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
-                },
-            ),
-        }
+        TransactionAccountLockLimits::new(self.transaction_account_lock_limit, &self.feature_set)
     }
 
     /// Prepare a transaction batch from a list of versioned transactions from

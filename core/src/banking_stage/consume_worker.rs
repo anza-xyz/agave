@@ -201,10 +201,12 @@ pub(crate) mod external {
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         arrayvec::ArrayVec,
-        solana_accounts_db::account_locks::TransactionAccountLockLimits,
         solana_cost_model::cost_model::CostModel,
         solana_runtime::bank::Bank,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         std::num::NonZeroUsize,
     };
 

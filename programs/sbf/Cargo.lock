@@ -5819,7 +5819,6 @@ dependencies = [
  "solana-time-utils",
  "solana-transaction",
  "solana-transaction-context",
- "solana-transaction-error",
  "solana-vote-program",
  "tempfile",
  "thiserror 2.0.21",

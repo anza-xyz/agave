@@ -5,11 +5,12 @@ use {
     },
     crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded},
     log::*,
-    solana_accounts_db::account_locks::validate_account_locks,
     solana_clock::Slot,
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
-    solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_runtime_transaction::{
+        transaction_limits::validate_account_locks, transaction_with_meta::TransactionWithMeta,
+    },
     std::{
         collections::{BTreeMap, HashMap},
         sync::{
