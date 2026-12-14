@@ -696,6 +696,7 @@ impl PartialEq for Bank {
             drop_callback: _,
             freeze_started: _,
             should_replay_from_blockstore: _,
+            slot_cost_limits: _,
             cost_tracker: _,
             accounts_data_size_initial: _,
             accounts_data_size_delta_on_chain: _,
@@ -965,6 +966,7 @@ pub struct Bank {
     /// executes them instead.
     should_replay_from_blockstore: bool,
 
+    slot_cost_limits: CostTrackerLimits,
     cost_tracker: RwLock<CostTracker>,
 
     /// The initial accounts data size at the start of this Bank, before processing any transactions/etc
@@ -1260,6 +1262,7 @@ impl Bank {
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::default(),
             should_replay_from_blockstore: true,
+            slot_cost_limits: CostTrackerLimits::default(),
             cost_tracker: RwLock::<CostTracker>::default(),
             accounts_data_size_initial: 0,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -1509,6 +1512,7 @@ impl Bank {
                     .map(|drop_callback| drop_callback.clone_box()),
             )),
             freeze_started: AtomicBool::new(false),
+            slot_cost_limits: parent.slot_cost_limits,
             cost_tracker: RwLock::new(parent.read_cost_tracker().unwrap().new_from_parent_limits()),
             accounts_data_size_initial,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -2252,6 +2256,7 @@ impl Bank {
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::new(fields.hash != Hash::default()),
             should_replay_from_blockstore: true,
+            slot_cost_limits: CostTrackerLimits::default(),
             cost_tracker: RwLock::new(CostTracker::default()),
             accounts_data_size_initial,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -5020,15 +5025,14 @@ impl Bank {
     }
 
     /// Returns the cost limits configured for this slot and its active features.
-    pub fn slot_cost_limits(&self) -> CostTrackerLimits {
-        self.current_slot_params().cost_limits(&self.feature_set)
+    pub fn slot_cost_limits(&self) -> &CostTrackerLimits {
+        &self.slot_cost_limits
     }
 
     /// Recomputes cost tracker limits from active feature state.
     fn apply_cost_tracker_limits_for_active_features(&mut self) {
-        let params = self.current_slot_params();
-        let cost_limits = params.cost_limits(&self.feature_set);
-
+        let cost_limits = self.current_slot_params().cost_limits(&self.feature_set);
+        self.slot_cost_limits = cost_limits;
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
     }
