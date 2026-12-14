@@ -5008,6 +5008,7 @@ fn test_async_recovery() {
     assert!(!completed.is_empty());
     assert!(tasks.is_empty());
     assert_eq!(metrics.num_recovered_inserted, num_recovered);
+    assert!(!blockstore.has_duplicate_shreds_in_slot(slot));
     drop(retransmit_sender);
     assert_eq!(
         retransmit_receiver

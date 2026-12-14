@@ -678,6 +678,7 @@ fn test_deferred_validation_scheduled_once_until_repair() {
     assert_eq!(tasks.len(), 1);
     finish(&blockstore, tasks);
     assert!(blockstore.meta(SLOT).unwrap().unwrap().is_full());
+    assert!(!blockstore.has_duplicate_shreds_in_slot(SLOT));
     assert_eq!(pending_count(&blockstore), 0);
 }
 
@@ -903,5 +904,6 @@ fn test_recovered_parent_conflict_is_not_deferred() {
         .unwrap();
     assert!(!blockstore.meta(SLOT).unwrap().unwrap().is_full());
     assert!(blockstore.get_data_shred(SLOT, 32).unwrap().is_none());
+    assert!(!blockstore.has_duplicate_shreds_in_slot(SLOT));
     assert!(blockstore.is_dead(SLOT));
 }

@@ -704,7 +704,7 @@ mod test {
             blockstore_meta::BlockLocation,
             get_tmp_ledger_path_auto_delete,
             shred::{
-                self, ProcessShredsStats, Shred, Shredder,
+                ProcessShredsStats, Shred, Shredder,
                 filter::{new_dummy_retransmit_sender, new_test_retransmit_sender},
             },
         },
@@ -774,12 +774,12 @@ mod test {
                 &blockstore,
                 &mut blockstore.new_pinnable_slice(),
                 &mut blockstore.get_write_batch(),
-                |_| panic!("identical shreds are not a duplicate proof"),
                 &mut metrics,
                 &mut ws_metrics,
                 None,
             )
             .unwrap();
+            assert!(!blockstore.has_duplicate_shreds_in_slot(1));
             assert!(verified_receiver.is_empty());
             assert_eq!(ws_metrics.num_shreds_received, expected_received);
             assert_eq!(
@@ -1041,6 +1041,7 @@ mod test {
                 .is_erasure_set_complete(erasure_set, &mut pinnable_slice)
                 .unwrap()
         );
+        assert!(!blockstore.has_duplicate_shreds_in_slot(missing.slot()));
         assert_eq!(recovery_metrics.num_recovery_tasks, 1);
         // Before feature activation, the first recoverable task must still check the FEC set.
         // This check must run even if network traffic has supplied all data shreds.
@@ -1206,6 +1207,8 @@ mod test {
         assert!(pending_results.is_empty());
         assert!(blockstore.meta(101).unwrap().unwrap().is_full());
         assert!(!blockstore.is_dead(100));
+        assert!(!blockstore.has_duplicate_shreds_in_slot(100));
+        assert!(!blockstore.has_duplicate_shreds_in_slot(101));
         assert_eq!(ws_metrics.num_recovery_candidates_dropped, 0);
         assert_eq!(recovery_metrics.num_recovered_batches_dropped, 0);
         // A retry must not repeat recovery or validation.
