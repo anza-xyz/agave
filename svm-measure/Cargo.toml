@@ -18,5 +18,8 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 agave-unstable-api = []
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+log = { workspace = true }
+
 [lints]
 workspace = true

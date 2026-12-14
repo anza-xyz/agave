@@ -8530,6 +8530,9 @@ dependencies = [
 [[package]]
 name = "solana-svm-measure"
 version = "5.0.0-alpha.2"
+dependencies = [
+ "log",
+]
 
 [[package]]
 name = "solana-svm-timings"
