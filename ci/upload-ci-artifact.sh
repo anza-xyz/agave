@@ -18,7 +18,7 @@ upload-ci-artifact() {
 
 upload-gcs-artifact() {
   echo "--- artifact: $1 to $2"
-  if command -v gcloud >/dev/null; then
+  if [[ -n $GITHUB_ACTIONS ]]; then
     gcloud storage cp "$1" "$2"
   elif command -v docker >/dev/null; then
     docker run --rm \
