@@ -1,5 +1,5 @@
 use {
-    anyhow::{Context, Result},
+    anyhow::{Context, Result, bail},
     log::info,
     object_store::{
         ObjectStoreExt,
@@ -11,7 +11,10 @@ use {
 
 const BUCKET: &str = "anza-release";
 pub const DOWNLOAD_ROOT: &str = "https://release.anza.xyz";
+/// Path to a service account key file.
 const CREDENTIAL_ENV: &str = "GCS_RELEASE_BUCKET_WRITER_CREDIENTIAL";
+/// OAuth access token, for environments that log in without a key file.
+const ACCESS_TOKEN_ENV: &str = "GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN";
 
 pub fn install_script(release: &str) -> Result<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install/agave-install-init.sh");
@@ -31,6 +34,10 @@ fn render_install_script(release: &str, init_script: &str) -> String {
     .join("\n")
 }
 
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|value| !value.is_empty())
+}
+
 pub struct ReleaseBucket {
     store: Option<GoogleCloudStorage>,
 }
@@ -41,11 +48,15 @@ impl ReleaseBucket {
             return Ok(Self { store: None });
         }
 
-        let credentials =
-            env::var(CREDENTIAL_ENV).with_context(|| format!("{CREDENTIAL_ENV} is not set"))?;
-        let store = GoogleCloudStorageBuilder::new()
-            .with_bucket_name(BUCKET)
-            .with_application_credentials(credentials)
+        let builder = GoogleCloudStorageBuilder::new().with_bucket_name(BUCKET);
+        let builder = if let Some(credentials) = non_empty_env(CREDENTIAL_ENV) {
+            builder.with_application_credentials(credentials)
+        } else if let Some(token) = non_empty_env(ACCESS_TOKEN_ENV) {
+            builder.with_bearer_token(token)
+        } else {
+            bail!("neither {CREDENTIAL_ENV} nor {ACCESS_TOKEN_ENV} is set");
+        };
+        let store = builder
             .build()
             .context("failed to configure release bucket client")?;
 
