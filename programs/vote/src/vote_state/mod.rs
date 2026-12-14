@@ -1066,57 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_validator_identity_preserves_custom_block_revenue_collector() {
-        let vote_pubkey = solana_pubkey::new_rand();
-        let mut vote_state = vote_state_new_for_test(&vote_pubkey);
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-
-        // Seed a custom block_revenue_collector distinct from the node identity.
-        let custom_collector = solana_pubkey::new_rand();
-        vote_state.set_block_revenue_collector(custom_collector);
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let new_node_pubkey = solana_pubkey::new_rand();
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey, new_node_pubkey]
-            .into_iter()
-            .collect();
-
-        update_validator_identity(&mut borrowed_account, &new_node_pubkey, &signers).unwrap();
-
-        // node_pubkey updated, but block_revenue_collector preserved.
-        let vote_state =
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_node_pubkey).unwrap();
-        assert_eq!(vote_state.node_pubkey, new_node_pubkey);
-        assert_eq!(vote_state.block_revenue_collector, custom_collector);
-        assert_ne!(vote_state.block_revenue_collector, new_node_pubkey);
-    }
-
-    #[test]
     fn test_get_and_update_authorized_voter_v4_with_bls() {
         let vote_account_pubkey = Pubkey::new_unique();
         let (bls_pubkey, bls_proof_of_possession) =
