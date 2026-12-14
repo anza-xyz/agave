@@ -10,8 +10,8 @@ use {
 /// deserializing it. This is done by parsing and caching metadata
 /// about the layout of the serialized VoteState.
 #[derive(Debug)]
-pub struct VoteStateViewMut<'account> {
-    data: &'account mut [u8],
+pub struct VoteStateViewMut<D> {
+    data: D,
 }
 
 const VOTE_STATE_V4_DISCRIMINANT: u32 = 3;
@@ -25,31 +25,36 @@ const _: () = assert!(VoteStateV4::size_of() > core::mem::size_of::<u32>());
 // Just to make sure the pending delegator rewards will always be available
 const _: () = assert!(VoteStateV4::size_of() > PENDING_DELEGATOR_REWARDS_END_OFFSET);
 
-impl<'account> VoteStateViewMut<'account> {
+impl<D: AsRef<[u8]> + AsMut<[u8]>> VoteStateViewMut<D> {
     /// Strict constructor that only works with the latest `VoteStateV4`
-    pub fn new_v4(data: &'account mut [u8]) -> Result<Self, VoteStateViewError> {
-        if data.len() < VoteStateV4::size_of() {
+    pub fn new_v4(data: D) -> Result<Self, VoteStateViewError> {
+        let Some(version_bytes) = data.as_ref().first_chunk::<4>() else {
             return Err(VoteStateViewError::AccountDataSizeIncorrect);
+        };
+        let version = u32::from_le_bytes(*version_bytes);
+        match version {
+            VOTE_STATE_V4_DISCRIMINANT => {
+                if data.as_ref().len() < VoteStateV4::size_of() {
+                    return Err(VoteStateViewError::AccountDataSizeIncorrect);
+                }
+                Ok(Self { data })
+            }
+            _ => Err(VoteStateViewError::UnsupportedVersion),
         }
-        // Size was just checked, so this is safe
-        let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
-        if version != VOTE_STATE_V4_DISCRIMINANT {
-            return Err(VoteStateViewError::UnsupportedVersion);
-        }
-        Ok(Self { data })
     }
 
     /// Increment pending delegator rewards, used during block reward deposit
     pub fn increment_pending_delegator_rewards_checked(&mut self, lamports: u64) -> Option<()> {
-        // Size is checked at creation, so this is safe
         let current_pending_delegator_rewards = u64::from_le_bytes(
-            self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+            self.data.as_ref()
+                [PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
                 .try_into()
-                .unwrap(),
+                .expect("size checked in constructor"),
         );
         let new_pending_delegator_rewards =
             current_pending_delegator_rewards.checked_add(lamports)?;
-        self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+        self.data.as_mut()
+            [PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
             .copy_from_slice(&new_pending_delegator_rewards.to_le_bytes());
         Some(())
     }
@@ -57,15 +62,20 @@ impl<'account> VoteStateViewMut<'account> {
     /// Reset pending delegator rewards, used during vote account sweep at epoch
     /// rollover
     pub fn reset_pending_delegator_rewards(&mut self) -> u64 {
-        // Size is checked at creation, so this is safe
         let pending_delegator_rewards = u64::from_le_bytes(
-            self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+            self.data.as_ref()
+                [PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
                 .try_into()
-                .unwrap(),
+                .expect("size checked in constructor"),
         );
-        self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+        self.data.as_mut()
+            [PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
             .copy_from_slice(&0u64.to_le_bytes());
         pending_delegator_rewards
+    }
+
+    pub fn deconstruct(self) -> D {
+        self.data
     }
 }
 
@@ -108,6 +118,8 @@ mod tests {
             VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
             VoteStateViewError::UnsupportedVersion,
         );
+        // restore discriminant
+        bytes[0] = VOTE_STATE_V4_DISCRIMINANT as u8;
 
         // Too small
         bytes.resize(VoteStateV4::size_of() - 1, 0);
