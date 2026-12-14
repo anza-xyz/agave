@@ -116,7 +116,7 @@ pub(crate) fn precheck_transaction(
     let max_age = calculate_max_age(root_bank.epoch(), deactivation_slot, root_bank.slot());
     let (priority, cost) =
         calculate_priority_and_cost(working_bank, &view, &transaction_configuration);
-    let state = TransactionState::new(view, max_age, priority, cost.cost);
+    let state = TransactionState::new(view, max_age, priority, cost);
 
     let mut error_counters = TransactionErrorMetrics::default();
     let validated_nonce_address = working_bank
