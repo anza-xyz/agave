@@ -38,7 +38,7 @@ use {
     solana_system_interface::instruction as system_instruction,
     solana_transaction::Transaction,
     solana_transaction_status_client_types::TransactionStatus,
-    spl_associated_token_account_interface::address::get_associated_token_address,
+    spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     std::{
         cmp::{self},
         io,
@@ -344,7 +344,11 @@ fn build_messages(
                 .iter()
                 .map(|x| {
                     let wallet_address = x.recipient;
-                    get_associated_token_address(&wallet_address, &spl_token_args.mint)
+                    get_associated_token_address_with_program_id(
+                        &wallet_address,
+                        &spl_token_args.mint,
+                        &spl_token_interface::id(),
+                    )
                 })
                 .collect::<Vec<_>>();
             let mut maybe_accounts = client.get_multiple_accounts(&associated_token_addresses)?;

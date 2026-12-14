@@ -40,6 +40,10 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Added `jsonParsed` support for associated token account `createWithArgs` and extended
+  `recoverNested` (different token programs and multisig wallets) per
+  [SIMD-0567](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md).
+
 ### Validator
 
 #### Breaking
