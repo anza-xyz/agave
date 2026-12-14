@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Accounts may only be stored once per slot:")]
-    fn test_insert_duplicates() {
+    fn test_insert_duplicates_disk_index() {
         let key = solana_pubkey::new_rand();
         let pubkey = &key;
         let slot = 0;
@@ -848,7 +848,9 @@ mod tests {
         ancestors.insert(slot);
 
         let account_info = true;
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        let mut config = ACCOUNTS_INDEX_CONFIG_FOR_TESTING;
+        config.index_limit = INDEX_LIMIT_THRESHOLD_FOR_TESTING;
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
         let account_info2: bool = !account_info;
         let mut items = vec![(*pubkey, account_info), (*pubkey, account_info2)];
         index.set_startup(Startup::Startup);

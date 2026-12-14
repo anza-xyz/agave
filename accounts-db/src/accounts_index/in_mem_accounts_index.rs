@@ -868,12 +868,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                 let (slot, account_info) = new_entry.into();
 
                 let slot_list = occupied.get().slot_list_read_lock();
-                debug_assert!(
-                    slot_list
-                        .iter()
-                        .all(|(existing_slot, _)| *existing_slot != slot),
-                    "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
-                );
+                #[cfg(debug_assertions)]
+                if slot_list
+                    .iter()
+                    .any(|(existing_slot, _)| *existing_slot == slot)
+                {
+                    log::warn!(
+                        "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
+                    );
+                }
 
                 // If there is only one entry in the slot list, it means that
                 // the previous entry inserted was a duplicate, which should be

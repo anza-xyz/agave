@@ -100,8 +100,8 @@ fn generate_index_for_storage(
 }
 
 #[test]
-#[should_panic(expected = "Accounts may only be stored once per slot:")]
-fn test_generate_index_duplicates_within_slot() {
+#[should_panic(expected = "found an account with multiple versions in a single slot")]
+fn test_generate_index_duplicates_within_slot_open() {
     let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
     let slot0 = 0;
 
@@ -121,9 +121,26 @@ fn test_generate_index_duplicates_within_slot() {
     db.storage.insert(Arc::new(store));
 
     assert!(!db.accounts_index.contains(&pubkey));
-    let storage = db.get_storage_for_slot(slot0).unwrap();
-    let mut accum = IndexGenerationAccumulator::new();
-    generate_index_for_storage(&db, &storage, &mut accum);
+    db.generate_index(None, false, &[]);
+}
+
+#[test]
+#[should_panic(expected = "found an account with multiple versions in a single slot")]
+fn test_generate_index_duplicates_within_slot_closed() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let slot = 42;
+    let pubkey = Pubkey::new_unique();
+    let store = db.create_store(slot, 1000);
+    let account_open = AccountSharedData::empty(2, &Pubkey::default());
+    let account_closed =
+        AccountSharedData::new_with_data(0, vec![0xDD; 123], &Pubkey::new_unique());
+
+    let accounts = [(&pubkey, &account_open), (&pubkey, &account_closed)];
+    store.write_accounts(&(slot, accounts.as_slice())).unwrap();
+    db.storage.insert(Arc::new(store));
+
+    assert!(!db.accounts_index.contains(&pubkey));
+    db.generate_index(None, false, &[]);
 }
 
 #[test]
