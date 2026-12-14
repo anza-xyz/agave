@@ -14,11 +14,7 @@ use {
     solana_program_runtime::{
         execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
         invoke_context::InvokeContext,
-        program_cache::{
-            entry::ProgramCacheEntry,
-            env::ProgramRuntimeEnvironment,
-            fork_graph::{BlockRelation, ForkGraph},
-        },
+        program_cache::{entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment},
         solana_sbpf::{
             program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
             vm::Config,
@@ -42,7 +38,6 @@ use {
     },
     solana_sysvar_id::SysvarId,
     std::{
-        cmp::Ordering,
         collections::HashMap,
         env,
         fs::{self, File},
@@ -53,18 +48,6 @@ use {
 pub const EXECUTION_SLOT: u64 = 5; // The execution slot must be greater than the deployment slot
 pub const EXECUTION_EPOCH: u64 = 2; // The execution epoch must be greater than the deployment epoch
 pub const WALLCLOCK_TIME: i64 = 1704067200; // Arbitrarily Jan 1, 2024
-
-pub struct MockForkGraph {}
-
-impl ForkGraph for MockForkGraph {
-    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-        match a.cmp(&b) {
-            Ordering::Less => BlockRelation::Ancestor,
-            Ordering::Equal => BlockRelation::Equal,
-            Ordering::Greater => BlockRelation::Descendant,
-        }
-    }
-}
 
 #[derive(Default, Clone)]
 pub struct MockBankCallback {
@@ -102,7 +85,7 @@ impl MockBankCallback {
 
     pub fn add_builtin(
         &self,
-        batch_processor: &TransactionBatchProcessor<MockForkGraph>,
+        batch_processor: &TransactionBatchProcessor,
         program_id: Pubkey,
         name: &str,
         builtin: ProgramCacheEntry,
@@ -261,7 +244,7 @@ pub fn deploy_program_with_upgrade_authority(
 
 pub fn register_builtins(
     mock_bank: &MockBankCallback,
-    batch_processor: &TransactionBatchProcessor<MockForkGraph>,
+    batch_processor: &TransactionBatchProcessor,
 ) {
     // We must register LoaderV3 as a loadable account, otherwise programs won't execute.
     let loader_v3_name = "solana_bpf_loader_upgradeable_program";
