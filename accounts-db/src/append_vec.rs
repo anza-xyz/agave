@@ -819,10 +819,6 @@ impl AppendVec {
 
             let (meta, next) = Self::get_type::<StoredMeta>(bytes, 0).unwrap();
             let (account_meta, next) = Self::get_type::<AccountMeta>(bytes, next).unwrap();
-            if account_meta.lamports == 0 && meta.pubkey == Pubkey::default() {
-                // we passed the last useful account
-                break;
-            }
             let (_hash, next) = Self::get_type::<ObsoleteAccountHash>(bytes, next).unwrap();
             let data_len = meta.data_len as usize;
             let leftover = bytes.len() - next;
@@ -953,10 +949,6 @@ impl AppendVec {
             };
             let (stored_meta, next) = Self::get_type::<StoredMeta>(bytes, 0).unwrap();
             let (account_meta, _) = Self::get_type::<AccountMeta>(bytes, next).unwrap();
-            if account_meta.lamports == 0 && stored_meta.pubkey == Pubkey::default() {
-                // we passed the last useful account
-                break;
-            }
             let Some(unaligned_stored_size) =
                 Self::calculate_unaligned_stored_size_checked(stored_meta.data_len as usize)
             else {
@@ -1213,7 +1205,6 @@ mod tests {
             io::{Seek as _, SeekFrom, Write as _},
             iter,
             mem::ManuallyDrop,
-            ptr,
         },
         tempfile::TempDir,
         test_case::test_case,
@@ -1555,82 +1546,39 @@ mod tests {
         }
     }
 
-    /// Test that scanning accounts correctly handles useless accounts.
     #[test]
-    fn test_scan_useless_accounts() {
-        let num_accounts = 33;
-        let num_new_accounts = num_accounts - 2;
-        let (av_writer, stored_accounts_info, test_accounts, path, _temp_dir) =
-            rand_exhaustive_append_vec(num_accounts);
-        let av_current_len = av_writer.len();
-        av_writer.flush().unwrap();
+    fn test_scan_accounts_includes_zero_lamport_default_pubkey() {
+        let temp_dir = TempDir::new().unwrap();
+        let owner = Pubkey::default();
+        let accounts = [
+            (Pubkey::new_unique(), AccountSharedData::empty(1, &owner)),
+            (Pubkey::default(), AccountSharedData::default()),
+            (Pubkey::new_unique(), AccountSharedData::empty(2, &owner)),
+        ];
+        let file_size = accounts
+            .iter()
+            .map(|(_, account)| AppendVec::calculate_stored_size(account.data().len()))
+            .sum();
+        let av = AppendVec::new(temp_dir.path().join("append_vec"), file_size);
+        av.append_accounts(&(0, accounts.as_slice())).unwrap();
 
-        // Rewrite the append vec on disk to mark account at num_new_accounts as
-        // useless. This will also "hide" any accounts later in the file.
-        let stored_meta_offset =
-            file_offset_from_logical(stored_accounts_info.offsets[num_new_accounts]);
-        let account_meta_offset = stored_meta_offset + mem::size_of::<StoredMeta>() as FileOffset;
-        let new_stored_meta = StoredMeta {
-            write_version_obsolete: 0,
-            data_len: 0,
-            pubkey: Pubkey::default(),
-        };
-        let new_account_meta = AccountMeta {
-            lamports: 0,
-            rent_epoch: 0,
-            owner: Pubkey::default(),
-            executable: false,
-        };
-        {
-            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-            file.seek(SeekFrom::Start(stored_meta_offset)).unwrap();
-            let stored_meta_bytes: &[u8] = unsafe {
-                slice::from_raw_parts(
-                    ptr::from_ref(&new_stored_meta).cast(),
-                    mem::size_of::<StoredMeta>(),
-                )
-            };
-            file.write_all(stored_meta_bytes).unwrap();
-            file.seek(SeekFrom::Start(account_meta_offset)).unwrap();
-            let account_meta_bytes: &[u8] = unsafe {
-                slice::from_raw_parts(
-                    ptr::from_ref(&new_account_meta).cast(),
-                    mem::size_of::<AccountMeta>(),
-                )
-            };
-            file.write_all(account_meta_bytes).unwrap();
-            file.flush().unwrap();
-        }
-
-        let file_info = FileInfo::new_from_path(&path).unwrap();
-        let av_reader = AppendVec::new_from_file_info_unchecked(file_info, av_current_len).unwrap();
-        let mut index = 0;
-        av_reader
-            .scan_accounts_stored_meta(|stored_account| {
-                let (pubkey, account) = &test_accounts[index];
-                let recovered = create_account_shared_data(&stored_account);
-                assert_eq!(stored_account.pubkey(), pubkey);
-                assert_eq!(recovered, *account);
-                index += 1;
-                ControlFlow::Continue(())
-            })
-            .expect("must scan accounts storage");
-        assert_eq!(index, num_new_accounts);
-        let mut index = 0;
-        av_reader
-            .scan_stored_accounts_no_data(|stored_account| {
-                let (pubkey, account) = &test_accounts[index];
-                assert_eq!(stored_account.pubkey(), pubkey);
-                assert_eq!(stored_account.lamports(), account.lamports());
-                assert_eq!(stored_account.owner(), account.owner());
-                assert_eq!(stored_account.data_len(), account.data().len() as u64);
-                assert_eq!(stored_account.executable(), account.executable());
-                assert_eq!(stored_account.rent_epoch(), account.rent_epoch());
-                index += 1;
-                ControlFlow::Continue(())
-            })
-            .expect("must scan accounts storage");
-        assert_eq!(index, num_new_accounts);
+        let expected = accounts
+            .each_ref()
+            .map(|(key, account)| (*key, account.lamports()));
+        let mut with_data = Vec::new();
+        av.scan_accounts_stored_meta(|account| {
+            with_data.push((*account.pubkey(), account.lamports()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let mut without_data = Vec::new();
+        av.scan_stored_accounts_no_data(|account| {
+            without_data.push((*account.pubkey(), account.lamports()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(with_data, expected);
+        assert_eq!(without_data, expected);
     }
 
     #[test]
