@@ -7751,6 +7751,7 @@ dependencies = [
 name = "solana-compute-budget"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "solana-compute-budget",
  "solana-fee-structure",
  "solana-program-runtime",
 ]
@@ -10755,11 +10756,15 @@ name = "solana-svm-log-collector"
 version = "5.0.0-alpha.2"
 dependencies = [
  "log",
+ "solana-svm-log-collector",
 ]
 
 [[package]]
 name = "solana-svm-measure"
 version = "5.0.0-alpha.2"
+dependencies = [
+ "solana-svm-measure",
+]
 
 [[package]]
 name = "solana-svm-timings"
@@ -10768,6 +10773,7 @@ dependencies = [
  "eager",
  "enum-iterator",
  "solana-pubkey 4.4.0",
+ "solana-svm-timings",
 ]
 
 [[package]]
@@ -10836,6 +10842,7 @@ dependencies = [
  "solana-svm-feature-set",
  "solana-svm-log-collector",
  "solana-svm-type-overrides",
+ "solana-syscalls",
  "solana-sysvar",
  "solana-sysvar-id",
  "solana-transaction-context",
