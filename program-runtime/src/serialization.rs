@@ -8,7 +8,9 @@ use {
     solana_sbpf::{
         aligned_memory::{AlignedMemory, Pod},
         ebpf::{HOST_ALIGN, MM_INPUT_START},
-        memory_region::MemoryRegion,
+        memory_region::{MemoryMapping, MemoryRegion},
+        program::SBPFVersion,
+        vm::Config,
     },
     solana_system_interface::MAX_PERMITTED_DATA_LENGTH,
     solana_transaction_context::{
@@ -74,9 +76,15 @@ enum SerializeAccount<'a, 'ix_data> {
     Duplicate(IndexOfAccount),
 }
 
+/// The number of program memory regions: rodata, bytecode, stack and heap.
+///
+/// These precede the input regions in the [`MemoryMapping`] returned by [`serialize_parameters`].
+pub const PROGRAM_REGIONS: usize = 4;
+
 struct Serializer {
     buffer: AlignedMemory<HOST_ALIGN>,
-    regions: Vec<MemoryRegion>,
+    memory_mapping: Box<MemoryMapping>,
+    next_region: usize,
     vaddr: u64,
     region_start: usize,
     abi: ABI,
@@ -87,15 +95,22 @@ struct Serializer {
 impl Serializer {
     fn new(
         size: usize,
-        region_capacity: usize,
+        region_count: usize,
         start_addr: u64,
         abi: ABI,
         virtual_address_space_adjustments: bool,
         account_data_direct_mapping: bool,
+        config: &Config,
+        sbpf_version: SBPFVersion,
     ) -> Serializer {
         Serializer {
             buffer: AlignedMemory::with_capacity(size),
-            regions: Vec::with_capacity(region_capacity),
+            memory_mapping: MemoryMapping::new(
+                PROGRAM_REGIONS + region_count,
+                config,
+                sbpf_version,
+            ),
+            next_region: PROGRAM_REGIONS,
             region_start: 0,
             vaddr: start_addr,
             abi,
@@ -171,13 +186,12 @@ impl Serializer {
                 .saturating_add(self.abi.account_realloc_padding());
             if address_space_reserved_for_account > 0 {
                 if !self.account_data_direct_mapping {
-                    self.push_region();
-                    let region = self.regions.last_mut().unwrap();
+                    let region = self.push_region();
                     modify_memory_region_of_account(account, region);
                 } else {
                     let new_region = create_memory_region_of_account(account, self.vaddr)?;
                     self.vaddr += address_space_reserved_for_account as u64;
-                    self.regions.push(new_region);
+                    self.push(new_region);
                 }
             }
             if self.abi == ABI::V1 {
@@ -201,19 +215,32 @@ impl Serializer {
         }
     }
 
-    fn push_region(&mut self) {
-        let range = self.region_start..self.buffer.len();
-        let region_slice = self.buffer.as_slice_mut().get_mut(range.clone()).unwrap();
-        self.regions
-            .push(MemoryRegion::new(&raw mut region_slice[..], self.vaddr));
-        self.region_start = range.end;
-        self.vaddr += range.len() as u64;
+    fn push(&mut self, region: MemoryRegion) -> &mut MemoryRegion {
+        // SAFETY: the regions point into `buffer` or into the account data, both of which outlive
+        // the mapping for as long as the caller upholds the contract of `MemoryMapping` usage.
+        let regions = unsafe { self.memory_mapping.get_regions_mut() };
+        let slot = regions
+            .get_mut(self.next_region)
+            .expect("the number of regions is computed upfront");
+        self.next_region += 1;
+        *slot = region;
+        slot
     }
 
-    fn finish(mut self) -> (AlignedMemory<HOST_ALIGN>, Vec<MemoryRegion>) {
+    fn push_region(&mut self) -> &mut MemoryRegion {
+        let range = self.region_start..self.buffer.len();
+        let region_slice = self.buffer.as_slice_mut().get_mut(range.clone()).unwrap();
+        let region = MemoryRegion::new(&raw mut region_slice[..], self.vaddr);
+        self.region_start = range.end;
+        self.vaddr += range.len() as u64;
+        self.push(region)
+    }
+
+    fn finish(mut self) -> (AlignedMemory<HOST_ALIGN>, Box<MemoryMapping>) {
         self.push_region();
         debug_assert_eq!(self.region_start, self.buffer.len());
-        (self.buffer, self.regions)
+        debug_assert_eq!(self.next_region, self.memory_mapping.get_regions().len());
+        (self.buffer, self.memory_mapping)
     }
 
     fn debug_assert_alignment<T>(&self) {
@@ -235,8 +262,11 @@ pub struct SerializationResult {
     /// The serialized parameters for the program's execution.
     pub parameter_bytes: AlignedMemory<HOST_ALIGN>,
 
-    /// The memory regions that were serialized into `parameter_bytes`.
-    pub regions: Vec<MemoryRegion>,
+    /// The memory mapping of the program, with the regions that were serialized into
+    /// `parameter_bytes` following the [`PROGRAM_REGIONS`] placeholders.
+    ///
+    /// The mapping is not initialized.
+    pub memory_mapping: Box<MemoryMapping>,
 
     /// Metadata about the accounts that were serialized into `parameter_bytes`.
     pub accounts_metadata: Vec<SerializedAccountMetadata>,
@@ -256,6 +286,8 @@ pub fn serialize_parameters(
     virtual_address_space_adjustments: bool,
     account_data_direct_mapping: bool,
     direct_account_pointers_in_program_input: bool,
+    config: &Config,
+    sbpf_version: SBPFVersion,
 ) -> Result<SerializationResult, InstructionError> {
     let num_ix_accounts = instruction_context.get_number_of_instruction_accounts();
     if num_ix_accounts > MAX_ACCOUNTS_PER_INSTRUCTION as IndexOfAccount {
@@ -286,17 +318,19 @@ pub fn serialize_parameters(
 
     match abi {
         ABI::V0 => {
-            let (parameter_bytes, regions, accounts_metadata, instruction_data_offset) =
+            let (parameter_bytes, memory_mapping, accounts_metadata, instruction_data_offset) =
                 serialize_parameters_for_abiv0(
                     accounts,
                     instruction_context.get_instruction_data(),
                     &program_id,
                     virtual_address_space_adjustments,
                     account_data_direct_mapping,
+                    config,
+                    sbpf_version,
                 )?;
             Ok(SerializationResult {
                 parameter_bytes,
-                regions,
+                memory_mapping,
                 accounts_metadata,
                 instruction_data_offset,
                 account_pointers_offset: None,
@@ -310,6 +344,8 @@ pub fn serialize_parameters(
             account_data_direct_mapping,
             // SIMD-0449: only available on ABIv1
             direct_account_pointers_in_program_input,
+            config,
+            sbpf_version,
         ),
     }
 }
@@ -347,10 +383,12 @@ fn serialize_parameters_for_abiv0(
     program_id: &Pubkey,
     virtual_address_space_adjustments: bool,
     account_data_direct_mapping: bool,
+    config: &Config,
+    sbpf_version: SBPFVersion,
 ) -> Result<
     (
         AlignedMemory<HOST_ALIGN>,
-        Vec<MemoryRegion>,
+        Box<MemoryMapping>,
         Vec<SerializedAccountMetadata>,
         usize,
     ),
@@ -360,14 +398,14 @@ fn serialize_parameters_for_abiv0(
 
     // Calculate size in order to alloc once
     let mut size = size_of::<u64>();
-    let mut region_capacity = 1;
+    let mut region_count = 1;
     for account in &accounts {
         size += 1; // dup
         match account {
             SerializeAccount::Duplicate(_) => {}
             SerializeAccount::Account(_, account) => {
                 if virtual_address_space_adjustments {
-                    region_capacity += 1 + usize::from(!account.get_data().is_empty());
+                    region_count += 1 + usize::from(!account.get_data().is_empty());
                 }
                 size += size_of::<u8>() // is_signer
                 + size_of::<u8>() // is_writable
@@ -389,11 +427,13 @@ fn serialize_parameters_for_abiv0(
 
     let mut s = Serializer::new(
         size,
-        region_capacity,
+        region_count,
         MM_INPUT_START,
         ABI_VERSION,
         virtual_address_space_adjustments,
         account_data_direct_mapping,
+        config,
+        sbpf_version,
     );
 
     let mut accounts_metadata: Vec<SerializedAccountMetadata> = Vec::with_capacity(accounts.len());
@@ -432,10 +472,10 @@ fn serialize_parameters_for_abiv0(
     let instruction_data_offset = s.write_all(instruction_data);
     s.write_all(program_id.as_ref());
 
-    let (mem, regions) = s.finish();
+    let (mem, memory_mapping) = s.finish();
     Ok((
         mem,
-        regions,
+        memory_mapping,
         accounts_metadata,
         instruction_data_offset as usize,
     ))
@@ -509,20 +549,22 @@ fn serialize_parameters_for_abiv1(
     virtual_address_space_adjustments: bool,
     account_data_direct_mapping: bool,
     direct_account_pointers_program_input: bool,
+    config: &Config,
+    sbpf_version: SBPFVersion,
 ) -> Result<SerializationResult, InstructionError> {
     const ABI_VERSION: ABI = ABI::V1;
 
     let mut accounts_metadata = Vec::with_capacity(accounts.len());
     // Calculate size in order to alloc once
     let mut size = size_of::<u64>();
-    let mut region_capacity = 1;
+    let mut region_count = 1;
     for account in &accounts {
         size += 1; // dup
         match account {
             SerializeAccount::Duplicate(_) => size += 7, // padding to 64-bit aligned
             SerializeAccount::Account(_, account) => {
                 if virtual_address_space_adjustments {
-                    region_capacity += 2;
+                    region_count += 2;
                 }
                 let data_len = account.get_data().len();
                 size += size_of::<u8>() // is_signer
@@ -559,11 +601,13 @@ fn serialize_parameters_for_abiv1(
 
     let mut s = Serializer::new(
         size,
-        region_capacity,
+        region_count,
         MM_INPUT_START,
         ABI_VERSION,
         virtual_address_space_adjustments,
         account_data_direct_mapping,
+        config,
+        sbpf_version,
     );
 
     // Serialize into the buffer
@@ -622,10 +666,10 @@ fn serialize_parameters_for_abiv1(
         }
     };
 
-    let (mem, regions) = s.finish();
+    let (mem, memory_mapping) = s.finish();
     Ok(SerializationResult {
         parameter_bytes: mem,
-        regions,
+        memory_mapping,
         accounts_metadata,
         instruction_data_offset: instruction_data_offset as usize,
         account_pointers_offset,
@@ -888,6 +932,8 @@ mod tests {
                     virtual_address_space_adjustments,
                     false, // account_data_direct_mapping
                     direct_account_pointers_in_program_input,
+                    &Config::default(),
+                    SBPFVersion::V3,
                 );
                 assert_eq!(
                     serialization_result.as_ref().err(),
@@ -900,13 +946,13 @@ mod tests {
 
                 let SerializationResult {
                     parameter_bytes: mut serialized,
-                    regions,
+                    memory_mapping,
                     account_pointers_offset,
                     ..
                 } = serialization_result.unwrap();
                 let mut serialized_regions = unsafe {
                     // SAFETY: test code, serialize_parameters should be constructing valid regions.
-                    concat_regions(&regions)
+                    concat_regions(&memory_mapping.get_regions()[PROGRAM_REGIONS..])
                 };
                 let (de_program_id, de_accounts, de_instruction_data) = unsafe {
                     deserialize(
@@ -1058,7 +1104,7 @@ mod tests {
             // check serialize_parameters_for_abiv1
             let SerializationResult {
                 parameter_bytes: mut serialized,
-                regions,
+                memory_mapping,
                 accounts_metadata,
                 account_pointers_offset,
                 ..
@@ -1068,12 +1114,14 @@ mod tests {
                 virtual_address_space_adjustments,
                 false, // account_data_direct_mapping
                 direct_account_pointers_in_program_input,
+                &Config::default(),
+                SBPFVersion::V3,
             )
             .unwrap();
 
             let mut serialized_regions = unsafe {
                 // SAFETY: test code, serialize_parameters should be constructing valid regions.
-                concat_regions(&regions)
+                concat_regions(&memory_mapping.get_regions()[PROGRAM_REGIONS..])
             };
             if !virtual_address_space_adjustments {
                 assert_eq!(serialized.as_slice(), serialized_regions.as_slice());
@@ -1172,7 +1220,7 @@ mod tests {
 
             let SerializationResult {
                 parameter_bytes: mut serialized,
-                regions,
+                memory_mapping,
                 accounts_metadata: account_lengths,
                 account_pointers_offset,
                 ..
@@ -1182,11 +1230,13 @@ mod tests {
                 virtual_address_space_adjustments,
                 false, // account_data_direct_mapping
                 direct_account_pointers_in_program_input,
+                &Config::default(),
+                SBPFVersion::V3,
             )
             .unwrap();
             let mut serialized_regions = unsafe {
                 // SAFETY: test code, serialize_parameters should be constructing valid regions.
-                concat_regions(&regions)
+                concat_regions(&memory_mapping.get_regions()[PROGRAM_REGIONS..])
             };
 
             let (de_program_id, de_accounts, de_instruction_data) = unsafe {
@@ -1349,7 +1399,7 @@ mod tests {
         // check serialize_parameters_for_abiv1
         let SerializationResult {
             parameter_bytes: _serialized,
-            regions,
+            memory_mapping,
             ..
         } = serialize_parameters(
             &instruction_context,
@@ -1357,12 +1407,14 @@ mod tests {
             true,
             false, // account_data_direct_mapping
             direct_account_pointers_in_program_input,
+            &Config::default(),
+            SBPFVersion::V3,
         )
         .unwrap();
 
         let mut serialized_regions = unsafe {
             // SAFETY: test code, serialize_parameters should be constructing valid regions.
-            concat_regions(&regions)
+            concat_regions(&memory_mapping.get_regions()[PROGRAM_REGIONS..])
         };
         let (_de_program_id, de_accounts, _de_instruction_data) = unsafe {
             deserialize(serialized_regions.as_slice_mut().first_mut().unwrap() as *mut u8)
@@ -1389,7 +1441,7 @@ mod tests {
 
         let SerializationResult {
             parameter_bytes: _serialized,
-            regions,
+            memory_mapping,
             ..
         } = serialize_parameters(
             &instruction_context,
@@ -1397,11 +1449,13 @@ mod tests {
             true,
             false, // account_data_direct_mapping
             direct_account_pointers_in_program_input,
+            &Config::default(),
+            SBPFVersion::V3,
         )
         .unwrap();
         let mut serialized_regions = unsafe {
             // SAFETY: test code, serialize_parameters should be constructing valid regions.
-            concat_regions(&regions)
+            concat_regions(&memory_mapping.get_regions()[PROGRAM_REGIONS..])
         };
 
         let (_de_program_id, de_accounts, _de_instruction_data) = unsafe {
@@ -1817,7 +1871,7 @@ mod tests {
             .get_current_instruction_context()
             .unwrap();
         let SerializationResult {
-            regions,
+            mut memory_mapping,
             accounts_metadata,
             ..
         } = crate::serialization::serialize_parameters(
@@ -1826,14 +1880,14 @@ mod tests {
             true,  // virtual_address_space_adjustments
             false, // account_data_direct_mapping
             false, // direct_account_pointers_in_program_input
+            &Config {
+                aligned_memory_mapping: false,
+                ..Config::default()
+            },
+            SBPFVersion::V3,
         )
         .unwrap();
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-        let memory_mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        memory_mapping.initialize().unwrap();
         let account_metadata = &accounts_metadata[0];
         let vm_data_addr = account_metadata.vm_data_addr;
         let (_region_index, region) = memory_mapping.find_region(vm_data_addr).unwrap();
@@ -1881,7 +1935,7 @@ mod tests {
             .unwrap();
 
         let SerializationResult {
-            regions,
+            memory_mapping,
             accounts_metadata,
             ..
         } = serialize_parameters(
@@ -1890,6 +1944,8 @@ mod tests {
             true,  // virtual_address_space_adjustments
             true,  // account_data_direct_mapping
             false, // direct_account_pointers_in_program_input
+            &Config::default(),
+            SBPFVersion::V3,
         )
         .unwrap();
 
@@ -1898,7 +1954,8 @@ mod tests {
             let reserved_end =
                 accounts_metadata[index].vm_data_addr + (data.len() + realloc_padding) as u64;
             assert!(
-                regions
+                memory_mapping
+                    .get_regions()
                     .iter()
                     .any(|region| region.vm_addr_range().start == reserved_end)
             );

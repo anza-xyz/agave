@@ -507,9 +507,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         )
         .unwrap();
     invoke_context.push().unwrap();
+    let program = matches.value_of("PROGRAM").unwrap();
+    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
+
     let SerializationResult {
         parameter_bytes: _parameter_bytes,
-        regions,
+        memory_mapping,
         accounts_metadata: account_lengths,
         instruction_data_offset,
         ..
@@ -522,28 +525,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         false, // virtual_address_space_adjustments
         false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
     )
     .unwrap();
 
-    let program = matches.value_of("PROGRAM").unwrap();
-    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
-
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    const PROGRAM_REGIONS: usize = 4;
-    let mut memory_mapping = MemoryMapping::new(
-        PROGRAM_REGIONS.saturating_add(regions.len()),
-        verified_executable.get_config(),
-        verified_executable.get_sbpf_version(),
-    );
-    // SAFETY: the regions point to memory that outlives the mapping.
-    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
-        .iter_mut()
-        .skip(PROGRAM_REGIONS)
-        .zip(regions)
-    {
-        *slot = region;
-    }
-
     invoke_context
         .memory_contexts
         .set_memory_context_abi_v1(MemoryContext::new(

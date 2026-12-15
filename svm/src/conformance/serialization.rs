@@ -6,9 +6,10 @@ use {
     solana_program_runtime::{
         invoke_context::InvokeContext,
         memory_context::SerializedAccountMetadata,
-        serialization::{SerializationResult, serialize_parameters},
+        serialization::{PROGRAM_REGIONS, SerializationResult, serialize_parameters},
         solana_sbpf::{
             aligned_memory::AlignedMemory, ebpf::HOST_ALIGN, memory_region::MemoryRegion,
+            program::SBPFVersion, vm::Config,
         },
     },
     solana_svm_feature_set::SVMFeatureSet,
@@ -47,17 +48,19 @@ pub fn push_and_serialize_parameters<'ix_data>(
         feature_set.virtual_address_space_adjustments,
         feature_set.account_data_direct_mapping,
         feature_set.direct_account_pointers_in_program_input,
+        &Config::default(),
+        SBPFVersion::V3,
     )
     .map(
         |SerializationResult {
              parameter_bytes: aligned_memory,
-             regions: input_memory_regions,
+             memory_mapping,
              accounts_metadata: account_metadata,
              ..
          }| {
             SerializedParameters {
                 aligned_memory,
-                input_memory_regions,
+                input_memory_regions: memory_mapping.get_regions()[PROGRAM_REGIONS..].to_vec(),
                 account_metadata,
             }
         },
