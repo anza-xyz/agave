@@ -26,6 +26,7 @@ agave-unstable-api = []
 rand = { workspace = true }
 
 [dev-dependencies]
+agave-random = { path = ".", features = ["agave-unstable-api"] }
 rand_chacha = { workspace = true }
 solana-hash = { workspace = true, features = ["decode"] }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }

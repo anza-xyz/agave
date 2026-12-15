@@ -27,5 +27,8 @@ solana-pubkey = { workspace = true, default-features = false }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-svm-feature-set = { workspace = true }
 
+[dev-dependencies]
+agave-feature-set = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

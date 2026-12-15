@@ -25,5 +25,8 @@ crossbeam-channel = { workspace = true }
 crossbeam-utils = { workspace = true }
 shuttle = { workspace = true, optional = true }
 
+[dev-dependencies]
+agave-wake-channel = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

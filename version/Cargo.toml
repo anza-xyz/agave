@@ -33,5 +33,8 @@ solana-sanitize = { workspace = true }
 solana-wincode-varint = { workspace = true }
 wincode = { workspace = true }
 
+[dev-dependencies]
+solana-version = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

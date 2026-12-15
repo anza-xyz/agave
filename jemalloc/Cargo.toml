@@ -31,5 +31,8 @@ log = { workspace = true }
 solana-metrics = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+agave-jemalloc = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

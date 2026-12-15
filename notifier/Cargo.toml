@@ -27,5 +27,8 @@ reqwest = { workspace = true, features = ["blocking", "brotli", "deflate", "gzip
 serde_json = { workspace = true }
 solana-hash = { workspace = true, features = ["std", "decode"] }
 
+[dev-dependencies]
+solana-notifier = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

@@ -27,5 +27,8 @@ static_assertions = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 
+[dev-dependencies]
+agave-shred-wire-format = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

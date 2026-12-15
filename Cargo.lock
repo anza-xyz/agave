@@ -169,6 +169,7 @@ dependencies = [
 name = "agave-feature-set"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-feature-set",
  "ahash 0.8.12",
  "solana-epoch-schedule",
  "solana-hash",
@@ -181,6 +182,7 @@ dependencies = [
 name = "agave-fs"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-fs",
  "agave-io-uring",
  "agave-memory",
  "io-uring",
@@ -276,6 +278,7 @@ dependencies = [
 name = "agave-jemalloc"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-jemalloc",
  "log",
  "solana-metrics",
  "thiserror 2.0.21",
@@ -288,6 +291,7 @@ dependencies = [
 name = "agave-logger"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-logger",
  "env_logger",
  "libc",
  "log",
@@ -307,6 +311,7 @@ dependencies = [
 name = "agave-memory"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-memory",
  "allocator-api2",
  "libc",
  "log",
@@ -343,6 +348,7 @@ dependencies = [
 name = "agave-random"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-random",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "solana-hash",
@@ -355,6 +361,7 @@ name = "agave-reserved-account-keys"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-feature-set",
+ "agave-reserved-account-keys",
  "solana-message",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
@@ -386,6 +393,7 @@ name = "agave-scheduling-utils"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-scheduler-bindings",
+ "agave-scheduling-utils",
  "ahash 0.8.12",
  "rts-alloc",
  "solana-pubkey 4.4.0",
@@ -398,6 +406,7 @@ dependencies = [
 name = "agave-shred-wire-format"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-shred-wire-format",
  "solana-clock",
  "solana-hash",
  "solana-packet",
@@ -660,6 +669,7 @@ dependencies = [
 name = "agave-wake-channel"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-wake-channel",
  "atomic-wait",
  "crossbeam-channel",
  "crossbeam-utils",
@@ -694,6 +704,7 @@ name = "agave-worker-pool"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-wake-channel",
+ "agave-worker-pool",
  "thiserror 2.0.21",
 ]
 
@@ -6982,6 +6993,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-account",
+ "solana-account-decoder",
  "solana-account-decoder-client-types",
  "solana-address-lookup-table-interface",
  "solana-clock",
@@ -7364,6 +7376,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "agave-feature-set",
  "solana-bpf-loader-program",
+ "solana-builtins",
  "solana-compute-budget-program",
  "solana-hash",
  "solana-program-runtime",
@@ -7382,6 +7395,7 @@ dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
  "qualifier_attr",
+ "solana-builtins-default-costs",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "static_assertions",
@@ -7397,6 +7411,7 @@ dependencies = [
  "clap 2.33.3",
  "rpassword",
  "solana-bls-signatures",
+ "solana-clap-utils",
  "solana-cli-config",
  "solana-clock",
  "solana-cluster-type",
@@ -7579,6 +7594,7 @@ dependencies = [
  "solana-bls-signatures",
  "solana-clap-utils",
  "solana-cli-config",
+ "solana-cli-output",
  "solana-clock",
  "solana-epoch-info",
  "solana-epoch-schedule",
@@ -8531,6 +8547,7 @@ dependencies = [
  "solana-bls-signatures",
  "solana-clock",
  "solana-entry",
+ "solana-geyser-plugin-manager",
  "solana-gossip",
  "solana-hash",
  "solana-keypair",
@@ -8867,6 +8884,7 @@ dependencies = [
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "solana-clock",
+ "solana-leader-schedule",
  "solana-pubkey 4.4.0",
  "solana-sha256-hasher",
  "solana-vote",
@@ -9088,6 +9106,9 @@ dependencies = [
 [[package]]
 name = "solana-measure"
 version = "5.0.0-alpha.2"
+dependencies = [
+ "solana-measure",
+]
 
 [[package]]
 name = "solana-merkle-tree"
@@ -9095,6 +9116,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "hex",
  "solana-hash",
+ "solana-merkle-tree",
  "solana-sha256-hasher",
 ]
 
@@ -9219,6 +9241,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde_json",
  "solana-hash",
+ "solana-notifier",
 ]
 
 [[package]]
@@ -9654,6 +9677,7 @@ dependencies = [
  "solana-derivation-path",
  "solana-offchain-message",
  "solana-pubkey 4.4.0",
+ "solana-remote-wallet",
  "solana-signature",
  "solana-signer",
  "thiserror 2.0.21",
@@ -10266,6 +10290,7 @@ dependencies = [
  "solana-nonce-account",
  "solana-pubkey 4.4.0",
  "solana-runtime",
+ "solana-send-transaction-service",
  "solana-signature",
  "solana-signer",
  "solana-system-interface",
@@ -10550,6 +10575,7 @@ dependencies = [
  "solana-metrics",
  "solana-pubkey 4.4.0",
  "solana-signature",
+ "solana-storage-bigtable",
  "solana-storage-proto",
  "solana-system-transaction",
  "solana-time-utils",
@@ -10582,6 +10608,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-serde",
  "solana-signature",
+ "solana-storage-proto",
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
@@ -11071,6 +11098,7 @@ dependencies = [
  "solana-rpc-client-api",
  "solana-signature",
  "solana-signer",
+ "solana-tpu-client",
  "solana-transaction",
  "solana-transaction-error",
  "thiserror 2.0.21",
@@ -11245,6 +11273,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-transaction-status-client-types",
  "test-case",
  "thiserror 2.0.21",
  "wincode",
@@ -11319,6 +11348,7 @@ dependencies = [
  "solana-signature",
  "solana-svm-transaction",
  "solana-transaction",
+ "solana-unified-scheduler-logic",
  "static_assertions",
  "test-case",
  "wincode",
@@ -11374,6 +11404,7 @@ dependencies = [
  "solana-frozen-abi",
  "solana-frozen-abi-macro",
  "solana-sanitize",
+ "solana-version",
  "solana-wincode-varint",
  "wincode",
 ]
