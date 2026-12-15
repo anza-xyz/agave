@@ -6,7 +6,7 @@ use {
     crossbeam_channel::{Receiver, Sender},
     solana_clock::Slot,
     solana_pubkey::Pubkey,
-    std::time::Instant,
+    std::time::{Duration, Instant},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +30,10 @@ pub enum ConsensusMetricsEvent {
     ParentReadySeen {
         /// The slot for which the parent ready event was seen.
         slot: Slot,
+        /// The regular slot duration selected by Votor.
+        slot_duration: Duration,
+        /// The time Votor subtracts from the first slot.
+        handover_compensation: Duration,
     },
     /// A slot was finalized.
     SlotFinalized {

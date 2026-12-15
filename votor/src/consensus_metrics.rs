@@ -1,4 +1,5 @@
 use {
+    crate::slot_clock::AlpenglowSlotInfo,
     agave_bls_sigverify::{
         metric_types::{ConsensusMetricsEvent, ConsensusMetricsEventReceiver},
         pubkeys::VoteAccountPubkeys,
@@ -75,8 +76,8 @@ struct EpochMetrics {
     /// Tracks when an event was received before start-of-window event.
     missing_start_of_window: Saturating<usize>,
 
-    /// Tracks when parent ready event for the given `slot` was seen.
-    parent_ready_seen: HashMap<Slot, Instant>,
+    /// Tracks the time and slot durations from the first ParentReady for each window.
+    parent_ready_seen: HashMap<Slot, AlpenglowSlotInfo>,
 }
 
 /// Tracks various Consensus related metrics.
@@ -131,8 +132,17 @@ impl ConsensusMetrics {
                     ConsensusMetricsEvent::ReplayCompleted { leader, slot } => {
                         self.record_replay_completed(leader, slot, received);
                     }
-                    ConsensusMetricsEvent::ParentReadySeen { slot } => {
-                        self.record_parent_ready_seen(slot, received);
+                    ConsensusMetricsEvent::ParentReadySeen {
+                        slot,
+                        slot_duration,
+                        handover_compensation,
+                    } => {
+                        self.record_parent_ready_seen(
+                            slot,
+                            received,
+                            slot_duration,
+                            handover_compensation,
+                        );
                     }
                     ConsensusMetricsEvent::SlotFinalized { slot } => {
                         self.handle_slot_finalized(slot);
@@ -154,25 +164,26 @@ impl ConsensusMetrics {
         self.epoch_metrics.entry(epoch).or_default()
     }
 
-    /// Computes start of slot based on when parent ready event was seen.
+    /// Computes the scheduled start of a slot from the ParentReady event.
     fn compute_start_of_slot(&self, slot: Slot) -> Option<Instant> {
-        let delta_block =
-            Duration::from_nanos_u128(self.sharable_banks.root().ns_per_slot_at_slot(slot));
+        let root_bank = self.sharable_banks.root();
         let first_slot_in_window = first_of_consecutive_leader_slots(slot);
-        let epoch = self.sharable_banks.root().epoch_schedule().get_epoch(slot);
-        let start_of_window = self
+        let epoch = root_bank.epoch_schedule().get_epoch(slot);
+        let window = self
             .epoch_metrics
             .get(&epoch)?
             .parent_ready_seen
             .get(&first_slot_in_window)?;
+        let slot_index = u32::try_from(slot.saturating_sub(first_slot_in_window))
+            .expect("leader window must fit in u32");
+        let elapsed = window
+            .slot_duration
+            .saturating_mul(slot_index)
+            .saturating_sub(window.handover_compensation);
         Some(
-            start_of_window
-                .checked_add(
-                    delta_block.saturating_mul(
-                        u32::try_from(slot.saturating_sub(first_slot_in_window))
-                            .expect("leader window must fit in u32"),
-                    ),
-                )
+            window
+                .started_at
+                .checked_add(elapsed)
                 .expect("leader window duration must fit"),
         )
     }
@@ -226,11 +237,22 @@ impl ConsensusMetrics {
     }
 
     /// Records that a parent ready was seen.
-    fn record_parent_ready_seen(&mut self, slot: Slot, received: Instant) {
+    fn record_parent_ready_seen(
+        &mut self,
+        slot: Slot,
+        received: Instant,
+        slot_duration: Duration,
+        handover_compensation: Duration,
+    ) {
         self.epoch_metrics_for_slot(slot)
             .parent_ready_seen
             .entry(slot)
-            .or_insert(received);
+            .or_insert(AlpenglowSlotInfo {
+                slot,
+                started_at: received,
+                slot_duration,
+                handover_compensation,
+            });
     }
 
     /// Handles a slot finalization event.
@@ -335,6 +357,7 @@ impl ConsensusMetrics {
 mod tests {
     use {
         super::*,
+        crate::common::HANDOVER_COMPENSATION,
         agave_votor_messages::vote::{SkipVote, Vote},
         crossbeam_channel::bounded,
         solana_epoch_schedule::EpochSchedule,
@@ -343,14 +366,49 @@ mod tests {
         solana_signer::Signer,
     };
 
+    const SLOT_DURATION: Duration = Duration::from_millis(200);
+
     fn new_metrics() -> ConsensusMetrics {
         let (_, rx) = bounded(1024);
         let mut genesis_config = create_genesis_config(10_000).genesis_config;
         // 100 slots/epoch
         genesis_config.epoch_schedule = EpochSchedule::custom(100, 100, false);
-        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let bank = Bank::new_for_tests(&genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         ConsensusMetrics::new(sharable_banks, rx)
+    }
+
+    #[test]
+    fn test_compute_start_of_slot_with_handover_compensation() {
+        let slot = 42;
+        let first_slot_in_window = first_of_consecutive_leader_slots(slot);
+        let start = Instant::now();
+
+        for compensation in [Duration::ZERO, HANDOVER_COMPENSATION] {
+            let mut metrics = new_metrics();
+            metrics.record_parent_ready_seen(
+                first_slot_in_window,
+                start,
+                SLOT_DURATION,
+                compensation,
+            );
+            metrics.record_parent_ready_seen(
+                first_slot_in_window,
+                start + SLOT_DURATION,
+                SLOT_DURATION * 2,
+                HANDOVER_COMPENSATION.saturating_sub(compensation),
+            );
+
+            assert_eq!(
+                metrics.compute_start_of_slot(first_slot_in_window),
+                Some(start),
+            );
+            assert_eq!(
+                metrics.compute_start_of_slot(slot),
+                Some(start + SLOT_DURATION * 2 - compensation),
+            );
+        }
     }
 
     #[test]
@@ -374,13 +432,16 @@ mod tests {
         let pubkey = VoteAccountAddress(Keypair::new().pubkey());
 
         let start = Instant::now();
-        let slot_duration =
-            Duration::from_nanos_u128(metrics.sharable_banks.root().ns_per_slot_at_slot(slot));
-        metrics.record_parent_ready_seen(first_slot_in_window, start);
+        metrics.record_parent_ready_seen(
+            first_slot_in_window,
+            start,
+            SLOT_DURATION,
+            Duration::ZERO,
+        );
         metrics.record_vote(
             VoteAccountPubkeys::Owned(vec![pubkey.clone()]),
             &Vote::Skip(SkipVote { slot }),
-            start + slot_duration * 2 + Duration::from_millis(1),
+            start + SLOT_DURATION * 2 + Duration::from_millis(1),
         );
 
         let node = &metrics.epoch_metrics[&0].node_metrics[&pubkey];
@@ -394,8 +455,8 @@ mod tests {
         let mut metrics = new_metrics();
         let t = Instant::now();
 
-        metrics.record_parent_ready_seen(200, t);
-        metrics.record_parent_ready_seen(100, t);
+        metrics.record_parent_ready_seen(200, t, SLOT_DURATION, Duration::ZERO);
+        metrics.record_parent_ready_seen(100, t, SLOT_DURATION, Duration::ZERO);
 
         assert!(metrics.epoch_metrics.contains_key(&1));
         assert!(metrics.epoch_metrics.contains_key(&2));
@@ -405,7 +466,7 @@ mod tests {
     fn test_emit_on_next_epoch() {
         let mut metrics = new_metrics();
 
-        metrics.record_parent_ready_seen(50, Instant::now());
+        metrics.record_parent_ready_seen(50, Instant::now(), SLOT_DURATION, Duration::ZERO);
         metrics.handle_slot_finalized(100);
 
         assert!(metrics.emitted_epochs.contains(&0));
@@ -415,7 +476,7 @@ mod tests {
     fn test_no_emit_on_last_slot_of_same_epoch() {
         let mut metrics = new_metrics();
 
-        metrics.record_parent_ready_seen(50, Instant::now());
+        metrics.record_parent_ready_seen(50, Instant::now(), SLOT_DURATION, Duration::ZERO);
         metrics.handle_slot_finalized(99);
         assert!(!metrics.emitted_epochs.contains(&0));
 
@@ -427,7 +488,7 @@ mod tests {
     fn test_no_double_emit() {
         let mut metrics = new_metrics();
 
-        metrics.record_parent_ready_seen(50, Instant::now());
+        metrics.record_parent_ready_seen(50, Instant::now(), SLOT_DURATION, Duration::ZERO);
         metrics.handle_slot_finalized(100);
         let count_before = metrics.emitted_epochs.iter().filter(|&&e| e == 0).count();
 
@@ -445,7 +506,12 @@ mod tests {
         let mut metrics = new_metrics();
 
         for ix in 0u64..5 {
-            metrics.record_parent_ready_seen(ix * 100, Instant::now());
+            metrics.record_parent_ready_seen(
+                ix * 100,
+                Instant::now(),
+                SLOT_DURATION,
+                Duration::ZERO,
+            );
         }
         metrics.handle_slot_finalized(400);
 
@@ -472,13 +538,16 @@ mod tests {
         let leader = Keypair::new().pubkey();
 
         let start = Instant::now();
-        let slot_duration =
-            Duration::from_nanos_u128(metrics.sharable_banks.root().ns_per_slot_at_slot(slot));
-        metrics.record_parent_ready_seen(first_slot_in_window, start);
+        metrics.record_parent_ready_seen(
+            first_slot_in_window,
+            start,
+            SLOT_DURATION,
+            Duration::ZERO,
+        );
         metrics.record_replay_completed(
             leader,
             slot,
-            start + slot_duration * 2 + Duration::from_millis(1),
+            start + SLOT_DURATION * 2 + Duration::from_millis(1),
         );
 
         assert_eq!(metrics.epoch_metrics[&0].leader_metrics[&leader].count(), 1);
