@@ -2,12 +2,12 @@ use {
     common::{
         VoteProgramFeatures, create_sysvar_account, create_test_account_with_authorized,
         create_test_account_with_provided_authorized, deserialize_vote_state_for_test,
-        process_instruction,
+        process_instruction_with_conformance_harness,
     },
-    solana_account::{AccountSharedData, ReadableAccount},
+    solana_account::{Account, ReadableAccount},
     solana_clock::Clock,
     solana_epoch_schedule::EpochSchedule,
-    solana_instruction::AccountMeta,
+    solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -28,16 +28,16 @@ fn test_vote_update_commission() {
         create_test_account_with_authorized();
     let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommission(42)).unwrap();
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account),
-        (authorized_withdrawer, AccountSharedData::default()),
+        (vote_pubkey, vote_account.into()),
+        (authorized_withdrawer, Account::default()),
         // Add the sysvar accounts so they're in the cache for mock processing
         (
             sysvar::clock::id(),
-            create_sysvar_account(&Clock::default()),
+            create_sysvar_account(&Clock::default()).into(),
         ),
         (
             sysvar::epoch_schedule::id(),
-            create_sysvar_account(&EpochSchedule::without_warmup()),
+            create_sysvar_account(&EpochSchedule::without_warmup()).into(),
         ),
     ];
     let mut instruction_accounts = vec![
@@ -65,14 +65,17 @@ fn test_vote_update_commission() {
     };
 
     // should pass
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::UpdateCommission(200)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::UpdateCommission(200)).unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(vote_state.commission(), 200);
     // Collectors are untouched.
     assert_eq!(
@@ -85,26 +88,24 @@ fn test_vote_update_commission() {
     );
 
     // should pass
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(vote_state.commission(), 42);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
         transaction_accounts,
-        instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(vote_state.commission(), 0);
 }
 
@@ -113,10 +114,11 @@ fn test_vote_update_commission_bps() {
     // Test UpdateCommissionBps instruction (SIMD-0291).
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_test_account_with_authorized();
+    let vote_account: Account = vote_account.into();
 
     let transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
-        (authorized_withdrawer, AccountSharedData::default()),
+        (authorized_withdrawer, Account::default()),
     ];
 
     let instruction_accounts = vec![
@@ -134,7 +136,7 @@ fn test_vote_update_commission_bps() {
 
     let features = VoteProgramFeatures::all_enabled();
 
-    let get_commission_bps = |vote_account: &AccountSharedData, kind: &CommissionKind| {
+    let get_commission_bps = |vote_account: &Account, kind: &CommissionKind| {
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         match kind {
             CommissionKind::InflationRewards => {
@@ -168,37 +170,35 @@ fn test_vote_update_commission_bps() {
         .unwrap();
 
         // Should pass.
-        let accounts = process_instruction(
+        let accounts = process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             transaction_accounts.clone(),
-            instruction_accounts.clone(),
             Ok(()),
         );
-        assert_eq!(get_commission_bps(&accounts[0], &kind), commission_bps);
+        assert_eq!(get_commission_bps(&accounts[0].1, &kind), commission_bps);
 
         // Verify the other commission kind was not affected.
         assert_eq!(
-            get_commission_bps(&accounts[0], &other_kind),
+            get_commission_bps(&accounts[0].1, &other_kind),
             original_other_commission_bps,
         );
 
         // Same value - should pass.
-        let accounts = process_instruction(
+        let accounts = process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             vec![
-                (vote_pubkey, accounts[0].clone()),
-                (authorized_withdrawer, accounts[1].clone()),
+                (vote_pubkey, accounts[0].1.clone()),
+                (authorized_withdrawer, accounts[1].1.clone()),
             ],
-            instruction_accounts.clone(),
             Ok(()),
         );
-        assert_eq!(get_commission_bps(&accounts[0], &kind), commission_bps);
+        assert_eq!(get_commission_bps(&accounts[0].1, &kind), commission_bps);
 
         // Verify the other commission kind is still unchanged.
         assert_eq!(
-            get_commission_bps(&accounts[0], &other_kind),
+            get_commission_bps(&accounts[0].1, &other_kind),
             original_other_commission_bps,
         );
     }
@@ -210,42 +210,45 @@ fn test_vote_update_commission_bps() {
     .unwrap();
 
     // Should fail - `CommissionKind::BlockRevenue` disallowed (SIMD-0123 disabled).
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         VoteProgramFeatures {
             block_revenue_sharing: false,
             ..features
         },
-        &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
-            commission_bps,
-            kind: CommissionKind::BlockRevenue,
-        })
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
+                commission_bps,
+                kind: CommissionKind::BlockRevenue,
+            })
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::InvalidInstructionData),
     );
-    let stored_commission_bps = get_commission_bps(&accounts[0], &CommissionKind::BlockRevenue);
+    let stored_commission_bps = get_commission_bps(&accounts[0].1, &CommissionKind::BlockRevenue);
     assert_eq!(stored_commission_bps, 0); // BlockRevenue starts at 0
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
 
     // Should fail - authorized withdrawer didn't sign the transaction.
     let mut unsigned_instruction_accounts = instruction_accounts;
     unsigned_instruction_accounts[1].is_signer = false;
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, unsigned_instruction_accounts),
         transaction_accounts.clone(),
-        unsigned_instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
-    let stored_commission_bps = get_commission_bps(&accounts[0], &CommissionKind::InflationRewards);
+    let stored_commission_bps =
+        get_commission_bps(&accounts[0].1, &CommissionKind::InflationRewards);
     assert_eq!(stored_commission_bps, original_commission_bps); // Matches original
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
 
     // Should fail - wrong signature for authorized withdrawer.
     let wrong_signer = Pubkey::new_unique();
     let mut wrong_signer_transaction_accounts = transaction_accounts;
-    wrong_signer_transaction_accounts.push((wrong_signer, AccountSharedData::default()));
+    wrong_signer_transaction_accounts.push((wrong_signer, Account::default()));
     let wrong_signer_instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -258,14 +261,14 @@ fn test_vote_update_commission_bps() {
             is_writable: false,
         },
     ];
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, wrong_signer_instruction_accounts),
         wrong_signer_transaction_accounts,
-        wrong_signer_instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
-    let stored_commission_bps = get_commission_bps(&accounts[0], &CommissionKind::InflationRewards);
+    let stored_commission_bps =
+        get_commission_bps(&accounts[0].1, &CommissionKind::InflationRewards);
     assert_eq!(stored_commission_bps, original_commission_bps); // Matches original
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
 }
@@ -274,8 +277,9 @@ fn test_vote_update_commission_bps() {
 fn test_vote_update_commission_bps_sequential_updates() {
     // Unlike `UpdateCommission`, SIMD-0291 has no timing restrictions (per
     // SIMD-0249). Updates are always allowed regardless of epoch position.
-    let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
+    let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_test_account_with_authorized();
+    let mut vote_account: Account = vote_account.into();
     let instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -294,21 +298,24 @@ fn test_vote_update_commission_bps_sequential_updates() {
             CommissionKind::InflationRewards,
             CommissionKind::BlockRevenue,
         ] {
-            let accounts = process_instruction(
+            let accounts = process_instruction_with_conformance_harness(
                 VoteProgramFeatures::all_enabled(),
-                &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
-                    commission_bps,
-                    kind,
-                })
-                .unwrap(),
+                Instruction::new_with_bytes(
+                    id(),
+                    &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
+                        commission_bps,
+                        kind,
+                    })
+                    .unwrap(),
+                    instruction_accounts.clone(),
+                ),
                 vec![
                     (vote_pubkey, vote_account.clone()),
-                    (authorized_withdrawer, AccountSharedData::default()),
+                    (authorized_withdrawer, Account::default()),
                 ],
-                instruction_accounts.clone(),
                 Ok(()),
             );
-            vote_account = accounts[0].clone();
+            vote_account = accounts[0].1.clone();
         }
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         assert_eq!(
@@ -337,19 +344,20 @@ fn test_vote_update_commission_bps_sequential_updates() {
 fn test_vote_update_commission_collector() {
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_test_account_with_authorized();
+    let vote_account: Account = vote_account.into();
 
     // Create a valid collector account: system-owned and rent-exempt.
     let new_collector_pubkey = Pubkey::new_unique();
     let rent = Rent::default();
-    let rent_sysvar_account = create_sysvar_account(&rent);
+    let rent_sysvar_account: Account = create_sysvar_account(&rent).into();
     let collector_lamports = rent.minimum_balance(0);
     let new_collector_account =
-        AccountSharedData::empty(collector_lamports, &solana_sdk_ids::system_program::id());
+        Account::empty(collector_lamports, &solana_sdk_ids::system_program::id());
 
     let transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
         (new_collector_pubkey, new_collector_account),
-        (authorized_withdrawer, AccountSharedData::default()),
+        (authorized_withdrawer, Account::default()),
         (sysvar::rent::id(), rent_sysvar_account),
     ];
 
@@ -373,7 +381,7 @@ fn test_vote_update_commission_collector() {
 
     let features = VoteProgramFeatures::default();
 
-    let get_commission_collector = |vote_account: &AccountSharedData, kind: CommissionKind| {
+    let get_commission_collector = |vote_account: &Account, kind: CommissionKind| {
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey)
             .as_ref_v4()
             .clone();
@@ -393,19 +401,18 @@ fn test_vote_update_commission_collector() {
         CommissionKind::InflationRewards,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         new_collector_pubkey,
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
@@ -414,19 +421,18 @@ fn test_vote_update_commission_collector() {
         CommissionKind::BlockRevenue,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector, // Unchanged
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         new_collector_pubkey,
     );
 
@@ -452,19 +458,22 @@ fn test_vote_update_commission_collector() {
         CommissionKind::InflationRewards,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &instruction_data,
+            vote_as_collector_instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        vote_as_collector_instruction_accounts.clone(),
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         vote_pubkey
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
@@ -473,32 +482,35 @@ fn test_vote_update_commission_collector() {
         CommissionKind::BlockRevenue,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &instruction_data,
+            vote_as_collector_instruction_accounts,
+        ),
         transaction_accounts.clone(),
-        vote_as_collector_instruction_accounts,
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector, // Unchanged
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         vote_pubkey
     );
 
     // Should pass - all three accounts can alias.
-    let aliased_vote_account =
-        create_test_account_with_provided_authorized(&vote_pubkey, &vote_pubkey);
+    let aliased_vote_account: Account =
+        create_test_account_with_provided_authorized(&vote_pubkey, &vote_pubkey).into();
     let aliased_original_inflation_collector =
         get_commission_collector(&aliased_vote_account, CommissionKind::InflationRewards);
     let aliased_original_block_revenue_collector =
         get_commission_collector(&aliased_vote_account, CommissionKind::BlockRevenue);
     let aliased_transaction_accounts = vec![
         (vote_pubkey, aliased_vote_account),
-        (sysvar::rent::id(), create_sysvar_account(&rent)),
+        (sysvar::rent::id(), create_sysvar_account(&rent).into()),
     ];
     let aliased_instruction_accounts = vec![
         AccountMeta {
@@ -523,19 +535,22 @@ fn test_vote_update_commission_collector() {
         CommissionKind::InflationRewards,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &instruction_data,
+            aliased_instruction_accounts.clone(),
+        ),
         aliased_transaction_accounts.clone(),
-        aliased_instruction_accounts.clone(),
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         vote_pubkey
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         aliased_original_block_revenue_collector, // Unchanged
     );
 
@@ -544,19 +559,18 @@ fn test_vote_update_commission_collector() {
         CommissionKind::BlockRevenue,
     ))
     .unwrap();
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, aliased_instruction_accounts),
         aliased_transaction_accounts,
-        aliased_instruction_accounts,
         Ok(()),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         aliased_original_inflation_collector, // Unchanged
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         vote_pubkey
     );
 
@@ -571,45 +585,43 @@ fn test_vote_update_commission_collector() {
         is_signer: false,
         is_writable: true,
     }];
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, too_few_instruction_accounts),
         transaction_accounts.clone(),
-        too_few_instruction_accounts,
         Err(InstructionError::MissingAccount),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector, // Unchanged
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
     // Should fail - authorized withdrawer didn't sign.
     let mut unsigned_instruction_accounts = instruction_accounts.clone();
     unsigned_instruction_accounts[2].is_signer = false;
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, unsigned_instruction_accounts),
         transaction_accounts.clone(),
-        unsigned_instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
     // Should fail - wrong signer (not the authorized withdrawer).
     let wrong_signer = Pubkey::new_unique();
     let mut wrong_signer_transaction_accounts = transaction_accounts.clone();
-    wrong_signer_transaction_accounts.push((wrong_signer, AccountSharedData::default()));
+    wrong_signer_transaction_accounts.push((wrong_signer, Account::default()));
     let wrong_signer_instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -627,27 +639,25 @@ fn test_vote_update_commission_collector() {
             is_writable: false,
         },
     ];
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, wrong_signer_instruction_accounts),
         wrong_signer_transaction_accounts,
-        wrong_signer_instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
     // Should fail - new collector not system program owned.
     let non_system_owner = Pubkey::new_unique();
     let non_system_collector_pubkey = Pubkey::new_unique();
-    let non_system_collector_account =
-        AccountSharedData::empty(collector_lamports, &non_system_owner);
+    let non_system_collector_account = Account::empty(collector_lamports, &non_system_owner);
     let mut non_system_transaction_accounts = transaction_accounts.clone();
     non_system_transaction_accounts[1] =
         (non_system_collector_pubkey, non_system_collector_account);
@@ -668,26 +678,25 @@ fn test_vote_update_commission_collector() {
             is_writable: false,
         },
     ];
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, non_system_instruction_accounts),
         non_system_transaction_accounts,
-        non_system_instruction_accounts,
         Err(InstructionError::InvalidAccountOwner),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
     // Should fail - new collector not rent-exempt.
     let not_rent_exempt_collector_pubkey = Pubkey::new_unique();
     let not_rent_exempt_collector_account =
-        AccountSharedData::empty(0, &solana_sdk_ids::system_program::id()); // 0 lamports
+        Account::empty(0, &solana_sdk_ids::system_program::id()); // 0 lamports
     let mut not_rent_exempt_transaction_accounts = transaction_accounts.clone();
     not_rent_exempt_transaction_accounts[1] = (
         not_rent_exempt_collector_pubkey,
@@ -710,38 +719,40 @@ fn test_vote_update_commission_collector() {
             is_writable: false,
         },
     ];
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &instruction_data,
+            not_rent_exempt_instruction_accounts,
+        ),
         not_rent_exempt_transaction_accounts,
-        not_rent_exempt_instruction_accounts,
         Err(InstructionError::InsufficientFunds),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 
     // Should fail - new collector not writable (reserved account check).
     let mut not_writable_instruction_accounts = instruction_accounts;
     not_writable_instruction_accounts[1].is_writable = false;
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, not_writable_instruction_accounts),
         transaction_accounts,
-        not_writable_instruction_accounts,
         Err(InstructionError::InvalidArgument),
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::InflationRewards),
+        get_commission_collector(&accounts[0].1, CommissionKind::InflationRewards),
         original_inflation_collector
     );
     assert_eq!(
-        get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
+        get_commission_collector(&accounts[0].1, CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
 }
@@ -769,11 +780,10 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
     let v4_size = VoteStateV4::size_of();
     let mut v3_data = vec![0; v4_size];
     wincode::serialize_into(&mut v3_data[..], &VoteStateVersions::V3(Box::new(v3))).unwrap();
-    let v3_vote_account =
-        AccountSharedData::new_with_data(rent.minimum_balance(v4_size), v3_data, &id());
+    let v3_vote_account = Account::new_with_data(rent.minimum_balance(v4_size), v3_data, &id());
 
     let new_collector_pubkey = Pubkey::new_unique();
-    let new_collector_account = AccountSharedData::empty(
+    let new_collector_account = Account::empty(
         rent.minimum_balance(0),
         &solana_sdk_ids::system_program::id(),
     );
@@ -781,8 +791,8 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
     let transaction_accounts = vec![
         (vote_pubkey, v3_vote_account),
         (new_collector_pubkey, new_collector_account),
-        (authorized_withdrawer, AccountSharedData::default()),
-        (sysvar::rent::id(), create_sysvar_account(&rent)),
+        (authorized_withdrawer, Account::default()),
+        (sysvar::rent::id(), create_sysvar_account(&rent).into()),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -814,14 +824,17 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
             new_collector_pubkey,
         ),
     ] {
-        let accounts = process_instruction(
+        let accounts = process_instruction_with_conformance_harness(
             VoteProgramFeatures::default(),
-            &wincode::serialize(&VoteInstruction::UpdateCommissionCollector(kind)).unwrap(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::UpdateCommissionCollector(kind)).unwrap(),
+                instruction_accounts.clone(),
+            ),
             transaction_accounts.clone(),
-            instruction_accounts.clone(),
             Ok(()),
         );
-        let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+        let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
         assert_eq!(
             vote_state.as_ref_v4().inflation_rewards_collector,
             expected_inflation_rewards_collector,
@@ -840,7 +853,7 @@ fn test_vote_update_commission_collector_invalid_vote_state() {
     let rent = Rent::default();
 
     let new_collector_pubkey = Pubkey::new_unique();
-    let new_collector_account = AccountSharedData::empty(
+    let new_collector_account = Account::empty(
         rent.minimum_balance(0),
         &solana_sdk_ids::system_program::id(),
     );
@@ -872,18 +885,16 @@ fn test_vote_update_commission_collector_invalid_vote_state() {
     let fail_with_variant = |variant: u32| {
         let mut data = vec![0u8; 8];
         data[..4].copy_from_slice(&variant.to_le_bytes());
-        let vote_account =
-            AccountSharedData::new_with_data(rent.minimum_balance(data.len()), data, &id());
-        process_instruction(
+        let vote_account = Account::new_with_data(rent.minimum_balance(data.len()), data, &id());
+        process_instruction_with_conformance_harness(
             VoteProgramFeatures::default(),
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             vec![
                 (vote_pubkey, vote_account),
                 (new_collector_pubkey, new_collector_account.clone()),
-                (authorized_withdrawer, AccountSharedData::default()),
-                (sysvar::rent::id(), create_sysvar_account(&rent)),
+                (authorized_withdrawer, Account::default()),
+                (sysvar::rent::id(), create_sysvar_account(&rent).into()),
             ],
-            instruction_accounts.clone(),
             Err(InstructionError::InvalidAccountData),
         );
     };
