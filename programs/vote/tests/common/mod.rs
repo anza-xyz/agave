@@ -3,14 +3,9 @@
 use {
     solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_clock::Clock,
-    solana_instruction::{AccountMeta, Instruction},
+    solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
-    solana_program_runtime::{
-        execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
-        invoke_context::mock_process_instruction_with_feature_set,
-        program_cache::entry::ProgramCacheEntry,
-        solana_sbpf::{program::BuiltinFunctionDefinition, vm::ContextObject},
-    },
+    solana_program_runtime::execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
@@ -23,11 +18,9 @@ use {
     solana_sysvar_id::SysvarId,
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
-        id,
-        vote_processor::{DEFAULT_COMPUTE_UNITS, Entrypoint},
+        vote_processor::DEFAULT_COMPUTE_UNITS,
         vote_state::{self, VoteStateV4, handler::VoteStateHandler},
     },
-    std::{cell::RefCell, sync::Arc},
 };
 
 pub fn create_sysvar_account<T>(value: &T) -> AccountSharedData
@@ -73,73 +66,6 @@ impl VoteProgramFeatures {
             vote_account_initialize_v2: true,
         }
     }
-}
-
-pub fn process_instruction(
-    features: VoteProgramFeatures,
-    instruction_data: &[u8],
-    transaction_accounts: Vec<(Pubkey, AccountSharedData)>,
-    instruction_accounts: Vec<AccountMeta>,
-    expected_result: Result<(), InstructionError>,
-) -> Vec<AccountSharedData> {
-    process_instruction_with_cu_check(
-        features,
-        instruction_data,
-        transaction_accounts,
-        instruction_accounts,
-        expected_result,
-        DEFAULT_COMPUTE_UNITS,
-    )
-}
-
-#[allow(clippy::arithmetic_side_effects)]
-pub fn process_instruction_with_cu_check(
-    features: VoteProgramFeatures,
-    instruction_data: &[u8],
-    transaction_accounts: Vec<(Pubkey, AccountSharedData)>,
-    instruction_accounts: Vec<AccountMeta>,
-    expected_result: Result<(), InstructionError>,
-    expected_cus: u64,
-) -> Vec<AccountSharedData> {
-    let VoteProgramFeatures {
-        block_revenue_sharing,
-        vote_account_initialize_v2,
-    } = features;
-    let cu_consumed = RefCell::new(0u64);
-    let accounts = mock_process_instruction_with_feature_set(
-        &id(),
-        instruction_data,
-        transaction_accounts,
-        instruction_accounts,
-        expected_result,
-        Entrypoint::register,
-        |invoke_context| {
-            // Register system program for CPI support.
-            invoke_context.program_cache_for_tx_batch.replenish(
-                solana_sdk_ids::system_program::id(),
-                Arc::new(ProgramCacheEntry::new_builtin(
-                    solana_system_program::system_processor::Entrypoint::register,
-                )),
-            );
-            *cu_consumed.borrow_mut() = invoke_context.get_remaining();
-        },
-        |invoke_context| {
-            *cu_consumed.borrow_mut() -= invoke_context.get_remaining();
-        },
-        &SVMFeatureSet {
-            block_revenue_sharing,
-            vote_account_initialize_v2,
-            ..SVMFeatureSet::all_enabled()
-        },
-    );
-    assert_eq!(
-        *cu_consumed.borrow(),
-        expected_cus,
-        "Expected {} CU consumed, got {}",
-        expected_cus,
-        *cu_consumed.borrow()
-    );
-    accounts
 }
 
 /// Run an instruction through the conformance harness, which emits a fixture
