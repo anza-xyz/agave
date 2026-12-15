@@ -2446,7 +2446,7 @@ pub mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_loader_v3_interface::state::UpgradeableLoaderState,
-        solana_message::{AccountMeta, Message},
+        solana_message::{AccountMeta, Message, VersionedMessage, v1},
         solana_native_token::LAMPORTS_PER_SOL,
         solana_program_runtime::{
             declare_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
@@ -2469,7 +2469,9 @@ pub mod tests {
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
         solana_system_transaction as system_transaction,
-        solana_transaction::{Transaction, sanitized::MessageHash},
+        solana_transaction::{
+            Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
+        },
         solana_transaction_error::TransactionError,
         solana_unified_scheduler_pool::DefaultSchedulerPool,
         std::{
@@ -5191,13 +5193,25 @@ pub mod tests {
                 )
             })
             .collect();
-        let tx = Transaction::new_signed_with_payer(
+        // The stuffed account keys exceed the legacy transaction size limit.
+        let message = v1::Message::try_compile_with_config(
+            &mint_keypair.pubkey(),
             &instructions,
-            Some(&mint_keypair.pubkey()),
-            &[&mint_keypair],
             bank.last_blockhash(),
-        );
-        let entries = vec![EntryType::Transactions(vec![ReplayTransaction::from(tx)])];
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V1(message), &[&mint_keypair]).unwrap();
+        let tx = SanitizedTransactionView::try_new_sanitized(Bytes::from(
+            wincode::serialize(&tx).unwrap(),
+        ))
+        .unwrap();
+        let tx =
+            RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(tx, MessageHash::Compute)
+                .unwrap();
+        let tx = ReplayTransaction::try_new(tx, None, &HashSet::new()).unwrap();
+        let entries = vec![EntryType::Transactions(vec![tx])];
 
         let SpeculativeJitCandidates {
             top_level_programs,
