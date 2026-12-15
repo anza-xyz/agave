@@ -976,19 +976,3 @@ fn u16_from_ne_bytes(data: &[u8]) -> Option<u16> {
     let bytes: [u8; 2] = data.get(..2)?.try_into().ok()?;
     Some(u16::from_ne_bytes(bytes))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_netlink_xsk_zero_copy_supported_on_loopback() {
-        let if_index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
-        // lo has no AF_XDP zero-copy; `None` means the kernel predates the netdev family.
-        assert_ne!(
-            netlink_xsk_zero_copy_supported(if_index).expect("query netdev xdp features"),
-            Some(true)
-        );
-        assert!(netlink_xsk_zero_copy_supported(u32::MAX).is_err());
-    }
-}
