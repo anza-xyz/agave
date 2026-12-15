@@ -6,7 +6,7 @@ pub mod handler;
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
     crate::vote_state::handler::VoteStateVersionsInline,
-    handler::{VoteStateHandler, VoteStateTargetVersion},
+    handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
     solana_clock::Clock,
@@ -442,7 +442,6 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 pub fn initialize_account_v2<S: std::hash::BuildHasher, F>(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
-    target_version: VoteStateTargetVersion,
     vote_init: &VoteInitV2,
     inflation_rewards_collector_index: IndexOfAccount,
     block_revenue_collector_index: IndexOfAccount,
@@ -456,7 +455,7 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_length(&mut vote_account, target_version)?;
+    VoteStateHandler::check_vote_account_v4_length(&mut vote_account)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -489,13 +488,12 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_vote_account_state_v2(
+    VoteStateHandler::init_v4_account_with_collectors(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
         &block_revenue_collector_key,
         clock,
-        target_version,
     )
 }
 
@@ -504,12 +502,11 @@ where
 /// that the transaction must be signed by the staker's keys
 pub fn initialize_account<S: std::hash::BuildHasher>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     vote_init: &VoteInit,
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_length(vote_account, target_version)?;
+    VoteStateHandler::check_vote_account_v4_length(vote_account)?;
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -519,7 +516,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     // node must agree to accept this vote account
     verify_authorized_signer(&vote_init.node_pubkey, signers)?;
 
-    VoteStateHandler::init_vote_account_state(vote_account, vote_init, clock, target_version)
+    VoteStateHandler::init_v4_account(vote_account, vote_init, clock)
 }
 
 pub fn create_v4_account_with_authorized(
@@ -598,7 +595,6 @@ mod tests {
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
         std::{assert_matches, collections::VecDeque, num::NonZero},
-        test_case::test_case,
     };
 
     fn boxed(versions: VoteStateVersionsInline) -> VoteStateVersions {
@@ -694,8 +690,8 @@ mod tests {
         ))
     }
 
-    #[test_case(VoteStateTargetVersion::V4 ; "VoteStateV4")]
-    fn test_vote_state_upgrade_from_1_14_11(target_version: VoteStateTargetVersion) {
+    #[test]
+    fn test_vote_state_upgrade_from_1_14_11_to_v4() {
         let vote_pubkey = solana_pubkey::new_rand();
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
@@ -740,25 +736,20 @@ mod tests {
 
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
-        let vote_state_v1_14_11 = match target_version {
-            VoteStateTargetVersion::V4 => {
-                // v4 cannot be converted directly to V1_14_11.
-                VoteState1_14_11 {
-                    node_pubkey: *vote_state.node_pubkey(),
-                    authorized_withdrawer: *vote_state.authorized_withdrawer(),
-                    commission: vote_state.commission(),
-                    votes: vote_state
-                        .latest_vote_slot()
-                        .map(Lockout::new)
-                        .into_iter()
-                        .collect(),
-                    root_slot: vote_state.root_slot(),
-                    authorized_voters: vote_state.authorized_voters().clone(),
-                    epoch_credits: vote_state.epoch_credits().clone(),
-                    last_timestamp: vote_state.last_timestamp().clone(),
-                    prior_voters: CircBuf::default(), // v4 does not store prior_voters
-                }
-            }
+        let vote_state_v1_14_11 = VoteState1_14_11 {
+            node_pubkey: *vote_state.node_pubkey(),
+            authorized_withdrawer: *vote_state.authorized_withdrawer(),
+            commission: vote_state.commission(),
+            votes: vote_state
+                .latest_vote_slot()
+                .map(Lockout::new)
+                .into_iter()
+                .collect(),
+            root_slot: vote_state.root_slot(),
+            authorized_voters: vote_state.authorized_voters().clone(),
+            epoch_credits: vote_state.epoch_credits().clone(),
+            last_timestamp: vote_state.last_timestamp().clone(),
+            prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
         let version1_14_11_serialized =
             wincode::serialize(&VoteStateVersions::V1_14_11(Box::new(vote_state_v1_14_11)))
@@ -807,17 +798,13 @@ mod tests {
 
         // Now re-set the vote account state, knowing the account only has
         // enough lamports for V1_14_11.
-        match target_version {
-            VoteStateTargetVersion::V4 => {
-                // V4 will throw an error.
-                assert_eq!(
-                    vote_state
-                        .clone()
-                        .set_vote_account_state(&mut borrowed_account),
-                    Err(InstructionError::AccountNotRentExempt)
-                );
-            }
-        }
+        // V4 will throw an error.
+        assert_eq!(
+            vote_state
+                .clone()
+                .set_vote_account_state(&mut borrowed_account),
+            Err(InstructionError::AccountNotRentExempt)
+        );
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
@@ -827,10 +814,8 @@ mod tests {
 
         let vote_state = converted_vote_state;
 
-        // Now top-up the vote account's lamports to be rent exempt for the target version.
-        let space = match target_version {
-            VoteStateTargetVersion::V4 => VoteStateV4::size_of(),
-        };
+        // Now top-up the vote account's lamports to be rent exempt for V4.
+        let space = VoteStateV4::size_of();
         assert_eq!(
             borrowed_account.set_lamports(rent.minimum_balance(space)),
             Ok(())
@@ -842,13 +827,9 @@ mod tests {
             Ok(())
         );
 
-        // The vote state version should match the target version.
+        // The vote state version should now be V4.
         let vote_state_version = borrowed_account.get_state::<VoteStateVersions>().unwrap();
-        match target_version {
-            VoteStateTargetVersion::V4 => {
-                assert_matches!(vote_state_version, VoteStateVersions::V4(_));
-            }
-        }
+        assert_matches!(vote_state_version, VoteStateVersions::V4(_));
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
@@ -1904,7 +1885,6 @@ mod tests {
 
     #[test]
     fn test_initialize_account_v2() {
-        let target_version = VoteStateTargetVersion::V4;
         let rent = Rent::default();
         let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
 
@@ -2001,7 +1981,6 @@ mod tests {
             initialize_account_v2(
                 &instruction_context,
                 0,
-                target_version,
                 &vote_init,
                 1,
                 2,
@@ -2038,7 +2017,6 @@ mod tests {
             initialize_account_v2(
                 &instruction_context,
                 0,
-                target_version,
                 &vote_init,
                 1,
                 2,
@@ -2075,7 +2053,6 @@ mod tests {
             initialize_account_v2(
                 &instruction_context,
                 0,
-                target_version,
                 &vote_init,
                 1,
                 2,
@@ -2111,7 +2088,6 @@ mod tests {
             initialize_account_v2(
                 &instruction_context,
                 0,
-                target_version,
                 &vote_init,
                 1,
                 2,
@@ -2144,7 +2120,6 @@ mod tests {
             initialize_account_v2(
                 &instruction_context,
                 0,
-                target_version,
                 &vote_init,
                 1,
                 2,
@@ -2188,7 +2163,6 @@ mod tests {
                 initialize_account_v2(
                     &instruction_context,
                     0,
-                    target_version,
                     &vote_init,
                     1,
                     2,
@@ -2225,7 +2199,6 @@ mod tests {
                 initialize_account_v2(
                     &instruction_context,
                     0,
-                    target_version,
                     &vote_init,
                     1,
                     2,
@@ -2269,7 +2242,6 @@ mod tests {
                 initialize_account_v2(
                     &instruction_context,
                     0,
-                    target_version,
                     &vote_init,
                     1,
                     2,
@@ -2312,7 +2284,6 @@ mod tests {
                 initialize_account_v2(
                     &instruction_context,
                     0,
-                    target_version,
                     &vote_init,
                     1,
                     2,
@@ -2380,7 +2351,6 @@ mod tests {
                         initialize_account_v2(
                             &instruction_context,
                             0,
-                            target_version,
                             &vote_init,
                             1,
                             2,
@@ -2448,7 +2418,6 @@ mod tests {
                 initialize_account_v2(
                     &instruction_context,
                     0,
-                    target_version,
                     &bad_vote_init,
                     1,
                     2,
