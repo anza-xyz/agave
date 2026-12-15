@@ -1,12 +1,13 @@
 use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_sysvar_account,
-        create_test_account, deserialize_vote_state_for_test, process_instruction,
-        process_instruction_as_one_arg, process_instruction_with_cu_check,
+        create_test_account, deserialize_vote_state_for_test,
+        process_instruction_with_conformance_harness,
+        process_instruction_with_conformance_harness_and_cu_check,
     },
-    solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
+    solana_account::{Account, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Clock,
-    solana_instruction::AccountMeta,
+    solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -30,14 +31,14 @@ use {
 
 mod common;
 
-fn create_default_account() -> AccountSharedData {
-    AccountSharedData::empty(0, &Pubkey::new_unique())
+fn create_default_account() -> Account {
+    Account::empty(0, &Pubkey::new_unique())
 }
 
 /// Create a V4 vote account with `bls_pubkey_compressed: None`, mirroring
 /// what an account looks like after `InitializeAccount` (the v1
 /// instruction) but before any BLS pubkey has been registered.
-fn create_test_account_no_bls_key() -> (Pubkey, AccountSharedData) {
+fn create_test_account_no_bls_key() -> (Pubkey, Account) {
     let rent = Rent::default();
     let vote_pubkey = solana_pubkey::new_rand();
     let node_pubkey = solana_pubkey::new_rand();
@@ -53,7 +54,7 @@ fn create_test_account_no_bls_key() -> (Pubkey, AccountSharedData) {
         },
         &Clock::default(),
     );
-    let account = AccountSharedData::new_data_with_space(
+    let account = Account::new_data_with_space(
         balance,
         &VoteStateVersions::V4(Box::new(vote_state)),
         VoteStateV4::size_of(),
@@ -73,7 +74,7 @@ fn test_authorize_voter() {
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account = create_sysvar_account(&clock);
+    let clock_account: Account = create_sysvar_account(&clock).into();
     let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
         authorized_voter_pubkey,
         VoteAuthorize::Voter,
@@ -83,7 +84,7 @@ fn test_authorize_voter() {
     let mut transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
         (sysvar::clock::id(), clock_account.clone()),
-        (authorized_voter_pubkey, AccountSharedData::default()),
+        (authorized_voter_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
         AccountMeta {
@@ -102,31 +103,28 @@ fn test_authorize_voter() {
 
     // should fail, unsigned
     instruction_accounts[0].is_signer = false;
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
     instruction_accounts[0].is_signer = true;
 
     // should pass
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
 
     // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
-    transaction_accounts[0] = (vote_pubkey, accounts[0].clone());
-    process_instruction(
+    transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(VoteError::TooSoonToReauthorize.into()),
     );
 
@@ -144,13 +142,12 @@ fn test_authorize_voter() {
         leader_schedule_epoch: 4,
         ..Clock::default()
     };
-    let clock_account = create_sysvar_account(&clock);
+    let clock_account: Account = create_sysvar_account(&clock).into();
     transaction_accounts[1] = (sysvar::clock::id(), clock_account);
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
     instruction_accounts[0].is_signer = true;
@@ -161,13 +158,14 @@ fn test_authorize_voter() {
 fn test_authorize_voter_with_bls() {
     agave_logger::setup();
     let (vote_pubkey, vote_account) = create_test_account();
+    let vote_account: Account = vote_account.into();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account = create_sysvar_account(&clock);
+    let clock_account: Account = create_sysvar_account(&clock).into();
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
     let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
@@ -182,7 +180,7 @@ fn test_authorize_voter_with_bls() {
     let mut transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
         (sysvar::clock::id(), clock_account.clone()),
-        (authorized_voter_pubkey, AccountSharedData::default()),
+        (authorized_voter_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
         AccountMeta {
@@ -207,25 +205,28 @@ fn test_authorize_voter_with_bls() {
         VoteAuthorize::Voter,
     ))
     .unwrap();
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &old_instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &old_instruction_data,
+            vec![
+                AccountMeta {
+                    pubkey: new_vote_pubkey,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (new_vote_pubkey, vote_account_no_bls_key),
             (sysvar::clock::id(), clock_account.clone()),
-            (new_authorized_voter_pubkey, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: new_vote_pubkey,
-                is_signer: true,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
+            (new_authorized_voter_pubkey, Account::default()),
         ],
         Ok(()),
     );
@@ -237,63 +238,63 @@ fn test_authorize_voter_with_bls() {
         VoteAuthorize::Voter,
     ))
     .unwrap();
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &old_instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &old_instruction_data,
+            vec![
+                AccountMeta {
+                    pubkey: new_vote_pubkey,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
-            (new_vote_pubkey, vote_account_with_bls_key),
+            (new_vote_pubkey, vote_account_with_bls_key.into()),
             (sysvar::clock::id(), clock_account),
-            (new_authorized_voter_pubkey, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: new_vote_pubkey,
-                is_signer: true,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
+            (new_authorized_voter_pubkey, Account::default()),
         ],
         Err(InstructionError::InvalidInstructionData),
     );
 
     // should fail, unsigned
     instruction_accounts[0].is_signer = false;
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     instruction_accounts[0].is_signer = true;
 
     // should pass
-    let accounts = process_instruction_with_cu_check(
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(
         vote_state.as_ref_v4().bls_pubkey_compressed,
         Some(bls_pubkey)
     );
 
     // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
-    transaction_accounts[0] = (vote_pubkey, accounts[0].clone());
-    process_instruction_with_cu_check(
+    transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(VoteError::TooSoonToReauthorize.into()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
@@ -323,17 +324,16 @@ fn test_authorize_voter_with_bls() {
         leader_schedule_epoch: 4,
         ..Clock::default()
     };
-    let clock_account = create_sysvar_account(&clock);
+    let clock_account: Account = create_sysvar_account(&clock).into();
     transaction_accounts[1] = (sysvar::clock::id(), clock_account);
-    let accounts = process_instruction_with_cu_check(
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(
         vote_state.as_ref_v4().bls_pubkey_compressed,
         Some(new_bls_pubkey)
@@ -345,17 +345,18 @@ fn test_authorize_voter_with_bls() {
 #[test]
 fn test_authorize_voter_with_bls_bad_proof_of_possession() {
     let (vote_pubkey, vote_account) = create_test_account();
+    let vote_account: Account = vote_account.into();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account = create_sysvar_account(&clock);
+    let clock_account: Account = create_sysvar_account(&clock).into();
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
-        (authorized_voter_pubkey, AccountSharedData::default()),
+        (authorized_voter_pubkey, Account::default()),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -380,11 +381,10 @@ fn test_authorize_voter_with_bls_bad_proof_of_possession() {
             }),
         ))
         .unwrap();
-        process_instruction_with_cu_check(
+        process_instruction_with_conformance_harness_and_cu_check(
             VoteProgramFeatures::default(),
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             transaction_accounts.clone(),
-            instruction_accounts.clone(),
             Err(InstructionError::InvalidArgument),
             DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
         );
@@ -455,30 +455,34 @@ fn test_bls_pubkey_rotation() {
     // Leader Schedule Epoch: 2
     //   Rotation schedules for target epoch 3
     //   BLS pubkey is set immediately
-    let clock_epoch_1 = create_sysvar_account(&Clock {
+    let clock_epoch_1: Account = create_sysvar_account(&Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
-    });
-    let accounts = process_instruction_with_cu_check(
+    })
+    .into();
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::Authorize(
-            authorized_voter,
-            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                bls_pubkey: bls_1,
-                bls_proof_of_possession: pop_1,
-            }),
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                authorized_voter,
+                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                    bls_pubkey: bls_1,
+                    bls_proof_of_possession: pop_1,
+                }),
+            ))
+            .unwrap(),
+            ix_accounts.clone(),
+        ),
         vec![
             (vote_pubkey, vote_account),
             (sysvar::clock::id(), clock_epoch_1.clone()),
         ],
-        ix_accounts.clone(),
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1));
 
     // == Same epoch again ==
@@ -487,25 +491,28 @@ fn test_bls_pubkey_rotation() {
     //   Rotation fails with `TooSoonToReauthorize`
     //   BLS pubkey is NOT set
     //   34,500 CUs still charged
-    let accounts = process_instruction_with_cu_check(
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::Authorize(
-            authorized_voter,
-            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                bls_pubkey: bls_2,
-                bls_proof_of_possession: pop_2,
-            }),
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                authorized_voter,
+                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                    bls_pubkey: bls_2,
+                    bls_proof_of_possession: pop_2,
+                }),
+            ))
+            .unwrap(),
+            ix_accounts.clone(),
+        ),
         vec![
-            (vote_pubkey, accounts[0].clone()),
+            (vote_pubkey, accounts[0].1.clone()),
             (sysvar::clock::id(), clock_epoch_1),
         ],
-        ix_accounts.clone(),
         Err(VoteError::TooSoonToReauthorize.into()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
 
     // == New epoch ==
@@ -513,30 +520,34 @@ fn test_bls_pubkey_rotation() {
     // Leader Schedule Epoch: 3
     //   Rotation schedules for target epoch 4
     //   BLS pubkey is set immediately
-    let clock_epoch_2 = create_sysvar_account(&Clock {
+    let clock_epoch_2: Account = create_sysvar_account(&Clock {
         epoch: 2,
         leader_schedule_epoch: 3,
         ..Clock::default()
-    });
-    let accounts = process_instruction_with_cu_check(
+    })
+    .into();
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::Authorize(
-            authorized_voter,
-            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                bls_pubkey: bls_2,
-                bls_proof_of_possession: pop_2,
-            }),
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                authorized_voter,
+                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                    bls_pubkey: bls_2,
+                    bls_proof_of_possession: pop_2,
+                }),
+            ))
+            .unwrap(),
+            ix_accounts.clone(),
+        ),
         vec![
-            (vote_pubkey, accounts[0].clone()),
+            (vote_pubkey, accounts[0].1.clone()),
             (sysvar::clock::id(), clock_epoch_2),
         ],
-        ix_accounts.clone(),
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let v4 = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
 }
 
@@ -551,8 +562,8 @@ fn test_authorize_withdrawer() {
     .unwrap();
     let mut transaction_accounts = vec![
         (vote_pubkey, vote_account),
-        (sysvar::clock::id(), create_default_clock_account()),
-        (authorized_withdrawer_pubkey, AccountSharedData::default()),
+        (sysvar::clock::id(), create_default_clock_account().into()),
+        (authorized_withdrawer_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
         AccountMeta {
@@ -573,21 +584,19 @@ fn test_authorize_withdrawer() {
 
     // should fail, unsigned
     instruction_accounts[0].is_signer = false;
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
     instruction_accounts[0].is_signer = true;
 
     // should pass
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
 
@@ -598,28 +607,26 @@ fn test_authorize_withdrawer() {
         is_signer: true,
         is_writable: false,
     });
-    transaction_accounts[0] = (vote_pubkey, accounts[0].clone());
-    process_instruction(
+    transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
 
     // should pass, verify authorized_withdrawer can authorize a new authorized_voter
     let authorized_voter_pubkey = solana_pubkey::new_rand();
-    transaction_accounts.push((authorized_voter_pubkey, AccountSharedData::default()));
+    transaction_accounts.push((authorized_voter_pubkey, Account::default()));
     let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
         authorized_voter_pubkey,
         VoteAuthorize::Voter,
     ))
     .unwrap();
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
     );
 }
@@ -631,6 +638,22 @@ fn test_vote_authorize_checked() {
     let new_authorized_pubkey = Pubkey::new_unique();
 
     let features = VoteProgramFeatures::default();
+    let transaction_accounts = vec![
+        (
+            vote_pubkey,
+            Account {
+                owner: id(),
+                ..Account::default()
+            },
+        ),
+        (
+            sysvar::clock::id(),
+            create_sysvar_account(&Clock::default()).into(),
+        ),
+        (authorized_pubkey, Account::default()),
+        (new_authorized_pubkey, Account::default()),
+    ];
+
     // Test with vanilla authorize accounts
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -644,9 +667,10 @@ fn test_vote_authorize_checked() {
         }),
     );
     instruction.accounts = instruction.accounts[0..2].to_vec();
-    process_instruction_as_one_arg(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction,
+        instruction,
+        transaction_accounts.clone(),
         Err(InstructionError::MissingAccount),
     );
 
@@ -657,9 +681,10 @@ fn test_vote_authorize_checked() {
         VoteAuthorize::Withdrawer,
     );
     instruction.accounts = instruction.accounts[0..2].to_vec();
-    process_instruction_as_one_arg(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction,
+        instruction,
+        transaction_accounts.clone(),
         Err(InstructionError::MissingAccount),
     );
 
@@ -674,9 +699,10 @@ fn test_vote_authorize_checked() {
         }),
     );
     instruction.accounts[3] = AccountMeta::new_readonly(new_authorized_pubkey, false);
-    process_instruction_as_one_arg(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction,
+        instruction,
+        transaction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
 
@@ -687,9 +713,10 @@ fn test_vote_authorize_checked() {
         VoteAuthorize::Withdrawer,
     );
     instruction.accounts[3] = AccountMeta::new_readonly(new_authorized_pubkey, false);
-    process_instruction_as_one_arg(
+    process_instruction_with_conformance_harness(
         features,
-        &instruction,
+        instruction,
+        transaction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
 
@@ -705,7 +732,7 @@ fn test_vote_authorize_checked() {
         },
         &Clock::default(),
     );
-    let vote_account = AccountSharedData::new_data_with_space(
+    let vote_account = Account::new_data_with_space(
         100,
         &VoteStateVersions::V4(Box::new(vote_state)),
         VoteStateV4::size_of(),
@@ -713,7 +740,7 @@ fn test_vote_authorize_checked() {
     )
     .unwrap();
     let clock_address = sysvar::clock::id();
-    let clock_account = create_sysvar_account(&Clock::default());
+    let clock_account: Account = create_sysvar_account(&Clock::default()).into();
     let authorized_account = create_default_account();
     let new_authorized_account = create_default_account();
     let transaction_accounts = vec![
@@ -751,22 +778,28 @@ fn test_vote_authorize_checked() {
         }),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeChecked(authorize_type)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeChecked(authorize_type)).unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
         expected_cus,
     );
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeChecked(
-            VoteAuthorize::Withdrawer,
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeChecked(
+                VoteAuthorize::Withdrawer,
+            ))
+            .unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Ok(()),
     );
 }
@@ -791,7 +824,7 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
     vote_state.inflation_rewards_collector = inflation_rewards_collector;
     vote_state.block_revenue_collector = block_revenue_collector;
     vote_state.pending_delegator_rewards = pending_delegator_rewards;
-    let vote_account = AccountSharedData::new_data_with_space(
+    let vote_account = Account::new_data_with_space(
         Rent::default().minimum_balance(VoteStateV4::size_of()) + pending_delegator_rewards,
         &VoteStateVersions::V4(Box::new(vote_state)),
         VoteStateV4::size_of(),
@@ -813,34 +846,37 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
             DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
         ),
     ] {
-        let accounts = process_instruction_with_cu_check(
+        let accounts = process_instruction_with_conformance_harness_and_cu_check(
             VoteProgramFeatures::default(),
-            &wincode::serialize(&VoteInstruction::Authorize(
-                solana_pubkey::new_rand(),
-                vote_authorize,
-            ))
-            .unwrap(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::Authorize(
+                    solana_pubkey::new_rand(),
+                    vote_authorize,
+                ))
+                .unwrap(),
+                vec![
+                    AccountMeta {
+                        pubkey: vote_pubkey,
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: sysvar::clock::id(),
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                ],
+            ),
             vec![
                 (vote_pubkey, vote_account.clone()),
-                (sysvar::clock::id(), create_default_clock_account()),
-            ],
-            vec![
-                AccountMeta {
-                    pubkey: vote_pubkey,
-                    is_signer: true,
-                    is_writable: true,
-                },
-                AccountMeta {
-                    pubkey: sysvar::clock::id(),
-                    is_signer: false,
-                    is_writable: false,
-                },
+                (sysvar::clock::id(), create_default_clock_account().into()),
             ],
             Ok(()),
             expected_cus,
         );
 
-        let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+        let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
         assert_eq!(
             vote_state.as_ref_v4().inflation_rewards_collector,
             inflation_rewards_collector,

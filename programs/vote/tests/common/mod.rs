@@ -3,7 +3,6 @@
 use {
     solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_clock::Clock,
-    solana_epoch_schedule::EpochSchedule,
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_program_runtime::{
@@ -15,7 +14,6 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
-    solana_slot_hashes::SlotHashes,
     solana_svm::conformance::{
         callback::ConformanceCallback,
         instr::{context::InstrContext, harness::execute_instr_with_callback},
@@ -29,7 +27,7 @@ use {
         vote_processor::{DEFAULT_COMPUTE_UNITS, Entrypoint},
         vote_state::{self, VoteStateV4, handler::VoteStateHandler},
     },
-    std::{cell::RefCell, collections::HashSet, str::FromStr, sync::Arc},
+    std::{cell::RefCell, sync::Arc},
 };
 
 pub fn create_sysvar_account<T>(value: &T) -> AccountSharedData
@@ -210,75 +208,6 @@ fn add_required_accounts(accounts: &mut Vec<(Pubkey, Account)>, program_id: &Pub
             accounts.push((address, account));
         }
     }
-}
-
-pub fn process_instruction_as_one_arg(
-    features: VoteProgramFeatures,
-    instruction: &Instruction,
-    expected_result: Result<(), InstructionError>,
-) -> Vec<AccountSharedData> {
-    process_instruction_as_one_arg_with_cu_check(
-        features,
-        instruction,
-        expected_result,
-        DEFAULT_COMPUTE_UNITS,
-    )
-}
-
-pub fn process_instruction_as_one_arg_with_cu_check(
-    features: VoteProgramFeatures,
-    instruction: &Instruction,
-    expected_result: Result<(), InstructionError>,
-    expected_cus: u64,
-) -> Vec<AccountSharedData> {
-    let mut pubkeys: HashSet<Pubkey> = instruction
-        .accounts
-        .iter()
-        .map(|meta| meta.pubkey)
-        .collect();
-    pubkeys.insert(sysvar::clock::id());
-    pubkeys.insert(sysvar::epoch_schedule::id());
-    pubkeys.insert(sysvar::rent::id());
-    pubkeys.insert(sysvar::slot_hashes::id());
-    let transaction_accounts: Vec<_> = pubkeys
-        .iter()
-        .map(|pubkey| {
-            (
-                *pubkey,
-                if sysvar::clock::check_id(pubkey) {
-                    create_sysvar_account(&Clock::default())
-                } else if sysvar::epoch_schedule::check_id(pubkey) {
-                    create_sysvar_account(&EpochSchedule::without_warmup())
-                } else if sysvar::slot_hashes::check_id(pubkey) {
-                    create_sysvar_account(&SlotHashes::default())
-                } else if sysvar::rent::check_id(pubkey) {
-                    create_sysvar_account(&Rent::free())
-                } else if *pubkey == invalid_vote_state_pubkey() {
-                    AccountSharedData::from(Account {
-                        owner: invalid_vote_state_pubkey(),
-                        ..Account::default()
-                    })
-                } else {
-                    AccountSharedData::from(Account {
-                        owner: id(),
-                        ..Account::default()
-                    })
-                },
-            )
-        })
-        .collect();
-    process_instruction_with_cu_check(
-        features,
-        &instruction.data,
-        transaction_accounts,
-        instruction.accounts.clone(),
-        expected_result,
-        expected_cus,
-    )
-}
-
-pub fn invalid_vote_state_pubkey() -> Pubkey {
-    Pubkey::from_str("BadVote111111111111111111111111111111111111").unwrap()
 }
 
 pub fn create_default_rent_account() -> AccountSharedData {
