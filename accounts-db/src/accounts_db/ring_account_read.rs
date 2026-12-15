@@ -135,11 +135,6 @@ impl ReadOp {
         self.pushed
     }
 
-    /// The account the read is for, when the read is dropped
-    pub fn into_account(self) -> AccountRead {
-        self.account
-    }
-
     /// Handles the completed read. Returns the account or its next read, and a meta entry read's
     /// buffer, whose contents are parsed or copied.
     pub fn complete(self, result: io::Result<()>, buffer: Vec<u8>) -> (Completed, Option<Vec<u8>>) {
