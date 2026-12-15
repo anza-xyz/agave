@@ -42,7 +42,6 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_measure::measure::Measure,
-    solana_program_runtime::execution_budget::get_max_instruction_stack_depth,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
@@ -1889,7 +1888,6 @@ fn speculative_jit_candidates(
     /// transactions with too many mini-programs to trigger too many evictions
     /// from the program cache.
     const MAX_TOP_LEVEL_PROGRAMS_PER_TX: usize = 8;
-    let max_guess_candidates_per_tx = max_guess_candidates_per_tx(bank);
     let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
     let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
     {
@@ -1916,7 +1914,7 @@ fn speculative_jit_candidates(
                                     && !tx.is_writable(*index)
                                     && !builtins.contains(key)
                             })
-                            .take(max_guess_candidates_per_tx.get())
+                            .take(MAX_GUESS_CANDIDATES_PER_TX.get())
                             .map(|(_, key)| *key),
                     );
                 }
@@ -1936,16 +1934,9 @@ fn speculative_jit_candidates(
 /// with too many read-only, non-signer accounts to trigger too many evictions
 /// from the program cache.
 ///
-/// Same as the limit of CPI calls during program execution (stack depth - 1).
-fn max_guess_candidates_per_tx(bank: &Bank) -> NonZeroUsize {
-    // Cap the number of guesses per transaction to the CPI limit (stack depth
-    // - 1).
-    NonZeroUsize::new(
-        get_max_instruction_stack_depth(bank.feature_set.snapshot().raise_cpi_nesting_limit_to_8)
-            .saturating_sub(1),
-    )
-    .unwrap()
-}
+/// A single CPI call stack is limited to 8. Each program can have multiple CPI
+/// call stacks.
+const MAX_GUESS_CANDIDATES_PER_TX: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 // Special handling required for processing the entries in slot 0
 #[allow(clippy::too_many_arguments)]
@@ -5171,7 +5162,7 @@ pub mod tests {
         } = create_genesis_config(100 * LAMPORTS_PER_SOL);
         let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
-        let max_guesses = max_guess_candidates_per_tx(&bank).get();
+        let max_guesses = MAX_GUESS_CANDIDATES_PER_TX.get();
         let num_stuffed = max_guesses + 1;
         let mut stuffed_program_ids: Vec<Pubkey> = (0..num_stuffed + 10)
             .map(|_| Pubkey::new_unique())
