@@ -7130,7 +7130,6 @@ dependencies = [
  "solana-time-utils",
  "solana-transaction",
  "solana-transaction-context",
- "solana-transaction-error",
  "solana-vote-program",
  "static_assertions",
  "strum",

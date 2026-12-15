@@ -1337,7 +1337,7 @@ impl SchedulingStateMachine {
         usage_queue_loader: &mut impl FnMut(Pubkey) -> UsageQueue,
     ) -> Task {
         // It's crucial for tasks to be validated with
-        // `account_locks::validate_account_locks()` prior to the creation.
+        // `transaction_limits::validate_account_locks()` prior to the creation.
         // That's because it's part of protocol consensus regarding the
         // rejection of blocks containing malformed transactions
         // (`AccountLoadedTwice` and `TooManyAccountLocks`). Even more,

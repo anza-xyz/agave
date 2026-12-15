@@ -19,7 +19,6 @@ use {
     },
     core::time::Duration,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
-    solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
     solana_address_lookup_table_interface::state::estimate_last_valid_slot,
     solana_clock::{Epoch, Slot},
     solana_ed25519_program as ed25519,
@@ -28,7 +27,9 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
+        transaction_meta::TransactionMeta,
         transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},

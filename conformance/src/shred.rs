@@ -13,7 +13,6 @@ use {
     protosol::protos::{BlockParseResult, FecSetParseResult, ShredParseContext, ShredParseEffects},
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_accounts_db::{
-        account_locks::validate_account_locks,
         accounts::Accounts,
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
         ancestors::Ancestors,
@@ -36,7 +35,9 @@ use {
         bank::{Bank, BankFieldsToDeserialize, BankRc},
         epoch_stakes::VersionedEpochStakes,
     },
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction, transaction_limits::validate_account_locks,
+    },
     solana_sdk_ids::sysvar,
     solana_svm::conformance::fd_hash::fd_hash_or_zero,
     solana_transaction::sanitized::MessageHash,
