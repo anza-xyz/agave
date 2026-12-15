@@ -785,30 +785,6 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAllocFree {
     }
 }
 
-fn translate_and_check_program_address_inputs<'a>(
-    seeds_addr: u64,
-    seeds_len: u64,
-    program_id_addr: u64,
-    invoke_context: &'a mut InvokeContext,
-    abi: ABI,
-) -> Result<(Vec<&'a [u8]>, &'a Pubkey), Error> {
-    if seeds_len as usize > MAX_SEEDS {
-        return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
-    }
-    translate!(
-        invoke_context,
-        abi,
-        let seeds: (&[VmSlice<u8>]) = map(seeds_addr, seeds_len)?;
-        let program_id: (&Pubkey) = map(program_id_addr)?;
-    );
-    for seed in seeds.iter() {
-        if seed.len() > MAX_SEED_LEN {
-            return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
-        }
-    }
-    Ok((seeds, program_id))
-}
-
 /// Create a program address
 pub struct SyscallCreateProgramAddress {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCreateProgramAddress {
@@ -827,15 +803,22 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCreateProgramAd
         invoke_context.consume_checked(cost)?;
 
         let abi = invoke_context.abi();
-        let (seeds, program_id) = translate_and_check_program_address_inputs(
-            seeds_addr,
-            seeds_len,
-            program_id_addr,
+        if seeds_len as usize > MAX_SEEDS {
+            return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
+        }
+        translate!(
             invoke_context,
             abi,
-        )?;
+            let seeds: (&[VmSlice<u8>]) = map(seeds_addr, seeds_len)?;
+            let program_id: (&Pubkey) = map(program_id_addr)?;
+        );
+        for seed in seeds.iter() {
+            if seed.len() > MAX_SEED_LEN {
+                return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
+            }
+        }
 
-        let Ok(new_address) = Pubkey::create_program_address(&seeds, &program_id) else {
+        let Ok(new_address) = Pubkey::create_program_address(&seeds, program_id) else {
             return Ok(1);
         };
         translate_mut!(
@@ -866,28 +849,32 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallTryFindProgramA
         invoke_context.consume_checked(cost)?;
 
         let abi = invoke_context.abi();
-        let (seeds, program_id) = translate_and_check_program_address_inputs(
-            seeds_addr,
-            seeds_len,
-            program_id_addr,
+        if seeds_len as usize > MAX_SEEDS {
+            return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
+        }
+        translate!(
             invoke_context,
             abi,
-        )?;
-        let program_id = *program_id;
-        let seeds = seeds
-            .iter()
-            .map(|seed| seed.to_vec())
-            .collect::<Vec<Vec<u8>>>();
+            let seeds: (&[VmSlice<u8>]) = map(seeds_addr, seeds_len)?;
+            let program_id: (&Pubkey) = map(program_id_addr)?;
+        );
+        for seed in seeds.iter() {
+            if seed.len() > MAX_SEED_LEN {
+                return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
+            }
+        }
 
         let mut bump_seed = [u8::MAX];
         for _ in 0..u8::MAX {
             {
-                let mut seeds_with_bump: Vec<&[u8]> =
-                    seeds.iter().map(|seed| seed.as_slice()).collect();
-                seeds_with_bump.push(&bump_seed);
+                let seeds_with_bump: Vec<&[u8]> = seeds
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(&bump_seed as &[u8]))
+                    .collect();
 
                 if let Ok(new_address) =
-                    Pubkey::create_program_address(&seeds_with_bump, &program_id)
+                    Pubkey::create_program_address(&seeds_with_bump, program_id)
                 {
                     translate_mut!(
                         invoke_context,
