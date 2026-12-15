@@ -260,9 +260,9 @@ pub struct TransactionBatchProcessor {
     /// - Avoids re-acquiring the lock and re-running extract() on every batch.
     builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
 
-    /// Amount of remaining speculative JIT jobs that can be scheduled in the
-    /// current slot. See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
-    remaining_spec_jit_jobs_in_slot: Arc<AtomicUsize>,
+    /// Number of speculative JIT compilations completed in the current slot.
+    /// See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
+    spec_jit_compiles_in_slot: Arc<AtomicUsize>,
 
     execution_cost: SVMTransactionExecutionCost,
 }
@@ -292,19 +292,17 @@ impl Default for TransactionBatchProcessor {
             deployment_env_override: None,
             builtin_program_ids: RwLock::new(HashSet::new()),
             builtin_program_cache: RwLock::new(ProgramCacheForTxBatch::new(Slot::default())),
-            remaining_spec_jit_jobs_in_slot: Arc::new(AtomicUsize::new(
-                MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
-            )),
+            spec_jit_compiles_in_slot: Arc::new(AtomicUsize::new(0)),
             execution_cost: SVMTransactionExecutionCost::default(),
         }
     }
 }
 
 impl TransactionBatchProcessor {
-    /// Amount of remaining speculative JIT jobs that can be scheduled in the
-    /// current slot. See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
-    pub fn remaining_spec_jit_jobs_in_slot(&self) -> &AtomicUsize {
-        &self.remaining_spec_jit_jobs_in_slot
+    /// Number of speculative JIT compilations completed in the current slot.
+    /// See [`MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT`].
+    pub fn spec_jit_compiles_in_slot(&self) -> &AtomicUsize {
+        &self.spec_jit_compiles_in_slot
     }
 
     /// Create a new, uninitialized `TransactionBatchProcessor`.
@@ -425,9 +423,7 @@ impl TransactionBatchProcessor {
             deployment_env_override: None,
             builtin_program_ids: RwLock::new(builtin_program_ids),
             builtin_program_cache: RwLock::new(builtin_program_cache),
-            remaining_spec_jit_jobs_in_slot: Arc::new(AtomicUsize::new(
-                MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
-            )),
+            spec_jit_compiles_in_slot: Arc::new(AtomicUsize::new(0)),
             execution_cost: self.execution_cost,
         }
     }
@@ -989,7 +985,6 @@ impl TransactionBatchProcessor {
             limit_to_load_programs,
             increment_usage_counter,
             || false, // Execution needs all the programs.
-            None,     // Execution loads every program a transaction requires.
             |key, execute_timings| {
                 load_program_with_pubkey(
                     account_loader,
@@ -1013,7 +1008,6 @@ impl TransactionBatchProcessor {
         limit_to_load_programs: bool,
         increment_usage_counter: bool,
         should_stop: impl Fn() -> bool,
-        remaining_spec_jit_jobs_in_slot: Option<&AtomicUsize>,
         mut load_program: impl FnMut(&Pubkey, &mut ExecuteTimings) -> Arc<ProgramCacheEntry>,
     ) -> ReplenishProgramCacheResult {
         let mut result = ReplenishProgramCacheResult::default();
@@ -1026,12 +1020,7 @@ impl TransactionBatchProcessor {
         loop {
             // This thread holds no cooperative loading task at this point, so it
             // can stop without leaving other threads waiting for it.
-            //
-            // Also stop when the per-slot limit is reached.
-            if should_stop()
-                || remaining_spec_jit_jobs_in_slot
-                    .is_some_and(|budget| budget.load(Ordering::Relaxed) == 0)
-            {
+            if should_stop() {
                 return result;
             }
             // Lock the global cache.
@@ -1056,11 +1045,6 @@ impl TransactionBatchProcessor {
                 // Load, verify and compile one program.
                 let program = load_program(&key, execute_timings);
                 program.update_access_slot(access_slot);
-                if let Some(spec_budget) = remaining_spec_jit_jobs_in_slot {
-                    let _ = spec_budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        (v > 0).then_some(v - 1)
-                    });
-                }
                 (key, program)
             });
 
@@ -1119,6 +1103,12 @@ impl TransactionBatchProcessor {
             return;
         }
 
+        let spec_jit_compiles_in_slot = self.spec_jit_compiles_in_slot();
+        let should_stop = || {
+            should_stop()
+                || spec_jit_compiles_in_slot.load(Ordering::Relaxed)
+                    >= MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT
+        };
         let mut resolved_programs = AHashMap::new();
         let missing_programs = program_ids
             .take_while(|_| !should_stop())
@@ -1143,18 +1133,19 @@ impl TransactionBatchProcessor {
             false, // Speculation must not fail execution when the cache is full.
             true,  // Count speculation as usage.
             should_stop,
-            Some(self.remaining_spec_jit_jobs_in_slot()),
             |key, execute_timings| {
                 let accounts = resolved_programs
                     .get(key)
                     .expect("missing resolved program load");
-                load_program_from_accounts(
+                let program = load_program_from_accounts(
                     &self.program_runtime_environment,
                     key,
                     self.slot,
                     execute_timings,
                     accounts,
-                )
+                );
+                spec_jit_compiles_in_slot.fetch_add(1, Ordering::Relaxed);
+                program
             },
         );
     }
@@ -1656,6 +1647,7 @@ mod tests {
     #[derive(Clone)]
     struct MockBankCallback {
         account_shared_data: Arc<RwLock<HashMap<Pubkey, AccountSharedData>>>,
+        account_load_count: Arc<AtomicUsize>,
         feature_set: SVMFeatureSet,
     }
 
@@ -1663,6 +1655,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 account_shared_data: Arc::default(),
+                account_load_count: Arc::default(),
                 feature_set: SVMFeatureSet::all_enabled(),
             }
         }
@@ -1672,6 +1665,7 @@ mod tests {
 
     impl AccountLoadCallback for MockBankCallback {
         fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
+            self.account_load_count.fetch_add(1, Ordering::Relaxed);
             self.account_shared_data
                 .read()
                 .unwrap()
@@ -3294,6 +3288,11 @@ mod tests {
             }]
         );
 
+        // Execution must still load programs after speculation exhausts its budget.
+        batch_processor
+            .spec_jit_compiles_in_slot()
+            .store(MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT, Ordering::Relaxed);
+
         // The load succeeds, leaving a `Loaded` entry in the batch cache.
         batch_processor.replenish_program_cache(
             &account_loader,
@@ -3323,13 +3322,24 @@ mod tests {
             .insert(program_id, program_account);
 
         let batch_processor = TransactionBatchProcessor::new(1, 0, None);
+        let compiles = batch_processor.spec_jit_compiles_in_slot();
         batch_processor.precompile_programs(&mock_bank, std::iter::once(&program_id), || false);
+        assert_eq!(compiles.load(Ordering::Relaxed), 1);
 
-        let program_cache = batch_processor.global_program_cache.read().unwrap();
-        let [program] = program_cache.get_slot_versions_for_tests(&program_id) else {
-            panic!("speculatively compiled program is missing from the global cache");
-        };
-        assert!(matches!(program.program, ProgramCacheEntryType::Loaded(_)));
+        {
+            let program_cache = batch_processor.global_program_cache.read().unwrap();
+            let [program] = program_cache.get_slot_versions_for_tests(&program_id) else {
+                panic!("speculatively compiled program is missing from the global cache");
+            };
+            assert!(matches!(program.program, ProgramCacheEntryType::Loaded(_)));
+        }
+
+        batch_processor.precompile_programs(&mock_bank, std::iter::once(&program_id), || false);
+        assert_eq!(
+            compiles.load(Ordering::Relaxed),
+            1,
+            "a cache hit must not consume the speculative compilation budget",
+        );
     }
 
     #[test]
@@ -3372,11 +3382,12 @@ mod tests {
                 .count()
         };
 
-        let budget = batch_processor.remaining_spec_jit_jobs_in_slot();
-        let real_limit = budget.load(Ordering::Relaxed);
+        let compiles = batch_processor.spec_jit_compiles_in_slot();
+        let real_limit = MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT;
         assert_eq!(
-            real_limit, MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
-            "the per-slot speculative budget must start at the real limit"
+            compiles.load(Ordering::Relaxed),
+            0,
+            "the per-slot speculative compilation count must start at zero"
         );
         assert!(
             num_programs > real_limit,
@@ -3390,8 +3401,8 @@ mod tests {
 
         assert_eq!(count_compiled(&batch_processor), real_limit);
         assert_eq!(
-            budget.load(Ordering::Relaxed),
-            0,
+            compiles.load(Ordering::Relaxed),
+            real_limit,
             "the speculative budget must be fully spent"
         );
 
@@ -3412,7 +3423,13 @@ mod tests {
                 program_id
             })
             .collect();
+        let account_load_count = mock_bank.account_load_count.load(Ordering::Relaxed);
         batch_processor.precompile_programs(&mock_bank, more_program_ids.iter(), || false);
+        assert_eq!(
+            mock_bank.account_load_count.load(Ordering::Relaxed),
+            account_load_count,
+            "an exhausted speculative budget must stop before loading program accounts",
+        );
         assert_eq!(
             count_compiled(&batch_processor),
             real_limit,
@@ -3431,16 +3448,35 @@ mod tests {
             "programs listed in a later entry batch must not compile against an exhausted budget"
         );
 
-        // A new slot/bank gets a fresh limit, so speculative compilation resumes
+        // A new slot/bank gets a fresh counter, so speculative compilation resumes
         // there.
         let next_slot = batch_processor.new_from(2, 0);
         assert_eq!(
             next_slot
-                .remaining_spec_jit_jobs_in_slot()
+                .spec_jit_compiles_in_slot()
                 .load(Ordering::Relaxed),
-            MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT,
-            "the per-slot budget must reset for a new bank"
+            0,
+            "the per-slot compilation count must reset for a new bank"
         );
+    }
+
+    #[test_case(MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT)]
+    #[test_case(MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT + 1)]
+    #[test_case(usize::MAX)]
+    fn test_precompile_programs_stops_at_or_above_slot_limit(compiles: usize) {
+        let mock_bank = MockBankCallback::default();
+        let batch_processor = TransactionBatchProcessor::new(1, 0, None);
+        let counter = batch_processor.spec_jit_compiles_in_slot();
+        counter.store(compiles, Ordering::Relaxed);
+
+        batch_processor.precompile_programs(
+            &mock_bank,
+            std::iter::once(&Pubkey::new_unique()),
+            || false,
+        );
+
+        assert_eq!(mock_bank.account_load_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counter.load(Ordering::Relaxed), compiles);
     }
 
     #[test]
