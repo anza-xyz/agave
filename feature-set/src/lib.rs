@@ -1081,10 +1081,6 @@ pub mod timely_vote_credits {
     solana_pubkey::declare_id!("tvcF6b1TRz353zKuhBjinZkKzjmihXmBAHJdjNYw1sQ");
 }
 
-pub mod remaining_compute_units_syscall_enabled {
-    solana_pubkey::declare_id!("5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP");
-}
-
 pub mod require_rent_exempt_split_destination {
     solana_pubkey::declare_id!("D2aip4BBr8NPWtU9vLrwrBvbuaQ8w1zV38zFLxx4pfBV");
 }
@@ -2258,10 +2254,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             timely_vote_credits::id(),
             "use timeliness of votes in determining credits to award",
-        ),
-        (
-            remaining_compute_units_syscall_enabled::id(),
-            "enable the remaining_compute_units syscall",
         ),
         (
             require_rent_exempt_split_destination::id(),
