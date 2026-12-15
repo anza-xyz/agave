@@ -12,10 +12,13 @@ mod ring_prefetcher;
 mod stats;
 
 use {
-    super::{AccountInfoAccountsIndex, AccountsDb, ring_account_read::AccountRead},
+    super::{AccountInfoAccountsIndex, AccountsDb},
     crate::{
-        account_storage::AccountStorage, accounts_cache::AccountsCache, ancestors::Ancestors,
-        is_zero_lamport::IsZeroLamport, read_only_accounts_cache::ReadOnlyAccountsCache,
+        account_storage::{AccountStorage, LoadedAccountAccessor},
+        accounts_cache::AccountsCache,
+        ancestors::Ancestors,
+        is_zero_lamport::IsZeroLamport,
+        read_only_accounts_cache::ReadOnlyAccountsCache,
     },
     log::*,
     shaq::mpmc::Producer,
@@ -182,6 +185,14 @@ pub struct PrefetchDb {
     pub storage: Arc<AccountStorage>,
     pub accounts_cache: Arc<AccountsCache>,
     pub read_only_accounts_cache: Arc<ReadOnlyAccountsCache>,
+}
+
+/// The account a read is for
+pub(super) struct AccountRead {
+    pub(super) pubkey: Pubkey,
+    pub(super) slot: Slot,
+    /// where the account is stored, which keeps its file open until the read completes
+    pub(super) accessor: LoadedAccountAccessor,
 }
 
 /// Pubkeys being prefetched, from `start` until `finish`

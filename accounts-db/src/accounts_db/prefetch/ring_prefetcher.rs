@@ -14,10 +14,13 @@
 //! `PrefetchesInFlight::finish`.
 
 use {
-    super::{PrefetchAccountsStats, PrefetchAccountsStatsSub, PrefetchDb, PrefetchesInFlight},
+    super::{
+        AccountRead, PrefetchAccountsStats, PrefetchAccountsStatsSub, PrefetchDb,
+        PrefetchesInFlight,
+    },
     crate::{
         account_storage::meta_entry_read::META_ENTRY_BUFFER_SIZE,
-        accounts_db::ring_account_read::{AccountRead, Completed, ReadOp},
+        accounts_db::ring_account_read::{Completed, ReadOp},
         accounts_file::AccountsFileError,
     },
     agave_fs::RingFileReader,
