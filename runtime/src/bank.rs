@@ -3990,7 +3990,6 @@ impl Bank {
             TransactionProcessingConfig {
                 account_overrides: Some(&account_overrides),
                 log_messages_bytes_limit: None,
-                limit_to_load_programs: true,
                 recording_config: ExecutionRecordingConfig {
                     enable_cpi_recording,
                     enable_log_recording: true,
@@ -4746,7 +4745,6 @@ impl Bank {
                 TransactionProcessingConfig {
                     account_overrides: None,
                     log_messages_bytes_limit,
-                    limit_to_load_programs: false,
                     recording_config,
                     drop_on_failure: false,
                     all_or_nothing: false,

@@ -125,7 +125,7 @@ impl ProgramCache {
         key: Pubkey,
         _current_slot: Slot,
         entry: Arc<ProgramCacheEntry>,
-    ) -> bool {
+    ) {
         debug_assert!(
             !matches!(&entry.program, ProgramCacheEntryType::DelayVisibility),
             "Unexpected assignment of a DelayVisibility tombstone"
@@ -187,7 +187,7 @@ impl ProgramCache {
                                 );
                                 debug_assert!(false, "Unexpected replacement of an entry");
                                 self.stats.replacements.fetch_add(1, Ordering::Relaxed);
-                                return true;
+                                return;
                             }
                         }
                         entry.stats.merge_from(&existing.stats);
@@ -214,7 +214,6 @@ impl ProgramCache {
                 });
             }
         }
-        false
     }
 
     pub fn prune_by_deployment_slot(&mut self, slot: Slot) {
@@ -427,21 +426,20 @@ impl ProgramCache {
         current_slot: Slot,
         key: Pubkey,
         loaded_program: Arc<ProgramCacheEntry>,
-    ) -> bool {
+    ) {
         match &mut self.index {
             IndexImplementation::V1 {
                 loading_entries, ..
             } => {
                 let loading_thread = loading_entries.get_mut().unwrap().remove(&key);
                 debug_assert_eq!(loading_thread, Some((current_slot, thread::current().id())));
-                let was_occupied = self.assign_program(
+                self.assign_program(
                     program_runtime_environment,
                     key,
                     current_slot,
                     loaded_program,
                 );
                 self.loading_task_waiter.notify();
-                was_occupied
             }
         }
     }
@@ -1293,7 +1291,7 @@ mod tests {
                         ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock()), // Assign them different environments
                     )
                 });
-                assert!(!cache.assign_program(&env, program_id, deployment_slot, entry));
+                cache.assign_program(&env, program_id, deployment_slot, entry);
             }
             for ((deployment_slot, delay_visibility), entry) in EXPECTED_ENTRIES
                 .iter()
@@ -1352,7 +1350,7 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
-        assert!(!cache.assign_program(
+        cache.assign_program(
             &env,
             program_id,
             10,
@@ -1363,7 +1361,7 @@ mod tests {
                 stats: Arc::default(),
                 latest_access_slot: AtomicU64::default(),
             }),
-        ));
+        );
         cache.assign_program(
             &env,
             program_id,
@@ -1397,30 +1395,23 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
-        assert!(!cache.assign_program(
-            &env,
-            program_id,
-            10,
-            Arc::new(ProgramCacheEntry {
-                program: old,
-                account_owner: ProgramCacheEntryOwner::LoaderV2,
-                deployment_slot: 10,
-                stats: Arc::default(),
-                latest_access_slot: AtomicU64::default(),
-            }),
-        ));
-        assert!(!cache.assign_program(
-            &env,
-            program_id,
-            10,
-            Arc::new(ProgramCacheEntry {
-                program: new,
-                account_owner: ProgramCacheEntryOwner::LoaderV2,
-                deployment_slot: 10,
-                stats: Arc::default(),
-                latest_access_slot: AtomicU64::default(),
-            }),
-        ));
+        let old_entry = Arc::new(ProgramCacheEntry {
+            program: old,
+            account_owner: ProgramCacheEntryOwner::LoaderV2,
+            deployment_slot: 10,
+            stats: Arc::default(),
+            latest_access_slot: AtomicU64::default(),
+        });
+        let new_entry = Arc::new(ProgramCacheEntry {
+            program: new,
+            account_owner: ProgramCacheEntryOwner::LoaderV2,
+            deployment_slot: 10,
+            stats: Arc::default(),
+            latest_access_slot: AtomicU64::default(),
+        });
+        cache.assign_program(&env, program_id, 10, old_entry);
+        cache.assign_program(&env, program_id, 10, Arc::clone(&new_entry));
+        assert_eq!(cache.get_slot_versions_for_tests(&program_id), &[new_entry]);
     }
 
     #[test]
@@ -1452,8 +1443,8 @@ mod tests {
         // Here the ordering is important.
         // We have an older `Closed` tombstone for a different slot, so when we
         // go to insert `Closed` for slot 10, they are allowed to coexist.
-        assert!(!cache.assign_program(&env, program_id, 9, closed_other_slot.clone()));
-        assert!(!cache.assign_program(&env, program_id, 10, closed_current_slot.clone()));
+        cache.assign_program(&env, program_id, 9, closed_other_slot.clone());
+        cache.assign_program(&env, program_id, 10, closed_current_slot.clone());
         assert_eq!(
             cache.get_slot_versions_for_tests(&program_id),
             &[closed_other_slot.clone(), closed_current_slot.clone()]
@@ -1467,7 +1458,7 @@ mod tests {
         //
         // Inserting an `env=None` entry here would also cause `keep=false`,
         // but none such transitions are allowed.
-        assert!(!cache.assign_program(&env, program_id, 10, unloaded_current_env.clone()));
+        cache.assign_program(&env, program_id, 10, unloaded_current_env.clone());
         assert_eq!(
             cache.get_slot_versions_for_tests(&program_id),
             &[
@@ -1479,7 +1470,7 @@ mod tests {
         // Now insert another unloaded entry for the same slot 10, but on a
         // different environment. When both entries have `env=Some`, they are
         // actually compared, and if they differ, we get `keep=true`.
-        assert!(!cache.assign_program(&env, program_id, 10, unloaded_upcoming_env.clone()));
+        cache.assign_program(&env, program_id, 10, unloaded_upcoming_env.clone());
         assert_eq!(
             cache.get_slot_versions_for_tests(&program_id),
             &[
