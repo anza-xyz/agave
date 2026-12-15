@@ -79,11 +79,11 @@ impl MemoryContexts {
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: MemoryMapping) {
+    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: Box<MemoryMapping>) {
         self.contexts = vec![MemoryContextType::ABIv1(MemoryContext {
             allocator: BpfAllocator::new(0),
             accounts_metadata: vec![],
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         })];
     }
 
@@ -110,12 +110,12 @@ impl MemoryContext {
     pub fn new(
         allocator: BpfAllocator,
         accounts_metadata: Vec<SerializedAccountMetadata>,
-        memory_mapping: MemoryMapping,
+        memory_mapping: Box<MemoryMapping>,
     ) -> Self {
         Self {
             allocator,
             accounts_metadata,
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         }
     }
 }

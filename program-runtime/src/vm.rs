@@ -83,7 +83,8 @@ unsafe fn configure_program_regions<C: ContextObject>(
     heap: *mut [u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-    let regions = mapping.get_regions_mut();
+    // SAFETY: contract delegated to the caller.
+    let regions = unsafe { mapping.get_regions_mut() };
     let [first, second, third, forth, ..] = regions else {
         panic!("there must be at least four memory regions");
     };
@@ -135,7 +136,7 @@ macro_rules! create_vm {
 /// # Safety
 ///
 /// The [`MemoryRegion`]s must satisfy the safety preconditions for
-/// [`MemoryMapping::new_uninitialized`].
+/// [`MemoryMapping::get_regions_mut`].
 unsafe fn set_memory_context<'b>(
     additional_initialized_regions: Vec<MemoryRegion>,
     accounts_metadata: Vec<SerializedAccountMetadata>,
@@ -151,16 +152,21 @@ unsafe fn set_memory_context<'b>(
     ]
     .into_iter()
     .chain(additional_initialized_regions)
-    .collect();
-    let memory_mapping = unsafe {
-        // SAFETY: all memory regions are `default` (and thus implicitly valid) or valid by
-        // delegating the safety invariant upon the caller.
-        MemoryMapping::new_uninitialized(
-            regions,
-            executable.get_config(),
-            executable.get_sbpf_version(),
-        )
-    };
+    .collect::<Vec<_>>();
+    let mut memory_mapping = MemoryMapping::new(
+        regions.len(),
+        executable.get_config(),
+        executable.get_sbpf_version(),
+    );
+    // SAFETY: all memory regions are empty (and thus implicitly valid) or valid by delegating the
+    // safety invariant upon the caller. The mapping is left uninitialized, it is initialized by
+    // `configure_program_regions`.
+    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(regions)
+    {
+        *slot = region;
+    }
 
     invoke_context
         .memory_contexts

@@ -263,7 +263,7 @@ unsafe fn create_memory_mapping(
     input_memory_regions: Vec<MemoryRegion>,
     config: &Config,
     sbpf_version: SBPFVersion,
-) -> MemoryMapping {
+) -> Box<MemoryMapping> {
     // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
     let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
         MM_RODATA_START
@@ -279,7 +279,7 @@ unsafe fn create_memory_mapping(
     .chain(input_memory_regions)
     .collect();
     unsafe {
-        MemoryMapping::new(regions, config, sbpf_version).expect("failed to create memory mapping")
+        MemoryMapping::from_regions(regions, config, sbpf_version).expect("failed to create memory mapping")
     }
 }
 
