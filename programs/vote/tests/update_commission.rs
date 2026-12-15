@@ -60,7 +60,7 @@ fn test_vote_update_commission() {
     let (original_inflation_rewards_collector, original_block_revenue_collector) = {
         let vote_state =
             deserialize_vote_state_for_test(transaction_accounts[0].1.data(), &vote_pubkey);
-        let v4 = vote_state.as_ref_v4();
+        let v4 = &vote_state;
         (v4.inflation_rewards_collector, v4.block_revenue_collector)
     };
 
@@ -76,17 +76,14 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_commission_bps,
-        20_000
-    );
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 20_000);
     // Collectors are untouched.
     assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_collector,
+        vote_state.inflation_rewards_collector,
         original_inflation_rewards_collector,
     );
     assert_eq!(
-        vote_state.as_ref_v4().block_revenue_collector,
+        vote_state.block_revenue_collector,
         original_block_revenue_collector,
     );
 
@@ -98,10 +95,7 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_commission_bps,
-        4_200
-    );
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 4_200);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
@@ -112,7 +106,7 @@ fn test_vote_update_commission() {
         Err(InstructionError::MissingRequiredSignature),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.as_ref_v4().inflation_rewards_commission_bps, 0);
+    assert_eq!(vote_state.inflation_rewards_commission_bps, 0);
 }
 
 #[test]
@@ -160,10 +154,7 @@ fn test_vote_update_commission_conversions_to_bps() {
             Ok(()),
         );
         let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-        assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_commission_bps,
-            expected_bps
-        );
+        assert_eq!(vote_state.inflation_rewards_commission_bps, expected_bps);
     }
 }
 
@@ -196,10 +187,8 @@ fn test_vote_update_commission_bps() {
     let get_commission_bps = |vote_account: &Account, kind: &CommissionKind| {
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         match kind {
-            CommissionKind::InflationRewards => {
-                vote_state.as_ref_v4().inflation_rewards_commission_bps
-            }
-            CommissionKind::BlockRevenue => vote_state.as_ref_v4().block_revenue_commission_bps,
+            CommissionKind::InflationRewards => vote_state.inflation_rewards_commission_bps,
+            CommissionKind::BlockRevenue => vote_state.block_revenue_commission_bps,
         }
     };
 
@@ -374,14 +363,8 @@ fn test_vote_update_commission_bps_sequential_updates() {
             vote_account = accounts[0].1.clone();
         }
         let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
-        assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_commission_bps,
-            commission_bps,
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().block_revenue_commission_bps,
-            commission_bps,
-        );
+        assert_eq!(vote_state.inflation_rewards_commission_bps, commission_bps,);
+        assert_eq!(vote_state.block_revenue_commission_bps, commission_bps,);
     };
 
     // There's no timing check for SIMD-0291, so just go back and forth
@@ -437,9 +420,7 @@ fn test_vote_update_commission_collector() {
     let features = VoteProgramFeatures::default();
 
     let get_commission_collector = |vote_account: &Account, kind: CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey)
-            .as_ref_v4()
-            .clone();
+        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
         match kind {
             CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
             CommissionKind::BlockRevenue => vote_state.block_revenue_collector,
@@ -891,11 +872,11 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
         );
         let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
         assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_collector,
+            vote_state.inflation_rewards_collector,
             expected_inflation_rewards_collector,
         );
         assert_eq!(
-            vote_state.as_ref_v4().block_revenue_collector,
+            vote_state.block_revenue_collector,
             expected_block_revenue_collector,
         );
     }
