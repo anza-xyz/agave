@@ -8,9 +8,11 @@ use {
         VmSerializedAccountMetadata as ProtoVmSerializedAccountMetadata,
     },
     solana_program_runtime::{
-        invoke_context::InvokeContext, memory_context::SerializedAccountMetadata,
-        program_cache::tx_batch::ProgramCacheForTxBatch, serialization::SerializationResult,
-        solana_sbpf::memory_region::MemoryRegion,
+        invoke_context::InvokeContext,
+        memory_context::SerializedAccountMetadata,
+        program_cache::tx_batch::ProgramCacheForTxBatch,
+        serialization::{PROGRAM_REGIONS, SerializationResult},
+        solana_sbpf::{memory_region::MemoryRegion, program::SBPFVersion, vm::Config},
     },
     solana_svm::conformance::{
         fd_hash::fd_hash,
@@ -67,15 +69,24 @@ pub fn execute_vm_serialize(input: ProtoInstrContext) -> ProtoVmSerializationEff
         execution_cost,
     );
 
-    match push_and_serialize_parameters(&mut invoke_context, &sanitized_message, &feature_set) {
+    match push_and_serialize_parameters(
+        &mut invoke_context,
+        &sanitized_message,
+        &feature_set,
+        &Config::default(),
+        SBPFVersion::V3,
+    ) {
         Ok(SerializationResult {
             parameter_bytes,
-            regions,
+            memory_mapping,
             accounts_metadata,
             ..
         }) => {
             let serialized_memory_hash = fd_hash(0, parameter_bytes.as_slice());
-            let vm_input_memory_regions = regions.iter().map(memory_region_to_proto).collect();
+            let vm_input_memory_regions = memory_mapping.get_regions()[PROGRAM_REGIONS..]
+                .iter()
+                .map(memory_region_to_proto)
+                .collect();
             let serialized_account_metadata = accounts_metadata
                 .iter()
                 .map(serialized_acct_meta_to_proto)
