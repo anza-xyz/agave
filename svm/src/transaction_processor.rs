@@ -1626,7 +1626,7 @@ mod tests {
         solana_transaction::sanitized::SanitizedTransaction,
         solana_transaction_context::transaction::TransactionContext,
         solana_transaction_error::TransactionError,
-        std::{borrow::Cow, collections::HashMap},
+        std::{borrow::Cow, cell::Cell, collections::HashMap},
         test_case::test_case,
     };
 
@@ -3491,6 +3491,21 @@ mod tests {
             count_compiled(&batch_processor),
             0,
             "a pending quiesce must stop speculative compilation before any program is loaded"
+        );
+
+        // Request a quiesce after `program_ids.len() + 1`. The result should
+        // be resolution of all programs and compilation of exactly one
+        // program.
+        let should_stop_calls = Cell::new(0);
+        batch_processor.precompile_programs(&mock_bank, program_ids.iter(), || {
+            let calls = should_stop_calls.get();
+            should_stop_calls.set(calls + 1);
+            calls > program_ids.len()
+        });
+        assert_eq!(
+            count_compiled(&batch_processor),
+            1,
+            "a quiesce was after the first compilation"
         );
 
         // Control: with no quiesce pending (`should_stop` always `false`), the same
