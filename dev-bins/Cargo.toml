@@ -73,7 +73,6 @@ solana-account-decoder = { path = "../account-decoder", version = "=5.0.0-alpha.
 solana-accounts-db = { path = "../accounts-db", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-address-lookup-table-interface = "4.0.0"
 solana-bloom = { path = "../bloom", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-bls-signatures = { version = "4.0.0", features = ["serde"] }
 solana-clap-utils = { path = "../clap-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-cli-output = { path = "../cli-output", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-clock = "4.0.0"
