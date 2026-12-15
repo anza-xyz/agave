@@ -4550,7 +4550,13 @@ impl AccountsDb {
                                         StorageLocation::AccountsFile(store_id, offset), // will never be cached
                                         account.is_zero_lamport(),
                                     );
-                                    assert_eq!(&ai, account_info2);
+                                    assert_eq!(
+                                        &ai, account_info2,
+                                        "invalid index entry! pubkey {key}, storage slot: {slot}, \
+                                         id: {store_id}, offset: {offset}, account: {account:?}, \
+                                         index slot list: {:?}",
+                                        &*slot_list,
+                                    );
                                 }
                             }
                             assert_eq!(1, count);
@@ -4674,6 +4680,22 @@ impl AccountsDb {
         visit_duplicate_accounts_timer.stop();
         timings.visit_duplicate_accounts_time_us = visit_duplicate_accounts_timer.as_us();
         timings.num_duplicate_accounts = num_duplicate_accounts;
+
+        if !self.accounts_index.is_disk_index_enabled() {
+            // Multiple versions of an account is not allowed in a single slot.
+            // Check that here by comparing the 'duplicates' counters.
+            // - total_accum.num_existed_in_mem: counts every index insertion where the pubkey
+            //   already exists, including same-slot duplicates.
+            // - num_duplicate_accounts: counts older account versions by walking the actual
+            //   slot list during visit_duplicates above. Does not include same-slot duplicates.
+            //
+            // If the assert trips, run `ledger-tool verify --verify-accounts-index`
+            // to find which slot/account has multiple versions.
+            assert_eq!(
+                total_accum.num_existed_in_mem, num_duplicate_accounts,
+                "illegal account state: found an account with multiple versions in a single slot",
+            );
+        }
 
         // Finalize the batched account hashes, then remove the duplicates' hashes.
         let mut accounts_lt_hash = total_accum.lt_hash_acc.into_lt_hash();
