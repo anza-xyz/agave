@@ -260,7 +260,7 @@ csv = "1.4.0"
 ctrlc = "3.5.3"
 dashmap = "6.2.1"
 derive_more = { version = "2.1.1", features = ["full"] }
-dialoguer = "0.12.0"
+dialoguer = "0.12.1"
 dirs-next = "2.0.0"
 eager = "0.1.0"
 enum-iterator = "2.3.0"
