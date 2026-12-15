@@ -3656,8 +3656,7 @@ fn test_prefetch_accounts_skips_cached() {
         &read_cached_key,
         PopulateReadCache::True,
         NO_LOAD_FILTER,
-    )
-    .unwrap();
+    );
     // ...and one left sitting in the write cache
     db.store_for_tests((1, &[(&write_cached_key, &account)][..]));
 
