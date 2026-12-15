@@ -1757,7 +1757,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -1792,7 +1792,7 @@ mod tests {
             ..Config::default()
         };
         let mapping =
-            unsafe { MemoryMapping::new(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .set_memory_context_abi_v1(MemoryContext::new(
@@ -1823,7 +1823,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -1886,7 +1886,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -1959,7 +1959,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -2038,7 +2038,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -2101,7 +2101,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
 
         let account_info =
             translate_type::<stable::AccountInfo>(&memory_mapping, vm_addr, ABI::V0).unwrap();
@@ -2150,7 +2150,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 mock_caller_account.regions.split_off(0),
                 &config,
                 SBPFVersion::V3,
@@ -2320,7 +2320,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 mock_caller_account.regions.clone(),
                 &config,
                 SBPFVersion::V3,

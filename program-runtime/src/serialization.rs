@@ -1634,7 +1634,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             unsafe {
-                MemoryMapping::new(regions, &config, *config.enabled_sbpf_versions.end()).unwrap()
+                MemoryMapping::from_regions(regions, &config, *config.enabled_sbpf_versions.end())
+                    .unwrap()
             }
         };
         invoke_context
@@ -1832,7 +1833,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
         let account_metadata = &accounts_metadata[0];
         let vm_data_addr = account_metadata.vm_data_addr;
         let (_region_index, region) = memory_mapping.find_region(vm_data_addr).unwrap();

@@ -2040,7 +2040,7 @@ mod access_violation_handler_tests {
                 ..Config::default()
             };
             let mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![MemoryRegion::new_empty(0), region, next_region],
                     &config,
                     SBPFVersion::V3,
