@@ -164,7 +164,9 @@ impl RingPrefetcher {
                 // the reader is full, so drop this prefetch
                 Err(read) => {
                     self.meta_entry_buffers.push(read.buf);
-                    self.drop_prefetch(op);
+                    self.pass_stats.num_dropped_io_uring_queue_full += 1;
+                    self.in_flight
+                        .finish(&self.db, pubkey, slot, None, &mut self.pass_stats);
                 }
             },
             Err(_) => {
@@ -217,20 +219,6 @@ impl RingPrefetcher {
             );
         }
         Ok(())
-    }
-
-    /// Finishes the account of a read the reader had no room for. A load on the critical path
-    /// reads it instead.
-    fn drop_prefetch(&mut self, read: ReadOp) {
-        self.pass_stats.num_dropped_io_uring_queue_full += 1;
-        let account = read.into_account();
-        self.in_flight.finish(
-            &self.db,
-            account.pubkey,
-            account.slot,
-            None,
-            &mut self.pass_stats,
-        );
     }
 
     /// Counts a completed read and how long it took

@@ -3,7 +3,7 @@ use {
     agave_io_uring::{Completion, Ring, RingAccess as _, RingOp, io_uring_supported},
     io_uring::{IoUring, opcode, squeue, types},
     log::warn,
-    std::{collections::VecDeque, io, os::fd::RawFd, time::Duration},
+    std::{collections::VecDeque, io, mem, os::fd::RawFd, time::Duration},
 };
 
 /// Maximum number of iowq workers, which run the reads that set `use_iowq_thread`
@@ -27,14 +27,14 @@ pub struct Completed<T> {
 /// Completed reads with their buffer
 type CompletedReads<T> = VecDeque<Completed<T>>;
 
-struct ReadOp<T>(Option<Read<T>>);
+struct ReadOp<T>(Read<T>);
 
 /// Each read is pushed, completes in any order and is then handled in `reap`.
-pub struct RingFileReader<T> {
+pub struct RingFileReader<T: Copy> {
     ring: Ring<CompletedReads<T>, ReadOp<T>>,
 }
 
-impl<T> RingFileReader<T> {
+impl<T: Copy> RingFileReader<T> {
     /// Creates a reader with at most `max_in_flight` reads in flight
     pub fn new(max_in_flight: u32) -> io::Result<Self> {
         if !io_uring_supported() {
@@ -64,8 +64,8 @@ impl<T> RingFileReader<T> {
     /// number of reads are in flight.
     pub fn try_push(&mut self, read: Read<T>) -> Result<(), Read<T>> {
         self.ring
-            .try_push(ReadOp(Some(read)))
-            .map_err(|ReadOp(read)| read.expect("a read that was not pushed is still held"))
+            .try_push(ReadOp(read))
+            .map_err(|ReadOp(read)| read)
     }
 
     /// Submits queued reads
@@ -91,7 +91,7 @@ impl<T> RingFileReader<T> {
                 if let Some(next) = on_read(completed) {
                     // the completed read's slot is free, so there is room for the next
                     self.ring
-                        .try_push(ReadOp(Some(next)))
+                        .try_push(ReadOp(next))
                         .ok()
                         .expect("a completed read leaves room for the next");
                     pushed_next = true;
@@ -110,7 +110,7 @@ impl<T> RingFileReader<T> {
     }
 }
 
-impl<T> Drop for RingFileReader<T> {
+impl<T: Copy> Drop for RingFileReader<T> {
     fn drop(&mut self) {
         // the kernel writes into the reads' buffer, so let them finish before freeing them
         if let Err(err) = self.drain() {
@@ -119,9 +119,9 @@ impl<T> Drop for RingFileReader<T> {
     }
 }
 
-impl<T> RingOp<CompletedReads<T>> for ReadOp<T> {
+impl<T: Copy> RingOp<CompletedReads<T>> for ReadOp<T> {
     fn entry(&mut self) -> squeue::Entry {
-        let read = self.0.as_mut().expect("a read is held until it completes");
+        let read = &mut self.0;
         // Ensure there is enough room in the buffer for the read
         assert!(read.len <= read.buf.capacity());
         let entry = opcode::Read::new(types::Fd(read.fd), read.buf.as_mut_ptr(), read.len as u32)
@@ -139,12 +139,10 @@ impl<T> RingOp<CompletedReads<T>> for ReadOp<T> {
         completion: &mut Completion<CompletedReads<T>, Self>,
         res: io::Result<i32>,
     ) -> io::Result<()> {
-        let Read {
-            mut buf,
-            len,
-            token,
-            ..
-        } = self.0.take().expect("a read is held until it completes");
+        let read = &mut self.0;
+        let mut buf = mem::take(&mut read.buf);
+        let len = read.len;
+        let token = read.token;
         let res = res.and_then(|bytes_read| {
             if bytes_read as usize != len {
                 return Err(io::ErrorKind::UnexpectedEof.into());
