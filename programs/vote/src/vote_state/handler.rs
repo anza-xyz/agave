@@ -1,14 +1,8 @@
 //! Vote state handler API.
 //!
-//! Wraps the vote state behind a "handler" API to support converting from an
-//! existing vote state version to whichever version is the target (or
-//! "current") vote state version.
-//!
-//! The program must be generic over whichever vote state version is the
-//! target, since at compile time the target version is not known (can be
-//! changed with a feature gate). For this reason, the handler offers a
-//! getter and setter API around vote state, for all operations required by the
-//! vote program.
+//! The handler offers a getter and setter API around vote state, for all
+//! operations required by the vote program, so that callers do not depend on
+//! the layout of a specific vote state version.
 
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
@@ -81,13 +75,6 @@ enum VoteStateVersionsRef<'a> {
     V4(&'a VoteStateV4),
 }
 
-/// The target version to convert all deserialized vote state into.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum VoteStateTargetVersion {
-    V4,
-    // New vote state versions will be added here...
-}
-
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 enum TargetVoteState {
@@ -97,7 +84,7 @@ enum TargetVoteState {
 
 /// Vote state handler for
 /// * Deserializing vote state
-/// * Converting vote state in-memory to target version
+/// * Converting vote state
 /// * Operating on the vote state data agnostically
 /// * Serializing the resulting state to the vote account
 #[derive(Clone, Debug, PartialEq)]
@@ -346,41 +333,30 @@ impl VoteStateHandler {
         }
     }
 
-    pub fn init_vote_account_state(
+    pub(crate) fn init_v4_account(
         vote_account: &mut BorrowedInstructionAccount,
         vote_init: &VoteInit,
         clock: &Clock,
-        target_version: VoteStateTargetVersion,
     ) -> Result<(), InstructionError> {
-        let handler = match target_version {
-            VoteStateTargetVersion::V4 => {
-                let vote_state =
-                    VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
-                Self::new_v4(vote_state)
-            }
-        };
+        let vote_state = VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
+        let handler = Self::new_v4(vote_state);
         handler.set_vote_account_state(vote_account)
     }
 
-    pub fn init_vote_account_state_v2(
+    pub(crate) fn init_v4_account_with_collectors(
         vote_account: &mut BorrowedInstructionAccount,
         vote_init: &VoteInitV2,
         inflation_rewards_collector: &Pubkey,
         block_revenue_collector: &Pubkey,
         clock: &Clock,
-        target_version: VoteStateTargetVersion,
     ) -> Result<(), InstructionError> {
-        let handler = match target_version {
-            VoteStateTargetVersion::V4 => {
-                let vote_state = VoteStateV4::new(
-                    vote_init,
-                    inflation_rewards_collector,
-                    block_revenue_collector,
-                    clock,
-                );
-                Self::new_v4(vote_state)
-            }
-        };
+        let vote_state = VoteStateV4::new(
+            vote_init,
+            inflation_rewards_collector,
+            block_revenue_collector,
+            clock,
+        );
+        let handler = Self::new_v4(vote_state);
         handler.set_vote_account_state(vote_account)
     }
 
@@ -392,15 +368,11 @@ impl VoteStateHandler {
         Ok(())
     }
 
-    pub fn check_vote_account_length(
+    pub(crate) fn check_vote_account_v4_length(
         vote_account: &mut BorrowedInstructionAccount,
-        target_version: VoteStateTargetVersion,
     ) -> Result<(), InstructionError> {
         let length = vote_account.get_data().len();
-        let expected = match target_version {
-            VoteStateTargetVersion::V4 => VoteStateV4::size_of(),
-        };
-        if length != expected {
+        if length != VoteStateV4::size_of() {
             Err(InstructionError::InvalidAccountData)
         } else {
             Ok(())
@@ -1100,12 +1072,7 @@ mod tests {
             .unwrap();
 
         // Initialize.
-        let result = VoteStateHandler::init_vote_account_state(
-            &mut vote_account,
-            vote_init,
-            clock,
-            VoteStateTargetVersion::V4,
-        );
+        let result = VoteStateHandler::init_v4_account(&mut vote_account, vote_init, clock);
         assert_eq!(result, expected_result);
 
         if result.is_ok() {
@@ -1597,11 +1564,10 @@ mod tests {
             .try_borrow_instruction_account(0)
             .unwrap();
 
-        let result = VoteStateHandler::init_vote_account_state(
+        let result = VoteStateHandler::init_v4_account(
             &mut vote_account_borrowed,
             &vote_init,
             &Clock::default(),
-            VoteStateTargetVersion::V4,
         );
 
         assert_eq!(result, expected_result);
@@ -1718,13 +1684,12 @@ mod tests {
             .try_borrow_instruction_account(0)
             .unwrap();
 
-        VoteStateHandler::init_vote_account_state_v2(
+        VoteStateHandler::init_v4_account_with_collectors(
             &mut vote_account,
             &vote_init,
             &inflation_rewards_collector,
             &block_revenue_collector,
             &clock,
-            VoteStateTargetVersion::V4,
         )
         .unwrap();
 
