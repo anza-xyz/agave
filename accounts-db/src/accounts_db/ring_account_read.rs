@@ -1,32 +1,18 @@
 //! A read of an account on a `RingFileReader`. It reads the account's meta entry, which holds
 //! nearly every account in full, and then its data entry if it does not.
 
-// Only Linux has io_uring to read on
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
-#[cfg(target_os = "linux")]
-use agave_fs;
 use {
+    super::prefetch::AccountRead,
     crate::{
-        account_storage::{
-            LoadedAccountAccessor,
-            meta_entry_read::{AccountFromMetaEntry, AccountMetaOwned, META_ENTRY_BUFFER_SIZE},
+        account_storage::meta_entry_read::{
+            AccountFromMetaEntry, AccountMetaOwned, META_ENTRY_BUFFER_SIZE,
         },
         accounts_file::AccountsFileError,
     },
     solana_account::AccountSharedData,
-    solana_clock::Slot,
     solana_pubkey::Pubkey,
     std::{io, os::fd::AsRawFd as _, time::Instant},
 };
-
-/// The account a read is for
-pub struct AccountRead {
-    pub pubkey: Pubkey,
-    pub slot: Slot,
-    /// where the account is stored, which keeps its file open until the read completes
-    pub accessor: LoadedAccountAccessor,
-}
 
 /// A read of an account's meta entry or data entry
 pub struct ReadOp {
