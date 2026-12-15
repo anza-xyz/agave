@@ -86,10 +86,10 @@ use {
 
 /// Number of speculative JIT compiles that can be done in a single slot.
 ///
-/// Capping it at 1/32 of program cache's capacity decreases the chance of
+/// Capping it at 1/16 of program cache's capacity decreases the chance of
 /// cache misses and triggering eviction (90%), that would then cause
 /// recompilation loop.
-const MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT: usize = MAX_LOADED_ENTRY_COUNT / 32;
+const MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT: usize = MAX_LOADED_ENTRY_COUNT / 16;
 
 /// A list of log messages emitted during a transaction
 pub type TransactionLogMessages = Vec<String>;
