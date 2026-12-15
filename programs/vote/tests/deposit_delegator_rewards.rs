@@ -88,7 +88,7 @@ fn test_deposit_delegator_rewards_fails() {
     ];
 
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account_v4.clone().into()),
+        (vote_pubkey, vote_account_v4.clone()),
         (source_pubkey, source_account.clone()),
         (
             solana_sdk_ids::system_program::id(),
@@ -146,7 +146,7 @@ fn test_deposit_delegator_rewards() {
     ];
 
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account_v4.clone().into()),
+        (vote_pubkey, vote_account_v4.clone()),
         (source_pubkey, source_account.clone()),
         (
             solana_sdk_ids::system_program::id(),
@@ -249,7 +249,7 @@ fn test_deposit_delegator_rewards() {
         VoteProgramFeatures::all_enabled(),
         Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
-            (vote_pubkey, vote_account_v4.clone().into()),
+            (vote_pubkey, vote_account_v4.clone()),
             (source_pubkey, non_system_source_account),
             (
                 solana_sdk_ids::system_program::id(),
@@ -285,7 +285,7 @@ fn test_deposit_delegator_rewards() {
             ],
         ),
         vec![
-            (vote_pubkey, vote_account_v4.clone().into()),
+            (vote_pubkey, vote_account_v4.clone()),
             (
                 solana_sdk_ids::system_program::id(),
                 Account::empty(0, &solana_sdk_ids::native_loader::id()),
@@ -302,7 +302,7 @@ fn test_deposit_delegator_rewards() {
         VoteProgramFeatures::all_enabled(),
         Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
-            (vote_pubkey, vote_account_v4.clone().into()),
+            (vote_pubkey, vote_account_v4.clone()),
             (source_pubkey, underfunded_source_account),
             (
                 solana_sdk_ids::system_program::id(),
@@ -320,8 +320,7 @@ fn test_deposit_delegator_rewards() {
         let mut vote_state =
             VoteStateV4::deserialize(vote_account_near_max.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = u64::MAX - deposit_amount + 1;
-        vote_account_near_max
-            .set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account_near_max.data = VoteStateHandler::new_v4(vote_state).serialize();
     }
 
     let instruction_data = wincode::serialize(&VoteInstruction::DepositDelegatorRewards {
@@ -333,7 +332,7 @@ fn test_deposit_delegator_rewards() {
         VoteProgramFeatures::all_enabled(),
         Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
-            (vote_pubkey, vote_account_near_max.into()),
+            (vote_pubkey, vote_account_near_max),
             (source_pubkey, source_account.clone()),
             (
                 solana_sdk_ids::system_program::id(),

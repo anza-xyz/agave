@@ -66,13 +66,12 @@ fn create_test_account_with_epoch_credits(credits_to_append: &[u64]) -> (Pubkey,
 #[test]
 fn test_vote_withdraw() {
     let (vote_pubkey, vote_account) = create_test_account();
-    let vote_account: Account = vote_account.into();
     let lamports = vote_account.lamports();
     let authorized_withdrawer_pubkey = solana_pubkey::new_rand();
     let mut transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
-        (sysvar::clock::id(), create_default_clock_account().into()),
-        (sysvar::rent::id(), create_default_rent_account().into()),
+        (sysvar::clock::id(), create_default_clock_account()),
+        (sysvar::rent::id(), create_default_rent_account()),
         (authorized_withdrawer_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
@@ -195,7 +194,7 @@ fn test_vote_state_withdraw() {
         epoch: 3,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let rent_sysvar = Rent::default();
     let minimum_balance = rent_sysvar
         .minimum_balance(vote_account_with_epoch_credits_1.data().len())
@@ -205,10 +204,7 @@ fn test_vote_state_withdraw() {
         (vote_pubkey_1, vote_account_with_epoch_credits_1),
         (vote_pubkey_2, vote_account_with_epoch_credits_2),
         (sysvar::clock::id(), clock_account),
-        (
-            sysvar::rent::id(),
-            create_sysvar_account(&rent_sysvar).into(),
-        ),
+        (sysvar::rent::id(), create_sysvar_account(&rent_sysvar)),
         (authorized_withdrawer_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
@@ -317,10 +313,10 @@ fn test_vote_withdraw_rent_exempt_boundary() {
                     ],
                 ),
                 vec![
-                    (vote_pubkey, vote_account.into()),
+                    (vote_pubkey, vote_account),
                     (authorized_withdrawer, Account::default()),
-                    (sysvar::clock::id(), create_default_clock_account().into()),
-                    (sysvar::rent::id(), create_sysvar_account(&rent).into()),
+                    (sysvar::clock::id(), create_default_clock_account()),
+                    (sysvar::rent::id(), create_sysvar_account(&rent)),
                 ],
                 expected_result,
             )
@@ -359,7 +355,7 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -378,11 +374,11 @@ fn test_withdraw_pending_delegator_rewards() {
         },
     ];
 
-    let rent_account: Account = create_sysvar_account(&rent_sysvar).into();
+    let rent_account = create_sysvar_account(&rent_sysvar);
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account.clone().into()),
+        (vote_pubkey, vote_account.clone()),
         (authorized_withdrawer, Account::default()),
-        (sysvar::clock::id(), create_default_clock_account().into()),
+        (sysvar::clock::id(), create_default_clock_account()),
         (sysvar::rent::id(), rent_account.clone()),
     ];
 
@@ -439,7 +435,7 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = 0;
-        vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -453,9 +449,9 @@ fn test_withdraw_pending_delegator_rewards() {
             instruction_accounts.clone(),
         ),
         vec![
-            (vote_pubkey, vote_account.clone().into()),
+            (vote_pubkey, vote_account.clone()),
             (authorized_withdrawer, Account::default()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (sysvar::rent::id(), rent_account),
         ],
         Ok(()),
@@ -488,7 +484,7 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
             let mut vote_state =
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
             vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
                 VoteProgramFeatures::default(),
@@ -509,10 +505,10 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
                     ],
                 ),
                 vec![
-                    (vote_pubkey, vote_account.into()),
+                    (vote_pubkey, vote_account),
                     (authorized_withdrawer, Account::default()),
-                    (sysvar::clock::id(), create_default_clock_account().into()),
-                    (sysvar::rent::id(), create_sysvar_account(&rent).into()),
+                    (sysvar::clock::id(), create_default_clock_account()),
+                    (sysvar::rent::id(), create_sysvar_account(&rent)),
                 ],
                 expected_result,
             )

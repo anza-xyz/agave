@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use {
-    solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
+    solana_account::{Account, state_traits::StateMutWincode as _},
     solana_clock::Clock,
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
@@ -23,7 +23,7 @@ use {
     },
 };
 
-pub fn create_sysvar_account<T>(value: &T) -> AccountSharedData
+pub fn create_sysvar_account<T>(value: &T) -> Account
 where
     T: wincode::SchemaWrite<solana_account::WincodeConfig, Src = T>
         + for<'de> wincode::SchemaRead<'de, solana_account::WincodeConfig, Dst = T>
@@ -39,7 +39,7 @@ where
         id => panic!("unsupported sysvar: {id}"),
     };
     let required_data_len = canonical_data_len.max(serialized_len);
-    AccountSharedData::new_data_with_space(1, value, required_data_len, &sysvar::id()).unwrap()
+    Account::new_data_with_space(1, value, required_data_len, &sysvar::id()).unwrap()
 }
 
 pub fn vote_state_size_of() -> usize {
@@ -121,12 +121,9 @@ fn add_required_accounts(accounts: &mut Vec<(Pubkey, Account)>, program_id: &Pub
     let required = [
         Some((
             sysvar::clock::id(),
-            create_sysvar_account(&Clock::default()).into(),
+            create_sysvar_account(&Clock::default()),
         )),
-        Some((
-            sysvar::rent::id(),
-            create_sysvar_account(&Rent::default()).into(),
-        )),
+        Some((sysvar::rent::id(), create_sysvar_account(&Rent::default()))),
         keyed_account_for_builtin_pubkey(program_id),
     ];
     for (address, account) in required.into_iter().flatten() {
@@ -136,15 +133,15 @@ fn add_required_accounts(accounts: &mut Vec<(Pubkey, Account)>, program_id: &Pub
     }
 }
 
-pub fn create_default_rent_account() -> AccountSharedData {
+pub fn create_default_rent_account() -> Account {
     create_sysvar_account(&Rent::free())
 }
 
-pub fn create_default_clock_account() -> AccountSharedData {
+pub fn create_default_clock_account() -> Account {
     create_sysvar_account(&Clock::default())
 }
 
-pub fn create_test_account() -> (Pubkey, AccountSharedData) {
+pub fn create_test_account() -> (Pubkey, Account) {
     let rent = Rent::default();
     let vote_pubkey = solana_pubkey::new_rand();
     let node_pubkey = solana_pubkey::new_rand();
@@ -160,12 +157,13 @@ pub fn create_test_account() -> (Pubkey, AccountSharedData) {
         0,
         &node_pubkey,
         balance,
-    );
+    )
+    .into();
 
     (vote_pubkey, account)
 }
 
-pub fn create_test_account_with_authorized() -> (Pubkey, Pubkey, Pubkey, AccountSharedData) {
+pub fn create_test_account_with_authorized() -> (Pubkey, Pubkey, Pubkey, Account) {
     let vote_pubkey = solana_pubkey::new_rand();
     let authorized_voter = solana_pubkey::new_rand();
     let authorized_withdrawer = solana_pubkey::new_rand();
@@ -183,7 +181,7 @@ pub fn create_test_account_with_authorized() -> (Pubkey, Pubkey, Pubkey, Account
 pub fn create_test_account_with_provided_authorized(
     authorized_voter: &Pubkey,
     authorized_withdrawer: &Pubkey,
-) -> AccountSharedData {
+) -> Account {
     let node_pubkey = solana_pubkey::new_rand();
 
     vote_state::create_v4_account_with_authorized(
@@ -197,4 +195,5 @@ pub fn create_test_account_with_provided_authorized(
         &node_pubkey,
         100,
     )
+    .into()
 }

@@ -45,11 +45,11 @@ fn test_deinitialized_account_full_lifecycle_v4() {
 
     let recipient_pubkey = solana_pubkey::new_rand();
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account.into()),
+        (vote_pubkey, vote_account),
         (recipient_pubkey, Account::default()),
         (authorized_withdrawer, Account::default()),
-        (sysvar::rent::id(), create_default_rent_account().into()),
-        (sysvar::clock::id(), create_default_clock_account().into()),
+        (sysvar::rent::id(), create_default_rent_account()),
+        (sysvar::clock::id(), create_default_clock_account()),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -86,11 +86,10 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     assert!(deinitialized_vote_account.data().iter().all(|&b| b == 0));
 
     // Authorize should fail on the deinitialized account.
-    let clock_account: Account = create_sysvar_account(&Clock {
+    let clock_account = create_sysvar_account(&Clock {
         epoch: 100,
         ..Clock::default()
-    })
-    .into();
+    });
     process_instruction_with_conformance_harness(
         features,
         Instruction::new_with_bytes(
@@ -164,8 +163,8 @@ fn test_deinitialized_account_full_lifecycle_v4() {
         ),
         vec![
             (vote_pubkey, funded_account),
-            (sysvar::rent::id(), create_default_rent_account().into()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (new_node_pubkey, Account::default()),
         ],
         Ok(()),
@@ -233,7 +232,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
         ),
         vec![
             (vote_pubkey, vote_account.clone()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (authorized_withdrawer, Account::default()),
         ],
         Err(InstructionError::UninitializedAccount),
@@ -261,11 +260,10 @@ fn test_uninitialized_v3_blocked_under_v4() {
         vec![
             (vote_pubkey, vote_account.clone()),
             (authorized_withdrawer, Account::default()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (
                 sysvar::epoch_schedule::id(),
-                create_sysvar_account(&solana_epoch_schedule::EpochSchedule::without_warmup())
-                    .into(),
+                create_sysvar_account(&solana_epoch_schedule::EpochSchedule::without_warmup()),
             ),
         ],
         Err(InstructionError::UninitializedAccount),
@@ -309,8 +307,8 @@ fn test_uninitialized_v3_blocked_under_v4() {
         ),
         vec![
             (vote_pubkey, vote_account.clone()),
-            (sysvar::rent::id(), create_default_rent_account().into()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (new_node, Account::default()),
         ],
         Ok(()),
@@ -377,8 +375,8 @@ fn test_uninitialized_v3_blocked_under_v4() {
             (new_node, Account::default()),
             (inflation_rewards_collector, collector_account.clone()),
             (block_revenue_collector, collector_account),
-            (sysvar::rent::id(), create_default_rent_account().into()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
         ],
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
@@ -427,7 +425,7 @@ fn test_uninitialized_vote_account() {
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
         ];
 
         let instruction_accounts = vec![
@@ -470,7 +468,7 @@ fn test_uninitialized_vote_account() {
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (current_authority_base_key, Account::default()),
         ];
 
@@ -518,7 +516,7 @@ fn test_uninitialized_vote_account() {
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (current_authority_base_key, Account::default()),
             (new_authority_pubkey, Account::default()),
         ];
@@ -607,11 +605,11 @@ fn test_uninitialized_vote_account() {
             (authorized_withdrawer, Account::default()),
             (
                 sysvar::clock::id(),
-                create_sysvar_account(&Clock::default()).into(),
+                create_sysvar_account(&Clock::default()),
             ),
             (
                 sysvar::epoch_schedule::id(),
-                create_sysvar_account(&EpochSchedule::without_warmup()).into(),
+                create_sysvar_account(&EpochSchedule::without_warmup()),
             ),
         ];
 
@@ -646,8 +644,8 @@ fn test_uninitialized_vote_account() {
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
             (recipient, Account::default()),
-            (sysvar::clock::id(), create_default_clock_account().into()),
-            (sysvar::rent::id(), create_default_rent_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
+            (sysvar::rent::id(), create_default_rent_account()),
         ];
 
         let instruction_accounts = vec![
@@ -682,7 +680,7 @@ fn test_uninitialized_vote_account() {
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (sysvar::clock::id(), create_default_clock_account().into()),
+            (sysvar::clock::id(), create_default_clock_account()),
             (authorized_pubkey, Account::default()),
             (new_authorized_pubkey, Account::default()),
         ];

@@ -74,7 +74,7 @@ fn test_authorize_voter() {
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
         authorized_voter_pubkey,
         VoteAuthorize::Voter,
@@ -142,7 +142,7 @@ fn test_authorize_voter() {
         leader_schedule_epoch: 4,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     transaction_accounts[1] = (sysvar::clock::id(), clock_account);
     process_instruction_with_conformance_harness(
         features,
@@ -158,14 +158,13 @@ fn test_authorize_voter() {
 fn test_authorize_voter_with_bls() {
     agave_logger::setup();
     let (vote_pubkey, vote_account) = create_test_account();
-    let vote_account: Account = vote_account.into();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
     let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
@@ -257,7 +256,7 @@ fn test_authorize_voter_with_bls() {
             ],
         ),
         vec![
-            (new_vote_pubkey, vote_account_with_bls_key.into()),
+            (new_vote_pubkey, vote_account_with_bls_key),
             (sysvar::clock::id(), clock_account),
             (new_authorized_voter_pubkey, Account::default()),
         ],
@@ -324,7 +323,7 @@ fn test_authorize_voter_with_bls() {
         leader_schedule_epoch: 4,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     transaction_accounts[1] = (sysvar::clock::id(), clock_account);
     let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
@@ -345,14 +344,13 @@ fn test_authorize_voter_with_bls() {
 #[test]
 fn test_authorize_voter_with_bls_bad_proof_of_possession() {
     let (vote_pubkey, vote_account) = create_test_account();
-    let vote_account: Account = vote_account.into();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
@@ -455,12 +453,11 @@ fn test_bls_pubkey_rotation() {
     // Leader Schedule Epoch: 2
     //   Rotation schedules for target epoch 3
     //   BLS pubkey is set immediately
-    let clock_epoch_1: Account = create_sysvar_account(&Clock {
+    let clock_epoch_1 = create_sysvar_account(&Clock {
         epoch: 1,
         leader_schedule_epoch: 2,
         ..Clock::default()
-    })
-    .into();
+    });
     let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
         Instruction::new_with_bytes(
@@ -520,12 +517,11 @@ fn test_bls_pubkey_rotation() {
     // Leader Schedule Epoch: 3
     //   Rotation schedules for target epoch 4
     //   BLS pubkey is set immediately
-    let clock_epoch_2: Account = create_sysvar_account(&Clock {
+    let clock_epoch_2 = create_sysvar_account(&Clock {
         epoch: 2,
         leader_schedule_epoch: 3,
         ..Clock::default()
-    })
-    .into();
+    });
     let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
         Instruction::new_with_bytes(
@@ -562,7 +558,7 @@ fn test_authorize_withdrawer() {
     .unwrap();
     let mut transaction_accounts = vec![
         (vote_pubkey, vote_account),
-        (sysvar::clock::id(), create_default_clock_account().into()),
+        (sysvar::clock::id(), create_default_clock_account()),
         (authorized_withdrawer_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
@@ -648,7 +644,7 @@ fn test_vote_authorize_checked() {
         ),
         (
             sysvar::clock::id(),
-            create_sysvar_account(&Clock::default()).into(),
+            create_sysvar_account(&Clock::default()),
         ),
         (authorized_pubkey, Account::default()),
         (new_authorized_pubkey, Account::default()),
@@ -740,7 +736,7 @@ fn test_vote_authorize_checked() {
     )
     .unwrap();
     let clock_address = sysvar::clock::id();
-    let clock_account: Account = create_sysvar_account(&Clock::default()).into();
+    let clock_account = create_sysvar_account(&Clock::default());
     let authorized_account = create_default_account();
     let new_authorized_account = create_default_account();
     let transaction_accounts = vec![
@@ -870,7 +866,7 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
             ),
             vec![
                 (vote_pubkey, vote_account.clone()),
-                (sysvar::clock::id(), create_default_clock_account().into()),
+                (sysvar::clock::id(), create_default_clock_account()),
             ],
             Ok(()),
             expected_cus,

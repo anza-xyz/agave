@@ -28,16 +28,16 @@ fn test_vote_update_commission() {
         create_test_account_with_authorized();
     let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommission(42)).unwrap();
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account.into()),
+        (vote_pubkey, vote_account),
         (authorized_withdrawer, Account::default()),
         // Add the sysvar accounts so they're in the cache for mock processing
         (
             sysvar::clock::id(),
-            create_sysvar_account(&Clock::default()).into(),
+            create_sysvar_account(&Clock::default()),
         ),
         (
             sysvar::epoch_schedule::id(),
-            create_sysvar_account(&EpochSchedule::without_warmup()).into(),
+            create_sysvar_account(&EpochSchedule::without_warmup()),
         ),
     ];
     let mut instruction_accounts = vec![
@@ -114,7 +114,6 @@ fn test_vote_update_commission_bps() {
     // Test UpdateCommissionBps instruction (SIMD-0291).
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_test_account_with_authorized();
-    let vote_account: Account = vote_account.into();
 
     let transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
@@ -277,9 +276,8 @@ fn test_vote_update_commission_bps() {
 fn test_vote_update_commission_bps_sequential_updates() {
     // Unlike `UpdateCommission`, SIMD-0291 has no timing restrictions (per
     // SIMD-0249). Updates are always allowed regardless of epoch position.
-    let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
+    let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
         create_test_account_with_authorized();
-    let mut vote_account: Account = vote_account.into();
     let instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -344,12 +342,11 @@ fn test_vote_update_commission_bps_sequential_updates() {
 fn test_vote_update_commission_collector() {
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_test_account_with_authorized();
-    let vote_account: Account = vote_account.into();
 
     // Create a valid collector account: system-owned and rent-exempt.
     let new_collector_pubkey = Pubkey::new_unique();
     let rent = Rent::default();
-    let rent_sysvar_account: Account = create_sysvar_account(&rent).into();
+    let rent_sysvar_account = create_sysvar_account(&rent);
     let collector_lamports = rent.minimum_balance(0);
     let new_collector_account =
         Account::empty(collector_lamports, &solana_sdk_ids::system_program::id());
@@ -502,15 +499,15 @@ fn test_vote_update_commission_collector() {
     );
 
     // Should pass - all three accounts can alias.
-    let aliased_vote_account: Account =
-        create_test_account_with_provided_authorized(&vote_pubkey, &vote_pubkey).into();
+    let aliased_vote_account =
+        create_test_account_with_provided_authorized(&vote_pubkey, &vote_pubkey);
     let aliased_original_inflation_collector =
         get_commission_collector(&aliased_vote_account, CommissionKind::InflationRewards);
     let aliased_original_block_revenue_collector =
         get_commission_collector(&aliased_vote_account, CommissionKind::BlockRevenue);
     let aliased_transaction_accounts = vec![
         (vote_pubkey, aliased_vote_account),
-        (sysvar::rent::id(), create_sysvar_account(&rent).into()),
+        (sysvar::rent::id(), create_sysvar_account(&rent)),
     ];
     let aliased_instruction_accounts = vec![
         AccountMeta {
@@ -792,7 +789,7 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
         (vote_pubkey, v3_vote_account),
         (new_collector_pubkey, new_collector_account),
         (authorized_withdrawer, Account::default()),
-        (sysvar::rent::id(), create_sysvar_account(&rent).into()),
+        (sysvar::rent::id(), create_sysvar_account(&rent)),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -893,7 +890,7 @@ fn test_vote_update_commission_collector_invalid_vote_state() {
                 (vote_pubkey, vote_account),
                 (new_collector_pubkey, new_collector_account.clone()),
                 (authorized_withdrawer, Account::default()),
-                (sysvar::rent::id(), create_sysvar_account(&rent).into()),
+                (sysvar::rent::id(), create_sysvar_account(&rent)),
             ],
             Err(InstructionError::InvalidAccountData),
         );

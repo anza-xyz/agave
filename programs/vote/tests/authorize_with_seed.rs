@@ -97,7 +97,7 @@ fn perform_authorize_with_seed_test(
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
@@ -229,7 +229,7 @@ fn perform_authorize_checked_with_seed_test(
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
@@ -443,7 +443,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
@@ -583,7 +583,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
         leader_schedule_epoch: 2,
         ..Clock::default()
     };
-    let clock_account: Account = create_sysvar_account(&clock).into();
+    let clock_account = create_sysvar_account(&clock);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),

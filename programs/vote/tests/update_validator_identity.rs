@@ -30,7 +30,7 @@ fn test_vote_update_validator_identity() {
     let node_pubkey = solana_pubkey::new_rand();
     let instruction_data = wincode::serialize(&VoteInstruction::UpdateValidatorIdentity).unwrap();
     let transaction_accounts = vec![
-        (vote_pubkey, vote_account.into()),
+        (vote_pubkey, vote_account),
         (node_pubkey, Account::default()),
         (authorized_withdrawer, Account::default()),
     ];
