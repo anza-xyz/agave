@@ -76,6 +76,9 @@ pub unsafe fn create_vm<'a, 'b>(
     ))
 }
 
+/// The number of program memory regions: rodata, bytecode, stack and heap.
+const PROGRAM_REGIONS: usize = 4;
+
 /// # Safety
 ///
 /// The `executable`, `stack` and `heap` arguments must remain allocated for at least the lifetime
@@ -149,26 +152,17 @@ unsafe fn set_memory_context<'b>(
     executable: &Executable<InvokeContext<'b, 'b>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_BYTECODE_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(additional_initialized_regions)
-    .collect::<Vec<_>>();
     let mut memory_mapping = MemoryMapping::new(
-        regions.len(),
+        PROGRAM_REGIONS.saturating_add(additional_initialized_regions.len()),
         executable.get_config(),
         executable.get_sbpf_version(),
     );
-    // SAFETY: all memory regions are empty (and thus implicitly valid) or valid by delegating the
-    // safety invariant upon the caller. The mapping is left uninitialized, it is initialized by
-    // `configure_program_regions`.
-    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+    // SAFETY: contract delegated to the caller.
+    let regions = unsafe { memory_mapping.get_regions_mut() };
+    for (slot, region) in regions
         .iter_mut()
-        .zip(regions)
+        .skip(PROGRAM_REGIONS)
+        .zip(additional_initialized_regions)
     {
         *slot = region;
     }
