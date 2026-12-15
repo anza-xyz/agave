@@ -7,6 +7,7 @@ use {
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_program_runtime::{
+        execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
         invoke_context::mock_process_instruction_with_feature_set,
         program_cache::entry::ProgramCacheEntry,
         solana_sbpf::{program::BuiltinFunctionDefinition, vm::ContextObject},
@@ -15,6 +16,11 @@ use {
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
     solana_slot_hashes::SlotHashes,
+    solana_svm::conformance::{
+        callback::ConformanceCallback,
+        instr::{context::InstrContext, harness::execute_instr_with_callback},
+        programs::keyed_account_for_builtin_pubkey,
+    },
     solana_svm_feature_set::SVMFeatureSet,
     solana_sysvar_id::SysvarId,
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
@@ -136,6 +142,74 @@ pub fn process_instruction_with_cu_check(
         *cu_consumed.borrow()
     );
     accounts
+}
+
+/// Run an instruction through the conformance harness, which emits a fixture
+/// when `EMIT_CONFORMANCE_FIXTURES` is set.
+pub fn process_instruction_with_conformance_harness(
+    features: VoteProgramFeatures,
+    instruction: Instruction,
+    transaction_accounts: Vec<(Pubkey, Account)>,
+    expected_result: Result<(), InstructionError>,
+) -> Vec<(Pubkey, Account)> {
+    process_instruction_with_conformance_harness_and_cu_check(
+        features,
+        instruction,
+        transaction_accounts,
+        expected_result,
+        DEFAULT_COMPUTE_UNITS,
+    )
+}
+
+pub fn process_instruction_with_conformance_harness_and_cu_check(
+    features: VoteProgramFeatures,
+    instruction: Instruction,
+    mut transaction_accounts: Vec<(Pubkey, Account)>,
+    expected_result: Result<(), InstructionError>,
+    expected_cus: u64,
+) -> Vec<(Pubkey, Account)> {
+    let VoteProgramFeatures {
+        block_revenue_sharing,
+        vote_account_initialize_v2,
+    } = features;
+    add_required_accounts(&mut transaction_accounts, &instruction.program_id);
+
+    let cu_avail = DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT as u64;
+    let context = InstrContext {
+        feature_set: SVMFeatureSet {
+            block_revenue_sharing,
+            vote_account_initialize_v2,
+            ..SVMFeatureSet::all_enabled()
+        },
+        accounts: transaction_accounts,
+        instruction,
+        cu_avail,
+    };
+    let effects = execute_instr_with_callback(&context, &ConformanceCallback::default());
+
+    assert_eq!(effects.result, expected_result.err());
+    assert_eq!(cu_avail.saturating_sub(effects.cu_avail), expected_cus);
+
+    effects.resulting_accounts
+}
+
+fn add_required_accounts(accounts: &mut Vec<(Pubkey, Account)>, program_id: &Pubkey) {
+    let required = [
+        Some((
+            sysvar::clock::id(),
+            create_sysvar_account(&Clock::default()).into(),
+        )),
+        Some((
+            sysvar::rent::id(),
+            create_sysvar_account(&Rent::default()).into(),
+        )),
+        keyed_account_for_builtin_pubkey(program_id),
+    ];
+    for (address, account) in required.into_iter().flatten() {
+        if !accounts.iter().any(|(key, _)| *key == address) {
+            accounts.push((address, account));
+        }
+    }
 }
 
 pub fn process_instruction_as_one_arg(
