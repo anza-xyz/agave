@@ -1,13 +1,14 @@
 use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
-        deserialize_vote_state_for_test, process_instruction, process_instruction_with_cu_check,
-        vote_state_size_of,
+        create_sysvar_account, deserialize_vote_state_for_test, process_instruction,
+        process_instruction_with_cu_check, vote_state_size_of,
     },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_instruction::AccountMeta,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
+    solana_rent::Rent,
     solana_sdk_ids::sysvar,
     solana_vote_interface::state::{
         BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE,
@@ -154,7 +155,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         AccountSharedData::empty(0, &solana_sdk_ids::system_program::id());
     let inflation_rewards_commission_bps = 1_234;
     let block_revenue_commission_bps = 5_678;
-    let instruction_data = wincode::serialize(&VoteInstruction::InitializeAccountV2(VoteInitV2 {
+    let vote_init = VoteInitV2 {
         node_pubkey,
         authorized_voter,
         authorized_voter_bls_pubkey: bls_pubkey,
@@ -162,8 +163,9 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         authorized_withdrawer,
         inflation_rewards_commission_bps,
         block_revenue_commission_bps,
-    }))
-    .unwrap();
+    };
+    let instruction_data =
+        wincode::serialize(&VoteInstruction::InitializeAccountV2(vote_init)).unwrap();
     let mut instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -272,10 +274,17 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         block_revenue_collector,
     );
 
-    // reinit should fail
-    process_instruction(
+    // reinit should fail, and the existing state must be untouched
+    let reinit_instruction_data =
+        wincode::serialize(&VoteInstruction::InitializeAccountV2(VoteInitV2 {
+            inflation_rewards_commission_bps: 4_321,
+            block_revenue_commission_bps: 8_765,
+            ..vote_init
+        }))
+        .unwrap();
+    let reinit_accounts = process_instruction(
         features,
-        &instruction_data,
+        &reinit_instruction_data,
         vec![
             (vote_pubkey, accounts[0].clone()),
             (node_pubkey, accounts[1].clone()),
@@ -293,6 +302,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         instruction_accounts.clone(),
         Err(InstructionError::AccountAlreadyInitialized),
     );
+    assert_eq!(reinit_accounts[0].data(), accounts[0].data());
 
     // init should fail, account is too big
     process_instruction(
@@ -319,9 +329,34 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         Err(InstructionError::InvalidAccountData),
     );
 
+    // init should fail, not a valid vote state
+    process_instruction(
+        features,
+        &instruction_data,
+        vec![
+            (
+                vote_pubkey,
+                AccountSharedData::new_with_data(100, vec![0xFF; vote_state_size_of()], &id()),
+            ),
+            (node_pubkey, node_account.clone()),
+            (
+                inflation_rewards_collector,
+                inflation_rewards_collector_account.clone(),
+            ),
+            (
+                block_revenue_collector,
+                block_revenue_collector_account.clone(),
+            ),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
+        ],
+        instruction_accounts.clone(),
+        Err(InstructionError::InvalidAccountData),
+    );
+
     // init should fail, node_pubkey didn't sign the transaction
     instruction_accounts[1].is_signer = false;
-    process_instruction(
+    let accounts = process_instruction(
         features,
         &instruction_data,
         vec![
@@ -341,6 +376,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
+    assert_eq!(accounts[0].data(), vote_account.data()); // Still uninitialized
     instruction_accounts[1].is_signer = true;
 
     // init should fail, fewer than 4 instruction accounts
@@ -360,6 +396,52 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
         instruction_accounts[..3].to_vec(),
         Err(InstructionError::MissingAccount),
     );
+
+    // init should pass with the inflation rewards collector aliased to the
+    // vote account.
+    let mut aliased_instruction_accounts = instruction_accounts.clone();
+    aliased_instruction_accounts[2].pubkey = vote_pubkey;
+    let accounts = process_instruction_with_cu_check(
+        features,
+        &instruction_data,
+        vec![
+            (vote_pubkey, vote_account.clone()),
+            (node_pubkey, node_account.clone()),
+            (
+                block_revenue_collector,
+                block_revenue_collector_account.clone(),
+            ),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
+        ],
+        aliased_instruction_accounts,
+        Ok(()),
+        DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+    );
+    assert_v4_fields(&accounts[0], vote_pubkey, block_revenue_collector);
+
+    // init should pass with the block revenue collector aliased to the vote
+    // account.
+    let mut aliased_instruction_accounts = instruction_accounts.clone();
+    aliased_instruction_accounts[3].pubkey = vote_pubkey;
+    let accounts = process_instruction_with_cu_check(
+        features,
+        &instruction_data,
+        vec![
+            (vote_pubkey, vote_account.clone()),
+            (node_pubkey, node_account.clone()),
+            (
+                inflation_rewards_collector,
+                inflation_rewards_collector_account.clone(),
+            ),
+            (sysvar::rent::id(), create_default_rent_account()),
+            (sysvar::clock::id(), create_default_clock_account()),
+        ],
+        aliased_instruction_accounts,
+        Ok(()),
+        DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+    );
+    assert_v4_fields(&accounts[0], inflation_rewards_collector, vote_pubkey);
 
     // init should pass with both collectors aliased to the vote account.
     let mut aliased_instruction_accounts = instruction_accounts.clone();
@@ -455,11 +537,11 @@ fn test_initialize_vote_account_v2_bad_proof_of_possession() {
             is_writable: true,
         },
     ];
-    process_instruction_with_cu_check(
+    let accounts = process_instruction_with_cu_check(
         VoteProgramFeatures::all_enabled(),
         &instruction_with_bad_pop,
         vec![
-            (vote_pubkey, vote_account),
+            (vote_pubkey, vote_account.clone()),
             (node_pubkey, node_account),
             (
                 inflation_rewards_collector,
@@ -476,6 +558,123 @@ fn test_initialize_vote_account_v2_bad_proof_of_possession() {
         Err(InstructionError::InvalidArgument),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
+    assert_eq!(accounts[0].data(), vote_account.data()); // Still uninitialized
+}
+
+#[test]
+fn test_initialize_vote_account_v2_bad_collector() {
+    // Per SIMD-0464, both collector accounts are validated with the same
+    // checks as `UpdateCommissionCollector` (SIMD-0232).
+    const INFLATION_REWARDS_COLLECTOR_INDEX: usize = 2;
+    const BLOCK_REVENUE_COLLECTOR_INDEX: usize = 3;
+
+    let rent = Rent::default();
+    let vote_pubkey = solana_pubkey::new_rand();
+    let vote_account = AccountSharedData::new_with_data(
+        rent.minimum_balance(VoteStateV4::size_of()),
+        vec![0; VoteStateV4::size_of()],
+        &id(),
+    );
+    let node_pubkey = solana_pubkey::new_rand();
+    let (bls_pubkey, bls_proof_of_possession) =
+        create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+    let instruction_data = wincode::serialize(&VoteInstruction::InitializeAccountV2(VoteInitV2 {
+        node_pubkey,
+        authorized_voter: vote_pubkey,
+        authorized_withdrawer: vote_pubkey,
+        authorized_voter_bls_pubkey: bls_pubkey,
+        authorized_voter_bls_proof_of_possession: bls_proof_of_possession,
+        ..Default::default()
+    }))
+    .unwrap();
+    let valid_collector_account = || {
+        AccountSharedData::empty(
+            rent.minimum_balance(0),
+            &solana_sdk_ids::system_program::id(),
+        )
+    };
+
+    // Transaction accounts are ordered to match the instruction accounts.
+    let transaction_accounts = vec![
+        (vote_pubkey, vote_account.clone()),
+        (node_pubkey, AccountSharedData::default()),
+        (solana_pubkey::new_rand(), valid_collector_account()),
+        (solana_pubkey::new_rand(), valid_collector_account()),
+        (sysvar::rent::id(), create_sysvar_account(&rent)),
+        (sysvar::clock::id(), create_default_clock_account()),
+    ];
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: node_pubkey,
+            is_signer: true,
+            is_writable: false,
+        },
+        AccountMeta {
+            pubkey: transaction_accounts[INFLATION_REWARDS_COLLECTOR_INDEX].0,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: transaction_accounts[BLOCK_REVENUE_COLLECTOR_INDEX].0,
+            is_signer: false,
+            is_writable: true,
+        },
+    ];
+
+    // Collector checks run before proof of possession verification, so only
+    // the default CUs are charged.
+    let fail_with_bad_collector =
+        |collector_index: usize,
+         collector_account: AccountSharedData,
+         collector_is_writable: bool,
+         expected_error: InstructionError| {
+            let mut transaction_accounts = transaction_accounts.clone();
+            transaction_accounts[collector_index].1 = collector_account;
+            let mut instruction_accounts = instruction_accounts.clone();
+            instruction_accounts[collector_index].is_writable = collector_is_writable;
+            let accounts = process_instruction(
+                VoteProgramFeatures::all_enabled(),
+                &instruction_data,
+                transaction_accounts,
+                instruction_accounts,
+                Err(expected_error),
+            );
+            assert_eq!(accounts[0].data(), vote_account.data()); // Still uninitialized
+        };
+
+    for collector_index in [
+        INFLATION_REWARDS_COLLECTOR_INDEX,
+        BLOCK_REVENUE_COLLECTOR_INDEX,
+    ] {
+        // Should fail - collector not system program owned.
+        fail_with_bad_collector(
+            collector_index,
+            AccountSharedData::empty(rent.minimum_balance(0), &Pubkey::new_unique()),
+            true,
+            InstructionError::InvalidAccountOwner,
+        );
+
+        // Should fail - collector not rent-exempt.
+        fail_with_bad_collector(
+            collector_index,
+            AccountSharedData::empty(0, &solana_sdk_ids::system_program::id()),
+            true,
+            InstructionError::InsufficientFunds,
+        );
+
+        // Should fail - collector not writable (reserved account check).
+        fail_with_bad_collector(
+            collector_index,
+            valid_collector_account(),
+            false,
+            InstructionError::InvalidArgument,
+        );
+    }
 }
 
 #[test]

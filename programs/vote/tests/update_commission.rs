@@ -13,7 +13,11 @@ use {
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
     solana_vote_interface::instruction::CommissionKind,
-    solana_vote_program::vote_instruction::VoteInstruction,
+    solana_vote_program::{
+        id,
+        vote_instruction::VoteInstruction,
+        vote_state::{VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions},
+    },
 };
 
 mod common;
@@ -53,6 +57,13 @@ fn test_vote_update_commission() {
         ..Default::default()
     };
 
+    let (original_inflation_rewards_collector, original_block_revenue_collector) = {
+        let vote_state =
+            deserialize_vote_state_for_test(transaction_accounts[0].1.data(), &vote_pubkey);
+        let v4 = vote_state.as_ref_v4();
+        (v4.inflation_rewards_collector, v4.block_revenue_collector)
+    };
+
     // should pass
     let accounts = process_instruction(
         features,
@@ -63,6 +74,15 @@ fn test_vote_update_commission() {
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
     assert_eq!(vote_state.commission(), 200);
+    // Collectors are untouched.
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_collector,
+        original_inflation_rewards_collector,
+    );
+    assert_eq!(
+        vote_state.as_ref_v4().block_revenue_collector,
+        original_block_revenue_collector,
+    );
 
     // should pass
     let accounts = process_instruction(
@@ -248,6 +268,69 @@ fn test_vote_update_commission_bps() {
     let stored_commission_bps = get_commission_bps(&accounts[0], &CommissionKind::InflationRewards);
     assert_eq!(stored_commission_bps, original_commission_bps); // Matches original
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
+}
+
+#[test]
+fn test_vote_update_commission_bps_sequential_updates() {
+    // Unlike `UpdateCommission`, SIMD-0291 has no timing restrictions (per
+    // SIMD-0249). Updates are always allowed regardless of epoch position.
+    let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
+        create_test_account_with_authorized();
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: authorized_withdrawer,
+            is_signer: true,
+            is_writable: false,
+        },
+    ];
+
+    let mut commission_bps_roundtrip = |commission_bps: u16| {
+        for kind in [
+            CommissionKind::InflationRewards,
+            CommissionKind::BlockRevenue,
+        ] {
+            let accounts = process_instruction(
+                VoteProgramFeatures::all_enabled(),
+                &wincode::serialize(&VoteInstruction::UpdateCommissionBps {
+                    commission_bps,
+                    kind,
+                })
+                .unwrap(),
+                vec![
+                    (vote_pubkey, vote_account.clone()),
+                    (authorized_withdrawer, AccountSharedData::default()),
+                ],
+                instruction_accounts.clone(),
+                Ok(()),
+            );
+            vote_account = accounts[0].clone();
+        }
+        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_commission_bps,
+            commission_bps,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().block_revenue_commission_bps,
+            commission_bps,
+        );
+    };
+
+    // There's no timing check for SIMD-0291, so just go back and forth
+    // with new values.
+    commission_bps_roundtrip(1_100); // Increase to 11%
+    commission_bps_roundtrip(5_000); // Increase to 50%
+    commission_bps_roundtrip(4_400); // Decrease to 44%
+    commission_bps_roundtrip(4_600); // Increase to 46%
+
+    // Values > 10,000 bps are allowed at program level.
+    commission_bps_roundtrip(15_000); // 150%
+    commission_bps_roundtrip(50_000); // 500%
 }
 
 #[test]
@@ -661,4 +744,159 @@ fn test_vote_update_commission_collector() {
         get_commission_collector(&accounts[0], CommissionKind::BlockRevenue),
         original_block_revenue_collector, // Unchanged
     );
+}
+
+#[test]
+fn test_vote_update_commission_collector_v3_to_v4_conversion() {
+    // Updating one collector on a V3 account converts it to V4, so the other
+    // collector is written with its V4 conversion default
+    // (`inflation_rewards_collector` = vote account, `block_revenue_collector`
+    // = node pubkey).
+    let vote_pubkey = Pubkey::new_unique();
+    let node_pubkey = Pubkey::new_unique();
+    let authorized_withdrawer = Pubkey::new_unique();
+    let v3 = VoteStateV3::new(
+        &VoteInit {
+            node_pubkey,
+            authorized_voter: Pubkey::new_unique(),
+            authorized_withdrawer,
+            commission: 10,
+        },
+        &Clock::default(),
+    );
+
+    let rent = Rent::default();
+    let v4_size = VoteStateV4::size_of();
+    let mut v3_data = vec![0; v4_size];
+    wincode::serialize_into(&mut v3_data[..], &VoteStateVersions::V3(Box::new(v3))).unwrap();
+    let v3_vote_account =
+        AccountSharedData::new_with_data(rent.minimum_balance(v4_size), v3_data, &id());
+
+    let new_collector_pubkey = Pubkey::new_unique();
+    let new_collector_account = AccountSharedData::empty(
+        rent.minimum_balance(0),
+        &solana_sdk_ids::system_program::id(),
+    );
+
+    let transaction_accounts = vec![
+        (vote_pubkey, v3_vote_account),
+        (new_collector_pubkey, new_collector_account),
+        (authorized_withdrawer, AccountSharedData::default()),
+        (sysvar::rent::id(), create_sysvar_account(&rent)),
+    ];
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: new_collector_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: authorized_withdrawer,
+            is_signer: true,
+            is_writable: false,
+        },
+    ];
+
+    for (kind, expected_inflation_rewards_collector, expected_block_revenue_collector) in [
+        (
+            CommissionKind::InflationRewards,
+            new_collector_pubkey,
+            node_pubkey, // V4 default
+        ),
+        (
+            CommissionKind::BlockRevenue,
+            vote_pubkey, // V4 default
+            new_collector_pubkey,
+        ),
+    ] {
+        let accounts = process_instruction(
+            VoteProgramFeatures::default(),
+            &wincode::serialize(&VoteInstruction::UpdateCommissionCollector(kind)).unwrap(),
+            transaction_accounts.clone(),
+            instruction_accounts.clone(),
+            Ok(()),
+        );
+        let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_collector,
+            expected_inflation_rewards_collector,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().block_revenue_collector,
+            expected_block_revenue_collector,
+        );
+    }
+}
+
+#[test]
+fn test_vote_update_commission_collector_invalid_vote_state() {
+    let vote_pubkey = Pubkey::new_unique();
+    let authorized_withdrawer = Pubkey::new_unique();
+    let rent = Rent::default();
+
+    let new_collector_pubkey = Pubkey::new_unique();
+    let new_collector_account = AccountSharedData::empty(
+        rent.minimum_balance(0),
+        &solana_sdk_ids::system_program::id(),
+    );
+
+    let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommissionCollector(
+        CommissionKind::InflationRewards,
+    ))
+    .unwrap();
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: new_collector_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: authorized_withdrawer,
+            is_signer: true,
+            is_writable: false,
+        },
+    ];
+
+    // Vote account data holding only the version discriminant and a short,
+    // undecodable body.
+    let fail_with_variant = |variant: u32| {
+        let mut data = vec![0u8; 8];
+        data[..4].copy_from_slice(&variant.to_le_bytes());
+        let vote_account =
+            AccountSharedData::new_with_data(rent.minimum_balance(data.len()), data, &id());
+        process_instruction(
+            VoteProgramFeatures::default(),
+            &instruction_data,
+            vec![
+                (vote_pubkey, vote_account),
+                (new_collector_pubkey, new_collector_account.clone()),
+                (authorized_withdrawer, AccountSharedData::default()),
+                (sysvar::rent::id(), create_sysvar_account(&rent)),
+            ],
+            instruction_accounts.clone(),
+            Err(InstructionError::InvalidAccountData),
+        );
+    };
+
+    // Should fail - V0_23_5 not supported.
+    fail_with_variant(0);
+
+    // Should fail - Invalid V1_14_11 state.
+    fail_with_variant(1);
+
+    // Should fail - Invalid V3 state.
+    fail_with_variant(2);
+
+    // Should fail - Invalid V4 state.
+    fail_with_variant(3);
 }

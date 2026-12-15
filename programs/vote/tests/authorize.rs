@@ -281,6 +281,11 @@ fn test_authorize_voter_with_bls() {
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
+    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    assert_eq!(
+        vote_state.as_ref_v4().bls_pubkey_compressed,
+        Some(bls_pubkey)
+    );
 
     // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
     transaction_accounts[0] = (vote_pubkey, accounts[0].clone());
@@ -293,7 +298,18 @@ fn test_authorize_voter_with_bls() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
 
-    // should pass, verify authorized_voter_pubkey can authorize authorized_voter_pubkey ;)
+    // should pass, verify authorized_voter_pubkey can authorize authorized_voter_pubkey
+    // while rotating to a new BLS pubkey
+    let (new_bls_pubkey, new_bls_proof_of_possession) =
+        create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+    let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
+        authorized_voter_pubkey,
+        VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+            bls_pubkey: new_bls_pubkey,
+            bls_proof_of_possession: new_bls_proof_of_possession,
+        }),
+    ))
+    .unwrap();
     instruction_accounts[0].is_signer = false;
     instruction_accounts.push(AccountMeta {
         pubkey: authorized_voter_pubkey,
@@ -309,13 +325,18 @@ fn test_authorize_voter_with_bls() {
     };
     let clock_account = create_sysvar_account(&clock);
     transaction_accounts[1] = (sysvar::clock::id(), clock_account);
-    process_instruction_with_cu_check(
+    let accounts = process_instruction_with_cu_check(
         features,
         &instruction_data,
         transaction_accounts.clone(),
         instruction_accounts.clone(),
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+    );
+    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    assert_eq!(
+        vote_state.as_ref_v4().bls_pubkey_compressed,
+        Some(new_bls_pubkey)
     );
     instruction_accounts[0].is_signer = true;
     instruction_accounts.pop();
@@ -349,23 +370,50 @@ fn test_authorize_voter_with_bls_bad_proof_of_possession() {
         },
     ];
 
-    // Test that bad proof of possession fails authorization
-    let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
-        authorized_voter_pubkey,
-        VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-            bls_pubkey: [1u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-            bls_proof_of_possession: [2u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
-        }),
-    ))
-    .unwrap();
-    process_instruction_with_cu_check(
-        VoteProgramFeatures::default(),
-        &instruction_data,
-        transaction_accounts,
-        instruction_accounts,
-        Err(InstructionError::InvalidArgument),
-        DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+    // Proof of possession verification CUs are charged even on failure.
+    let fail_with_bls_args = |bls_pubkey, bls_proof_of_possession| {
+        let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
+            authorized_voter_pubkey,
+            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                bls_pubkey,
+                bls_proof_of_possession,
+            }),
+        ))
+        .unwrap();
+        process_instruction_with_cu_check(
+            VoteProgramFeatures::default(),
+            &instruction_data,
+            transaction_accounts.clone(),
+            instruction_accounts.clone(),
+            Err(InstructionError::InvalidArgument),
+            DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+        );
+    };
+
+    // Should fail - all-zero BLS pubkey and proof of possession.
+    fail_with_bls_args(
+        [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+        [0u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
     );
+
+    // Should fail - garbage BLS pubkey and proof of possession.
+    fail_with_bls_args(
+        [1u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+        [2u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+    );
+
+    // Should fail - random garbage BLS pubkey and proof of possession.
+    fail_with_bls_args(
+        [0xAB; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+        [0xCD; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+    );
+
+    // Should fail - valid BLS pubkey but proof of possession for the wrong
+    // vote account (replay).
+    let other_vote_pubkey = Pubkey::new_unique();
+    let (other_bls_pubkey, other_bls_proof_of_possession) =
+        create_bls_pubkey_and_proof_of_possession(&other_vote_pubkey);
+    fail_with_bls_args(other_bls_pubkey, other_bls_proof_of_possession);
 }
 
 // Tests (and essentially documents) BLS pubkey rotation characteristics
@@ -721,4 +769,89 @@ fn test_vote_authorize_checked() {
         instruction_accounts,
         Ok(()),
     );
+}
+
+#[test]
+fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let inflation_rewards_collector = solana_pubkey::new_rand();
+    let block_revenue_collector = solana_pubkey::new_rand();
+    let pending_delegator_rewards = 1_000;
+
+    let mut vote_state = VoteStateV4::new_with_defaults(
+        &vote_pubkey,
+        &VoteInit {
+            node_pubkey: solana_pubkey::new_rand(),
+            authorized_voter: vote_pubkey,
+            authorized_withdrawer: vote_pubkey,
+            commission: 0,
+        },
+        &Clock::default(),
+    );
+    vote_state.inflation_rewards_collector = inflation_rewards_collector;
+    vote_state.block_revenue_collector = block_revenue_collector;
+    vote_state.pending_delegator_rewards = pending_delegator_rewards;
+    let vote_account = AccountSharedData::new_data_with_space(
+        Rent::default().minimum_balance(VoteStateV4::size_of()) + pending_delegator_rewards,
+        &VoteStateVersions::V4(Box::new(vote_state)),
+        VoteStateV4::size_of(),
+        &id(),
+    )
+    .unwrap();
+
+    let (bls_pubkey, bls_proof_of_possession) =
+        create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+
+    for (vote_authorize, expected_cus) in [
+        (VoteAuthorize::Voter, DEFAULT_COMPUTE_UNITS),
+        (VoteAuthorize::Withdrawer, DEFAULT_COMPUTE_UNITS),
+        (
+            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                bls_pubkey,
+                bls_proof_of_possession,
+            }),
+            DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+        ),
+    ] {
+        let accounts = process_instruction_with_cu_check(
+            VoteProgramFeatures::default(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                solana_pubkey::new_rand(),
+                vote_authorize,
+            ))
+            .unwrap(),
+            vec![
+                (vote_pubkey, vote_account.clone()),
+                (sysvar::clock::id(), create_default_clock_account()),
+            ],
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            Ok(()),
+            expected_cus,
+        );
+
+        let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_collector,
+            inflation_rewards_collector,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().block_revenue_collector,
+            block_revenue_collector,
+        );
+        assert_eq!(
+            vote_state.as_ref_v4().pending_delegator_rewards,
+            pending_delegator_rewards,
+        );
+    }
 }
