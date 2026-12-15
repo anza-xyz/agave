@@ -29,7 +29,7 @@ type CompletedReads<T> = VecDeque<Completed<T>>;
 
 struct ReadOp<T>(Option<Read<T>>);
 
-/// Each read is pushed, completes in any order and is then taken with `pop_completed`.
+/// Each read is pushed, completes in any order and is then handled in `reap`.
 pub struct RingFileReader<T> {
     ring: Ring<CompletedReads<T>, ReadOp<T>>,
 }
@@ -78,14 +78,30 @@ impl<T> RingFileReader<T> {
         self.ring.submit_and_wait(1, Some(timeout)).map(|_| ())
     }
 
-    /// Takes the reads that completed, so they are ready for `pop_completed`
-    pub fn reap(&mut self) -> io::Result<()> {
-        self.ring.process_completions()
-    }
-
-    /// Takes the oldest completed read, its buffer
-    pub fn pop_completed(&mut self) -> Option<Completed<T>> {
-        self.ring.context_mut().pop_front()
+    /// Pops read completions and calls on_read callback. If on_read returns another read,
+    /// the new read is enqueued.
+    pub fn reap(
+        &mut self,
+        mut on_read: impl FnMut(Completed<T>) -> Option<Read<T>>,
+    ) -> io::Result<()> {
+        loop {
+            self.ring.process_completions()?;
+            let mut pushed_next = false;
+            while let Some(completed) = self.ring.context_mut().pop_front() {
+                if let Some(next) = on_read(completed) {
+                    // the completed read's slot is free, so there is room for the next
+                    self.ring
+                        .try_push(ReadOp(Some(next)))
+                        .ok()
+                        .expect("a completed read leaves room for the next");
+                    pushed_next = true;
+                }
+            }
+            if !pushed_next {
+                return Ok(());
+            }
+            self.ring.submit()?;
+        }
     }
 
     /// Waits for every read in flight to complete
@@ -165,14 +181,27 @@ mod tests {
         file
     }
 
+    /// Takes the reads that completed
+    fn collect_completed(reader: &mut RingFileReader<u64>, completed: &mut CompletedReads<u64>) {
+        reader
+            .reap(|read| {
+                completed.push_back(read);
+                None
+            })
+            .unwrap();
+    }
+
     /// Waits for a read to complete
-    fn wait_for_completed(reader: &mut RingFileReader<u64>) -> Completed<u64> {
+    fn wait_for_completed(
+        reader: &mut RingFileReader<u64>,
+        completed: &mut CompletedReads<u64>,
+    ) -> Completed<u64> {
         loop {
-            if let Some(completed) = reader.pop_completed() {
-                return completed;
+            if let Some(read) = completed.pop_front() {
+                return read;
             }
             reader.submit_and_wait(Duration::from_millis(10)).unwrap();
-            reader.reap().unwrap();
+            collect_completed(reader, completed);
         }
     }
 
@@ -180,6 +209,7 @@ mod tests {
     fn test_read() {
         let file = new_test_file();
         let mut reader = RingFileReader::new(4).unwrap();
+        let mut completed = VecDeque::new();
         assert!(
             reader
                 .try_push(Read {
@@ -193,17 +223,18 @@ mod tests {
                 .is_ok()
         );
 
-        let completion = wait_for_completed(&mut reader);
+        let completion = wait_for_completed(&mut reader, &mut completed);
         assert!(completion.res.is_ok());
         assert_eq!(completion.token, 5);
         assert_eq!(completion.buf, expected_bytes(100, 300));
-        assert!(reader.pop_completed().is_none());
+        assert!(completed.is_empty());
     }
 
     #[test]
     fn test_read_past_end_of_file() {
         let file = new_test_file();
         let mut reader = RingFileReader::new(4).unwrap();
+        let mut completed = VecDeque::new();
         // only the first 100 bytes are in the file
         assert!(
             reader
@@ -217,7 +248,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        let completion = wait_for_completed(&mut reader);
+        let completion = wait_for_completed(&mut reader, &mut completed);
         assert_eq!(
             completion.res.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
@@ -236,11 +267,56 @@ mod tests {
                 })
                 .is_ok()
         );
-        let completion = wait_for_completed(&mut reader);
+        let completion = wait_for_completed(&mut reader, &mut completed);
         assert_eq!(
             completion.res.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn test_next_read() {
+        const READ_LEN: usize = 64;
+        let file = new_test_file();
+        // room for one read, so the next read takes the slot of the first
+        let mut reader = RingFileReader::new(1).unwrap();
+        assert!(
+            reader
+                .try_push(Read {
+                    fd: file.as_raw_fd(),
+                    offset: 0,
+                    len: READ_LEN,
+                    buf: Vec::with_capacity(READ_LEN),
+                    use_iowq_thread: false,
+                    token: 0,
+                })
+                .is_ok()
+        );
+
+        let mut last = None;
+        while last.is_none() {
+            reader.submit_and_wait(Duration::from_millis(10)).unwrap();
+            reader
+                .reap(|read| {
+                    assert!(read.res.is_ok());
+                    if read.token == 1 {
+                        last = Some(read);
+                        return None;
+                    }
+                    assert_eq!(read.buf, expected_bytes(0, READ_LEN));
+                    // read elsewhere into the same buffer
+                    Some(Read {
+                        fd: file.as_raw_fd(),
+                        offset: 1000,
+                        len: READ_LEN,
+                        buf: read.buf,
+                        use_iowq_thread: false,
+                        token: 1,
+                    })
+                })
+                .unwrap();
+        }
+        assert_eq!(last.unwrap().buf, expected_bytes(1000, READ_LEN));
     }
 
     #[test]
@@ -250,6 +326,7 @@ mod tests {
         const READ_LEN: usize = 64;
         let file = new_test_file();
         let mut reader = RingFileReader::new(MAX_IN_FLIGHT).unwrap();
+        let mut completed = VecDeque::new();
         for index in 0..NUM_READS {
             let mut read = Read {
                 fd: file.as_raw_fd(),
@@ -263,18 +340,18 @@ mod tests {
             while let Err(full) = reader.try_push(read) {
                 read = full;
                 reader.submit_and_wait(Duration::from_millis(10)).unwrap();
-                reader.reap().unwrap();
+                collect_completed(&mut reader, &mut completed);
             }
         }
 
         for _ in 0..NUM_READS {
-            let completion = wait_for_completed(&mut reader);
+            let completion = wait_for_completed(&mut reader, &mut completed);
             assert!(completion.res.is_ok());
             assert_eq!(
                 completion.buf,
                 expected_bytes(completion.token as usize, READ_LEN)
             );
         }
-        assert!(reader.pop_completed().is_none());
+        assert!(completed.is_empty());
     }
 }
