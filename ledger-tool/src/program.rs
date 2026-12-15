@@ -525,26 +525,20 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     )
     .unwrap();
 
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(regions)
-    .collect::<Vec<_>>();
     let program = matches.value_of("PROGRAM").unwrap();
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
+    const PROGRAM_REGIONS: usize = 4;
     let mut memory_mapping = MemoryMapping::new(
-        regions.len(),
+        PROGRAM_REGIONS.saturating_add(regions.len()),
         verified_executable.get_config(),
         verified_executable.get_sbpf_version(),
     );
     // SAFETY: the regions point to memory that outlives the mapping.
     for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
         .iter_mut()
+        .skip(PROGRAM_REGIONS)
         .zip(regions)
     {
         *slot = region;

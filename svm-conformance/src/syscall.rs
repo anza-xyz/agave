@@ -270,17 +270,27 @@ unsafe fn create_memory_mapping(
     } else {
         MM_BYTECODE_START
     };
-    let regions = [
+    let program_regions = [
         MemoryRegion::new(rodata.as_slice() as *const [u8], rodata_start),
         MemoryRegion::new(stack.as_slice_mut() as *mut [u8], MM_STACK_START),
         MemoryRegion::new(heap.as_slice_mut() as *mut [u8], MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(input_memory_regions)
-    .collect();
-    unsafe {
-        MemoryMapping::from_regions(regions, config, sbpf_version).expect("failed to create memory mapping")
+    ];
+    let mut mapping = MemoryMapping::new(
+        program_regions.len().saturating_add(input_memory_regions.len()),
+        config,
+        sbpf_version,
+    );
+    // SAFETY: contract delegated to the caller.
+    for (slot, region) in unsafe { mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(program_regions.into_iter().chain(input_memory_regions))
+    {
+        *slot = region;
     }
+    mapping
+        .initialize()
+        .expect("failed to create memory mapping");
+    mapping
 }
 
 fn extract_input_data_regions(
