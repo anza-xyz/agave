@@ -84,6 +84,20 @@ default_cargo_audit_extra_args=(
   # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
   # feature, which nothing enables.
   --ignore RUSTSEC-2026-0620
+
+  # Crate:     ecdsa
+  # Version:   0.17.0
+  # Title:     P-521 prehash signing reuses the RFC 6979 nonce and discloses the private key
+  # Date:      2026-12-09
+  # ID:        RUSTSEC-2026-0675
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0675
+  # Severity:  7.4 (high)
+  # Solution:  Upgrade to >=0.17.1
+  # Agave Ok:  ecdsa 0.17.0 is pulled in via k256 for secp256k1 operations only.
+  # Agave never uses P-521 or prehash signing, so the vulnerable code path is
+  # unreachable. The proper fix is upgrading ecdsa, which requires bumping the
+  # elliptic-curve dependency chain.
+  --ignore RUSTSEC-2026-0675
 )
 
 xtask_cargo_audit_extra_args=(
