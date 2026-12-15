@@ -54,7 +54,7 @@ use {
         instruction::SVMInstruction,
         svm_message::{SVMMessage, SVMStaticMessage},
     },
-    solana_svm_type_overrides::sync::{Arc, RwLock},
+    solana_svm_type_overrides::sync::Arc,
     solana_system_interface::{instruction as system_instruction, program as system_program},
     solana_system_transaction as system_transaction,
     solana_sysvar::rent::Rent,

@@ -643,7 +643,7 @@ mod tests {
         solana_sbpf::program::BuiltinProgram,
         solana_svm_type_overrides::{
             sync::{
-                Arc, RwLock,
+                Arc,
                 atomic::{AtomicU64, Ordering},
             },
             thread,
@@ -686,12 +686,8 @@ mod tests {
         })
     }
 
-    fn new_test_cache_with_fork_graph(
-        relation: BlockRelation,
-    ) -> (ProgramCache, Arc<RwLock<TestForkGraph>>) {
-        let cache = ProgramCache::new(0);
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph { relation }));
-        (cache, fork_graph)
+    fn new_test_cache_with_fork_graph(relation: BlockRelation) -> (ProgramCache, TestForkGraph) {
+        (ProgramCache::new(0), TestForkGraph { relation })
     }
 
     fn new_test_builtin_entry(deployment_slot: Slot) -> Arc<ProgramCacheEntry> {
@@ -1646,47 +1642,47 @@ mod tests {
     #[test]
     fn test_prune_empty() {
         let mut cache = ProgramCache::new(0);
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Unrelated,
-        }));
+        };
 
-        cache.prune(0, None, &fork_graph.read().unwrap());
+        cache.prune(0, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
-        cache.prune(10, None, &fork_graph.read().unwrap());
+        cache.prune(10, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
         let mut cache = ProgramCache::new(0);
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Ancestor,
-        }));
+        };
 
-        cache.prune(0, None, &fork_graph.read().unwrap());
+        cache.prune(0, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
-        cache.prune(10, None, &fork_graph.read().unwrap());
+        cache.prune(10, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
         let mut cache = ProgramCache::new(0);
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Descendant,
-        }));
+        };
 
-        cache.prune(0, None, &fork_graph.read().unwrap());
+        cache.prune(0, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
-        cache.prune(10, None, &fork_graph.read().unwrap());
+        cache.prune(10, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
         let mut cache = ProgramCache::new(0);
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Unknown,
-        }));
+        };
 
-        cache.prune(0, None, &fork_graph.read().unwrap());
+        cache.prune(0, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
 
-        cache.prune(10, None, &fork_graph.read().unwrap());
+        cache.prune(10, None, &fork_graph);
         assert!(cache.get_flattened_entries_for_tests().is_empty());
     }
 
@@ -1707,7 +1703,7 @@ mod tests {
         );
 
         // The entry is dropped, and the key goes with it.
-        cache.prune(50, None, &fork_graph.read().unwrap());
+        cache.prune(50, None, &fork_graph);
         match &cache.index {
             IndexImplementation::V1 { entries, .. } => assert!(!entries.contains_key(&emptied)),
         }
@@ -1725,7 +1721,6 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[30, 50, 70]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
@@ -1747,7 +1742,7 @@ mod tests {
         assert!(Arc::ptr_eq(slot_versions.first().unwrap(), &below));
         assert!(Arc::ptr_eq(slot_versions.get(1).unwrap(), &above));
 
-        cache.prune(50, None, &fork_graph.read().unwrap());
+        cache.prune(50, None, &fork_graph);
 
         // Both survive, and in the order they were in.
         let slot_versions = cache.get_slot_versions_for_tests(&program_id);
@@ -1766,7 +1761,6 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[10, 20, 30, 50, 70]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
@@ -1802,7 +1796,7 @@ mod tests {
         assert!(Arc::ptr_eq(slot_versions.get(2).unwrap(), &below));
         assert!(Arc::ptr_eq(slot_versions.get(3).unwrap(), &above));
 
-        cache.prune(50, None, &fork_graph.read().unwrap());
+        cache.prune(50, None, &fork_graph);
 
         // The entries at 10 and 20 have been redeployed over by the one at 30,
         // so they go, and nothing was on another environment to exempt them.
@@ -1843,7 +1837,7 @@ mod tests {
         assert_eq!(slot_versions.len(), 1);
         assert!(Arc::ptr_eq(slot_versions.first().unwrap(), &entry));
 
-        cache.prune(20, None, &fork_graph.read().unwrap());
+        cache.prune(20, None, &fork_graph);
 
         // `Unknown` means the graph cannot say the entry belongs to this fork,
         // but the `deployment_slot <= latest_root_slot` fallback keeps it
@@ -1879,7 +1873,7 @@ mod tests {
         assert_eq!(slot_versions.len(), 1);
         assert!(Arc::ptr_eq(slot_versions.first().unwrap(), &orphan));
 
-        cache.prune(50, None, &fork_graph.read().unwrap());
+        cache.prune(50, None, &fork_graph);
 
         // Past the root there is no `deployment_slot <= latest_root_slot`
         // fallback to keep it, so the entry the graph cannot place goes.
@@ -1890,9 +1884,9 @@ mod tests {
     #[test]
     fn test_prune_tombstones() {
         let env = get_mock_program_runtime_environment();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Ancestor,
-        }));
+        };
 
         let program1 = Pubkey::new_unique();
         let entries = [
@@ -1916,11 +1910,7 @@ mod tests {
             // Test that multiple entries prevent pruning
             cache.assign_program(&env, program1, 10, new_test_entry(10));
             cache.assign_program(&env, program1, entry.deployment_slot, Arc::clone(entry));
-            cache.prune(
-                MAX_TOMBSTONE_AGE_IN_SLOTS,
-                None,
-                &fork_graph.read().unwrap(),
-            );
+            cache.prune(MAX_TOMBSTONE_AGE_IN_SLOTS, None, &fork_graph);
             let slot_versions = cache.get_slot_versions_for_tests(&program1);
             assert_eq!(slot_versions, std::slice::from_ref(entry));
             // Test that latest_access_slot prevents pruning
@@ -1928,7 +1918,7 @@ mod tests {
                 MAX_TOMBSTONE_AGE_IN_SLOTS
                     .saturating_add(entry.latest_access_slot.load(Ordering::Relaxed)),
                 None,
-                &fork_graph.read().unwrap(),
+                &fork_graph,
             );
             let slot_versions = cache.get_slot_versions_for_tests(&program1);
             assert_eq!(slot_versions, std::slice::from_ref(entry));
@@ -1938,7 +1928,7 @@ mod tests {
                     .saturating_add(entry.latest_access_slot.load(Ordering::Relaxed))
                     .saturating_add(1),
                 None,
-                &fork_graph.read().unwrap(),
+                &fork_graph,
             );
             assert!(cache.get_flattened_entries_for_tests().is_empty());
         }
@@ -1983,7 +1973,7 @@ mod tests {
         assert!(Arc::ptr_eq(slot_versions.get(1).unwrap(), &on_env));
         assert!(Arc::ptr_eq(slot_versions.get(2).unwrap(), &closed));
 
-        cache.prune(200, None, &fork_graph.read().unwrap());
+        cache.prune(200, None, &fork_graph);
 
         // The newest entry deployed before the root is the tombstone, so
         // `first_ancestor_env` is `None`. The env-based exemption for entries
@@ -2008,7 +1998,6 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[50, 60, 100, 101]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let env = get_mock_program_runtime_environment();
         let other_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
@@ -2038,7 +2027,7 @@ mod tests {
         assert!(Arc::ptr_eq(slot_versions.get(1).unwrap(), &on_env));
         assert!(Arc::ptr_eq(slot_versions.get(2).unwrap(), &closed));
 
-        cache.prune(100, None, &fork_graph.read().unwrap());
+        cache.prune(100, None, &fork_graph);
 
         // The tombstone is kept as a descendant of the root, and never reaches
         // the arm which sets `first_ancestor_env`. So the entry at 60 is the
@@ -2057,9 +2046,9 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let new_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Ancestor,
-        }));
+        };
 
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 10, new_test_entry(10));
@@ -2073,7 +2062,7 @@ mod tests {
         // Test that there are 2 entries for the program
         assert_eq!(cache.get_slot_versions_for_tests(&program1).len(), 2);
 
-        cache.prune(21, None, &fork_graph.read().unwrap());
+        cache.prune(21, None, &fork_graph);
 
         // Test that prune didn't remove the entry, since environments are different.
         assert_eq!(cache.get_slot_versions_for_tests(&program1).len(), 2);
@@ -2084,9 +2073,9 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let new_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {
+        let fork_graph = TestForkGraph {
             relation: BlockRelation::Ancestor,
-        }));
+        };
         let program1 = Pubkey::new_unique();
 
         let old_program_old_env = Arc::new(ProgramCacheEntry {
@@ -2117,7 +2106,7 @@ mod tests {
             ]
         );
 
-        cache.prune(21, Some(new_env.clone()), &fork_graph.read().unwrap());
+        cache.prune(21, Some(new_env.clone()), &fork_graph);
         let slot_versions = cache.get_slot_versions_for_tests(&program1);
         assert_eq!(&slot_versions, &[old_program_new_env]);
         assert!(matches!(
@@ -2152,7 +2141,6 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[40, 50]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let env = get_mock_program_runtime_environment();
         let new_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
@@ -2174,7 +2162,7 @@ mod tests {
         assert_eq!(slot_versions.len(), 1);
         assert!(Arc::ptr_eq(slot_versions.first().unwrap(), &entry));
 
-        cache.prune(40, Some(new_env.clone()), &fork_graph.read().unwrap());
+        cache.prune(40, Some(new_env.clone()), &fork_graph);
 
         // Only an entry which carries an environment, and one which is not
         // the incoming one, is swept - and it is removed, not unloaded.
@@ -2208,7 +2196,6 @@ mod tests {
         let mut cache = ProgramCache::new(0);
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[0, 40, 50, 60, 70, 100]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
         let env = get_mock_program_runtime_environment();
         let new_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         let program_id = Pubkey::new_unique();
@@ -2243,7 +2230,7 @@ mod tests {
 
         // The epoch boundary. Both entries which carry an environment are on
         // the outgoing one and are swept away.
-        cache.prune(40, Some(new_env.clone()), &fork_graph.read().unwrap());
+        cache.prune(40, Some(new_env.clone()), &fork_graph);
         assert_eq!(cache.stats.prunes_environment.load(Ordering::Relaxed), 2);
         let slot_versions = cache.get_slot_versions_for_tests(&program_id);
         assert_eq!(slot_versions.len(), 1);
@@ -2288,7 +2275,7 @@ mod tests {
 
         // The `debug_assert!` guarding this runs after the pruning logic,
         // not before it.
-        cache.prune(50, None, &fork_graph.read().unwrap());
+        cache.prune(50, None, &fork_graph);
     }
 
     #[derive(Default)]
@@ -2334,11 +2321,10 @@ mod tests {
 
     fn get_entries_to_load<'a>(
         cache: &ProgramCache,
-        fork_graph: &RwLock<TestForkGraphSpecific>,
+        fork_graph: &TestForkGraphSpecific,
         loading_slot: Slot,
         keys: &'a [Pubkey],
     ) -> Vec<ProgramToLoad<'a>> {
-        let locked_fork_graph = fork_graph.read().unwrap();
         let entries = cache.get_flattened_entries_for_tests();
         keys.iter()
             .filter_map(|key| {
@@ -2348,7 +2334,7 @@ mod tests {
                     .find(|(program_id, entry)| {
                         program_id == key
                             && matches!(
-                                locked_fork_graph.relationship(entry.deployment_slot, loading_slot),
+                                fork_graph.relationship(entry.deployment_slot, loading_slot),
                                 BlockRelation::Equal | BlockRelation::Ancestor,
                             )
                     })
@@ -2406,8 +2392,6 @@ mod tests {
         fork_graph.insert_fork(&[0, 10, 20, 22]);
         fork_graph.insert_fork(&[0, 5, 11, 15, 16, 18, 19, 21, 23]);
         fork_graph.insert_fork(&[0, 5, 11, 25, 27]);
-
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 0, new_test_entry(0));
@@ -2501,7 +2485,7 @@ mod tests {
         assert_eq!(tombstone.deployment_slot, 11);
         assert!(match_slot(&extracted, &program4, 5, 11));
 
-        cache.prune(5, None, &fork_graph.read().unwrap());
+        cache.prune(5, None, &fork_graph);
 
         // Fork graph after pruning
         //                   0
@@ -2537,7 +2521,7 @@ mod tests {
         assert!(match_slot(&extracted, &program3, 25, 27));
         assert!(match_slot(&extracted, &program4, 5, 27));
 
-        cache.prune(15, None, &fork_graph.read().unwrap());
+        cache.prune(15, None, &fork_graph);
 
         // Fork graph after pruning
         //                  0
@@ -2589,8 +2573,6 @@ mod tests {
         fork_graph.insert_fork(&[0, 5, 11, 12, 15, 16, 18, 19, 21, 23]);
         fork_graph.insert_fork(&[0, 5, 11, 25, 27]);
 
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
-
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 0, new_test_entry(0));
         cache.assign_program(&env, program1, 20, new_test_entry(20));
@@ -2631,7 +2613,6 @@ mod tests {
 
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[0, 5, 11, 12]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         // The only cached entry was deployed in slot 11.
         let program = Pubkey::new_unique();
@@ -2684,8 +2665,6 @@ mod tests {
         fork_graph.insert_fork(&[0, 10, 20, 22]);
         fork_graph.insert_fork(&[0, 5, 11, 15, 16, 19, 21, 23]);
         fork_graph.insert_fork(&[0, 5, 11, 25, 27]);
-
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 0, new_test_entry(0));
@@ -2757,8 +2736,6 @@ mod tests {
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[0, 10, 20, 22]);
 
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
-
         let program1 = Pubkey::new_unique();
         cache.assign_program(
             &env,
@@ -2787,7 +2764,7 @@ mod tests {
 
     #[test_matrix((false, true))]
     fn test_extract_no_second_level(empty_second_level: bool) {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         if empty_second_level {
@@ -2815,7 +2792,7 @@ mod tests {
 
     #[test]
     fn test_extract_account_owner_mismatch() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let owned_by_v2 = new_test_entry_with_owner(
@@ -2885,7 +2862,7 @@ mod tests {
 
     #[test]
     fn test_extract_environment_mismatch() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let other_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         let program_id = Pubkey::new_unique();
@@ -2962,7 +2939,7 @@ mod tests {
 
     #[test]
     fn test_extract_unloaded_entry() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let unloaded = new_test_entry_with_owner(
@@ -3038,7 +3015,7 @@ mod tests {
         // designated delay window, we get a tombstone standing in for the
         // entry, and outside it we get the entry itself (unless it is
         // `Unloaded`).
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let entry = new_test_entry_with_owner(
@@ -3110,7 +3087,7 @@ mod tests {
         // all, and that `matches_environment` reads that as a match for any of
         // them. Therefore, the entry is handed out whichever environment is
         // asked for.
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let other_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         let program_id = Pubkey::new_unique();
@@ -3179,7 +3156,7 @@ mod tests {
         //
         // However, this test serves to document this behavior, since it causes
         // a stats bug for now and could one day become a wider footgun.
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let upcoming_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         let program_id = Pubkey::new_unique();
@@ -3252,7 +3229,7 @@ mod tests {
     #[test_case(false)]
     #[test_case(true)]
     fn test_extract_environment_filter_same_slot(other_env_first: bool) {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let other_env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         let program_id = Pubkey::new_unique();
@@ -3318,7 +3295,7 @@ mod tests {
 
     #[test_matrix((false, true))]
     fn test_extract_usage_counter(increment_usage_counter: bool) {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let entry = new_test_entry_with_owner(
@@ -3353,7 +3330,7 @@ mod tests {
 
     #[test]
     fn test_extract_usage_counter_delayed_visibility() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let entry = new_test_entry_with_owner(
@@ -3395,7 +3372,7 @@ mod tests {
 
     #[test_matrix((false, true))]
     fn test_extract_hits_and_misses(count_hits_and_misses: bool) {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let found = Pubkey::new_unique();
         let missing = Pubkey::new_unique();
@@ -3438,7 +3415,7 @@ mod tests {
 
     #[test]
     fn test_extract_hits_count_only_this_call() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         cache.assign_program(
@@ -3471,7 +3448,7 @@ mod tests {
 
     #[test]
     fn test_extract_cooperative_loading_task() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_ids = [Pubkey::new_unique(), Pubkey::new_unique()];
 
@@ -3551,7 +3528,7 @@ mod tests {
 
     #[test]
     fn test_extract_cooperative_loading_task_ordering() {
-        let (cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_ids = [Pubkey::new_unique(), Pubkey::new_unique()];
         let mut extracted = ProgramCacheForTxBatch::new(100);
@@ -3622,7 +3599,7 @@ mod tests {
         // `matches_environment` both evaluate to `true`, finally trapping and
         // breaking out on
         // `entry.deployment_slot < program_to_load.deployment_slot`.
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         assert_eq!(cache.latest_root_slot, 0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
@@ -3708,7 +3685,7 @@ mod tests {
 
         // Rooting past the entry puts it in the branch without the fork graph
         // being consulted.
-        cache.prune(200, None, &fork_graph.read().unwrap());
+        cache.prune(200, None, &fork_graph);
         assert_eq!(cache.latest_root_slot, 200);
 
         // It survives that, since the fork graph said it was an `Ancestor`.
@@ -3746,7 +3723,7 @@ mod tests {
 
         // Rooting past the entry puts it in the branch without the fork graph
         // being consulted.
-        cache.prune(200, None, &fork_graph.read().unwrap());
+        cache.prune(200, None, &fork_graph);
         assert_eq!(cache.latest_root_slot, 200);
 
         // It survives that, since the fork graph said it was an `Ancestor`.
@@ -3771,7 +3748,7 @@ mod tests {
 
     #[test]
     fn test_extract_access_slot_clamped_to_root() {
-        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let mut cache = ProgramCache::new(0);
         let env = get_mock_program_runtime_environment();
         let program_id = Pubkey::new_unique();
         let entry = new_test_entry_with_owner(
@@ -3859,13 +3836,12 @@ mod tests {
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[0, 10, 20]);
         fork_graph.insert_fork(&[0, 5]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 0, new_test_entry(0));
         cache.assign_program(&env, program1, 5, new_test_entry(5));
 
-        cache.prune(10, None, &fork_graph.read().unwrap());
+        cache.prune(10, None, &fork_graph);
 
         let keys = &[program1];
         let mut missing = get_entries_to_load(&cache, &fork_graph, 20, keys);
@@ -3900,7 +3876,6 @@ mod tests {
         let mut fork_graph = TestForkGraphSpecific::default();
         fork_graph.insert_fork(&[0, 10, 20]);
         fork_graph.insert_fork(&[0, 5, 6]);
-        let fork_graph = Arc::new(RwLock::new(fork_graph));
 
         let program1 = Pubkey::new_unique();
         cache.assign_program(&env, program1, 0, new_test_entry(0));

@@ -401,7 +401,7 @@ fn test_ebpp_epoch_transition(single_program_runtime_environment: bool) {
                     .program_runtime_environment
                     .clone(),
             ),
-            &bank_forks.read().unwrap(),
+            &*bank_forks.read().unwrap(),
         );
 
         // Unload all (which is only the entry with the new environment)

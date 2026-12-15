@@ -20,7 +20,7 @@ use {
     solana_unified_scheduler_pool::{
         DefaultTaskHandler, HandlerContext, PooledScheduler, SchedulerPool, TaskHandler,
     },
-    std::sync::{Arc, Mutex},
+    std::sync::Mutex,
 };
 
 #[test]
