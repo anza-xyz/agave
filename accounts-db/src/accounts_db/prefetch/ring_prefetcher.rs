@@ -182,7 +182,7 @@ impl RingPrefetcher {
                 .expect("a read in the reader has its state");
             // from push to completion, so it includes time queued
             let read_us = op.pushed().elapsed().as_micros() as u64;
-            self.count_read(op.is_data_read(), read_us);
+            Self::count_read(&mut self.pass_stats, op.is_data_read(), read_us);
             let (completed, meta_entry_buffer) = op.complete(read.res, read.buf);
             self.meta_entry_buffers.extend(meta_entry_buffer);
             match completed {
@@ -228,15 +228,15 @@ impl RingPrefetcher {
     }
 
     /// Counts a completed read and how long it took
-    fn count_read(&mut self, is_data_read: bool, read_us: u64) {
+    fn count_read(pass_stats: &mut PrefetchAccountsStatsSub, is_data_read: bool, read_us: u64) {
         if is_data_read {
-            self.pass_stats.num_data_reads += 1;
+            pass_stats.num_data_reads += 1;
         } else if read_us < PAGE_CACHE_READ_US {
-            self.pass_stats.num_page_cache_reads += 1;
+            pass_stats.num_page_cache_reads += 1;
         } else {
-            self.pass_stats.num_disk_reads += 1;
+            pass_stats.num_disk_reads += 1;
         }
-        self.pass_stats.read_us += read_us;
-        self.pass_stats.max_read_us = self.pass_stats.max_read_us.max(read_us);
+        pass_stats.read_us += read_us;
+        pass_stats.max_read_us = pass_stats.max_read_us.max(read_us);
     }
 }
