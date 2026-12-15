@@ -61,7 +61,7 @@ solana-system-interface = { workspace = true }
 solana-transaction = { workspace = true }
 solana-transaction-status-client-types = { workspace = true }
 solana-version = { workspace = true }
-spl-associated-token-account-interface = { version = "=2.0.0" }
+spl-associated-token-account-interface = { version = "=3.0.0" }
 spl-token-interface = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
