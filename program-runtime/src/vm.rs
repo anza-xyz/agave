@@ -16,7 +16,7 @@ use {
     solana_instruction_error::InstructionError,
     solana_program_entrypoint::SUCCESS,
     solana_sbpf::{
-        ebpf::{self, MM_HEAP_START, MM_RODATA_START, MM_STACK_START},
+        ebpf::{self, MM_BYTECODE_START, MM_HEAP_START, MM_RODATA_START, MM_STACK_START},
         elf::Executable,
         error::{EbpfError, ProgramResult},
         memory_region::{AccessType, MemoryMapping, MemoryRegion},
@@ -84,12 +84,18 @@ unsafe fn configure_program_regions<C: ContextObject>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
     let regions = mapping.get_regions_mut();
-    let [ro_area, stack_area, heap_area, ..] = regions else {
-        panic!("the regions vector must have at least three entries")
+    let [first, second, third, forth, ..] = regions else {
+        panic!("there must be at least four memory regions");
     };
-    *ro_area = executable.get_ro_region();
-    *stack_area = MemoryRegion::new(stack, MM_STACK_START);
-    *heap_area = MemoryRegion::new(heap, MM_HEAP_START);
+    if executable.get_sbpf_version().enable_lower_rodata_vaddr() {
+        *first = executable.get_ro_region();
+        *second = MemoryRegion::new(&[0u8; 0] as *const [u8], MM_BYTECODE_START);
+    } else {
+        *first = MemoryRegion::new(&[0u8; 0] as *const [u8], MM_RODATA_START);
+        *second = executable.get_ro_region();
+    }
+    *third = MemoryRegion::new(stack, MM_STACK_START);
+    *forth = MemoryRegion::new(heap, MM_HEAP_START);
     mapping
         .initialize()
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
@@ -139,6 +145,7 @@ unsafe fn set_memory_context<'b>(
     let heap_size = invoke_context.get_compute_budget().heap_size;
     let regions = [
         MemoryRegion::new_empty(MM_RODATA_START),
+        MemoryRegion::new_empty(MM_BYTECODE_START),
         MemoryRegion::new_empty(MM_STACK_START),
         MemoryRegion::new_empty(MM_HEAP_START),
     ]
