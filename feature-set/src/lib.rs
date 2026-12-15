@@ -362,11 +362,7 @@ impl FeatureSet {
     pub fn from_runtime_features(runtime_features: &SVMFeatureSet) -> Self {
         macro_rules! from_fields {
             ($($field:ident),* $(,)?) => {{
-                // These two share their first 8 bytes, which is how conformance
-                // fixtures identify a feature, so leave both inactive.
                 let SVMFeatureSet {
-                    disable_sbpf_v0_execution: _,
-                    reenable_sbpf_v0_execution: _,
                     $($field),*
                 } = *runtime_features;
                 let mut feature_set = Self::default();
@@ -379,6 +375,8 @@ impl FeatureSet {
             }};
         }
         from_fields! {
+            disable_sbpf_v0_execution,
+            reenable_sbpf_v0_execution,
             move_precompile_verification_to_svm,
             virtual_address_space_adjustments,
             account_data_direct_mapping,
@@ -1234,7 +1232,7 @@ pub mod relax_transaction_loading_constraints {
 }
 
 pub mod disable_sbpf_v0_execution {
-    solana_pubkey::declare_id!("TestFeature11111111111111111111111111111111");
+    solana_pubkey::declare_id!("XTestFeature1111111111111111111111111111111");
 }
 
 pub mod reenable_sbpf_v0_execution {
