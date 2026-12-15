@@ -7179,7 +7179,6 @@ dependencies = [
  "solana-message",
  "solana-metrics",
  "solana-native-token",
- "solana-net-utils",
  "solana-nohash-hasher",
  "solana-packet",
  "solana-perf",

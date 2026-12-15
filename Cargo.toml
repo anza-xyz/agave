@@ -194,7 +194,6 @@ agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.0.0-alpha.2", 
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-cpu-utils = { path = "cpu-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-event-system = "0.3.1"
-agave-event-system-derive = "0.3.0"
 agave-feature-set = { path = "feature-set", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-fs = { path = "fs", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-geyser-plugin-host = { path = "geyser-plugin-host", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
@@ -432,7 +431,6 @@ solana-measure = { path = "measure", version = "=5.0.0-alpha.2", features = ["ag
 solana-merkle-tree = { path = "merkle-tree", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-message = "6.0.0"
 solana-metrics = { path = "metrics", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-msg = "3.1.0"
 solana-native-token = "3.0.0"
 solana-net-utils = { path = "net-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-nohash-hasher = "0.2.1"
@@ -456,7 +454,6 @@ solana-program-pack = "3.1.0"
 solana-program-runtime = { path = "program-runtime", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-pubkey = { version = "4.4.0", default-features = false }
 solana-pubsub-client = { path = "pubsub-client", version = "=5.0.0-alpha.2" }
-solana-quic-client = { path = "quic-client", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-rayon-threadlimit = { path = "rayon-threadlimit", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-remote-wallet = { path = "remote-wallet", version = "=5.0.0-alpha.2", default-features = false, features = ["agave-unstable-api"] }
 solana-rent = "4.5.0"
@@ -512,7 +509,6 @@ solana-sysvar-id = "3.1.0"
 solana-test-validator = { path = "test-validator", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-time-utils = "3.0.0"
 solana-tls-utils = { path = "tls-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-tpu-client = { path = "tpu-client", version = "=5.0.0-alpha.2", default-features = false, features = ["agave-unstable-api"] }
 solana-tpu-client-next = { path = "tpu-client-next", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-transaction = "6.0.0"
 solana-transaction-context = { path = "transaction-context", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
