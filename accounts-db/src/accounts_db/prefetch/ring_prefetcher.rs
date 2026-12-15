@@ -53,7 +53,8 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 const PAGE_CACHE_READ_US: u64 = 20;
 
 pub struct RingPrefetcher {
-    reader: RingFileReader<ReadOp>,
+    reader: RingFileReader<Pubkey>,
+    reads: ahash::HashMap<Pubkey, ReadOp>,
     /// what this pass did so far
     pass_stats: PrefetchAccountsStatsSub,
     /// Meta entry read buffers, one per read in flight and allocated once. Data that does not fit
@@ -69,6 +70,10 @@ impl RingPrefetcher {
         let reader = RingFileReader::new(MAX_IN_FLIGHT)?;
         Ok(Self {
             reader,
+            reads: ahash::HashMap::with_capacity_and_hasher(
+                MAX_IN_FLIGHT as usize * 2,
+                ahash::RandomState::default(),
+            ),
             pass_stats: PrefetchAccountsStatsSub::default(),
             meta_entry_buffers: (0..MAX_IN_FLIGHT)
                 .map(|_| Vec::with_capacity(META_ENTRY_BUFFER_SIZE))
@@ -141,13 +146,16 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok(read) => {
-                if let Err(read) = self.reader.try_push(read) {
-                    // the reader is full, so drop this prefetch
-                    self.meta_entry_buffers.push(read.buf);
-                    self.drop_prefetch(read.token);
+            Ok((read, op)) => match self.reader.try_push(read) {
+                Ok(()) => {
+                    self.reads.insert(pubkey, op);
                 }
-            }
+                // the reader is full, so drop this prefetch
+                Err(read) => {
+                    self.meta_entry_buffers.push(read.buf);
+                    self.drop_prefetch(op);
+                }
+            },
             Err(_) => {
                 self.pass_stats.num_past_end += 1;
                 self.in_flight
@@ -168,10 +176,14 @@ impl RingPrefetcher {
         self.reader.submit()?;
         self.reader.reap()?;
         while let Some(read) = self.reader.pop_completed() {
+            let op = self
+                .reads
+                .remove(&read.token)
+                .expect("a read in the reader has its state");
             // from push to completion, so it includes time queued
-            let read_us = read.token.pushed().elapsed().as_micros() as u64;
-            self.count_read(read.token.is_data_read(), read_us);
-            let (completed, meta_entry_buffer) = read.token.complete(read.res, read.buf);
+            let read_us = op.pushed().elapsed().as_micros() as u64;
+            self.count_read(op.is_data_read(), read_us);
+            let (completed, meta_entry_buffer) = op.complete(read.res, read.buf);
             self.meta_entry_buffers.extend(meta_entry_buffer);
             match completed {
                 Completed::Account(account, account_data) => {
@@ -184,14 +196,18 @@ impl RingPrefetcher {
                         &mut self.pass_stats,
                     );
                 }
-                Completed::NextRead(next_read) => match self.reader.try_push(next_read) {
-                    Ok(()) => {
-                        self.reader.submit()?;
-                        self.reader.reap()?;
+                Completed::NextRead(next_read, op) => {
+                    let pubkey = next_read.token;
+                    match self.reader.try_push(next_read) {
+                        Ok(()) => {
+                            self.reads.insert(pubkey, op);
+                            self.reader.submit()?;
+                            self.reader.reap()?;
+                        }
+                        // the reader is full, so drop this prefetch
+                        Err(_) => self.drop_prefetch(op),
                     }
-                    // the reader is full, so drop this prefetch
-                    Err(next_read) => self.drop_prefetch(next_read.token),
-                },
+                }
             }
         }
         Ok(())
