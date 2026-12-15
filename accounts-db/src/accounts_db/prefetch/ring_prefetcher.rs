@@ -18,12 +18,15 @@ use {
     crate::{
         account_storage::meta_entry_read::META_ENTRY_BUFFER_SIZE,
         accounts_db::ring_account_read::{AccountRead, Completed, ReadOp},
+        accounts_file::AccountsFileError,
     },
     agave_fs::RingFileReader,
     log::*,
     shaq::mpmc::Consumer,
+    solana_account::AccountSharedData,
     solana_pubkey::Pubkey,
     std::{
+        collections::VecDeque,
         io, mem,
         num::NonZeroUsize,
         sync::{
@@ -52,9 +55,13 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 /// a few µs and disk reads about 100µs.
 const PAGE_CACHE_READ_US: u64 = 20;
 
+/// A read account, or why it could not be read
+type CompletedAccount = (AccountRead, Result<AccountSharedData, AccountsFileError>);
+
 pub struct RingPrefetcher {
     reader: RingFileReader<Pubkey>,
     reads: ahash::HashMap<Pubkey, ReadOp>,
+    completed: VecDeque<CompletedAccount>,
     /// what this pass did so far
     pass_stats: PrefetchAccountsStatsSub,
     /// Meta entry read buffers, one per read in flight and allocated once. Data that does not fit
@@ -74,6 +81,7 @@ impl RingPrefetcher {
                 MAX_IN_FLIGHT as usize * 2,
                 ahash::RandomState::default(),
             ),
+            completed: VecDeque::with_capacity(MAX_IN_FLIGHT as usize),
             pass_stats: PrefetchAccountsStatsSub::default(),
             meta_entry_buffers: (0..MAX_IN_FLIGHT)
                 .map(|_| Vec::with_capacity(META_ENTRY_BUFFER_SIZE))
@@ -174,8 +182,7 @@ impl RingPrefetcher {
             return Ok(());
         }
         self.reader.submit()?;
-        self.reader.reap()?;
-        while let Some(read) = self.reader.pop_completed() {
+        self.reader.reap(|read| {
             let op = self
                 .reads
                 .remove(&read.token)
@@ -187,28 +194,24 @@ impl RingPrefetcher {
             self.meta_entry_buffers.extend(meta_entry_buffer);
             match completed {
                 Completed::Account(account, account_data) => {
-                    // a failed read is left to a load on the critical path
-                    self.in_flight.finish(
-                        &self.db,
-                        account.pubkey,
-                        account.slot,
-                        account_data.ok(),
-                        &mut self.pass_stats,
-                    );
+                    self.completed.push_back((account, account_data));
+                    None
                 }
                 Completed::NextRead(next_read, op) => {
-                    let pubkey = next_read.token;
-                    match self.reader.try_push(next_read) {
-                        Ok(()) => {
-                            self.reads.insert(pubkey, op);
-                            self.reader.submit()?;
-                            self.reader.reap()?;
-                        }
-                        // the reader is full, so drop this prefetch
-                        Err(_) => self.drop_prefetch(op),
-                    }
+                    self.reads.insert(next_read.token, op);
+                    Some(next_read)
                 }
             }
+        })?;
+        while let Some((account, account_data)) = self.completed.pop_front() {
+            // a failed read is left to a load on the critical path
+            self.in_flight.finish(
+                &self.db,
+                account.pubkey,
+                account.slot,
+                account_data.ok(),
+                &mut self.pass_stats,
+            );
         }
         Ok(())
     }
