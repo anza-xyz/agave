@@ -8492,11 +8492,14 @@ name = "solana-genesis-utils"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-snapshots",
+ "bzip2",
  "log",
  "solana-download-utils",
  "solana-genesis-config",
  "solana-hash",
  "solana-rpc-client",
+ "tar",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
