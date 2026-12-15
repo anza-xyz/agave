@@ -436,6 +436,8 @@ mod test {
         let wallet_address = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
         let token_program_id = Pubkey::new_unique();
+        let associated_account_address =
+            get_associated_token_address_with_program_id(&wallet_address, &mint, &token_program_id);
         let create_ix = create_associated_token_account_with_args(
             &funder,
             &wallet_address,
@@ -454,13 +456,23 @@ mod test {
         // Extra trailing account beyond rentSysvar (index 6) is ignored
         compiled_instruction.accounts.push(0);
 
-        let parsed = parse_associated_token(compiled_instruction, &account_keys).unwrap();
-        assert_eq!(parsed.info["mode"], json!("idempotent"));
-        assert_eq!(parsed.info["bump"], json!(0));
-        assert_eq!(parsed.info["accountLen"], json!(1000));
         assert_eq!(
-            parsed.info["rentSysvar"],
-            json!(sysvar::rent::id().to_string()),
+            parse_associated_token(compiled_instruction, &account_keys).unwrap(),
+            ParsedInstructionEnum {
+                instruction_type: "createWithArgs".to_string(),
+                info: json!({
+                    "source": funder.to_string(),
+                    "account": associated_account_address.to_string(),
+                    "wallet": wallet_address.to_string(),
+                    "mint": mint.to_string(),
+                    "systemProgram": solana_sdk_ids::system_program::id().to_string(),
+                    "tokenProgram": token_program_id.to_string(),
+                    "rentSysvar": sysvar::rent::id().to_string(),
+                    "mode": "idempotent",
+                    "bump": 0,
+                    "accountLen": 1000,
+                }),
+            }
         );
     }
 
