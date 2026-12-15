@@ -970,7 +970,7 @@ mod tests {
         let account1_new = AccountSharedData::new_with_data(11, vec![2; 500], &Pubkey::default());
         let account2_old = AccountSharedData::new_with_data(20, vec![3; 40], &Pubkey::default());
         let account2_new = AccountSharedData::new_with_data(21, vec![4; 20], &Pubkey::default());
-        let empty_account = AccountSharedData::empty(1, &Pubkey::default());
+        let empty_account = AccountSharedData::new(1, 0, &Pubkey::default());
 
         // grow
         cache.store(rooted_slot, rooted_bank_id, &pubkey1, account1_old.clone());

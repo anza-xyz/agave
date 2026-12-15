@@ -4704,14 +4704,9 @@ fn run_test_accounts_db_cache_clean_max_root(
     scan_root: Option<Slot>,
 ) {
     assert!(requested_flush_root < (num_slots as Slot));
-<<<<<<< HEAD
-    let (accounts_db, keys, slots, scan_tracker) =
-        setup_accounts_db_cache_clean(num_slots, scan_root, Some(max_cache_slots() as u64));
-=======
->>>>>>> 02f678b (accounts-db: Tracks footprint of accounts write cache more accurately (#17389))
     let is_cache_at_limit = num_slots - requested_flush_root as usize - 1 > max_cache_slots();
-    let (accounts_db, keys, slots) =
-        setup_accounts_db_cache_clean(num_slots, is_cache_at_limit.then_some(0));
+    let (accounts_db, keys, slots, scan_tracker) =
+        setup_accounts_db_cache_clean(num_slots, scan_root, is_cache_at_limit.then_some(0));
 
     // If:
     // 1) `requested_flush_root` is specified,
