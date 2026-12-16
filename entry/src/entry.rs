@@ -8,7 +8,6 @@ use {
     crossbeam_channel::{Receiver, Sender},
     log::*,
     rayon::{ThreadPool, prelude::*},
-    smallvec::SmallVec,
     solana_address::Address,
     solana_cost_model::shred_limit::DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     solana_hash::Hash,
@@ -230,15 +229,8 @@ pub enum EntryType<Tx: TransactionWithMeta> {
     Tick(Hash),
 }
 
-#[derive(Debug)]
-struct TxVerificationData<D: AsRef<[u8]>> {
-    signatures: SmallVec<[Signature; 2]>,
-    signer_pubkeys: SmallVec<[Address; 2]>,
-    transaction_view: UnsanitizedTransactionView<D>,
-}
-
 pub struct UnverifiedSignatures<D: AsRef<[u8]>> {
-    signatures: Vec<TxVerificationData<D>>,
+    transactions: Vec<UnsanitizedTransactionView<D>>,
 }
 
 impl<D> UnverifiedSignatures<D>
@@ -247,21 +239,28 @@ where
 {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            signatures: Vec::with_capacity(capacity),
+            transactions: Vec::with_capacity(capacity),
         }
+    }
+
+    fn signature_pairs(
+        tx: &UnsanitizedTransactionView<D>,
+    ) -> impl Iterator<Item = (&Signature, &Address)> {
+        let num_signers = usize::from(tx.num_required_signatures());
+        tx.signatures()
+            .iter()
+            .zip(&tx.static_account_keys()[..num_signers])
     }
 
     /// Verifies all collected signatures in parallel on the current rayon
     /// thread pool, checking each signature individually.
     pub fn verify(&self) -> Result<()> {
         let all_valid = self
-            .signatures
+            .transactions
             .par_iter()
             .flat_map_iter(|tx| {
-                let message = tx.transaction_view.message_data();
-                tx.signatures
-                    .iter()
-                    .zip(tx.signer_pubkeys.iter())
+                let message = tx.message_data();
+                Self::signature_pairs(tx)
                     .map(move |(signature, pubkey)| (signature, pubkey, message))
             })
             .all(|(signature, pubkey, message)| signature.verify(pubkey.as_ref(), message));
@@ -277,17 +276,9 @@ where
     /// Per-signature verification baseline, kept only for benchmarking against
     /// [`Self::verify`].
     pub fn verify_single_loop_for_benches(&self) -> Result<()> {
-        self.signatures.par_iter().try_for_each(|tx_signatures| {
-            if tx_signatures
-                .signatures
-                .iter()
-                .zip(tx_signatures.signer_pubkeys.iter())
-                .all(|(signature, pubkey)| {
-                    signature.verify(
-                        pubkey.as_ref(),
-                        tx_signatures.transaction_view.message_data(),
-                    )
-                })
+        self.transactions.par_iter().try_for_each(|tx| {
+            if Self::signature_pairs(tx)
+                .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), tx.message_data()))
             {
                 Ok(())
             } else {
@@ -297,20 +288,17 @@ where
     }
 
     pub fn len(&self) -> usize {
-        self.signatures.len()
+        self.transactions.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.signatures.is_empty()
+        self.transactions.is_empty()
     }
 
     pub fn verify_signatures(&self, index: usize) -> bool {
-        let tx_data = &self.signatures[index];
-        let message = tx_data.transaction_view.message_data();
-        tx_data
-            .signatures
-            .iter()
-            .zip(&tx_data.signer_pubkeys)
+        let tx = &self.transactions[index];
+        let message = tx.message_data();
+        Self::signature_pairs(tx)
             .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
     }
 }
@@ -463,15 +451,8 @@ where
             if static_account_keys.len() < num_signers {
                 return Err(TransactionError::SanitizeFailure);
             }
-            let signatures = transaction_view.signatures().iter().copied().collect();
-            let signer_pubkeys = static_account_keys[..num_signers].iter().copied().collect();
             let verified_transaction = verify(transaction_view.clone())?;
-            unverified_signatures.signatures.push(TxVerificationData {
-                signatures,
-                transaction_view,
-                signer_pubkeys,
-            });
-
+            unverified_signatures.transactions.push(transaction_view);
             Ok(verified_transaction)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -529,8 +510,8 @@ where
     for (entry, mut tx_unverified_signatures) in verified {
         entries.push(entry);
         unverified_signatures
-            .signatures
-            .append(&mut tx_unverified_signatures.signatures);
+            .transactions
+            .append(&mut tx_unverified_signatures.transactions);
     }
     Ok(ValidatedHashedTransactions {
         entries,
@@ -880,8 +861,19 @@ mod tests {
         let thread_pool = ThreadPoolBuilder::new().build().unwrap();
         let zero = Hash::default();
         let keypair = Keypair::new();
-        let tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
-        let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
+        let mut tx = system_transaction::create_account(
+            &keypair,
+            &Keypair::new(),
+            zero,
+            1,
+            0,
+            &Pubkey::default(),
+        );
+        let entries = vec![entry_view_from_entry(Entry::new(
+            &zero,
+            0,
+            vec![tx.clone()],
+        ))];
 
         let validate_and_hash_transaction =
             move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
@@ -907,14 +899,15 @@ mod tests {
                 .expect("transaction validation and hashing must not verify signatures");
         assert_eq!(txs.entries.len(), 1);
         assert!(txs.unverified_signatures.verify().is_ok());
+        assert!(txs.unverified_signatures.verify_signatures(0));
 
-        let mut tx = system_transaction::transfer(&keypair, &keypair.pubkey(), 1, zero);
-        tx.signatures[0] = solana_signature::Signature::default();
+        tx.signatures[1] = Signature::default();
         let entries = vec![entry_view_from_entry(Entry::new(&zero, 0, vec![tx]))];
         let txs =
             validate_and_hash_transactions(entries, 1, &thread_pool, validate_and_hash_transaction)
                 .expect("transaction validation and hashing must not verify signatures");
         assert_eq!(txs.entries.len(), 1);
+        assert!(!txs.unverified_signatures.verify_signatures(0));
         assert!(matches!(
             txs.unverified_signatures.verify(),
             Err(solana_transaction_error::TransactionError::SignatureFailure)
