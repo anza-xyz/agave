@@ -38,7 +38,7 @@ impl MaxFlushedRoot {
 #[derive(Debug)]
 pub struct SlotCache {
     slot: Slot,
-    cache: DashMap<Pubkey, Arc<CachedAccount>, ahash::RandomState>,
+    cache: DashMap<Pubkey, Arc<AccountSharedData>, ahash::RandomState>,
     same_account_writes: AtomicU64,
     same_account_writes_size: AtomicU64,
     unique_account_writes_size: AtomicU64,
@@ -107,14 +107,18 @@ impl SlotCache {
     /// Insert an account into this slot's cache
     ///
     /// Returns the cached account and whether this was a new unique key for this slot
-    fn insert(&self, pubkey: &Pubkey, account: AccountSharedData) -> (Arc<CachedAccount>, bool) {
+    fn insert(
+        &self,
+        pubkey: &Pubkey,
+        account: AccountSharedData,
+    ) -> (Arc<AccountSharedData>, bool) {
         let new_elem_size = elem_size(&account) as u64;
         let data_len = account.data().len() as u64;
-        let item = Arc::new(CachedAccount { account });
+        let item = Arc::new(account);
         let (is_new_key, old_elem_size) = match self.cache.entry(*pubkey) {
             Entry::Occupied(mut entry) => {
                 let old = entry.insert(Arc::clone(&item));
-                (false, elem_size(&old.account) as u64)
+                (false, elem_size(&old) as u64)
             }
             Entry::Vacant(entry) => {
                 entry.insert(Arc::clone(&item));
@@ -148,7 +152,7 @@ impl SlotCache {
         }
     }
 
-    fn get_cloned(&self, pubkey: &Pubkey) -> Option<Arc<CachedAccount>> {
+    fn get_cloned(&self, pubkey: &Pubkey) -> Option<Arc<AccountSharedData>> {
         self.cache
             .get(pubkey)
             .map(|account_ref| account_ref.value().clone())
@@ -173,15 +177,10 @@ impl SlotCache {
 }
 
 impl Deref for SlotCache {
-    type Target = DashMap<Pubkey, Arc<CachedAccount>, ahash::RandomState>;
+    type Target = DashMap<Pubkey, Arc<AccountSharedData>, ahash::RandomState>;
     fn deref(&self) -> &Self::Target {
         &self.cache
     }
-}
-
-#[derive(Debug)]
-pub struct CachedAccount {
-    pub account: AccountSharedData,
 }
 
 /// Maps each pubkey to (max_bank_id, ref_count) where max_bank_id is the highest bank id that has
@@ -313,7 +312,7 @@ impl AccountsCache {
         bank_id: BankId,
         pubkey: &Pubkey,
         account: AccountSharedData,
-    ) -> Arc<CachedAccount> {
+    ) -> Arc<AccountSharedData> {
         let slot_cache = self.bank_cache(bank_id).unwrap_or_else(|| {
             // DashMap entry.or_insert() returns a RefMut, essentially a write lock,
             // which is dropped after this block ends, minimizing time held by the lock.
@@ -337,7 +336,7 @@ impl AccountsCache {
     }
 
     /// Returns `pubkey`'s account from `bank_id`'s cache, and the slot it was stored at
-    pub fn load(&self, bank_id: BankId, pubkey: &Pubkey) -> Option<(Arc<CachedAccount>, Slot)> {
+    pub fn load(&self, bank_id: BankId, pubkey: &Pubkey) -> Option<(Arc<AccountSharedData>, Slot)> {
         let slot_cache = self.bank_cache(bank_id)?;
         let account = slot_cache.get_cloned(pubkey)?;
         Some((account, slot_cache.slot))
@@ -367,7 +366,7 @@ impl AccountsCache {
         &self,
         pubkey: &Pubkey,
         ancestors: &Ancestors,
-    ) -> Option<(Arc<CachedAccount>, Slot)> {
+    ) -> Option<(Arc<AccountSharedData>, Slot)> {
         // Exit early if the pubkey isn't in the cache
         let index_max_bank_id = self.index.max_bank_id_for_pubkey(pubkey)?;
 
@@ -512,36 +511,35 @@ struct SlotFootprint {
 
 /// Calculates approximate memory usage of inserting `account` into the cache.
 fn elem_size(account: &AccountSharedData) -> usize {
-    // element in the map                      40 B
-    // ├── key: Pubkey                         32 B
-    // └── value: Arc<CachedAccount> pointer    8 B
+    // element in the map                       40 B
+    // ├── key: Pubkey                          32 B
+    // └── value: Arc<AccountSharedData> pointer 8 B
     //     │
     //     ▼
-    // Arc<CachedAccount> allocation           80 B
-    // ├── Arc strong + weak counters          16 B
-    // └── CachedAccount                       64 B
-    //     └── account: AccountSharedData      64 B
-    //         ├── owner: Pubkey               32 B
-    //         ├── lamports: u64                8 B
-    //         ├── rent_epoch: u64              8 B
-    //         ├── executable: bool             1 B
-    //         ├── padding                      7 B
-    //         └── data: Arc<Vec<u8>> pointer   8 B
-    //             │
-    //             ▼
-    // Arc<Vec<u8>> allocation                 40 B
-    // ├── Arc strong + weak counters          16 B
-    // └── Vec<u8> header                      24 B
-    //     ├── length                           8 B
-    //     ├── capacity                         8 B
-    //     └── buffer pointer                   8 B
+    // Arc<AccountSharedData> allocation        80 B
+    // ├── Arc strong + weak counters           16 B
+    // └── AccountSharedData                    64 B
+    //     ├── owner: Pubkey                    32 B
+    //     ├── lamports: u64                     8 B
+    //     ├── rent_epoch: u64                   8 B
+    //     ├── executable: bool                  1 B
+    //     ├── padding                           7 B
+    //     └── data: Arc<Vec<u8>> pointer        8 B
+    //         │
+    //         ▼
+    // Arc<Vec<u8>> allocation                  40 B
+    // ├── Arc strong + weak counters           16 B
+    // └── Vec<u8> header                       24 B
+    //     ├── length                            8 B
+    //     ├── capacity                          8 B
+    //     └── buffer pointer                    8 B
     //         │
     //         ▼
     // buffer allocation                 capacity B
 
     const MAP_KEY: usize = size_of::<Pubkey>();
-    const MAP_VALUE: usize = size_of::<Arc<CachedAccount>>();
-    const CACHED_ACCOUNT: usize = size_of::<(usize, usize, CachedAccount)>();
+    const MAP_VALUE: usize = size_of::<Arc<AccountSharedData>>();
+    const CACHED_ACCOUNT: usize = size_of::<(usize, usize, AccountSharedData)>();
     const DATA_VEC: usize = size_of::<(usize, usize, Vec<u8>)>();
     const FIXED: usize = MAP_KEY + MAP_VALUE + CACHED_ACCOUNT + DATA_VEC;
     const _: () = assert!(FIXED == 160);
@@ -810,7 +808,7 @@ mod tests {
         all_ancestors.extend_from_slice(uncached_ancestors);
         let ancestors = Ancestors::from(all_ancestors);
         let result = cache.load_latest(&pk, &ancestors).map(|(account, slot)| {
-            assert_eq!(account.account.lamports(), slot);
+            assert_eq!(account.lamports(), slot);
             slot
         });
         assert_eq!(result, expected);

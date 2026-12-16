@@ -37,7 +37,7 @@ use {
         },
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
-        accounts_cache::{AccountsCache, CachedAccount, SlotCache},
+        accounts_cache::{AccountsCache, SlotCache},
         accounts_db::stats::{
             AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
             ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
@@ -561,7 +561,7 @@ impl AccountLoadResult {
 
 pub enum LoadedAccount<'a> {
     Stored(StoredAccountInfo<'a>),
-    Cached(&'a Pubkey, Arc<CachedAccount>),
+    Cached(&'a Pubkey, Arc<AccountSharedData>),
 }
 
 impl LoadedAccount<'_> {
@@ -575,7 +575,7 @@ impl LoadedAccount<'_> {
     pub fn take_account(&self) -> AccountSharedData {
         match self {
             LoadedAccount::Stored(stored_account) => create_account_shared_data(stored_account),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.clone(),
+            LoadedAccount::Cached(_, cached_account) => AccountSharedData::clone(cached_account),
         }
     }
 
@@ -596,31 +596,31 @@ impl ReadableAccount for LoadedAccount<'_> {
     fn lamports(&self) -> u64 {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.lamports(),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.lamports(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.lamports(),
         }
     }
     fn data(&self) -> &[u8] {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.data(),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.data(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.data(),
         }
     }
     fn owner(&self) -> &Pubkey {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.owner(),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.owner(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.owner(),
         }
     }
     fn executable(&self) -> bool {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.executable(),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.executable(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.executable(),
         }
     }
     fn rent_epoch(&self) -> Epoch {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.rent_epoch(),
-            LoadedAccount::Cached(_, cached_account) => cached_account.account.rent_epoch(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.rent_epoch(),
         }
     }
 }
@@ -2278,7 +2278,7 @@ impl AccountsDb {
         let max_flush_root_at_start = self.accounts_cache.fetch_max_flush_root();
 
         // Step 1: Pre-scan the cache index to find the newest visible cached version of each
-        // pubkey. Hold the Arc<CachedAccount> to keep the data alive even if the cache flushes
+        // pubkey. Hold the Arc<AccountSharedData> to keep the data alive even if the cache flushes
         // between now and step 3 (Arc clone is just a refcount bump).
         let cached_pubkeys = self.accounts_cache.cached_pubkeys();
         let mut cached_versions = ahash::HashMap::with_capacity(cached_pubkeys.len());
@@ -2309,7 +2309,11 @@ impl AccountsDb {
                 if let Some((cached_account, cache_slot)) = cached_versions.remove(pubkey)
                     && cache_slot >= slot
                 {
-                    scan_func(Some((pubkey, cached_account.account.clone(), cache_slot)));
+                    scan_func(Some((
+                        pubkey,
+                        AccountSharedData::clone(&cached_account),
+                        cache_slot,
+                    )));
                     return;
                 }
 
@@ -2326,7 +2330,11 @@ impl AccountsDb {
         // Step 3: Call scan_func on cache-only entries — pubkeys that exist in the cache but not
         // in the accounts index at all.
         for (pubkey, (cached_account, slot)) in cached_versions {
-            scan_func(Some((&pubkey, cached_account.account.clone(), slot)));
+            scan_func(Some((
+                &pubkey,
+                AccountSharedData::clone(&cached_account),
+                slot,
+            )));
         }
 
         let max_root_at_end = self.max_root();
@@ -2480,13 +2488,15 @@ impl AccountsDb {
                 .num_loaded_from_write_cache
                 .fetch_add(1, Ordering::Relaxed);
 
-            let account = &cached_account.account;
-            let should_load_account =
-                load_filter(account.lamports(), account.owner(), account.data().len());
+            let should_load_account = load_filter(
+                cached_account.lamports(),
+                cached_account.owner(),
+                cached_account.data().len(),
+            );
 
             return if should_load_account {
                 AccountLoadResult::Loaded {
-                    account: account.clone(),
+                    account: AccountSharedData::clone(&cached_account),
                     slot: cached_slot,
                 }
             } else {
@@ -3107,7 +3117,7 @@ impl AccountsDb {
             .iter()
             .filter_map(|iter_item| {
                 let key = iter_item.key();
-                let account = &iter_item.value().account;
+                let account = iter_item.value().as_ref();
                 let mut should_store = match pubkeys_to_store {
                     PubkeysToStore::All => true,
                     PubkeysToStore::Only(store_keys) => store_keys.contains(key),
@@ -3913,7 +3923,7 @@ impl AccountsDb {
         {
             // Check the write cache first; a hit is the freshest version visible on this fork,
             // so return it
-            Some(cached_account.account.lamports() == 0)
+            Some(cached_account.lamports() == 0)
         } else {
             self.accounts_index
                 .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
