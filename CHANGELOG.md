@@ -95,6 +95,9 @@ Release channels have their own copy of this changelog:
 * `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
   upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
   could be deployed.
+* `solana program deploy --final` now pays for removing the upgrade authority with the `--fee-payer`
+  signer. Previously, the default signer paid, and if it had no funds the program was left
+  upgradeable.
 
 ### solana-client
 

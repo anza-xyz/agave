@@ -1183,6 +1183,7 @@ pub async fn process_program_subcommand(
             process_set_authority(
                 &rpc_client,
                 config,
+                0, // default signer pays the fee
                 None,
                 Some(*buffer_pubkey),
                 *buffer_authority_index,
@@ -1204,6 +1205,7 @@ pub async fn process_program_subcommand(
             process_set_authority(
                 &rpc_client,
                 config,
+                0, // default signer pays the fee
                 Some(*program_pubkey),
                 None,
                 *upgrade_authority_index,
@@ -1550,6 +1552,7 @@ async fn process_program_deploy(
         process_set_authority(
             &rpc_client,
             config,
+            fee_payer_signer_index,
             Some(program_pubkey),
             None,
             Some(upgrade_authority_signer_index),
@@ -1806,9 +1809,11 @@ async fn process_write_buffer(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_set_authority(
     rpc_client: &RpcClient,
     config: &CliConfig<'_>,
+    fee_payer_signer_index: SignerIndex,
     program_pubkey: Option<Pubkey>,
     buffer_pubkey: Option<Pubkey>,
     authority: Option<SignerIndex>,
@@ -1817,6 +1822,7 @@ async fn process_set_authority(
     dump_transaction_message: bool,
     blockhash_query: &BlockhashQuery,
 ) -> ProcessResult {
+    let fee_payer_signer = config.signers[fee_payer_signer_index];
     let authority_signer = if let Some(index) = authority {
         config.signers[index]
     } else {
@@ -1834,7 +1840,7 @@ async fn process_set_authority(
             &authority_signer.pubkey(),
             new_authority.as_ref(),
         )])
-        .build(&config.signers[0].pubkey())
+        .build(&fee_payer_signer.pubkey())
     } else if let Some(pubkey) = buffer_pubkey {
         if let Some(ref new_authority) = new_authority {
             MessageBuilder::new(vec![loader_v3_instruction::set_buffer_authority(
@@ -1842,7 +1848,7 @@ async fn process_set_authority(
                 &authority_signer.pubkey(),
                 new_authority,
             )])
-            .build(&config.signers[0].pubkey())
+            .build(&fee_payer_signer.pubkey())
         } else {
             return Err("Buffer authority cannot be None".into());
         }
@@ -1850,7 +1856,7 @@ async fn process_set_authority(
         return Err("Program or Buffer not provided".into());
     };
 
-    let signers = &[config.signers[0], authority_signer];
+    let signers = &[fee_payer_signer, authority_signer];
 
     let tx = message_into_signed_transaction(message, signers, blockhash, sign_only)?;
     if sign_only {
