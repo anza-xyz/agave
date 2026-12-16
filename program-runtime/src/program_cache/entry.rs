@@ -176,11 +176,10 @@ impl ProgramCacheEntry {
 
         #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
         {
-            let backend = crate::vm::sbpf_backend();
-            if backend != "parrot-interpreter" {
+            if !crate::vm::parrot_interpreter_enabled() {
                 let jit_compile_time =
                     solana_svm_measure::measure::Measure::start("jit_compile_time");
-                if backend == "parrot" {
+                if crate::vm::parrot_jit_enabled() {
                     executable.parrot_compile()?;
                 } else {
                     executable.jit_compile()?;

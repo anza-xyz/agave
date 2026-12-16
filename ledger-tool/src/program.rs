@@ -21,7 +21,7 @@ use {
             metrics::LoadProgramMetrics,
         },
         serialization::{SerializationResult, serialize_parameters},
-        vm::sbpf_backend,
+        vm::parrot_interpreter_enabled,
         with_mock_invoke_context,
     },
     solana_pubkey::Pubkey,
@@ -321,10 +321,10 @@ fn load_program<'a>(
     }
     .unwrap();
     #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
-    match sbpf_backend() {
-        "parrot" => verified_executable.parrot_compile().unwrap(),
-        "parrot-interpreter" => {}
-        _ => verified_executable.jit_compile().unwrap(),
+    if solana_program_runtime::vm::parrot_jit_enabled() {
+        verified_executable.parrot_compile().unwrap();
+    } else if !parrot_interpreter_enabled() {
+        verified_executable.jit_compile().unwrap();
     }
     unsafe {
         std::mem::transmute::<
@@ -566,7 +566,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     } else if mode == "debugger" {
         vm.debug_port = Some(matches.value_of("port").unwrap().parse::<u16>().unwrap());
         ExecutionMode::Interpreted
-    } else if sbpf_backend() == "parrot-interpreter" {
+    } else if parrot_interpreter_enabled() {
         ExecutionMode::ParrotInterpreted
     } else {
         ExecutionMode::Interpreted
