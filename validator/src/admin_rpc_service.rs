@@ -268,6 +268,12 @@ pub trait AdminRpc {
         require_vote_history: bool,
     ) -> Result<()>;
 
+    #[rpc(meta, name = "getIdentity")]
+    fn get_identity(&self, meta: Self::Metadata) -> Result<Vec<u8>>;
+
+    #[rpc(meta, name = "getVoteAccount")]
+    fn get_vote_account(&self, meta: Self::Metadata) -> Result<Pubkey>;
+
     #[rpc(meta, name = "setStakedNodesOverrides")]
     fn set_staked_nodes_overrides(&self, meta: Self::Metadata, path: String) -> Result<()>;
 
@@ -669,6 +675,16 @@ impl AdminRpc for AdminRpcImpl {
         })?;
 
         AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_vote_history)
+    }
+
+    fn get_identity(&self, meta: Self::Metadata) -> Result<Vec<u8>> {
+        debug!("get_identity request received");
+        meta.with_post_init(|post_init| Ok(post_init.cluster_info.keypair().to_bytes().to_vec()))
+    }
+
+    fn get_vote_account(&self, meta: Self::Metadata) -> Result<Pubkey> {
+        debug!("get_vote_account request received");
+        meta.with_post_init(|post_init| Ok(post_init.vote_account))
     }
 
     fn set_staked_nodes_overrides(&self, meta: Self::Metadata, path: String) -> Result<()> {
@@ -1420,6 +1436,54 @@ mod tests {
             .recv()
             .expect("Failed to receive SetIdentity event");
         assert_matches!(event, VotorEvent::SetIdentity);
+    }
+
+    #[test]
+    fn test_get_identity_and_vote_account() {
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let RpcHandler { io, meta } = RpcHandler::start_with_config(TestConfig {
+            votor_event_sender: Some(votor_event_sender),
+        });
+        let send = |method: &str, params: Value| -> Value {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            let response = io
+                .handle_request_sync(&request.to_string(), meta.clone())
+                .unwrap();
+            serde_json::from_str::<Value>(&response).unwrap()["result"].clone()
+        };
+        let identity = || -> Keypair {
+            let bytes: Vec<u8> =
+                serde_json::from_value(send("getIdentity", serde_json::json!([]))).unwrap();
+            Keypair::try_from(bytes.as_slice()).unwrap()
+        };
+
+        let (initial_identity, vote_account) = {
+            let post_init = meta.post_init.read().unwrap();
+            let post_init = post_init.as_ref().unwrap();
+            (post_init.cluster_info.keypair(), post_init.vote_account)
+        };
+        assert_eq!(identity().to_bytes(), initial_identity.to_bytes());
+        assert_eq!(
+            serde_json::from_value::<Pubkey>(send("getVoteAccount", serde_json::json!([])))
+                .unwrap(),
+            vote_account
+        );
+
+        let new_identity = Keypair::new();
+        let new_identity_bytes = new_identity.to_bytes().to_vec();
+        assert_eq!(
+            send(
+                "setIdentityFromBytes",
+                serde_json::json!([new_identity_bytes, false, false])
+            ),
+            Value::Null
+        );
+        assert_eq!(identity().to_bytes(), new_identity.to_bytes());
     }
 
     #[test]
