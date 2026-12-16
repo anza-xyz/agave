@@ -75,7 +75,7 @@ fn genesis_bank(genesis_config: &GenesisConfig, notifier: Arc<BankCreationNotifi
 #[test]
 fn test_bank_creation_precedes_constructor_writes() {
     let GenesisConfigInfo { genesis_config, .. } =
-        create_genesis_config_with_tower_leader(100_000, &Pubkey::new_unique(), 3);
+        create_genesis_config_with_leader(100_000, &Pubkey::new_unique(), 3);
     let notifier = Arc::new(BankCreationNotifier::default());
     let (genesis, _bank_forks) =
         genesis_bank(&genesis_config, Arc::clone(&notifier)).wrap_with_bank_forks_for_tests();
@@ -113,7 +113,7 @@ fn test_bank_creation_precedes_constructor_writes() {
 #[test]
 fn test_bank_creation_from_snapshot() {
     let GenesisConfigInfo { genesis_config, .. } =
-        create_genesis_config_with_tower_leader(100_000, &Pubkey::new_unique(), 3);
+        create_genesis_config_with_leader(100_000, &Pubkey::new_unique(), 3);
     let notifier = Arc::new(BankCreationNotifier::default());
     let (genesis, _bank_forks) =
         genesis_bank(&genesis_config, Arc::clone(&notifier)).wrap_with_bank_forks_for_tests();

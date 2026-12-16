@@ -68,7 +68,6 @@ solana-signer-store = { workspace = true }
 solana-streamer = { workspace = true }
 solana-time-utils = { workspace = true }
 solana-tls-utils = { workspace = true, features = ["agave-unstable-api"] }
-solana-transaction = { workspace = true }
 solana-validator-exit = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
@@ -89,6 +88,7 @@ solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-c
 solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-svm = { path = "../svm", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-svm-timings = { path = "../svm-timings", features = ["agave-unstable-api"] }
+solana-transaction = { workspace = true }
 solana-transaction-error = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
