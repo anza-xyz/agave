@@ -18,6 +18,7 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 default = ["metrics"]
 agave-unstable-api = []
+dev-context-only-utils = ["solana-svm-feature-set/dev-context-only-utils"]
 metrics = ["solana-program-runtime/metrics"]
 shuttle-test = [
     "solana-program-runtime/shuttle-test",
