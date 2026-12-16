@@ -7384,7 +7384,6 @@ dependencies = [
  "solana-system-program",
  "solana-vote-program",
  "solana-zk-elgamal-proof-program",
- "solana-zk-token-proof-program",
 ]
 
 [[package]]
