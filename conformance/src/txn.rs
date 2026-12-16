@@ -17,12 +17,7 @@ use {
         TxnResult as ProtoTxnResult,
     },
     solana_account::{Account, AccountSharedData},
-    solana_accounts_db::{
-        accounts::Accounts,
-        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
-        ancestors::Ancestors,
-        blockhash_queue::BlockhashQueue,
-    },
+    solana_accounts_db::{ancestors::Ancestors, blockhash_queue::BlockhashQueue},
     solana_clock::{Clock, DEFAULT_TICKS_PER_SLOT, Epoch, MAX_PROCESSING_AGE},
     solana_epoch_schedule::EpochSchedule,
     solana_fee_calculator::FeeRateGovernor,
@@ -52,7 +47,7 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_transaction::TransactionVerificationMode,
     solana_transaction_error::TransactionError,
-    std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
+    std::collections::HashMap,
 };
 #[cfg(not(test))]
 use {prost::Message, std::ffi::c_int};
@@ -97,7 +92,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let epoch = epoch_schedule.get_epoch(slot);
 
     // Populate the accounts DB with the input accounts at the parent slot.
-    let bank_rc = BankRc::new(new_accounts_for_tests_single_threaded());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
     let bank_id = bank_rc.next_bank_id();
     bank_rc.accounts.store_accounts(
         (parent_slot, &accounts[..]),
@@ -249,23 +244,6 @@ pub(crate) fn fee_rate_governor_from_proto(
         max_lamports_per_signature: value.max_lamports_per_signature,
         burn_percent: value.burn_percent as u8,
     }
-}
-
-fn new_accounts_db_config_for_tests_single_threaded() -> AccountsDbConfig {
-    let single_thread = NonZeroUsize::new(1).unwrap();
-    AccountsDbConfig {
-        num_background_threads: Some(single_thread),
-        read_cache_num_shards: Some(2),
-        skip_initial_hash_calc: true,
-        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-    }
-}
-
-pub(crate) fn new_accounts_for_tests_single_threaded() -> Accounts {
-    Accounts::new(Arc::new(AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        new_accounts_db_config_for_tests_single_threaded(),
-    )))
 }
 
 /// Rejected before processing. Precompile error codes are not conformant, so

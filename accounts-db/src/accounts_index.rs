@@ -190,7 +190,17 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     }
 
     pub fn new(config: &AccountsIndexConfig, exit: Arc<AtomicBool>) -> Self {
-        let (account_maps, bin_calculator, storage) = Self::allocate_accounts_index(config, exit);
+        Self::new_with_optional_flusher(config, Some(exit))
+    }
+
+    /// `flusher_exit: None` disables background flushing and stats reporting.
+    /// Panics if a disk-backed index is requested without a flusher.
+    pub(crate) fn new_with_optional_flusher(
+        config: &AccountsIndexConfig,
+        flusher_exit: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let (account_maps, bin_calculator, storage) =
+            Self::allocate_accounts_index(config, flusher_exit);
         info!("AccountsIndex bin calculator: {bin_calculator:?}");
         Self {
             purge_older_root_entries_one_slot_list: AtomicUsize::default(),
@@ -203,7 +213,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     #[allow(clippy::type_complexity)]
     fn allocate_accounts_index(
         config: &AccountsIndexConfig,
-        exit: Arc<AtomicBool>,
+        flusher_exit: Option<Arc<AtomicBool>>,
     ) -> (
         Box<[Arc<InMemAccountsIndex<T, U>>]>,
         PubkeyBinCalculator,
@@ -214,7 +224,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         let bin_calculator = PubkeyBinCalculatorBuilder::with_bins(
             NonZeroUsize::new(bins).expect("bins is non-zero"),
         );
-        let storage = AccountsIndexStorage::new(bins, config, exit);
+        let storage = AccountsIndexStorage::new(bins, config, flusher_exit);
 
         let account_maps: Box<_> = (0..bins)
             .map(|bin| Arc::clone(&storage.in_mem[bin]))
@@ -229,6 +239,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     /// is the accounts index using disk as a backing store
     pub fn is_disk_index_enabled(&self) -> bool {
         self.storage.storage.is_disk_index_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn num_background_threads(&self) -> usize {
+        self.storage.storage.threads
     }
 
     /// If true, dirty entries are flushed to disk once they exit the write cache
@@ -810,6 +825,29 @@ mod tests {
     }
 
     const UPSERT_RECLAIM_TEST_DEFAULT: UpsertReclaim = UpsertReclaim::ReclaimOldSlots;
+
+    #[test]
+    fn test_in_memory_index_without_flusher() {
+        let index = AccountsIndex::<bool, bool>::new_with_optional_flusher(
+            &ACCOUNTS_INDEX_CONFIG_FOR_TESTING,
+            None,
+        );
+        assert_eq!(index.num_background_threads(), 0);
+        let key = Pubkey::new_unique();
+        let mut reclaims = ReclaimsSlotList::new();
+        index.upsert(0, 0, &key, true, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        assert!(index.contains_with(&key, &Ancestors::default()));
+    }
+
+    #[test]
+    #[should_panic(expected = "disk index requires a background flusher")]
+    fn test_disk_index_without_flusher() {
+        let config = AccountsIndexConfig {
+            index_limit: INDEX_LIMIT_THRESHOLD_FOR_TESTING,
+            ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
+        };
+        AccountsIndex::<bool, bool>::new_with_optional_flusher(&config, None);
+    }
 
     #[test]
     fn test_insert_no_ancestors() {

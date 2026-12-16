@@ -1,10 +1,7 @@
 //! Block execution conformance harness.
 
 use {
-    crate::txn::{
-        deserialize_accounts, fee_rate_governor_from_proto, new_accounts_for_tests_single_threaded,
-        restore_blockhash_queue,
-    },
+    crate::txn::{deserialize_accounts, fee_rate_governor_from_proto, restore_blockhash_queue},
     agave_feature_set::FeatureSet,
     protosol::protos::{
         self, AcctState, BlockContext as ProtoBlockContext, BlockEffects as ProtoBlockEffects,
@@ -85,7 +82,7 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
     let blockhash_queue = restore_blockhash_queue(&bank_ctx.blockhash_queue);
 
     // Accounts DB config and initialization
-    let bank_rc = BankRc::new(new_accounts_for_tests_single_threaded());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
 
     // Create feature gate accounts for all feature gates that are present in the protobuf
     // feature set.

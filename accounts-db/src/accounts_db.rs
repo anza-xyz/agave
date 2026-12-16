@@ -691,8 +691,8 @@ pub struct AccountsDb {
     #[allow(dead_code)]
     pub temp_paths: Option<Vec<TempDir>>,
 
-    /// Thread pool for background tasks, e.g. AccountsBackgroundService and flush/clean/shrink
-    pub thread_pool_background: ThreadPool,
+    /// Without a pool, account cleaning runs on the caller.
+    thread_pool_background: Option<ThreadPool>,
 
     pub stats: AccountsStats,
 
@@ -805,8 +805,24 @@ impl AccountsDb {
         accounts_update_notifier: Option<AccountsUpdateNotifier>,
         exit: Arc<AtomicBool>,
     ) -> Self {
+        Self::new_internal(
+            paths,
+            accounts_db_config,
+            accounts_update_notifier,
+            Some(exit),
+        )
+    }
+
+    fn new_internal(
+        paths: Vec<PathBuf>,
+        accounts_db_config: AccountsDbConfig,
+        accounts_update_notifier: Option<AccountsUpdateNotifier>,
+        background_exit: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let start_background_threads = background_exit.is_some();
         let accounts_index_config = accounts_db_config.index.unwrap_or_default();
-        let accounts_index = AccountsIndex::new(&accounts_index_config, exit);
+        let accounts_index =
+            AccountsIndex::new_with_optional_flusher(&accounts_index_config, background_exit);
 
         let (paths, temp_paths) = if paths.is_empty() {
             // Create a temporary set of accounts directories, used primarily
@@ -828,15 +844,17 @@ impl AccountsDb {
             .read_cache_num_shards
             .unwrap_or(Self::DEFAULT_READ_ONLY_CACHE_NUM_SHARDS);
 
-        let num_background_threads = accounts_db_config
-            .num_background_threads
-            .map(Into::into)
-            .unwrap_or_else(quarter_thread_count);
-        let thread_pool_background = rayon::ThreadPoolBuilder::new()
-            .thread_name(|i| format!("solAcctsDbBg{i:02}"))
-            .num_threads(num_background_threads)
-            .build()
-            .expect("new rayon threadpool");
+        let thread_pool_background = start_background_threads.then(|| {
+            let num_background_threads = accounts_db_config
+                .num_background_threads
+                .map(Into::into)
+                .unwrap_or_else(quarter_thread_count);
+            rayon::ThreadPoolBuilder::new()
+                .thread_name(|i| format!("solAcctsDbBg{i:02}"))
+                .num_threads(num_background_threads)
+                .build()
+                .expect("new rayon threadpool")
+        });
 
         let new = Self {
             accounts_index,
@@ -966,6 +984,14 @@ impl AccountsDb {
             .fetch_add(clean_rooted.as_us(), Ordering::Relaxed);
     }
 
+    fn for_each_cleaning_item<T: Sync>(&self, items: &[T], op: impl Fn(&T) + Send + Sync) {
+        if let Some(pool) = &self.thread_pool_background {
+            pool.install(|| items.par_iter().for_each(op));
+        } else {
+            items.iter().for_each(op);
+        }
+    }
+
     /// Reclaim older states of accounts older than max_clean_root_inclusive for AccountsDb bloat mitigation.
     ///
     /// The reclaimed accounts were already removed from the slot list when the
@@ -978,16 +1004,12 @@ impl AccountsDb {
             // Each reclaim is marked obsolete at the slot of its account's newest surviving
             // entry. A reclaim carrying its own slot is the newest entry itself, already
             // removed from the index, and is created as a tombstone instead
-            self.thread_pool_background.install(|| {
-                reclaims
-                    .par_iter()
-                    .for_each(|(reclaimed_item, newest_slot)| {
-                        self.handle_reclaims(
-                            iter::once(reclaimed_item),
-                            &self.clean_accounts_stats.purge_stats,
-                            MarkAccountsObsolete::Yes(*newest_slot),
-                        );
-                    });
+            self.for_each_cleaning_item(reclaims, |(reclaimed_item, newest_slot)| {
+                self.handle_reclaims(
+                    iter::once(reclaimed_item),
+                    &self.clean_accounts_stats.purge_stats,
+                    MarkAccountsObsolete::Yes(*newest_slot),
+                );
             });
             // Queue the slots of the reclaims for shrinking if their storage is now worth shrinking
             self.queue_shrink_candidates(reclaims.iter().map(|((slot, _), _)| *slot));
@@ -1366,9 +1388,12 @@ impl AccountsDb {
         let useful_accum = AtomicU64::new(0);
         let reclaims = ReclaimsWithNewestSlot::with_capacity(num_candidates);
         let reclaims = Mutex::new(reclaims);
-        // parallel scan the index.
-        let do_clean_scan = || {
-            candidates.par_iter().for_each(|candidates_bin| {
+        let active_guard = self
+            .active_stats
+            .activate(ActiveStatItem::CleanScanCandidates);
+        let mut accounts_scan = Measure::start("accounts_scan");
+        if num_candidates > 0 {
+            self.for_each_cleaning_item(&candidates, |candidates_bin| {
                 let mut found_not_zero = 0;
                 let mut not_found_on_fork = 0;
                 let mut missing = 0;
@@ -1459,13 +1484,6 @@ impl AccountsDb {
                 useful_accum.fetch_add(useful, Ordering::Relaxed);
                 purges_old_accounts_count.fetch_add(purges_old_accounts_local, Ordering::Relaxed);
             });
-        };
-        let active_guard = self
-            .active_stats
-            .activate(ActiveStatItem::CleanScanCandidates);
-        let mut accounts_scan = Measure::start("accounts_scan");
-        if num_candidates > 0 {
-            self.thread_pool_background.install(do_clean_scan);
         }
         accounts_scan.stop();
         drop(active_guard);
@@ -4975,6 +4993,17 @@ impl AccountStorageEntry {
 // These functions/fields are only usable from a dev context (i.e. tests and benches)
 #[cfg(feature = "dev-context-only-utils")]
 impl AccountsDb {
+    /// Creates a database for short-lived tests with an in-memory index and an
+    /// unbounded read cache. Account cleaning runs on the calling thread.
+    pub fn new_for_tests_without_background_threads() -> Self {
+        let config = AccountsDbConfig {
+            read_cache_limit_bytes: Some((usize::MAX, usize::MAX)),
+            read_cache_num_shards: Some(2),
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+        Self::new_internal(Vec::new(), config, None, None)
+    }
+
     pub fn default_for_tests() -> Self {
         Self::new_for_tests_with_config(Vec::new(), ACCOUNTS_DB_CONFIG_FOR_TESTING)
     }
