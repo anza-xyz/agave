@@ -100,7 +100,6 @@ pub struct BankingStage {
     #[cfg_attr(not(unix), allow(dead_code))]
     alpenglow_slot_clock: SharedAlpenglowSlotClock,
     committer: Committer,
-    log_messages_bytes_limit: Option<usize>,
     filter_keys: Arc<HashSet<Pubkey>>,
     priority_floor: Arc<SchedulerPriorityFloor>,
     threads: FuturesUnordered<NamedTask<std::thread::Result<()>>>,
@@ -118,7 +117,6 @@ impl BankingStage {
         scheduler_config: SchedulerConfig,
         worker_thread_arenas: Option<Arc<ArenaGroup>>,
         transaction_status_sender: Option<TransactionStatusSender>,
-        log_messages_bytes_limit: Option<usize>,
         bank_forks: Arc<RwLock<BankForks>>,
         alpenglow_slot_clock: SharedAlpenglowSlotClock,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
@@ -140,7 +138,6 @@ impl BankingStage {
             bank_forks,
             alpenglow_slot_clock,
             committer,
-            log_messages_bytes_limit,
             filter_keys,
             priority_floor,
             threads: FuturesUnordered::default(),
@@ -311,11 +308,7 @@ impl BankingStage {
             let consume_worker = ConsumeWorker::new(
                 exit.clone(),
                 work_receiver,
-                Consumer::new(
-                    self.committer.clone(),
-                    self.transaction_recorder.clone(),
-                    self.log_messages_bytes_limit,
-                ),
+                Consumer::new(self.committer.clone(), self.transaction_recorder.clone()),
                 finished_work_sender.clone(),
                 self.poh_recorder.read().unwrap().shared_leader_state(),
             );
@@ -447,11 +440,7 @@ mod external {
                     .map(|arenas| arena_for_worker(arenas, index));
                 let consume_worker = ExternalWorker::new(
                     self.worker_exit_signal.clone(),
-                    Consumer::new(
-                        self.committer.clone(),
-                        self.transaction_recorder.clone(),
-                        self.log_messages_bytes_limit,
-                    ),
+                    Consumer::new(self.committer.clone(), self.transaction_recorder.clone()),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                 );
@@ -485,11 +474,7 @@ mod external {
                 let id = index as u32;
                 let consume_worker = ExternalWorker::new(
                     self.worker_exit_signal.clone(),
-                    Consumer::new(
-                        self.committer.clone(),
-                        self.transaction_recorder.clone(),
-                        self.log_messages_bytes_limit,
-                    ),
+                    Consumer::new(self.committer.clone(), self.transaction_recorder.clone()),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                 );
@@ -757,7 +742,6 @@ mod tests {
             },
             None,
             None,
-            None,
             bank_forks,
             SharedAlpenglowSlotClock::default(),
             None,
@@ -801,7 +785,6 @@ mod tests {
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
             },
-            None,
             None,
             None,
             bank_forks,
@@ -915,7 +898,6 @@ mod tests {
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
             },
-            None,
             None,
             None,
             bank_forks,

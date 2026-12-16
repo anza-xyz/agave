@@ -1108,7 +1108,6 @@ impl Validator {
         let replay_arena = execution_arenas.as_ref().map(|arenas| arenas[0]);
         let scheduler_pool = DefaultSchedulerPool::new(
             config.unified_scheduler_handler_threads,
-            config.runtime_config.log_messages_bytes_limit,
             transaction_status_sender.clone(),
             prioritization_fee_cache.clone(),
             execution_arenas.clone(),
@@ -1684,7 +1683,6 @@ impl Validator {
             alpenglow_slot_clock,
             tpu_forwarding_client_config,
             &identity_keypair,
-            config.runtime_config.log_messages_bytes_limit,
             &staked_nodes,
             config.staked_nodes_overrides.clone(),
             banking_channels,

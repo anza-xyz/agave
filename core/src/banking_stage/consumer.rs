@@ -109,19 +109,13 @@ pub struct LeaderProcessedTransactionCounts {
 pub struct Consumer {
     committer: Committer,
     transaction_recorder: TransactionRecorder,
-    log_messages_bytes_limit: Option<usize>,
 }
 
 impl Consumer {
-    pub fn new(
-        committer: Committer,
-        transaction_recorder: TransactionRecorder,
-        log_messages_bytes_limit: Option<usize>,
-    ) -> Self {
+    pub fn new(committer: Committer, transaction_recorder: TransactionRecorder) -> Self {
         Self {
             committer,
             transaction_recorder,
-            log_messages_bytes_limit,
         }
     }
 
@@ -360,7 +354,7 @@ impl Consumer {
                 &mut error_counters,
                 TransactionProcessingConfig {
                     account_overrides: None,
-                    log_messages_bytes_limit: self.log_messages_bytes_limit,
+                    log_messages_bytes_limit: bank.log_messages_bytes_limit(),
                     limit_to_load_programs: true,
                     recording_config: ExecutionRecordingConfig::new_single_setting(
                         transaction_status_sender_enabled
@@ -640,7 +634,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(transaction_status_sender, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder);
 
         TestFrame {
             mint_keypair,
@@ -662,7 +656,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(None, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder);
         consumer.process_and_record_transactions(&bank, &transactions)
     }
 

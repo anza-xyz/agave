@@ -450,9 +450,7 @@ where
     bank_forks
         .write()
         .unwrap()
-        .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
-            None, None, None, None,
-        ));
+        .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(None, None, None));
     let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
     blockstore_processor::set_alpenglow_ticks(&bank1);
     bank_forks.write().unwrap().insert(bank1);
@@ -853,9 +851,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
     bank_forks
         .write()
         .unwrap()
-        .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
-            None, None, None, None,
-        ));
+        .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(None, None, None));
     let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);

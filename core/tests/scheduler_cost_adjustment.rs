@@ -92,7 +92,6 @@ impl TestSetup {
                 &batch,
                 ExecutionRecordingConfig::new_single_setting(false),
                 &mut ExecuteTimings::default(),
-                None,
             )
             .0
             .remove(0);

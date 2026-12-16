@@ -1389,7 +1389,6 @@ fn test_quiesce_turns_away_new_work(case: Case) {
                 &batch,
                 ExecutionRecordingConfig::new_single_setting(false),
                 &mut ExecuteTimings::default(),
-                None,
             );
             assert_eq!(commit_results.len(), 1);
             commit_results.pop().unwrap().err()

@@ -1593,7 +1593,6 @@ fn test_load_and_execute_commit_transactions_fees_only() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -1658,7 +1657,6 @@ fn test_load_and_execute_commit_transactions_failure() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -1731,7 +1729,6 @@ fn test_load_and_execute_commit_transactions_success() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -4367,7 +4364,6 @@ fn test_pre_post_transaction_balances() {
             enable_transaction_balance_recording: true,
         },
         &mut ExecuteTimings::default(),
-        None,
     );
 
     let (native_pre, native_post, _, _) = balance_collector.unwrap().into_vecs();
@@ -8020,7 +8016,6 @@ fn test_tx_log_order() {
                 enable_transaction_balance_recording: false,
             },
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -8134,7 +8129,6 @@ fn test_tx_return_data() {
                     enable_transaction_balance_recording: false,
                 },
                 &mut ExecuteTimings::default(),
-                None,
             )
             .0;
         let return_data = commit_results[0].as_ref().unwrap().return_data.clone();
@@ -11367,7 +11361,6 @@ fn test_temporary_account_execute_and_commit() {
         &batch,
         ExecutionRecordingConfig::default(),
         &mut ExecuteTimings::default(),
-        None,
     );
 
     assert_eq!(commit_results.len(), 2);
@@ -11454,7 +11447,6 @@ fn test_temporary_account_recreated_execute_and_commit() {
         &batch,
         ExecutionRecordingConfig::default(),
         &mut ExecuteTimings::default(),
-        None,
     );
 
     assert_eq!(commit_results.len(), 3);
@@ -12001,7 +11993,6 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
