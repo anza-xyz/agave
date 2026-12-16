@@ -61,7 +61,7 @@ log = "0.4.28"
 num_cpus = "1.17.0"
 pretty-hex = "0.5.2"
 prost = "0.14.6"
-protosol = "=17.0.0"
+protosol = "=18.0.0"
 rayon = "1.12.0"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
