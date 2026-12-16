@@ -1,7 +1,7 @@
 use {
     crate::bank::Bank,
     solana_clock::{Epoch, Slot},
-    solana_program_runtime::program_cache::{fork_graph::ForkGraph, global::ProgramCache},
+    solana_program_runtime::program_cache::global::ProgramCache,
     std::sync::atomic::{
         AtomicU64,
         Ordering::{self, Relaxed},
@@ -213,14 +213,13 @@ pub(crate) fn report_partitioned_reward_metrics(bank: &Bank, timings: RewardsSto
 }
 
 /// Logs the measurement values
-pub(crate) fn report_loaded_programs_stats<T: ForkGraph>(cache: &ProgramCache<T>, slot: Slot) {
+pub(crate) fn report_loaded_programs_stats(cache: &ProgramCache, slot: Slot) {
     let stats = &cache.stats;
     let hits = stats.hits.load(Ordering::Relaxed);
     let misses = stats.misses.load(Ordering::Relaxed);
     let evictions: u64 = stats.evictions.values().sum();
     let reloads = stats.reloads.load(Ordering::Relaxed);
     let insertions = stats.insertions.load(Ordering::Relaxed);
-    let lost_insertions = stats.lost_insertions.load(Ordering::Relaxed);
     let replacements = stats.replacements.load(Ordering::Relaxed);
     let one_hit_wonders = stats.one_hit_wonders.load(Ordering::Relaxed);
     let prunes_stale = stats.prunes_stale.load(Ordering::Relaxed);
@@ -236,7 +235,6 @@ pub(crate) fn report_loaded_programs_stats<T: ForkGraph>(cache: &ProgramCache<T>
         ("evictions", evictions, i64),
         ("reloads", reloads, i64),
         ("insertions", insertions, i64),
-        ("lost_insertions", lost_insertions, i64),
         ("replace_entry", replacements, i64),
         ("one_hit_wonders", one_hit_wonders, i64),
         ("prunes_stale", prunes_stale, i64),

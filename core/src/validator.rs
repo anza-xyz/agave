@@ -2578,9 +2578,6 @@ fn maybe_warp_slot(
         root_bank.squash();
         root_bank.force_flush_accounts_cache();
 
-        // Do not call `Bank::warp_from_parent` while holding `bank_forks.write()`: child bank
-        // construction runs `ProgramCache::extract`, which takes `fork_graph.read()` on this same
-        // `RwLock<BankForks>` (deadlock with an exclusive lock).
         let warp_bank = Bank::warp_from_parent(root_bank, SlotLeader::default(), warp_slot);
 
         let mut bank_forks = bank_forks.write().unwrap();

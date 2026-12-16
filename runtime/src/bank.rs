@@ -218,7 +218,6 @@ use {
         slice,
         sync::{
             Arc, LazyLock, LockResult, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-            Weak,
             atomic::{
                 AtomicBool, AtomicI64, AtomicU64,
                 Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -974,7 +973,7 @@ pub struct Bank {
 
     epoch_reward_status: EpochRewardStatus,
 
-    transaction_processor: TransactionBatchProcessor<BankForks>,
+    transaction_processor: TransactionBatchProcessor,
 
     /// Collected fee details
     collector_fee_details: RwLock<CollectorFeeDetails>,
@@ -1590,14 +1589,6 @@ impl Bank {
             .reset();
 
         new
-    }
-
-    pub fn set_fork_graph_in_program_cache(&self, fork_graph: Weak<RwLock<BankForks>>) {
-        self.transaction_processor
-            .global_program_cache
-            .write()
-            .unwrap()
-            .set_fork_graph(fork_graph);
     }
 
     // Returns whether we've entered the recompilation window of the program
@@ -6832,10 +6823,6 @@ impl Bank {
     /// rewards recalc) and snapshot fields (stakes loading, debug keys,
     /// accounts data size) that are irrelevant to individual transaction
     /// execution.
-    ///
-    /// **Important:** The returned bank must be inserted into a
-    /// [`BankForks`] before calling `load_and_execute_transactions`,
-    /// because the program cache requires a `ForkGraph` to be present.
     pub fn new_for_txn_tests(
         bank_rc: BankRc,
         fields: BankFieldsToDeserialize,
@@ -6868,10 +6855,6 @@ impl Bank {
     /// mid-distribution, and runs `prepare_for_block_execution` to
     /// complete the `_new_from_parent`-equivalent initialization
     /// (epoch processing, sysvar updates, LT hash cache).
-    ///
-    /// **Important:** The returned bank must be inserted into a
-    /// [`BankForks`] before calling `load_and_execute_transactions`,
-    /// because the program cache requires a `ForkGraph` to be present.
     pub fn new_for_block_tests(
         bank_rc: BankRc,
         fields: BankFieldsToDeserialize,
@@ -7103,7 +7086,7 @@ impl Bank {
             .calculate_accounts_lt_hash_at_startup_from_index(&self.ancestors)
     }
 
-    pub fn get_transaction_processor(&self) -> &TransactionBatchProcessor<BankForks> {
+    pub fn get_transaction_processor(&self) -> &TransactionBatchProcessor {
         &self.transaction_processor
     }
 
