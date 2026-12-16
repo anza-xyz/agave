@@ -3,7 +3,6 @@ use {
     dashmap::{DashMap, mapref::entry::Entry},
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Slot,
-    solana_nohash_hasher::BuildNoHashHasher,
     solana_pubkey::Pubkey,
     std::{
         collections::BTreeMap,
@@ -256,7 +255,7 @@ impl AccountsCacheIndex {
 
 #[derive(Debug, Default)]
 pub struct AccountsCache {
-    cache: DashMap<BankId, Arc<SlotCache>, BuildNoHashHasher<BankId>>,
+    cache: DashMap<BankId, Arc<SlotCache>, ahash::RandomState>,
     // Index to find which banks a pubkey is stored in, to speed up lookups in load_latest
     index: AccountsCacheIndex,
     // Rooted banks that still have accounts in the write cache, and the slot each stored at. A
