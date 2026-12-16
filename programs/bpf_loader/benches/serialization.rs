@@ -133,27 +133,6 @@ mod bench {
                 let _ = serialize_parameters(
                     &instruction_context,
                     ABI::V0,
-                    true,  // virtual_address_space_adjustments
-                    true,  // account_data_direct_mapping
-                    false, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_unaligned_copy_account_data(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader_deprecated::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        c.bench_function("serialize_unaligned_copy_account_data", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V0,
-                    false, // virtual_address_space_adjustments
-                    false, // account_data_direct_mapping
                     false, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -172,28 +151,7 @@ mod bench {
                 let _ = serialize_parameters(
                     &instruction_context,
                     ABI::V1,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
                     true, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_aligned_copy_account_data(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        c.bench_function("serialize_aligned_copy_account_data", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V1,
-                    false, // virtual_address_space_adjustments
-                    false, // account_data_direct_mapping
-                    false, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
             });
@@ -211,8 +169,6 @@ mod bench {
                 let _ = serialize_parameters(
                     &instruction_context,
                     ABI::V0,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
                     true, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -231,8 +187,6 @@ mod bench {
                 let _ = serialize_parameters(
                     &instruction_context,
                     ABI::V1,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
                     true, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -243,9 +197,7 @@ mod bench {
     criterion_group!(
         benches,
         bench_serialize_unaligned,
-        bench_serialize_unaligned_copy_account_data,
         bench_serialize_aligned,
-        bench_serialize_aligned_copy_account_data,
         bench_serialize_unaligned_max_accounts,
         bench_serialize_aligned_max_accounts
     );

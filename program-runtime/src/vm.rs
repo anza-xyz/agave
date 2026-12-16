@@ -228,10 +228,6 @@ pub fn execute<'a, 'b: 'a>(
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let program_id = *instruction_context.get_program_key()?;
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
     let direct_account_pointers_in_program_input = invoke_context
         .get_feature_set()
         .direct_account_pointers_in_program_input;
@@ -249,8 +245,6 @@ pub fn execute<'a, 'b: 'a>(
     } = serialization::serialize_parameters(
         &instruction_context,
         abi,
-        virtual_address_space_adjustments,
-        account_data_direct_mapping,
         direct_account_pointers_in_program_input,
     )?;
     serialize_time.stop();
@@ -509,16 +503,12 @@ pub fn execute<'a, 'b: 'a>(
         invoke_context: &mut InvokeContext,
         abi: ABI,
         parameter_bytes: &[u8],
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
     ) -> Result<(), InstructionError> {
         serialization::deserialize_parameters(
             &invoke_context
                 .transaction_context
                 .get_current_instruction_context()?,
             abi,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
             parameter_bytes,
             &invoke_context
                 .memory_contexts
@@ -529,14 +519,8 @@ pub fn execute<'a, 'b: 'a>(
 
     let mut deserialize_time = Measure::start("deserialize");
     let execute_or_deserialize_result = execution_result.and_then(|_| {
-        deserialize_parameters(
-            invoke_context,
-            abi,
-            parameter_bytes.as_slice(),
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+        deserialize_parameters(invoke_context, abi, parameter_bytes.as_slice())
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     });
     deserialize_time.stop();
 
