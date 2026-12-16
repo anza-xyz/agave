@@ -370,7 +370,7 @@ impl Entry {
     }
 }
 
-pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
+pub fn hash_signatures(signatures: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Hash {
     let merkle_tree = MerkleTree::new(signatures);
     if let Some(root_hash) = merkle_tree.get_root() {
         *root_hash
@@ -379,20 +379,23 @@ pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
     }
 }
 
-pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
-    // a hash of a slice of transactions only needs to hash the signatures
-    let signatures: Vec<_> = transactions
+// Each Merkle leaf contains only the raw signature bytes, in transaction and signer order.
+fn signature_bytes(transactions: &[VersionedTransaction]) -> impl Iterator<Item = &[u8]> {
+    transactions
         .iter()
         .flat_map(|tx| tx.signatures.iter())
-        .collect();
-    hash_signatures(&signatures)
+        .map(Signature::as_ref)
+}
+
+pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
+    hash_signatures(signature_bytes(transactions))
 }
 
 fn next_hash_with_signatures(
     start_hash: &Hash,
     num_hashes: u64,
     num_transactions: usize,
-    signatures: &[Signature],
+    signatures: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> Hash {
     if num_hashes == 0 && num_transactions == 0 {
         return *start_hash;
@@ -415,11 +418,12 @@ pub fn next_hash(
     num_hashes: u64,
     transactions: &[VersionedTransaction],
 ) -> Hash {
-    let signatures: Vec<_> = transactions
-        .iter()
-        .flat_map(|tx| tx.signatures.iter().copied())
-        .collect();
-    next_hash_with_signatures(start_hash, num_hashes, transactions.len(), &signatures)
+    next_hash_with_signatures(
+        start_hash,
+        num_hashes,
+        transactions.len(),
+        signature_bytes(transactions),
+    )
 }
 
 pub struct EntryVerificationState {
@@ -1259,6 +1263,21 @@ mod tests {
             time.stop();
             info!("{time} {res}");
         }
+    }
+
+    #[test]
+    fn test_next_hash_with_variable_length_signatures() {
+        let ed25519 = [1u8; 64];
+        let ml_dsa_44 = [2u8; 2420];
+        let signatures = [ed25519.as_slice(), ml_dsa_44.as_slice()];
+        let start_hash = Hash::default();
+        let mut poh = Poh::new(start_hash, None);
+        let root = *MerkleTree::new(signatures).get_root().unwrap();
+        let leaves = [signatures.as_slice()].into_iter().flatten();
+        assert_eq!(
+            next_hash_with_signatures(&start_hash, 1, 1, leaves),
+            poh.record(root).unwrap().hash,
+        );
     }
 
     #[test]
