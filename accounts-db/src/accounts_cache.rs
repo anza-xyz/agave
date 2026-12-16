@@ -110,10 +110,7 @@ impl SlotCache {
     fn insert(&self, pubkey: &Pubkey, account: AccountSharedData) -> (Arc<CachedAccount>, bool) {
         let new_elem_size = elem_size(&account) as u64;
         let data_len = account.data().len() as u64;
-        let item = Arc::new(CachedAccount {
-            account,
-            pubkey: *pubkey,
-        });
+        let item = Arc::new(CachedAccount { account });
         let (is_new_key, old_elem_size) = match self.cache.entry(*pubkey) {
             Entry::Occupied(mut entry) => {
                 let old = entry.insert(Arc::clone(&item));
@@ -185,13 +182,6 @@ impl Deref for SlotCache {
 #[derive(Debug)]
 pub struct CachedAccount {
     pub account: AccountSharedData,
-    pubkey: Pubkey,
-}
-
-impl CachedAccount {
-    pub fn pubkey(&self) -> &Pubkey {
-        &self.pubkey
-    }
 }
 
 /// Maps each pubkey to (max_bank_id, ref_count) where max_bank_id is the highest bank id that has
@@ -527,10 +517,9 @@ fn elem_size(account: &AccountSharedData) -> usize {
     // └── value: Arc<CachedAccount> pointer    8 B
     //     │
     //     ▼
-    // Arc<CachedAccount> allocation          112 B
+    // Arc<CachedAccount> allocation           80 B
     // ├── Arc strong + weak counters          16 B
-    // └── CachedAccount                       96 B
-    //     ├── pubkey: Pubkey                  32 B
+    // └── CachedAccount                       64 B
     //     └── account: AccountSharedData      64 B
     //         ├── owner: Pubkey               32 B
     //         ├── lamports: u64                8 B
@@ -555,7 +544,7 @@ fn elem_size(account: &AccountSharedData) -> usize {
     const CACHED_ACCOUNT: usize = size_of::<(usize, usize, CachedAccount)>();
     const DATA_VEC: usize = size_of::<(usize, usize, Vec<u8>)>();
     const FIXED: usize = MAP_KEY + MAP_VALUE + CACHED_ACCOUNT + DATA_VEC;
-    const _: () = assert!(FIXED == 192);
+    const _: () = assert!(FIXED == 160);
 
     FIXED + account.capacity()
 }

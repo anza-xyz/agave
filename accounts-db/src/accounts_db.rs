@@ -561,28 +561,28 @@ impl AccountLoadResult {
 
 pub enum LoadedAccount<'a> {
     Stored(StoredAccountInfo<'a>),
-    Cached(&'a Arc<CachedAccount>),
+    Cached(&'a Pubkey, Arc<CachedAccount>),
 }
 
 impl LoadedAccount<'_> {
     pub fn pubkey(&self) -> &Pubkey {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.pubkey(),
-            LoadedAccount::Cached(cached_account) => cached_account.pubkey(),
+            LoadedAccount::Cached(pubkey, _) => pubkey,
         }
     }
 
     pub fn take_account(&self) -> AccountSharedData {
         match self {
             LoadedAccount::Stored(stored_account) => create_account_shared_data(stored_account),
-            LoadedAccount::Cached(cached_account) => cached_account.account.clone(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.clone(),
         }
     }
 
     pub fn is_cached(&self) -> bool {
         match self {
             LoadedAccount::Stored(_) => false,
-            LoadedAccount::Cached(_) => true,
+            LoadedAccount::Cached(_, _) => true,
         }
     }
 
@@ -596,31 +596,31 @@ impl ReadableAccount for LoadedAccount<'_> {
     fn lamports(&self) -> u64 {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.lamports(),
-            LoadedAccount::Cached(cached_account) => cached_account.account.lamports(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.lamports(),
         }
     }
     fn data(&self) -> &[u8] {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.data(),
-            LoadedAccount::Cached(cached_account) => cached_account.account.data(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.data(),
         }
     }
     fn owner(&self) -> &Pubkey {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.owner(),
-            LoadedAccount::Cached(cached_account) => cached_account.account.owner(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.owner(),
         }
     }
     fn executable(&self) -> bool {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.executable(),
-            LoadedAccount::Cached(cached_account) => cached_account.account.executable(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.executable(),
         }
     }
     fn rent_epoch(&self) -> Epoch {
         match self {
             LoadedAccount::Stored(stored_account) => stored_account.rent_epoch(),
-            LoadedAccount::Cached(cached_account) => cached_account.account.rent_epoch(),
+            LoadedAccount::Cached(_, cached_account) => cached_account.account.rent_epoch(),
         }
     }
 }
@@ -2401,7 +2401,10 @@ impl AccountsDb {
                 slot_cache
                     .iter()
                     .filter_map(|cached_account| {
-                        cache_map_func(&LoadedAccount::Cached(cached_account.value()))
+                        cache_map_func(&LoadedAccount::Cached(
+                            cached_account.key(),
+                            cached_account.value().clone(),
+                        ))
                     })
                     .collect(),
             )
