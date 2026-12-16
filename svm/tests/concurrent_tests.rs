@@ -3,11 +3,7 @@
 use {
     crate::mock_bank::{create_custom_loader, deploy_program, register_builtins},
     mock_bank::MockBankCallback,
-    shuttle::{
-        Config, Runner,
-        sync::{Arc, RwLock},
-        thread,
-    },
+    shuttle::{Config, Runner, sync::Arc, thread},
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
     solana_instruction::{AccountMeta, Instruction},
     solana_program_runtime::{
