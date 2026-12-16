@@ -1,4 +1,6 @@
-use {super::*, crate::translate, solana_sbpf::vm::ContextObject};
+use {
+    super::*, solana_program_runtime::memory::translate_vm_slice, solana_sbpf::vm::ContextObject,
+};
 
 /// Log a user's info message
 pub struct SyscallLog {}
@@ -19,19 +21,12 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallLog {
         invoke_context.consume_checked(cost)?;
 
         let abi = invoke_context.abi();
-        let log_collector = invoke_context.get_log_collector();
-        translate!(
-            invoke_context,
-            abi,
-            let buffer: (&[u8]) = map(addr, len)?;
-        );
-        match from_utf8(buffer) {
-            Ok(message) => {
-                stable_log::program_log(&log_collector, message);
-                Ok(0)
-            }
-            Err(err) => Err(SyscallError::InvalidString(err, buffer.to_vec()).into()),
-        }
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        translate_string_and_do(memory_mapping, addr, len, abi, &mut |string: &str| {
+            stable_log::program_log(&invoke_context.get_log_collector(), string);
+            Ok(0)
+        })?;
+        Ok(0)
     }
 }
 
@@ -98,11 +93,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallLogPubkey {
         invoke_context.consume_checked(cost)?;
 
         let abi = invoke_context.abi();
-        translate!(
-            invoke_context,
-            abi,
-            let pubkey: (&Pubkey) = map(pubkey_addr)?;
-        );
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        let pubkey = translate_type::<Pubkey>(memory_mapping, pubkey_addr, abi)?;
         stable_log::program_log(&invoke_context.get_log_collector(), &pubkey.to_string());
         Ok(0)
     }
@@ -120,23 +112,28 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallLogData {
         _arg4: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
-        let syscall_base_cost = invoke_context.get_execution_cost().syscall_base_cost;
+        let execution_cost = invoke_context.get_execution_cost();
 
-        invoke_context.consume_checked(syscall_base_cost)?;
+        invoke_context.consume_checked(execution_cost.syscall_base_cost)?;
 
         let abi = invoke_context.abi();
-        translate!(
-            invoke_context,
-            abi,
-            let fields: (&[VmSlice<u8>]) = map(addr, len)?;
-        );
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        let untranslated_fields = translate_slice::<VmSlice<u8>>(memory_mapping, addr, len, abi)?;
 
-        let cost = syscall_base_cost.saturating_mul(fields.len() as u64);
+        let cost = execution_cost
+            .syscall_base_cost
+            .saturating_mul(untranslated_fields.len() as u64);
         invoke_context.consume_checked(cost)?;
-        let cost = fields
+        let cost = untranslated_fields
             .iter()
-            .fold(0u64, |total, e| total.saturating_add(e.len() as u64));
+            .fold(0u64, |total, e| total.saturating_add(e.len()));
         invoke_context.consume_checked(cost)?;
+
+        let mut fields = Vec::with_capacity(untranslated_fields.len());
+
+        for untranslated_field in untranslated_fields {
+            fields.push(translate_vm_slice(untranslated_field, memory_mapping, abi)?);
+        }
 
         let log_collector = invoke_context.get_log_collector();
 
