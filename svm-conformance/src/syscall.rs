@@ -276,7 +276,9 @@ unsafe fn create_memory_mapping(
         MemoryRegion::new(heap.as_slice_mut() as *mut [u8], MM_HEAP_START),
     ];
     let mut mapping = MemoryMapping::new(
-        program_regions.len().saturating_add(input_memory_regions.len()),
+        program_regions
+            .len()
+            .saturating_add(input_memory_regions.len()),
         config,
         sbpf_version,
     );

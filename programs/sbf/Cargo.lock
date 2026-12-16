@@ -8734,8 +8734,8 @@ dependencies = [
 
 [[package]]
 name = "solana-sbpf"
-version = "0.30.0"
-source = "git+https://github.com/anza-xyz/sbpf?rev=refs%2Fpull%2F365%2Fhead#357877f7859218752e2cda0ed61cfe274ea64d6d"
+version = "0.32.0"
+source = "git+https://github.com/anza-xyz/sbpf?branch=v0.32.0#da7c95e30ab438f3c8b7a187b748ff7b5f9fd131"
 dependencies = [
  "byteorder",
  "combine 3.8.1",

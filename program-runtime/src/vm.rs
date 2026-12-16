@@ -138,7 +138,7 @@ macro_rules! create_vm {
 /// The [`MemoryRegion`]s of `memory_mapping` must satisfy the safety preconditions for
 /// [`MemoryMapping::get_regions_mut`].
 unsafe fn set_memory_context(
-    memory_mapping: Box<MemoryMapping>,
+    memory_mapping: MemoryMapping,
     accounts_metadata: Vec<SerializedAccountMetadata>,
     invoke_context: &mut InvokeContext,
 ) -> Result<(), Box<dyn std::error::Error>> {

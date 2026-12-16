@@ -1952,7 +1952,7 @@ mod access_violation_handler_tests {
 
     struct MockVm {
         transaction_context: TransactionContext<'static>,
-        mapping: Option<Box<MemoryMapping>>,
+        mapping: Option<MemoryMapping>,
     }
 
     impl ContextObject for MockVm {

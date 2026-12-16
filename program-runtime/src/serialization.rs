@@ -83,7 +83,7 @@ pub const PROGRAM_REGIONS: usize = 4;
 
 struct Serializer {
     buffer: AlignedMemory<HOST_ALIGN>,
-    memory_mapping: Box<MemoryMapping>,
+    memory_mapping: MemoryMapping,
     next_region: usize,
     vaddr: u64,
     region_start: usize,
@@ -236,7 +236,7 @@ impl Serializer {
         self.push(region)
     }
 
-    fn finish(mut self) -> (AlignedMemory<HOST_ALIGN>, Box<MemoryMapping>) {
+    fn finish(mut self) -> (AlignedMemory<HOST_ALIGN>, MemoryMapping) {
         self.push_region();
         debug_assert_eq!(self.region_start, self.buffer.len());
         debug_assert_eq!(self.next_region, self.memory_mapping.get_regions().len());
@@ -266,7 +266,7 @@ pub struct SerializationResult {
     /// `parameter_bytes` following the [`PROGRAM_REGIONS`] placeholders.
     ///
     /// The mapping is not initialized.
-    pub memory_mapping: Box<MemoryMapping>,
+    pub memory_mapping: MemoryMapping,
 
     /// Metadata about the accounts that were serialized into `parameter_bytes`.
     pub accounts_metadata: Vec<SerializedAccountMetadata>,
@@ -388,7 +388,7 @@ fn serialize_parameters_for_abiv0(
 ) -> Result<
     (
         AlignedMemory<HOST_ALIGN>,
-        Box<MemoryMapping>,
+        MemoryMapping,
         Vec<SerializedAccountMetadata>,
         usize,
     ),
