@@ -7147,7 +7147,6 @@ dependencies = [
  "lazy-lru",
  "log",
  "lru 0.19.2",
- "mockall",
  "num_enum",
  "parking_lot 0.13.0",
  "prost",

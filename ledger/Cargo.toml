@@ -49,7 +49,6 @@ itertools = { workspace = true }
 lazy-lru = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
-mockall = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }
@@ -127,6 +126,7 @@ features = ["lz4"]
 agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 bs58 = { workspace = true }
 criterion = { workspace = true }
+mockall = { workspace = true }
 proptest = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bls-signatures = { workspace = true }
