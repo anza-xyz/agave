@@ -14,7 +14,8 @@ use {
     solana_program_pack::Pack,
     solana_rpc_client::rpc_client::RpcClient,
     spl_associated_token_account_interface::{
-        address::get_associated_token_address, instruction::create_associated_token_account,
+        address::get_associated_token_address_with_program_id,
+        instruction::create_associated_token_account,
     },
     spl_token_interface::state::{Account as SplTokenAccount, Mint},
 };
@@ -49,8 +50,11 @@ pub(crate) fn build_spl_token_instructions(
         .as_ref()
         .expect("spl_token_args must be some");
     let wallet_address = allocation.recipient;
-    let associated_token_address =
-        get_associated_token_address(&wallet_address, &spl_token_args.mint);
+    let associated_token_address = get_associated_token_address_with_program_id(
+        &wallet_address,
+        &spl_token_args.mint,
+        &spl_token_interface::id(),
+    );
     let mut instructions = vec![];
     if do_create_associated_token_account {
         instructions.push(create_associated_token_account(
@@ -120,7 +124,11 @@ pub(crate) fn print_token_balances(
 ) -> Result<(), Error> {
     let address = allocation.recipient;
     let expected = allocation.amount;
-    let associated_token_address = get_associated_token_address(&address, &spl_token_args.mint);
+    let associated_token_address = get_associated_token_address_with_program_id(
+        &address,
+        &spl_token_args.mint,
+        &spl_token_interface::id(),
+    );
     let recipient_account = client
         .get_account(&associated_token_address)
         .unwrap_or_default();
