@@ -35,7 +35,9 @@ pub struct FeatureSnapshot {
     pub enable_get_epoch_stake_syscall: bool,
     pub move_stake_and_move_lamports_ixs: bool,
     pub move_precompile_verification_to_svm: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub disable_sbpf_v0_execution: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub reenable_sbpf_v0_execution: bool,
     pub disable_sbpf_v0_v1_v2_deployment: bool,
     pub deplete_cu_meter_on_vm_failure: bool,
@@ -123,7 +125,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             move_precompile_verification_to_svm: is_active(
                 &move_precompile_verification_to_svm::ID,
             ),
+            #[cfg(feature = "dev-context-only-utils")]
             disable_sbpf_v0_execution: is_active(&disable_sbpf_v0_execution::ID),
+            #[cfg(feature = "dev-context-only-utils")]
             reenable_sbpf_v0_execution: is_active(&reenable_sbpf_v0_execution::ID),
             disable_sbpf_v0_v1_v2_deployment: is_active(&disable_sbpf_v0_v1_v2_deployment::ID),
             deplete_cu_meter_on_vm_failure: is_active(&deplete_cu_meter_on_vm_failure::ID),
@@ -316,7 +320,9 @@ impl FeatureSet {
             enable_big_mod_exp_syscall: snapshot.enable_big_mod_exp_syscall,
             enable_get_epoch_stake_syscall: snapshot.enable_get_epoch_stake_syscall,
             enable_poseidon_syscall: snapshot.enable_poseidon_syscall,
+            #[cfg(feature = "dev-context-only-utils")]
             disable_sbpf_v0_execution: snapshot.disable_sbpf_v0_execution,
+            #[cfg(feature = "dev-context-only-utils")]
             reenable_sbpf_v0_execution: snapshot.reenable_sbpf_v0_execution,
             disable_sbpf_v0_v1_v2_deployment: snapshot.disable_sbpf_v0_v1_v2_deployment,
             get_sysvar_syscall_enabled: snapshot.get_sysvar_syscall_enabled,
@@ -1231,10 +1237,12 @@ pub mod relax_transaction_loading_constraints {
     solana_pubkey::declare_id!("PaymEPK2oqwT9TXAVfadjztH2H6KfLEB9Hhd5Q5frvP");
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 pub mod disable_sbpf_v0_execution {
     solana_pubkey::declare_id!("XTestFeature1111111111111111111111111111111");
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 pub mod reenable_sbpf_v0_execution {
     solana_pubkey::declare_id!("TestFeature21111111111111111111111111111111");
 }
@@ -2426,10 +2434,12 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0118: replaces enable_partitioned_epoch_reward to enable partitioned rewards at \
              epoch boundary",
         ),
+        #[cfg(feature = "dev-context-only-utils")]
         (
             disable_sbpf_v0_execution::id(),
             "SIMD-0161: Disables execution of SBPFv0 programs",
         ),
+        #[cfg(feature = "dev-context-only-utils")]
         (
             reenable_sbpf_v0_execution::id(),
             "Re-enables execution of SBPFv0 programs",

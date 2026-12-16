@@ -327,12 +327,15 @@ pub fn create_program_runtime_environment(
     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
+    #[cfg(feature = "dev-context-only-utils")]
     let min_sbpf_version =
         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
             SBPFVersion::V0
         } else {
             SBPFVersion::V3
         };
+    #[cfg(not(feature = "dev-context-only-utils"))]
+    let min_sbpf_version = SBPFVersion::V0;
     let max_sbpf_version = SBPFVersion::V3;
     debug_assert!(min_sbpf_version <= max_sbpf_version);
 

@@ -51,6 +51,7 @@ dev-context-only-utils = [
     "dep:solana-syscalls",
     "dep:solana-system-program",
     "solana-program-runtime/dev-context-only-utils",
+    "solana-syscalls/dev-context-only-utils",
 ]
 dummy-for-ci-check = ["conformance", "metrics"]
 metrics = [
