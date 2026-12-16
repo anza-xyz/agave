@@ -801,8 +801,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_simple_transfer() {
+    fn simple_transfer_context() -> (ProtoTxnContext, Pubkey, Pubkey) {
         let [(program_id, program), (program_data_id, program_data)] =
             deploy_program("simple-transfer");
         let fee_payer = Pubkey::new_unique();
@@ -843,11 +842,41 @@ mod tests {
             slot_hashes_sysvar_account(),
         ];
 
-        let result = execute_txn_proto(&txn_context(accounts, transaction, blockhash_queue));
+        let context = txn_context(accounts, transaction, blockhash_queue);
+        (context, sender, recipient)
+    }
+
+    #[test]
+    fn test_simple_transfer() {
+        let (context, sender, recipient) = simple_transfer_context();
+        let result = execute_txn_proto(&context);
 
         assert_executed_ok(&result);
         assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
         assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+    }
+
+    #[test]
+    fn test_v1_transfer() {
+        const PRIORITY_FEE: u64 = 42;
+
+        let (mut context, sender, recipient) = simple_transfer_context();
+        let message = context.tx.as_mut().unwrap().message.as_mut().unwrap();
+        message.version = protosol::protos::TransactionVersion::V1 as i32;
+        // In v1, omitted compute unit and loaded account data limits default to zero.
+        message.v1_config = Some(protosol::protos::TransactionConfig {
+            priority_fee: Some(PRIORITY_FEE),
+            compute_unit_limit: Some(200_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024 * 1024),
+            heap_size: Some(64 * 1024),
+        });
+
+        let result = execute_txn_proto(&context);
+
+        assert_executed_ok(&result);
+        assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
+        assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+        assert_eq!(result.fee_details.unwrap().prioritization_fee, PRIORITY_FEE);
     }
 
     #[test]
