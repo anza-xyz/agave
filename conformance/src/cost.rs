@@ -158,7 +158,7 @@ mod tests {
             MessageHeader as ProtoMessageHeader, SanitizedTransaction as ProtoSanitizedTransaction,
             TransactionMessage as ProtoTransactionMessage,
         },
-        solana_pubkey::Pubkey,
+        solana_svm::conformance::feature_set::feature_u64,
     };
 
     const VOTE_PROGRAM_ID: [u8; 32] = [
@@ -166,11 +166,6 @@ mod tests {
         209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
     ];
     const SYSTEM_PROGRAM_ID: [u8; 32] = [0; 32];
-
-    fn feature_u64(pubkey: &Pubkey) -> u64 {
-        let b = pubkey.to_bytes();
-        u64::from_le_bytes(b[..8].try_into().unwrap())
-    }
 
     fn all_features() -> ProtoFeatureSet {
         ProtoFeatureSet {
