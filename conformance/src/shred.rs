@@ -36,7 +36,8 @@ use {
         epoch_stakes::VersionedEpochStakes,
     },
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_limits::validate_account_locks,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{validate_account_count, validate_unique_account_keys},
     },
     solana_sdk_ids::sysvar,
     solana_svm::conformance::fd_hash::fd_hash_or_zero,
@@ -250,7 +251,9 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
                 .get_transaction_account_lock_limits()
                 .for_version(tx.version().into())
                 .and_then(|limit| {
-                    validate_account_locks(AccountKeys::new(tx.static_account_keys(), None), limit)
+                    let account_keys = AccountKeys::new(tx.static_account_keys(), None);
+                    validate_account_count(account_keys.clone(), limit)?;
+                    validate_unique_account_keys(account_keys)
                 })
                 .is_err();
             let invalid_tx = match (*tx).clone().sanitize() {

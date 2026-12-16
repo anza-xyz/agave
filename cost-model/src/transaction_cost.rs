@@ -77,7 +77,10 @@ mod tests {
         solana_keypair::Keypair,
         solana_message::SimpleAddressLoader,
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         solana_signer::Signer,
         solana_transaction::{
             Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
@@ -110,6 +113,7 @@ mod tests {
             MessageHash::Compute,
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
         )
         .unwrap();
 
