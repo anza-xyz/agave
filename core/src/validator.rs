@@ -1023,8 +1023,7 @@ impl Validator {
         let pending_snapshot_packages = Arc::new(Mutex::new(PendingSnapshotPackages::default()));
         let exit_backpressure = config
             .validator_exit_backpressure
-            .get(SnapshotPackagerService::NAME)
-            .cloned();
+            .get(SnapshotPackagerService::NAME).cloned().expect("Exit backpressure must exist");
         let enable_gossip_push = true;
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
