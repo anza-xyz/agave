@@ -477,12 +477,12 @@ where
 
             txs
         };
-        let lock_results = [const { Ok(()) }; CHECK_CHUNK];
+        let validation_results = [const { Ok(()) }; CHECK_CHUNK];
         let mut error_counters = TransactionErrorMetrics::default();
         let results = Consumer::check_transactions_for_scheduling::<R::Transaction>(
             &bank,
             &txs,
-            &lock_results[..txs.len()],
+            &validation_results[..txs.len()],
             bank.max_processing_age(),
             &mut error_counters,
         );

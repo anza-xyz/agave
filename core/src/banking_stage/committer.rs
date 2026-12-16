@@ -7,7 +7,6 @@ use {
         bank::{Bank, ProcessedTransactionCounts},
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_balances::compile_collected_balances,
-        transaction_batch::TransactionBatch,
         transaction_execution::TransactionStatusSender,
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -54,7 +53,7 @@ impl Committer {
 
     pub(super) fn commit_transactions(
         &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        transactions: &[impl TransactionWithMeta],
         processing_results: Vec<TransactionProcessingResult>,
         starting_transaction_index: Option<usize>,
         bank: &Bank,
@@ -63,7 +62,7 @@ impl Committer {
         processed_counts: &ProcessedTransactionCounts,
     ) -> (u64, Vec<CommitTransactionDetails>) {
         let (commit_results, commit_time_us) = measure_us!(bank.commit_transactions(
-            batch.sanitized_transactions(),
+            transactions,
             processing_results,
             processed_counts,
             &mut execute_and_commit_timings.execute_timings,
@@ -76,7 +75,7 @@ impl Committer {
             if let Some(prioritization_fee_cache) = self.prioritization_fee_cache.as_ref() {
                 let fee_paying_transactions = commit_results
                     .iter()
-                    .zip(batch.sanitized_transactions())
+                    .zip(transactions)
                     .filter_map(|(commit_result, tx)| commit_result.was_fee_paying().then_some(tx));
                 prioritization_fee_cache.update(bank, fee_paying_transactions);
             }
@@ -84,7 +83,7 @@ impl Committer {
             self.collect_balances_and_send_status_batch(
                 commit_results,
                 bank,
-                batch,
+                transactions,
                 balance_collector,
                 starting_transaction_index,
             );
@@ -117,13 +116,11 @@ impl Committer {
         &self,
         commit_results: Vec<TransactionCommitResult>,
         bank: &Bank,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        sanitized_transactions: &[impl TransactionWithMeta],
         balance_collector: Option<BalanceCollector>,
         starting_transaction_index: Option<usize>,
     ) {
         if let Some(transaction_status_sender) = &self.transaction_status_sender {
-            let sanitized_transactions = batch.sanitized_transactions();
-
             // Clone `SanitizedTransaction` out of `RuntimeTransaction`, this is
             // done to send over the status sender.
             let txs = sanitized_transactions

@@ -1,7 +1,7 @@
 //! Transaction conformance harness.
 //!
 //! Decodes a `TxnContext`, builds a [`Bank`] from it, runs the transaction
-//! through `bank.load_and_execute_transactions`, and encodes the effects as a
+//! through `bank.load_and_execute_transaction`, and encodes the effects as a
 //! `TxnResult`. `sol_compat_txn_execute_v1` is the FFI entry point.
 //!
 //! Driving the real [`Bank`] execution path, rather than the SVM directly,
@@ -167,20 +167,15 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
 
     let mut timings = ExecuteTimings::default();
     let mut metrics = TransactionErrorMetrics::default();
-    let result = {
-        let batch = bank.prepare_unlocked_batch_from_single_tx(&runtime_transaction);
-        bank.load_and_execute_transactions(
-            &batch,
+    let result = bank
+        .load_and_execute_transaction(
+            &runtime_transaction,
             MAX_PROCESSING_AGE,
             &mut timings,
             &mut metrics,
             processing_config,
         )
-        .processing_results
-        .into_iter()
-        .next()
-        .expect("single transaction execution must return one result")
-    };
+        .processing_result;
 
     let sanitized_transaction = runtime_transaction.as_sanitized_transaction();
     let sanitized_message = sanitized_transaction.message();

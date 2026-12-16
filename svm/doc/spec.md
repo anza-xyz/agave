@@ -218,9 +218,9 @@ consumed by bank in Solana Validator use case. However, bank structure
 should not be part of the SVM.
 
 In bank context `load_and_execute_sanitized_transactions` is called from
-`simulate_transaction` where a single transaction is executed, and
-from `load_execute_and_commit_transactions` which receives a batch of
-transactions from its caller.
+`simulate_transaction` and `load_execute_and_commit_transaction` where a
+single transaction is executed, and from banking stage which executes a
+batch of transactions.
 
 Steps of `load_and_execute_sanitized_transactions`
 
