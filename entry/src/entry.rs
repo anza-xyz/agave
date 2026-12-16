@@ -56,6 +56,7 @@ pub struct Entry {
     pub transactions: Vec<VersionedTransaction>,
 }
 
+#[derive(Clone)]
 pub struct EntryView<D: AsRef<[u8]>> {
     /// The number of hashes since the previous Entry ID.
     pub num_hashes: u64,
@@ -109,6 +110,17 @@ where
 }
 
 impl<D: AsRef<[u8]>> EntryView<D> {
+    pub fn verify(&self, start_hash: &Hash) -> bool {
+        let signatures = self.transactions.iter().flat_map(|tx| tx.signatures());
+        let ref_hash = next_hash_with_signatures(
+            start_hash,
+            self.num_hashes,
+            self.transactions.len(),
+            signatures,
+        );
+        verify_entry_hash(self.hash, ref_hash)
+    }
+
     pub fn is_tick(&self) -> bool {
         self.transactions.is_empty()
     }
@@ -127,74 +139,6 @@ pub fn entry_views_for_tests(entries: Vec<Entry>) -> Vec<EntryView<bytes::Bytes>
         panic!("expected EntryBatch");
     };
     views
-}
-
-// The data needed to verify an Entry.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EntryVerificationData {
-    pub num_hashes: u64,
-    pub hash: Hash,
-    pub num_transactions: usize,
-    pub signatures: Vec<Signature>,
-}
-
-impl From<&Entry> for EntryVerificationData {
-    fn from(entry: &Entry) -> Self {
-        Self {
-            num_hashes: entry.num_hashes,
-            hash: entry.hash,
-            num_transactions: entry.transactions.len(),
-            signatures: entry
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.signatures.iter().copied())
-                .collect(),
-        }
-    }
-}
-
-impl<D: AsRef<[u8]>> From<&EntryView<D>> for EntryVerificationData {
-    fn from(entry: &EntryView<D>) -> Self {
-        Self {
-            num_hashes: entry.num_hashes,
-            hash: entry.hash,
-            num_transactions: entry.transactions.len(),
-            signatures: entry
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.signatures().iter().copied())
-                .collect(),
-        }
-    }
-}
-
-impl EntryVerificationData {
-    pub fn verify(&self, start_hash: &Hash) -> bool {
-        let ref_hash = next_hash_with_signatures(
-            start_hash,
-            self.num_hashes,
-            self.num_transactions,
-            &self.signatures,
-        );
-        if self.hash != ref_hash {
-            warn!(
-                "next_hash is invalid expected: {:?} actual: {:?}",
-                self.hash, ref_hash
-            );
-            return false;
-        }
-        true
-    }
-}
-
-pub fn entries_to_verification_data(entries: &[Entry]) -> Vec<EntryVerificationData> {
-    entries.iter().map(Into::into).collect()
-}
-
-pub fn entry_views_to_verification_data<D: AsRef<[u8]>>(
-    entries: &[EntryView<D>],
-) -> Vec<EntryVerificationData> {
-    entries.iter().map(Into::into).collect()
 }
 
 pub struct EntrySummary {
@@ -350,12 +294,21 @@ impl Entry {
     /// Verifies self.hash is the result of hashing a `start_hash` `self.num_hashes` times.
     /// If the transaction is not a Tick, then hash that as well.
     pub fn verify(&self, start_hash: &Hash) -> bool {
-        EntryVerificationData::from(self).verify(start_hash)
+        let ref_hash = next_hash(start_hash, self.num_hashes, &self.transactions);
+        verify_entry_hash(self.hash, ref_hash)
     }
 
     pub fn is_tick(&self) -> bool {
         self.transactions.is_empty()
     }
+}
+
+fn verify_entry_hash(hash: Hash, ref_hash: Hash) -> bool {
+    if hash != ref_hash {
+        warn!("next_hash is invalid expected: {hash:?} actual: {ref_hash:?}");
+        return false;
+    }
+    true
 }
 
 pub fn hash_signatures(signatures: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Hash {
@@ -520,23 +473,19 @@ where
 }
 
 pub fn verify_entries_cpu_in_pool(
-    entries: &[EntryVerificationData],
+    entries: &[Entry],
     start_hash: &Hash,
     thread_pool: &ThreadPool,
 ) -> EntryVerificationState {
     thread_pool.install(|| verify_entries_cpu(entries, start_hash))
 }
 
-fn verify_entries_cpu_generic(
-    entries: &[EntryVerificationData],
-    start_hash: &Hash,
-) -> EntryVerificationState {
+fn verify_entries_cpu_generic(entries: &[Entry], start_hash: &Hash) -> EntryVerificationState {
     let now = Instant::now();
-    let genesis = [EntryVerificationData {
+    let genesis = [Entry {
         num_hashes: 0,
         hash: *start_hash,
-        num_transactions: 0,
-        signatures: Vec::new(),
+        transactions: Vec::new(),
     }];
     let entry_pairs = genesis.par_iter().chain(entries).zip(entries);
     let res = entry_pairs.all(|(x0, x1)| {
@@ -544,7 +493,9 @@ fn verify_entries_cpu_generic(
         if !r {
             warn!(
                 "entry invalid!: x0: {:?}, x1: {:?} num txs: {}",
-                x0.hash, x1.hash, x1.num_transactions
+                x0.hash,
+                x1.hash,
+                x1.transactions.len()
             );
         }
         r
@@ -556,10 +507,7 @@ fn verify_entries_cpu_generic(
     }
 }
 
-pub fn verify_entries_cpu(
-    entries: &[EntryVerificationData],
-    start_hash: &Hash,
-) -> EntryVerificationState {
+pub fn verify_entries_cpu(entries: &[Entry], start_hash: &Hash) -> EntryVerificationState {
     verify_entries_cpu_generic(entries, start_hash)
 }
 
@@ -573,18 +521,15 @@ pub trait EntrySlice {
 
 impl EntrySlice for [Entry] {
     fn verify(&self, start_hash: &Hash, thread_pool: &ThreadPool) -> EntryVerificationState {
-        let verification_entries = entries_to_verification_data(self);
-        verify_entries_cpu_in_pool(&verification_entries, start_hash, thread_pool)
+        verify_entries_cpu_in_pool(self, start_hash, thread_pool)
     }
 
     fn verify_cpu_generic(&self, start_hash: &Hash) -> EntryVerificationState {
-        let verification_entries = entries_to_verification_data(self);
-        verify_entries_cpu_generic(&verification_entries, start_hash)
+        verify_entries_cpu_generic(self, start_hash)
     }
 
     fn verify_cpu(&self, start_hash: &Hash) -> EntryVerificationState {
-        let verification_entries = entries_to_verification_data(self);
-        verify_entries_cpu(&verification_entries, start_hash)
+        verify_entries_cpu(self, start_hash)
     }
 }
 
@@ -729,7 +674,7 @@ mod tests {
         solana_message::{
             MessageHeader, VersionedMessage, compiled_instruction::CompiledInstruction, v1,
         },
-        solana_perf::test_tx::test_tx,
+        solana_perf::test_tx::{test_multisig_tx, test_tx},
         solana_pubkey::Pubkey,
         solana_runtime_transaction::{
             runtime_transaction::{ReplayTransaction, RuntimeTransaction},
@@ -792,6 +737,15 @@ mod tests {
         assert!(!Entry::new_tick(0, &zero).verify(&one)); // base case, bad
         assert!(next_entry(&zero, 1, vec![]).verify(&zero)); // inductive step
         assert!(!next_entry(&zero, 1, vec![]).verify(&one)); // inductive step, bad
+    }
+
+    #[test]
+    fn test_entry_view_verify() {
+        let start_hash = Hash::new_unique();
+        let entry = Entry::new(&start_hash, 1, vec![test_tx(), test_multisig_tx()]);
+        let view = entry_view_from_entry(entry);
+        assert!(view.verify(&start_hash));
+        assert!(!view.verify(&Hash::new_unique()));
     }
 
     fn test_verify_transactions<Tx: TransactionWithMeta + Send + Sync + 'static>(

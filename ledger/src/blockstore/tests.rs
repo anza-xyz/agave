@@ -19,9 +19,7 @@ use {
     agave_votor_messages::consensus_message::BlockId,
     rand::{Rng, rng, seq::SliceRandom},
     rand_chacha::{ChaChaRng, rand_core::SeedableRng},
-    solana_entry::entry::{
-        entries_to_verification_data, entry_views_to_verification_data, next_entry_mut,
-    },
+    solana_entry::entry::{entry_views_for_tests, next_entry_mut},
     solana_genesis_utils::{MAX_GENESIS_ARCHIVE_UNPACKED_SIZE, open_genesis_config},
     solana_hash::Hash,
     solana_leader_schedule::SlotLeader,
@@ -3300,10 +3298,7 @@ fn test_get_complete_block_with_block_markers() {
     let (slot_entries, num_shreds, is_full) = blockstore
         .get_slot_entry_views_with_shred_info(slot, 0, false)
         .unwrap();
-    assert_eq!(
-        entry_views_to_verification_data(&slot_entries),
-        entries_to_verification_data(&entries)
-    );
+    assert_eq!(slot_entries, entry_views_for_tests(entries.clone()));
     assert_eq!(num_shreds, u64::from(slot_end_index));
     assert!(is_full);
 
