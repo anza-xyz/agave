@@ -113,6 +113,7 @@ dependencies = [
 name = "agave-conformance"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-conformance-ffi",
  "agave-feature-set",
  "agave-shred-wire-format",
  "agave-transaction-view",
@@ -157,6 +158,7 @@ dependencies = [
  "solana-stake-history",
  "solana-stake-interface",
  "solana-svm",
+ "solana-svm-conformance",
  "solana-svm-timings",
  "solana-system-transaction",
  "solana-sysvar",
@@ -166,6 +168,13 @@ dependencies = [
  "solana-vote",
  "solana-vote-interface",
  "wincode",
+]
+
+[[package]]
+name = "agave-conformance-ffi"
+version = "5.0.0-alpha.2"
+dependencies = [
+ "agave-logger",
 ]
 
 [[package]]
@@ -8494,6 +8503,7 @@ dependencies = [
 name = "solana-svm-conformance"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-conformance-ffi",
  "agave-feature-set",
  "clap 4.6.1",
  "prost",
