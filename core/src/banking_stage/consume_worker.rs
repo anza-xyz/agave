@@ -201,11 +201,8 @@ pub(crate) mod external {
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         arrayvec::ArrayVec,
-<<<<<<< HEAD
-        solana_accounts_db::account_locks::TransactionAccountLockLimits,
-=======
         rts_alloc::MAX_ALLOC_SIZE,
->>>>>>> 1dd951f (fix(core): reject check and execution batches whose responses exceed allocation size (#17487))
+        solana_accounts_db::account_locks::TransactionAccountLockLimits,
         solana_cost_model::cost_model::CostModel,
         solana_runtime::{bank::Bank, bank_forks::SharableBanks},
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
