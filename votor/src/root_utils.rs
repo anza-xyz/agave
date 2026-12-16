@@ -335,9 +335,8 @@ mod tests {
     }
 
     fn load_and_execute(bank: &Bank, transaction: Transaction) -> Result<(), TransactionError> {
-        let batch = bank.prepare_batch_for_tests(vec![transaction]);
-        let mut output = bank.load_and_execute_transactions(
-            &batch,
+        let output = bank.load_and_execute_transaction(
+            &RuntimeTransaction::from_transaction_for_tests(transaction),
             bank.max_processing_age(),
             &mut ExecuteTimings::default(),
             &mut TransactionErrorMetrics::default(),
@@ -347,11 +346,8 @@ mod tests {
                 ..TransactionProcessingConfig::default()
             },
         );
-        assert_eq!(output.processing_results.len(), 1);
         output
-            .processing_results
-            .pop()
-            .unwrap()
+            .processing_result
             .and_then(|processed| processed.status())
     }
 

@@ -129,7 +129,7 @@ pub(crate) fn precheck_transaction(
         )
         .map_err(IngressCheckError::Transaction)?;
 
-    Consumer::check_fee_payer_unlocked(working_bank, state.transaction(), &mut error_counters)
+    Consumer::check_fee_payer(working_bank, state.transaction(), &mut error_counters)
         .map_err(|_| IngressCheckError::FeePayer)?;
 
     Ok(PrecheckedTransaction {

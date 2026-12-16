@@ -12,11 +12,9 @@ use {
         poh_recorder::PohRecorderError,
         transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     },
-    solana_runtime::{
-        bank::{
-            Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
-        },
-        transaction_batch::{OwnedOrBorrowed, TransactionBatch},
+    solana_runtime::bank::{
+        Bank, LoadAndExecuteTransactionsOutput, ValidatedBatch,
+        entry_bytes_budget::EntryBytesReserveError,
     },
     solana_runtime_transaction::transaction_with_meta::{
         StaticMessageWithMeta, TransactionWithMeta,
@@ -40,8 +38,8 @@ const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry>
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
-    /// Execute against the current bank without reserving costs, locking accounts,
-    /// recording entries, or committing results.
+    /// Execute against the current bank without reserving costs, recording entries, or committing
+    /// results.
     pub simulate: bool,
     /// Should failing transactions within the batch be dropped (no fee charged
     /// & not committed).
@@ -190,8 +188,7 @@ impl Consumer {
         flags: &ExecutionFlags,
     ) -> ProcessTransactionBatchOutput {
         if flags.simulate {
-            let batch =
-                TransactionBatch::new(pre_results.collect(), bank, OwnedOrBorrowed::Borrowed(txs));
+            let batch = bank.validate_batch(txs, pre_results);
             return ProcessTransactionBatchOutput {
                 cost_model_throttled_transactions_count: 0,
                 cost_model_us: 0,
@@ -211,7 +208,7 @@ impl Consumer {
 
         // No bank account locks, the scheduler must never send conflicting batches
         // to different workers.
-        let (batch, validate_us) = measure_us!(bank.prepare_unlocked_batch_with_results(
+        let (batch, validate_us) = measure_us!(bank.validate_batch(
             txs,
             transaction_qos_cost_results.iter().map(|r| match r {
                 Ok(_cost) => Ok(()),
@@ -257,32 +254,21 @@ impl Consumer {
     fn execute_and_commit_transactions(
         &self,
         bank: &Bank,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
+        batch: &ValidatedBatch<impl TransactionWithMeta>,
         flags: &ExecutionFlags,
     ) -> ExecuteAndCommitTransactionsOutput {
+        let txs = batch.transactions();
+        let validation_results = batch.validation_results();
         let transaction_status_sender_enabled =
             !flags.simulate && self.committer.transaction_status_sender_enabled();
         let mut execute_and_commit_timings = LeaderExecuteAndCommitTimings::default();
 
         let mut error_counters = TransactionErrorMetrics::default();
-        let mut retryable_transaction_indexes: Vec<_> = batch
-            .lock_results()
+        let mut retryable_transaction_indexes: Vec<_> = validation_results
             .iter()
             .enumerate()
             .filter_map(|(index, res)| match res {
                 // following are retryable errors
-                Err(TransactionError::AccountInUse) => {
-                    // Batches are unlocked, so a lock conflict means a bug elsewhere.
-                    error!(
-                        "Unexpected AccountInUse in unlocked batch for slot {}",
-                        bank.slot()
-                    );
-                    error_counters.account_in_use += 1;
-                    Some(RetryableIndex {
-                        index,
-                        immediately_retryable: true,
-                    })
-                }
                 Err(TransactionError::WouldExceedMaxBlockCostLimit) => {
                     error_counters.would_exceed_max_block_cost_limit += 1;
                     Some(RetryableIndex {
@@ -326,23 +312,19 @@ impl Consumer {
         let tx_execution_guard = bank.try_enter_transaction_execution();
         let Some(tx_execution_guard) = tx_execution_guard else {
             // This bank is being quiesced! Early exit.
-            retryable_transaction_indexes.extend(
-                batch
-                    .lock_results()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, result)| {
-                        result.is_ok().then_some(RetryableIndex {
-                            index,
-                            immediately_retryable: true,
-                        })
-                    }),
-            );
+            retryable_transaction_indexes.extend(validation_results.iter().enumerate().filter_map(
+                |(index, result)| {
+                    result.is_ok().then_some(RetryableIndex {
+                        index,
+                        immediately_retryable: true,
+                    })
+                },
+            ));
             retryable_transaction_indexes.sort_unstable();
             retryable_transaction_indexes.dedup();
             return ExecuteAndCommitTransactionsOutput {
                 transaction_counts: LeaderProcessedTransactionCounts {
-                    attempted_processing_count: batch.sanitized_transactions().len() as u64,
+                    attempted_processing_count: txs.len() as u64,
                     ..LeaderProcessedTransactionCounts::default()
                 },
                 retryable_transaction_indexes,
@@ -403,10 +385,7 @@ impl Consumer {
         let (processed_transactions, processing_results_to_transactions_us) = measure_us!({
             let mut processed_transactions =
                 Vec::with_capacity(processed_counts.processed_transactions_count as usize);
-            for (processing_result, tx) in processing_results
-                .iter()
-                .zip(batch.sanitized_transactions())
-            {
+            for (processing_result, tx) in processing_results.iter().zip(txs) {
                 if processing_result.was_processed() {
                     entry_bytes += tx.serialized_size() as u64;
                     processed_transactions.push(tx.to_versioned_transaction());
@@ -474,7 +453,7 @@ impl Consumer {
         let (commit_time_us, commit_transaction_statuses) =
             if processed_counts.processed_transactions_count != 0 {
                 self.committer.commit_transactions(
-                    batch,
+                    txs,
                     processing_results,
                     starting_transaction_index,
                     bank,
@@ -503,7 +482,7 @@ impl Consumer {
             load_execute_us,
             record_us,
             commit_time_us,
-            batch.sanitized_transactions().len(),
+            txs.len(),
         );
 
         debug!(
@@ -528,15 +507,15 @@ impl Consumer {
     pub(crate) fn check_transactions_for_scheduling<Tx: TransactionWithMeta>(
         bank: &Bank,
         txs: &[impl core::borrow::Borrow<Tx>],
-        lock_results: &[TransactionResult<()>],
+        validation_results: &[TransactionResult<()>],
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> Vec<TransactionCheckResult> {
-        bank.check_transactions_external(txs, lock_results, max_age, false, error_counters)
+        bank.check_transactions_external(txs, validation_results, max_age, false, error_counters)
             .0
     }
 
-    pub fn check_fee_payer_unlocked(
+    pub fn check_fee_payer(
         bank: &Bank,
         transaction: &impl StaticMessageWithMeta,
         error_counters: &mut TransactionErrorMetrics,

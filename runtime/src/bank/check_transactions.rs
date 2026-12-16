@@ -57,12 +57,19 @@ impl Bank {
     pub(super) fn check_transactions_before_execution<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
-        lock_results: &[TransactionResult<()>],
+        validation_results: &[TransactionResult<()>],
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> Vec<TransactionCheckResult> {
-        self.check_transactions(txs, lock_results, max_age, false, false, error_counters)
-            .0
+        self.check_transactions(
+            txs,
+            validation_results,
+            max_age,
+            false,
+            false,
+            error_counters,
+        )
+        .0
     }
 
     /// External interface for our check function, hiding `strict_nonce_checks`,
@@ -70,14 +77,14 @@ impl Bank {
     pub fn check_transactions_external<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
-        lock_results: &[TransactionResult<()>],
+        validation_results: &[TransactionResult<()>],
         max_age: usize,
         collect_processed_slots: bool,
         error_counters: &mut TransactionErrorMetrics,
     ) -> (Vec<TransactionCheckResult>, Option<Vec<Option<Slot>>>) {
         self.check_transactions(
             txs,
-            lock_results,
+            validation_results,
             max_age,
             collect_processed_slots,
             true,
@@ -118,7 +125,7 @@ impl Bank {
     fn check_transactions<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
-        lock_results: &[TransactionResult<()>],
+        validation_results: &[TransactionResult<()>],
         max_age: usize,
         collect_processed_slots: bool,
         strict_nonce_checks: bool,
@@ -129,10 +136,10 @@ impl Bank {
             let next_durable_nonce = hash_queue.next_durable_nonce();
 
             txs.iter()
-                .zip(lock_results)
-                .map(|(tx, lock_result)| {
+                .zip(validation_results)
+                .map(|(tx, validation_result)| {
                     let tx = tx.borrow();
-                    lock_result.clone()?;
+                    validation_result.clone()?;
 
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;
@@ -265,7 +272,7 @@ impl Bank {
     fn check_status_cache<Msg: StaticMessageWithMeta>(
         &self,
         messages: &[impl core::borrow::Borrow<Msg>],
-        mut lock_results: Vec<TransactionCheckResult>,
+        mut check_results: Vec<TransactionCheckResult>,
         collect_processed_slots: bool,
         error_counters: &mut TransactionErrorMetrics,
     ) -> (Vec<TransactionCheckResult>, Option<Vec<Option<Slot>>>) {
@@ -277,8 +284,8 @@ impl Bank {
         };
         let rcache = self.status_cache.read().unwrap();
 
-        for (message_ref, lock_result) in messages.iter().zip(lock_results.iter_mut()) {
-            let processed_slot = if lock_result.is_ok() {
+        for (message_ref, check_result) in messages.iter().zip(check_results.iter_mut()) {
+            let processed_slot = if check_result.is_ok() {
                 self.get_processed_slot(message_ref.borrow(), &rcache)
             } else {
                 None
@@ -286,7 +293,7 @@ impl Bank {
 
             if processed_slot.is_some() {
                 error_counters.already_processed += 1;
-                *lock_result = Err(TransactionError::AlreadyProcessed);
+                *check_result = Err(TransactionError::AlreadyProcessed);
             }
 
             if let Some(processed_slots) = processed_slots.as_mut() {
@@ -294,7 +301,7 @@ impl Bank {
             }
         }
 
-        (lock_results, processed_slots)
+        (check_results, processed_slots)
     }
 
     fn get_processed_slot(
@@ -684,11 +691,11 @@ mod tests {
             Ok(()),
         );
 
-        let lock_results = [Ok(())];
+        let validation_results = [Ok(())];
         let mut error_counters = TransactionErrorMetrics::default();
         let (check_results, _) = bank.check_transactions(
             std::slice::from_ref(&tx),
-            &lock_results,
+            &validation_results,
             bank.max_processing_age(),
             true,
             true,
@@ -732,11 +739,11 @@ mod tests {
     fn check_transactions_for_tests<Tx: StaticTransactionWithMeta>(
         bank: &Bank,
         txs: &[Tx],
-        lock_results: &[TransactionResult<()>],
+        validation_results: &[TransactionResult<()>],
     ) -> Vec<TransactionResult<()>> {
         bank.check_transactions_before_execution(
             txs,
-            lock_results,
+            validation_results,
             bank.max_processing_age(),
             &mut TransactionErrorMetrics::default(),
         )
@@ -754,15 +761,15 @@ mod tests {
             make_test_tx(TransactionVersion::Number(0)),
             make_test_tx(TransactionVersion::Number(1)),
         ];
-        let lock_results = vec![
+        let validation_results = vec![
             Err(TransactionError::AccountInUse),
             Err(TransactionError::TooManyAccountLocks),
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
         ];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &validation_results);
 
-        assert_eq!(filtered, lock_results);
+        assert_eq!(filtered, validation_results);
     }
 
     #[test]
@@ -773,9 +780,9 @@ mod tests {
             TransactionVersion::Number(1),
             bank.last_blockhash(),
         )];
-        let lock_results = vec![Ok(())];
+        let validation_results = vec![Ok(())];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &validation_results);
 
         assert_eq!(filtered, [Ok(())]);
         assert_eq!(
@@ -797,9 +804,9 @@ mod tests {
             make_test_tx_with_blockhash(TransactionVersion::LEGACY, blockhash),
             make_test_tx_with_blockhash(TransactionVersion::Number(0), blockhash),
         ];
-        let lock_results = vec![Ok(()), Ok(())];
+        let validation_results = vec![Ok(()), Ok(())];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &validation_results);
 
         assert_eq!(filtered, [Ok(()), Ok(())]);
     }
@@ -815,14 +822,14 @@ mod tests {
             make_test_tx_with_blockhash(TransactionVersion::Number(0), blockhash),
             make_test_tx_with_blockhash(TransactionVersion::Number(1), blockhash),
         ];
-        let lock_results = vec![
+        let validation_results = vec![
             Ok(()),
             Ok(()),
             Err(TransactionError::AccountInUse),
             Err(TransactionError::TooManyAccountLocks),
         ];
 
-        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+        let filtered = check_transactions_for_tests(&bank, &txs, &validation_results);
 
         assert_eq!(
             filtered,

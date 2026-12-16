@@ -1361,7 +1361,7 @@ impl SchedulingStateMachine {
         //
         // Lastly, `validate_account_locks()` is currently called in
         // `DefaultTransactionHandler::handle()` via
-        // `Bank::prepare_unlocked_batch_from_single_tx()` as well.
+        // `Bank::load_execute_and_commit_transaction_with_pre_commit_callback()` as well.
         // This redundancy is known. It was just left as-is out of abundance
         // of caution.
         let lock_contexts = transaction
