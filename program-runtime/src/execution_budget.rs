@@ -225,6 +225,11 @@ pub struct SVMTransactionExecutionCost {
     pub secp256r1_validate_cost: u64,
     /// Number of compute units consumed to decompress a secp256r1 point.
     pub secp256r1_decompress_cost: u64,
+    /// Base number of compute units consumed to apply Keccak-p[1600, rounds].
+    /// The total cost is calculated as `keccak_p1600_base_cost + rounds * keccak_p1600_round_cost`.
+    pub keccak_p1600_base_cost: u64,
+    /// Number of compute units consumed per round of Keccak-p[1600, rounds].
+    pub keccak_p1600_round_cost: u64,
 }
 
 impl Default for SVMTransactionExecutionCost {
@@ -288,6 +293,8 @@ impl Default for SVMTransactionExecutionCost {
             secp256r1_msm_incremental_cost: 3_800,
             secp256r1_validate_cost: 20,
             secp256r1_decompress_cost: 610,
+            keccak_p1600_base_cost: 10,
+            keccak_p1600_round_cost: 5,
         }
     }
 }
