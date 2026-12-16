@@ -5,10 +5,11 @@
 //! Firedancer. Signature and PoH checks are not run; the fuzzer re-proofs each
 //! FEC set, so Merkle roots derive normally from the shred bytes.
 //!
-//! A block gets a verdict only when it is whole and every block between it and
-//! the root is whole too. Such a block is rejected when the blockstore marked
-//! its slot dead, or when replay would start it and one of replay's checks
-//! fails. Everything else is accepted.
+//! A block is whole when every FEC set from index 0 through the set marked
+//! `LAST_IN_SLOT` has 32 data shreds. It gets a verdict only when it and all
+//! its ancestors up to the root are whole. Such a block is rejected when the
+//! blockstore marked its slot dead, or when replay would start it and one of
+//! replay's checks fails. Everything else is accepted.
 
 use {
     agave_feature_set::FeatureSet,
@@ -241,8 +242,8 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
     // The root's block id is not given: use the one named by the first block built on the root.
     let mut root_id: Option<Hash> = None;
 
-    // Emit one result per completed FEC set.
-    // FD: capture_completed_fec + reasm pop -> fec_set_results.
+    // Report consecutive complete FEC sets from index 0. Alpenglow uses the
+    // double Merkle root for block identity (SIMD-0340).
     for &slot in &slots {
         let data_shreds = blockstore
             .get_data_shreds_for_slot(slot, 0)
@@ -252,17 +253,7 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             by_fec.entry(shred.fec_set_index()).or_default().push(shred);
         }
 
-        // Mirror FD reasm: deliver the contiguous chain-validated prefix from index 0, up to the set that ends the slot.
-        // Without a complete index-0 set nothing links to the parent: the sets stay orphaned and yield no result.
-        let has_complete_set0 = by_fec
-            .get(&0)
-            .is_some_and(|group| group.len() == DATA_SHREDS_PER_FEC_BLOCK);
-        if !has_complete_set0 {
-            continue;
-        }
-
         let mut expected_index = 0u32;
-        let mut prev_merkle_root: Option<Vec<u8>> = None;
         let mut ends_batch = false;
         for (fec_set_index, mut group) in by_fec {
             if group.len() != DATA_SHREDS_PER_FEC_BLOCK || fec_set_index != expected_index {
@@ -277,13 +268,6 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             else {
                 break;
             };
-            let merkle_root = merkle_root.to_bytes().to_vec();
-            let chained_merkle_root = chained_merkle_root.to_bytes().to_vec();
-            if let Some(previous) = &prev_merkle_root
-                && chained_merkle_root != *previous
-            {
-                break;
-            }
             // Concatenate each data shred's data region (matches FD; not deshred,
             // which requires the set to end on a DATA_COMPLETE boundary).
             let mut payload = Vec::new();
@@ -293,13 +277,12 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
                 }
             }
 
-            prev_merkle_root = Some(merkle_root.clone());
             expected_index = expected_index.saturating_add(DATA_SHREDS_PER_FEC_BLOCK as u32);
 
             effects.fec_set_results.push(FecSetParseResult {
                 completed: true,
-                merkle_root,
-                chained_merkle_root,
+                merkle_root: merkle_root.to_bytes().to_vec(),
+                chained_merkle_root: chained_merkle_root.to_bytes().to_vec(),
                 payload_hash: fd_hash_or_zero(&payload),
                 slot,
                 fec_set_index,
