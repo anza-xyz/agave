@@ -64,7 +64,7 @@ Release channels have their own copy of this changelog:
 
 * Now that the RPC methods using secondary account indexes have been removed,
   the corresponding CLI args are deprecated:
-  * `--account-indexes`
+  * `--account-index`
   * `--account-index-include-key`
   * `--account-index-exclude-key`
 * `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
