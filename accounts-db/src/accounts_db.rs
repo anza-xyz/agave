@@ -86,7 +86,6 @@ use {
     solana_nohash_hasher::{BuildNoHashHasher, IntMap, IntSet},
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
     std::{
-        borrow::Cow,
         boxed::Box,
         cmp,
         collections::{BTreeMap, HashSet, VecDeque},
@@ -562,7 +561,7 @@ impl AccountLoadResult {
 
 pub enum LoadedAccount<'a> {
     Stored(StoredAccountInfo<'a>),
-    Cached(Cow<'a, Arc<CachedAccount>>),
+    Cached(&'a Arc<CachedAccount>),
 }
 
 impl LoadedAccount<'_> {
@@ -576,10 +575,7 @@ impl LoadedAccount<'_> {
     pub fn take_account(&self) -> AccountSharedData {
         match self {
             LoadedAccount::Stored(stored_account) => create_account_shared_data(stored_account),
-            LoadedAccount::Cached(cached_account) => match cached_account {
-                Cow::Owned(cached_account) => cached_account.account.clone(),
-                Cow::Borrowed(cached_account) => cached_account.account.clone(),
-            },
+            LoadedAccount::Cached(cached_account) => cached_account.account.clone(),
         }
     }
 
@@ -2405,9 +2401,7 @@ impl AccountsDb {
                 slot_cache
                     .iter()
                     .filter_map(|cached_account| {
-                        cache_map_func(&LoadedAccount::Cached(Cow::Borrowed(
-                            cached_account.value(),
-                        )))
+                        cache_map_func(&LoadedAccount::Cached(cached_account.value()))
                     })
                     .collect(),
             )

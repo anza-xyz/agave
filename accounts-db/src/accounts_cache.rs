@@ -154,9 +154,6 @@ impl SlotCache {
     fn get_cloned(&self, pubkey: &Pubkey) -> Option<Arc<CachedAccount>> {
         self.cache
             .get(pubkey)
-            // 1) Maybe can eventually use a Cow to avoid a clone on every read
-            // 2) Popping is only safe if it's guaranteed that only
-            //    replay/banking threads are reading from the AccountsDb
             .map(|account_ref| account_ref.value().clone())
     }
 
