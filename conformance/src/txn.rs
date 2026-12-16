@@ -8,7 +8,6 @@
 //! is what keeps this at parity with SolFuzz-Agave.
 
 use {
-    agave_feature_set::virtual_address_space_adjustments,
     agave_transaction_view::transaction_view::UnsanitizedTransactionView,
     ahash::AHashSet,
     bytes::Bytes,
@@ -79,8 +78,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
         .as_ref()
         .map(feature_set_from_proto)
         .unwrap();
-    let virtual_address_space_adjustments_active =
-        feature_set.is_active(&virtual_address_space_adjustments::id());
 
     let tx = context.tx.as_ref().unwrap();
     let proto_message = tx.message.as_ref().unwrap();
@@ -212,12 +209,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let has_err = effects.status.is_err();
     let mut txn_result = ProtoTxnResult::from(effects);
 
-    direct_mapping_handle_cu_exhaustion(
-        virtual_address_space_adjustments_active,
-        cu_avail,
-        has_err,
-        txn_result.modified_accounts.iter_mut(),
-    );
+    direct_mapping_handle_cu_exhaustion(cu_avail, has_err, txn_result.modified_accounts.iter_mut());
 
     txn_result
 }

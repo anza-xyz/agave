@@ -86,7 +86,6 @@ pub fn apply_firedancer_transformations(
     // entirely, which would also make the CU-exhaustion workaround below
     // unnecessary.
     direct_mapping_handle_cu_exhaustion(
-        input.feature_set.virtual_address_space_adjustments,
         effects.cu_avail,
         effects.result.is_some(),
         transformed.modified_accounts.iter_mut(),
