@@ -1622,6 +1622,8 @@ mod tests {
         }
     }
 
+    // Assumes SIMD lanes (num_lanes > 1), which only x86_64 has.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_chunk_splitter() {
         const SHORT_LEN: usize = 100;
