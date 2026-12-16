@@ -1,12 +1,14 @@
 use {
     crate::github::{self, Repo},
-    anyhow::Result,
+    anyhow::{Context, Result, bail},
+    cargo_metadata::{DependencyKind, Metadata, MetadataCommand, PackageId},
     clap::Args,
     log::info,
     serde::Serialize,
     std::{
+        cmp::Reverse,
         collections::{HashMap, HashSet},
-        process::Command,
+        path::{Path, PathBuf},
     },
 };
 
@@ -32,177 +34,277 @@ pub struct TableEntry {
 const AGAVE: &str = "agave-conformance";
 const SVM: &str = "solana-svm-conformance";
 
-const HARNESS_DIRS: &[(&str, &str)] = &[("conformance", AGAVE), ("svm-conformance", SVM)];
+/// A fixture set and the `dev-bins` harness that runs it.
+struct FixtureSet {
+    fixtures_dir: &'static str,
+    package: &'static str,
+    bin: &'static str,
+    anchors: &'static [&'static str],
+}
 
-/// Static fixture-set table: (fixtures_dir, anchor_crate, harness_package,
-/// harness_bin). Harnesses are `dev-bins` workspace binaries.
-const FIXTURE_ANCHORS: &[(&str, &str, &str, &str)] = &[
-    ("instr", "solana-svm", SVM, "test_exec_instr"),
-    ("txn", "solana-runtime", AGAVE, "test_exec_txn"),
-    ("block", "solana-ledger", AGAVE, "test_exec_block"),
-    (
-        "elf_loader",
-        "solana-program-runtime",
-        SVM,
-        "test_exec_elf_loader",
-    ),
-    (
-        "syscall",
-        "solana-program-runtime",
-        SVM,
-        "test_exec_vm_syscall",
-    ),
-    (
-        "vm_serialization",
-        "solana-program-runtime",
-        SVM,
-        "test_exec_vm_serialization",
-    ),
-    ("cost", "solana-cost-model", AGAVE, "test_exec_cost"),
-    ("shred", "solana-ledger", AGAVE, "test_exec_shred"),
-    ("gossip", "solana-gossip", AGAVE, "test_exec_gossip"),
+impl FixtureSet {
+    fn entry(&self) -> TableEntry {
+        TableEntry {
+            fixtures_dir: self.fixtures_dir.to_string(),
+            package: self.package.to_string(),
+            bin: self.bin.to_string(),
+        }
+    }
+}
+
+const FIXTURE_SETS: &[FixtureSet] = &[
+    FixtureSet {
+        fixtures_dir: "instr",
+        package: SVM,
+        bin: "test_exec_instr",
+        anchors: &["solana-svm"],
+    },
+    FixtureSet {
+        fixtures_dir: "txn",
+        package: AGAVE,
+        bin: "test_exec_txn",
+        anchors: &[
+            "agave-feature-set",
+            "solana-accounts-db",
+            "solana-runtime",
+            "solana-runtime-transaction",
+            "solana-svm",
+            "solana-svm-timings",
+        ],
+    },
+    FixtureSet {
+        fixtures_dir: "block",
+        package: AGAVE,
+        bin: "test_exec_block",
+        anchors: &[
+            "agave-feature-set",
+            "solana-accounts-db",
+            "solana-cost-model",
+            "solana-lattice-hash",
+            "solana-leader-schedule",
+            "solana-runtime",
+            "solana-runtime-transaction",
+            "solana-svm",
+            "solana-svm-timings",
+            "solana-vote",
+        ],
+    },
+    FixtureSet {
+        fixtures_dir: "elf_loader",
+        package: SVM,
+        bin: "test_exec_elf_loader",
+        anchors: &[
+            "solana-compute-budget",
+            "solana-program-runtime",
+            "solana-svm",
+            "solana-syscalls",
+        ],
+    },
+    FixtureSet {
+        fixtures_dir: "syscall",
+        package: SVM,
+        bin: "test_exec_vm_syscall",
+        anchors: &["solana-program-runtime", "solana-svm"],
+    },
+    FixtureSet {
+        fixtures_dir: "vm_serialization",
+        package: SVM,
+        bin: "test_exec_vm_serialization",
+        anchors: &["solana-program-runtime", "solana-svm"],
+    },
+    FixtureSet {
+        fixtures_dir: "cost",
+        package: AGAVE,
+        bin: "test_exec_cost",
+        anchors: &[
+            "solana-cost-model",
+            "solana-runtime-transaction",
+            "solana-svm",
+        ],
+    },
+    FixtureSet {
+        fixtures_dir: "shred",
+        package: AGAVE,
+        bin: "test_exec_shred",
+        anchors: &[
+            "agave-feature-set",
+            "agave-shred-wire-format",
+            "solana-accounts-db",
+            "solana-ledger",
+            "solana-runtime",
+            "solana-runtime-transaction",
+            "solana-svm",
+        ],
+    },
+    FixtureSet {
+        fixtures_dir: "gossip",
+        package: AGAVE,
+        bin: "test_exec_gossip",
+        anchors: &["solana-bloom", "solana-gossip"],
+    },
 ];
 
-fn table_entry(fixtures_dir: &str, package: &str, bin: &str) -> TableEntry {
-    TableEntry {
-        fixtures_dir: fixtures_dir.to_string(),
-        package: package.to_string(),
-        bin: bin.to_string(),
-    }
+fn repo_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.canonicalize().unwrap_or(root)
 }
 
-/// Map changed file paths to workspace crate names using `cargo metadata`.
-fn changed_files_to_crates(changed_files: &[String]) -> Result<HashSet<String>> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`cargo metadata` failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+/// The resolved dependency graph of the `dev-bins` workspace the harnesses
+/// are built from, so it holds the feature-gated edges they enable.
+struct BuildGraph {
+    /// Repo-relative directory and name of each local package.
+    local_dirs: Vec<(PathBuf, String)>,
+    /// Names of local packages by id.
+    local_names: HashMap<PackageId, String>,
+    /// Normal and build dependencies of every package.
+    deps: HashMap<PackageId, Vec<PackageId>>,
+}
+
+impl BuildGraph {
+    fn new(
+        local: impl IntoIterator<Item = (PackageId, String, PathBuf)>,
+        deps: HashMap<PackageId, Vec<PackageId>>,
+    ) -> Self {
+        let mut local_dirs = Vec::new();
+        let mut local_names = HashMap::new();
+        for (id, name, dir) in local {
+            local_dirs.push((dir, name.clone()));
+            local_names.insert(id, name);
+        }
+        local_dirs.sort_by_key(|(dir, _)| Reverse(dir.as_os_str().len()));
+        Self {
+            local_dirs,
+            local_names,
+            deps,
+        }
     }
-    let meta: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let workspace_root = meta["workspace_root"]
-        .as_str()
-        .unwrap_or("")
-        .trim_end_matches('/');
 
-    // Build (dir_prefix, crate_name) pairs sorted longest-prefix first so the
-    // first match wins (handles nested crates like accounts-db/store-histogram).
-    let mut crate_dirs: Vec<(String, String)> = meta["packages"]
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .filter_map(|pkg| {
-            let manifest = pkg["manifest_path"].as_str()?;
-            let dir = manifest
-                .strip_suffix("/Cargo.toml")?
-                .strip_prefix(workspace_root)?
-                .trim_start_matches('/');
-            let name = pkg["name"].as_str()?;
-            Some((dir.to_string(), name.to_string()))
-        })
-        .collect();
-    crate_dirs.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+    fn load() -> Result<Self> {
+        let metadata = MetadataCommand::new()
+            .manifest_path(repo_root().join("dev-bins/Cargo.toml"))
+            .exec()?;
+        Self::from_metadata(metadata)
+    }
 
-    let mut result = HashSet::new();
-    for file in changed_files {
-        for (dir, name) in &crate_dirs {
-            if dir.is_empty() || file == dir || file.starts_with(&format!("{dir}/")) {
-                result.insert(name.clone());
-                break;
+    fn from_metadata(metadata: Metadata) -> Result<Self> {
+        let repo_root = metadata
+            .workspace_root
+            .parent()
+            .context("`dev-bins` workspace root has no parent")?;
+        let local = metadata
+            .packages
+            .into_iter()
+            .filter(|package| package.source.is_none())
+            .filter_map(|package| {
+                let dir = package
+                    .manifest_path
+                    .parent()?
+                    .strip_prefix(repo_root)
+                    .ok()?
+                    .into();
+                Some((package.id, package.name.to_string(), dir))
+            });
+        let deps = metadata
+            .resolve
+            .context("`cargo metadata` returned no dependency graph")?
+            .nodes
+            .into_iter()
+            .map(|node| {
+                let deps = node
+                    .deps
+                    .into_iter()
+                    .filter(|dep| {
+                        dep.dep_kinds.iter().any(|info| {
+                            matches!(info.kind, DependencyKind::Normal | DependencyKind::Build)
+                        })
+                    })
+                    .map(|dep| dep.pkg)
+                    .collect();
+                (node.id, deps)
+            })
+            .collect();
+        Ok(Self::new(local, deps))
+    }
+
+    fn packages_for_files(&self, files: &[String]) -> HashSet<String> {
+        files
+            .iter()
+            .filter_map(|file| {
+                self.local_dirs
+                    .iter()
+                    .find(|(dir, _)| Path::new(file).starts_with(dir))
+                    .map(|(_, name)| name.clone())
+            })
+            .collect()
+    }
+
+    fn local_closure(&self, anchors: &[&str]) -> Result<HashSet<String>> {
+        let mut stack = Vec::new();
+        for anchor in anchors {
+            let len = stack.len();
+            stack.extend(
+                self.local_names
+                    .iter()
+                    .filter(|(_, name)| name == anchor)
+                    .map(|(id, _)| id),
+            );
+            if stack.len() == len {
+                bail!("anchor `{anchor}` is not a local package of the `dev-bins` build graph");
             }
         }
+
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                stack.extend(self.deps.get(id).into_iter().flatten());
+            }
+        }
+        Ok(seen
+            .into_iter()
+            .filter_map(|id| self.local_names.get(id).cloned())
+            .collect())
     }
-    Ok(result)
 }
 
-/// Get the direct normal dependencies of an anchor crate using `cargo tree`.
-fn anchor_direct_deps(anchor: &str) -> Result<HashSet<String>> {
-    let output = Command::new("cargo")
-        .args([
-            "tree",
-            "--package",
-            anchor,
-            "--edges",
-            "normal",
-            "--depth",
-            "1",
-            "--prefix",
-            "none",
-        ])
-        .output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`cargo tree` failed for {anchor}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let deps = String::from_utf8(output.stdout)?
-        .lines()
-        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
-        .collect();
-    Ok(deps)
-}
-
-fn changed_harnesses(changed_files: &[String]) -> HashSet<&'static str> {
-    HARNESS_DIRS
-        .iter()
-        .filter(|(dir, _)| {
-            changed_files
-                .iter()
-                .any(|f| f.starts_with(&format!("{dir}/")))
-        })
-        .map(|&(_, package)| package)
-        .collect()
-}
-
-/// Pure selection logic: returns entries for fixture sets whose harness
-/// package appears in `changed_harnesses`, or whose anchor or any of its direct
-/// normal deps appear in `changed_crates`.
-/// Extracted as a pure function so it can be unit-tested without I/O.
-pub fn select_entries(
-    changed_crates: &HashSet<String>,
-    changed_harnesses: &HashSet<&str>,
-    anchor_deps: &HashMap<String, HashSet<String>>,
-) -> Vec<TableEntry> {
+fn select_entries(
+    fixture_sets: &[FixtureSet],
+    changed_packages: &HashSet<String>,
+    graph: &BuildGraph,
+) -> Result<Vec<TableEntry>> {
     let mut entries = Vec::new();
-    for &(fixtures_dir, anchor, package, bin) in FIXTURE_ANCHORS {
-        let empty = HashSet::new();
-        let deps = anchor_deps.get(anchor).unwrap_or(&empty);
-        let matched =
-            changed_harnesses.contains(package) || changed_crates.iter().any(|c| deps.contains(c));
-        if matched {
-            info!("selected: {fixtures_dir} (harness={package}/{bin})");
-            entries.push(table_entry(fixtures_dir, package, bin));
+    for set in fixture_sets {
+        let closure = graph.local_closure(set.anchors)?;
+        if changed_packages.contains(set.package) || !closure.is_disjoint(changed_packages) {
+            info!(
+                "selected: {} (harness={}/{})",
+                set.fixtures_dir, set.package, set.bin
+            );
+            entries.push(set.entry());
         }
     }
-    entries
+    Ok(entries)
 }
 
-/// Every fixture set, used when a change is workspace-wide and can't be
-/// attributed to a single crate (e.g. the workspace manifest or lockfile).
 fn all_entries() -> Vec<TableEntry> {
-    FIXTURE_ANCHORS
-        .iter()
-        .map(|&(fixtures_dir, _, package, bin)| table_entry(fixtures_dir, package, bin))
-        .collect()
+    FIXTURE_SETS.iter().map(FixtureSet::entry).collect()
 }
 
-/// A change to the workspace manifest or lockfile can affect any crate, so it
-/// can't be attributed to one anchor. These are the repo-root `Cargo.toml` and
-/// `Cargo.lock` (no directory prefix); nested manifests map to their own crate.
+const WORKSPACE_WIDE: &[&str] = &[
+    "Cargo.lock",
+    "Cargo.toml",
+    "dev-bins/Cargo.lock",
+    "dev-bins/Cargo.toml",
+];
+
 fn is_workspace_wide_change(changed_files: &[String]) -> bool {
     changed_files
         .iter()
-        .any(|f| f == "Cargo.toml" || f == "Cargo.lock")
+        .any(|f| WORKSPACE_WIDE.contains(&f.as_str()))
 }
 
-/// Conformance CI infrastructure. Changes here belong to no crate but alter how
-/// every fixture set is fetched, selected, or run.
 const CONFORMANCE_INFRA: &[&str] = &[
     ".github/workflows/conformance-dispatch.yml",
+    "ci/build-conformance.sh",
     "ci/download-test-vectors.sh",
     "ci/test-conformance.sh",
     "ci/xtask/src/commands/conformance_table.rs",
@@ -234,20 +336,10 @@ pub async fn run(args: CommandArgs) -> Result<()> {
         info!("conformance CI infrastructure changed; dispatching all fixture sets");
         all_entries()
     } else {
-        let changed_crates = changed_files_to_crates(&changed_files)?;
-        info!("changed crates: {changed_crates:?}");
-        let changed_harnesses = changed_harnesses(&changed_files);
-        info!("changed harnesses: {changed_harnesses:?}");
-
-        // Precompute dep sets for each unique anchor (deduplicated).
-        let mut anchor_deps: HashMap<String, HashSet<String>> = HashMap::new();
-        for &(_, anchor, ..) in FIXTURE_ANCHORS {
-            if !anchor_deps.contains_key(anchor) {
-                anchor_deps.insert(anchor.to_string(), anchor_direct_deps(anchor)?);
-            }
-        }
-
-        select_entries(&changed_crates, &changed_harnesses, &anchor_deps)
+        let graph = BuildGraph::load()?;
+        let changed_packages = graph.packages_for_files(&changed_files);
+        info!("changed packages: {changed_packages:?}");
+        select_entries(FIXTURE_SETS, &changed_packages, &graph)?
     };
 
     println!("{}", serde_json::to_string(&entries)?);
@@ -256,93 +348,174 @@ pub async fn run(args: CommandArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, pretty_assertions::assert_eq};
+    use {super::*, pretty_assertions::assert_eq, regex::Regex, std::fs};
 
-    fn deps(anchor: &str, crates: &[&str]) -> (String, HashSet<String>) {
-        (
-            anchor.to_string(),
-            crates.iter().map(|s| s.to_string()).collect(),
-        )
+    fn id(name: &str) -> PackageId {
+        PackageId {
+            repr: name.to_string(),
+        }
     }
 
-    fn make_anchor_deps(pairs: &[(&str, &[&str])]) -> HashMap<String, HashSet<String>> {
-        pairs
+    /// Builds a graph from local packages, given as (name, repo-relative dir),
+    /// and (from, to) dependency edges between any packages.
+    fn build_graph(local: &[(&str, &str)], edges: &[(&str, &str)]) -> BuildGraph {
+        let local = local
             .iter()
-            .map(|(anchor, crates)| deps(anchor, crates))
-            .collect()
+            .map(|&(name, dir)| (id(name), name.to_string(), dir.into()));
+        let mut deps: HashMap<PackageId, Vec<PackageId>> = HashMap::new();
+        for &(from, to) in edges {
+            deps.entry(id(from)).or_default().push(id(to));
+        }
+        BuildGraph::new(local, deps)
+    }
+
+    /// A graph holding every harness package and anchor of `FIXTURE_SETS` as
+    /// a leaf, plus `edges` between them.
+    fn fixture_sets_graph(edges: &[(&str, &str)]) -> BuildGraph {
+        let names: HashSet<&str> = FIXTURE_SETS
+            .iter()
+            .flat_map(|set| set.anchors.iter().copied().chain([set.package]))
+            .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
+            .collect();
+        let local: Vec<(&str, &str)> = names.into_iter().map(|name| (name, name)).collect();
+        build_graph(&local, edges)
     }
 
     fn fixture_dirs(entries: &[TableEntry]) -> Vec<&str> {
         entries.iter().map(|e| e.fixtures_dir.as_str()).collect()
     }
 
+    fn select(graph: &BuildGraph, changed: &[&str]) -> Vec<TableEntry> {
+        let changed = changed.iter().map(|s| s.to_string()).collect();
+        select_entries(FIXTURE_SETS, &changed, graph).unwrap()
+    }
+
+    #[test]
+    fn test_packages_for_files() {
+        let graph = build_graph(
+            &[
+                ("solana-svm", "svm"),
+                (SVM, "svm-conformance"),
+                ("solana-accounts-db", "accounts-db"),
+                ("agave-store-histogram", "accounts-db/store-histogram"),
+            ],
+            &[],
+        );
+        let files = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+            let mut packages: Vec<String> = graph.packages_for_files(&files).into_iter().collect();
+            packages.sort();
+            packages
+        };
+
+        assert_eq!(files(&["svm/src/lib.rs"]), vec!["solana-svm"]);
+        assert_eq!(files(&["svm-conformance/src/syscall.rs"]), vec![SVM]);
+        assert_eq!(
+            files(&["accounts-db/store-histogram/src/main.rs"]),
+            vec!["agave-store-histogram"]
+        );
+        assert_eq!(
+            files(&["accounts-db/Cargo.toml"]),
+            vec!["solana-accounts-db"]
+        );
+        assert!(files(&["README.md", "core/src/lib.rs", "svm.md"]).is_empty());
+    }
+
+    #[test]
+    fn test_local_closure_follows_deps_through_external_packages() {
+        // `ext` is not local, like a patched registry crate.
+        let graph = build_graph(
+            &[
+                ("a", "a"),
+                ("b", "b"),
+                ("c", "c"),
+                ("unrelated", "unrelated"),
+            ],
+            &[("a", "b"), ("b", "ext"), ("ext", "c")],
+        );
+        let closure = graph.local_closure(&["a"]).unwrap();
+        assert_eq!(closure, ["a", "b", "c"].map(str::to_string).into());
+    }
+
+    #[test]
+    fn test_local_closure_rejects_unknown_anchor() {
+        let graph = build_graph(&[("a", "a")], &[("a", "ext")]);
+        assert!(graph.local_closure(&["a", "missing"]).is_err());
+        assert!(graph.local_closure(&["ext"]).is_err());
+    }
+
     #[test]
     fn test_no_changes_selects_nothing() {
-        let changed = HashSet::new();
-        let anchor_deps = make_anchor_deps(&[("solana-svm", &["solana-svm", "some-dep"])]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        assert!(entries.is_empty());
+        let graph = fixture_sets_graph(&[]);
+        assert!(select(&graph, &[]).is_empty());
+        assert!(select(&graph, &["unrelated"]).is_empty());
     }
 
     #[test]
-    fn test_anchor_itself_selects_fixture() {
-        let changed = ["solana-svm".to_string()].into();
-        let anchor_deps = make_anchor_deps(&[("solana-svm", &["solana-svm", "some-dep"])]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        assert_eq!(fixture_dirs(&entries), vec!["instr"]);
-    }
-
-    #[test]
-    fn test_direct_dep_selects_fixture() {
-        let changed = ["some-dep".to_string()].into();
-        let anchor_deps = make_anchor_deps(&[("solana-svm", &["solana-svm", "some-dep"])]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        assert_eq!(fixture_dirs(&entries), vec!["instr"]);
-    }
-
-    #[test]
-    fn test_unrelated_crate_selects_nothing() {
-        let changed = ["totally-unrelated-crate".to_string()].into();
-        let anchor_deps = make_anchor_deps(&[("solana-svm", &["solana-svm", "some-dep"])]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_shared_anchor_selects_multiple_fixtures() {
-        // elf_loader, syscall, vm_serialization all anchor on solana-program-runtime
-        let changed = ["solana-program-runtime".to_string()].into();
-        let anchor_deps = make_anchor_deps(&[(
-            "solana-program-runtime",
-            &["solana-program-runtime", "dep-a"],
-        )]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        let dirs = fixture_dirs(&entries);
-        assert!(dirs.contains(&"elf_loader"), "expected elf_loader");
-        assert!(dirs.contains(&"syscall"), "expected syscall");
-        assert!(
-            dirs.contains(&"vm_serialization"),
-            "expected vm_serialization"
+    fn test_transitive_dep_selects_fixtures() {
+        // `solana-syscalls` sits behind `solana-svm`'s `conformance` feature
+        // and is a dependent, not a dependency, of `solana-program-runtime`.
+        let graph = fixture_sets_graph(&[
+            ("solana-svm", "solana-syscalls"),
+            ("solana-svm", "solana-program-runtime"),
+            ("solana-syscalls", "solana-program-runtime"),
+            ("solana-gossip", "solana-bloom"),
+        ]);
+        assert_eq!(
+            fixture_dirs(&select(&graph, &["solana-syscalls"])),
+            vec![
+                "instr",
+                "txn",
+                "block",
+                "elf_loader",
+                "syscall",
+                "vm_serialization",
+                "cost",
+                "shred",
+            ]
+        );
+        assert_eq!(
+            fixture_dirs(&select(&graph, &["solana-bloom"])),
+            vec!["gossip"]
         );
     }
 
     #[test]
-    fn test_multiple_changed_crates_selects_multiple_fixtures() {
-        let changed = ["solana-svm".to_string(), "solana-runtime".to_string()].into();
-        let anchor_deps = make_anchor_deps(&[
-            ("solana-svm", &["solana-svm"]),
-            ("solana-runtime", &["solana-runtime"]),
-        ]);
-        let entries = select_entries(&changed, &HashSet::new(), &anchor_deps);
-        let dirs = fixture_dirs(&entries);
-        assert!(dirs.contains(&"instr"), "expected instr");
-        assert!(dirs.contains(&"txn"), "expected txn");
+    fn test_anchor_selects_fixtures() {
+        let graph = fixture_sets_graph(&[]);
+        assert_eq!(
+            fixture_dirs(&select(&graph, &["solana-cost-model"])),
+            vec!["block", "cost"]
+        );
+        assert_eq!(
+            fixture_dirs(&select(&graph, &["solana-syscalls"])),
+            vec!["elf_loader"]
+        );
+    }
+
+    #[test]
+    fn test_harness_changes_select_harness_fixtures() {
+        let graph = fixture_sets_graph(&[]);
+        assert_eq!(
+            fixture_dirs(&select(&graph, &[AGAVE])),
+            vec!["txn", "block", "cost", "shred", "gossip"]
+        );
+        assert_eq!(
+            fixture_dirs(&select(&graph, &[SVM])),
+            vec!["instr", "elf_loader", "syscall", "vm_serialization"]
+        );
+    }
+
+    #[test]
+    fn test_unknown_anchor_fails_selection() {
+        let graph = build_graph(&[("solana-svm", "svm")], &[]);
+        let changed = ["solana-svm".to_string()].into();
+        assert!(select_entries(FIXTURE_SETS, &changed, &graph).is_err());
     }
 
     #[test]
     fn test_entry_json_shape() {
-        let entry = table_entry("instr", SVM, "test_exec_instr");
-        let json = serde_json::to_string(&entry).unwrap();
+        let json = serde_json::to_string(&FIXTURE_SETS[0].entry()).unwrap();
         assert_eq!(
             json,
             r#"{"fixtures_dir":"instr","package":"solana-svm-conformance","bin":"test_exec_instr"}"#
@@ -351,13 +524,113 @@ mod tests {
 
     #[test]
     fn test_all_entries_covers_every_fixture() {
-        assert_eq!(all_entries().len(), FIXTURE_ANCHORS.len());
+        assert_eq!(all_entries().len(), FIXTURE_SETS.len());
+    }
+
+    /// The harness module each fixture set runs, relative to the repo root.
+    const HARNESS_MODULES: &[(&str, &str)] = &[
+        ("instr", "svm-conformance/src/instr.rs"),
+        ("txn", "conformance/src/txn.rs"),
+        ("block", "conformance/src/block.rs"),
+        ("elf_loader", "svm-conformance/src/elf_loader.rs"),
+        ("syscall", "svm-conformance/src/syscall.rs"),
+        ("vm_serialization", "svm-conformance/src/serialization.rs"),
+        ("cost", "conformance/src/cost.rs"),
+        ("shred", "conformance/src/shred.rs"),
+        ("gossip", "conformance/src/gossip.rs"),
+    ];
+
+    /// The local crates a harness module and the sibling modules it reaches
+    /// through `crate::` use outside their tests, which sit after
+    /// `#[cfg(test)]` at the end of each module.
+    fn harness_imports(module: &Path, local_crates: &HashSet<String>) -> Vec<String> {
+        let crate_ref = Regex::new(r"\b(?:solana|agave)_[a-z0-9_]+\b").unwrap();
+        let module_ref = Regex::new(r"\bcrate::([a-z0-9_]+)").unwrap();
+        let src_dir = module.parent().unwrap();
+
+        let mut imports = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![module.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            imports.extend(
+                crate_ref
+                    .find_iter(source)
+                    .map(|m| m.as_str().replace('_', "-"))
+                    .filter(|name| local_crates.contains(name)),
+            );
+            stack.extend(
+                module_ref
+                    .captures_iter(source)
+                    .map(|c| src_dir.join(format!("{}.rs", &c[1]))),
+            );
+        }
+        let mut imports: Vec<String> = imports.into_iter().collect();
+        imports.sort();
+        imports
     }
 
     #[test]
-    fn test_workspace_root_manifest_and_lockfile_are_workspace_wide() {
-        assert!(is_workspace_wide_change(&["Cargo.toml".to_string()]));
-        assert!(is_workspace_wide_change(&["Cargo.lock".to_string()]));
+    fn test_fixture_set_anchors_match_harness_imports() {
+        let root = repo_root();
+        let manifest: toml::Table = fs::read_to_string(root.join("dev-bins/Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let local_crates: HashSet<String> = manifest["workspace"]["dependencies"]
+            .as_table()
+            .unwrap()
+            .iter()
+            .filter(|(_, dep)| dep.get("path").is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        for set in FIXTURE_SETS {
+            let (_, module) = HARNESS_MODULES
+                .iter()
+                .find(|(dir, _)| *dir == set.fixtures_dir)
+                .unwrap();
+            let mut anchors = set.anchors.to_vec();
+            anchors.sort();
+            assert_eq!(
+                (set.fixtures_dir, anchors),
+                (
+                    set.fixtures_dir,
+                    harness_imports(&root.join(module), &local_crates)
+                        .iter()
+                        .map(String::as_str)
+                        .collect()
+                )
+            );
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "integration-tests"),
+        ignore = "requires `cargo metadata` on dev-bins"
+    )]
+    #[test]
+    fn test_dev_bins_graph_selects_syscall_fixtures() {
+        let graph = BuildGraph::load().unwrap();
+        let changed = graph.packages_for_files(&["syscalls/src/lib.rs".to_string()]);
+        assert_eq!(changed, ["solana-syscalls".to_string()].into());
+        let entries = select_entries(FIXTURE_SETS, &changed, &graph).unwrap();
+        let dirs = fixture_dirs(&entries);
+        for dir in ["instr", "elf_loader", "syscall", "vm_serialization"] {
+            assert!(dirs.contains(&dir));
+        }
+        assert!(!dirs.contains(&"gossip"));
+    }
+
+    #[test]
+    fn test_workspace_manifests_and_lockfiles_are_workspace_wide() {
+        for &file in WORKSPACE_WIDE {
+            assert!(is_workspace_wide_change(&[file.to_string()]));
+        }
     }
 
     #[test]
@@ -385,35 +658,5 @@ mod tests {
             "ci/test-stable.sh".to_string(),
             "ci/xtask/src/commands/mod.rs".to_string(),
         ]));
-    }
-
-    #[test]
-    fn test_harness_changes_select_harness_fixtures() {
-        let changed = changed_harnesses(&["conformance/src/txn.rs".to_string()]);
-        assert_eq!(changed, [AGAVE].into());
-        let entries = select_entries(&HashSet::new(), &changed, &HashMap::new());
-        assert_eq!(
-            fixture_dirs(&entries),
-            vec!["txn", "block", "cost", "shred", "gossip"]
-        );
-
-        let changed = changed_harnesses(&["svm-conformance/Cargo.toml".to_string()]);
-        assert_eq!(changed, [SVM].into());
-        let entries = select_entries(&HashSet::new(), &changed, &HashMap::new());
-        assert_eq!(
-            fixture_dirs(&entries),
-            vec!["instr", "elf_loader", "syscall", "vm_serialization"]
-        );
-    }
-
-    #[test]
-    fn test_non_harness_files_are_not_harness_changes() {
-        assert!(
-            changed_harnesses(&[
-                "svm/src/conformance.rs".to_string(),
-                "conformance.md".to_string(),
-            ])
-            .is_empty()
-        );
     }
 }

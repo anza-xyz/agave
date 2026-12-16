@@ -2800,6 +2800,7 @@ dependencies = [
  "anyhow",
  "anza-xtask",
  "base64 0.22.1",
+ "cargo_metadata",
  "clap",
  "env_logger",
  "futures-util",

@@ -9,6 +9,7 @@ on:
       - "**.rs"
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "dev-bins/Cargo.lock"
       - ".github/workflows/conformance-dispatch.yml"
       - "ci/build-conformance.sh"
       - "ci/download-test-vectors.sh"

@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-# Mirrors FIXTURE_ANCHORS in ci/xtask/src/commands/conformance_table.rs.
+# Mirrors FIXTURE_SETS in ci/xtask/src/commands/conformance_table.rs.
 harness() {
   case $1 in
     block | cost | gossip | shred | txn) echo "agave-conformance test_exec_$1" ;;
