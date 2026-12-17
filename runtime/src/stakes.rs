@@ -271,31 +271,39 @@ impl<T: Clone> Stakes<T> {
 }
 
 impl Stakes<StakeAccount> {
-    pub(crate) fn new_from_accounts_for_genesis<'a, T: ReadableAccount + 'a>(
+    /// Builds the stakes cache in one pass over in-memory accounts. Each pubkey
+    /// must appear only once so that each delegation contributes stake once.
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    pub(crate) fn new_from_in_memory_accounts<'a, T>(
+        epoch: Epoch,
+        stake_history: StakeHistory,
         new_rate_activation_epoch: Option<Epoch>,
         accounts: impl IntoIterator<Item = (&'a Pubkey, &'a T)>,
-    ) -> Self {
-        let stake_history = StakeHistory::default();
+    ) -> Self
+    where
+        T: ReadableAccount + Clone + Into<AccountSharedData> + 'a,
+    {
         let mut vote_accounts = VoteAccountsHashMap::default();
         let mut delegated_stakes = DelegatedStakes::default();
         let mut stake_delegations = ImblHashMap::new();
-        let epoch = 0;
 
         for (pubkey, account) in accounts {
             if account.lamports() == 0 {
                 continue;
             }
 
+            debug_assert!(
+                !stake_delegations.contains_key(pubkey) && !vote_accounts.contains_key(pubkey),
+                "duplicate stake or vote account {pubkey}"
+            );
             if solana_vote_program::check_id(account.owner()) {
                 if VoteStateVersions::is_correct_size_and_initialized(account.data())
-                    && let Ok(vote_account) =
-                        VoteAccount::try_from(create_account_shared_data(account))
+                    && let Ok(vote_account) = VoteAccount::try_from(account.clone().into())
                 {
                     vote_accounts.insert(*pubkey, (0, vote_account));
                 }
             } else if stake_program::check_id(account.owner())
-                && let Ok(stake_account) =
-                    StakeAccount::try_from(create_account_shared_data(account))
+                && let Ok(stake_account) = StakeAccount::try_from(account.clone().into())
             {
                 let delegation = stake_account.delegation();
                 let stake = delegation.stake_v2(epoch, &stake_history, new_rate_activation_epoch);
@@ -1669,16 +1677,10 @@ pub(crate) mod tests {
                 0,
                 Epoch::MAX,
             );
-        let accounts = [
+        let accounts = HashMap::from([
             (vote_pubkey, vote_account),
             (stake_pubkey, stake_account.clone()),
-        ];
-        let get_account = |pubkey: &Pubkey| {
-            accounts
-                .iter()
-                .find(|(key, _)| key == pubkey)
-                .map(|(_, account)| account.clone())
-        };
+        ]);
         // A stake still warming up: the rate decides how much of it is
         // effective at epoch 1.
         let mut stake_history = StakeHistory::default();
@@ -1694,15 +1696,21 @@ pub(crate) mod tests {
             ]
             .into_iter()
             .collect();
-            Stakes::load_from_accounts(
+            let stakes = Stakes::load_from_accounts(
                 1,
                 stake_history.clone(),
                 new_rate_activation_epoch,
                 pubkeys_by_owner,
-                get_account,
-            )
-            .vote_accounts()
-            .get_delegated_stake(&vote_pubkey)
+                |pubkey| accounts.get(pubkey).cloned(),
+            );
+            let in_memory = Stakes::new_from_in_memory_accounts(
+                1,
+                stake_history.clone(),
+                new_rate_activation_epoch,
+                &accounts,
+            );
+            assert_eq!(in_memory, stakes);
+            stakes.vote_accounts().get_delegated_stake(&vote_pubkey)
         };
         let old_rate = delegation.stake_v2(1, &stake_history, None);
         let new_rate = delegation.stake_v2(1, &stake_history, Some(0));
