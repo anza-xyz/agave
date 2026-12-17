@@ -561,7 +561,7 @@ impl AccountLoadResult {
 
 pub enum LoadedAccount<'a> {
     Stored(StoredAccountInfo<'a>),
-    Cached(&'a Pubkey, Arc<AccountSharedData>),
+    Cached(&'a Pubkey, &'a AccountSharedData),
 }
 
 impl LoadedAccount<'_> {
@@ -2411,7 +2411,7 @@ impl AccountsDb {
                     .filter_map(|cached_account| {
                         cache_map_func(&LoadedAccount::Cached(
                             cached_account.key(),
-                            cached_account.value().clone(),
+                            cached_account.value(),
                         ))
                     })
                     .collect(),
