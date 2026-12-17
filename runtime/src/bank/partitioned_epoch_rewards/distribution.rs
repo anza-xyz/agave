@@ -449,7 +449,7 @@ mod tests {
         },
         solana_sysvar as sysvar,
         solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
-        solana_vote_program::vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        solana_vote_program::vote_state::{self, VoteStateV4},
         std::{num::NonZero, sync::Arc},
     };
 
@@ -1248,12 +1248,12 @@ mod tests {
         total_rewards_for_epoch: u64,
         reward_info: Option<(u64, Stake)>,
     ) {
-        let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::default());
+        let mut vote_state = VoteStateV4::default();
         // This delegation is the vote account's entire stake, so its reward is
         // the vote account's reward credits. Keep one credit when inflation is
         // disabled to also exercise advancing credits without paying rewards.
         increment_credits(
-            vote_state.epoch_credits_mut(),
+            &mut vote_state.epoch_credits,
             rewarded_epoch,
             NonZero::new(total_rewards_for_epoch.max(1)).unwrap(),
         );
@@ -1271,8 +1271,8 @@ mod tests {
 
         let maybe_rewards = redeem_rewards(
             pre_stake,
-            vote_state.as_ref_v4().inflation_rewards_commission_bps,
-            DelegatedVoteState::from(vote_state.as_ref_v4()),
+            vote_state.inflation_rewards_commission_bps,
+            DelegatedVoteState::from(&vote_state),
             CalculationEnvironment {
                 rewarded_epoch,
                 total_rewards_for_epoch,

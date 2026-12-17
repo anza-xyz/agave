@@ -323,7 +323,7 @@ mod tests {
         solana_rent::Rent,
         solana_stake_history::StakeHistory,
         solana_stake_interface::state::{Delegation, StakeStateV2},
-        solana_vote_program::vote_state::{VoteStateV4, handler::VoteStateHandler},
+        solana_vote_program::vote_state::VoteStateV4,
         std::num::NonZero,
     };
 
@@ -372,16 +372,11 @@ mod tests {
 
     #[test]
     fn test_stake_state_redeem_rewards() {
-        let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::default());
+        let mut vote_state = VoteStateV4::default();
         // assume stake.stake() is right
         // bootstrap means fully-vested stake at epoch 0
         let stake_lamports = 1;
-        let mut stake = new_stake(
-            stake_lamports,
-            &Pubkey::default(),
-            vote_state.as_ref_v4(),
-            u64::MAX,
-        );
+        let mut stake = new_stake(stake_lamports, &Pubkey::default(), &vote_state, u64::MAX);
         let stake_history = &StakeHistory::default();
         let new_rate_activation_epoch = None;
 
@@ -389,9 +384,9 @@ mod tests {
         let (ag_total_stake_multiplier, first_ag_epoch) =
             get_ag_params(&reward_epoch_delegated_stakes);
 
-        let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
+        let inc_credits = |vote_state: &mut VoteStateV4, epoch: Epoch, credits: u64| {
             increment_credits(
-                handler.epoch_credits_mut(),
+                &mut vote_state.epoch_credits,
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
@@ -404,16 +399,14 @@ mod tests {
         let new_minimum_balance = rent.minimum_balance(StakeStateV2::size_of());
 
         // this one can't collect now, credits_observed == vote_state.credits()
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             None,
             redeem_stake_rewards(
                 &mut stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,
@@ -431,16 +424,14 @@ mod tests {
         inc_credits(&mut vote_state, 0, 2);
 
         // this one should be able to collect exactly 2
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some((stake_lamports * 2, 0)),
             redeem_stake_rewards(
                 &mut stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1,
@@ -463,10 +454,10 @@ mod tests {
 
     #[test]
     fn test_stake_state_calculate_rewards() {
-        let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::default());
+        let mut vote_state = VoteStateV4::default();
         // assume stake.stake() is right
         // bootstrap means fully-vested stake at epoch 0
-        let mut stake = new_stake(1, &Pubkey::default(), vote_state.as_ref_v4(), u64::MAX);
+        let mut stake = new_stake(1, &Pubkey::default(), &vote_state, u64::MAX);
 
         let stake_history = &StakeHistory::default();
         let new_rate_activation_epoch = None;
@@ -475,24 +466,22 @@ mod tests {
         let (ag_total_stake_multiplier, first_ag_epoch) =
             get_ag_params(&reward_epoch_delegated_stakes);
 
-        let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
+        let inc_credits = |vote_state: &mut VoteStateV4, epoch: Epoch, credits: u64| {
             increment_credits(
-                handler.epoch_credits_mut(),
+                &mut vote_state.epoch_credits,
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
         };
         // this one can't collect now, credits_observed == vote_state.credits()
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             None,
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,
@@ -509,10 +498,8 @@ mod tests {
         inc_credits(&mut vote_state, 0, 2);
 
         // this one should be able to collect exactly 2
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: stake.delegation.stake * 2,
@@ -521,8 +508,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 2,
@@ -537,10 +524,8 @@ mod tests {
 
         stake.credits_observed = ag_total_stake_multiplier;
         // this one should be able to collect exactly 1 (already observed one)
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: stake.delegation.stake,
@@ -549,8 +534,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1,
@@ -568,10 +553,8 @@ mod tests {
 
         stake.credits_observed = 2 * ag_total_stake_multiplier;
         // this one should be able to collect the one just added
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: stake.delegation.stake,
@@ -580,8 +563,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 1,
                     total_rewards_for_epoch: 2,
@@ -598,10 +581,8 @@ mod tests {
         inc_credits(&mut vote_state, 2, 1);
         // Alpenglow only considers the latest epoch credit entry.
         let expected_staker_rewards = stake.delegation.stake;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: expected_staker_rewards,
@@ -610,8 +591,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 2,
@@ -627,10 +608,8 @@ mod tests {
         stake.credits_observed = 0;
         // Alpenglow only considers the latest epoch credit entry.
         let expected_staker_rewards = stake.delegation.stake;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: expected_staker_rewards,
@@ -639,8 +618,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -662,17 +641,15 @@ mod tests {
         };
 
         // Same as above, but small enough that Alpenglow assigns the remainder to the voter.
-        vote_state.set_inflation_rewards_commission_bps(100);
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        vote_state.inflation_rewards_commission_bps = 100;
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             small_redemption_result(),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -684,17 +661,15 @@ mod tests {
                 StakeActivationStatus::with_effective(stake.delegation.stake),
             )
         );
-        vote_state.set_inflation_rewards_commission_bps(9900);
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        vote_state.inflation_rewards_commission_bps = 9900;
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             small_redemption_result(),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -710,10 +685,8 @@ mod tests {
         // now one with inflation disabled. no one gets paid, but we still need
         // to advance the stake state's credits_observed field to prevent back-
         // paying rewards when inflation is turned on.
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: 0,
@@ -722,8 +695,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 0,
@@ -739,10 +712,8 @@ mod tests {
         // credits_observed remains at previous level when vote_state credits are
         // not advancing and inflation is disabled
         stake.credits_observed = 4 * ag_total_stake_multiplier;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: 0,
@@ -751,8 +722,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 0,
@@ -765,10 +736,8 @@ mod tests {
             )
         );
 
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             CalculatedStakePoints {
                 ag_points: 0,
@@ -777,7 +746,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                DelegatedVoteState::from(&vote_state),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -789,10 +758,8 @@ mod tests {
         // recreated
         stake.credits_observed = 1000 * ag_total_stake_multiplier;
         // this is new behavior 1; return the post-recreation rewound credits from the vote account
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             CalculatedStakePoints {
                 ag_points: 0,
@@ -801,7 +768,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                DelegatedVoteState::from(&vote_state),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -810,10 +777,8 @@ mod tests {
         );
         // this is new behavior 2; don't hint when credits both from stake and vote are identical
         stake.credits_observed = 4 * ag_total_stake_multiplier;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             CalculatedStakePoints {
                 ag_points: 0,
@@ -822,7 +787,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                DelegatedVoteState::from(&vote_state),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -831,13 +796,11 @@ mod tests {
         );
 
         // get rewards and credits observed when not the activation epoch
-        vote_state.set_inflation_rewards_commission_bps(0);
+        vote_state.inflation_rewards_commission_bps = 0;
         stake.credits_observed = 3 * ag_total_stake_multiplier;
         stake.delegation.activation_epoch = 1;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: stake.delegation.stake, // epoch 2
@@ -846,8 +809,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 1,
@@ -864,10 +827,8 @@ mod tests {
         // and no rewards are perceived
         stake.delegation.activation_epoch = 2;
         stake.credits_observed = 3 * ag_total_stake_multiplier;
-        let reward_epoch_delegated_stakes = make_reward_epoch_delegated_stakes_for_test(
-            vote_state.as_ref_v4(),
-            ag_total_stake_multiplier,
-        );
+        let reward_epoch_delegated_stakes =
+            make_reward_epoch_delegated_stakes_for_test(&vote_state, ag_total_stake_multiplier);
         assert_eq!(
             Some(CalculatedStakeRewards {
                 staker_rewards: 0,
@@ -876,8 +837,8 @@ mod tests {
             }),
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 1,
@@ -893,14 +854,14 @@ mod tests {
 
     #[test]
     fn test_stake_state_calculate_points_with_typical_values() {
-        let vote_state = VoteStateHandler::new_v4(VoteStateV4::default());
+        let vote_state = VoteStateV4::default();
 
         // bootstrap means fully-vested stake at epoch 0 with
         //  10_000_000 SOL is a big but not unreasaonable stake
         let stake = new_stake(
             10_000_000 * LAMPORTS_PER_SOL,
             &Pubkey::default(),
-            vote_state.as_ref_v4(),
+            &vote_state,
             u64::MAX,
         );
         let stake_history = &StakeHistory::default();
@@ -911,8 +872,8 @@ mod tests {
             None,
             calculate_stake_rewards(
                 &stake,
-                vote_state.as_ref_v4().inflation_rewards_commission_bps,
-                DelegatedVoteState::from(vote_state.as_ref_v4()),
+                vote_state.inflation_rewards_commission_bps,
+                DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,

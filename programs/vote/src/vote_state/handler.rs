@@ -11,15 +11,15 @@ use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 #[cfg(test)]
 use solana_vote_interface::authorized_voters::AuthorizedVoters;
 use {
-    solana_clock::{Clock, Epoch, Slot},
+    solana_clock::{Clock, Epoch},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::{
         error::VoteError,
         state::{
-            BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout, VoteInit,
-            VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateV4,
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, LandedVote, Lockout, VoteInit, VoteInitV2,
+            VoteState1_14_11, VoteStateV3, VoteStateV4,
         },
     },
     std::collections::VecDeque,
@@ -242,57 +242,10 @@ impl VoteStateHandler {
         }
     }
 
-    pub fn set_latest_vote_slot(&mut self, slot: Slot) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.votes = VecDeque::from([LandedVote {
-                    lockout: Lockout::new(slot),
-                    latency: 0,
-                }])
-            }
-        }
-    }
-
-    pub fn latest_vote_slot(&self) -> Option<Slot> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => v4.votes.back().map(|vote| vote.lockout.slot()),
-        }
-    }
-
-    pub fn root_slot(&self) -> Option<Slot> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => v4.root_slot,
-        }
-    }
-
-    pub fn set_root_slot(&mut self, root_slot: Option<Slot>) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.root_slot = root_slot,
-        }
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.epoch_credits,
-        }
-    }
-
-    pub fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => &mut v4.epoch_credits,
-        }
-    }
-
-    pub fn last_timestamp(&self) -> &BlockTimestamp {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.last_timestamp,
-        }
-    }
-
-    pub fn set_last_timestamp(&mut self, timestamp: BlockTimestamp) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.last_timestamp = timestamp,
         }
     }
 
@@ -379,26 +332,6 @@ impl VoteStateHandler {
         }
     }
 
-    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
-    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
-    pub fn try_new_from_vote_state_versions(
-        versions: VoteStateVersionsInline,
-    ) -> Result<Self, InstructionError> {
-        match versions {
-            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
-            VoteStateVersionsInline::V3(_)
-            | VoteStateVersionsInline::V1_14_11(_)
-            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
-        }
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn default_v4() -> Self {
-        Self::new_v4(VoteStateV4::default())
-    }
-
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         match &self.target_state {
@@ -413,29 +346,15 @@ impl VoteStateHandler {
         }
     }
 
-    /// Serializes `self` into a new buffer of `len` bytes, zero-filling the bytes past the
-    /// encoding.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
-    pub fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
-        let mut data = Vec::with_capacity(len);
-        match &self.target_state {
-            TargetVoteState::V4(v4) => {
-                let versioned = VoteStateVersionsRef::V4(v4);
-                wincode::serialize_into(&mut data, &versioned)
-                    .map_err(|_e| InstructionError::InvalidAccountData)?;
-            }
-        }
-        if data.len() > len {
-            return Err(InstructionError::InvalidAccountData);
-        }
-        data.resize(len, 0);
-        Ok(data)
-    }
-
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn serialize(self) -> Vec<u8> {
-        self.serialize_padded(VoteStateV4::size_of()).unwrap()
+        let mut data = vec![0; VoteStateV4::size_of()];
+        match &self.target_state {
+            TargetVoteState::V4(v4) => {
+                wincode::serialize_into(data.as_mut_slice(), &VoteStateVersionsRef::V4(v4)).unwrap()
+            }
+        }
+        data
     }
 }
 
@@ -517,22 +436,12 @@ mod tests {
     fn test_vote_state_handler_compatibility() {
         let v4 = get_max_sized_vote_state_v4();
         let expected = wincode::serialize(&VoteStateVersions::V4(Box::new(v4.clone()))).unwrap();
-        let handler = VoteStateHandler::new_v4(v4);
-        let data = handler.serialize_padded(VoteStateV4::size_of()).unwrap();
+        let data = VoteStateHandler::new_v4(v4.clone()).serialize();
+        assert_eq!(data.len(), VoteStateV4::size_of());
         assert_eq!(&data[..expected.len()], expected);
-        let decoded = VoteStateVersionsInline::deserialize(&data).unwrap();
         assert_eq!(
-            VoteStateHandler::try_new_from_vote_state_versions(decoded).unwrap(),
-            handler,
-        );
-
-        assert_eq!(
-            handler.serialize_padded(expected.len()).as_ref(),
-            Ok(&expected)
-        );
-        assert_eq!(
-            handler.serialize_padded(expected.len() - 1),
-            Err(InstructionError::InvalidAccountData),
+            VoteStateVersionsInline::deserialize(&data).unwrap(),
+            VoteStateVersionsInline::V4(v4),
         );
     }
 

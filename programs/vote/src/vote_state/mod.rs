@@ -674,7 +674,7 @@ mod tests {
         }
     }
 
-    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateHandler {
+    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateV4 {
         let auth_pubkey = solana_pubkey::new_rand();
         let vote_init = VoteInit {
             node_pubkey: solana_pubkey::new_rand(),
@@ -683,11 +683,7 @@ mod tests {
             commission: 0,
         };
         let clock = Clock::default();
-        VoteStateHandler::new_v4(VoteStateV4::new_with_defaults(
-            vote_pubkey,
-            &vote_init,
-            &clock,
-        ))
+        VoteStateV4::new_with_defaults(vote_pubkey, &vote_init, &clock)
     }
 
     #[test]
@@ -695,8 +691,13 @@ mod tests {
         let vote_pubkey = solana_pubkey::new_rand();
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
+        // Simulate an account.
+        vote_state.root_slot = Some(103);
+        vote_state.votes = VecDeque::from([Lockout::new(136).into()]);
+
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.epoch_credits_mut().push((0, 100, 0));
+        vote_state.epoch_credits = vec![(0, 100, 0), (1, 300, 100), (2, 600, 300)];
+        let mut vote_state = VoteStateHandler::new_v4(vote_state);
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -707,7 +708,6 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.epoch_credits_mut().push((1, 300, 100));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -718,7 +718,6 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.epoch_credits_mut().push((2, 600, 300));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -730,10 +729,6 @@ mod tests {
             Ok(())
         );
 
-        // Simulate an account.
-        vote_state.set_root_slot(Some(103));
-        vote_state.set_latest_vote_slot(136);
-
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
@@ -741,14 +736,16 @@ mod tests {
             authorized_withdrawer: *vote_state.authorized_withdrawer(),
             commission: vote_state.commission(),
             votes: vote_state
-                .latest_vote_slot()
-                .map(Lockout::new)
+                .as_ref_v4()
+                .votes
+                .back()
+                .map(|vote| Lockout::new(vote.slot()))
                 .into_iter()
                 .collect(),
-            root_slot: vote_state.root_slot(),
+            root_slot: vote_state.as_ref_v4().root_slot,
             authorized_voters: vote_state.authorized_voters().clone(),
             epoch_credits: vote_state.epoch_credits().clone(),
-            last_timestamp: vote_state.last_timestamp().clone(),
+            last_timestamp: vote_state.as_ref_v4().last_timestamp.clone(),
             prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
         let version1_14_11_serialized =

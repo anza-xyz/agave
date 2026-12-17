@@ -178,7 +178,7 @@ fn test_deinitialized_account_full_lifecycle_v4() {
         new_vote_init.authorized_withdrawer
     );
     assert_eq!(vote_state.commission(), 10);
-    assert!(vote_state.latest_vote_slot().is_none());
+    assert!(vote_state.as_ref_v4().votes.is_empty());
     assert!(vote_state.epoch_credits().is_empty());
 }
 

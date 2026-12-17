@@ -470,7 +470,6 @@ mod tests {
         solana_system_transaction as system_transaction,
         solana_sysvar::epoch_rewards::{self, EpochRewards},
         solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
-        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             assert_matches,
             collections::HashSet,
@@ -1001,16 +1000,15 @@ mod tests {
             let mut vote_account = bank
                 .get_account(&vote_pubkey)
                 .unwrap_or_else(|| panic!("missing vote account {vote_pubkey:?}"));
-            let mut vote_state = VoteStateHandler::new_v4(
-                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-            );
-            vote_state.set_commission(commission);
+            let mut vote_state =
+                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
+            vote_state.inflation_rewards_commission_bps = u16::from(commission).saturating_mul(100);
             increment_credits(
-                vote_state.epoch_credits_mut(),
+                &mut vote_state.epoch_credits,
                 bank.epoch(),
                 NonZero::new(42).unwrap(),
             );
-            let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
+            let versioned = VoteStateVersions::V4(Box::new(vote_state));
             vote_account.set_state(&versioned).unwrap();
             bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
         }
