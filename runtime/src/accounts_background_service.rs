@@ -586,6 +586,7 @@ impl AccountsBackgroundService {
                             }
                         }
 
+                        bank.rc.accounts.accounts_db.accounts_index.report_stats();
                         let loop_dur = start_time.elapsed();
                         stats.record_and_maybe_submit(loop_dur);
                         if let Some(sleep_dur) = MIN_LOOP_INTERVAL.checked_sub(loop_dur) {

@@ -822,7 +822,7 @@ impl AccountsDb {
         let start_background_threads = background_exit.is_some();
         let accounts_index_config = accounts_db_config.index.unwrap_or_default();
         let accounts_index =
-            AccountsIndex::new_with_optional_flusher(&accounts_index_config, background_exit);
+            AccountsIndex::new(&accounts_index_config, background_exit.unwrap_or_default());
 
         let (paths, temp_paths) = if paths.is_empty() {
             // Create a temporary set of accounts directories, used primarily
@@ -4486,6 +4486,8 @@ impl AccountsDb {
                         if exit_logger.load(Ordering::Relaxed) {
                             break;
                         }
+                        // The accounts background service starts after snapshot restore.
+                        self.accounts_index.report_stats();
                         let num_processed = num_processed.load(Ordering::Relaxed);
                         if num_processed == num_storages as u64 {
                             info!("generating index: processed all slots");

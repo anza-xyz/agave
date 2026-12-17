@@ -190,17 +190,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     }
 
     pub fn new(config: &AccountsIndexConfig, exit: Arc<AtomicBool>) -> Self {
-        Self::new_with_optional_flusher(config, Some(exit))
-    }
-
-    /// `flusher_exit: None` disables background flushing and stats reporting.
-    /// Panics if a disk-backed index is requested without a flusher.
-    pub(crate) fn new_with_optional_flusher(
-        config: &AccountsIndexConfig,
-        flusher_exit: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        let (account_maps, bin_calculator, storage) =
-            Self::allocate_accounts_index(config, flusher_exit);
+        let (account_maps, bin_calculator, storage) = Self::allocate_accounts_index(config, exit);
         info!("AccountsIndex bin calculator: {bin_calculator:?}");
         Self {
             purge_older_root_entries_one_slot_list: AtomicUsize::default(),
@@ -213,7 +203,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     #[allow(clippy::type_complexity)]
     fn allocate_accounts_index(
         config: &AccountsIndexConfig,
-        flusher_exit: Option<Arc<AtomicBool>>,
+        exit: Arc<AtomicBool>,
     ) -> (
         Box<[Arc<InMemAccountsIndex<T, U>>]>,
         PubkeyBinCalculator,
@@ -224,7 +214,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         let bin_calculator = PubkeyBinCalculatorBuilder::with_bins(
             NonZeroUsize::new(bins).expect("bins is non-zero"),
         );
-        let storage = AccountsIndexStorage::new(bins, config, flusher_exit);
+        let storage = AccountsIndexStorage::new(bins, config, exit);
 
         let account_maps: Box<_> = (0..bins)
             .map(|bin| Arc::clone(&storage.in_mem[bin]))
@@ -432,6 +422,14 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
 
     pub(crate) fn stats(&self) -> &Stats {
         &self.storage.storage.stats
+    }
+
+    /// Report in-memory index stats when due. Disk indexes report from their flushers.
+    pub fn report_stats(&self) {
+        if !self.is_disk_index_enabled() {
+            self.stats()
+                .report_stats(&self.storage.storage, &self.account_maps);
+        }
     }
 
     /// Number of pubkeys tracked by the index, in-mem and on-disk.
@@ -828,10 +826,7 @@ mod tests {
 
     #[test]
     fn test_in_memory_index_without_flusher() {
-        let index = AccountsIndex::<bool, bool>::new_with_optional_flusher(
-            &ACCOUNTS_INDEX_CONFIG_FOR_TESTING,
-            None,
-        );
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
         assert_eq!(index.num_background_threads(), 0);
         let key = Pubkey::new_unique();
         let mut reclaims = ReclaimsSlotList::new();
@@ -840,13 +835,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "disk index requires a background flusher")]
-    fn test_disk_index_without_flusher() {
+    fn test_disk_index_starts_configured_flushers() {
         let config = AccountsIndexConfig {
             index_limit: INDEX_LIMIT_THRESHOLD_FOR_TESTING,
+            num_flush_threads: NonZeroUsize::new(2),
             ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
         };
-        AccountsIndex::<bool, bool>::new_with_optional_flusher(&config, None);
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
+        assert_eq!(index.num_background_threads(), 2);
     }
 
     #[test]

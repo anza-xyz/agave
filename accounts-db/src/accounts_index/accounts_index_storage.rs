@@ -97,26 +97,13 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndexStorage<
         self.storage.set_startup(is_startup);
     }
 
-    /// Passing `None` for `flusher_exit` skips the stats thread and panics
-    /// if the index needs a disk flusher.
-    pub fn new(
-        bins: usize,
-        config: &AccountsIndexConfig,
-        flusher_exit: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    pub fn new(bins: usize, config: &AccountsIndexConfig, exit: Arc<AtomicBool>) -> Self {
         let num_threads = match config.index_limit {
-            // An in-memory index only needs a thread to report stats.
-            IndexLimit::InMemOnly => usize::from(flusher_exit.is_some()),
-            IndexLimit::Threshold(_) => {
-                assert!(
-                    flusher_exit.is_some(),
-                    "disk index requires a background flusher"
-                );
-                config
-                    .num_flush_threads
-                    .unwrap_or_else(accounts_index::default_num_flush_threads)
-                    .get()
-            }
+            IndexLimit::InMemOnly => 0,
+            IndexLimit::Threshold(_) => config
+                .num_flush_threads
+                .unwrap_or_else(accounts_index::default_num_flush_threads)
+                .get(),
         };
         let storage = Arc::new(BucketMapHolder::new(bins, config, num_threads));
 
@@ -126,7 +113,9 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndexStorage<
             .collect();
 
         Self {
-            _bg_threads: flusher_exit.map(|exit| BgThreads::new(&storage, &in_mem, exit)),
+            _bg_threads: storage
+                .is_disk_index_enabled()
+                .then(|| BgThreads::new(&storage, &in_mem, exit)),
             storage,
             in_mem,
         }
