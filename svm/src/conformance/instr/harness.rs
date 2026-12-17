@@ -137,6 +137,8 @@ pub fn execute_instr_with_callback<C: InvokeContextCallback>(
         result: result.err(),
         resulting_accounts,
         cu_avail,
+        #[cfg(feature = "conformance")]
+        depleted_units: timings.details.depleted_units.0,
         return_data,
         logs,
     };

@@ -183,7 +183,9 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let sanitized_message = sanitized_transaction.message();
 
     let mut effects = match &result {
-        Ok(txn) => processed_transaction_effects(txn, sanitized_message),
+        Ok(txn) => {
+            processed_transaction_effects(txn, sanitized_message, timings.details.depleted_units.0)
+        }
         Err(err) => return unprocessed_txn_result(err.clone()),
     };
     effects.zero_precompile_custom_error(sanitized_message);
@@ -294,6 +296,7 @@ fn rollback_accounts_to_native(rollback_accounts: &RollbackAccounts) -> Vec<(Pub
 fn processed_transaction_effects(
     txn: &ProcessedTransaction,
     sanitized_message: &SanitizedMessage,
+    depleted_units: u64,
 ) -> TxnEffects {
     let (resulting_accounts, rollback_accounts, return_data, compute_unit_limit) = match txn {
         ProcessedTransaction::Executed(executed_tx) => {
@@ -340,6 +343,7 @@ fn processed_transaction_effects(
         rollback_accounts,
         return_data,
         executed_units,
+        depleted_units,
         fee_details: txn.fee_details(),
         loaded_accounts_data_size: u64::from(txn.loaded_accounts_data_size()),
         // The bank records logs, but the fixture does not compare them.
@@ -722,6 +726,7 @@ mod tests {
         let effects = super::processed_transaction_effects(
             &processed,
             &sanitized_message_with_program(Pubkey::new_unique()),
+            0,
         );
         // A NoOp reports the full limit as consumed, so nothing is left over.
         assert_eq!(effects.cu_avail, 0);
@@ -737,6 +742,7 @@ mod tests {
         assert_eq!(result.instruction_error_index, 0);
         assert_eq!(result.custom_error, 0);
         assert_eq!(result.executed_units, COMPUTE_UNIT_LIMIT);
+        assert_eq!(result.depleted_units, 0);
         assert_eq!(
             result.loaded_accounts_data_size,
             u64::from(LOADED_ACCOUNTS_BYTES_LIMIT)

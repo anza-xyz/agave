@@ -22,6 +22,7 @@ name = "solana_program_runtime"
 [features]
 agave-unstable-api = []
 conf-stack-frame-size = ["solana-sbpf/conf-stack-frame-size"]
+conformance = ["solana-svm-timings/conformance"]
 dev-context-only-utils = [
     "dep:qualifier_attr",
     "dep:solana-message",

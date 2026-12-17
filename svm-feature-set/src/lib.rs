@@ -5,7 +5,6 @@ pub struct SVMFeatureSet {
     pub virtual_address_space_adjustments: bool,
     pub account_data_direct_mapping: bool,
     pub enable_bpf_loader_set_authority_checked_ix: bool,
-    pub deplete_cu_meter_on_vm_failure: bool,
     pub blake3_syscall_enabled: bool,
     pub disable_fees_sysvar: bool,
     #[cfg(feature = "dev-context-only-utils")]
@@ -58,7 +57,6 @@ impl SVMFeatureSet {
             virtual_address_space_adjustments: true,
             account_data_direct_mapping: true,
             enable_bpf_loader_set_authority_checked_ix: true,
-            deplete_cu_meter_on_vm_failure: true,
             blake3_syscall_enabled: true,
             disable_fees_sysvar: true,
             #[cfg(feature = "dev-context-only-utils")]

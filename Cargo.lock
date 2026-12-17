@@ -5641,9 +5641,9 @@ dependencies = [
 
 [[package]]
 name = "protosol"
-version = "18.0.0"
+version = "19.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2261a5943a85eabba883b7ef92a1aa1da30ba0d055608e64dfb4a5da85ae2cfc"
+checksum = "201e6b3f4c118f2a3962fc9f23054445223d0b2aba29c52cd5347885a57901b4"
 dependencies = [
  "prost 0.14.6",
 ]
