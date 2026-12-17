@@ -279,7 +279,8 @@ unsafe fn create_memory_mapping(
     .chain(input_memory_regions)
     .collect();
     unsafe {
-        MemoryMapping::new(regions, config, sbpf_version).expect("failed to create memory mapping")
+        MemoryMapping::from_regions(regions, config, sbpf_version)
+            .expect("failed to create memory mapping")
     }
 }
 
