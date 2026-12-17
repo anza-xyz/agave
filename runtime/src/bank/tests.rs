@@ -11721,6 +11721,10 @@ fn test_new_for_txn_tests_system_transfer() {
     };
 
     let bank = Bank::new_for_txn_tests(bank_rc, fields, FeatureSet::all_enabled(), epoch_stakes);
+    assert!(matches!(
+        bank.accounts_lt_hash_mode,
+        AccountsLtHashMode::AtFreeze
+    ));
     let bank_forks = BankForks::new_rw_arc(bank);
     let bank = bank_forks.read().unwrap().root_bank();
 
@@ -11748,8 +11752,10 @@ fn test_new_for_txn_tests_system_transfer() {
 /// vote/stake accounts, wrapping it in `BankForks` (required for the
 /// program cache's `ForkGraph`), executing a system transfer, and
 /// verifying a deterministic bank hash.
-#[test]
-fn test_new_for_block_tests_with_vote_account() {
+#[test_case(false, false; "transfer")]
+#[test_case(true, false; "repeated writes and account closure")]
+#[test_case(true, true; "flushed parent")]
+fn test_new_for_block_tests_with_vote_account(rewrite_accounts: bool, flush_parent: bool) {
     let slot = 10;
     let parent_slot = slot - 1;
     let epoch_schedule = EpochSchedule::default();
@@ -11801,7 +11807,7 @@ fn test_new_for_block_tests_with_vote_account() {
 
     let bank_rc = BankRc::new(Accounts::new(Arc::new(AccountsDb::default_for_tests())));
 
-    let owned_accounts = vec![
+    let mut owned_accounts = vec![
         (vote_pubkey, vote_account),
         (stake_pubkey, stake_account),
         (
@@ -11839,6 +11845,16 @@ fn test_new_for_block_tests_with_vote_account() {
         }),
     ];
 
+    // Seed one extra parent account. Closing it should cancel its contribution
+    // to the parent hash and give the same bank hash as the plain transfer.
+    let closed = Pubkey::new_unique();
+    let mut parent_lt_hash = LtHash::identity();
+    if rewrite_accounts {
+        let account = AccountSharedData::empty(1, &system_program::id());
+        parent_lt_hash.mix_in(&AccountsDb::lt_hash_account(&account, &closed).0);
+        owned_accounts.push((closed, account));
+    }
+
     let accounts_data_size = owned_accounts
         .iter()
         .map(|(_, a)| a.data().len() as u64)
@@ -11851,7 +11867,12 @@ fn test_new_for_block_tests_with_vote_account() {
     bank_rc
         .accounts
         .store_accounts((parent_slot, refs.as_slice()), bank_id, None, &ancestors);
-    bank_rc.accounts.accounts_db.add_root(bank_id);
+    let accounts_db = &bank_rc.accounts.accounts_db;
+    accounts_db.add_root(bank_id);
+    if flush_parent {
+        accounts_db.flush_accounts_cache(true, Some(parent_slot));
+        assert!(!accounts_db.accounts_cache.contains(bank_id));
+    }
 
     let vote_accounts_map = HashMap::from([(vote_pubkey, (1_000_000, vote_acct))]);
     let mut epoch_stakes = HashMap::new();
@@ -11887,7 +11908,7 @@ fn test_new_for_block_tests_with_vote_account() {
         versioned_epoch_stakes: vec![],
         is_delta: false,
         accounts_data_len: 0,
-        accounts_lt_hash: AccountsLtHash(LtHash::identity()),
+        accounts_lt_hash: AccountsLtHash(parent_lt_hash),
         bank_hash_stats: BankHashStats::default(),
         block_id: None,
     };
@@ -11900,6 +11921,12 @@ fn test_new_for_block_tests_with_vote_account() {
         Stakes::<StakeAccount<Delegation>>::default(),
         accounts_data_size,
     );
+    assert!(matches!(
+        bank.accounts_lt_hash_mode,
+        AccountsLtHashMode::AtFreeze
+    ));
+    bank.set_accounts_lt_hash_async_progress_is_at_end();
+    bank.clear_accounts_lt_hash_async_progress_is_at_end();
     let bank_forks = BankForks::new_rw_arc(bank);
     let bank = bank_forks.read().unwrap().root_bank();
 
@@ -11923,11 +11950,42 @@ fn test_new_for_block_tests_with_vote_account() {
     );
     assert_eq!(recipient_balance, 1_000_000_000 + transfer_amount);
 
+    if rewrite_accounts {
+        // Intermediate writes and accounts created and closed within the
+        // block must have no effect on the final hash.
+        let original = bank.get_account(&recipient).unwrap();
+        bank.store_account_and_update_capitalization(&closed, &AccountSharedData::default());
+        let temporary = Pubkey::new_unique();
+        bank.store_account(&temporary, &original);
+        bank.store_account(&recipient, &AccountSharedData::default());
+        bank.store_account(&recipient, &original);
+        bank.store_account(&temporary, &AccountSharedData::default());
+    }
+
     bank.freeze();
     assert_eq!(
         bank.hash().to_string(),
         "8ZixvxzpQPr8zWvMyxoTsnFYFmUUKEytytyztDhgQ7oD"
     );
+    let child = Bank::new_from_parent(bank, SlotLeader::default(), slot + 1);
+    assert!(matches!(
+        child.accounts_lt_hash_mode,
+        AccountsLtHashMode::AtFreeze
+    ));
+    child.freeze();
+}
+
+#[test]
+fn test_async_progress_for_child() {
+    let (genesis, _) = solana_genesis_config::create_genesis_config(1_000_000_000);
+    let parent = Arc::new(Bank::new_for_tests(&genesis));
+    let child = Bank::new_from_parent(parent.clone(), SlotLeader::default(), 1);
+    let (AccountsLtHashMode::Async(parent_progress), AccountsLtHashMode::Async(child_progress)) =
+        (&parent.accounts_lt_hash_mode, &child.accounts_lt_hash_mode)
+    else {
+        panic!("expected async banks");
+    };
+    assert!(!Arc::ptr_eq(parent_progress, child_progress));
 }
 
 #[test_case(false; "strict_fee_payer")]

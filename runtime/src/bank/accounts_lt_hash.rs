@@ -17,6 +17,7 @@ use {
     solana_pubkey::Pubkey,
     std::{
         array,
+        cell::Cell,
         collections::hash_map::Entry,
         hint,
         mem::{self, size_of},
@@ -52,6 +53,26 @@ const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 /// states in one job per mix direction.
 const OFF_CHAIN_CHUNK_LEN: usize = 16;
 
+pub(super) enum AccountsLtHashMode {
+    /// Hash account updates in the background as the bank processes writes.
+    Async(Arc<AccountsLtHashAsyncProgress>),
+    /// Hash the bank's final writes on the caller at freeze.
+    AtFreeze,
+}
+
+impl AccountsLtHashMode {
+    pub(super) fn new_async() -> Self {
+        Self::Async(Arc::new(AccountsLtHashAsyncProgress::new()))
+    }
+
+    pub(super) fn for_child(&self) -> Self {
+        match self {
+            Self::Async(_) => Self::new_async(),
+            Self::AtFreeze => Self::AtFreeze,
+        }
+    }
+}
+
 impl Bank {
     /// Enqueues the accounts lt hash updates for `accounts`, which on-chain
     /// events, ie. transaction processing, are about to store.
@@ -69,6 +90,9 @@ impl Bank {
         &self,
         accounts: &impl StorableAccounts<'a>,
     ) {
+        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
+            return;
+        };
         if accounts.is_empty() {
             return;
         }
@@ -79,11 +103,7 @@ impl Bank {
         {
             // Holding this lock lets us track all the keys without other writes
             // happening under us.
-            let mut written_accounts = self
-                .accounts_lt_hash_async_progress
-                .written_accounts
-                .lock()
-                .unwrap();
+            let mut written_accounts = async_progress.written_accounts.lock().unwrap();
             if written_accounts.capacity() == 0
                 && let Some(container) = seen_accounts_freelist().try_pop()
             {
@@ -114,7 +134,6 @@ impl Bank {
                 })
         });
 
-        let async_progress = &self.accounts_lt_hash_async_progress;
         async_progress.enqueue_for_dedup(writes.count_ones(), updates);
         async_progress
             .num_long_written_accounts
@@ -167,18 +186,16 @@ impl Bank {
             }
         }
 
+        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
+            return;
+        };
         // Add the prev and curr states of each account to the pending count (the skipped ones
         // are subtracted at the end of `send_chunked()`).
-        self.accounts_lt_hash_async_progress
-            .add_deduped_count(2 * accounts.len());
+        async_progress.add_deduped_count(2 * accounts.len());
 
         let mut is_tracked_write: BitVec = BitVec::repeat(false, accounts.len());
         {
-            let written_accounts = self
-                .accounts_lt_hash_async_progress
-                .written_accounts
-                .lock()
-                .unwrap();
+            let written_accounts = async_progress.written_accounts.lock().unwrap();
             for index in 0..accounts.len() {
                 if written_accounts.contains(accounts.pubkey(index)) {
                     is_tracked_write.set(index, true);
@@ -208,7 +225,7 @@ impl Bank {
                 });
                 AccountsLtHashUpdate::new(*address, prev_account, curr_account)
             });
-            self.accounts_lt_hash_async_progress.send_chunked(
+            async_progress.send_chunked(
                 &accounts_lt_hash_manager().thread_pool,
                 updates,
                 [OFF_CHAIN_CHUNK_LEN; 2],
@@ -231,6 +248,48 @@ impl Bank {
         }
     }
 
+    /// Hash the rooted parent versions and the final writes in separate batches.
+    fn hash_cached_accounts(&self) {
+        let accounts = &self.rc.accounts;
+        let cache = &accounts.accounts_db.accounts_cache;
+        let Some(slot_cache) = cache.bank_cache(self.bank_id()) else {
+            return;
+        };
+        let mut ancestors = self.ancestors.clone();
+        let removed = ancestors.remove_max_slot();
+        debug_assert_eq!(removed, Some(self.slot()));
+
+        // Return the hasher only after both batches complete, so a panic
+        // cannot carry a partial batch into the next fixture.
+        thread_local! {
+            static HASHER: Cell<Option<Box<batch::Accumulator>>> = const { Cell::new(None) };
+        }
+        let mut hasher = HASHER
+            .take()
+            .unwrap_or_else(|| Box::new(batch::Accumulator::new()));
+        for entry in slot_cache.iter() {
+            let address = entry.key();
+            if let Some((previous, _)) = cache.load_latest(address, &ancestors) {
+                AccountsDb::add_account_to_lt_hash(&mut hasher, &previous.account, address);
+            } else if let Some((previous, _)) =
+                accounts.load_do_not_populate_read_cache(&ancestors, address)
+            {
+                // A flushed parent may only be available in storage.
+                AccountsDb::add_account_to_lt_hash(&mut hasher, &previous, address);
+            }
+        }
+        let previous = hasher.take_lt_hash();
+        for entry in slot_cache.iter() {
+            AccountsDb::add_account_to_lt_hash(&mut hasher, &entry.value().account, entry.key());
+        }
+        let current = hasher.take_lt_hash();
+        HASHER.set(Some(hasher));
+
+        let mut lt_hash = self.accounts_lt_hash.lock().unwrap();
+        lt_hash.0.mix_out(&previous);
+        lt_hash.0.mix_in(&current);
+    }
+
     /// Updates the accounts lt hash.
     ///
     /// When freezing a bank, we compute and update the accounts lt hash.
@@ -238,18 +297,18 @@ impl Bank {
     /// - mix out its previous state, and
     /// - mix in its current state
     ///
-    /// This function waits for any queued or in-flight jobs on the accounts hasher threads,
-    /// computes their combined delta lt hash, then mixes it into the bank.
-    ///
-    /// For each account the bank wrote on-chain, we first send out its final
-    /// "current version" update, deferred until now, before calling `finish()`.
+    /// In `AtFreeze` mode, compute the delta directly from the write cache.
+    /// In `Async` mode, submit the final on-chain versions, wait for the
+    /// workers, and mix their combined delta into the bank.
     pub fn finish_accounts_lt_hash_updates(&self) {
+        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
+            return self.hash_cached_accounts();
+        };
         let timer = Instant::now();
-        let num_written_accounts = self.send_written_accounts_current_versions();
+        let num_written_accounts = self.send_written_accounts_current_versions(async_progress);
         let num_updates = {
             let mut accounts_lt_hash = self.accounts_lt_hash.lock().unwrap();
-            self.accounts_lt_hash_async_progress
-                .finish(&mut accounts_lt_hash.0)
+            async_progress.finish(&mut accounts_lt_hash.0)
         };
         let finish_time = timer.elapsed();
 
@@ -289,8 +348,10 @@ impl Bank {
     /// the write cache holds it, to be mixed into the bank's lt hash.
     ///
     /// Returns the number of written accounts.
-    fn send_written_accounts_current_versions(&self) -> usize {
-        let async_progress = &self.accounts_lt_hash_async_progress;
+    fn send_written_accounts_current_versions(
+        &self,
+        async_progress: &Arc<AccountsLtHashAsyncProgress>,
+    ) -> usize {
         let written_accounts = mem::take(&mut *async_progress.written_accounts.lock().unwrap());
         let num_written_accounts = written_accounts.len();
         if num_written_accounts > 0 {
