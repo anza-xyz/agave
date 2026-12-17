@@ -9,7 +9,8 @@ use {
     std::{collections::HashMap, sync::LazyLock},
 };
 
-const fn feature_u64(feature: &Pubkey) -> u64 {
+/// Return the fixture ID encoded by the first eight pubkey bytes in little-endian order.
+pub const fn feature_u64(feature: &Pubkey) -> u64 {
     let feature_id = feature.to_bytes();
     feature_id[0] as u64
         | (feature_id[1] as u64) << 8
@@ -59,7 +60,7 @@ mod tests {
     #[test]
     fn test_feature_ids_are_unique() {
         let mut seen = HashSet::new();
-        for (pubkey, name) in FEATURE_NAMES.iter() {
+        for (pubkey, name, _) in agave_feature_set::FEATURES {
             assert!(
                 seen.insert(feature_u64(pubkey)),
                 "{name} ({pubkey}) shares its first 8 bytes with another feature",
