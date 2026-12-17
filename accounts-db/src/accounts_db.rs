@@ -83,7 +83,7 @@ use {
         lt_hash::{self, BufferingHasher, LtHash, SingleLtHashUpdater},
     },
     solana_measure::{measure::Measure, measure_us},
-    solana_nohash_hasher::{BuildNoHashHasher, IntMap, IntSet},
+    solana_nohash_hasher::{IntMap, IntSet},
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
     std::{
         borrow::Cow,
@@ -718,7 +718,7 @@ pub struct AccountsDb {
     /// Set of unique keys per slot which is used
     /// to drive clean_accounts
     /// Populated when flushing the accounts write cache
-    uncleaned_pubkeys: DashMap<Slot, Vec<Pubkey>, BuildNoHashHasher<Slot>>,
+    uncleaned_pubkeys: DashMap<Slot, Vec<Pubkey>, ahash::RandomState>,
 
     /// true if drop_callback is attached to the bank.
     is_bank_drop_callback_enabled: AtomicBool,
