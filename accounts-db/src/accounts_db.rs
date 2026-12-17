@@ -4995,12 +4995,11 @@ impl AccountStorageEntry {
 // These functions/fields are only usable from a dev context (i.e. tests and benches)
 #[cfg(feature = "dev-context-only-utils")]
 impl AccountsDb {
-    /// Creates a database for short-lived tests with an in-memory index and an
-    /// unbounded read cache. Account cleaning runs on the calling thread.
+    /// Creates a database for short-lived tests with an in-memory index and
+    /// the read cache disabled. Account cleaning runs on the calling thread.
     pub fn new_for_tests_without_background_threads() -> Self {
         let config = AccountsDbConfig {
-            read_cache_limit_bytes: Some((usize::MAX, usize::MAX)),
-            read_cache_num_shards: Some(2),
+            read_cache_limit_bytes: Some((0, 0)),
             ..ACCOUNTS_DB_CONFIG_FOR_TESTING
         };
         Self::new_internal(Vec::new(), config, None, None)

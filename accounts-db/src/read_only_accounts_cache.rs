@@ -30,6 +30,7 @@ const CACHE_ENTRY_SIZE: usize =
     size_of::<ReadOnlyAccountCacheEntry>() + size_of::<ReadOnlyCacheKey>();
 
 type ReadOnlyCacheKey = Pubkey;
+type ReadOnlyCacheMap = DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>;
 
 #[derive(Debug)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
@@ -82,9 +83,8 @@ struct EvictorControl {
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 #[derive(Debug)]
 pub(crate) struct ReadOnlyAccountsCache {
-    cache: Arc<DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>>,
+    cache: Option<Arc<ReadOnlyCacheMap>>,
     _max_data_size_lo: usize,
-    _max_data_size_hi: usize,
     data_size: Arc<AtomicUsize>,
     cache_len: Arc<AtomicUsize>,
 
@@ -112,15 +112,19 @@ impl ReadOnlyAccountsCache {
             num_shards.is_power_of_two(),
             "num_shards must be a power of two, got {num_shards}"
         );
-        let cache = Arc::new(DashMap::with_hasher_and_shard_amount(
-            AHashRandomState::default(),
-            num_shards,
-        ));
+        let cache = (max_data_size_hi > 0).then(|| {
+            Arc::new(DashMap::with_hasher_and_shard_amount(
+                AHashRandomState::default(),
+                num_shards,
+            ))
+        });
         let data_size = Arc::new(AtomicUsize::default());
         let cache_len = Arc::new(AtomicUsize::default());
         let stats = Arc::new(AtomicReadOnlyCacheStats::default());
         let timer = Instant::now();
-        let evictor = (max_data_size_hi != usize::MAX).then(|| {
+        let evictor = if let Some(cache) = &cache
+            && max_data_size_hi != usize::MAX
+        {
             let control = Arc::new(EvictorControl {
                 exit: Mutex::new(false),
                 wake: Condvar::new(),
@@ -132,15 +136,16 @@ impl ReadOnlyAccountsCache {
                 Arc::clone(&data_size),
                 Arc::clone(&cache_len),
                 evict_sample_size,
-                Arc::clone(&cache),
+                Arc::clone(cache),
                 Arc::clone(&stats),
             );
-            (handle, control)
-        });
+            Some((handle, control))
+        } else {
+            None
+        };
 
         Self {
             _max_data_size_lo: max_data_size_lo,
-            _max_data_size_hi: max_data_size_hi,
             cache,
             data_size,
             cache_len,
@@ -162,9 +167,10 @@ impl ReadOnlyAccountsCache {
         pubkey: &Pubkey,
         valid_slot: impl FnOnce(Slot) -> bool,
     ) -> Option<(AccountSharedData, Slot)> {
+        let cache = self.cache.as_ref()?;
         let (found, load_duration) = meas_dur!({
             let mut found = None;
-            if let Some(entry) = self.cache.get(pubkey)
+            if let Some(entry) = cache.get(pubkey)
                 && valid_slot(entry.slot)
             {
                 entry
@@ -204,10 +210,13 @@ impl ReadOnlyAccountsCache {
         account: AccountSharedData,
         timestamp: u64,
     ) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
         let measure_store = Measure::start("");
         let new_account_size = Self::account_size(&account);
         let old_account_size;
-        match self.cache.entry(pubkey) {
+        match cache.entry(pubkey) {
             Entry::Vacant(entry) => {
                 old_account_size = 0;
                 entry.insert(ReadOnlyAccountCacheEntry::new(account, slot, timestamp));
@@ -231,6 +240,7 @@ impl ReadOnlyAccountsCache {
     pub(crate) fn remove_assume_not_present(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
         // get read lock first to see if the entry exists
         self.cache
+            .as_ref()?
             .contains_key(pubkey)
             .then(|| self.remove(pubkey))
             .flatten()
@@ -238,14 +248,19 @@ impl ReadOnlyAccountsCache {
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn remove(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        Self::do_remove(pubkey, &self.cache, &self.data_size, &self.cache_len)
-            .map(|entry| entry.account)
+        Self::do_remove(
+            pubkey,
+            self.cache.as_ref()?,
+            &self.data_size,
+            &self.cache_len,
+        )
+        .map(|entry| entry.account)
     }
 
     /// Removes `key` from the cache, if present, and returns the account entry.
     fn do_remove(
         key: &ReadOnlyCacheKey,
-        cache: &DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>,
+        cache: &ReadOnlyCacheMap,
         data_size: &AtomicUsize,
         cache_len: &AtomicUsize,
     ) -> Option<ReadOnlyAccountCacheEntry> {
@@ -293,7 +308,7 @@ impl ReadOnlyAccountsCache {
         data_size: Arc<AtomicUsize>,
         cache_len: Arc<AtomicUsize>,
         evict_sample_size: usize,
-        cache: Arc<DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>>,
+        cache: Arc<ReadOnlyCacheMap>,
         stats: Arc<AtomicReadOnlyCacheStats>,
     ) -> thread::JoinHandle<()> {
         thread::Builder::new()
@@ -357,7 +372,7 @@ impl ReadOnlyAccountsCache {
         data_size: &AtomicUsize,
         cache_len: &AtomicUsize,
         evict_sample_size: usize,
-        cache: &DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>,
+        cache: &ReadOnlyCacheMap,
         rng: &mut R,
         #[cfg(feature = "dev-context-only-utils")] mut callback: impl FnMut(
             &Pubkey,
@@ -433,6 +448,9 @@ impl ReadOnlyAccountsCache {
         R: Rng,
         C: FnMut(&Pubkey, Option<ReadOnlyAccountCacheEntry>),
     {
+        let Some(cache) = &self.cache else {
+            return 0;
+        };
         #[allow(clippy::used_underscore_binding)]
         let target_data_size = self._max_data_size_lo;
         Self::evict(
@@ -440,7 +458,7 @@ impl ReadOnlyAccountsCache {
             &self.data_size,
             &self.cache_len,
             evict_sample_size,
-            &self.cache,
+            cache,
             rng,
             callback,
         )
@@ -502,7 +520,9 @@ mod tests {
         /// reset the read only accounts cache
         #[cfg(feature = "dev-context-only-utils")]
         pub fn reset_for_tests(&self) {
-            self.cache.clear();
+            if let Some(cache) = &self.cache {
+                cache.clear();
+            }
             self.data_size.store(0, Ordering::Relaxed);
             self.cache_len.store(0, Ordering::Relaxed);
         }
@@ -510,9 +530,30 @@ mod tests {
 
     #[test_case(usize::MAX, false)]
     #[test_case(usize::MAX - 1, true)]
+    #[test_case(0, false)]
     fn test_evictor_high_watermark(high: usize, expected: bool) {
         let cache = ReadOnlyAccountsCache::new(0, high, 1, 2);
         assert_eq!(cache.has_evictor(), expected);
+    }
+
+    #[test]
+    fn test_disabled_read_cache() {
+        let cache = ReadOnlyAccountsCache::new(0, 0, 1, 2);
+        assert!(cache.cache.is_none());
+        let key = Pubkey::new_unique();
+        let account = AccountSharedData::empty(1, &Pubkey::default());
+        cache.store(key, 1, account.clone());
+        cache.store_with_timestamp(key, 2, account, 0);
+        assert_eq!(cache.cache_len(), 0);
+        assert_eq!(cache.data_size(), 0);
+        assert!(cache.load(&key, |_| true).is_none());
+        assert_eq!(cache.get_and_reset_stats().misses, 0);
+        assert!(cache.remove(&key).is_none());
+        assert!(cache.remove_assume_not_present(&key).is_none());
+        assert_eq!(
+            cache.evict_in_foreground(1, &mut rand::rng(), |_, _| unreachable!()),
+            0
+        );
     }
 
     #[test]
@@ -545,9 +586,10 @@ mod tests {
         .take(35)
         .collect();
         let mut hash_map = HashMap::<ReadOnlyCacheKey, (AccountSharedData, Slot, usize)>::new();
+        let entries = cache.cache.as_ref().unwrap();
         for ix in 0..1000 {
             if rng.random_bool(0.1) {
-                let element = cache.cache.iter().choose(&mut rng).unwrap();
+                let element = entries.iter().choose(&mut rng).unwrap();
                 let (pubkey, entry) = element.pair();
                 let slot = entry.slot;
                 let account = cache
@@ -581,7 +623,7 @@ mod tests {
         // Note that the opposite assertion (checking that all entries from the
         // local hash map exist in the cache) wouldn't work, because of sampled
         // LRU eviction.
-        for entry in cache.cache.iter() {
+        for entry in entries.iter() {
             let pubkey = entry.key();
             let ReadOnlyAccountCacheEntry { account, slot, .. } = entry.value();
 

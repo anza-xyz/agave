@@ -36,6 +36,32 @@ fn test_new_for_tests_without_background_threads() {
     assert!(db.get_storage_for_slot(1).is_none());
     assert_eq!(db.accounts_index.slot_list_len(&key), 1);
     db.assert_load_account(2, key, 2);
+    assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
+}
+
+#[test]
+fn test_disabled_read_cache_on_flush_and_load() {
+    let db = AccountsDb::new_for_tests_with_config(
+        Vec::new(),
+        AccountsDbConfig {
+            read_cache_limit_bytes: Some((0, 0)),
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        },
+    );
+    let key = Pubkey::new_unique();
+    let account = AccountSharedData::new_with_data(
+        1,
+        vec![0; MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH],
+        &Pubkey::default(),
+    );
+    db.store_for_tests((1, &[(&key, &account)][..]));
+    db.add_root_and_flush_write_cache(1);
+    assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
+    assert_eq!(
+        db.do_load_for_tests(&Ancestors::default(), &key),
+        Some((account, 1))
+    );
+    assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
 }
 
 impl AccountsDb {
