@@ -194,6 +194,8 @@ pub fn execute_txn_with_callback<C: InvokeContextCallback>(
         rollback_accounts: vec![],
         return_data,
         executed_units,
+        #[cfg(feature = "conformance")]
+        depleted_units: timings.details.depleted_units.0,
         fee_details: FeeDetails::new(0, 0),
         loaded_accounts_data_size: 0,
         logs,

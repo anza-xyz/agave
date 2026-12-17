@@ -198,6 +198,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         error_kind,
         r0,
         cu_avail,
+        depleted_units: invoke_context.timings.depleted_units.0,
         heap_hash: fd_hash_or_zero(heap.as_slice()),
         stack_hash: fd_hash_or_zero(stack.as_slice()),
         input_data_regions,
