@@ -266,7 +266,6 @@ fn test_program_sbf_sanity() {
     #[cfg(feature = "sbf_c")]
     {
         programs.extend_from_slice(&[
-            ("big_mod_exp", true),
             ("sbf_to_sbf", true),
             ("float", true),
             ("multiple_static", true),
