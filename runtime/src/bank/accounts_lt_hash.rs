@@ -299,8 +299,8 @@ impl Bank {
                 // An account the bank closed has no version to mix in.
                 let curr_account = accounts_cache
                     .load(self.bank_id(), address)
-                    .filter(|(cached_account, _slot)| cached_account.account.lamports() != 0)
-                    .map(|(cached_account, _slot)| cached_account.account.clone());
+                    .filter(|(cached_account, _slot)| cached_account.lamports() != 0)
+                    .map(|(cached_account, _slot)| AccountSharedData::clone(&cached_account));
                 // The previous version was enqueued on the first write.
                 AccountsLtHashUpdate::new(*address, None, curr_account)
             });
