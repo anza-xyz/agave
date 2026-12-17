@@ -8392,9 +8392,9 @@ dependencies = [
 
 [[package]]
 name = "solana-frozen-abi"
-version = "3.9.1"
+version = "3.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14408f7b17b6012a21075ffcada1dbc226078214a2566dc49e47f6c19a3bc7b3"
+checksum = "72bbbb2baba7e2fbea9b72a9fa1bd103fe302d22c1eb04e2bcf4fa4ff21dc935"
 dependencies = [
  "bincode",
  "boxcar",
@@ -8412,7 +8412,7 @@ dependencies = [
  "serde_derive",
  "serde_with",
  "sha2 0.10.9",
- "solana-frozen-abi-macro 3.7.0",
+ "solana-frozen-abi-macro 4.0.0",
  "thiserror 2.0.21",
  "wincode",
 ]
