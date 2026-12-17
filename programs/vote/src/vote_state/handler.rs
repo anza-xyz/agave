@@ -419,19 +419,6 @@ impl VoteStateHandler {
         }
     }
 
-    /// Serializes `self` into the provided `data` buffer.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if serialization fails.
-    pub fn serialize_into(&self, data: &mut [u8]) -> Result<(), InstructionError> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => {
-                let versioned = VoteStateVersionsRef::V4(v4);
-                wincode::serialize_into(data, &versioned)
-                    .map_err(|_e| InstructionError::InvalidAccountData)
-            }
-        }
-    }
-
     /// Serializes `self` into a new buffer of `len` bytes, zero-filling the bytes past the
     /// encoding.
     ///
@@ -537,8 +524,7 @@ mod tests {
         let v4 = get_max_sized_vote_state_v4();
         let expected = wincode::serialize(&VoteStateVersions::V4(Box::new(v4.clone()))).unwrap();
         let handler = VoteStateHandler::new_v4(v4);
-        let mut data = vec![0; VoteStateV4::size_of()];
-        handler.serialize_into(&mut data).unwrap();
+        let data = handler.serialize_padded(VoteStateV4::size_of()).unwrap();
         assert_eq!(&data[..expected.len()], expected);
         let decoded = VoteStateVersionsInline::deserialize(&data).unwrap();
         assert_eq!(
@@ -546,13 +532,6 @@ mod tests {
             handler,
         );
 
-        let mut undersized_data = vec![0; expected.len() - 1];
-        assert_eq!(
-            handler.serialize_into(&mut undersized_data),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        assert_eq!(handler.serialize_padded(data.len()), Ok(data));
         assert_eq!(
             handler.serialize_padded(expected.len()).as_ref(),
             Ok(&expected)
