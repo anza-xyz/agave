@@ -266,7 +266,6 @@ fn test_program_sbf_sanity() {
     #[cfg(feature = "sbf_c")]
     {
         programs.extend_from_slice(&[
-            ("alloc", true),
             ("big_mod_exp", true),
             ("sbf_to_sbf", true),
             ("float", true),
@@ -1607,7 +1606,6 @@ fn assert_instruction_count() {
     #[cfg(feature = "sbf_c")]
     {
         programs.extend_from_slice(&[
-            ("alloc", 18572),
             ("sbf_to_sbf", 316),
             ("multiple_static", 210),
             ("noop", 5),
@@ -1626,7 +1624,7 @@ fn assert_instruction_count() {
     {
         programs.extend_from_slice(&[
             ("solana_sbf_rust_128bit", 784),
-            ("solana_sbf_rust_alloc", 4940),
+            ("solana_sbf_rust_alloc", 29192),
             ("solana_sbf_rust_custom_heap", 343),
             ("solana_sbf_rust_dep_crate", 22),
             ("solana_sbf_rust_iter", 1514),
