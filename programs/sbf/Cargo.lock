@@ -6376,6 +6376,7 @@ dependencies = [
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
+ "solana-vote",
  "solana-vote-keys",
  "solana-vote-program",
  "static_assertions",

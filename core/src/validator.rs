@@ -42,7 +42,6 @@ use {
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, bounded, unbounded},
     serde::{Deserialize, Serialize},
-    solana_account::{ReadableAccount, WINCODE_CONFIG},
     solana_accounts_db::{
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
@@ -148,7 +147,7 @@ use {
     solana_time_utils::timestamp,
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote::vote_state_view::VoteStateView,
     std::{
         borrow::Cow,
         cmp,
@@ -1965,7 +1964,7 @@ impl Validator {
 /// Should we require that a vote history file is present
 pub fn should_require_vote_history_file(
     bank: &Bank,
-    vote_account: &Pubkey,
+    vote_account_pubkey: &Pubkey,
     identity: &Pubkey,
 ) -> bool {
     let Some(genesis_certificate) = bank.get_alpenglow_genesis_certificate() else {
@@ -1973,33 +1972,28 @@ pub fn should_require_vote_history_file(
         return false;
     };
 
-    let Some(Ok(vote_state)) = bank
-        .get_account(vote_account)
-        .map(|acct| wincode::config::deserialize(acct.data(), WINCODE_CONFIG))
-    else {
+    let Some(vote_account) = bank.get_account(vote_account_pubkey) else {
         // Must have a vote account
         return false;
     };
-
-    let Ok(vote_state_handler) = VoteStateHandler::try_new_from_vote_state_versions(vote_state)
-    else {
+    let Ok(vote_state_view) = VoteStateView::try_new(vote_account.data_clone()) else {
         return false;
     };
 
-    if vote_state_handler.node_pubkey() != identity {
+    if vote_state_view.node_pubkey() != identity {
         // We are starting up or set-identity with a dummy keypair
         // We don't need to require the vote history file
         return false;
     }
 
-    let Some(last_voted_slot) = vote_state_handler.latest_vote_slot() else {
+    let Some(lockout) = vote_state_view.last_lockout() else {
         // New vote account
         return false;
     };
     let genesis_slot = genesis_certificate.block.slot;
 
     // We've voted past the alpenglow genesis
-    last_voted_slot > genesis_slot
+    lockout.slot() > genesis_slot
 }
 
 fn restore_vote_history(
