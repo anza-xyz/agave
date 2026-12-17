@@ -5,7 +5,7 @@ use {
         accounts::Accounts,
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
     },
-    std::sync::Arc,
+    std::{num::NonZeroUsize, sync::Arc},
 };
 
 pub mod block;
@@ -22,7 +22,7 @@ pub mod txn;
 
 fn new_accounts_for_conformance() -> Accounts {
     let config = AccountsDbConfig {
-        num_background_threads: Some(0),
+        num_background_threads: NonZeroUsize::new(1),
         read_cache_limit_bytes: Some((0, 0)),
         skip_initial_hash_calc: true,
         ..ACCOUNTS_DB_CONFIG_FOR_TESTING

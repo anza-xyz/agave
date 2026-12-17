@@ -10,7 +10,7 @@ use {
             DEFAULT_PARTITIONED_EPOCH_REWARDS_CONFIG, PartitionedEpochRewardsConfig,
         },
     },
-    std::path::PathBuf,
+    std::{num::NonZeroUsize, path::PathBuf},
 };
 
 #[derive(Debug, Default, Clone)]
@@ -38,9 +38,8 @@ pub struct AccountsDbConfig {
     pub verify_index: bool,
     pub partitioned_epoch_rewards_config: PartitionedEpochRewardsConfig,
     pub scan_filter_for_shrinking: ScanFilter,
-    /// Number of account cleaning workers. `None` uses the default pool size.
-    /// `Some(0)` runs cleaning on the calling thread.
-    pub num_background_threads: Option<usize>,
+    /// Number of threads for background operations (`thread_pool_background')
+    pub num_background_threads: Option<NonZeroUsize>,
     pub accounts_file_provider: AccountsFileProvider,
     /// Read storages with direct I/O when generating the index at startup
     pub use_direct_io: bool,

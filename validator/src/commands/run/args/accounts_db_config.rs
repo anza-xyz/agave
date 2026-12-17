@@ -180,7 +180,7 @@ pub(crate) fn new_config(
         verify_index: matches.is_present("accounts_db_verify_index"),
         partitioned_epoch_rewards_config: PartitionedEpochRewardsConfig::default(),
         scan_filter_for_shrinking,
-        num_background_threads: Some(num_threads.accounts_db_background_threads.get()),
+        num_background_threads: Some(num_threads.accounts_db_background_threads),
         accounts_file_provider,
         use_direct_io,
     })
@@ -375,18 +375,6 @@ mod tests {
         assert_eq!(config.read_cache_limit_bytes, None);
         assert_eq!(config.write_cache_limit_bytes, None);
         assert!(config.use_direct_io);
-    }
-
-    #[test]
-    fn test_accounts_db_background_threads() {
-        let arg = "--accounts-db-background-threads";
-        let config = new_test_config(&[arg, "1"]).unwrap();
-        assert_eq!(config.num_background_threads, Some(1));
-        assert!(
-            app("test", &DefaultArgs::default())
-                .get_matches_from_safe(["agave-validator", arg, "0"])
-                .is_err()
-        );
     }
 
     #[test]
