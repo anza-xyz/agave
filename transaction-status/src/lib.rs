@@ -44,7 +44,7 @@ use {
         versioned::{TransactionVersion, VersionedTransaction},
     },
     solana_transaction_error::TransactionError,
-    solana_transaction_status_client_types::{UiTransactionConfig, base58},
+    solana_transaction_status_client_types::UiTransactionConfig,
     std::collections::HashSet,
     thiserror::Error,
 };
@@ -69,6 +69,37 @@ pub struct BlockEncodingOptions {
     pub transaction_details: TransactionDetails,
     pub show_rewards: bool,
     pub max_supported_transaction_version: Option<u8>,
+}
+
+/// Encoding for a transaction and the raw instructions in its JSON representation.
+#[derive(Clone, Copy)]
+pub struct TransactionEncoding {
+    transaction: UiTransactionEncoding,
+    instruction_data: TransactionBinaryEncoding,
+}
+
+impl TransactionEncoding {
+    pub fn new(
+        transaction: UiTransactionEncoding,
+        instruction_data: TransactionBinaryEncoding,
+    ) -> Self {
+        // Binary transaction responses can still contain JSON inner instructions.
+        // Preserve their historical encoding regardless of the requested option.
+        let instruction_data = match transaction {
+            UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => instruction_data,
+            _ => TransactionBinaryEncoding::Base58,
+        };
+        Self {
+            transaction,
+            instruction_data,
+        }
+    }
+}
+
+impl From<UiTransactionEncoding> for TransactionEncoding {
+    fn from(transaction: UiTransactionEncoding) -> Self {
+        Self::new(transaction, TransactionBinaryEncoding::Base58)
+    }
 }
 
 /// Represents types that can be encoded into one of several encoding formats
@@ -96,6 +127,7 @@ fn make_ui_partially_decoded_instruction(
     instruction: &CompiledInstruction,
     account_keys: &AccountKeys,
     stack_height: Option<u32>,
+    encoding: TransactionBinaryEncoding,
 ) -> UiPartiallyDecodedInstruction {
     UiPartiallyDecodedInstruction {
         program_id: account_keys[instruction.program_id_index as usize].to_string(),
@@ -104,7 +136,7 @@ fn make_ui_partially_decoded_instruction(
             .iter()
             .map(|&i| account_keys[i as usize].to_string())
             .collect(),
-        data: UiInstructionData::LegacyBase58(base58::encode(&instruction.data)),
+        data: UiInstructionData::encode(&instruction.data, encoding),
         stack_height,
     }
 }
@@ -114,12 +146,31 @@ pub fn parse_ui_instruction(
     account_keys: &AccountKeys,
     stack_height: Option<u32>,
 ) -> UiInstruction {
+    parse_ui_instruction_with_encoding(
+        instruction,
+        account_keys,
+        stack_height,
+        TransactionBinaryEncoding::Base58,
+    )
+}
+
+fn parse_ui_instruction_with_encoding(
+    instruction: &CompiledInstruction,
+    account_keys: &AccountKeys,
+    stack_height: Option<u32>,
+    encoding: TransactionBinaryEncoding,
+) -> UiInstruction {
     let program_id = &account_keys[instruction.program_id_index as usize];
     if let Ok(parsed_instruction) = parse(program_id, instruction, account_keys, stack_height) {
         UiInstruction::Parsed(UiParsedInstruction::Parsed(parsed_instruction))
     } else {
         UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(
-            make_ui_partially_decoded_instruction(instruction, account_keys, stack_height),
+            make_ui_partially_decoded_instruction(
+                instruction,
+                account_keys,
+                stack_height,
+                encoding,
+            ),
         ))
     }
 }
@@ -149,6 +200,18 @@ pub fn parse_ui_inner_instructions(
     inner_instructions: InnerInstructions,
     account_keys: &AccountKeys,
 ) -> UiInnerInstructions {
+    parse_ui_inner_instructions_with_encoding(
+        inner_instructions,
+        account_keys,
+        TransactionBinaryEncoding::Base58,
+    )
+}
+
+fn parse_ui_inner_instructions_with_encoding(
+    inner_instructions: InnerInstructions,
+    account_keys: &AccountKeys,
+    encoding: TransactionBinaryEncoding,
+) -> UiInnerInstructions {
     UiInnerInstructions {
         index: inner_instructions.index,
         instructions: inner_instructions
@@ -158,7 +221,9 @@ pub fn parse_ui_inner_instructions(
                 |InnerInstruction {
                      instruction: ix,
                      stack_height,
-                 }| { parse_ui_instruction(ix, account_keys, *stack_height) },
+                 }| {
+                    parse_ui_instruction_with_encoding(ix, account_keys, *stack_height, encoding)
+                },
             )
             .collect(),
     }
@@ -201,6 +266,7 @@ fn parse_ui_transaction_status_meta(
     meta: TransactionStatusMeta,
     static_keys: &[Pubkey],
     show_rewards: bool,
+    encoding: TransactionBinaryEncoding,
 ) -> UiTransactionStatusMeta {
     let account_keys = AccountKeys::new(static_keys, Some(&meta.loaded_addresses));
     UiTransactionStatusMeta {
@@ -213,7 +279,9 @@ fn parse_ui_transaction_status_meta(
             .inner_instructions
             .map(|ixs| {
                 ixs.into_iter()
-                    .map(|ix| parse_ui_inner_instructions(ix, &account_keys))
+                    .map(|ix| {
+                        parse_ui_inner_instructions_with_encoding(ix, &account_keys, encoding)
+                    })
                     .collect()
             })
             .into(),
@@ -332,9 +400,10 @@ impl TryFrom<ConfirmedBlock> for VersionedConfirmedBlock {
 impl ConfirmedBlock {
     pub fn encode_with_options(
         self,
-        encoding: UiTransactionEncoding,
+        encoding: impl Into<TransactionEncoding>,
         options: BlockEncodingOptions,
     ) -> Result<UiConfirmedBlock, EncodeError> {
+        let encoding = encoding.into();
         let (transactions, signatures) = match options.transaction_details {
             TransactionDetails::Full => (
                 Some(
@@ -454,14 +523,16 @@ impl TransactionWithStatusMeta {
 
     pub fn encode(
         self,
-        encoding: UiTransactionEncoding,
+        encoding: impl Into<TransactionEncoding>,
         max_supported_transaction_version: Option<u8>,
         show_rewards: bool,
     ) -> Result<EncodedTransactionWithStatusMeta, EncodeError> {
+        let encoding = encoding.into();
         match self {
-            Self::MissingMetadata(ref transaction) => Ok(EncodedTransactionWithStatusMeta {
+            Self::MissingMetadata(transaction) => Ok(EncodedTransactionWithStatusMeta {
                 version: None,
-                transaction: transaction.encode(encoding),
+                transaction: encoding
+                    .encode_transaction(&transaction.into(), &LoadedAddresses::default()),
                 meta: None,
             }),
             Self::Complete(tx_with_meta) => {
@@ -522,22 +593,26 @@ impl VersionedTransactionWithStatusMeta {
 
     pub fn encode(
         self,
-        encoding: UiTransactionEncoding,
+        encoding: impl Into<TransactionEncoding>,
         max_supported_transaction_version: Option<u8>,
         show_rewards: bool,
     ) -> Result<EncodedTransactionWithStatusMeta, EncodeError> {
+        let encoding = encoding.into();
         let version = self.validate_version(max_supported_transaction_version)?;
 
         Ok(EncodedTransactionWithStatusMeta {
-            transaction: self.transaction.encode_with_meta(encoding, &self.meta),
-            meta: Some(match encoding {
+            transaction: encoding
+                .encode_transaction(&self.transaction, &self.meta.loaded_addresses),
+            meta: Some(match encoding.transaction {
                 UiTransactionEncoding::JsonParsed => parse_ui_transaction_status_meta(
                     self.meta,
                     self.transaction.message.static_account_keys(),
                     show_rewards,
+                    encoding.instruction_data,
                 ),
                 _ => {
-                    let mut meta = UiTransactionStatusMeta::from(self.meta);
+                    let mut meta =
+                        UiTransactionStatusMeta::encode(self.meta, encoding.instruction_data);
                     if !show_rewards {
                         meta.rewards = OptionSerializer::None;
                     }
@@ -613,7 +688,7 @@ pub struct VersionedConfirmedTransactionWithStatusMeta {
 impl ConfirmedTransactionWithStatusMeta {
     pub fn encode(
         self,
-        encoding: UiTransactionEncoding,
+        encoding: impl Into<TransactionEncoding>,
         max_supported_transaction_version: Option<u8>,
     ) -> Result<EncodedConfirmedTransactionWithStatusMeta, EncodeError> {
         Ok(EncodedConfirmedTransactionWithStatusMeta {
@@ -640,37 +715,35 @@ impl EncodableWithMeta for VersionedTransaction {
         encoding: UiTransactionEncoding,
         meta: &TransactionStatusMeta,
     ) -> Self::Encoded {
-        match encoding {
-            UiTransactionEncoding::Binary => EncodedTransaction::LegacyBinary(
-                bs58::encode(serialize_versioned_transaction(self)).into_string(),
-            ),
-            UiTransactionEncoding::Base58 => EncodedTransaction::Binary(
-                bs58::encode(serialize_versioned_transaction(self)).into_string(),
-                TransactionBinaryEncoding::Base58,
-            ),
-            UiTransactionEncoding::Base64 => EncodedTransaction::Binary(
-                BASE64_STANDARD.encode(serialize_versioned_transaction(self)),
-                TransactionBinaryEncoding::Base64,
-            ),
-            UiTransactionEncoding::Json => EncodedTransaction::Json(UiTransaction {
-                signatures: self.signatures.iter().map(ToString::to_string).collect(),
-                message: UiMessage::Raw(UiRawMessage::from(&self.message)),
-            }),
-            UiTransactionEncoding::JsonParsed => EncodedTransaction::Json(UiTransaction {
-                signatures: self.signatures.iter().map(ToString::to_string).collect(),
-                message: match &self.message {
-                    VersionedMessage::Legacy(message) => {
-                        message.encode(UiTransactionEncoding::JsonParsed)
-                    }
-                    VersionedMessage::V0(message) => {
-                        message.encode_with_meta(UiTransactionEncoding::JsonParsed, meta)
-                    }
-                    VersionedMessage::V1(message) => {
-                        message.encode(UiTransactionEncoding::JsonParsed)
-                    }
-                },
-            }),
-        }
+        TransactionEncoding::from(encoding).encode_transaction(self, &meta.loaded_addresses)
+    }
+}
+
+impl TransactionEncoding {
+    fn encode_transaction(
+        self,
+        tx: &VersionedTransaction,
+        loaded_addresses: &LoadedAddresses,
+    ) -> EncodedTransaction {
+        let message = match self.transaction {
+            UiTransactionEncoding::Json => {
+                UiMessage::Raw(UiRawMessage::encode(&tx.message, self.instruction_data))
+            }
+            UiTransactionEncoding::JsonParsed => match &tx.message {
+                VersionedMessage::Legacy(message) => {
+                    parse_legacy_message(message, self.instruction_data)
+                }
+                VersionedMessage::V0(message) => {
+                    parse_v0_message(message, loaded_addresses, self.instruction_data)
+                }
+                VersionedMessage::V1(message) => parse_v1_message(message, self.instruction_data),
+            },
+            encoding => return tx.encode(encoding),
+        };
+        EncodedTransaction::Json(UiTransaction {
+            signatures: tx.signatures.iter().map(ToString::to_string).collect(),
+            message,
+        })
     }
 }
 
@@ -744,32 +817,44 @@ impl JsonAccounts for Transaction {
     }
 }
 
+fn parse_ui_instructions(
+    instructions: &[CompiledInstruction],
+    account_keys: &AccountKeys,
+    encoding: TransactionBinaryEncoding,
+) -> Vec<UiInstruction> {
+    instructions
+        .iter()
+        .map(|ix| {
+            parse_ui_instruction_with_encoding(
+                ix,
+                account_keys,
+                Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
+                encoding,
+            )
+        })
+        .collect()
+}
+
 impl Encodable for Message {
     type Encoded = UiMessage;
     fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
         if encoding == UiTransactionEncoding::JsonParsed {
-            let account_keys = AccountKeys::new(&self.account_keys, None);
-            UiMessage::Parsed(UiParsedMessage {
-                account_keys: parse_legacy_message_accounts(self),
-                recent_blockhash: self.recent_blockhash.to_string(),
-                instructions: self
-                    .instructions
-                    .iter()
-                    .map(|instruction| {
-                        parse_ui_instruction(
-                            instruction,
-                            &account_keys,
-                            Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
-                        )
-                    })
-                    .collect(),
-                address_table_lookups: None,
-                transaction_config: None,
-            })
+            parse_legacy_message(self, TransactionBinaryEncoding::Base58)
         } else {
             UiMessage::Raw(UiRawMessage::from(self))
         }
     }
+}
+
+fn parse_legacy_message(message: &Message, encoding: TransactionBinaryEncoding) -> UiMessage {
+    let account_keys = AccountKeys::new(&message.account_keys, None);
+    UiMessage::Parsed(UiParsedMessage {
+        account_keys: parse_legacy_message_accounts(message),
+        recent_blockhash: message.recent_blockhash.to_string(),
+        instructions: parse_ui_instructions(&message.instructions, &account_keys, encoding),
+        address_table_lookups: None,
+        transaction_config: None,
+    })
 }
 
 impl Encodable for v0::Message {
@@ -783,17 +868,11 @@ impl Encodable for v0::Message {
             UiMessage::Parsed(UiParsedMessage {
                 account_keys: parse_v0_message_accounts(&loaded_message),
                 recent_blockhash: self.recent_blockhash.to_string(),
-                instructions: self
-                    .instructions
-                    .iter()
-                    .map(|instruction| {
-                        parse_ui_instruction(
-                            instruction,
-                            &account_keys,
-                            Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
-                        )
-                    })
-                    .collect(),
+                instructions: parse_ui_instructions(
+                    &self.instructions,
+                    &account_keys,
+                    TransactionBinaryEncoding::Base58,
+                ),
                 address_table_lookups: None,
                 transaction_config: None,
             })
@@ -811,64 +890,64 @@ impl EncodableWithMeta for v0::Message {
         meta: &TransactionStatusMeta,
     ) -> Self::Encoded {
         if encoding == UiTransactionEncoding::JsonParsed {
-            let reserved_account_keys = ReservedAccountKeys::new_all_activated();
-            let account_keys = AccountKeys::new(&self.account_keys, Some(&meta.loaded_addresses));
-            let loaded_message = LoadedMessage::new_borrowed(
+            parse_v0_message(
                 self,
                 &meta.loaded_addresses,
-                &reserved_account_keys.active,
-            );
-            UiMessage::Parsed(UiParsedMessage {
-                account_keys: parse_v0_message_accounts(&loaded_message),
-                recent_blockhash: self.recent_blockhash.to_string(),
-                instructions: self
-                    .instructions
-                    .iter()
-                    .map(|instruction| {
-                        parse_ui_instruction(
-                            instruction,
-                            &account_keys,
-                            Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
-                        )
-                    })
-                    .collect(),
-                address_table_lookups: Some(
-                    self.address_table_lookups.iter().map(Into::into).collect(),
-                ),
-                transaction_config: None,
-            })
+                TransactionBinaryEncoding::Base58,
+            )
         } else {
             UiMessage::Raw(UiRawMessage::from(self))
         }
     }
 }
 
+fn parse_v0_message(
+    message: &v0::Message,
+    loaded_addresses: &LoadedAddresses,
+    encoding: TransactionBinaryEncoding,
+) -> UiMessage {
+    let reserved_account_keys = ReservedAccountKeys::new_all_activated();
+    let account_keys = AccountKeys::new(&message.account_keys, Some(loaded_addresses));
+    let loaded_message =
+        LoadedMessage::new_borrowed(message, loaded_addresses, &reserved_account_keys.active);
+    UiMessage::Parsed(UiParsedMessage {
+        account_keys: parse_v0_message_accounts(&loaded_message),
+        recent_blockhash: message.recent_blockhash.to_string(),
+        instructions: parse_ui_instructions(&message.instructions, &account_keys, encoding),
+        address_table_lookups: Some(
+            message
+                .address_table_lookups
+                .iter()
+                .map(Into::into)
+                .collect(),
+        ),
+        transaction_config: None,
+    })
+}
+
 impl Encodable for solana_message::v1::Message {
     type Encoded = UiMessage;
     fn encode(&self, encoding: UiTransactionEncoding) -> Self::Encoded {
         if encoding == UiTransactionEncoding::JsonParsed {
-            let account_keys = AccountKeys::new(&self.account_keys, None);
-            UiMessage::Parsed(UiParsedMessage {
-                account_keys: parse_v1_message_accounts(self),
-                recent_blockhash: self.lifetime_specifier.to_string(),
-                instructions: self
-                    .instructions
-                    .iter()
-                    .map(|instruction| {
-                        parse_ui_instruction(
-                            instruction,
-                            &account_keys,
-                            Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
-                        )
-                    })
-                    .collect(),
-                address_table_lookups: None,
-                transaction_config: Some(UiTransactionConfig::from(&self.config)),
-            })
+            parse_v1_message(self, TransactionBinaryEncoding::Base58)
         } else {
             UiMessage::Raw(UiRawMessage::from(self))
         }
     }
+}
+
+fn parse_v1_message(
+    message: &solana_message::v1::Message,
+    encoding: TransactionBinaryEncoding,
+) -> UiMessage {
+    let account_keys = AccountKeys::new(&message.account_keys, None);
+    UiMessage::Parsed(UiParsedMessage {
+        account_keys: parse_v1_message_accounts(message),
+        recent_blockhash: message.lifetime_specifier.to_string(),
+        instructions: parse_ui_instructions(&message.instructions, &account_keys, encoding),
+        address_table_lookups: None,
+        transaction_config: Some(UiTransactionConfig::from(&message.config)),
+    })
 }
 
 // A serialized `Vec<TransactionByAddrInfo>` is stored in the `tx-by-addr` table.  The row keys are
@@ -949,13 +1028,19 @@ mod test {
              }",
         )
         .unwrap();
-        let ui_meta_parse_with_rewards = parse_ui_transaction_status_meta(meta.clone(), &[], true);
+        let ui_meta_parse_with_rewards = parse_ui_transaction_status_meta(
+            meta.clone(),
+            &[],
+            true,
+            TransactionBinaryEncoding::Base58,
+        );
         assert_eq!(
             serde_json::to_value(ui_meta_parse_with_rewards).unwrap(),
             expected_json_output_value
         );
 
-        let ui_meta_parse_no_rewards = parse_ui_transaction_status_meta(meta, &[], false);
+        let ui_meta_parse_no_rewards =
+            parse_ui_transaction_status_meta(meta, &[], false, TransactionBinaryEncoding::Base58);
         assert_eq!(
             serde_json::to_value(ui_meta_parse_no_rewards).unwrap(),
             expected_json_output_value
@@ -1020,6 +1105,132 @@ mod test {
         assert_eq!(encoded.slot, 42);
         assert_eq!(encoded.block_time, Some(1234567890));
         assert_eq!(encoded.transaction_index, Some(7));
+    }
+
+    #[test]
+    fn test_instruction_data_encoding() {
+        use {
+            serde_json::json,
+            solana_message::{MessageHeader, v1},
+        };
+
+        let header = MessageHeader {
+            num_required_signatures: 1,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 1,
+        };
+        let keys = vec![Pubkey::new_unique(), Pubkey::new_unique()];
+        let instructions = vec![CompiledInstruction {
+            program_id_index: 1,
+            accounts: vec![0],
+            data: vec![1, 2],
+        }];
+        let legacy = Message {
+            header,
+            account_keys: keys.clone(),
+            instructions: instructions.clone(),
+            ..Message::default()
+        };
+        let mut v0 = v0::Message {
+            header,
+            account_keys: keys.clone(),
+            instructions: instructions.clone(),
+            address_table_lookups: vec![v0::MessageAddressTableLookup {
+                account_key: Pubkey::new_unique(),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![],
+            }],
+            ..v0::Message::default()
+        };
+        v0.instructions[0].accounts.push(2);
+        let loaded_key = Pubkey::new_unique();
+        let v1 = v1::Message::new(
+            header,
+            v1::TransactionConfig::empty(),
+            Hash::default(),
+            keys,
+            instructions,
+        );
+        let meta = TransactionStatusMeta {
+            inner_instructions: Some(vec![InnerInstructions {
+                index: 0,
+                instructions: vec![InnerInstruction {
+                    instruction: CompiledInstruction {
+                        program_id_index: 1,
+                        accounts: vec![],
+                        data: vec![],
+                    },
+                    stack_height: Some(2),
+                }],
+            }]),
+            ..TransactionStatusMeta::default()
+        };
+        for message in [
+            VersionedMessage::Legacy(legacy.clone()),
+            VersionedMessage::V0(v0),
+            VersionedMessage::V1(v1),
+        ] {
+            let mut meta = meta.clone();
+            let is_v0 = matches!(message, VersionedMessage::V0(_));
+            if is_v0 {
+                meta.loaded_addresses.writable.push(loaded_key);
+            }
+            let tx = TransactionWithStatusMeta::Complete(VersionedTransactionWithStatusMeta {
+                transaction: VersionedTransaction {
+                    signatures: vec![Signature::default()],
+                    message,
+                },
+                meta,
+            });
+            for encoding in [
+                UiTransactionEncoding::Json,
+                UiTransactionEncoding::JsonParsed,
+            ] {
+                let mut expected = json!(tx.clone().encode(encoding, Some(1), true).unwrap());
+                let instruction = &mut expected["transaction"]["message"]["instructions"][0];
+                if is_v0 && encoding == UiTransactionEncoding::JsonParsed {
+                    assert_eq!(instruction["accounts"][1], loaded_key.to_string());
+                }
+                let outer = &mut instruction["data"];
+                assert_eq!(*outer, "5T");
+                *outer = json!(["AQI=", "base64"]);
+                let inner =
+                    &mut expected["meta"]["innerInstructions"][0]["instructions"][0]["data"];
+                assert_eq!(*inner, "");
+                *inner = json!(["", "base64"]);
+                let tagged = TransactionEncoding::new(encoding, TransactionBinaryEncoding::Base64);
+                let actual = tx.clone().encode(tagged, Some(1), true).unwrap();
+                assert_eq!(json!(actual), expected);
+            }
+            let binary = UiTransactionEncoding::Base64;
+            assert_eq!(
+                tx.clone().encode(binary, Some(1), true).unwrap(),
+                tx.encode(
+                    TransactionEncoding::new(binary, TransactionBinaryEncoding::Base64),
+                    Some(1),
+                    true
+                )
+                .unwrap()
+            );
+        }
+
+        // Transactions from long-term storage may lack metadata.
+        let tx = TransactionWithStatusMeta::MissingMetadata(Transaction {
+            signatures: vec![Signature::default()],
+            message: legacy,
+        });
+        for encoding in [
+            UiTransactionEncoding::Json,
+            UiTransactionEncoding::JsonParsed,
+        ] {
+            let tagged = TransactionEncoding::new(encoding, TransactionBinaryEncoding::Base64);
+            let actual = json!(tx.clone().encode(tagged, None, true).unwrap());
+            assert!(actual["meta"].is_null());
+            assert_eq!(
+                actual["transaction"]["message"]["instructions"][0]["data"],
+                json!(["AQI=", "base64"])
+            );
+        }
     }
 
     #[test]
