@@ -332,23 +332,20 @@ fn validate_data_entry(
     Ok(())
 }
 
-/// Parses a complete data entry from a buffered-reader slice and returns the account data without
-/// copying it.
-pub fn parse_data_entry<'a>(
-    bytes: &'a [u8],
+/// Checks `fixed_bytes`, a data entry's fixed portion, is complete and is `expected_address`'s
+/// entry of `expected_data_len` bytes of data
+pub fn validate_data_entry_fixed(
+    fixed_bytes: &[u8],
     expected_address: &Pubkey,
     expected_data_len: DataLen,
-) -> Result<&'a [u8], ReadDataEntryError> {
-    let data_len = expected_data_len.0 as usize;
-    let stored_size = calculate_data_entry_stored_size(data_len);
-    if bytes.len() < stored_size {
+) -> Result<(), ReadDataEntryError> {
+    if fixed_bytes.len() != DATA_ENTRY_FIXED_SIZE {
         return Err(ReadDataEntryError::ShortRead {
-            expected: stored_size,
-            actual: bytes.len(),
+            expected: DATA_ENTRY_FIXED_SIZE,
+            actual: fixed_bytes.len(),
         });
     }
 
-    let fixed_bytes = &bytes[data_len..stored_size];
     let actual_data_len_bytes = &fixed_bytes[DATA_ENTRY_OFFSET_OF_DATA_LEN..][..size_of::<u32>()];
     let actual_data_len = u32::from_le_bytes(
         actual_data_len_bytes
@@ -366,13 +363,37 @@ pub fn parse_data_entry<'a>(
     if address_bytes != expected_address.as_ref() {
         // There is an address mismatch, so now read the stored address and put it in the error.
         // This way we do not copy the stored address out unnecessarily.
+        // SAFETY: `address_bytes` is `size_of::<Pubkey>()` bytes, and the read is unaligned
         let actual: Pubkey = unsafe { ptr::read_unaligned(address_bytes.as_ptr().cast()) };
         return Err(ReadDataEntryError::AddressMismatch {
             expected: *expected_address,
             actual,
         });
     }
+    Ok(())
+}
 
+/// Parses a complete data entry from a buffered-reader slice and returns the account data without
+/// copying it.
+pub fn parse_data_entry<'a>(
+    bytes: &'a [u8],
+    expected_address: &Pubkey,
+    expected_data_len: DataLen,
+) -> Result<&'a [u8], ReadDataEntryError> {
+    let data_len = expected_data_len.0 as usize;
+    let stored_size = calculate_data_entry_stored_size(data_len);
+    if bytes.len() < stored_size {
+        return Err(ReadDataEntryError::ShortRead {
+            expected: stored_size,
+            actual: bytes.len(),
+        });
+    }
+
+    validate_data_entry_fixed(
+        &bytes[data_len..stored_size],
+        expected_address,
+        expected_data_len,
+    )?;
     Ok(&bytes[..data_len])
 }
 

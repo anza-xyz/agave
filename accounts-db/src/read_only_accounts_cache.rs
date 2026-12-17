@@ -191,6 +191,12 @@ impl ReadOnlyAccountsCache {
         found
     }
 
+    /// Whether `pubkey` is cached at any slot. Unlike a load this does not update the LRU timestamp
+    /// or the hit and miss counters.
+    pub(crate) fn contains_key(&self, pubkey: &Pubkey) -> bool {
+        self.cache.contains_key(pubkey)
+    }
+
     fn account_size(account: &AccountSharedData) -> usize {
         CACHE_ENTRY_SIZE + account.data().len()
     }

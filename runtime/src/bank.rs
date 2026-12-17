@@ -5235,6 +5235,11 @@ impl Bank {
         self.rc.accounts.load(ancestors, pubkey)
     }
 
+    /// Prefetches `pubkeys` into accounts-db
+    pub fn prefetch_accounts(&self, pubkeys: &[Pubkey]) {
+        self.rc.accounts.prefetch_accounts(pubkeys)
+    }
+
     pub fn get_program_accounts(
         &self,
         program_id: &Pubkey,
