@@ -83,12 +83,12 @@ use {
         lt_hash::{self, BufferingHasher, LtHash, SingleLtHashUpdater},
     },
     solana_measure::{measure::Measure, measure_us},
-    solana_pubkey::{Pubkey, PubkeyHasherBuilder},
+    solana_pubkey::Pubkey,
     std::{
         borrow::Cow,
         boxed::Box,
         cmp,
-        collections::{BTreeMap, HashSet, VecDeque},
+        collections::{BTreeMap, VecDeque},
         io, iter, mem,
         num::Saturating,
         ops::{ControlFlow, RangeBounds},
@@ -648,7 +648,7 @@ pub fn get_temp_accounts_paths(count: u32) -> io::Result<(Vec<TempDir>, Vec<Path
 }
 
 /// One accounts index bin's worth of pubkeys that are candidates for cleaning
-type CleaningCandidatesBin = HashSet<Pubkey, PubkeyHasherBuilder>;
+type CleaningCandidatesBin = ahash::HashSet<Pubkey>;
 /// This is the return type of AccountsDb::construct_candidate_clean_keys.
 /// It's a collection of pubkeys that are candidates for cleaning
 type CleaningCandidates = Box<[RwLock<CleaningCandidatesBin>]>;
@@ -1254,7 +1254,7 @@ impl AccountsDb {
     /// you want to call this without consuming all the cores on the CPU.
     fn verify_index(&self, max_slot_inclusive: Slot) {
         info!("verifying index as of slot: {max_slot_inclusive}");
-        let pubkey_slot_lists = DashMap::<Pubkey, Vec<Slot>, PubkeyHasherBuilder>::default();
+        let pubkey_slot_lists = DashMap::<Pubkey, Vec<Slot>, ahash::RandomState>::default();
         let mut storages = self.storage.all_storages();
         // Flush is not running while we verify, so storages are stable. Drop storages newer
         // than the bound.
