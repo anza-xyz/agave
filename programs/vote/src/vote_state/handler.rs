@@ -149,7 +149,7 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn get_and_update_authorized_voter(
+    fn get_and_update_authorized_voter(
         &mut self,
         current_epoch: Epoch,
     ) -> Result<Pubkey, InstructionError> {
@@ -180,7 +180,6 @@ impl VoteStateHandler {
     }
 
     #[allow(clippy::arithmetic_side_effects)]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_commission(&mut self, commission: u8) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => {
@@ -190,7 +189,6 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.inflation_rewards_commission_bps = commission_bps,
@@ -306,7 +304,7 @@ impl VoteStateHandler {
         handler.set_vote_account_state(vote_account)
     }
 
-    pub fn deinitialize_vote_account_state(
+    pub(crate) fn deinitialize_vote_account_state(
         vote_account: &mut BorrowedInstructionAccount,
     ) -> Result<(), InstructionError> {
         // As per SIMD-0185, clear the entire account.
@@ -339,8 +337,8 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn unwrap_v4(self) -> VoteStateV4 {
+    #[cfg(test)]
+    fn unwrap_v4(self) -> VoteStateV4 {
         match self.target_state {
             TargetVoteState::V4(v4) => v4,
         }
