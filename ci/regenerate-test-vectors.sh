@@ -21,9 +21,8 @@ set -euo pipefail
 # Mirrors the `run` matrix in .github/workflows/conformance.yml.
 harness() {
   case $1 in
-    block | cost | gossip | shred | txn) echo "agave-conformance test_exec_$1" ;;
-    elf_loader | instr) echo "solana-svm-conformance test_exec_$1" ;;
-    syscall | vm_serialization) echo "solana-svm-conformance test_exec_vm_${1#vm_}" ;;
+    block | cost | elf_loader | gossip | instr | shred | txn) echo "test_exec_$1" ;;
+    syscall | vm_serialization) echo "test_exec_vm_${1#vm_}" ;;
     *) return 1 ;;
   esac
 }
@@ -63,12 +62,12 @@ else
 fi
 
 for set in "$@"; do
-  read -r package bin < <(harness "$set")
+  bin=$(harness "$set")
   work=$out/$set
 
   stage "[$set] Running $bin on $src/stable/$set"
   mkdir -p "$work"
-  if "$root"/ci/test-conformance.sh "$package" "$bin" "$src/stable/$set" >"$work/check.log" 2>&1; then
+  if "$root"/ci/test-conformance.sh "$bin" "$src/stable/$set" >"$work/check.log" 2>&1; then
     tail -n 1 "$work/check.log"
     continue
   fi
@@ -91,12 +90,12 @@ for set in "$@"; do
     cp "$fixture" "$work/old/"
   done
 
-  stage "[$set] Regenerating ${#failed[@]} fixture(s) with $package"
+  stage "[$set] Regenerating ${#failed[@]} fixture(s)"
   "$root"/cargo stable build --release --locked \
-    --manifest-path "$root/dev-bins/Cargo.toml" --package "$package" --lib
+    --manifest-path "$root/dev-bins/Cargo.toml" --package agave-conformance --lib
   solana-conformance create-fixtures -q -i "$work/old" -o "$work/new" \
-    -t "${CARGO_TARGET_DIR:-$root/dev-bins/target}/release/lib${package//-/_}.so"
-  if ! "$root"/ci/test-conformance.sh "$package" "$bin" "$work/new" >"$work/verify.log" 2>&1; then
+    -t "${CARGO_TARGET_DIR:-$root/dev-bins/target}/release/libagave_conformance.so"
+  if ! "$root"/ci/test-conformance.sh "$bin" "$work/new" >"$work/verify.log" 2>&1; then
     cat "$work/verify.log" >&2
     echo "error: regenerated $set fixtures still fail" >&2
     exit 1

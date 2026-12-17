@@ -1,4 +1,4 @@
-//! Transaction conformance harness.
+//! SVM transaction conformance harness.
 
 use {
     prost::Message,

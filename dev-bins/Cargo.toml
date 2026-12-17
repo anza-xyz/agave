@@ -3,7 +3,6 @@ members = [
     "../accounts-db/store-tool",
     "../conformance",
     "../ledger-tool",
-    "../svm-conformance",
 ]
 
 resolver = "2"

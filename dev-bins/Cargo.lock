@@ -129,6 +129,7 @@ dependencies = [
  "solana-address-lookup-table-interface",
  "solana-bloom",
  "solana-clock",
+ "solana-compute-budget",
  "solana-cost-model",
  "solana-entry",
  "solana-epoch-schedule",
@@ -144,6 +145,7 @@ dependencies = [
  "solana-loader-v3-interface",
  "solana-message",
  "solana-packet",
+ "solana-program-runtime",
  "solana-pubkey 4.4.0",
  "solana-rent",
  "solana-runtime",
@@ -158,6 +160,9 @@ dependencies = [
  "solana-stake-interface",
  "solana-svm",
  "solana-svm-timings",
+ "solana-syscalls",
+ "solana-system-interface",
+ "solana-system-program",
  "solana-system-transaction",
  "solana-sysvar",
  "solana-sysvar-id",
@@ -8490,28 +8495,6 @@ dependencies = [
  "solana-clock",
  "solana-precompile-error",
  "solana-pubkey 4.4.0",
-]
-
-[[package]]
-name = "solana-svm-conformance"
-version = "5.0.0-alpha.2"
-dependencies = [
- "agave-feature-set",
- "clap 4.6.1",
- "prost",
- "protosol",
- "solana-account",
- "solana-clock",
- "solana-compute-budget",
- "solana-program-runtime",
- "solana-pubkey 4.4.0",
- "solana-rent",
- "solana-sdk-ids",
- "solana-svm",
- "solana-syscalls",
- "solana-system-interface",
- "solana-system-program",
- "wincode",
 ]
 
 [[package]]

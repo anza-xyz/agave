@@ -1,16 +1,15 @@
-#![cfg(feature = "agave-unstable-api")]
-
 //! Cross-domain conformance harnesses for Agave.
 
-#[cfg(feature = "ffi")]
 pub mod block;
-#[cfg(feature = "ffi")]
 pub mod cost;
-#[cfg(feature = "ffi")]
+pub mod elf_loader;
+pub mod exec;
 pub mod gossip;
-#[cfg(feature = "ffi")]
+pub mod instr;
+pub mod serialization;
 pub mod shred;
-#[cfg(feature = "ffi")]
+pub mod svm_txn;
+pub mod syscall;
 pub mod txn;
 
 /// Pins Rayon pools to one threadNo-op; required by Firedancer's conformance
@@ -19,7 +18,6 @@ pub mod txn;
 /// # Safety
 ///
 /// Must not be called while other threads may access the process environment.
-#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sol_compat_init(_log_level: i32) {
     // Safety: The caller guarantees exclusive access to the environment.
@@ -30,6 +28,5 @@ pub unsafe extern "C" fn sol_compat_init(_log_level: i32) {
 }
 
 /// No-op; required by Firedancer's conformance tooling.
-#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn sol_compat_fini() {}
