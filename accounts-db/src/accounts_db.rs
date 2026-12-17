@@ -805,24 +805,8 @@ impl AccountsDb {
         accounts_update_notifier: Option<AccountsUpdateNotifier>,
         exit: Arc<AtomicBool>,
     ) -> Self {
-        Self::new_internal(
-            paths,
-            accounts_db_config,
-            accounts_update_notifier,
-            Some(exit),
-        )
-    }
-
-    fn new_internal(
-        paths: Vec<PathBuf>,
-        accounts_db_config: AccountsDbConfig,
-        accounts_update_notifier: Option<AccountsUpdateNotifier>,
-        background_exit: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        let start_background_threads = background_exit.is_some();
         let accounts_index_config = accounts_db_config.index.unwrap_or_default();
-        let accounts_index =
-            AccountsIndex::new(&accounts_index_config, background_exit.unwrap_or_default());
+        let accounts_index = AccountsIndex::new(&accounts_index_config, exit);
 
         let (paths, temp_paths) = if paths.is_empty() {
             // Create a temporary set of accounts directories, used primarily
@@ -844,11 +828,10 @@ impl AccountsDb {
             .read_cache_num_shards
             .unwrap_or(Self::DEFAULT_READ_ONLY_CACHE_NUM_SHARDS);
 
-        let thread_pool_background = start_background_threads.then(|| {
-            let num_background_threads = accounts_db_config
-                .num_background_threads
-                .map(Into::into)
-                .unwrap_or_else(quarter_thread_count);
+        let num_background_threads = accounts_db_config
+            .num_background_threads
+            .unwrap_or_else(quarter_thread_count);
+        let thread_pool_background = (num_background_threads > 0).then(|| {
             rayon::ThreadPoolBuilder::new()
                 .thread_name(|i| format!("solAcctsDbBg{i:02}"))
                 .num_threads(num_background_threads)
@@ -4995,16 +4978,6 @@ impl AccountStorageEntry {
 // These functions/fields are only usable from a dev context (i.e. tests and benches)
 #[cfg(feature = "dev-context-only-utils")]
 impl AccountsDb {
-    /// Creates a database for short-lived tests with an in-memory index and
-    /// the read cache disabled. Account cleaning runs on the calling thread.
-    pub fn new_for_tests_without_background_threads() -> Self {
-        let config = AccountsDbConfig {
-            read_cache_limit_bytes: Some((0, 0)),
-            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-        };
-        Self::new_internal(Vec::new(), config, None, None)
-    }
-
     pub fn default_for_tests() -> Self {
         Self::new_for_tests_with_config(Vec::new(), ACCOUNTS_DB_CONFIG_FOR_TESTING)
     }

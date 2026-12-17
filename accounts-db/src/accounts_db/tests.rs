@@ -15,9 +15,13 @@ pub use {
 const NO_LOAD_FILTER: Option<fn(u64, &Pubkey, usize) -> bool> = None;
 
 #[test]
-fn test_new_for_tests_without_background_threads() {
-    let db = AccountsDb::new_for_tests_without_background_threads();
-    assert!(!db.skip_initial_hash_calc);
+fn test_clean_accounts_without_background_threads() {
+    let config = AccountsDbConfig {
+        num_background_threads: Some(0),
+        read_cache_limit_bytes: Some((0, 0)),
+        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+    };
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), config);
     assert!(!db.read_only_accounts_cache.has_evictor());
     assert_eq!(db.accounts_index.num_background_threads(), 0);
     assert!(db.thread_pool_background.is_none());
@@ -37,6 +41,22 @@ fn test_new_for_tests_without_background_threads() {
     assert_eq!(db.accounts_index.slot_list_len(&key), 1);
     db.assert_load_account(2, key, 2);
     assert_eq!(db.read_only_accounts_cache.cache_len(), 0);
+}
+
+#[test]
+fn test_background_pool_size() {
+    for num_background_threads in [None, Some(1)] {
+        let config = AccountsDbConfig {
+            num_background_threads,
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+        let db = AccountsDb::new_for_tests_with_config(Vec::new(), config);
+        let pool = db.thread_pool_background.as_ref().unwrap();
+        assert_eq!(
+            pool.current_num_threads(),
+            num_background_threads.unwrap_or_else(quarter_thread_count)
+        );
+    }
 }
 
 #[test]
