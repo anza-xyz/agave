@@ -79,7 +79,7 @@ impl VoteState {
             return None;
         };
         let mut account = Account::from(vote_account.account().clone());
-        if let Err(e) = VoteStateViewMut::new_v4(&mut account.data) {
+        if let Err(e) = VoteStateViewMut::new(&mut account.data) {
             info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
             return None;
         }
@@ -100,7 +100,7 @@ impl VoteState {
         slot_timestamp_ns: i64,
     ) -> Result<(), VoteStateViewError> {
         let mut view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+            VoteStateViewMut::new(&mut self.account.data).expect("validated in constructor");
         let timestamp = BlockTimestamp {
             slot,
             timestamp: slot_timestamp_ns / 1_000_000_000,
@@ -111,8 +111,7 @@ impl VoteState {
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
     fn maybe_update_root(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
-        let view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+        let view = VoteStateViewMut::new(&mut self.account.data).expect("validated in constructor");
         view.maybe_update_root(slot)
     }
 
@@ -121,8 +120,7 @@ impl VoteState {
         epoch: Epoch,
         reward: NonZero<u64>,
     ) -> Result<(), VoteStateViewError> {
-        let view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
+        let view = VoteStateViewMut::new(&mut self.account.data).expect("validated in constructor");
         view.increment_credits(epoch, reward)
     }
 }
@@ -616,7 +614,7 @@ mod tests {
                 let credits = NonZero::new(i.wrapping_mul(7919) % 1000 + 1).unwrap();
 
                 handler.increment_credits(epoch, credits);
-                let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+                let view = VoteStateViewMut::new(&mut bytes).unwrap();
                 view.increment_credits(epoch, credits).unwrap();
 
                 assert_eq!(

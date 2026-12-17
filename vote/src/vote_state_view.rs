@@ -37,6 +37,7 @@ pub enum VoteStateViewError {
     OldVersion,
     UnsupportedVersion,
     AccountDataSizeIncorrect,
+    InvalidAccountData,
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;

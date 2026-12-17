@@ -1,8 +1,23 @@
 use {
-    crate::vote_state_view::{VoteStateViewError, frame_v4::VoteStateFrameV4},
+    crate::{
+        vote_state_view::{VoteStateViewError, frame_v4::VoteStateFrameV4},
+        vote_state_view_mut::{
+            epoch_credits::{
+                epoch_credits_push_entry, epoch_credits_read_entry, epoch_credits_set_entry,
+            },
+            latest_slot::{
+                latest_vote_handle_empty_list, latest_vote_handle_multiple_entries,
+                latest_vote_handle_single_entry, latest_vote_slot,
+            },
+        },
+    },
     core::fmt::Debug,
     solana_clock::{Epoch, Slot, UnixTimestamp},
-    solana_vote_interface::state::{BlockTimestamp, VoteStateV4},
+    solana_nullable::MaybeNull,
+    solana_vote_interface::state::{
+        BlockTimestamp, VoteStateV4,
+        vote_state_v5::{NullableSlot, VOTE_STATE_V5_DISCRIMINANT, VoteStateV5},
+    },
     std::{cmp::Ordering, num::NonZero},
 };
 
@@ -15,8 +30,9 @@ mod latest_slot;
 /// deserializing it. This is done by parsing and caching metadata
 /// about the layout of the serialized VoteState.
 #[derive(Debug)]
-pub struct VoteStateViewMut<'account> {
-    data: &'account mut [u8],
+pub enum VoteStateViewMut<'account> {
+    V4(&'account mut [u8]),
+    V5(&'account mut VoteStateV5),
 }
 
 const VOTE_STATE_V4_DISCRIMINANT: u32 = 3;
@@ -32,8 +48,7 @@ const _: () = assert!(VoteStateV4::size_of() > core::mem::size_of::<u32>());
 const _: () = assert!(VoteStateV4::size_of() > PENDING_DELEGATOR_REWARDS_END_OFFSET);
 
 impl<'account> VoteStateViewMut<'account> {
-    /// Strict constructor that only works with the latest `VoteStateV4`
-    pub fn new_v4(data: &'account mut [u8]) -> Result<Self, VoteStateViewError> {
+    pub fn new(data: &'account mut [u8]) -> Result<Self, VoteStateViewError> {
         let Some(version_bytes) = data.first_chunk::<4>() else {
             return Err(VoteStateViewError::AccountDataSizeIncorrect);
         };
@@ -43,7 +58,12 @@ impl<'account> VoteStateViewMut<'account> {
                 if data.len() < VoteStateV4::size_of() {
                     return Err(VoteStateViewError::AccountDataSizeIncorrect);
                 }
-                Ok(Self { data })
+                Ok(Self::V4(data))
+            }
+            VOTE_STATE_V5_DISCRIMINANT => {
+                let state = VoteStateV5::from_account_data_mut(data)
+                    .map_err(|_| VoteStateViewError::AccountDataSizeIncorrect)?;
+                Ok(Self::V5(state))
             }
             _ => Err(VoteStateViewError::UnsupportedVersion),
         }
@@ -51,184 +71,246 @@ impl<'account> VoteStateViewMut<'account> {
 
     /// Increment pending delegator rewards, used during block reward deposit
     pub fn increment_pending_delegator_rewards_checked(&mut self, lamports: u64) -> Option<()> {
-        let current_pending_delegator_rewards = u64::from_le_bytes(
-            self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
-                .try_into()
-                .expect("size checked in constructor"),
-        );
-        let new_pending_delegator_rewards =
-            current_pending_delegator_rewards.checked_add(lamports)?;
-        self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
-            .copy_from_slice(&new_pending_delegator_rewards.to_le_bytes());
-        Some(())
+        match self {
+            Self::V4(data) => {
+                let current_pending_delegator_rewards = u64::from_le_bytes(
+                    data[PENDING_DELEGATOR_REWARDS_START_OFFSET
+                        ..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+                        .try_into()
+                        .expect("size checked in constructor"),
+                );
+                let new_pending_delegator_rewards =
+                    current_pending_delegator_rewards.checked_add(lamports)?;
+                data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+                    .copy_from_slice(&new_pending_delegator_rewards.to_le_bytes());
+                Some(())
+            }
+            Self::V5(state) => {
+                let current = state.pending_delegator_rewards;
+                let new = current.checked_add(lamports)?;
+                state.pending_delegator_rewards = new;
+                Some(())
+            }
+        }
     }
 
     /// Reset pending delegator rewards, used during vote account sweep at epoch
     /// rollover
     pub fn reset_pending_delegator_rewards(&mut self) -> u64 {
-        let pending_delegator_rewards = u64::from_le_bytes(
-            self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
-                .try_into()
-                .expect("size checked in constructor"),
-        );
-        self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
-            .copy_from_slice(&0u64.to_le_bytes());
-        pending_delegator_rewards
+        match self {
+            Self::V4(data) => {
+                let pending_delegator_rewards = u64::from_le_bytes(
+                    data[PENDING_DELEGATOR_REWARDS_START_OFFSET
+                        ..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+                        .try_into()
+                        .expect("size checked in constructor"),
+                );
+                data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
+                    .copy_from_slice(&0u64.to_le_bytes());
+                pending_delegator_rewards
+            }
+            Self::V5(state) => {
+                let ret = state.pending_delegator_rewards;
+                state.pending_delegator_rewards = 0;
+                ret
+            }
+        }
     }
 
     pub fn maybe_update_last_timestamp(
         &mut self,
         block_timestamp: BlockTimestamp,
     ) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let slot_start = frame.last_timestamp_offset();
-        let timestamp_start = slot_start + size_of::<Slot>();
-        let timestamp_end = timestamp_start + size_of::<UnixTimestamp>();
-        let timestamp = i64::from_le_bytes(
-            self.data[timestamp_start..timestamp_end]
-                .try_into()
-                .expect("this should be 8 bytes so not fail"),
-        );
-        if block_timestamp.timestamp > timestamp {
-            self.data[slot_start..timestamp_start]
-                .copy_from_slice(&block_timestamp.slot.to_le_bytes());
-            self.data[timestamp_start..timestamp_end]
-                .copy_from_slice(&block_timestamp.timestamp.to_le_bytes());
+        match self {
+            Self::V4(data) => {
+                let frame = VoteStateFrameV4::try_new(data)?;
+                let slot_start = frame.last_timestamp_offset();
+                let timestamp_start = slot_start + size_of::<Slot>();
+                let timestamp_end = timestamp_start + size_of::<UnixTimestamp>();
+                let timestamp = i64::from_le_bytes(
+                    data[timestamp_start..timestamp_end]
+                        .try_into()
+                        .expect("this should be 8 bytes so not fail"),
+                );
+                if block_timestamp.timestamp > timestamp {
+                    data[slot_start..timestamp_start]
+                        .copy_from_slice(&block_timestamp.slot.to_le_bytes());
+                    data[timestamp_start..timestamp_end]
+                        .copy_from_slice(&block_timestamp.timestamp.to_le_bytes());
+                }
+                Ok(())
+            }
+            Self::V5(state) => {
+                state.last_timestamp = block_timestamp;
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    pub fn maybe_update_latest_vote_slot(mut self, slot: Slot) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let root_slot = self.read_root_slot(&frame);
-        let latest_slot = self.latest_vote_slot(&frame);
-        let slot_to_write = slot
-            .max(latest_slot.unwrap_or(0))
-            .max(root_slot.unwrap_or(0));
-        let num_landed_votes = frame.votes_len();
-        match num_landed_votes.cmp(&1) {
-            Ordering::Less => self.latest_vote_handle_empty_list(&frame, slot_to_write),
-            Ordering::Equal => self.latest_vote_handle_single_entry(&frame, slot_to_write),
-            Ordering::Greater => self.latest_vote_handle_multiple_entries(&frame, slot_to_write),
+    pub fn maybe_update_latest_vote_slot(self, slot: Slot) -> Result<(), VoteStateViewError> {
+        match self {
+            Self::V4(data) => {
+                let frame = VoteStateFrameV4::try_new(data)?;
+                let root_slot = read_root_slot(data, &frame);
+                let latest_slot = latest_vote_slot(data, &frame);
+                let slot_to_write = slot
+                    .max(latest_slot.unwrap_or(0))
+                    .max(root_slot.unwrap_or(0));
+                let num_landed_votes = frame.votes_len();
+                match num_landed_votes.cmp(&1) {
+                    Ordering::Less => latest_vote_handle_empty_list(data, &frame, slot_to_write),
+                    Ordering::Equal => latest_vote_handle_single_entry(data, &frame, slot_to_write),
+                    Ordering::Greater => {
+                        latest_vote_handle_multiple_entries(data, &frame, slot_to_write)
+                    }
+                }
+            }
+            Self::V5(state) => {
+                state.latest_vote = MaybeNull::from(NullableSlot(slot));
+                Ok(())
+            }
         }
     }
 
     pub fn maybe_update_root(self, new_root: Slot) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let option_tag_offset = frame.root_slot_offset();
-        let value_start_offset = option_tag_offset + 1;
-        let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
-        let current_root = self.read_root_slot(&frame);
-        match current_root {
-            None => {
-                // make room after enum tag for the slot.
-                let tail_start = option_tag_offset + 1;
-                let tail_end = frame.serialized_size();
-                if tail_end + size_of::<Slot>() > self.data.len() {
-                    return Err(VoteStateViewError::AccountDataTooSmall);
-                }
-                self.data
-                    .as_mut()
-                    .copy_within(tail_start..tail_end, tail_start + size_of::<Slot>());
+        match self {
+            Self::V4(data) => {
+                let frame = VoteStateFrameV4::try_new(data)?;
+                let option_tag_offset = frame.root_slot_offset();
+                let value_start_offset = option_tag_offset + 1;
+                let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
+                let current_root = read_root_slot(data, &frame);
+                match current_root {
+                    None => {
+                        // make room after enum tag for the slot.
+                        let tail_start = option_tag_offset + 1;
+                        let tail_end = frame.serialized_size();
+                        if tail_end + size_of::<Slot>() > data.len() {
+                            return Err(VoteStateViewError::AccountDataTooSmall);
+                        }
+                        data.as_mut()
+                            .copy_within(tail_start..tail_end, tail_start + size_of::<Slot>());
 
-                // now we can write out the root slot.
-                self.data[option_tag_offset] = 1;
-                self.data[value_start_offset..value_end_offset]
-                    .copy_from_slice(&new_root.to_le_bytes());
-            }
-            Some(current) => {
-                if current < new_root {
-                    self.data[value_start_offset..value_end_offset]
-                        .copy_from_slice(&new_root.to_le_bytes());
+                        // now we can write out the root slot.
+                        data[option_tag_offset] = 1;
+                        data[value_start_offset..value_end_offset]
+                            .copy_from_slice(&new_root.to_le_bytes());
+                    }
+                    Some(current) => {
+                        if current < new_root {
+                            data[value_start_offset..value_end_offset]
+                                .copy_from_slice(&new_root.to_le_bytes());
+                        }
+                    }
                 }
+                Ok(())
+            }
+            Self::V5(state) => {
+                state.root_slot = MaybeNull::from(NullableSlot(new_root));
+                Ok(())
             }
         }
-        Ok(())
     }
 
     pub fn increment_credits(
-        mut self,
+        self,
         epoch: Epoch,
         new_credits: NonZero<u64>,
     ) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let new_credits = new_credits.get();
-        let len = frame.epoch_credits_len();
-        let Some(last) = len.checked_sub(1) else {
-            return self.epoch_credits_push_entry(&frame, (epoch, new_credits, 0));
-        };
+        match self {
+            Self::V4(data) => {
+                let frame = VoteStateFrameV4::try_new(data)?;
+                let new_credits = new_credits.get();
+                let len = frame.epoch_credits_len();
+                let Some(last) = len.checked_sub(1) else {
+                    return epoch_credits_push_entry(data, &frame, (epoch, new_credits, 0));
+                };
 
-        let last_entry = self.epoch_credits_read_entry(&frame, last);
-        if last_entry == AG_MIGRATION_EPOCH_CREDIT {
-            let final_tower_credits = match last.checked_sub(1) {
-                Some(prev) => {
-                    let prev_entry = self.epoch_credits_read_entry(&frame, prev);
-                    assert_ne!(prev_entry, AG_MIGRATION_EPOCH_CREDIT);
-                    prev_entry.1
+                let last_entry = epoch_credits_read_entry(data, &frame, last);
+                if last_entry == AG_MIGRATION_EPOCH_CREDIT {
+                    let final_tower_credits = match last.checked_sub(1) {
+                        Some(prev) => {
+                            let prev_entry = epoch_credits_read_entry(data, &frame, prev);
+                            assert_ne!(prev_entry, AG_MIGRATION_EPOCH_CREDIT);
+                            prev_entry.1
+                        }
+                        None => 0,
+                    };
+                    return epoch_credits_push_entry(
+                        data,
+                        &frame,
+                        (
+                            epoch,
+                            new_credits.saturating_add(final_tower_credits),
+                            final_tower_credits,
+                        ),
+                    );
                 }
-                None => 0,
-            };
-            return self.epoch_credits_push_entry(
-                &frame,
-                (
-                    epoch,
-                    new_credits.saturating_add(final_tower_credits),
-                    final_tower_credits,
-                ),
-            );
-        }
 
-        let (entry_epoch, final_credits, initial_credits) = last_entry;
-        if entry_epoch == epoch {
-            // Same epoch, simply increment final credits.
-            self.epoch_credits_set_entry(
-                &frame,
-                last,
-                (
-                    entry_epoch,
-                    final_credits.saturating_add(new_credits),
-                    initial_credits,
-                ),
-            );
-            Ok(())
-        } else if final_credits == initial_credits {
-            // Latest epoch didn't earn any credits, reuse the entry.
-            self.epoch_credits_set_entry(
-                &frame,
-                last,
-                (
-                    epoch,
-                    final_credits.saturating_add(new_credits),
-                    initial_credits,
-                ),
-            );
-            Ok(())
-        } else {
-            self.epoch_credits_push_entry(
-                &frame,
-                (
-                    epoch,
-                    new_credits.saturating_add(final_credits),
-                    final_credits,
-                ),
-            )
+                let (entry_epoch, final_credits, initial_credits) = last_entry;
+                if entry_epoch == epoch {
+                    // Same epoch, simply increment final credits.
+                    epoch_credits_set_entry(
+                        data,
+                        &frame,
+                        last,
+                        (
+                            entry_epoch,
+                            final_credits.saturating_add(new_credits),
+                            initial_credits,
+                        ),
+                    );
+                    Ok(())
+                } else if final_credits == initial_credits {
+                    // Latest epoch didn't earn any credits, reuse the entry.
+                    epoch_credits_set_entry(
+                        data,
+                        &frame,
+                        last,
+                        (
+                            epoch,
+                            final_credits.saturating_add(new_credits),
+                            initial_credits,
+                        ),
+                    );
+                    Ok(())
+                } else {
+                    epoch_credits_push_entry(
+                        data,
+                        &frame,
+                        (
+                            epoch,
+                            new_credits.saturating_add(final_credits),
+                            final_credits,
+                        ),
+                    )
+                }
+            }
+            Self::V5(state) => {
+                let Ok(mut accumulated_lamports) = state.accumulated_lamports_mut() else {
+                    return Err(VoteStateViewError::InvalidAccountData);
+                };
+                accumulated_lamports
+                    .update(epoch, new_credits.get())
+                    .map_err(|_| VoteStateViewError::InvalidAccountData)
+            }
         }
     }
+}
 
-    fn read_root_slot(&self, frame: &VoteStateFrameV4) -> Option<Slot> {
-        let option_tag_offset = frame.root_slot_offset();
-        let value_start_offset = option_tag_offset + 1;
-        let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
-        if frame.is_root_slot_some() {
-            let root = u64::from_le_bytes(
-                self.data[value_start_offset..value_end_offset]
-                    .try_into()
-                    .expect("this should be 8 bytes so not fail"),
-            );
-            Some(root)
-        } else {
-            None
-        }
+fn read_root_slot(data: &[u8], frame: &VoteStateFrameV4) -> Option<Slot> {
+    let option_tag_offset = frame.root_slot_offset();
+    let value_start_offset = option_tag_offset + 1;
+    let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
+    if frame.is_root_slot_some() {
+        let root = u64::from_le_bytes(
+            data[value_start_offset..value_end_offset]
+                .try_into()
+                .expect("this should be 8 bytes so not fail"),
+        );
+        Some(root)
+    } else {
+        None
     }
 }
 
@@ -286,7 +368,7 @@ mod tests {
         ];
         for (votes, root_slot, slot, expected_slot) in cases {
             let mut bytes = serialize_v4(test_vote_state(votes, *root_slot));
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let view = VoteStateViewMut::new(&mut bytes).unwrap();
             view.maybe_update_latest_vote_slot(*slot).unwrap();
 
             let mut expected = test_vote_state(votes, *root_slot);
@@ -363,10 +445,10 @@ mod tests {
                 ..test_vote_state(&[10, 20], Some(5))
             };
             let mut bytes = serialize_v4(make_state(initial.clone()));
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let view = VoteStateViewMut::new(&mut bytes).unwrap();
             view.increment_credits(epoch, NonZero::new(credits).unwrap())
                 .unwrap();
-            let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
             // the frame must remain in sync for subsequent updates
             view.maybe_update_last_timestamp(BlockTimestamp {
                 slot: 99,
@@ -397,11 +479,11 @@ mod tests {
             (&[10, 20][..], Some(5)),
         ] {
             let mut bytes = serialize_v4(test_vote_state(votes, root_slot));
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let view = VoteStateViewMut::new(&mut bytes).unwrap();
             view.maybe_update_root(100).unwrap();
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let view = VoteStateViewMut::new(&mut bytes).unwrap();
             view.maybe_update_latest_vote_slot(100).unwrap();
-            let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
             view.maybe_update_last_timestamp(BlockTimestamp {
                 slot: 100,
                 timestamp: 2_000,
@@ -440,11 +522,11 @@ mod tests {
         let versioned = VoteStateVersions::new_v4(target_vote_state);
         let mut bytes = vec![0; VoteStateV4::size_of()];
         VoteStateV4::serialize(&versioned, &mut bytes).unwrap();
-        VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        VoteStateViewMut::new(&mut bytes).unwrap();
 
         // Too big still works
         bytes.resize(VoteStateV4::size_of() + 1, 0);
-        VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        VoteStateViewMut::new(&mut bytes).unwrap();
     }
 
     #[test]
@@ -457,7 +539,7 @@ mod tests {
         // Wrong discriminant
         bytes[0] = 0;
         assert_eq!(
-            VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
+            VoteStateViewMut::new(&mut bytes).unwrap_err(),
             VoteStateViewError::UnsupportedVersion,
         );
         // restore discriminant
@@ -466,7 +548,7 @@ mod tests {
         // Too small
         bytes.resize(VoteStateV4::size_of() - 1, 0);
         assert_eq!(
-            VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
+            VoteStateViewMut::new(&mut bytes).unwrap_err(),
             VoteStateViewError::AccountDataSizeIncorrect,
         );
     }
@@ -478,7 +560,7 @@ mod tests {
         let mut bytes = vec![0; VoteStateV4::size_of()];
         VoteStateV4::serialize(&versioned, &mut bytes).unwrap();
 
-        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
         view.increment_pending_delegator_rewards_checked(1).unwrap();
 
         let vote_state = VoteStateVersions::deserialize(&bytes).unwrap();
@@ -487,7 +569,7 @@ mod tests {
         };
         assert_eq!(v4.pending_delegator_rewards, 1);
 
-        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
         view.increment_pending_delegator_rewards_checked(u64::MAX - 1)
             .unwrap();
 
@@ -497,7 +579,7 @@ mod tests {
         };
         assert_eq!(v4.pending_delegator_rewards, u64::MAX);
 
-        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
         assert!(
             view.increment_pending_delegator_rewards_checked(1)
                 .is_none()
@@ -512,7 +594,7 @@ mod tests {
         VoteStateV4::serialize(&versioned, &mut bytes).unwrap();
 
         let expected_pending_delegator_rewards = u64::MAX;
-        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        let mut view = VoteStateViewMut::new(&mut bytes).unwrap();
         view.increment_pending_delegator_rewards_checked(expected_pending_delegator_rewards)
             .unwrap();
 
