@@ -277,7 +277,7 @@ hex = "0.4.3"
 hidapi = { version = "2.6.7", default-features = false }
 http = "1.6.0"
 humantime = "2.4.0"
-hyper-util = "0.1.21"
+hyper-util = "0.1.22"
 imbl = "7.0.2"
 indexmap = "2.14.2"
 indicatif = "0.18.6"
