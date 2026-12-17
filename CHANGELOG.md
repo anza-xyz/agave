@@ -79,8 +79,8 @@ Release channels have their own copy of this changelog:
 * Changed the default account storage file format to SplitFile.
 * Banking stage no longer takes bank account locks when executing transactions as leader.
   External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
-* Added the `getIdentity` and `getVoteAccount` admin RPC methods. `getIdentity` returns the
-  current identity keypair, so a sidecar process can follow `agave-validator set-identity`.
+* Added the `getIdentity` admin RPC method. It returns the current identity keypair, so a
+  sidecar process can follow `agave-validator set-identity`.
 
 ### CLI
 
