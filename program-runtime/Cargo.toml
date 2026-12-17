@@ -30,7 +30,11 @@ dev-context-only-utils = [
 dummy-for-ci-check = ["metrics"]
 metrics = []
 sbpf-debugger = ["solana-sbpf/debugger"]
-shuttle-test = ["solana-sbpf/shuttle-test", "solana-svm-type-overrides/shuttle-test"]
+shuttle-test = [
+    "dep:shuttle",
+    "solana-sbpf/shuttle-test",
+    "solana-svm-type-overrides/shuttle-test",
+]
 svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]
@@ -39,6 +43,7 @@ itertools = { workspace = true }
 log = { workspace = true }
 qualifier_attr = { workspace = true, optional = true }
 rand = { workspace = true }
+shuttle = { workspace = true, optional = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-account-info = { workspace = true }
 solana-account-view = { workspace = true }
