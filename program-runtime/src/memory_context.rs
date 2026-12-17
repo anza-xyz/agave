@@ -3,6 +3,7 @@ use {
     solana_sbpf::memory_region::MemoryMapping,
 };
 
+#[expect(clippy::large_enum_variant)]
 enum MemoryContextType {
     ABIv1(MemoryContext),
     Placeholder,
@@ -83,7 +84,7 @@ impl MemoryContexts {
         self.contexts = vec![MemoryContextType::ABIv1(MemoryContext {
             allocator: BpfAllocator::new(0),
             accounts_metadata: vec![],
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         })];
     }
 
@@ -102,7 +103,7 @@ impl MemoryContexts {
 pub struct MemoryContext {
     pub allocator: BpfAllocator,
     pub accounts_metadata: Vec<SerializedAccountMetadata>,
-    memory_mapping: Box<MemoryMapping>,
+    memory_mapping: MemoryMapping,
 }
 
 impl MemoryContext {
@@ -115,7 +116,7 @@ impl MemoryContext {
         Self {
             allocator,
             accounts_metadata,
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         }
     }
 }

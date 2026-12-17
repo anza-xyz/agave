@@ -88,7 +88,8 @@ unsafe fn configure_program_regions<C: ContextObject>(
     heap: *mut [u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-    let regions = mapping.get_regions_mut();
+    // SAFETY: contract delegated to the caller.
+    let regions = unsafe { mapping.get_regions_mut() };
     let [first, second, third, forth, ..] = regions else {
         panic!("there must be at least four memory regions");
     };
@@ -139,34 +140,14 @@ macro_rules! create_vm {
 
 /// # Safety
 ///
-/// The [`MemoryRegion`]s must satisfy the safety preconditions for
-/// [`MemoryMapping::new_uninitialized`].
-unsafe fn set_memory_context<'b>(
-    additional_initialized_regions: Vec<MemoryRegion>,
+/// The [`MemoryRegion`]s of `memory_mapping` must satisfy the safety preconditions for
+/// [`MemoryMapping::get_regions_mut`].
+unsafe fn set_memory_context(
+    memory_mapping: MemoryMapping,
     accounts_metadata: Vec<SerializedAccountMetadata>,
-    invoke_context: &mut InvokeContext<'b, 'b>,
-    executable: &Executable<InvokeContext<'b, 'b>>,
+    invoke_context: &mut InvokeContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_BYTECODE_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(additional_initialized_regions)
-    .collect();
-    let memory_mapping = unsafe {
-        // SAFETY: all memory regions are `default` (and thus implicitly valid) or valid by
-        // delegating the safety invariant upon the caller.
-        MemoryMapping::new_uninitialized(
-            regions,
-            executable.get_config(),
-            executable.get_sbpf_version(),
-        )
-    };
-
     invoke_context
         .memory_contexts
         .set_memory_context_abi_v1(MemoryContext::new(
@@ -242,7 +223,7 @@ pub fn execute<'a, 'b: 'a>(
     let mut serialize_time = Measure::start("serialize");
     let SerializationResult {
         parameter_bytes,
-        regions,
+        memory_mapping,
         accounts_metadata,
         instruction_data_offset,
         account_pointers_offset,
@@ -252,6 +233,8 @@ pub fn execute<'a, 'b: 'a>(
         virtual_address_space_adjustments,
         account_data_direct_mapping,
         direct_account_pointers_in_program_input,
+        executable.get_config(),
+        executable.get_sbpf_version(),
     )?;
     serialize_time.stop();
 
@@ -301,7 +284,7 @@ pub fn execute<'a, 'b: 'a>(
         // SAFETY: The memory pointed to by regions is valid for the useful lifetime of
         // `invoke_context`, which in turn contains the `MemoryMapping` that allows access to this
         // memory.
-        set_memory_context(regions, accounts_metadata, invoke_context, executable)?
+        set_memory_context(memory_mapping, accounts_metadata, invoke_context)?
     };
 
     let execution_result = {

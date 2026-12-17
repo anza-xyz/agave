@@ -507,9 +507,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         )
         .unwrap();
     invoke_context.push().unwrap();
+    let program = matches.value_of("PROGRAM").unwrap();
+    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
+
     let SerializationResult {
         parameter_bytes: _parameter_bytes,
-        regions,
+        memory_mapping,
         accounts_metadata: account_lengths,
         instruction_data_offset,
         ..
@@ -522,29 +525,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         false, // virtual_address_space_adjustments
         false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
     )
     .unwrap();
 
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(regions)
-    .collect();
-    let program = matches.value_of("PROGRAM").unwrap();
-    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
-
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let memory_mapping = unsafe {
-        MemoryMapping::new_uninitialized(
-            regions,
-            verified_executable.get_config(),
-            verified_executable.get_sbpf_version(),
-        )
-    };
-
     invoke_context
         .memory_contexts
         .set_memory_context_abi_v1(MemoryContext::new(
