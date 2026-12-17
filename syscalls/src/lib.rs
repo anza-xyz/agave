@@ -348,7 +348,7 @@ pub fn create_program_runtime_environment(
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
-        aligned_memory_mapping: !feature_set.virtual_address_space_adjustments,
+        aligned_memory_mapping: false,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,
         // Warning, do not use `Config::default()` so that configuration here is explicit.
