@@ -114,6 +114,7 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .long("limit-num-slots")
                         .value_name("SLOTS")
                         .takes_value(true)
+                        .validator(is_slot)
                         .help("Limit the number of slots to the last <N> slots"),
                 ),
         )
@@ -181,6 +182,7 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .index(1)
                         .takes_value(true)
                         .value_name("SLOT")
+                        .validator(is_slot)
                         .help("Slot number of the block to query"),
                 ),
         )
@@ -267,12 +269,14 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                     Arg::with_name("epoch")
                         .long("epoch")
                         .takes_value(true)
+                        .validator(is_epoch)
                         .help("Epoch to show block production for [default: current epoch]"),
                 )
                 .arg(
                     Arg::with_name("slot_limit")
                         .long("slot-limit")
                         .takes_value(true)
+                        .validator(is_slot)
                         .help(
                             "Limit results to this many slots from the end of the epoch [default: \
                              full epoch]",
@@ -2257,5 +2261,16 @@ mod tests {
             parse_command(&test_transaction_count, &default_signer, &mut None).unwrap(),
             CliCommandInfo::without_signers(CliCommand::GetTransactionCount)
         );
+    }
+
+    #[test_case::test_case(&["test", "block-time", "1O0"])]
+    #[test_case::test_case(&["test", "block-production", "--epoch", "bad"])]
+    #[test_case::test_case(&["test", "block-production", "--slot-limit", "2.5"])]
+    #[test_case::test_case(&["test", "recent-prioritization-fees", "--limit-num-slots", "bad"])]
+    fn test_invalid_slot_and_epoch_arguments(args: &[&str]) {
+        let err = get_clap_app("test", "desc", "version")
+            .get_matches_from_safe(args)
+            .unwrap_err();
+        assert_eq!(err.kind, clap::ErrorKind::ValueValidation);
     }
 }
