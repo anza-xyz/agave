@@ -519,8 +519,6 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             .get_current_instruction_context()
             .unwrap(),
         ABI::V1,
-        false, // virtual_address_space_adjustments
-        false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input
     )
     .unwrap();

@@ -51,7 +51,7 @@ pub fn modify_memory_region_of_account(
     }
 }
 
-/// Creates the memory mapping in serialization and CPI return for account_data_direct_mapping
+/// Creates the memory mapping in serialization and CPI return
 pub fn create_memory_region_of_account(
     account: &mut BorrowedInstructionAccount<'_, '_>,
     vaddr: u64,
@@ -80,27 +80,16 @@ struct Serializer {
     vaddr: u64,
     region_start: usize,
     abi: ABI,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 }
 
 impl Serializer {
-    fn new(
-        size: usize,
-        region_capacity: usize,
-        start_addr: u64,
-        abi: ABI,
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) -> Serializer {
+    fn new(size: usize, region_capacity: usize, start_addr: u64, abi: ABI) -> Serializer {
         Serializer {
             buffer: AlignedMemory::with_capacity(size),
             regions: Vec::with_capacity(region_capacity),
             region_start: 0,
             vaddr: start_addr,
             abi,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
         }
     }
 
@@ -147,58 +136,30 @@ impl Serializer {
         &mut self,
         account: &mut BorrowedInstructionAccount<'_, '_>,
     ) -> Result<u64, InstructionError> {
-        if !self.virtual_address_space_adjustments {
-            let vm_data_addr = self.vaddr.saturating_add(self.buffer.len() as u64);
-            self.write_all(account.get_data());
-            if self.abi == ABI::V1 {
-                let align_offset =
-                    (account.get_data().len() as *const u8).align_offset(self.abi.alignment());
-                self.fill_write(self.abi.account_realloc_padding() + align_offset, 0)
-                    .map_err(|_| InstructionError::InvalidArgument)?;
-            }
-            Ok(vm_data_addr)
-        } else {
-            self.push_region();
-            let vm_data_addr = self.vaddr;
-            if !self.account_data_direct_mapping {
-                self.write_all(account.get_data());
-                self.fill_write(self.abi.account_realloc_padding(), 0)
-                    .map_err(|_| InstructionError::InvalidArgument)?;
-            }
-            let address_space_reserved_for_account = account
-                .get_data()
-                .len()
-                .saturating_add(self.abi.account_realloc_padding());
-            if address_space_reserved_for_account > 0 {
-                if !self.account_data_direct_mapping {
-                    self.push_region();
-                    let region = self.regions.last_mut().unwrap();
-                    modify_memory_region_of_account(account, region);
-                } else {
-                    let new_region = create_memory_region_of_account(account, self.vaddr)?;
-                    self.vaddr += address_space_reserved_for_account as u64;
-                    self.regions.push(new_region);
-                }
-            }
-            if self.abi == ABI::V1 {
-                let align_offset =
-                    (account.get_data().len() as *const u8).align_offset(self.abi.alignment());
-                if !self.account_data_direct_mapping {
-                    self.fill_write(align_offset, 0)
-                        .map_err(|_| InstructionError::InvalidArgument)?;
-                } else {
-                    // The deserialization code is going to align the vm_addr to
-                    // the ABI's alignment. Always add one alignment worth of
-                    // padding and shift the start of the next region, so that once
-                    // vm_addr is aligned, the corresponding host_addr is aligned
-                    // too.
-                    self.fill_write(self.abi.alignment(), 0)
-                        .map_err(|_| InstructionError::InvalidArgument)?;
-                    self.region_start += self.abi.alignment().saturating_sub(align_offset);
-                }
-            }
-            Ok(vm_data_addr)
+        self.push_region();
+        let vm_data_addr = self.vaddr;
+        let address_space_reserved_for_account = account
+            .get_data()
+            .len()
+            .saturating_add(self.abi.account_realloc_padding());
+        if address_space_reserved_for_account > 0 {
+            let new_region = create_memory_region_of_account(account, self.vaddr)?;
+            self.vaddr += address_space_reserved_for_account as u64;
+            self.regions.push(new_region);
         }
+        if self.abi == ABI::V1 {
+            let align_offset =
+                (account.get_data().len() as *const u8).align_offset(self.abi.alignment());
+            // The deserialization code is going to align the vm_addr to
+            // the ABI's alignment. Always add one alignment worth of
+            // padding and shift the start of the next region, so that once
+            // vm_addr is aligned, the corresponding host_addr is aligned
+            // too.
+            self.fill_write(self.abi.alignment(), 0)
+                .map_err(|_| InstructionError::InvalidArgument)?;
+            self.region_start += self.abi.alignment().saturating_sub(align_offset);
+        }
+        Ok(vm_data_addr)
     }
 
     fn push_region(&mut self) {
@@ -253,8 +214,6 @@ pub struct SerializationResult {
 pub fn serialize_parameters(
     instruction_context: &InstructionContext,
     abi: ABI,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
     direct_account_pointers_in_program_input: bool,
 ) -> Result<SerializationResult, InstructionError> {
     let num_ix_accounts = instruction_context.get_number_of_instruction_accounts();
@@ -291,8 +250,6 @@ pub fn serialize_parameters(
                     accounts,
                     instruction_context.get_instruction_data(),
                     &program_id,
-                    virtual_address_space_adjustments,
-                    account_data_direct_mapping,
                 )?;
             Ok(SerializationResult {
                 parameter_bytes,
@@ -306,8 +263,6 @@ pub fn serialize_parameters(
             accounts,
             instruction_context.get_instruction_data(),
             &program_id,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
             // SIMD-0449: only available on ABIv1
             direct_account_pointers_in_program_input,
         ),
@@ -317,27 +272,13 @@ pub fn serialize_parameters(
 pub fn deserialize_parameters(
     instruction_context: &InstructionContext,
     abi: ABI,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
     buffer: &[u8],
     accounts_metadata: &[SerializedAccountMetadata],
 ) -> Result<(), InstructionError> {
     let account_lengths = accounts_metadata.iter().map(|a| a.original_data_len);
     match abi {
-        ABI::V0 => deserialize_parameters_for_abiv0(
-            instruction_context,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-            buffer,
-            account_lengths,
-        ),
-        ABI::V1 => deserialize_parameters_for_abiv1(
-            instruction_context,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-            buffer,
-            account_lengths,
-        ),
+        ABI::V0 => deserialize_parameters_for_abiv0(instruction_context, buffer, account_lengths),
+        ABI::V1 => deserialize_parameters_for_abiv1(instruction_context, buffer, account_lengths),
     }
 }
 
@@ -345,8 +286,6 @@ fn serialize_parameters_for_abiv0(
     accounts: Vec<SerializeAccount>,
     instruction_data: &[u8],
     program_id: &Pubkey,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<
     (
         AlignedMemory<HOST_ALIGN>,
@@ -366,9 +305,7 @@ fn serialize_parameters_for_abiv0(
         match account {
             SerializeAccount::Duplicate(_) => {}
             SerializeAccount::Account(_, account) => {
-                if virtual_address_space_adjustments {
-                    region_capacity += 1 + usize::from(!account.get_data().is_empty());
-                }
+                region_capacity += 1 + usize::from(!account.get_data().is_empty());
                 size += size_of::<u8>() // is_signer
                 + size_of::<u8>() // is_writable
                 + size_of::<Pubkey>() // key
@@ -377,9 +314,6 @@ fn serialize_parameters_for_abiv0(
                 + size_of::<Pubkey>() // owner
                 + size_of::<u8>() // executable
                 + size_of::<u64>(); // rent_epoch
-                if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-                    size += account.get_data().len();
-                }
             }
         }
     }
@@ -387,14 +321,7 @@ fn serialize_parameters_for_abiv0(
          + instruction_data.len() // instruction data
          + size_of::<Pubkey>(); // program id
 
-    let mut s = Serializer::new(
-        size,
-        region_capacity,
-        MM_INPUT_START,
-        ABI_VERSION,
-        virtual_address_space_adjustments,
-        account_data_direct_mapping,
-    );
+    let mut s = Serializer::new(size, region_capacity, MM_INPUT_START, ABI_VERSION);
 
     let mut accounts_metadata: Vec<SerializedAccountMetadata> = Vec::with_capacity(accounts.len());
     s.write::<u64>((accounts.len() as u64).to_le());
@@ -443,8 +370,6 @@ fn serialize_parameters_for_abiv0(
 
 fn deserialize_parameters_for_abiv0<I: IntoIterator<Item = usize>>(
     instruction_context: &InstructionContext,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
     buffer: &[u8],
     account_lengths: I,
 ) -> Result<(), InstructionError> {
@@ -472,27 +397,8 @@ fn deserialize_parameters_for_abiv0<I: IntoIterator<Item = usize>>(
             }
             start += size_of::<u64>() // lamports
                 + size_of::<u64>(); // data length
-            if !virtual_address_space_adjustments {
-                let data = buffer
-                    .get(start..start + pre_len)
-                    .ok_or(InstructionError::InvalidArgument)?;
-                // The redundant check helps to avoid the expensive data comparison if we can
-                match borrowed_account.can_data_be_resized(pre_len) {
-                    Ok(()) => borrowed_account.set_data_from_slice(data)?,
-                    Err(err) if borrowed_account.get_data() != data => return Err(err),
-                    _ => {}
-                }
-            } else if !account_data_direct_mapping && borrowed_account.can_data_be_changed().is_ok()
-            {
-                let data = buffer
-                    .get(start..start + pre_len)
-                    .ok_or(InstructionError::InvalidArgument)?;
-                borrowed_account.set_data_from_slice(data)?;
-            } else if borrowed_account.get_data().len() != pre_len {
+            if borrowed_account.get_data().len() != pre_len {
                 borrowed_account.set_data_length(pre_len)?;
-            }
-            if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-                start += pre_len; // data
             }
             start += size_of::<Pubkey>() // owner
                 + size_of::<u8>() // executable
@@ -506,8 +412,6 @@ fn serialize_parameters_for_abiv1(
     accounts: Vec<SerializeAccount>,
     instruction_data: &[u8],
     program_id: &Pubkey,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
     direct_account_pointers_program_input: bool,
 ) -> Result<SerializationResult, InstructionError> {
     const ABI_VERSION: ABI = ABI::V1;
@@ -520,11 +424,8 @@ fn serialize_parameters_for_abiv1(
         size += 1; // dup
         match account {
             SerializeAccount::Duplicate(_) => size += 7, // padding to 64-bit aligned
-            SerializeAccount::Account(_, account) => {
-                if virtual_address_space_adjustments {
-                    region_capacity += 2;
-                }
-                let data_len = account.get_data().len();
+            SerializeAccount::Account(_, _) => {
+                region_capacity += 2;
                 size += size_of::<u8>() // is_signer
                 + size_of::<u8>() // is_writable
                 + size_of::<u8>() // executable
@@ -533,14 +434,8 @@ fn serialize_parameters_for_abiv1(
                 + size_of::<Pubkey>() // owner
                 + size_of::<u64>()  // lamports
                 + size_of::<u64>()  // data len
-                + size_of::<u64>(); // rent epoch
-                if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-                    size += data_len
-                        + MAX_PERMITTED_DATA_INCREASE
-                        + (data_len as *const u8).align_offset(ABI_VERSION.alignment());
-                } else {
-                    size += ABI_VERSION.alignment();
-                }
+                + size_of::<u64>() // rent epoch
+                + ABI_VERSION.alignment();
             }
         }
     }
@@ -557,14 +452,7 @@ fn serialize_parameters_for_abiv1(
         None
     };
 
-    let mut s = Serializer::new(
-        size,
-        region_capacity,
-        MM_INPUT_START,
-        ABI_VERSION,
-        virtual_address_space_adjustments,
-        account_data_direct_mapping,
-    );
+    let mut s = Serializer::new(size, region_capacity, MM_INPUT_START, ABI_VERSION);
 
     // Serialize into the buffer
     s.write::<u64>((accounts.len() as u64).to_le());
@@ -634,8 +522,6 @@ fn serialize_parameters_for_abiv1(
 
 fn deserialize_parameters_for_abiv1<I: IntoIterator<Item = usize>>(
     instruction_context: &InstructionContext,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
     buffer: &[u8],
     account_lengths: I,
 ) -> Result<(), InstructionError> {
@@ -684,34 +570,10 @@ fn deserialize_parameters_for_abiv1<I: IntoIterator<Item = usize>>(
             {
                 return Err(InstructionError::InvalidRealloc);
             }
-            if !virtual_address_space_adjustments {
-                let data = buffer
-                    .get(start..start + post_len)
-                    .ok_or(InstructionError::InvalidArgument)?;
-                // The redundant check helps to avoid the expensive data comparison if we can
-                match borrowed_account.can_data_be_resized(post_len) {
-                    Ok(()) => borrowed_account.set_data_from_slice(data)?,
-                    Err(err) if borrowed_account.get_data() != data => return Err(err),
-                    _ => {}
-                }
-            } else if !account_data_direct_mapping && borrowed_account.can_data_be_changed().is_ok()
-            {
-                let data = buffer
-                    .get(start..start + post_len)
-                    .ok_or(InstructionError::InvalidArgument)?;
-                borrowed_account.set_data_from_slice(data)?;
-            } else if borrowed_account.get_data().len() != post_len {
+            if borrowed_account.get_data().len() != post_len {
                 borrowed_account.set_data_length(post_len)?;
             }
-            start += if !(virtual_address_space_adjustments && account_data_direct_mapping) {
-                let alignment_offset = (pre_len as *const u8).align_offset(ABI_VERSION.alignment());
-                pre_len // data
-                    .saturating_add(MAX_PERMITTED_DATA_INCREASE) // realloc padding
-                    .saturating_add(alignment_offset)
-            } else {
-                // See Serializer::write_account() as to why we have this
-                ABI_VERSION.alignment()
-            };
+            start += ABI_VERSION.alignment();
             start += size_of::<u64>(); // rent_epoch
             if borrowed_account.get_owner().to_bytes() != owner {
                 // Change the owner at the end so that we are allowed to change the lamports and data before
@@ -783,269 +645,91 @@ mod tests {
             name: &'static str,
         }
 
-        for virtual_address_space_adjustments in [false, true] {
-            for TestCase {
-                num_ix_accounts,
-                append_dup_account,
-                expected_err,
-                name,
-            } in [
-                TestCase {
-                    name: "serialize max accounts with cap",
-                    num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION,
-                    append_dup_account: false,
-                    expected_err: None,
-                },
-                TestCase {
-                    name: "serialize too many accounts with cap",
-                    num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION + 1,
-                    append_dup_account: false,
-                    expected_err: Some(InstructionError::MaxAccountsExceeded),
-                },
-                TestCase {
-                    name: "serialize too many accounts and append dup with cap",
-                    num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION,
-                    append_dup_account: true,
-                    expected_err: Some(InstructionError::MaxAccountsExceeded),
-                },
-            ] {
-                let program_id = solana_pubkey::new_rand();
-                let mut transaction_accounts = vec![(
-                    program_id,
+        for TestCase {
+            num_ix_accounts,
+            append_dup_account,
+            expected_err,
+            name,
+        } in [
+            TestCase {
+                name: "serialize max accounts with cap",
+                num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION,
+                append_dup_account: false,
+                expected_err: None,
+            },
+            TestCase {
+                name: "serialize too many accounts with cap",
+                num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION + 1,
+                append_dup_account: false,
+                expected_err: Some(InstructionError::MaxAccountsExceeded),
+            },
+            TestCase {
+                name: "serialize too many accounts and append dup with cap",
+                num_ix_accounts: MAX_ACCOUNTS_PER_INSTRUCTION,
+                append_dup_account: true,
+                expected_err: Some(InstructionError::MaxAccountsExceeded),
+            },
+        ] {
+            let program_id = solana_pubkey::new_rand();
+            let mut transaction_accounts = vec![(
+                program_id,
+                AccountSharedData::from(Account {
+                    lamports: 0,
+                    data: vec![],
+                    owner: bpf_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }),
+            )];
+            for _ in 0..num_ix_accounts {
+                transaction_accounts.push((
+                    Pubkey::new_unique(),
                     AccountSharedData::from(Account {
                         lamports: 0,
                         data: vec![],
-                        owner: bpf_loader::id(),
-                        executable: true,
+                        owner: program_id,
+                        executable: false,
                         rent_epoch: 0,
                     }),
-                )];
-                for _ in 0..num_ix_accounts {
-                    transaction_accounts.push((
-                        Pubkey::new_unique(),
-                        AccountSharedData::from(Account {
-                            lamports: 0,
-                            data: vec![],
-                            owner: program_id,
-                            executable: false,
-                            rent_epoch: 0,
-                        }),
-                    ));
-                }
+                ));
+            }
 
-                let transaction_accounts_indexes: Vec<IndexOfAccount> =
-                    (0..num_ix_accounts as u16).collect();
-                let mut instruction_accounts =
-                    deduplicated_instruction_accounts(&transaction_accounts_indexes, |_| false);
-                if append_dup_account {
-                    instruction_accounts.push(instruction_accounts.last().cloned().unwrap());
-                }
-                let instruction_data = vec![];
-                let num_transaction_accounts =
-                    transaction_accounts.len().min(MAX_ACCOUNTS_PER_TRANSACTION);
+            let transaction_accounts_indexes: Vec<IndexOfAccount> =
+                (0..num_ix_accounts as u16).collect();
+            let mut instruction_accounts =
+                deduplicated_instruction_accounts(&transaction_accounts_indexes, |_| false);
+            if append_dup_account {
+                instruction_accounts.push(instruction_accounts.last().cloned().unwrap());
+            }
+            let instruction_data = vec![];
+            let num_transaction_accounts =
+                transaction_accounts.len().min(MAX_ACCOUNTS_PER_TRANSACTION);
 
-                with_mock_invoke_context!(
-                    invoke_context,
-                    transaction_context,
-                    transaction_accounts
-                );
-                if instruction_accounts.len() > MAX_ACCOUNTS_PER_INSTRUCTION {
-                    // Oversized instructions are rejected before serialization.
-                    let dedup_map = vec![u8::MAX; num_transaction_accounts];
-                    assert_eq!(
-                        invoke_context
-                            .transaction_context
-                            .configure_instruction_at_index(
-                                0,
-                                0,
-                                instruction_accounts,
-                                dedup_map,
-                                Cow::Owned(instruction_data.clone()),
-                                Some(0),
-                            ),
-                        Err(InstructionError::MaxAccountsExceeded),
-                        "{name} test case failed",
-                    );
-                    continue;
-                }
-                invoke_context
-                    .transaction_context
-                    .configure_top_level_instruction_for_tests(
-                        0,
-                        instruction_accounts,
-                        instruction_data.clone(),
-                    )
-                    .unwrap();
-                invoke_context.push().unwrap();
-                let instruction_context = invoke_context
-                    .transaction_context
-                    .get_current_instruction_context()
-                    .unwrap();
-
-                let serialization_result = serialize_parameters(
-                    &instruction_context,
-                    ABI::V1,
-                    virtual_address_space_adjustments,
-                    false, // account_data_direct_mapping
-                    direct_account_pointers_in_program_input,
-                );
+            with_mock_invoke_context!(invoke_context, transaction_context, transaction_accounts);
+            if instruction_accounts.len() > MAX_ACCOUNTS_PER_INSTRUCTION {
+                // Oversized instructions are rejected before serialization.
+                let dedup_map = vec![u8::MAX; num_transaction_accounts];
                 assert_eq!(
-                    serialization_result.as_ref().err(),
-                    expected_err.as_ref(),
+                    invoke_context
+                        .transaction_context
+                        .configure_instruction_at_index(
+                            0,
+                            0,
+                            instruction_accounts,
+                            dedup_map,
+                            Cow::Owned(instruction_data.clone()),
+                            Some(0),
+                        ),
+                    Err(InstructionError::MaxAccountsExceeded),
                     "{name} test case failed",
                 );
-                if expected_err.is_some() {
-                    continue;
-                }
-
-                let SerializationResult {
-                    parameter_bytes: mut serialized,
-                    regions,
-                    account_pointers_offset,
-                    ..
-                } = serialization_result.unwrap();
-                let mut serialized_regions = unsafe {
-                    // SAFETY: test code, serialize_parameters should be constructing valid regions.
-                    concat_regions(&regions)
-                };
-                let (de_program_id, de_accounts, de_instruction_data) = unsafe {
-                    deserialize(
-                        if !virtual_address_space_adjustments {
-                            serialized.as_slice_mut()
-                        } else {
-                            serialized_regions.as_slice_mut()
-                        }
-                        .first_mut()
-                        .unwrap() as *mut u8,
-                    )
-                };
-                assert_eq!(de_program_id, &program_id);
-                assert_eq!(de_instruction_data, &instruction_data);
-                assert_eq!(
-                    direct_account_pointers_in_program_input,
-                    account_pointers_offset.is_some()
-                );
-                for account_info in de_accounts {
-                    let index_in_transaction = invoke_context
-                        .transaction_context
-                        .find_index_of_account(account_info.key)
-                        .unwrap();
-                    let account = invoke_context
-                        .transaction_context
-                        .accounts()
-                        .try_borrow(index_in_transaction)
-                        .unwrap();
-                    assert_eq!(account.lamports(), account_info.lamports());
-                    assert_eq!(account.data(), &account_info.data.borrow()[..]);
-                    assert_eq!(account.owner(), account_info.owner);
-                    assert_eq!(account.executable(), account_info.executable);
-                    #[allow(deprecated)]
-                    {
-                        // Using the sdk entrypoint, the rent-epoch is skipped
-                        assert_eq!(0, account_info._unused);
-                    }
-                }
+                continue;
             }
-        }
-    }
-
-    #[test_case(false; "direct_account_pointers_in_program_input disabled")]
-    #[test_case(true; "direct_account_pointers_in_program_input enabled")]
-    fn test_serialize_parameters(direct_account_pointers_in_program_input: bool) {
-        for virtual_address_space_adjustments in [false, true] {
-            let program_id = solana_pubkey::new_rand();
-            let transaction_accounts = vec![
-                (
-                    program_id,
-                    AccountSharedData::from(Account {
-                        lamports: 0,
-                        data: vec![],
-                        owner: bpf_loader::id(),
-                        executable: true,
-                        rent_epoch: 0,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 1,
-                        data: vec![1u8, 2, 3, 4, 5],
-                        owner: bpf_loader::id(),
-                        executable: false,
-                        rent_epoch: 100,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 2,
-                        data: vec![11u8, 12, 13, 14, 15, 16, 17, 18, 19],
-                        owner: bpf_loader::id(),
-                        executable: true,
-                        rent_epoch: 200,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 3,
-                        data: vec![],
-                        owner: bpf_loader::id(),
-                        executable: false,
-                        rent_epoch: 3100,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 4,
-                        data: vec![1u8, 2, 3, 4, 5],
-                        owner: bpf_loader::id(),
-                        executable: false,
-                        rent_epoch: 100,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 5,
-                        data: vec![11u8, 12, 13, 14, 15, 16, 17, 18, 19],
-                        owner: bpf_loader::id(),
-                        executable: true,
-                        rent_epoch: 200,
-                    }),
-                ),
-                (
-                    solana_pubkey::new_rand(),
-                    AccountSharedData::from(Account {
-                        lamports: 6,
-                        data: vec![],
-                        owner: bpf_loader::id(),
-                        executable: false,
-                        rent_epoch: 3100,
-                    }),
-                ),
-                (
-                    program_id,
-                    AccountSharedData::from(Account {
-                        lamports: 0,
-                        data: vec![],
-                        owner: bpf_loader_deprecated::id(),
-                        executable: true,
-                        rent_epoch: 0,
-                    }),
-                ),
-            ];
-            let instruction_accounts =
-                deduplicated_instruction_accounts(&[1, 1, 2, 3, 4, 4, 5, 6], |index| index >= 4);
-            let instruction_data = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-            let original_accounts = transaction_accounts.clone();
-            with_mock_invoke_context!(invoke_context, transaction_context, transaction_accounts);
             invoke_context
                 .transaction_context
                 .configure_top_level_instruction_for_tests(
                     0,
-                    instruction_accounts.clone(),
+                    instruction_accounts,
                     instruction_data.clone(),
                 )
                 .unwrap();
@@ -1055,47 +739,35 @@ mod tests {
                 .get_current_instruction_context()
                 .unwrap();
 
-            // check serialize_parameters_for_abiv1
-            let SerializationResult {
-                parameter_bytes: mut serialized,
-                regions,
-                accounts_metadata,
-                account_pointers_offset,
-                ..
-            } = serialize_parameters(
+            let serialization_result = serialize_parameters(
                 &instruction_context,
                 ABI::V1,
-                virtual_address_space_adjustments,
-                false, // account_data_direct_mapping
                 direct_account_pointers_in_program_input,
-            )
-            .unwrap();
+            );
+            assert_eq!(
+                serialization_result.as_ref().err(),
+                expected_err.as_ref(),
+                "{name} test case failed",
+            );
+            if expected_err.is_some() {
+                continue;
+            }
 
+            let SerializationResult {
+                parameter_bytes: _serialized, // Has to be retained as backing memory
+                regions,
+                account_pointers_offset,
+                ..
+            } = serialization_result.unwrap();
             let mut serialized_regions = unsafe {
                 // SAFETY: test code, serialize_parameters should be constructing valid regions.
                 concat_regions(&regions)
             };
-            if !virtual_address_space_adjustments {
-                assert_eq!(serialized.as_slice(), serialized_regions.as_slice());
-            }
             let (de_program_id, de_accounts, de_instruction_data) = unsafe {
-                deserialize(
-                    if !virtual_address_space_adjustments {
-                        serialized.as_slice_mut()
-                    } else {
-                        serialized_regions.as_slice_mut()
-                    }
-                    .first_mut()
-                    .unwrap() as *mut u8,
-                )
+                deserialize(serialized_regions.as_slice_mut().first_mut().unwrap() as *mut u8)
             };
-
-            assert_eq!(&program_id, de_program_id);
-            assert_eq!(instruction_data, de_instruction_data);
-            assert_eq!(
-                (de_instruction_data.first().unwrap() as *const u8).align_offset(BPF_ALIGN_OF_U128),
-                0
-            );
+            assert_eq!(de_program_id, &program_id);
+            assert_eq!(de_instruction_data, &instruction_data);
             assert_eq!(
                 direct_account_pointers_in_program_input,
                 account_pointers_offset.is_some()
@@ -1119,130 +791,273 @@ mod tests {
                     // Using the sdk entrypoint, the rent-epoch is skipped
                     assert_eq!(0, account_info._unused);
                 }
-
-                assert_eq!(
-                    (*account_info.lamports.borrow() as *const u64).align_offset(BPF_ALIGN_OF_U128),
-                    0
-                );
-                assert_eq!(
-                    account_info
-                        .data
-                        .borrow()
-                        .as_ptr()
-                        .align_offset(BPF_ALIGN_OF_U128),
-                    0
-                );
             }
+        }
+    }
 
-            deserialize_parameters(
-                &instruction_context,
-                ABI::V1,
-                virtual_address_space_adjustments,
-                false, // account_data_direct_mapping
-                serialized.as_slice(),
-                &accounts_metadata,
+    #[test_case(false; "direct_account_pointers_in_program_input disabled")]
+    #[test_case(true; "direct_account_pointers_in_program_input enabled")]
+    fn test_serialize_parameters(direct_account_pointers_in_program_input: bool) {
+        let program_id = solana_pubkey::new_rand();
+        let transaction_accounts = vec![
+            (
+                program_id,
+                AccountSharedData::from(Account {
+                    lamports: 0,
+                    data: vec![],
+                    owner: bpf_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 1,
+                    data: vec![1u8, 2, 3, 4, 5],
+                    owner: bpf_loader::id(),
+                    executable: false,
+                    rent_epoch: 100,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 2,
+                    data: vec![11u8, 12, 13, 14, 15, 16, 17, 18, 19],
+                    owner: bpf_loader::id(),
+                    executable: true,
+                    rent_epoch: 200,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 3,
+                    data: vec![],
+                    owner: bpf_loader::id(),
+                    executable: false,
+                    rent_epoch: 3100,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 4,
+                    data: vec![1u8, 2, 3, 4, 5],
+                    owner: bpf_loader::id(),
+                    executable: false,
+                    rent_epoch: 100,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 5,
+                    data: vec![11u8, 12, 13, 14, 15, 16, 17, 18, 19],
+                    owner: bpf_loader::id(),
+                    executable: true,
+                    rent_epoch: 200,
+                }),
+            ),
+            (
+                solana_pubkey::new_rand(),
+                AccountSharedData::from(Account {
+                    lamports: 6,
+                    data: vec![],
+                    owner: bpf_loader::id(),
+                    executable: false,
+                    rent_epoch: 3100,
+                }),
+            ),
+            (
+                program_id,
+                AccountSharedData::from(Account {
+                    lamports: 0,
+                    data: vec![],
+                    owner: bpf_loader_deprecated::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }),
+            ),
+        ];
+        let instruction_accounts =
+            deduplicated_instruction_accounts(&[1, 1, 2, 3, 4, 4, 5, 6], |index| index >= 4);
+        let instruction_data = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let original_accounts = transaction_accounts.clone();
+        with_mock_invoke_context!(invoke_context, transaction_context, transaction_accounts);
+        invoke_context
+            .transaction_context
+            .configure_top_level_instruction_for_tests(
+                0,
+                instruction_accounts.clone(),
+                instruction_data.clone(),
             )
             .unwrap();
-            for (index_in_transaction, (_key, original_account)) in
-                original_accounts.iter().enumerate()
-            {
-                let account = invoke_context
-                    .transaction_context
-                    .accounts()
-                    .try_borrow(index_in_transaction as IndexOfAccount)
-                    .unwrap();
-                assert_eq!(&*account, original_account);
-            }
+        invoke_context.push().unwrap();
+        let instruction_context = invoke_context
+            .transaction_context
+            .get_current_instruction_context()
+            .unwrap();
 
-            invoke_context.pop().unwrap();
-            // check serialize_parameters_for_abiv0
-            invoke_context
+        // check serialize_parameters_for_abiv1
+        let SerializationResult {
+            parameter_bytes: serialized,
+            regions,
+            accounts_metadata,
+            account_pointers_offset,
+            ..
+        } = serialize_parameters(
+            &instruction_context,
+            ABI::V1,
+            direct_account_pointers_in_program_input,
+        )
+        .unwrap();
+
+        let mut serialized_regions = unsafe {
+            // SAFETY: test code, serialize_parameters should be constructing valid regions.
+            concat_regions(&regions)
+        };
+        let (de_program_id, de_accounts, de_instruction_data) = unsafe {
+            deserialize(serialized_regions.as_slice_mut().first_mut().unwrap() as *mut u8)
+        };
+
+        assert_eq!(&program_id, de_program_id);
+        assert_eq!(instruction_data, de_instruction_data);
+        assert_eq!(
+            (de_instruction_data.first().unwrap() as *const u8).align_offset(BPF_ALIGN_OF_U128),
+            0
+        );
+        assert_eq!(
+            direct_account_pointers_in_program_input,
+            account_pointers_offset.is_some()
+        );
+        for account_info in de_accounts {
+            let index_in_transaction = invoke_context
                 .transaction_context
-                .configure_top_level_instruction_for_tests(
-                    7,
-                    instruction_accounts,
-                    instruction_data.clone(),
-                )
+                .find_index_of_account(account_info.key)
                 .unwrap();
-            invoke_context.push().unwrap();
-            let instruction_context = invoke_context
+            let account = invoke_context
                 .transaction_context
-                .get_current_instruction_context()
+                .accounts()
+                .try_borrow(index_in_transaction)
                 .unwrap();
-
-            let SerializationResult {
-                parameter_bytes: mut serialized,
-                regions,
-                accounts_metadata: account_lengths,
-                account_pointers_offset,
-                ..
-            } = serialize_parameters(
-                &instruction_context,
-                ABI::V0,
-                virtual_address_space_adjustments,
-                false, // account_data_direct_mapping
-                direct_account_pointers_in_program_input,
-            )
-            .unwrap();
-            let mut serialized_regions = unsafe {
-                // SAFETY: test code, serialize_parameters should be constructing valid regions.
-                concat_regions(&regions)
-            };
-
-            let (de_program_id, de_accounts, de_instruction_data) = unsafe {
-                deserialize_for_abiv0(
-                    if !virtual_address_space_adjustments {
-                        serialized.as_slice_mut()
-                    } else {
-                        serialized_regions.as_slice_mut()
-                    }
-                    .first_mut()
-                    .unwrap() as *mut u8,
-                )
-            };
-            assert_eq!(&program_id, de_program_id);
-            assert_eq!(instruction_data, de_instruction_data);
-            // abiv0 does not support direct account pointers in program input.
-            assert!(account_pointers_offset.is_none());
-            for account_info in de_accounts {
-                let index_in_transaction = invoke_context
-                    .transaction_context
-                    .find_index_of_account(account_info.key)
-                    .unwrap();
-                let account = invoke_context
-                    .transaction_context
-                    .accounts()
-                    .try_borrow(index_in_transaction)
-                    .unwrap();
-                assert_eq!(account.lamports(), account_info.lamports());
-                assert_eq!(account.data(), &account_info.data.borrow()[..]);
-                assert_eq!(account.owner(), account_info.owner);
-                assert_eq!(account.executable(), account_info.executable);
-                #[allow(deprecated)]
-                {
-                    assert_eq!(u64::MAX, account_info._unused);
-                }
-            }
-
-            deserialize_parameters(
-                &instruction_context,
-                ABI::V0,
-                virtual_address_space_adjustments,
-                false, // account_data_direct_mapping
-                serialized.as_slice(),
-                &account_lengths,
-            )
-            .unwrap();
-            for (index_in_transaction, (_key, original_account)) in
-                original_accounts.iter().enumerate()
+            assert_eq!(account.lamports(), account_info.lamports());
+            assert_eq!(account.data(), &account_info.data.borrow()[..]);
+            assert_eq!(account.owner(), account_info.owner);
+            assert_eq!(account.executable(), account_info.executable);
+            #[allow(deprecated)]
             {
-                let account = invoke_context
-                    .transaction_context
-                    .accounts()
-                    .try_borrow(index_in_transaction as IndexOfAccount)
-                    .unwrap();
-                assert_eq!(&*account, original_account);
+                // Using the sdk entrypoint, the rent-epoch is skipped
+                assert_eq!(0, account_info._unused);
             }
+
+            assert_eq!(
+                (*account_info.lamports.borrow() as *const u64).align_offset(BPF_ALIGN_OF_U128),
+                0
+            );
+            assert_eq!(
+                account_info
+                    .data
+                    .borrow()
+                    .as_ptr()
+                    .align_offset(BPF_ALIGN_OF_U128),
+                0
+            );
+        }
+
+        deserialize_parameters(
+            &instruction_context,
+            ABI::V1,
+            serialized.as_slice(),
+            &accounts_metadata,
+        )
+        .unwrap();
+        for (index_in_transaction, (_key, original_account)) in original_accounts.iter().enumerate()
+        {
+            let account = invoke_context
+                .transaction_context
+                .accounts()
+                .try_borrow(index_in_transaction as IndexOfAccount)
+                .unwrap();
+            assert_eq!(&*account, original_account);
+        }
+
+        invoke_context.pop().unwrap();
+        // check serialize_parameters_for_abiv0
+        invoke_context
+            .transaction_context
+            .configure_top_level_instruction_for_tests(
+                7,
+                instruction_accounts,
+                instruction_data.clone(),
+            )
+            .unwrap();
+        invoke_context.push().unwrap();
+        let instruction_context = invoke_context
+            .transaction_context
+            .get_current_instruction_context()
+            .unwrap();
+
+        let SerializationResult {
+            parameter_bytes: serialized,
+            regions,
+            accounts_metadata: account_lengths,
+            account_pointers_offset,
+            ..
+        } = serialize_parameters(
+            &instruction_context,
+            ABI::V0,
+            direct_account_pointers_in_program_input,
+        )
+        .unwrap();
+        let mut serialized_regions = unsafe {
+            // SAFETY: test code, serialize_parameters should be constructing valid regions.
+            concat_regions(&regions)
+        };
+
+        let (de_program_id, de_accounts, de_instruction_data) = unsafe {
+            deserialize_for_abiv0(serialized_regions.as_slice_mut().first_mut().unwrap() as *mut u8)
+        };
+        assert_eq!(&program_id, de_program_id);
+        assert_eq!(instruction_data, de_instruction_data);
+        // abiv0 does not support direct account pointers in program input.
+        assert!(account_pointers_offset.is_none());
+        for account_info in de_accounts {
+            let index_in_transaction = invoke_context
+                .transaction_context
+                .find_index_of_account(account_info.key)
+                .unwrap();
+            let account = invoke_context
+                .transaction_context
+                .accounts()
+                .try_borrow(index_in_transaction)
+                .unwrap();
+            assert_eq!(account.lamports(), account_info.lamports());
+            assert_eq!(account.data(), &account_info.data.borrow()[..]);
+            assert_eq!(account.owner(), account_info.owner);
+            assert_eq!(account.executable(), account_info.executable);
+            #[allow(deprecated)]
+            {
+                assert_eq!(u64::MAX, account_info._unused);
+            }
+        }
+
+        deserialize_parameters(
+            &instruction_context,
+            ABI::V0,
+            serialized.as_slice(),
+            &account_lengths,
+        )
+        .unwrap();
+        for (index_in_transaction, (_key, original_account)) in original_accounts.iter().enumerate()
+        {
+            let account = invoke_context
+                .transaction_context
+                .accounts()
+                .try_borrow(index_in_transaction as IndexOfAccount)
+                .unwrap();
+            assert_eq!(&*account, original_account);
         }
     }
 
@@ -1354,8 +1169,6 @@ mod tests {
         } = serialize_parameters(
             &instruction_context,
             ABI::V1,
-            true,
-            false, // account_data_direct_mapping
             direct_account_pointers_in_program_input,
         )
         .unwrap();
@@ -1394,8 +1207,6 @@ mod tests {
         } = serialize_parameters(
             &instruction_context,
             ABI::V0,
-            true,
-            false, // account_data_direct_mapping
             direct_account_pointers_in_program_input,
         )
         .unwrap();
@@ -1822,8 +1633,6 @@ mod tests {
         } = crate::serialization::serialize_parameters(
             &instruction_context,
             ABI::V1,
-            true,  // virtual_address_space_adjustments
-            false, // account_data_direct_mapping
             false, // direct_account_pointers_in_program_input
         )
         .unwrap();
@@ -1886,8 +1695,6 @@ mod tests {
         } = serialize_parameters(
             &instruction_context,
             abi,
-            true,  // virtual_address_space_adjustments
-            true,  // account_data_direct_mapping
             false, // direct_account_pointers_in_program_input
         )
         .unwrap();

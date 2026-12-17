@@ -44,8 +44,6 @@ pub fn push_and_serialize_parameters<'ix_data>(
     serialize_parameters(
         &instruction_context,
         abi,
-        feature_set.virtual_address_space_adjustments,
-        feature_set.account_data_direct_mapping,
         feature_set.direct_account_pointers_in_program_input,
     )
     .map(
