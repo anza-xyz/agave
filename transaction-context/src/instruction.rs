@@ -9,10 +9,10 @@ use {
         },
         vm_slice::VmSlice,
     },
+    smallvec::SmallVec,
     solana_account::ReadableAccount,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
-    std::collections::HashSet,
 };
 
 /// Instruction shared between runtime and programs.
@@ -249,12 +249,12 @@ impl<'a> InstructionContext<'a, '_> {
             .is_writable())
     }
 
-    /// Calculates the set of all keys of signer instruction accounts in this Instruction
-    pub fn get_signers(&self) -> Result<HashSet<Pubkey>, InstructionError> {
-        let mut result = HashSet::new();
+    /// Returns the keys of signer instruction accounts in this Instruction, possibly with duplicates
+    pub fn get_signers(&self) -> Result<SmallVec<[Pubkey; 4]>, InstructionError> {
+        let mut result = SmallVec::new();
         for instruction_account in self.instruction_accounts.iter() {
             if instruction_account.is_signer() {
-                result.insert(
+                result.push(
                     *self
                         .transaction_context
                         .get_key_of_account_at_index(instruction_account.index_in_transaction)?,

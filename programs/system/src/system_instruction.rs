@@ -14,7 +14,6 @@ use {
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
     },
-    std::collections::HashSet,
 };
 
 /// Addition that returns [`InstructionError::InsufficientFunds`] on overflow.
@@ -24,7 +23,7 @@ fn checked_add(a: u64, b: u64) -> Result<u64, InstructionError> {
 
 pub fn advance_nonce_account(
     account: &mut BorrowedInstructionAccount,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
 ) -> Result<(), InstructionError> {
     if !account.is_writable() {
@@ -82,7 +81,7 @@ pub(crate) fn withdraw_nonce_account(
     lamports: u64,
     to_account_index: IndexOfAccount,
     rent: &Rent,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
     instruction_context: &InstructionContext,
 ) -> Result<(), InstructionError> {
@@ -213,7 +212,7 @@ pub(crate) fn initialize_nonce_account(
 pub(crate) fn authorize_nonce_account(
     account: &mut BorrowedInstructionAccount,
     nonce_authority: &Pubkey,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
 ) -> Result<(), InstructionError> {
     if !account.is_writable() {
@@ -226,7 +225,7 @@ pub(crate) fn authorize_nonce_account(
     }
     match account
         .get_state::<Versions>()?
-        .authorize(signers, *nonce_authority)
+        .authorize(&signers.iter().copied().collect(), *nonce_authority)
     {
         Ok(versions) => account.set_state(&versions),
         Err(AuthorizeNonceError::Uninitialized) => {
@@ -333,8 +332,7 @@ mod test {
             authority: *nonce_account.get_key(),
             ..nonce::state::Data::default()
         };
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let versions = nonce_account.get_state::<Versions>().unwrap();
         // New is in Uninitialzed state
         assert_eq!(versions.state(), &State::Uninitialized);
@@ -435,7 +433,7 @@ mod test {
         );
         assert_eq!(versions.state(), &State::Initialized(data));
         // Nonce account did not sign
-        let signers = HashSet::new();
+        let signers = Vec::new();
         set_invoke_context_blockhash!(invoke_context, 0);
         let result = advance_nonce_account(&mut nonce_account, &signers, &invoke_context);
         assert_eq!(result, Err(InstructionError::MissingRequiredSignature));
@@ -453,8 +451,7 @@ mod test {
         let mut nonce_account = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 63);
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
@@ -474,8 +471,7 @@ mod test {
         let mut nonce_account = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 63);
         let result = advance_nonce_account(&mut nonce_account, &signers, &invoke_context);
         assert_eq!(result, Err(InstructionError::InvalidAccountData));
@@ -496,13 +492,10 @@ mod test {
         let nonce_authority = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX + 1)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
         set_invoke_context_blockhash!(invoke_context, 63);
         let authorized = *nonce_authority.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(authorized);
+        let signers = vec![authorized];
         set_invoke_context_blockhash!(invoke_context, 31);
         let result = advance_nonce_account(&mut nonce_account, &signers, &invoke_context);
         assert_eq!(result, Ok(()));
@@ -523,8 +516,7 @@ mod test {
         let nonce_authority = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX + 1)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 63);
         let authorized = *nonce_authority.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
@@ -549,8 +541,7 @@ mod test {
             .unwrap();
         let versions = nonce_account.get_state::<Versions>().unwrap();
         assert_eq!(versions.state(), &State::Uninitialized);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 0);
         let withdraw_lamports = nonce_account.get_lamports();
         let expect_from_lamports = nonce_account.get_lamports() - withdraw_lamports;
@@ -596,7 +587,7 @@ mod test {
             .unwrap();
         let versions = nonce_account.get_state::<Versions>().unwrap();
         assert_eq!(versions.state(), &State::Uninitialized);
-        let signers = HashSet::new();
+        let signers = Vec::new();
         set_invoke_context_blockhash!(invoke_context, 0);
         let withdraw_lamports = nonce_account.get_lamports();
         drop(nonce_account);
@@ -627,8 +618,7 @@ mod test {
             .unwrap();
         let versions = nonce_account.get_state::<Versions>().unwrap();
         assert_eq!(versions.state(), &State::Uninitialized);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 0);
         let withdraw_lamports = nonce_account.get_lamports() + 1;
         drop(nonce_account);
@@ -659,8 +649,7 @@ mod test {
         let to_account = instruction_context
             .try_borrow_instruction_account(WITHDRAW_TO_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 0);
         let withdraw_lamports = nonce_account.get_lamports() / 2;
         let from_expect_lamports = nonce_account.get_lamports() - withdraw_lamports;
@@ -729,8 +718,7 @@ mod test {
         let to_account = instruction_context
             .try_borrow_instruction_account(WITHDRAW_TO_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 31);
         let authority = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authority, &rent, &invoke_context).unwrap();
@@ -821,8 +809,7 @@ mod test {
         set_invoke_context_blockhash!(invoke_context, 0);
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let withdraw_lamports = nonce_account.get_lamports();
         drop(nonce_account);
         drop(to_account);
@@ -854,8 +841,7 @@ mod test {
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
         set_invoke_context_blockhash!(invoke_context, 63);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let withdraw_lamports = nonce_account.get_lamports() + 1;
         drop(nonce_account);
         let result = withdraw_nonce_account(
@@ -886,8 +872,7 @@ mod test {
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
         set_invoke_context_blockhash!(invoke_context, 63);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let withdraw_lamports = 42 + 1;
         drop(nonce_account);
         let result = withdraw_nonce_account(
@@ -918,8 +903,7 @@ mod test {
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
         set_invoke_context_blockhash!(invoke_context, 63);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let withdraw_lamports = u64::MAX - 54;
         drop(nonce_account);
         let result = withdraw_nonce_account(
@@ -948,8 +932,6 @@ mod test {
             .unwrap();
         let versions = nonce_account.get_state::<Versions>().unwrap();
         assert_eq!(versions.state(), &State::Uninitialized);
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
         set_invoke_context_blockhash!(invoke_context, 0);
         let authorized = *nonce_account.get_key();
         let result =
@@ -1019,8 +1001,7 @@ mod test {
         let mut nonce_account = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 31);
         let authorized = *nonce_account.get_key();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
@@ -1049,8 +1030,7 @@ mod test {
         let mut nonce_account = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         let result = authorize_nonce_account(
             &mut nonce_account,
             &Pubkey::default(),
@@ -1072,8 +1052,7 @@ mod test {
         let mut nonce_account = instruction_context
             .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
             .unwrap();
-        let mut signers = HashSet::new();
-        signers.insert(*nonce_account.get_key());
+        let signers = vec![*nonce_account.get_key()];
         set_invoke_context_blockhash!(invoke_context, 31);
         let authorized = Pubkey::default();
         initialize_nonce_account(&mut nonce_account, &authorized, &rent, &invoke_context).unwrap();
@@ -1096,8 +1075,6 @@ mod test {
             let mut nonce_account = instruction_context
                 .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
                 .unwrap();
-            let mut signers = HashSet::new();
-            signers.insert(nonce_account.get_key());
             let versions: Versions = nonce_account.get_state().unwrap();
             // New is in Uninitialzed state
             assert_eq!(versions.state(), &State::Uninitialized);
@@ -1158,8 +1135,6 @@ mod test {
             let mut nonce_account = instruction_context
                 .try_borrow_instruction_account(NONCE_ACCOUNT_INDEX)
                 .unwrap();
-            let mut signers = HashSet::new();
-            signers.insert(nonce_account.get_key());
             let versions: Versions = nonce_account.get_state().unwrap();
             // New is in Uninitialzed state
             assert_eq!(versions.state(), &State::Uninitialized);
