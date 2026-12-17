@@ -11,10 +11,10 @@ pub use {
         TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionDetails,
         TransactionStatus, TransactionStatusMeta, TransactionTokenBalance, UiAccountsList,
         UiAddressTableLookup, UiCompiledInstruction, UiConfirmedBlock, UiInnerInstructions,
-        UiInstruction, UiLoadedAddresses, UiMessage, UiParsedInstruction, UiParsedMessage,
-        UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiTransaction,
-        UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
-        UiTransactionTokenBalance, option_serializer,
+        UiInstruction, UiInstructionData, UiInstructionDataTag, UiLoadedAddresses, UiMessage,
+        UiParsedInstruction, UiParsedMessage, UiPartiallyDecodedInstruction, UiRawMessage,
+        UiReturnDataEncoding, UiTransaction, UiTransactionEncoding, UiTransactionReturnData,
+        UiTransactionStatusMeta, UiTransactionTokenBalance, option_serializer,
     },
 };
 use {
@@ -104,7 +104,7 @@ fn make_ui_partially_decoded_instruction(
             .iter()
             .map(|&i| account_keys[i as usize].to_string())
             .collect(),
-        data: base58::encode(&instruction.data),
+        data: UiInstructionData::LegacyBase58(base58::encode(&instruction.data)),
         stack_height,
     }
 }
