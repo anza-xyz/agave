@@ -1,6 +1,8 @@
 use {
-    super::*, crate::translate_mut,
-    solana_program_runtime::execution_budget::SVMTransactionExecutionCost, solana_sbpf::ebpf,
+    super::*,
+    crate::{translate, translate_mut},
+    solana_program_runtime::execution_budget::SVMTransactionExecutionCost,
+    solana_sbpf::ebpf,
     solana_sysvar_id::SysvarId,
 };
 
@@ -235,8 +237,11 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetSysvar {
         }
 
         // Abort: "Not all bytes in VM memory range `[sysvar_id, sysvar_id + 32)` are readable."
-        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let sysvar_id = translate_type::<Pubkey>(memory_mapping, sysvar_id_addr, abi)?;
+        translate!(
+            invoke_context,
+            abi,
+            let sysvar_id: (&Pubkey) = map(sysvar_id_addr)?;
+        );
 
         // Abort: "`offset + length` is not in `[0, 2^64)`."
         let offset_length = offset
