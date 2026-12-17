@@ -72,7 +72,6 @@ solana-lattice-hash = { workspace = true }
 solana-measure = { workspace = true }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
-solana-nohash-hasher = { workspace = true }
 solana-nonce = { workspace = true }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-rent = { workspace = true, optional = true }

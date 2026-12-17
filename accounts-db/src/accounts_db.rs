@@ -83,7 +83,6 @@ use {
         lt_hash::{self, BufferingHasher, LtHash, SingleLtHashUpdater},
     },
     solana_measure::{measure::Measure, measure_us},
-    solana_nohash_hasher::{IntMap, IntSet},
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
     std::{
         borrow::Cow,
@@ -524,8 +523,8 @@ impl IsZeroLamport for Account {
 pub type AtomicAccountsFileId = AtomicU32;
 pub type AccountsFileId = u32;
 
-type SlotOffsets = IntMap<Slot, IntSet<Offset>>;
-type ShrinkCandidates = IntSet<Slot>;
+type SlotOffsets = ahash::HashMap<Slot, ahash::HashSet<Offset>>;
+type ShrinkCandidates = ahash::HashSet<Slot>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PopulateReadCache {
@@ -1006,7 +1005,7 @@ impl AccountsDb {
     fn queue_shrink_candidates(&self, slots: impl IntoIterator<Item = Slot>) -> usize {
         let candidates = slots
             .into_iter()
-            .collect::<IntSet<_>>()
+            .collect::<ahash::HashSet<_>>()
             .into_iter()
             .filter(|slot| {
                 self.storage
@@ -1615,7 +1614,7 @@ impl AccountsDb {
         reclaims: I,
         purge_stats: &PurgeStats,
         mark_accounts_obsolete: MarkAccountsObsolete,
-    ) -> IntSet<Slot>
+    ) -> ahash::HashSet<Slot>
     where
         I: Iterator<Item = &'a (Slot, AccountInfo)>,
     {
@@ -1627,7 +1626,7 @@ impl AccountsDb {
 
     // Must be kept private!, does sensitive cleanup that should only be called from
     // supported pipelines in AccountsDb
-    fn process_dead_slots(&self, dead_slots: &IntSet<Slot>, purge_stats: &PurgeStats) {
+    fn process_dead_slots(&self, dead_slots: &ahash::HashSet<Slot>, purge_stats: &PurgeStats) {
         if dead_slots.is_empty() {
             return;
         }
@@ -1765,7 +1764,7 @@ impl AccountsDb {
         // Get a set of all obsolete offsets
         // Slot is not needed, as all obsolete accounts can be considered
         // dead for shrink. Zero lamport accounts are not marked obsolete
-        let obsolete_offsets: IntSet<_> = store
+        let obsolete_offsets: ahash::HashSet<_> = store
             .obsolete_accounts_read_lock()
             .filter_obsolete_accounts(None)
             .map(|(offset, _)| offset)
@@ -2046,7 +2045,10 @@ impl AccountsDb {
         &self,
         shrink_slots: &ShrinkCandidates,
         shrink_ratio: f64,
-    ) -> (IntMap<Slot, Arc<AccountStorageEntry>>, ShrinkCandidates) {
+    ) -> (
+        ahash::HashMap<Slot, Arc<AccountStorageEntry>>,
+        ShrinkCandidates,
+    ) {
         struct StoreUsageInfo {
             slot: Slot,
             alive_ratio: f64,
@@ -2085,7 +2087,7 @@ impl AccountsDb {
 
         // Working from the beginning of store_usage which are the most sparse and see when we can stop
         // shrinking while still achieving the overall goals.
-        let mut shrink_slots = IntMap::default();
+        let mut shrink_slots = ahash::HashMap::default();
         let mut shrink_slots_next_batch = ShrinkCandidates::default();
         for store_usage in &store_usages {
             let store = &store_usage.store;
@@ -2742,7 +2744,7 @@ impl AccountsDb {
                 let dead_slots =
                     self.handle_reclaims(reclaims.iter(), purge_stats, MarkAccountsObsolete::No);
                 // Ensure the expected slot is marked dead
-                assert_eq!(dead_slots, IntSet::from_iter(iter::once(remove_slot)));
+                assert_eq!(dead_slots, iter::once(remove_slot).collect());
             } else if storage.has_only_tombstones() {
                 // A tombstone-only storage has no index entries to reclaim, so purge it directly
                 self.purge_dead_slots_from_storage(iter::once(&remove_slot), purge_stats);
@@ -3056,8 +3058,8 @@ impl AccountsDb {
     fn select_pubkeys_to_store(
         &self,
         flushed_roots: &BTreeMap<Slot, BankId>,
-    ) -> IntMap<Slot, PubkeysToStore> {
-        let mut pubkeys_to_store = IntMap::with_capacity(flushed_roots.len());
+    ) -> ahash::HashMap<Slot, PubkeysToStore> {
+        let mut pubkeys_to_store = ahash::HashMap::with_capacity(flushed_roots.len());
 
         // Presize the dedup set from the newest root (flushed first), doubled to leave room
         // for unique accounts contributed by older roots.
@@ -3589,7 +3591,7 @@ impl AccountsDb {
         &'a self,
         reclaims: I,
         mark_accounts_obsolete: MarkAccountsObsolete,
-    ) -> IntSet<Slot>
+    ) -> ahash::HashSet<Slot>
     where
         I: Iterator<Item = &'a (Slot, AccountInfo)>,
     {
@@ -3597,7 +3599,7 @@ impl AccountsDb {
 
         assert!(self.storage.no_shrink_in_progress());
 
-        let mut dead_slots = IntSet::default();
+        let mut dead_slots = ahash::HashSet::default();
         let mut measure = Measure::start("remove");
         for (slot, account_info) in reclaims {
             reclaimed_offsets

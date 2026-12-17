@@ -5914,7 +5914,6 @@ dependencies = [
  "solana-measure",
  "solana-message",
  "solana-metrics",
- "solana-nohash-hasher",
  "solana-nonce",
  "solana-pubkey 4.4.0",
  "solana-rent",
