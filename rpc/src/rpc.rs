@@ -4060,7 +4060,7 @@ pub mod tests {
         jsonrpc_core::{ErrorCode, MetaIoHandler, Output, Response, Value, futures},
         jsonrpc_core_client::transports::local,
         serde::de::DeserializeOwned,
-        solana_account::{Account, WritableAccount, state_traits::StateMutWincode as _},
+        solana_account::{Account, state_traits::StateMutWincode as _},
         solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
@@ -4129,8 +4129,8 @@ pub mod tests {
         },
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
-            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
-            handler::{VoteStateHandler, VoteStateVersionsInline},
+            Lockout, MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit,
+            VoteStateVersions,
         },
         spl_token_2022_interface::{
             extension::{
@@ -4142,7 +4142,7 @@ pub mod tests {
         },
         std::{
             borrow::Cow,
-            collections::{HashMap, HashSet},
+            collections::{HashMap, HashSet, VecDeque},
             net::Ipv4Addr,
             num::NonZero,
         },
@@ -8475,20 +8475,16 @@ pub mod tests {
             bank = rpc.advance_bank_to_confirmed_slot(bank.slot() + 1);
             for vote_pubkey in [leader_vote_keypair.pubkey(), alice_vote_keypair.pubkey()] {
                 let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-                let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
+                let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
                     .expect("deserialize vote state");
-                let mut vote_state = VoteStateHandler::try_new_from_vote_state_versions(
-                    VoteStateVersionsInline::V4(vote_state),
-                )
-                .expect("create vote state handler");
-                vote_state.set_latest_vote_slot(vote_slot);
+                vote_state.votes = VecDeque::from([Lockout::new(vote_slot).into()]);
                 increment_credits(
-                    vote_state.epoch_credits_mut(),
+                    &mut vote_state.epoch_credits,
                     bank.epoch(),
                     credits_per_slot,
                 );
-                vote_state
-                    .serialize_into(vote_account.data_as_mut_slice())
+                vote_account
+                    .set_state(&VoteStateVersions::new_v4(vote_state))
                     .expect("serialize vote state");
                 bank.store_account(&vote_pubkey, &vote_account);
             }
