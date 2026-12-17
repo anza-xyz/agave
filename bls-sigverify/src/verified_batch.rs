@@ -16,9 +16,8 @@ use {
     },
     agave_votor_messages::vote::Vote,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
-    solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
-    solana_vote_keys::NodePubkey,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::sync::Arc,
 };
 
@@ -26,14 +25,14 @@ use {
 pub(crate) struct VerifiedBatch {
     vote: Vote,
     aggregates: Vec<VoteAggregate>,
-    sender_vote_account_pubkeys: Vec<Pubkey>,
+    sender_vote_account_pubkeys: Vec<VoteAccountAddress>,
 }
 
 impl VerifiedBatch {
     pub(crate) fn new(
         vote: Vote,
         aggregates: Vec<VoteAggregate>,
-        sender_vote_account_pubkeys: Vec<Pubkey>,
+        sender_vote_account_pubkeys: Vec<VoteAccountAddress>,
     ) -> Self {
         Self {
             vote,

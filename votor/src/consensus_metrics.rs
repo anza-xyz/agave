@@ -12,6 +12,7 @@ use {
     solana_runtime::{
         bank_forks::SharableBanks, leader_schedule_utils::first_of_consecutive_leader_slots,
     },
+    solana_vote_keys::VoteAccountAddress,
     std::{
         collections::{BTreeMap, BTreeSet, HashMap},
         num::Saturating,
@@ -66,7 +67,7 @@ impl NodeVoteMetrics {
 #[derive(Debug, Default)]
 struct EpochMetrics {
     /// Used to track this node's view of how the other nodes on the network are voting.
-    node_metrics: HashMap<Pubkey, NodeVoteMetrics>,
+    node_metrics: HashMap<VoteAccountAddress, NodeVoteMetrics>,
 
     /// Tracks when replay completed when the given leader produced the block.
     leader_metrics: HashMap<Pubkey, WelfordStats>,
@@ -193,7 +194,7 @@ impl ConsensusMetrics {
         match ids {
             VoteAccountPubkeys::Owned(ids) => ids.into_iter().for_each(&mut record_vote),
             VoteAccountPubkeys::Shared(ids) => {
-                ids.iter().copied().for_each(&mut record_vote);
+                ids.iter().cloned().for_each(&mut record_vote);
             }
         }
     }
@@ -357,7 +358,7 @@ mod tests {
         let mut metrics = new_metrics();
 
         metrics.record_vote(
-            VoteAccountPubkeys::Owned(vec![Keypair::new().pubkey()]),
+            VoteAccountPubkeys::Owned(vec![VoteAccountAddress(Keypair::new().pubkey())]),
             &Vote::Skip(SkipVote { slot: 42 }),
             Instant::now(),
         );
@@ -370,14 +371,14 @@ mod tests {
         let mut metrics = new_metrics();
         let slot = 42;
         let first_slot_in_window = first_of_consecutive_leader_slots(slot);
-        let pubkey = Keypair::new().pubkey();
+        let pubkey = VoteAccountAddress(Keypair::new().pubkey());
 
         let start = Instant::now();
         let slot_duration =
             Duration::from_nanos_u128(metrics.sharable_banks.root().ns_per_slot_at_slot(slot));
         metrics.record_parent_ready_seen(first_slot_in_window, start);
         metrics.record_vote(
-            VoteAccountPubkeys::Owned(vec![pubkey]),
+            VoteAccountPubkeys::Owned(vec![pubkey.clone()]),
             &Vote::Skip(SkipVote { slot }),
             start + slot_duration * 2 + Duration::from_millis(1),
         );

@@ -27,8 +27,7 @@ use {
         signature::SignatureAffine,
     },
     solana_measure::{measure::Measure, measure_us},
-    solana_pubkey::Pubkey,
-    solana_vote_keys::NodePubkey,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
 };
 
 /// A batch of votes to verify.
@@ -37,14 +36,14 @@ use {
 pub(crate) struct UnverifiedBatch {
     vote_payload_to_sign: VotePayloadToSign,
     batch: Vec<UnverifiedVotePayload>,
-    sender_vote_account_pubkeys: Vec<Pubkey>,
+    sender_vote_account_pubkeys: Vec<VoteAccountAddress>,
 }
 
 impl UnverifiedBatch {
     pub(crate) fn new(
         vote_payload_to_sign: VotePayloadToSign,
         payload: UnverifiedVotePayload,
-        sender_vote_account_pubkey: Pubkey,
+        sender_vote_account_pubkey: VoteAccountAddress,
     ) -> Self {
         Self {
             vote_payload_to_sign,
@@ -60,7 +59,7 @@ impl UnverifiedBatch {
     pub(crate) fn push(
         &mut self,
         payload: UnverifiedVotePayload,
-        sender_vote_account_pubkey: Pubkey,
+        sender_vote_account_pubkey: VoteAccountAddress,
     ) {
         self.batch.push(payload);
         self.sender_vote_account_pubkeys
@@ -279,7 +278,7 @@ fn verify_individual_votes(
     vote: Vote,
     max_validators: usize,
     unverified_votes: &[UnverifiedVotePayload],
-    sender_vote_account_pubkeys: Vec<Pubkey>,
+    sender_vote_account_pubkeys: Vec<VoteAccountAddress>,
     hashed_msg: &HashedMessage,
     thread_pool: &ThreadPool,
 ) -> (Option<VerifiedBatch>, Vec<(NodePubkey, BlsError)>) {
