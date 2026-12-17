@@ -9,7 +9,7 @@ use {
         invoke_context::{BpfAllocator, InvokeContext},
         mem_pool::VmMemoryPool,
         memory_context::{MemoryContext, SerializedAccountMetadata},
-        program_cache::entry::ProgramCacheEntry,
+        program_cache::metrics::ProgramStatistics,
         serialization::{self, SerializationResult},
         stable_log,
     },
@@ -213,7 +213,7 @@ pub fn parrot_interpreter_enabled() -> bool {
 pub fn execute<'a, 'b: 'a>(
     executable: &'a Executable<InvokeContext<'static, 'static>>,
     invoke_context: &'a mut InvokeContext<'b, 'b>,
-    cache_entry: &ProgramCacheEntry,
+    stats: &ProgramStatistics,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // We dropped the lifetime tracking in the Executor by setting it to 'static,
     // thus we need to reintroduce the correct lifetime of InvokeContext here again.
@@ -393,9 +393,9 @@ pub fn execute<'a, 'b: 'a>(
         invoke_context.timings.execute_us += this_call_us;
         match execution_mode {
             ExecutionMode::Interpreted | ExecutionMode::ParrotInterpreted => {
-                cache_entry.stats.interpreter_executed(this_call_us)
+                stats.interpreter_executed(this_call_us)
             }
-            ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
+            ExecutionMode::Jit => stats.jit_executed(this_call_us),
             ExecutionMode::PreferJit => { /* not actually executed? */ }
         }
 
