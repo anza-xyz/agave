@@ -5,10 +5,11 @@
 # Regenerates the fixtures in each test-vectors set that fail against this
 # checkout, then prints a decoded diff of every regenerated fixture.
 #
-# Fixtures are fetched into fd-vectors/<set> and regenerated ones are written
-# to fd-vectors/regenerated/vectors, mirroring the test-vectors layout. If
-# TEST_VECTORS_REPO points at a test-vectors checkout, fixtures are read from
-# it instead and regenerated ones overwrite the originals, ready to commit.
+# Fixtures are fetched into fd-vectors/test-vectors and regenerated ones are
+# written to fd-vectors/regenerated/vectors, mirroring the test-vectors
+# layout. If TEST_VECTORS_REPO points at a test-vectors checkout, fixtures are
+# read from it instead and regenerated ones overwrite the originals, ready to
+# commit.
 #
 # The rest of the run (logs, fixtures, decoded text, diff) is kept in
 # fd-vectors/regenerated for inspection until the next run.
@@ -17,7 +18,7 @@
 
 set -euo pipefail
 
-# Mirrors FIXTURE_ANCHORS in ci/xtask/src/commands/conformance_table.rs.
+# Mirrors the `run` matrix in .github/workflows/conformance.yml.
 harness() {
   case $1 in
     block | cost | gossip | shred | txn) echo "agave-conformance test_exec_$1" ;;
@@ -55,9 +56,9 @@ if [[ -n ${TEST_VECTORS_REPO:-} ]]; then
   src=$(cd "$TEST_VECTORS_REPO" && pwd)
   dest=$src
 else
-  stage "Fetching fixtures: $*"
-  "$root"/ci/download-test-vectors.sh "$@"
-  src=$root/fd-vectors
+  stage "Fetching fixtures"
+  "$root"/ci/download-test-vectors.sh
+  src=$root/fd-vectors/test-vectors
   dest=$out/vectors
 fi
 
@@ -65,9 +66,9 @@ for set in "$@"; do
   read -r package bin < <(harness "$set")
   work=$out/$set
 
-  stage "[$set] Running $bin on $src/$set"
+  stage "[$set] Running $bin on $src/stable/$set"
   mkdir -p "$work"
-  if "$root"/ci/test-conformance.sh "$package" "$bin" "$src/$set" >"$work/check.log" 2>&1; then
+  if "$root"/ci/test-conformance.sh "$package" "$bin" "$src/stable/$set" >"$work/check.log" 2>&1; then
     tail -n 1 "$work/check.log"
     continue
   fi

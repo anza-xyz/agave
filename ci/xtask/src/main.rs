@@ -40,8 +40,6 @@ enum Commands {
     ChannelInfo(commands::channel_info::CommandArgs),
     #[command(about = "Run XDP integration tests")]
     XdpTest(commands::xdp_test::CommandArgs),
-    #[command(about = "Emit conformance fixture dispatch table as JSON")]
-    ConformanceTable(commands::conformance_table::CommandArgs),
     #[command(about = "Check the workspace against a release profile")]
     ReleaseCheck(commands::release_check::CommandArgs),
     #[command(about = "Publish the install script for this tag or edge build")]
@@ -108,9 +106,6 @@ async fn try_main(xtask: Xtask) -> Result<()> {
         }
         Commands::XdpTest(args) => {
             commands::xdp_test::run(args)?;
-        }
-        Commands::ConformanceTable(args) => {
-            commands::conformance_table::run(args).await?;
         }
         Commands::ReleaseCheck(args) => {
             commands::release_check::run(args)?;
