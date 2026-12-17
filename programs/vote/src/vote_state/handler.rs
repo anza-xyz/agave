@@ -203,12 +203,6 @@ impl VoteStateHandler {
         }
     }
 
-    pub fn node_pubkey(&self) -> &Pubkey {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.node_pubkey,
-        }
-    }
-
     pub(crate) fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.node_pubkey = node_pubkey,

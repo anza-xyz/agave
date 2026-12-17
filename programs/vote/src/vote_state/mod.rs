@@ -737,7 +737,7 @@ mod tests {
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
-            node_pubkey: *vote_state.node_pubkey(),
+            node_pubkey: vote_state.as_ref_v4().node_pubkey,
             authorized_withdrawer: *vote_state.authorized_withdrawer(),
             commission: vote_state.commission(),
             votes: vote_state
