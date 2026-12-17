@@ -19,7 +19,7 @@ use {
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -46,11 +46,14 @@ pub fn vote_state_size_of() -> usize {
     VoteStateV4::size_of()
 }
 
-pub fn deserialize_vote_state_for_test(
-    account_data: &[u8],
-    vote_pubkey: &Pubkey,
-) -> VoteStateHandler {
-    VoteStateHandler::new_v4(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+pub fn deserialize_vote_state_for_test(account_data: &[u8], vote_pubkey: &Pubkey) -> VoteStateV4 {
+    VoteStateV4::deserialize(account_data, vote_pubkey).unwrap()
+}
+
+pub fn serialize_vote_state_for_test(vote_state: VoteStateV4) -> Vec<u8> {
+    let mut data = vec![0; VoteStateV4::size_of()];
+    VoteStateV4::serialize(&VoteStateVersions::new_v4(vote_state), &mut data).unwrap();
+    data
 }
 
 #[derive(Clone, Copy, Default)]

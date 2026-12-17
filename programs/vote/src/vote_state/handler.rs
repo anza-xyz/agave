@@ -4,8 +4,6 @@
 //! operations required by the vote program, so that callers do not depend on
 //! the layout of a specific vote state version.
 
-#[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 #[cfg(test)]
@@ -92,7 +90,6 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
@@ -169,8 +166,7 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    #[cfg(test)]
     pub(crate) fn commission(&self) -> u8 {
         match &self.target_state {
             TargetVoteState::V4(v4) => {
@@ -240,7 +236,6 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.epoch_credits,
@@ -323,15 +318,14 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self {
             target_state: TargetVoteState::V4(vote_state),
         }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn as_ref_v4(&self) -> &VoteStateV4 {
+    #[cfg(test)]
+    pub(crate) fn as_ref_v4(&self) -> &VoteStateV4 {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4,
         }
@@ -344,8 +338,8 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn serialize(self) -> Vec<u8> {
+    #[cfg(test)]
+    fn serialize(self) -> Vec<u8> {
         let mut data = vec![0; VoteStateV4::size_of()];
         match &self.target_state {
             TargetVoteState::V4(v4) => {
