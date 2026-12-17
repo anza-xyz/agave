@@ -4103,6 +4103,7 @@ pub mod tests {
         },
         solana_runtime::{
             bank::{BankTestConfig, SlotLeader},
+            block_component_processor::increment_credits,
             commitment::{BlockCommitment, CommitmentSlots},
             genesis_utils::{
                 bootstrap_validator_stake_lamports, create_genesis_config_with_tower_leader,
@@ -8481,7 +8482,11 @@ pub mod tests {
                 )
                 .expect("create vote state handler");
                 vote_state.set_latest_vote_slot(vote_slot);
-                vote_state.increment_credits(bank.epoch(), credits_per_slot);
+                increment_credits(
+                    vote_state.epoch_credits_mut(),
+                    bank.epoch(),
+                    credits_per_slot,
+                );
                 vote_state
                     .serialize_into(vote_account.data_as_mut_slice())
                     .expect("serialize vote state");

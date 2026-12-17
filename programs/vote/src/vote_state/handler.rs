@@ -18,12 +18,11 @@ use {
     solana_vote_interface::{
         error::VoteError,
         state::{
-            BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout,
-            MAX_EPOCH_CREDITS_HISTORY, VoteInit, VoteInitV2, VoteState1_14_11, VoteStateV3,
-            VoteStateV4,
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout, VoteInit,
+            VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateV4,
         },
     },
-    std::{collections::VecDeque, num::NonZero},
+    std::collections::VecDeque,
     wincode::{SchemaRead, SchemaWrite},
 };
 
@@ -285,7 +284,7 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
+    pub fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => &mut v4.epoch_credits,
         }
@@ -376,77 +375,6 @@ impl VoteStateHandler {
             Err(InstructionError::InvalidAccountData)
         } else {
             Ok(())
-        }
-    }
-
-    pub fn increment_credits(&mut self, epoch: Epoch, new_credits: NonZero<u64>) {
-        /// A marker for vote accounts' epoch credit to indicate migration from tower to alpenwlow
-        static AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
-
-        let Some(entry) = self.epoch_credits_mut().last_mut() else {
-            // no entries, insert a new entry and we are done.
-            self.epoch_credits_mut().push((epoch, new_credits.get(), 0));
-            return;
-        };
-
-        // Latest element is the marker, start a new entry.
-        if *entry == AG_MIGRATION_EPOCH_CREDIT {
-            // If there was a tower entry before, its final credits forms this entry's initial credits.
-            let len = self.epoch_credits().len();
-            let final_tower_credits = if len >= 2 {
-                assert_ne!(
-                    self.epoch_credits()[len.saturating_sub(2)],
-                    AG_MIGRATION_EPOCH_CREDIT
-                );
-                self.epoch_credits()[len.saturating_sub(2)].1
-            } else {
-                0
-            };
-            self.epoch_credits_mut().push((
-                epoch,
-                new_credits.get().saturating_add(final_tower_credits),
-                final_tower_credits,
-            ));
-            while self.epoch_credits().len() > MAX_EPOCH_CREDITS_HISTORY {
-                self.epoch_credits_mut().remove(0);
-            }
-            return;
-        }
-
-        let (entry_epoch, final_credits, initial_credits) = entry;
-
-        // Latest element is the same epoch, simply increment final credits.
-        if *entry_epoch == epoch {
-            *final_credits = final_credits.saturating_add(new_credits.get());
-            return;
-        }
-
-        // Different epochs but the latest epoch didn't earn any credits, reuse the entry.
-        if final_credits == initial_credits {
-            *entry_epoch = epoch;
-            *final_credits = final_credits.saturating_add(new_credits.get());
-            return;
-        }
-
-        // Different epochs and the latest epoch earned credits, insert a new entry.
-        let entry = (
-            epoch,
-            new_credits.get().saturating_add(*final_credits),
-            *final_credits,
-        );
-        self.epoch_credits_mut().push(entry);
-
-        while self.epoch_credits().len() > MAX_EPOCH_CREDITS_HISTORY {
-            self.epoch_credits_mut().remove(0);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn credits(&self) -> u64 {
-        if self.epoch_credits().is_empty() {
-            0
-        } else {
-            self.epoch_credits().last().unwrap().1
         }
     }
 
@@ -1011,50 +939,6 @@ mod tests {
 
             verify_serialize(vote_state.clone(), &mut max_sized_data);
         }
-    }
-
-    #[test_case(VoteStateHandler::new_v4(VoteStateV4::default()) ; "VoteStateV4")]
-    fn test_vote_state_epoch_credits(mut vote_state: VoteStateHandler) {
-        assert_eq!(vote_state.credits(), 0);
-        assert_eq!(vote_state.epoch_credits().clone(), vec![]);
-
-        let mut expected = vec![];
-        let mut credits = 0;
-        let epochs = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
-        for epoch in 0..epochs {
-            for _j in 0..epoch {
-                vote_state.increment_credits(epoch, NonZero::new(1).unwrap());
-                credits += 1;
-            }
-            expected.push((epoch, credits, credits - epoch));
-        }
-
-        while expected.len() > MAX_EPOCH_CREDITS_HISTORY {
-            expected.remove(0);
-        }
-
-        assert_eq!(vote_state.credits(), credits);
-        assert_eq!(vote_state.epoch_credits().clone(), expected);
-    }
-
-    #[test_case(VoteStateHandler::new_v4(VoteStateV4::default()) ; "VoteStateV4")]
-    fn test_vote_state_epoch0_no_credits(mut vote_state: VoteStateHandler) {
-        assert_eq!(vote_state.epoch_credits().len(), 0);
-        vote_state.increment_credits(1, NonZero::new(1).unwrap());
-        assert_eq!(vote_state.epoch_credits().len(), 1);
-
-        vote_state.increment_credits(2, NonZero::new(1).unwrap());
-        assert_eq!(vote_state.epoch_credits().len(), 2);
-    }
-
-    #[test_case(VoteStateHandler::new_v4(VoteStateV4::default()) ; "VoteStateV4")]
-    fn test_vote_state_increment_credits(mut vote_state: VoteStateHandler) {
-        let credits = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
-        for i in 0..credits {
-            vote_state.increment_credits(i, NonZero::new(1).unwrap());
-        }
-        assert_eq!(vote_state.credits(), credits);
-        assert!(vote_state.epoch_credits().len() <= MAX_EPOCH_CREDITS_HISTORY);
     }
 
     fn init_vote_account_state_v4_and_assert(

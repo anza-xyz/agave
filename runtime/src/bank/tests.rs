@@ -9,6 +9,7 @@ use {
         bank::{BankRc, partitioned_epoch_rewards::EpochRewardPhase},
         bank_client::BankClient,
         bank_forks::BankForks,
+        block_component_processor::vote_reward::increment_credits,
         epoch_stakes::VersionedEpochStakes,
         genesis_utils::{
             self, GenesisConfigInfo, ValidatorVoteKeypairs, activate_all_features,
@@ -5207,7 +5208,11 @@ fn test_bank_hash_consistency() {
     let mut vote_state = VoteStateHandler::new_v4(
         VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
     );
-    vote_state.increment_credits(bank.epoch(), NonZero::new(4).unwrap());
+    increment_credits(
+        vote_state.epoch_credits_mut(),
+        bank.epoch(),
+        NonZero::new(4).unwrap(),
+    );
     vote_account
         .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
         .unwrap();
@@ -5352,7 +5357,11 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         let mut vote_state = VoteStateHandler::new_v4(
             VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
         );
-        vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
+        increment_credits(
+            vote_state.epoch_credits_mut(),
+            bank0.epoch(),
+            NonZero::new(42).unwrap(),
+        );
         vote_account
             .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
             .unwrap();

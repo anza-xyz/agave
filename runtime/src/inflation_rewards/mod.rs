@@ -312,7 +312,10 @@ mod tests {
     use {
         self::points::null_tracer,
         super::*,
-        crate::reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
+        crate::{
+            block_component_processor::vote_reward::increment_credits,
+            reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
+        },
         proptest::prelude::*,
         solana_clock::Epoch,
         solana_native_token::LAMPORTS_PER_SOL,
@@ -387,7 +390,8 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
-            handler.increment_credits(
+            increment_credits(
+                handler.epoch_credits_mut(),
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
@@ -472,7 +476,8 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
-            handler.increment_credits(
+            increment_credits(
+                handler.epoch_credits_mut(),
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
