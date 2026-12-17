@@ -3,6 +3,7 @@
 pub mod block;
 pub mod cost;
 pub mod elf_loader;
+pub mod exec;
 pub mod gossip;
 pub mod instr;
 pub mod serialization;
