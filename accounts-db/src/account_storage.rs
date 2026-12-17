@@ -27,7 +27,7 @@ use {
 pub(crate) mod meta_entry_read;
 pub mod stored_account_info;
 
-pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>>;
+pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>, ahash::RandomState>;
 
 #[derive(Default, Debug)]
 pub struct AccountStorage {
@@ -302,7 +302,7 @@ impl AccountStorage {
 
 /// iterate contents of AccountStorage without exposing internals
 pub struct AccountStorageIter<'a> {
-    iter: dashmap::iter::Iter<'a, Slot, Arc<AccountStorageEntry>>,
+    iter: dashmap::iter::Iter<'a, Slot, Arc<AccountStorageEntry>, ahash::RandomState>,
 }
 
 impl<'a> AccountStorageIter<'a> {
