@@ -1212,6 +1212,21 @@ pub fn parse_show_block_production(matches: &ArgMatches<'_>) -> Result<CliComman
     ))
 }
 
+fn block_production_start_slot(
+    first_slot_in_epoch: Slot,
+    end_slot: Slot,
+    slot_limit: Option<u64>,
+) -> Slot {
+    if let Some(slot_limit) = slot_limit {
+        // The end slot itself counts toward the limit.
+        end_slot
+            .saturating_sub(slot_limit.saturating_sub(1))
+            .max(first_slot_in_epoch)
+    } else {
+        first_slot_in_epoch
+    }
+}
+
 pub async fn process_show_block_production(
     rpc_client: &RpcClient,
     config: &CliConfig<'_>,
@@ -1234,11 +1249,7 @@ pub async fn process_show_block_production(
         epoch_schedule.get_last_slot_in_epoch(epoch),
     );
 
-    let mut start_slot = if let Some(slot_limit) = slot_limit {
-        std::cmp::max(end_slot.saturating_sub(slot_limit), first_slot_in_epoch)
-    } else {
-        first_slot_in_epoch
-    };
+    let mut start_slot = block_production_start_slot(first_slot_in_epoch, end_slot, slot_limit);
 
     let progress_bar = new_spinner_progress_bar();
     progress_bar.set_message(format!(
@@ -2141,6 +2152,14 @@ mod tests {
     fn make_tmp_file() -> (String, NamedTempFile) {
         let tmp_file = NamedTempFile::new().unwrap();
         (String::from(tmp_file.path().to_str().unwrap()), tmp_file)
+    }
+
+    #[test]
+    fn test_block_production_start_slot() {
+        assert_eq!(block_production_start_slot(100, 110, Some(1)), 110);
+        assert_eq!(block_production_start_slot(100, 110, Some(2)), 109);
+        assert_eq!(block_production_start_slot(100, 110, Some(12)), 100);
+        assert_eq!(block_production_start_slot(100, 110, None), 100);
     }
 
     #[test]
