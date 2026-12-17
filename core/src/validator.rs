@@ -148,7 +148,7 @@ use {
     solana_time_utils::timestamp,
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote_program::vote_state::handler::VoteStateVersionsInline,
     std::{
         borrow::Cow,
         cmp,
@@ -1973,26 +1973,21 @@ pub fn should_require_vote_history_file(
         return false;
     };
 
-    let Some(Ok(vote_state)) = bank
+    let Some(Ok(VoteStateVersionsInline::V4(vote_state))) = bank
         .get_account(vote_account)
         .map(|acct| wincode::config::deserialize(acct.data(), WINCODE_CONFIG))
     else {
-        // Must have a vote account
+        // Must have a v4 vote account
         return false;
     };
 
-    let Ok(vote_state_handler) = VoteStateHandler::try_new_from_vote_state_versions(vote_state)
-    else {
-        return false;
-    };
-
-    if vote_state_handler.node_pubkey() != identity {
+    if vote_state.node_pubkey != *identity {
         // We are starting up or set-identity with a dummy keypair
         // We don't need to require the vote history file
         return false;
     }
 
-    let Some(last_voted_slot) = vote_state_handler.latest_vote_slot() else {
+    let Some(last_voted_slot) = vote_state.votes.back().map(|vote| vote.slot()) else {
         // New vote account
         return false;
     };

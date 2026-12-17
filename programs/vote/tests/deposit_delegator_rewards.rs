@@ -2,7 +2,7 @@ use {
     common::{
         VoteProgramFeatures, create_test_account_with_authorized, deserialize_vote_state_for_test,
         process_instruction_with_conformance_harness,
-        process_instruction_with_conformance_harness_and_cu_check,
+        process_instruction_with_conformance_harness_and_cu_check, serialize_vote_state_for_test,
     },
     solana_account::{Account, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Clock,
@@ -15,9 +15,7 @@ use {
         id,
         vote_instruction::VoteInstruction,
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{
-            VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
-        },
+        vote_state::{VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -320,7 +318,7 @@ fn test_deposit_delegator_rewards() {
         let mut vote_state =
             VoteStateV4::deserialize(vote_account_near_max.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = u64::MAX - deposit_amount + 1;
-        vote_account_near_max.data = VoteStateHandler::new_v4(vote_state).serialize();
+        vote_account_near_max.data = serialize_vote_state_for_test(vote_state);
     }
 
     let instruction_data = wincode::serialize(&VoteInstruction::DepositDelegatorRewards {
@@ -368,10 +366,7 @@ fn test_deposit_delegator_rewards() {
         resulting_source_account.lamports(),
         source_account_starting_lamports - deposit_amount,
     );
-    assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
-        deposit_amount,
-    );
+    assert_eq!(vote_state.pending_delegator_rewards, deposit_amount,);
 
     // Run it again with a new deposit amount.
     let first_deposit_amount = deposit_amount;
@@ -411,7 +406,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports - second_deposit_amount,
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         first_deposit_amount + second_deposit_amount,
     );
 
@@ -441,7 +436,7 @@ fn test_deposit_delegator_rewards() {
         source_account_starting_lamports, // No-op
     );
     assert_eq!(
-        vote_state.as_ref_v4().pending_delegator_rewards,
+        vote_state.pending_delegator_rewards,
         0, // No-op
     );
 }

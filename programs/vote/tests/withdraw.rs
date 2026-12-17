@@ -2,7 +2,8 @@ use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
         create_sysvar_account, create_test_account, create_test_account_with_authorized,
-        process_instruction_with_conformance_harness, vote_state_size_of,
+        process_instruction_with_conformance_harness, serialize_vote_state_for_test,
+        vote_state_size_of,
     },
     solana_account::{
         Account, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -17,9 +18,7 @@ use {
         id,
         vote_error::VoteError,
         vote_instruction::VoteInstruction,
-        vote_state::{
-            VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
-        },
+        vote_state::{VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -57,8 +56,7 @@ fn create_test_account_with_epoch_credits(credits_to_append: &[u64]) -> (Pubkey,
         previous_epoch_credits = current_epoch_credits;
     }
 
-    let vote_state = VoteStateHandler::new_v4(v4);
-    let account = Account::new_with_data(lamports, vote_state.serialize(), &id());
+    let account = Account::new_with_data(lamports, serialize_vote_state_for_test(v4), &id());
 
     (vote_pubkey, account)
 }
@@ -355,7 +353,7 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+        vote_account.data = serialize_vote_state_for_test(vote_state);
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -435,7 +433,7 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = 0;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+        vote_account.data = serialize_vote_state_for_test(vote_state);
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -484,7 +482,7 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
             let mut vote_state =
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
             vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+            vote_account.data = serialize_vote_state_for_test(vote_state);
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
                 VoteProgramFeatures::default(),

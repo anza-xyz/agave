@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
 use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
@@ -6,10 +8,12 @@ use {
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote::vote_account::VoteAccount,
-    solana_vote_interface::state::BlockTimestamp,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote_interface::state::{
+        BlockTimestamp, Lockout, MAX_EPOCH_CREDITS_HISTORY, VoteStateV4, VoteStateVersions,
+    },
+    solana_vote_program::vote_state::handler::VoteStateVersionsInline,
     std::{
-        collections::{HashMap, HashSet, hash_map::Entry},
+        collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
         num::NonZero,
     },
     thiserror::Error,
@@ -59,13 +63,13 @@ pub enum RewardStateError {
     },
 }
 
-/// Data needed to operate on `VoteStateHandler`.
+/// Data needed to operate on a vote account's state.
 #[derive(Debug)]
 struct VoteState {
     /// The pubkey of the vote account.
     vote_pubkey: Pubkey,
-    /// Reference to actual `VoteStateHandler`.
-    handler: VoteStateHandler,
+    /// The deserialized vote state.
+    state: VoteStateV4,
     /// How many lamports were stored in the account.
     lamports: u64,
     /// How much space the account takes up.
@@ -83,23 +87,20 @@ impl VoteState {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let versions = match wincode::deserialize(account.account().data()) {
-            Ok(s) => s,
+        let state = match wincode::deserialize(account.account().data()) {
+            Ok(VoteStateVersionsInline::V4(state)) => state,
+            Ok(_) => {
+                info!("unsupported vote state version for vote_pubkey={vote_pubkey}");
+                return None;
+            }
             Err(e) => {
                 info!("wincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
                 return None;
             }
         };
-        let handler = match VoteStateHandler::try_new_from_vote_state_versions(versions) {
-            Ok(h) => h,
-            Err(e) => {
-                info!("VoteStateHandler::try_new() for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
         Some(Self {
             vote_pubkey,
-            handler,
+            state,
             lamports: account.lamports(),
             space: account.account().data().len(),
             owner: *account.owner(),
@@ -107,8 +108,9 @@ impl VoteState {
     }
 
     fn serialize(self) -> Option<(Pubkey, AccountSharedData)> {
-        match self.handler.serialize_padded(self.space) {
-            Ok(data) => {
+        let mut data = vec![0; self.space];
+        match VoteStateV4::serialize(&VoteStateVersions::new_v4(self.state), &mut data) {
+            Ok(()) => {
                 let updated_account =
                     AccountSharedData::new_with_data(self.lamports, data, &self.owner);
                 Some((self.vote_pubkey, updated_account))
@@ -126,21 +128,20 @@ impl VoteState {
     /// Updates `votes` and `last_timestamp` in the vote state.
     fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
         let latest_voted_slot = slot
-            .max(self.handler.latest_vote_slot().unwrap_or(0))
-            .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_latest_vote_slot(latest_voted_slot);
+            .max(self.state.votes.back().map_or(0, |vote| vote.slot()))
+            .max(self.state.root_slot.unwrap_or(0));
+        self.state.votes = VecDeque::from([Lockout::new(latest_voted_slot).into()]);
 
         let timestamp = slot_timestamp_ns / 1_000_000_000;
-        if timestamp > self.handler.last_timestamp().timestamp {
-            self.handler
-                .set_last_timestamp(BlockTimestamp { slot, timestamp });
+        if timestamp > self.state.last_timestamp.timestamp {
+            self.state.last_timestamp = BlockTimestamp { slot, timestamp };
         }
     }
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
     fn maybe_update_root(&mut self, slot: Slot) {
-        let latest_root = self.handler.root_slot().unwrap_or(slot).max(slot);
-        self.handler.set_root_slot(Some(latest_root));
+        let latest_root = self.state.root_slot.unwrap_or(slot).max(slot);
+        self.state.root_slot = Some(latest_root);
     }
 }
 
@@ -250,9 +251,11 @@ impl<'a> RewardState<'a> {
             let reward =
                 self.calculate_reward(vote_state.vote_pubkey, accumulating_leader_reward)?;
             if let Some(reward) = NonZero::new(reward) {
-                vote_state
-                    .handler
-                    .increment_credits(self.current_epoch, reward);
+                increment_credits(
+                    &mut vote_state.state.epoch_credits,
+                    self.current_epoch,
+                    reward,
+                );
             };
             Ok(true)
         } else {
@@ -264,9 +267,11 @@ impl<'a> RewardState<'a> {
     /// `leader_rewards` to the account.
     fn update_leader(&self, vote_state: &mut VoteState, leader_reward: NonZero<u64>) {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
-        vote_state
-            .handler
-            .increment_credits(self.current_epoch, leader_reward);
+        increment_credits(
+            &mut vote_state.state.epoch_credits,
+            self.current_epoch,
+            leader_reward,
+        );
     }
 }
 
@@ -294,7 +299,7 @@ impl<'a> FinalCertState<'a> {
         }
     }
 
-    /// Updates the `root_slot` and the `votes` fields in the `VoteStateHandler`.
+    /// Updates the `root_slot` and the `votes` fields in the vote state.
     #[must_use]
     fn update_account(&self, vote_state: &mut VoteState) -> bool {
         if self.signers.contains(&vote_state.vote_pubkey) {
@@ -489,6 +494,74 @@ fn calc_slot_timestamp(bank: &Bank, slot: Slot, block_producer_time_nanos: i64) 
     )
 }
 
+/// Credits `new_credits` to `epoch` in a vote account's `epoch_credits`.
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+pub(crate) fn increment_credits(
+    epoch_credits: &mut Vec<(Epoch, u64, u64)>,
+    epoch: Epoch,
+    new_credits: NonZero<u64>,
+) {
+    /// A marker for vote accounts' epoch credit to indicate migration from tower to alpenwlow
+    static AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
+
+    let Some(entry) = epoch_credits.last_mut() else {
+        // no entries, insert a new entry and we are done.
+        epoch_credits.push((epoch, new_credits.get(), 0));
+        return;
+    };
+
+    // Latest element is the marker, start a new entry.
+    if *entry == AG_MIGRATION_EPOCH_CREDIT {
+        // If there was a tower entry before, its final credits forms this entry's initial credits.
+        let len = epoch_credits.len();
+        let final_tower_credits = if len >= 2 {
+            assert_ne!(
+                epoch_credits[len.saturating_sub(2)],
+                AG_MIGRATION_EPOCH_CREDIT
+            );
+            epoch_credits[len.saturating_sub(2)].1
+        } else {
+            0
+        };
+        epoch_credits.push((
+            epoch,
+            new_credits.get().saturating_add(final_tower_credits),
+            final_tower_credits,
+        ));
+        while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+            epoch_credits.remove(0);
+        }
+        return;
+    }
+
+    let (entry_epoch, final_credits, initial_credits) = entry;
+
+    // Latest element is the same epoch, simply increment final credits.
+    if *entry_epoch == epoch {
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs but the latest epoch didn't earn any credits, reuse the entry.
+    if final_credits == initial_credits {
+        *entry_epoch = epoch;
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs and the latest epoch earned credits, insert a new entry.
+    let entry = (
+        epoch,
+        new_credits.get().saturating_add(*final_credits),
+        *final_credits,
+    );
+    epoch_credits.push(entry);
+
+    while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+        epoch_credits.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -549,12 +622,15 @@ mod tests {
         Arc::new(Bank::new_from_parent(parent_bank, leader, slot))
     }
 
-    fn vote_state_from_account(account: &AccountSharedData) -> VoteStateHandler {
-        let versions = wincode::deserialize(account.data()).unwrap();
-        VoteStateHandler::try_new_from_vote_state_versions(versions).unwrap()
+    fn vote_state_from_account(account: &AccountSharedData) -> VoteStateV4 {
+        let VoteStateVersionsInline::V4(vote_state) = wincode::deserialize(account.data()).unwrap()
+        else {
+            panic!("expected a v4 vote state");
+        };
+        vote_state
     }
 
-    fn vote_state_from_bank(bank: &Bank, vote_pubkey: &Pubkey) -> VoteStateHandler {
+    fn vote_state_from_bank(bank: &Bank, vote_pubkey: &Pubkey) -> VoteStateV4 {
         let vote_accounts = bank.vote_accounts();
         let (_, vote_account) = vote_accounts.get(vote_pubkey).unwrap();
         vote_state_from_account(vote_account.account())
@@ -603,12 +679,16 @@ mod tests {
 
     #[test]
     fn increment_credits_works() {
-        let mut handle = VoteStateHandler::default_v4();
+        let mut handle = VoteStateV4::default();
         let epoch = 1234;
         let credits = 543432;
-        handle.increment_credits(epoch, NonZero::new(credits).unwrap());
+        increment_credits(
+            &mut handle.epoch_credits,
+            epoch,
+            NonZero::new(credits).unwrap(),
+        );
         let (got_epoch, got_final_credits, got_initial_credits) =
-            *handle.epoch_credits().last().unwrap();
+            *handle.epoch_credits.last().unwrap();
         assert_eq!(got_epoch, epoch);
         assert_eq!(got_final_credits, credits);
         assert_eq!(got_initial_credits, 0);
@@ -698,14 +778,14 @@ mod tests {
             .map(|validator| {
                 let (_, vote_account) = vote_accounts.get(validator).unwrap();
                 let vote_state = vote_state_from_account(vote_account.account());
-                assert_eq!(vote_state.epoch_credits().len(), 1);
-                let got_reward = vote_state.epoch_credits()[0].1;
+                assert_eq!(vote_state.epoch_credits.len(), 1);
+                let got_reward = vote_state.epoch_credits[0].1;
                 let total_stake = bank
                     .epoch_stakes_from_slot(reward_slot)
                     .unwrap()
                     .total_stake();
                 let reward_epoch = bank.epoch_schedule.get_epoch(reward_slot);
-                assert_eq!(vote_state.last_timestamp(), &slot_timestamp);
+                assert_eq!(vote_state.last_timestamp, slot_timestamp);
                 let (expected_validator_reward, expected_leader_reward_per_validator) =
                     calc_reward_for_test(
                         &bank,
@@ -796,9 +876,9 @@ mod tests {
         .unwrap();
 
         let handle = vote_state_from_bank(&bank, &target_vote_pubkey);
-        assert_eq!(handle.root_slot(), Some(final_cert.slot().slot()));
+        assert_eq!(handle.root_slot, Some(final_cert.slot().slot()));
         assert_eq!(
-            handle.latest_vote_slot().unwrap(),
+            handle.votes.back().unwrap().slot(),
             final_cert.slot().slot().max(reward_slot)
         );
     }
@@ -867,8 +947,8 @@ mod tests {
         .unwrap();
 
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
-        assert_eq!(vote_state.root_slot(), None);
-        assert_eq!(vote_state.latest_vote_slot().unwrap(), reward_slot);
+        assert_eq!(vote_state.root_slot, None);
+        assert_eq!(vote_state.votes.back().unwrap().slot(), reward_slot);
     }
 
     #[test]
@@ -928,9 +1008,9 @@ mod tests {
         for (add, (_, vote_account)) in vote_accounts.iter() {
             let vote_state = vote_state_from_account(vote_account.account());
             if add == &vote_pubkey {
-                assert!(!vote_state.epoch_credits().is_empty());
+                assert!(!vote_state.epoch_credits.is_empty());
             } else {
-                assert!(vote_state.epoch_credits().is_empty());
+                assert!(vote_state.epoch_credits.is_empty());
             }
         }
     }
@@ -1487,7 +1567,7 @@ mod tests {
         for (vote_pubkey, expected_rewards) in &expected_vote_rewards {
             let vote_state = vote_state_from_bank(&rewarded_bank, vote_pubkey);
             let mut actual_rewards = HashMap::new();
-            for &(epoch, final_credits, initial_credits) in vote_state.epoch_credits() {
+            for &(epoch, final_credits, initial_credits) in &vote_state.epoch_credits {
                 let credits = final_credits - initial_credits;
                 if credits != 0 {
                     *actual_rewards.entry(epoch).or_default() += credits;
@@ -1585,7 +1665,7 @@ mod tests {
             slots_per_epoch * (epoch_state.max_possible_validator_reward / slots_per_epoch);
         let vote_state = vote_state_from_bank(&bank, &leader.vote_address);
         let &(credit_epoch, final_credits, initial_credits) =
-            vote_state.epoch_credits().last().unwrap();
+            vote_state.epoch_credits.last().unwrap();
         assert_eq!(credit_epoch, processing_epoch);
         assert_eq!(final_credits - initial_credits, expected_epoch_credits);
 
@@ -1601,5 +1681,54 @@ mod tests {
     #[test]
     fn test_straddled_rewards_fit_flat_epoch_budget() {
         run_straddle_boundary(true);
+    }
+
+    fn credits(epoch_credits: &[(Epoch, u64, u64)]) -> u64 {
+        epoch_credits.last().map_or(0, |entry| entry.1)
+    }
+
+    #[test]
+    fn test_vote_state_epoch_credits() {
+        let mut epoch_credits = vec![];
+        assert_eq!(credits(&epoch_credits), 0);
+
+        let mut expected = vec![];
+        let mut credits_total = 0;
+        let epochs = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for epoch in 0..epochs {
+            for _j in 0..epoch {
+                increment_credits(&mut epoch_credits, epoch, NonZero::new(1).unwrap());
+                credits_total += 1;
+            }
+            expected.push((epoch, credits_total, credits_total - epoch));
+        }
+
+        while expected.len() > MAX_EPOCH_CREDITS_HISTORY {
+            expected.remove(0);
+        }
+
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert_eq!(epoch_credits, expected);
+    }
+
+    #[test]
+    fn test_vote_state_epoch0_no_credits() {
+        let mut epoch_credits = vec![];
+        increment_credits(&mut epoch_credits, 1, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 1);
+
+        increment_credits(&mut epoch_credits, 2, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 2);
+    }
+
+    #[test]
+    fn test_vote_state_increment_credits() {
+        let mut epoch_credits = vec![];
+        let credits_total = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for i in 0..credits_total {
+            increment_credits(&mut epoch_credits, i, NonZero::new(1).unwrap());
+        }
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert!(epoch_credits.len() <= MAX_EPOCH_CREDITS_HISTORY);
     }
 }

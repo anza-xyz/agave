@@ -11,6 +11,7 @@ use {
     solana_runtime::{
         bank::{Bank, SlotLeader},
         bank_forks::BankForks,
+        block_component_processor::increment_credits,
         genesis_utils::{
             GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
         },
@@ -23,7 +24,6 @@ use {
     },
     solana_sysvar::epoch_rewards::{self, EpochRewards},
     solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
-    solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
         hint::black_box,
         num::NonZero,
@@ -101,13 +101,13 @@ fn populate_vote_accounts(
             bank.store_account(&commission_collector, &account);
         }
 
-        let mut vote_state = VoteStateHandler::new_v4(v4);
-        vote_state.increment_credits(
+        increment_credits(
+            &mut v4.epoch_credits,
             bank.epoch(),
             NonZero::new(SYNTHETIC_REWARD_CREDITS).unwrap(),
         );
 
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.unwrap_v4()));
+        let versioned = VoteStateVersions::V4(Box::new(v4));
         vote_account.set_state(&versioned).unwrap();
 
         bank.store_account(&vote_pubkey, &vote_account);
