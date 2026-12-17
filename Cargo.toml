@@ -164,7 +164,6 @@ dcou-tainted-packages = [
     "agave-store-tool",
     "solana-banking-bench",
     "solana-local-cluster",
-    "solana-svm-conformance",
 ]
 
 [workspace.lints.rust.unexpected_cfgs]

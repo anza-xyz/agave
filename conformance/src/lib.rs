@@ -7,9 +7,19 @@ pub mod block;
 #[cfg(feature = "ffi")]
 pub mod cost;
 #[cfg(feature = "ffi")]
+pub mod elf_loader;
+#[cfg(feature = "ffi")]
 pub mod gossip;
 #[cfg(feature = "ffi")]
+pub mod instr;
+#[cfg(feature = "ffi")]
+pub mod serialization;
+#[cfg(feature = "ffi")]
 pub mod shred;
+#[cfg(feature = "ffi")]
+pub mod svm_txn;
+#[cfg(feature = "ffi")]
+pub mod syscall;
 #[cfg(feature = "ffi")]
 pub mod txn;
 

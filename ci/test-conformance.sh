@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 #
-# Usage: ci/test-conformance.sh <package> <bin> <fixtures-dir>
+# Usage: ci/test-conformance.sh <bin> <fixtures-dir>
 #
 # Builds the harness, unless PREBUILT_HARNESS_DIR points at a directory that
 # already contains <bin>.
 
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <package> <bin> <fixtures-dir>" >&2
+if [[ $# -ne 2 ]]; then
+  echo "usage: $0 <bin> <fixtures-dir>" >&2
   exit 1
 fi
-package=$1
-bin=$2
-fixtures_dir=$3
+bin=$1
+fixtures_dir=$2
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -21,7 +20,7 @@ if [[ -n ${PREBUILT_HARNESS_DIR:-} ]]; then
   harness=$PREBUILT_HARNESS_DIR/$bin
 else
   "$root"/cargo stable build --release --locked \
-    --manifest-path "$root/dev-bins/Cargo.toml" --package "$package" --bin "$bin"
+    --manifest-path "$root/dev-bins/Cargo.toml" --package agave-conformance --bin "$bin"
   harness="${CARGO_TARGET_DIR:-$root/dev-bins/target}/release/$bin"
 fi
 

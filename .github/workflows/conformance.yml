@@ -74,7 +74,7 @@ jobs:
 
       - name: Build harnesses
         shell: bash
-        run: ci/build-conformance.sh agave-conformance solana-svm-conformance
+        run: ci/build-conformance.sh
 
       - name: Upload harnesses
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -95,15 +95,15 @@ jobs:
       # Keep in sync with `harness` in ci/regenerate-test-vectors.sh.
       matrix:
         include:
-          - { fixtures_dir: instr, package: solana-svm-conformance, bin: test_exec_instr }
-          - { fixtures_dir: txn, package: agave-conformance, bin: test_exec_txn }
-          - { fixtures_dir: block, package: agave-conformance, bin: test_exec_block }
-          - { fixtures_dir: elf_loader, package: solana-svm-conformance, bin: test_exec_elf_loader }
-          - { fixtures_dir: syscall, package: solana-svm-conformance, bin: test_exec_vm_syscall }
-          - { fixtures_dir: vm_serialization, package: solana-svm-conformance, bin: test_exec_vm_serialization }
-          - { fixtures_dir: cost, package: agave-conformance, bin: test_exec_cost }
-          - { fixtures_dir: shred, package: agave-conformance, bin: test_exec_shred }
-          - { fixtures_dir: gossip, package: agave-conformance, bin: test_exec_gossip }
+          - { fixtures_dir: instr, bin: test_exec_instr }
+          - { fixtures_dir: txn, bin: test_exec_txn }
+          - { fixtures_dir: block, bin: test_exec_block }
+          - { fixtures_dir: elf_loader, bin: test_exec_elf_loader }
+          - { fixtures_dir: syscall, bin: test_exec_vm_syscall }
+          - { fixtures_dir: vm_serialization, bin: test_exec_vm_serialization }
+          - { fixtures_dir: cost, bin: test_exec_cost }
+          - { fixtures_dir: shred, bin: test_exec_shred }
+          - { fixtures_dir: gossip, bin: test_exec_gossip }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -129,11 +129,10 @@ jobs:
       - name: Run ${{ matrix.bin }}
         shell: bash
         env:
-          PACKAGE: ${{ matrix.package }}
           BIN: ${{ matrix.bin }}
           FIXTURES_DIR: fd-vectors/test-vectors/stable/${{ matrix.fixtures_dir }}
           PREBUILT_HARNESS_DIR: harnesses
         run: |
           # Artifacts don't preserve the executable bit.
           chmod +x "harnesses/$BIN"
-          ci/test-conformance.sh "$PACKAGE" "$BIN" "$FIXTURES_DIR"
+          ci/test-conformance.sh "$BIN" "$FIXTURES_DIR"

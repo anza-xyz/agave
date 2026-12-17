@@ -1,4 +1,4 @@
-use {clap::Parser, prost::Message, protosol::protos::VmSerializationFixture, std::path::PathBuf};
+use {clap::Parser, prost::Message, protosol::protos::SyscallFixture, std::path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -8,7 +8,7 @@ struct Cli {
 
 fn exec(input: &PathBuf) -> bool {
     let blob = std::fs::read(input).unwrap();
-    let Ok(fixture) = VmSerializationFixture::decode(&blob[..]) else {
+    let Ok(fixture) = SyscallFixture::decode(&blob[..]) else {
         println!("Failed to parse fixture.");
         return false;
     };
@@ -23,7 +23,7 @@ fn exec(input: &PathBuf) -> bool {
         return false;
     };
 
-    let effects = solana_svm_conformance::serialization::execute_vm_serialize(context);
+    let effects = agave_conformance::syscall::execute_vm_syscall(context);
 
     let ok = effects == expected;
     if ok {

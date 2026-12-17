@@ -1,4 +1,4 @@
-use {clap::Parser, prost::Message, protosol::protos::ElfLoaderFixture, std::path::PathBuf};
+use {clap::Parser, prost::Message, protosol::protos::VmSerializationFixture, std::path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -8,7 +8,7 @@ struct Cli {
 
 fn exec(input: &PathBuf) -> bool {
     let blob = std::fs::read(input).unwrap();
-    let Ok(fixture) = ElfLoaderFixture::decode(&blob[..]) else {
+    let Ok(fixture) = VmSerializationFixture::decode(&blob[..]) else {
         println!("Failed to parse fixture.");
         return false;
     };
@@ -23,15 +23,15 @@ fn exec(input: &PathBuf) -> bool {
         return false;
     };
 
-    let actual = solana_svm_conformance::elf_loader::execute_elf_loader(&context);
+    let effects = agave_conformance::serialization::execute_vm_serialize(context);
 
-    let ok = actual == expected;
+    let ok = effects == expected;
     if ok {
         println!("OK: {input:?}");
     } else {
         println!("FAIL: {input:?}");
         println!("Expected: {expected:?}");
-        println!("Actual: {actual:?}");
+        println!("Actual: {effects:?}");
     }
     ok
 }

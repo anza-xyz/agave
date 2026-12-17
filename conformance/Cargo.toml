@@ -28,8 +28,18 @@ path = "src/bin/test_exec_cost.rs"
 required-features = ["cli", "ffi"]
 
 [[bin]]
+name = "test_exec_elf_loader"
+path = "src/bin/test_exec_elf_loader.rs"
+required-features = ["cli", "ffi"]
+
+[[bin]]
 name = "test_exec_gossip"
 path = "src/bin/test_exec_gossip.rs"
+required-features = ["cli", "ffi"]
+
+[[bin]]
+name = "test_exec_instr"
+path = "src/bin/test_exec_instr.rs"
 required-features = ["cli", "ffi"]
 
 [[bin]]
@@ -38,8 +48,23 @@ path = "src/bin/test_exec_shred.rs"
 required-features = ["cli", "ffi"]
 
 [[bin]]
+name = "test_exec_svm_txn"
+path = "src/bin/test_exec_svm_txn.rs"
+required-features = ["cli", "ffi"]
+
+[[bin]]
 name = "test_exec_txn"
 path = "src/bin/test_exec_txn.rs"
+required-features = ["cli", "ffi"]
+
+[[bin]]
+name = "test_exec_vm_serialization"
+path = "src/bin/test_exec_vm_serialization.rs"
+required-features = ["cli", "ffi"]
+
+[[bin]]
+name = "test_exec_vm_syscall"
+path = "src/bin/test_exec_vm_syscall.rs"
 required-features = ["cli", "ffi"]
 
 [features]
@@ -66,6 +91,7 @@ solana-account = { workspace = true, features = ["wincode"] }
 solana-accounts-db = { workspace = true, features = ["dev-context-only-utils"] }
 solana-bloom = { workspace = true }
 solana-clock = { workspace = true, features = ["wincode"] }
+solana-compute-budget = { workspace = true }
 solana-cost-model = { workspace = true }
 solana-epoch-schedule = { workspace = true, features = ["wincode"] }
 solana-feature-gate-interface = { workspace = true, features = ["wincode"] }
@@ -79,6 +105,7 @@ solana-leader-schedule = { workspace = true }
 solana-ledger = { workspace = true, features = ["dev-context-only-utils"] }
 solana-message = { workspace = true }
 solana-packet = { workspace = true }
+solana-program-runtime = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rent = { workspace = true, features = ["serde", "wincode"] }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
@@ -89,6 +116,7 @@ solana-signature = { workspace = true }
 solana-stake-interface = { workspace = true }
 solana-svm = { workspace = true }
 solana-svm-timings = { workspace = true }
+solana-syscalls = { workspace = true }
 solana-transaction = { workspace = true }
 solana-transaction-error = { workspace = true }
 solana-vote = { workspace = true }
@@ -103,6 +131,8 @@ solana-signer = { workspace = true }
 solana-slot-hashes = { workspace = true }
 solana-slot-history = { workspace = true }
 solana-stake-history = { workspace = true, features = ["wincode"] }
+solana-system-interface = { workspace = true }
+solana-system-program = { workspace = true }
 solana-system-transaction = { workspace = true }
 solana-sysvar = { workspace = true }
 solana-sysvar-id = { workspace = true }
