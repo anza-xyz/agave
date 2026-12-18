@@ -33,8 +33,9 @@ pub enum SlotEvent {
         bank_id: BankId,
         succeeded: bool,
     },
-    /// The bank was removed from BankForks, but may still have other owners.
-    Removed {
+    /// Replay cleared this bank or rooted a competing fork.
+    /// Pruning a rooted bank does not emit this event.
+    Discarded {
         pid: i32,
         tid: i32,
         timestamp_ns: u64,
@@ -75,9 +76,9 @@ impl SlotEvent {
         }
     }
 
-    pub(crate) fn removed(slot: Slot, bank_id: BankId) -> Self {
+    pub(crate) fn discarded(slot: Slot, bank_id: BankId) -> Self {
         let (tid, pid) = cached_thread_and_process_id();
-        Self::Removed {
+        Self::Discarded {
             pid,
             tid,
             timestamp_ns: monotonic_timestamp_ns(),
