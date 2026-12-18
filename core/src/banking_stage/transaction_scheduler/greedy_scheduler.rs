@@ -1,5 +1,6 @@
 use {
     super::{
+        in_flight_tracker::InFlightTracker,
         scheduler::{Scheduler, SchedulingBudget, SchedulingSummary},
         scheduler_common::{
             SchedulingCommon, TransactionSchedulingError, TransactionSchedulingInfo, select_thread,
@@ -20,7 +21,7 @@ use {
     },
     crossbeam_channel::{Receiver, Sender},
     solana_clock::Slot,
-    solana_cost_model::block_cost_limits::MAX_BLOCK_UNITS,
+    solana_cost_model::{block_cost_limits::MAX_BLOCK_UNITS, transaction_cost::TrackedCost},
     solana_ledger::shred::get_data_shred_bytes_per_batch_typical,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     std::num::Saturating,
@@ -31,6 +32,46 @@ use {
 // maximum transaction size (4096 / ~13% batch size).
 const DEFAULT_TARGET_ENTRY_BYTES_PER_BATCH: u64 =
     get_data_shred_bytes_per_batch_typical() * 15 / 100;
+
+impl SchedulingBudget {
+    fn subtract_in_flight(&mut self, tracker: &InFlightTracker) {
+        self.compute_units = self
+            .compute_units
+            .saturating_sub(tracker.cus_in_flight_per_thread().iter().sum());
+        // The bank may already have reserved some in-flight bytes. Count both
+        // until completion so unreserved batches cannot overshoot the target.
+        self.allocated_accounts_data_size = self
+            .allocated_accounts_data_size
+            .saturating_sub(tracker.allocation_in_flight());
+        self.entry_bytes = self
+            .entry_bytes
+            .saturating_sub(tracker.entry_bytes_in_flight());
+    }
+
+    fn can_schedule(&self) -> bool {
+        // CU pacing allows the last transaction to exceed the target so we
+        // don't skip higher-priority transactions in favor of cheaper ones.
+        self.compute_units > 0 && self.entry_bytes > SERIALIZED_ENTRIES_OVERHEAD
+    }
+
+    fn fits(&self, cost: &TrackedCost, transaction_bytes: u64) -> bool {
+        // Leave room for a new batch before choosing a thread and locking accounts.
+        cost.allocated_accounts_data_size <= self.allocated_accounts_data_size
+            && transaction_bytes.saturating_add(SERIALIZED_ENTRIES_OVERHEAD) <= self.entry_bytes
+    }
+
+    fn charge_batch_overhead(&mut self) {
+        self.entry_bytes = self.entry_bytes.saturating_sub(SERIALIZED_ENTRIES_OVERHEAD);
+    }
+
+    fn charge(&mut self, cost: &TrackedCost, transaction_bytes: u64) {
+        self.compute_units = self.compute_units.saturating_sub(cost.cost);
+        self.allocated_accounts_data_size = self
+            .allocated_accounts_data_size
+            .saturating_sub(cost.allocated_accounts_data_size);
+        self.entry_bytes = self.entry_bytes.saturating_sub(transaction_bytes);
+    }
+}
 
 pub(crate) struct GreedySchedulerConfig {
     pub target_scheduled_cus: u64,
@@ -86,24 +127,9 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         &mut self,
         container: &mut S,
         slot: Slot,
-        budget: SchedulingBudget,
+        mut remaining: SchedulingBudget,
     ) -> Result<SchedulingSummary, SchedulerError> {
-        // Subtract any in-flight compute units from the budget.
-        let mut compute_budget = budget.compute_units.saturating_sub(
-            self.common
-                .in_flight_tracker
-                .cus_in_flight_per_thread()
-                .iter()
-                .sum(),
-        );
-        // The bank may already have reserved some in-flight bytes. Count both
-        // until completion so unreserved batches cannot overshoot the target.
-        let mut allocation_budget = budget
-            .allocated_accounts_data_size
-            .saturating_sub(self.common.in_flight_tracker.allocation_in_flight());
-        let mut entry_bytes_budget = budget
-            .entry_bytes
-            .saturating_sub(self.common.in_flight_tracker.entry_bytes_in_flight());
+        remaining.subtract_in_flight(&self.common.in_flight_tracker);
 
         let starting_queue_size = container.queue_size();
         let starting_buffer_size = container.buffer_size();
@@ -141,8 +167,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         let mut num_unschedulable_conflicts: usize = 0;
         let mut num_unschedulable_threads: usize = 0;
 
-        while compute_budget > 0
-            && entry_bytes_budget > SERIALIZED_ENTRIES_OVERHEAD
+        while remaining.can_schedule()
             && num_scanned < self.config.max_scanned_transactions_per_scheduling_pass
             && !schedulable_threads.is_empty()
             && !container.is_empty()
@@ -160,13 +185,8 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
             };
 
             let cost = transaction_state.cost();
-            if cost.allocated_accounts_data_size > allocation_budget {
-                self.unschedulables.push(id);
-                continue;
-            }
             let transaction_bytes = transaction_state.transaction().serialized_size() as u64;
-            // Leave room to start a new batch before choosing a thread and locking accounts.
-            if transaction_bytes.saturating_add(SERIALIZED_ENTRIES_OVERHEAD) > entry_bytes_budget {
+            if !remaining.fits(&cost, transaction_bytes) {
                 self.unschedulables.push(id);
                 continue;
             }
@@ -205,10 +225,9 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                         num_sent += self.common.send_batches(slot)?;
                     }
                     if self.common.batches.transactions()[thread_id].is_empty() {
-                        entry_bytes_budget =
-                            entry_bytes_budget.saturating_sub(SERIALIZED_ENTRIES_OVERHEAD);
+                        remaining.charge_batch_overhead();
                     }
-                    entry_bytes_budget = entry_bytes_budget.saturating_sub(transaction_bytes);
+                    remaining.charge(&cost, transaction_bytes);
 
                     num_scheduled += 1;
                     self.common.batches.add_transaction_to_batch(
@@ -219,9 +238,6 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                         cost,
                         transaction_bytes,
                     );
-                    compute_budget = compute_budget.saturating_sub(cost.cost);
-                    allocation_budget =
-                        allocation_budget.saturating_sub(cost.allocated_accounts_data_size);
 
                     // If a hard batch target is reached, send all the batches.
                     if self.common.batches.transactions()[thread_id].len()
@@ -324,7 +340,6 @@ mod test {
         crossbeam_channel::bounded,
         itertools::Itertools,
         solana_compute_budget_interface::ComputeBudgetInstruction,
-        solana_cost_model::transaction_cost::TrackedCost,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
@@ -539,6 +554,34 @@ mod test {
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 0);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
+    }
+
+    #[test]
+    fn test_schedule_soft_compute_budget() {
+        let (mut scheduler, receivers, _finished) =
+            create_test_frame(1, GreedySchedulerConfig::default());
+        let mut container = create_container([
+            (&Keypair::new(), &[Pubkey::new_unique()], 1, 1),
+            (&Keypair::new(), &[Pubkey::new_unique()], 1, 2),
+        ]);
+        let budget = SchedulingBudget {
+            compute_units: 1,
+            ..UNLIMITED_BUDGET
+        };
+
+        // Both transactions cost 5,000 CUs. Only the higher-priority one should run.
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [1]);
+
+        // Its in-flight cost exhausts the next pass's budget.
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+        assert_eq!(container.queue_size(), 1);
     }
 
     #[test]
