@@ -162,7 +162,8 @@ use {
     solana_runtime_transaction::{
         runtime_transaction::RuntimeTransaction,
         transaction_limits::{
-            MAX_V1_TRANSACTION_SIZE, TransactionAccountLockLimits, validate_account_count,
+            AccountLockLimitSource, MAX_V1_TRANSACTION_SIZE, TransactionAccountLockLimits,
+            validate_account_count,
         },
         transaction_meta::TransactionConfiguration,
         transaction_with_meta::TransactionWithMeta,
@@ -3832,7 +3833,11 @@ impl Bank {
 
     /// Get the account lock limits for each transaction format in this block.
     pub fn get_transaction_account_lock_limits(&self) -> TransactionAccountLockLimits {
-        TransactionAccountLockLimits::new(self.transaction_account_lock_limit, &self.feature_set)
+        let source = match self.transaction_account_lock_limit {
+            Some(limit) => AccountLockLimitSource::Override(limit),
+            None => AccountLockLimitSource::Features(&self.feature_set),
+        };
+        TransactionAccountLockLimits::new(source)
     }
 
     /// Prepare a transaction batch from a list of versioned transactions from

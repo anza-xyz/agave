@@ -13,7 +13,7 @@ use {
     solana_keypair::Keypair,
     solana_runtime_transaction::{
         runtime_transaction::{ReplayTransaction, RuntimeTransaction},
-        transaction_limits::TransactionAccountLockLimits,
+        transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
     },
     solana_signer::Signer,
     solana_system_transaction::transfer,
@@ -44,7 +44,9 @@ fn build_unverified_signatures(num_transactions: usize) -> UnverifiedSignatures<
                 statically_loaded,
                 None,
                 &ReservedAccountKeys::empty_key_set(),
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
         };
 

@@ -2202,7 +2202,7 @@ pub mod tests {
         },
         solana_runtime_transaction::{
             runtime_transaction::RuntimeTransaction,
-            transaction_limits::TransactionAccountLockLimits,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
         },
         solana_sdk_ids::bpf_loader_upgradeable,
         solana_signer::Signer,
@@ -3943,7 +3943,9 @@ pub mod tests {
                             statically_loaded,
                             None,
                             &agave_reserved_account_keys::ReservedAccountKeys::empty_key_set(),
-                            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                                &FeatureSet::all_enabled(),
+                            )),
                         )
                     },
                 )

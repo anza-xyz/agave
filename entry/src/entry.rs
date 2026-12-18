@@ -748,7 +748,7 @@ mod tests {
         solana_pubkey::Pubkey,
         solana_runtime_transaction::{
             runtime_transaction::{ReplayTransaction, RuntimeTransaction},
-            transaction_limits::TransactionAccountLockLimits,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
         },
         solana_sha256_hasher::hash,
         solana_signature::Signature,
@@ -856,7 +856,9 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
-                    TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled(),
+                    )),
                 )
             }
         };
@@ -891,7 +893,9 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
-                    TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled(),
+                    )),
                 )
             };
         let txs =

@@ -337,7 +337,9 @@ mod tests {
         solana_keypair::Keypair,
         solana_message::Message,
         solana_perf::packet::BytesPacket,
-        solana_runtime_transaction::transaction_limits::TransactionAccountLockLimits,
+        solana_runtime_transaction::transaction_limits::{
+            AccountLockLimitSource, TransactionAccountLockLimits,
+        },
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{
@@ -490,7 +492,9 @@ mod tests {
                 view,
                 None,
                 &reserved_addresses,
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 

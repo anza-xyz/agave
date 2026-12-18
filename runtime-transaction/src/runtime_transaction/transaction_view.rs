@@ -218,7 +218,11 @@ where
             static_runtime_tx,
             None,
             &HashSet::new(),
-            TransactionAccountLockLimits::new(None, &agave_feature_set::FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(
+                crate::transaction_limits::AccountLockLimitSource::Features(
+                    &agave_feature_set::FeatureSet::all_enabled(),
+                ),
+            ),
         )
         .expect("failed to create RuntimeTransaction from Transaction")
     }
@@ -288,6 +292,7 @@ impl<D: AsRef<[u8]>> TransactionWithMeta for RuntimeTransaction<ResolvedTransact
 mod tests {
     use {
         super::*,
+        crate::transaction_limits::AccountLockLimitSource,
         agave_feature_set::FeatureSet,
         agave_reserved_account_keys::ReservedAccountKeys,
         solana_hash::Hash,
@@ -328,7 +333,9 @@ mod tests {
                 static_runtime_transaction,
                 None,
                 &ReservedAccountKeys::empty_key_set(),
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -353,7 +360,9 @@ mod tests {
                 runtime_transaction,
                 loaded_addresses,
                 reserved_account_keys,
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -419,7 +428,9 @@ mod tests {
                 runtime_transaction,
                 loaded_addresses,
                 reserved_account_keys,
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -507,7 +518,9 @@ mod tests {
             runtime_transaction,
             None,
             &ReservedAccountKeys::empty_key_set(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         )
         .unwrap();
 
