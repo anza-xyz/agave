@@ -211,6 +211,11 @@ pub(crate) mod external {
         std::num::NonZeroUsize,
     };
 
+    const _: () = assert!(
+        MAX_TRANSACTIONS_PER_MESSAGE * size_of::<ExecutionResponse>() <= MAX_ALLOC_SIZE,
+        "execution responses for a full batch must fit one allocation"
+    );
+
     #[derive(Debug, Error)]
     pub enum ExternalConsumeWorkerError {
         #[error("Sender disconnected")]
