@@ -751,6 +751,25 @@ impl UsageQueueInner {
 }
 
 impl UsageQueueInner {
+    fn clear(&mut self) {
+        match self {
+            Self::Fifo {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+            Self::Priority {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+        }
+    }
+
     fn try_lock(&mut self, new_task: &Task, requested_usage: RequestedUsage) -> LockResult {
         match self {
             Self::Fifo { current_usage, .. } => match current_usage {
@@ -1468,6 +1487,22 @@ impl SchedulingStateMachine {
         }
         self.reinitialize();
         count.current().try_into().unwrap()
+    }
+
+    /// Discards the state machine after an abort, including tasks that are still scheduled.
+    ///
+    /// The caller must supply all usage queues referenced by those tasks. Clearing the queues
+    /// breaks the strong reference cycles between the queues and the tasks that own them.
+    pub fn discard(mut self, usage_queues: impl IntoIterator<Item = UsageQueue>) {
+        if self.has_no_active_task() {
+            return;
+        }
+
+        for queue in usage_queues {
+            queue
+                .0
+                .with_borrow_mut(&mut self.usage_queue_token, UsageQueueInner::clear);
+        }
     }
 
     /// Creates a new instance of [`SchedulingStateMachine`] with its `unsafe` fields created as
