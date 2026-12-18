@@ -332,25 +332,6 @@ impl VoteStateHandler {
         handler.set_vote_account_state(vote_account)
     }
 
-    pub fn deinitialize_vote_account_state(
-        vote_account: &mut BorrowedInstructionAccount,
-    ) -> Result<(), InstructionError> {
-        // As per SIMD-0185, clear the entire account.
-        vote_account.get_data_mut()?.fill(0);
-        Ok(())
-    }
-
-    pub(crate) fn check_vote_account_v4_length(
-        vote_account: &mut BorrowedInstructionAccount,
-    ) -> Result<(), InstructionError> {
-        let length = vote_account.get_data().len();
-        if length != VoteStateV4::size_of() {
-            Err(InstructionError::InvalidAccountData)
-        } else {
-            Ok(())
-        }
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self {
@@ -950,34 +931,6 @@ mod tests {
         }
     }
 
-    fn deinit_vote_account_state_v4_and_assert(
-        vote_pubkey: Pubkey,
-        vote_account: AccountSharedData,
-        rent: Rent,
-    ) {
-        let transaction_context = mock_transaction_context(vote_pubkey, vote_account, rent);
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut vote_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        // Deinitialize.
-        VoteStateHandler::deinitialize_vote_account_state(&mut vote_account).unwrap();
-
-        // Per SIMD-0185, V4 should completely zero out the account data.
-        let account_data = vote_account.get_data();
-        assert!(account_data.iter().all(|&b| b == 0),);
-
-        // Vote account was completely zeroed, so this should deserialize as
-        // uninitialized.
-        let vote_state_versions = vote_account.get_state::<VoteStateVersions>().unwrap();
-        assert!(matches!(
-            vote_state_versions,
-            VoteStateVersions::Uninitialized
-        ));
-        assert!(vote_state_versions.is_uninitialized());
-    }
-
     #[test]
     fn test_init_vote_account_state_v4() {
         let vote_pubkey = Pubkey::new_unique();
@@ -1036,38 +989,6 @@ mod tests {
             rent,
             Ok(()),
         );
-    }
-
-    #[test]
-    fn test_deinitialize_vote_account_state_v4() {
-        let vote_pubkey = Pubkey::new_unique();
-        let rent = Rent::default();
-
-        // First create a vote account that's too small for v4.
-        let v1_14_11_size = VoteState1_14_11::size_of();
-        let lamports = rent.minimum_balance(v1_14_11_size);
-        let vote_account =
-            AccountSharedData::new_with_data(lamports, vec![0; v1_14_11_size], &id());
-
-        // Deinitialize - should fail.
-        deinit_vote_account_state_v4_and_assert(vote_pubkey, vote_account, rent.clone());
-
-        // Create a vote account that's too small for v4, but has enough
-        // lamports for resize.
-        let v4_size = VoteStateV4::size_of();
-        let lamports = rent.minimum_balance(v4_size);
-        let vote_account =
-            AccountSharedData::new_with_data(lamports, vec![0; v1_14_11_size], &id());
-
-        // Deinitialize - should resize and create v4.
-        deinit_vote_account_state_v4_and_assert(vote_pubkey, vote_account, rent.clone());
-
-        // Now create a vote account that's large enough for v4.
-        let lamports = rent.minimum_balance(v4_size);
-        let vote_account = AccountSharedData::new_with_data(lamports, vec![0; v4_size], &id());
-
-        // Deinitialize - should create v4.
-        deinit_vote_account_state_v4_and_assert(vote_pubkey, vote_account, rent);
     }
 
     #[test]
