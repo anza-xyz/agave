@@ -91,11 +91,7 @@ impl SlotCache {
                 self.unique_account_writes_size.load(Ordering::Relaxed),
                 i64
             ),
-            (
-                "footprint",
-                self.slot_footprint.bytes.load(Ordering::Relaxed),
-                i64
-            ),
+            ("footprint", self.footprint(), i64),
             (
                 "accounts_count",
                 self.accounts_count.load(Ordering::Relaxed),
@@ -173,6 +169,10 @@ impl SlotCache {
     pub fn total_bytes(&self) -> u64 {
         self.unique_account_writes_size.load(Ordering::Relaxed)
             + self.same_account_writes_size.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn footprint(&self) -> u64 {
+        self.slot_footprint.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -426,7 +426,7 @@ impl AccountsCache {
                     .slot_footprint
                     .is_rooted
                     .store(true, Ordering::Relaxed);
-                let slot_bytes = cache.slot_footprint.bytes.load(Ordering::Relaxed);
+                let slot_bytes = cache.footprint();
                 self.total_footprint
                     .rooted_bytes
                     .fetch_add(slot_bytes, Ordering::Relaxed);

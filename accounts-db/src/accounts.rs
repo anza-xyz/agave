@@ -1,6 +1,7 @@
 use {
     crate::{
         account_storage::stored_account_info::StoredAccountInfo,
+        accounts_cache::SlotCache,
         accounts_db::{
             AccountLoadResult, AccountsDb, LoadedAccount, PopulateReadCache,
             ScanAccountStorageData, ScanStorageResult,
@@ -25,6 +26,46 @@ use {
     std::sync::{Arc, atomic::Ordering},
 };
 
+/// A slot's account delta, retained independently of cache flushing and cleaning.
+pub struct SlotAccounts(SlotAccountsStorage);
+
+enum SlotAccountsStorage {
+    Cached(Arc<SlotCache>),
+    Copied(Vec<KeyedAccountSharedData>),
+}
+
+impl SlotAccounts {
+    pub fn load_by_program(&self, program: &Pubkey) -> Vec<KeyedAccountSharedData> {
+        match &self.0 {
+            SlotAccountsStorage::Cached(cache) => cache
+                .iter()
+                .filter_map(|entry| {
+                    (entry.account.owner() == program)
+                        .then(|| (*entry.key(), entry.account.clone()))
+                })
+                .collect(),
+            SlotAccountsStorage::Copied(accounts) => accounts
+                .iter()
+                .filter(|(_, account)| account.owner() == program)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Estimate retained bytes, including per-account bookkeeping.
+    pub fn size(&self) -> usize {
+        match &self.0 {
+            SlotAccountsStorage::Cached(cache) => cache.footprint() as usize,
+            SlotAccountsStorage::Copied(accounts) => accounts
+                .iter()
+                .map(|(_, account)| {
+                    account.data().len() + std::mem::size_of::<KeyedAccountSharedData>()
+                })
+                .sum(),
+        }
+    }
+}
+
 /// Accounts loading and storing on top of [`AccountsDb`].
 #[derive(Debug)]
 pub struct Accounts {
@@ -38,6 +79,20 @@ pub enum AccountAddressFilter {
 }
 
 impl Accounts {
+    /// Capture before rooting can make this slot's older account versions
+    /// eligible for cleaning. Frozen cache entries are shared without a scan.
+    pub fn snapshot_slot(&self, slot: Slot, bank_id: BankId) -> SlotAccounts {
+        SlotAccounts(
+            if let Some(cache) = self.accounts_db.accounts_cache.bank_cache(bank_id)
+                && cache.is_frozen()
+            {
+                SlotAccountsStorage::Cached(cache)
+            } else {
+                SlotAccountsStorage::Copied(self.load_by_program_slot(slot, bank_id, None))
+            },
+        )
+    }
+
     pub fn new(accounts_db: Arc<AccountsDb>) -> Self {
         Self { accounts_db }
     }
@@ -422,6 +477,32 @@ mod tests {
                 u64::MAX
             )),
         );
+    }
+
+    #[test]
+    fn test_snapshot_slot_counts_only_retained_accounts() {
+        let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
+        let cache = &accounts.accounts_db.accounts_cache;
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let bank_id = BankId::new(0);
+        // Only the replacement is retained, including its cache overhead.
+        for len in [4096, 32] {
+            cache.store(
+                0,
+                bank_id,
+                &key,
+                AccountSharedData::new_with_data(1, vec![0; len], &owner),
+            );
+        }
+        cache.bank_cache(bank_id).unwrap().mark_slot_frozen();
+        let expected = cache.size() as usize;
+        assert!(expected > 32 && expected < 4096);
+
+        // The cache-wide footprint now includes a different slot.
+        cache.store(1, BankId::new(1), &key, AccountSharedData::empty(1, &owner));
+        assert!(cache.size() as usize > expected);
+        assert_eq!(accounts.snapshot_slot(0, bank_id).size(), expected);
     }
 
     #[test]
