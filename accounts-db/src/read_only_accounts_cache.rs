@@ -30,7 +30,6 @@ const CACHE_ENTRY_SIZE: usize =
     size_of::<ReadOnlyAccountCacheEntry>() + size_of::<ReadOnlyCacheKey>();
 
 type ReadOnlyCacheKey = Pubkey;
-type ReadOnlyCacheMap = DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>;
 
 #[derive(Debug)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
@@ -83,7 +82,7 @@ struct EvictorControl {
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 #[derive(Debug)]
 pub(crate) struct ReadOnlyAccountsCache {
-    cache: Option<Arc<ReadOnlyCacheMap>>,
+    cache: Option<Arc<DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>>>,
     _max_data_size_lo: usize,
     data_size: Arc<AtomicUsize>,
     cache_len: Arc<AtomicUsize>,
@@ -260,7 +259,7 @@ impl ReadOnlyAccountsCache {
     /// Removes `key` from the cache, if present, and returns the account entry.
     fn do_remove(
         key: &ReadOnlyCacheKey,
-        cache: &ReadOnlyCacheMap,
+        cache: &DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>,
         data_size: &AtomicUsize,
         cache_len: &AtomicUsize,
     ) -> Option<ReadOnlyAccountCacheEntry> {
@@ -308,7 +307,7 @@ impl ReadOnlyAccountsCache {
         data_size: Arc<AtomicUsize>,
         cache_len: Arc<AtomicUsize>,
         evict_sample_size: usize,
-        cache: Arc<ReadOnlyCacheMap>,
+        cache: Arc<DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>>,
         stats: Arc<AtomicReadOnlyCacheStats>,
     ) -> thread::JoinHandle<()> {
         thread::Builder::new()
@@ -372,7 +371,7 @@ impl ReadOnlyAccountsCache {
         data_size: &AtomicUsize,
         cache_len: &AtomicUsize,
         evict_sample_size: usize,
-        cache: &ReadOnlyCacheMap,
+        cache: &DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>,
         rng: &mut R,
         #[cfg(feature = "dev-context-only-utils")] mut callback: impl FnMut(
             &Pubkey,
