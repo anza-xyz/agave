@@ -231,11 +231,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.storage.storage.is_disk_index_enabled()
     }
 
-    #[cfg(test)]
-    pub(crate) fn num_background_threads(&self) -> usize {
-        self.storage.storage.threads
-    }
-
     /// If true, dirty entries are flushed to disk once they exit the write cache
     pub(crate) fn should_write_through(&self) -> bool {
         self.storage.storage.should_write_through()
@@ -825,7 +820,7 @@ mod tests {
     #[test]
     fn test_in_memory_index_without_flusher() {
         let index = AccountsIndex::<bool, bool>::default_for_tests();
-        assert_eq!(index.num_background_threads(), 0);
+        assert_eq!(index.storage.storage.threads, 0);
         let key = Pubkey::new_unique();
         let mut reclaims = ReclaimsSlotList::new();
         index.upsert(0, 0, &key, true, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
@@ -840,7 +835,7 @@ mod tests {
             ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
         };
         let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
-        assert_eq!(index.num_background_threads(), 2);
+        assert_eq!(index.storage.storage.threads, 2);
     }
 
     #[test]
