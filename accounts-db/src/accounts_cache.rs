@@ -1,6 +1,9 @@
 use {
     crate::{ancestors::Ancestors, bank_id::BankId},
-    dashmap::{DashMap, mapref::entry::Entry},
+    dashmap::{
+        DashMap,
+        mapref::{entry::Entry, multiple::RefMulti},
+    },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Slot,
     solana_pubkey::Pubkey,
@@ -173,6 +176,17 @@ impl SlotCache {
     pub fn total_bytes(&self) -> u64 {
         self.unique_account_writes_size.load(Ordering::Relaxed)
             + self.same_account_writes_size.load(Ordering::Relaxed)
+    }
+
+    /// Yields the accounts whose pubkeys are not in `newer_pubkeys`, adding them to it. Called on
+    /// roots newest first with the same set, this yields only the newest version of each account.
+    pub(crate) fn iter_newest<'a>(
+        &'a self,
+        newer_pubkeys: &'a mut ahash::HashSet<Pubkey>,
+    ) -> impl Iterator<Item = RefMulti<'a, Pubkey, Arc<AccountSharedData>>> + 'a {
+        self.cache
+            .iter()
+            .filter(move |entry| newer_pubkeys.insert(*entry.key()))
     }
 }
 

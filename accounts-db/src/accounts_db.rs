@@ -3081,13 +3081,11 @@ impl AccountsDb {
         for (&root, &bank_id) in flushed_roots.iter().rev() {
             let mut flush_keys = ahash::HashSet::default();
             if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
-                for entry in slot_cache.iter() {
-                    let pubkey = *entry.key();
-                    // If not seen in a newer root, this is the newest version, so flush it.
-                    if written_accounts.insert(pubkey) {
-                        flush_keys.insert(pubkey);
-                    }
-                }
+                flush_keys.extend(
+                    slot_cache
+                        .iter_newest(&mut written_accounts)
+                        .map(|entry| *entry.key()),
+                );
             }
             pubkeys_to_store.insert(root, PubkeysToStore::Only(flush_keys));
         }
