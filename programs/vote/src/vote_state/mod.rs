@@ -408,8 +408,9 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         if reject_active_vote_account_close {
             return Err(VoteError::ActiveVoteAccountClose.into());
         } else {
-            // Deinitialize upon zero-balance
-            VoteStateHandler::deinitialize_vote_account_state(&mut vote_account)?;
+            // Deinitialize upon zero-balance. As per SIMD-0185, clear the
+            // entire account.
+            vote_account.get_data_mut()?.fill(0);
         }
     } else {
         // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
@@ -455,7 +456,9 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_v4_length(&mut vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -506,7 +509,9 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_v4_length(vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
