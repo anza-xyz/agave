@@ -336,7 +336,8 @@ mod tests {
         solana_nonce::{state::State as NonceState, versions::Versions as NonceVersions},
         solana_runtime_transaction::{
             runtime_transaction::RuntimeTransaction,
-            transaction_limits::TransactionAccountLockLimits, transaction_meta::TransactionMeta,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+            transaction_meta::TransactionMeta,
         },
         solana_sdk_ids::sysvar,
         solana_signer::Signer,
@@ -669,7 +670,9 @@ mod tests {
             MessageHash::Compute,
             address_loader,
             &ReservedAccountKeys::empty_key_set(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         rt.unwrap()
     }

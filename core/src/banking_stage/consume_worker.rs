@@ -2344,7 +2344,7 @@ mod tests {
         solana_runtime::{bank::Bank, bank_forks::BankForks},
         solana_runtime_transaction::{
             runtime_transaction::RuntimeTransaction,
-            transaction_limits::TransactionAccountLockLimits,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
         },
         solana_signer::Signer,
         solana_svm_transaction::svm_message::SVMMessage,
@@ -2819,7 +2819,9 @@ mod tests {
                 MessageHash::Compute,
                 loader,
                 &HashSet::default(),
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap()
         };

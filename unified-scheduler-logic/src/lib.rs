@@ -1503,7 +1503,7 @@ mod tests {
         solana_pubkey::Pubkey,
         solana_runtime_transaction::{
             runtime_transaction::RuntimeTransaction,
-            transaction_limits::TransactionAccountLockLimits,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
         },
         solana_signature::Signature,
         solana_svm_transaction::{
@@ -1626,7 +1626,9 @@ mod tests {
             static_runtime_tx,
             Some(loaded_addresses),
             &HashSet::new(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         )
         .unwrap()
     }

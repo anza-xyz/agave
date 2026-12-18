@@ -187,6 +187,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
 mod tests {
     use {
         super::*,
+        crate::transaction_limits::AccountLockLimitSource,
         agave_feature_set::FeatureSet,
         agave_reserved_account_keys::ReservedAccountKeys,
         solana_compute_budget_interface::ComputeBudgetInstruction,
@@ -293,7 +294,9 @@ mod tests {
             statically_loaded_transaction,
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         let dynamically_loaded_transaction =
             dynamically_loaded_transaction.expect("created from statically loaded tx");
@@ -356,7 +359,9 @@ mod tests {
             .unwrap(),
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         )
         .unwrap();
 
@@ -396,7 +401,9 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         assert!(result.is_ok());
 
@@ -417,7 +424,9 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
-            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         assert_eq!(
             result.err(),

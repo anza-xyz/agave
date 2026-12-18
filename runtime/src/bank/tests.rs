@@ -7961,7 +7961,9 @@ fn test_collect_transaction_logs() {
         solana_transaction::sanitized::MessageHash::Compute,
         solana_message::SimpleAddressLoader::Disabled,
         &HashSet::new(),
-        TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+        TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+            &FeatureSet::all_enabled(),
+        )),
     )
     .unwrap();
     let mut config = TransactionLogCollectorConfig {

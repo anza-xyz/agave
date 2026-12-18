@@ -34,21 +34,35 @@ pub struct TransactionAccountLockLimits {
     pub v1: usize,
 }
 
+pub enum AccountLockLimitSource<'a> {
+    Features(&'a FeatureSet),
+    Override(usize),
+}
+
 impl TransactionAccountLockLimits {
-    pub fn new(override_limit: Option<usize>, feature_set: &FeatureSet) -> Self {
-        let features = feature_set.snapshot();
-        let v1 = match (
-            features.increase_tx_v1_account_lock_limit_96,
-            features.increase_tx_v1_account_lock_limit_128,
-        ) {
-            (true, true) => 128,
-            (true, false) => 96,
-            (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
-        };
-        Self {
-            legacy: override_limit.unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS),
-            v0: override_limit.unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS),
-            v1: override_limit.unwrap_or(v1),
+    pub fn new(source: AccountLockLimitSource) -> Self {
+        match source {
+            AccountLockLimitSource::Features(feature_set) => {
+                let features = feature_set.snapshot();
+                let v1 = match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                };
+                Self {
+                    legacy: DEFAULT_TX_ACCOUNT_LOCKS,
+                    v0: DEFAULT_TX_ACCOUNT_LOCKS,
+                    v1,
+                }
+            }
+            AccountLockLimitSource::Override(limit) => Self {
+                legacy: limit,
+                v0: limit,
+                v1: limit,
+            },
         }
     }
 
@@ -300,7 +314,9 @@ mod tests {
                         static_tx,
                         address_loader,
                         &HashSet::new(),
-                        TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                        TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                            &FeatureSet::all_enabled()
+                        )),
                     )
                     .err(),
                     Some(TransactionError::AccountLoadedTwice),
@@ -320,7 +336,9 @@ mod tests {
                     static_tx,
                     loaded_addresses,
                     &HashSet::new(),
-                    TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled()
+                    )),
                 )
                 .err(),
                 Some(TransactionError::AccountLoadedTwice),
@@ -353,7 +371,9 @@ mod tests {
                 sdk_tx,
                 SimpleAddressLoader::Enabled(loaded_addresses.clone()),
                 &HashSet::new(),
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled()
+                )),
             )
             .err(),
             Some(TransactionError::AccountLoadedTwice),
@@ -368,7 +388,9 @@ mod tests {
                 static_tx,
                 Some(loaded_addresses),
                 &HashSet::new(),
-                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled()
+                )),
             )
             .err(),
             Some(TransactionError::AccountLoadedTwice),
@@ -560,16 +582,13 @@ mod tests {
         }
     }
 
-    #[test_case(None, false, false, 64, 64; "defaults")]
-    #[test_case(None, true, false, 64, 96; "v1_96")]
-    #[test_case(None, true, true, 64, 128; "v1_128")]
-    #[test_case(None, false, true, 64, 64; "v1_128_requires_96")]
-    #[test_case(Some(32), true, true, 32, 32; "override")]
-    fn test_transaction_account_lock_limits_new(
-        override_limit: Option<usize>,
+    #[test_case(false, false, 64; "defaults")]
+    #[test_case(true, false, 96; "v1_96")]
+    #[test_case(true, true, 128; "v1_128")]
+    #[test_case(false, true, 64; "v1_128_requires_96")]
+    fn test_transaction_account_lock_limits_from_features(
         feature_96_active: bool,
         feature_128_active: bool,
-        expected_limit: usize,
         expected_v1_limit: usize,
     ) {
         let mut feature_set = FeatureSet::all_enabled();
@@ -588,11 +607,24 @@ mod tests {
             }
         }
         assert_eq!(
-            TransactionAccountLockLimits::new(override_limit, &feature_set),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(&feature_set)),
             TransactionAccountLockLimits {
-                legacy: expected_limit,
-                v0: expected_limit,
+                legacy: DEFAULT_TX_ACCOUNT_LOCKS,
+                v0: DEFAULT_TX_ACCOUNT_LOCKS,
                 v1: expected_v1_limit,
+            }
+        );
+    }
+
+    #[test]
+    fn test_transaction_account_lock_limits_override() {
+        let limit = 32;
+        assert_eq!(
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Override(limit)),
+            TransactionAccountLockLimits {
+                legacy: limit,
+                v0: limit,
+                v1: limit,
             }
         );
     }
