@@ -16,7 +16,6 @@ use {
     solana_measure::{meas_dur, measure::Measure, measure_us},
     solana_pubkey::Pubkey,
     std::{
-        mem::ManuallyDrop,
         sync::{
             Arc, Condvar, Mutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -85,7 +84,7 @@ struct EvictorControl {
 pub(crate) struct ReadOnlyAccountsCache {
     cache: Arc<DashMap<ReadOnlyCacheKey, ReadOnlyAccountCacheEntry, AHashRandomState>>,
     _max_data_size_lo: usize,
-    _max_data_size_hi: usize,
+    max_data_size_hi: usize,
     data_size: Arc<AtomicUsize>,
     cache_len: Arc<AtomicUsize>,
 
@@ -95,13 +94,8 @@ pub(crate) struct ReadOnlyAccountsCache {
     /// Timer for generating timestamps for entries.
     timer: Instant,
 
-    /// To the evictor goes the spoiled [sic]
-    ///
-    /// Evict from the cache in the background.
-    evictor_thread_handle: ManuallyDrop<thread::JoinHandle<()>>,
-    /// Condvar-based control to stop the evictor without waiting for
-    /// the full sleep interval to elapse.
-    evictor_control: Arc<EvictorControl>,
+    /// The eviction thread and its shutdown signal, for bounded caches only.
+    evictor: Option<(thread::JoinHandle<()>, Arc<EvictorControl>)>,
 }
 
 impl ReadOnlyAccountsCache {
@@ -126,31 +120,35 @@ impl ReadOnlyAccountsCache {
         let cache_len = Arc::new(AtomicUsize::default());
         let stats = Arc::new(AtomicReadOnlyCacheStats::default());
         let timer = Instant::now();
-        let evictor_control = Arc::new(EvictorControl {
-            exit: Mutex::new(false),
-            wake: Condvar::new(),
-        });
-        let evictor_thread_handle = Self::spawn_evictor(
-            evictor_control.clone(),
-            max_data_size_lo,
-            max_data_size_hi,
-            data_size.clone(),
-            cache_len.clone(),
-            evict_sample_size,
-            cache.clone(),
-            stats.clone(),
-        );
+        let evictor = if max_data_size_hi > 0 && max_data_size_hi != usize::MAX {
+            let control = Arc::new(EvictorControl {
+                exit: Mutex::new(false),
+                wake: Condvar::new(),
+            });
+            let handle = Self::spawn_evictor(
+                Arc::clone(&control),
+                max_data_size_lo,
+                max_data_size_hi,
+                Arc::clone(&data_size),
+                Arc::clone(&cache_len),
+                evict_sample_size,
+                Arc::clone(&cache),
+                Arc::clone(&stats),
+            );
+            Some((handle, control))
+        } else {
+            None
+        };
 
         Self {
             _max_data_size_lo: max_data_size_lo,
-            _max_data_size_hi: max_data_size_hi,
+            max_data_size_hi,
             cache,
             data_size,
             cache_len,
             stats,
             timer,
-            evictor_thread_handle: ManuallyDrop::new(evictor_thread_handle),
-            evictor_control,
+            evictor,
         }
     }
 
@@ -166,6 +164,9 @@ impl ReadOnlyAccountsCache {
         pubkey: &Pubkey,
         valid_slot: impl FnOnce(Slot) -> bool,
     ) -> Option<(AccountSharedData, Slot)> {
+        if self.max_data_size_hi == 0 {
+            return None;
+        }
         let (found, load_duration) = meas_dur!({
             let mut found = None;
             if let Some(entry) = self.cache.get(pubkey)
@@ -208,6 +209,9 @@ impl ReadOnlyAccountsCache {
         account: AccountSharedData,
         timestamp: u64,
     ) {
+        if self.max_data_size_hi == 0 {
+            return;
+        }
         let measure_store = Measure::start("");
         let new_account_size = Self::account_size(&account);
         let old_account_size;
@@ -453,14 +457,12 @@ impl ReadOnlyAccountsCache {
 
 impl Drop for ReadOnlyAccountsCache {
     fn drop(&mut self) {
-        {
-            let mut exit_flag = self.evictor_control.exit.lock().unwrap();
-            *exit_flag = true;
-        }
-        self.evictor_control.wake.notify_one();
-        // SAFETY: We are dropping, so we will never use `evictor_thread_handle` again.
-        let evictor_thread_handle = unsafe { ManuallyDrop::take(&mut self.evictor_thread_handle) };
-        evictor_thread_handle
+        let Some((handle, control)) = self.evictor.take() else {
+            return;
+        };
+        *control.exit.lock().unwrap() = true;
+        control.wake.notify_one();
+        handle
             .join()
             .expect("join accounts read cache evictor thread");
     }
@@ -501,6 +503,10 @@ mod tests {
     };
 
     impl ReadOnlyAccountsCache {
+        pub(crate) fn has_evictor(&self) -> bool {
+            self.evictor.is_some()
+        }
+
         /// reset the read only accounts cache
         #[cfg(feature = "dev-context-only-utils")]
         pub fn reset_for_tests(&self) {
@@ -508,6 +514,34 @@ mod tests {
             self.data_size.store(0, Ordering::Relaxed);
             self.cache_len.store(0, Ordering::Relaxed);
         }
+    }
+
+    #[test_case(usize::MAX, false)]
+    #[test_case(usize::MAX - 1, true)]
+    #[test_case(0, false)]
+    fn test_evictor_high_watermark(high: usize, expected: bool) {
+        let cache = ReadOnlyAccountsCache::new(0, high, 1, 2);
+        assert_eq!(cache.has_evictor(), expected);
+    }
+
+    #[test]
+    fn test_disabled_read_cache() {
+        let cache = ReadOnlyAccountsCache::new(0, 0, 1, 2);
+        let key = Pubkey::new_unique();
+        let account = AccountSharedData::empty(1, &Pubkey::default());
+        cache.store(key, 1, account.clone());
+        cache.store_with_timestamp(key, 2, account, 0);
+        assert!(cache.cache.is_empty());
+        assert_eq!(cache.cache_len(), 0);
+        assert_eq!(cache.data_size(), 0);
+        assert!(cache.load(&key, |_| true).is_none());
+        assert_eq!(cache.get_and_reset_stats().misses, 0);
+        assert!(cache.remove(&key).is_none());
+        assert!(cache.remove_assume_not_present(&key).is_none());
+        assert_eq!(
+            cache.evict_in_foreground(1, &mut rand::rng(), |_, _| unreachable!()),
+            0
+        );
     }
 
     #[test]

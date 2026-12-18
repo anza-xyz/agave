@@ -4470,6 +4470,8 @@ impl AccountsDb {
                         if exit_logger.load(Ordering::Relaxed) {
                             break;
                         }
+                        // The accounts background service starts after snapshot restore.
+                        self.accounts_index.report_stats();
                         let num_processed = num_processed.load(Ordering::Relaxed);
                         if num_processed == num_storages as u64 {
                             info!("generating index: processed all slots");
