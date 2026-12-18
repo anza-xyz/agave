@@ -49,6 +49,11 @@ impl<'account> VoteStateViewMut<'account> {
         }
     }
 
+    /// It is possible that some v4 accounts are not 0 padded.
+    pub fn zero_pad(&mut self) {
+        self.data[VoteStateV4::size_of()..].fill(0);
+    }
+
     /// Increment pending delegator rewards, used during block reward deposit
     pub fn increment_pending_delegator_rewards_checked(&mut self, lamports: u64) -> Option<()> {
         let current_pending_delegator_rewards = u64::from_le_bytes(
