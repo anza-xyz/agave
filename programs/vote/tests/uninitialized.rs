@@ -177,7 +177,10 @@ fn test_deinitialized_account_full_lifecycle_v4() {
         *vote_state.authorized_withdrawer(),
         new_vote_init.authorized_withdrawer
     );
-    assert_eq!(vote_state.commission(), 10);
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_commission_bps,
+        1_000
+    );
     assert!(vote_state.latest_vote_slot().is_none());
     assert!(vote_state.epoch_credits().is_empty());
 }
@@ -319,7 +322,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node);
-    assert_eq!(vote_state.commission(), 5);
+    assert_eq!(vote_state.as_ref_v4().inflation_rewards_commission_bps, 500);
 
     // InitializeAccountV2 should also work for the escape hatch.
     let new_node = solana_pubkey::new_rand();

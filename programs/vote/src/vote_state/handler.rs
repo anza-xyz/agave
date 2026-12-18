@@ -169,27 +169,6 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn commission(&self) -> u8 {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => {
-                (v4.inflation_rewards_commission_bps / 100).min(u8::MAX as u16) as u8
-            }
-        }
-    }
-
-    #[allow(clippy::arithmetic_side_effects)]
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn set_commission(&mut self, commission: u8) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                // Safety: u16::MAX > u8::MAX * 100
-                v4.inflation_rewards_commission_bps = (commission as u16) * 100;
-            }
-        }
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
@@ -1092,56 +1071,8 @@ mod tests {
     }
 
     #[test]
-    fn test_v4_commission_basis_points() {
-        // Test that commission is properly converted to basis points
-        // (multiplied by 100), as per SIMD-0185.
-        let mut handler = VoteStateHandler::new_v4(VoteStateV4::default());
-
-        for (input, expected) in [
-            (0, 0),
-            (1, 100),
-            (5, 500),
-            (10, 1_000),
-            (25, 2_500),
-            (50, 5_000),
-            (75, 7_500),
-            (100, 10_000),
-            (255, 25_500),
-        ] {
-            handler.set_commission(input);
-            assert_eq!(handler.commission(), input);
-
-            // Verify the internal V4 state has the correct basis points.
-            let vote_state_v4 = handler.as_ref_v4();
-            assert_eq!(vote_state_v4.inflation_rewards_commission_bps, expected);
-        }
-    }
-
-    #[test]
-    fn test_v4_commission_getter_clamps_extreme_bps() {
-        // Verify commission() clamps to u8::MAX for extreme bps values
-        // instead of wrapping around. SIMD-0291 allows storing any u16 as
-        // inflation_rewards_commission_bps — the legacy getter must not
-        // produce misleading values.
-        for (bps, expected) in [
-            (10_000, 100),   // normal
-            (25_500, 255),   // exact boundary, no clamping needed
-            (25_501, 255),   // just past boundary, clamped
-            (25_600, 255),   // would wrap to 0 without clamping
-            (u16::MAX, 255), // would wrap to 143 without clamping
-        ] {
-            let vote_state = VoteStateV4 {
-                inflation_rewards_commission_bps: bps,
-                ..Default::default()
-            };
-            let handler = VoteStateHandler::new_v4(vote_state);
-            assert_eq!(handler.commission(), expected);
-        }
-    }
-
-    #[test]
     fn test_commission_v3_v4_preserved() {
-        // Verify commission() returns the same value through V3→V4 migration.
+        // Verify commission is preserved through V3→V4 migration.
         let vote_pubkey = Pubkey::new_unique();
         for n in [0u8, 1, 50, 100, 101, 255] {
             let v3 = VoteStateV3 {
@@ -1151,14 +1082,7 @@ mod tests {
 
             let versioned = VoteStateVersionsInline::V3(v3);
             let migrated = try_convert_to_vote_state_v4(versioned, &vote_pubkey).unwrap();
-            let migrated_handler = VoteStateHandler::new_v4(migrated);
-            assert_eq!(migrated_handler.commission(), n);
-            assert_eq!(
-                migrated_handler
-                    .as_ref_v4()
-                    .inflation_rewards_commission_bps,
-                n as u16 * 100
-            );
+            assert_eq!(migrated.inflation_rewards_commission_bps, n as u16 * 100);
         }
     }
 
@@ -1500,8 +1424,6 @@ mod tests {
             handler.set_inflation_rewards_commission_bps(bps);
             let v4 = handler.as_ref_v4();
             assert_eq!(v4.inflation_rewards_commission_bps, bps);
-            // commission() should return bps / 100
-            assert_eq!(handler.commission(), (bps / 100) as u8);
         }
 
         // Now test values > 10,000 are allowed at program level.
