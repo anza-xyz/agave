@@ -424,12 +424,10 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         &self.storage.storage.stats
     }
 
-    /// Report in-memory index stats when due. Disk indexes report from their flushers.
+    /// Report index stats when due.
     pub fn report_stats(&self) {
-        if !self.is_disk_index_enabled() {
-            self.stats()
-                .report_stats(&self.storage.storage, &self.account_maps);
-        }
+        self.stats()
+            .report_stats(&self.storage.storage, &self.account_maps);
     }
 
     /// Number of pubkeys tracked by the index, in-mem and on-disk.

@@ -459,11 +459,9 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> BucketMapHolder<T, U>
         let mut throttling_wait_ms = None;
         loop {
             if self.should_thread_sleep() || throttling_wait_ms.is_some() {
-                let mut wait = std::cmp::min(
-                    self.age_timer
-                        .remaining_until_next_interval(self.age_interval_ms()),
-                    self.stats.remaining_until_next_interval(),
-                );
+                let mut wait = self
+                    .age_timer
+                    .remaining_until_next_interval(self.age_interval_ms());
                 if !can_advance_age {
                     // if this thread cannot advance age, then make sure we don't sleep 0
                     wait = wait.max(1);
@@ -497,7 +495,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> BucketMapHolder<T, U>
             for _ in 0..bins {
                 let index = self.next_bucket_to_flush();
                 in_mem[index].flush(can_advance_age);
-                self.stats.report_stats(self, &in_mem);
                 if self.all_buckets_flushed_at_current_age() {
                     break;
                 }
