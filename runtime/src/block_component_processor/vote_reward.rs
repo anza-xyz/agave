@@ -107,9 +107,17 @@ impl VoteState {
             return None;
         };
         let mut account = Account::from(vote_account.account().clone());
-        if let Err(e) = VoteStateViewMut::new_v4(&mut account.data) {
-            info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
-            return None;
+
+        match VoteStateViewMut::new_v4(&mut account.data) {
+            Err(e) => {
+                info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
+                return None;
+            }
+            Ok(mut view) => {
+                // Earlier versions of this module used to zero pad the account.
+                // Zero pad to keep compatibility
+                view.zero_pad()
+            }
         }
         Some(Self {
             vote_pubkey,
