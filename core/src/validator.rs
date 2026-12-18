@@ -1650,6 +1650,7 @@ impl Validator {
                 .validator_exit_backpressure
                 .get(VoteHistoryService::NAME)
                 .cloned(),
+            &event_system,
         )
         .map_err(ValidatorError::Other)?;
 

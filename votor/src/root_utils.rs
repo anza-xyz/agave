@@ -14,8 +14,11 @@ use {
         rpc_subscriptions::RpcSubscriptions,
     },
     solana_runtime::{
-        bank_forks::BankForks, bank_forks_controller::BankForksController,
-        installed_scheduler_pool::BankWithScheduler, snapshot_controller::SnapshotController,
+        bank::{Bank, BankId},
+        bank_forks::BankForks,
+        bank_forks_controller::BankForksController,
+        installed_scheduler_pool::BankWithScheduler,
+        snapshot_controller::SnapshotController,
         transaction_execution::TransactionStatusSender,
     },
     solana_time_utils::timestamp,
@@ -98,8 +101,9 @@ pub(crate) fn set_root(
 /// ReplayStage::handle_new_root           -> root_utils::set_bank_forks_root(callback) -> callback()
 ///
 /// Votor does not need the progress map or other tower bft structures, so it will not use the callback.
+/// Returns the existing ancestor vector with the new root bank appended.
 #[allow(clippy::too_many_arguments)]
-pub fn check_and_handle_new_root<CB>(
+pub fn check_and_handle_new_root<CB, RB>(
     parent_slot: Slot,
     new_root: Slot,
     snapshot_controller: Option<&SnapshotController>,
@@ -112,9 +116,12 @@ pub fn check_and_handle_new_root<CB>(
     bank_forks: &RwLock<BankForks>,
     rpc_subscriptions: Option<&RpcSubscriptions>,
     my_pubkey: &Pubkey,
+    on_orphaned_banks: RB,
     callback: CB,
-) where
+) -> Vec<Arc<Bank>>
+where
     CB: FnOnce(&BankForks),
+    RB: FnOnce(&[(Slot, BankId)]),
 {
     // get the root bank before squash
     let root_bank = bank_forks
@@ -152,6 +159,7 @@ pub fn check_and_handle_new_root<CB>(
         snapshot_controller,
         highest_super_majority_root,
         drop_bank_sender,
+        on_orphaned_banks,
         callback,
     );
     if let Some(transaction_status_sender) = transaction_status_sender {
@@ -193,23 +201,27 @@ pub fn check_and_handle_new_root<CB>(
         }
     }
     info!("{my_pubkey}: new root {new_root}");
+    rooted_banks
 }
 
 /// Sets the bank forks root:
 /// - Quiesce and synchronously purge banks orphaned by the new root
 /// - Prune the program cache
 /// - Prune bank forks and drop the removed banks
+/// - Report only orphaned banks to `on_orphaned_banks` after releasing the BankForks write lock
 /// - Calls the callback for use in replay stage and tests
-pub fn set_bank_forks_root<CB>(
+pub fn set_bank_forks_root<CB, RB>(
     my_pubkey: &Pubkey,
     new_root: Slot,
     bank_forks: &RwLock<BankForks>,
     snapshot_controller: Option<&SnapshotController>,
     highest_super_majority_root: Option<Slot>,
     drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+    on_orphaned_banks: RB,
     callback: CB,
 ) where
     CB: FnOnce(&BankForks),
+    RB: FnOnce(&[(Slot, BankId)]),
 {
     let banks_to_remove: Vec<_> = {
         let bank_forks = bank_forks.read().unwrap();
@@ -260,6 +272,7 @@ pub fn set_bank_forks_root<CB>(
         snapshot_controller,
         highest_super_majority_root,
     );
+    on_orphaned_banks(&orphaned_slot_bank_ids);
 
     if let Err(channel_name) = nonblocking_send(
         my_pubkey,
@@ -484,6 +497,7 @@ mod tests {
             /* snapshot_controller */ None,
             /* highest_super_majority_root */ None,
             &drop_bank_sender,
+            |orphans| assert!(orphans.is_empty()),
             |_| {},
         );
 
@@ -643,6 +657,11 @@ mod tests {
             /* snapshot_controller */ None,
             /* highest_super_majority_root */ None,
             &drop_bank_sender,
+            |orphans| {
+                assert_eq!(orphans.len(), 2);
+                assert!(orphans.contains(&(ORPHAN_SLOT, orphan.bank_id())));
+                assert!(orphans.contains(&(ORPHAN_LOAD_SLOT, orphan_load_bank.bank_id())));
+            },
             |_| {},
         );
 
