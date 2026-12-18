@@ -594,7 +594,7 @@ mod tests {
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
-        std::{assert_matches, collections::VecDeque, num::NonZero},
+        std::{assert_matches, collections::VecDeque},
     };
 
     fn boxed(versions: VoteStateVersionsInline) -> VoteStateVersions {
@@ -696,7 +696,7 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, NonZero::new(100).unwrap());
+        vote_state.epoch_credits_mut().push((0, 100, 0));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -707,7 +707,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(1, NonZero::new(200).unwrap());
+        vote_state.epoch_credits_mut().push((1, 300, 100));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -718,7 +718,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(2, NonZero::new(300).unwrap());
+        vote_state.epoch_credits_mut().push((2, 600, 300));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),

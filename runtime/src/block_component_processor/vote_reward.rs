@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
 use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
@@ -6,7 +8,7 @@ use {
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote::vote_account::VoteAccount,
-    solana_vote_interface::state::BlockTimestamp,
+    solana_vote_interface::state::{BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY},
     solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -250,9 +252,11 @@ impl<'a> RewardState<'a> {
             let reward =
                 self.calculate_reward(vote_state.vote_pubkey, accumulating_leader_reward)?;
             if let Some(reward) = NonZero::new(reward) {
-                vote_state
-                    .handler
-                    .increment_credits(self.current_epoch, reward);
+                increment_credits(
+                    vote_state.handler.epoch_credits_mut(),
+                    self.current_epoch,
+                    reward,
+                );
             };
             Ok(true)
         } else {
@@ -264,9 +268,11 @@ impl<'a> RewardState<'a> {
     /// `leader_rewards` to the account.
     fn update_leader(&self, vote_state: &mut VoteState, leader_reward: NonZero<u64>) {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
-        vote_state
-            .handler
-            .increment_credits(self.current_epoch, leader_reward);
+        increment_credits(
+            vote_state.handler.epoch_credits_mut(),
+            self.current_epoch,
+            leader_reward,
+        );
     }
 }
 
@@ -489,6 +495,74 @@ fn calc_slot_timestamp(bank: &Bank, slot: Slot, block_producer_time_nanos: i64) 
     )
 }
 
+/// Credits `new_credits` to `epoch` in a vote account's `epoch_credits`.
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+pub(crate) fn increment_credits(
+    epoch_credits: &mut Vec<(Epoch, u64, u64)>,
+    epoch: Epoch,
+    new_credits: NonZero<u64>,
+) {
+    /// A marker for vote accounts' epoch credit to indicate migration from tower to alpenwlow
+    static AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
+
+    let Some(entry) = epoch_credits.last_mut() else {
+        // no entries, insert a new entry and we are done.
+        epoch_credits.push((epoch, new_credits.get(), 0));
+        return;
+    };
+
+    // Latest element is the marker, start a new entry.
+    if *entry == AG_MIGRATION_EPOCH_CREDIT {
+        // If there was a tower entry before, its final credits forms this entry's initial credits.
+        let len = epoch_credits.len();
+        let final_tower_credits = if len >= 2 {
+            assert_ne!(
+                epoch_credits[len.saturating_sub(2)],
+                AG_MIGRATION_EPOCH_CREDIT
+            );
+            epoch_credits[len.saturating_sub(2)].1
+        } else {
+            0
+        };
+        epoch_credits.push((
+            epoch,
+            new_credits.get().saturating_add(final_tower_credits),
+            final_tower_credits,
+        ));
+        while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+            epoch_credits.remove(0);
+        }
+        return;
+    }
+
+    let (entry_epoch, final_credits, initial_credits) = entry;
+
+    // Latest element is the same epoch, simply increment final credits.
+    if *entry_epoch == epoch {
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs but the latest epoch didn't earn any credits, reuse the entry.
+    if final_credits == initial_credits {
+        *entry_epoch = epoch;
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs and the latest epoch earned credits, insert a new entry.
+    let entry = (
+        epoch,
+        new_credits.get().saturating_add(*final_credits),
+        *final_credits,
+    );
+    epoch_credits.push(entry);
+
+    while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+        epoch_credits.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -606,7 +680,11 @@ mod tests {
         let mut handle = VoteStateHandler::default_v4();
         let epoch = 1234;
         let credits = 543432;
-        handle.increment_credits(epoch, NonZero::new(credits).unwrap());
+        increment_credits(
+            handle.epoch_credits_mut(),
+            epoch,
+            NonZero::new(credits).unwrap(),
+        );
         let (got_epoch, got_final_credits, got_initial_credits) =
             *handle.epoch_credits().last().unwrap();
         assert_eq!(got_epoch, epoch);
@@ -1601,5 +1679,54 @@ mod tests {
     #[test]
     fn test_straddled_rewards_fit_flat_epoch_budget() {
         run_straddle_boundary(true);
+    }
+
+    fn credits(epoch_credits: &[(Epoch, u64, u64)]) -> u64 {
+        epoch_credits.last().map_or(0, |entry| entry.1)
+    }
+
+    #[test]
+    fn test_vote_state_epoch_credits() {
+        let mut epoch_credits = vec![];
+        assert_eq!(credits(&epoch_credits), 0);
+
+        let mut expected = vec![];
+        let mut credits_total = 0;
+        let epochs = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for epoch in 0..epochs {
+            for _j in 0..epoch {
+                increment_credits(&mut epoch_credits, epoch, NonZero::new(1).unwrap());
+                credits_total += 1;
+            }
+            expected.push((epoch, credits_total, credits_total - epoch));
+        }
+
+        while expected.len() > MAX_EPOCH_CREDITS_HISTORY {
+            expected.remove(0);
+        }
+
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert_eq!(epoch_credits, expected);
+    }
+
+    #[test]
+    fn test_vote_state_epoch0_no_credits() {
+        let mut epoch_credits = vec![];
+        increment_credits(&mut epoch_credits, 1, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 1);
+
+        increment_credits(&mut epoch_credits, 2, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 2);
+    }
+
+    #[test]
+    fn test_vote_state_increment_credits() {
+        let mut epoch_credits = vec![];
+        let credits_total = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for i in 0..credits_total {
+            increment_credits(&mut epoch_credits, i, NonZero::new(1).unwrap());
+        }
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert!(epoch_credits.len() <= MAX_EPOCH_CREDITS_HISTORY);
     }
 }

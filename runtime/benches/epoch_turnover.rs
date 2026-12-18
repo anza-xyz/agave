@@ -11,6 +11,7 @@ use {
     solana_runtime::{
         bank::{Bank, SlotLeader},
         bank_forks::BankForks,
+        block_component_processor::increment_credits,
         genesis_utils::{
             GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
         },
@@ -102,7 +103,8 @@ fn populate_vote_accounts(
         }
 
         let mut vote_state = VoteStateHandler::new_v4(v4);
-        vote_state.increment_credits(
+        increment_credits(
+            vote_state.epoch_credits_mut(),
             bank.epoch(),
             NonZero::new(SYNTHETIC_REWARD_CREDITS).unwrap(),
         );
