@@ -2325,6 +2325,7 @@ mod tests {
             scheduler_messages::{MaxAge, TransactionBatchId},
             tests::{create_slow_genesis_config, sanitize_transactions},
         },
+        agave_feature_set::FeatureSet,
         crossbeam_channel::bounded,
         solana_clock::Slot,
         solana_genesis_config::GenesisConfig,
@@ -2341,7 +2342,10 @@ mod tests {
         },
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::BankForks},
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         solana_signer::Signer,
         solana_svm_transaction::svm_message::SVMMessage,
         solana_system_interface::instruction as system_instruction,
@@ -2815,6 +2819,7 @@ mod tests {
                 MessageHash::Compute,
                 loader,
                 &HashSet::default(),
+                TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
             )
             .unwrap()
         };

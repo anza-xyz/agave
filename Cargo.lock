@@ -8165,6 +8165,7 @@ dependencies = [
 name = "solana-entry"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-feature-set",
  "agave-logger",
  "agave-reserved-account-keys",
  "agave-transaction-view",
@@ -11357,6 +11358,7 @@ dependencies = [
 name = "solana-unified-scheduler-logic"
 version = "5.0.0-alpha.2"
 dependencies = [
+ "agave-feature-set",
  "agave-transaction-view",
  "bytes",
  "solana-clock",

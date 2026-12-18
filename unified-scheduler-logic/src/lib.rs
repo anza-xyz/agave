@@ -1336,34 +1336,16 @@ impl SchedulingStateMachine {
         alt_invalidation_slot: Slot,
         usage_queue_loader: &mut impl FnMut(Pubkey) -> UsageQueue,
     ) -> Task {
-        // It's crucial for tasks to be validated with
-        // `transaction_limits::validate_account_locks()` prior to the creation.
-        // That's because it's part of protocol consensus regarding the
-        // rejection of blocks containing malformed transactions
-        // (`AccountLoadedTwice` and `TooManyAccountLocks`). Even more,
-        // `SchedulingStateMachine` can't properly handle transactions with
-        // duplicate addresses (those falling under `AccountLoadedTwice`).
+        // It's crucial for tasks to be validated for account count and
+        // duplicate account keys prior to the creation. That's because it's
+        // part of protocol consensus regarding the rejection of blocks
+        // containing malformed transactions (`AccountLoadedTwice` and
+        // `TooManyAccountLocks`). Even more, `SchedulingStateMachine` can't
+        // properly handle transactions with duplicate addresses (those falling
+        // under `AccountLoadedTwice`).
         //
-        // However, it's okay for now not to call `::validate_account_locks()`
-        // here.
-        //
-        // Currently `replay_stage` is always calling
-        //`::validate_account_locks()` regardless of whether unified-scheduler
-        // is enabled or not at the blockstore
-        // (`validate_entry_transactions()` in `blockstore_processor`).
-        //
-        // As for `banking_stage` with unified scheduler, it will need to run
-        // `validate_account_locks()` at least once somewhere in the code path.
-        // In the distant future, this function (`create_task()`) should be
-        // adjusted so that both stages do the checks before calling this or do
-        // the checks here, to simplify the two code paths regarding the
-        // essential `validate_account_locks` validation.
-        //
-        // Lastly, `validate_account_locks()` is currently called in
-        // `DefaultTransactionHandler::handle()` via
-        // `Bank::prepare_unlocked_batch_from_single_tx()` as well.
-        // This redundancy is known. It was just left as-is out of abundance
-        // of caution.
+        // `ReplayTransaction` construction runs this validation, so it isn't
+        // repeated here.
         let lock_contexts = transaction
             .account_keys()
             .iter()
@@ -1513,12 +1495,16 @@ impl SchedulingStateMachine {
 mod tests {
     use {
         super::*,
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         bytes::Bytes,
         solana_instruction::{AccountMeta, Instruction},
         solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0},
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         solana_signature::Signature,
         solana_svm_transaction::{
             svm_message::SVMStaticMessage, svm_transaction::SVMStaticTransaction,
@@ -1636,8 +1622,13 @@ mod tests {
                 readonly: vec![loaded_address],
             },
         };
-        ReplayTransaction::try_new(static_runtime_tx, Some(loaded_addresses), &HashSet::new())
-            .unwrap()
+        ReplayTransaction::try_new(
+            static_runtime_tx,
+            Some(loaded_addresses),
+            &HashSet::new(),
+            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
+        )
+        .unwrap()
     }
 
     fn create_address_loader(

@@ -4668,22 +4668,22 @@ fn test_transaction_account_lock_limit(
 
 #[test_case(
     65,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "above_previous_limit"
 )]
 #[test_case(
     96,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "at_new_limit"
 )]
 #[test_case(
     97,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
+    Err(TransactionError::TooManyAccountLocks),
     0;
     "above_new_limit"
 )]
@@ -4707,14 +4707,14 @@ fn test_tx_v1_account_lock_limit_activation(
 // directly in runtime-transaction (`test_validate_transaction_count_limits`).
 #[test_case(
     97,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "above_previous_limit"
 )]
 #[test_case(
     100,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "fits_size_limit"
@@ -4809,29 +4809,16 @@ fn assert_tx_v1_account_lock_limit_activation(
 #[test]
 fn test_prepare_unlocked_batch_with_results() {
     let (genesis_config, mint_keypair) = create_genesis_config(500);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    // A transfer locks three accounts: payer, recipient and the system program.
-    bank.transaction_account_lock_limit = Some(3);
+    let bank = Bank::new_for_tests(&genesis_config);
     let transfer =
         |to: &Pubkey| system_transaction::transfer(&mint_keypair, to, 1, genesis_config.hash());
 
     let valid = transfer(&Pubkey::new_unique());
-    let mut too_many_accounts = transfer(&Pubkey::new_unique());
-    too_many_accounts
-        .message
-        .account_keys
-        .push(Pubkey::new_unique());
-    let txs: Vec<_> = [
-        valid.clone(),
-        valid,
-        too_many_accounts,
-        transfer(&Pubkey::new_unique()),
-    ]
-    .into_iter()
-    .map(RuntimeTransaction::from_transaction_for_tests)
-    .collect();
+    let txs: Vec<_> = [valid.clone(), valid, transfer(&Pubkey::new_unique())]
+        .into_iter()
+        .map(RuntimeTransaction::from_transaction_for_tests)
+        .collect();
     let earlier_results = [
-        Ok(()),
         Ok(()),
         Ok(()),
         Err(TransactionError::WouldExceedMaxBlockCostLimit),
@@ -4843,7 +4830,6 @@ fn test_prepare_unlocked_batch_with_results() {
         &vec![
             Ok(()),
             Err(TransactionError::AlreadyProcessed),
-            Err(TransactionError::TooManyAccountLocks),
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
         ]
     );
@@ -4882,6 +4868,34 @@ fn test_process_transaction_with_too_many_account_locks() {
 
     let result = bank.process_transaction(&tx);
     assert_eq!(result, Err(TransactionError::TooManyAccountLocks));
+}
+
+#[test_case(false, Ok(()); "same_epoch")]
+#[test_case(true, Err(TransactionError::TooManyAccountLocks); "other_epoch")]
+fn test_resanitize_transaction_minimally_account_count(
+    sanitized_in_other_epoch: bool,
+    expected: Result<()>,
+) {
+    let (genesis_config, mint_keypair) = create_genesis_config(500);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    // A transfer references three accounts: payer, recipient and the system program.
+    bank.transaction_account_lock_limit = Some(2);
+    let transaction = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        &mint_keypair,
+        &Pubkey::new_unique(),
+        1,
+        genesis_config.hash(),
+    ));
+    let sanitized_epoch = if sanitized_in_other_epoch {
+        bank.epoch() + 1
+    } else {
+        bank.epoch()
+    };
+
+    assert_eq!(
+        bank.resanitize_transaction_minimally(&transaction, sanitized_epoch, Slot::MAX),
+        expected
+    );
 }
 
 #[test]
@@ -7947,6 +7961,7 @@ fn test_collect_transaction_logs() {
         solana_transaction::sanitized::MessageHash::Compute,
         solana_message::SimpleAddressLoader::Disabled,
         &HashSet::new(),
+        TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
     )
     .unwrap();
     let mut config = TransactionLogCollectorConfig {

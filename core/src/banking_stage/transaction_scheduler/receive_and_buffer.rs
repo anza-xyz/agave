@@ -27,10 +27,8 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction,
-        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
-        transaction_meta::TransactionMeta,
-        transaction_with_meta::TransactionWithMeta,
+        runtime_transaction::RuntimeTransaction, transaction_limits::TransactionAccountLockLimits,
+        transaction_meta::TransactionMeta, transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},
     solana_secp256k1_program as secp256k1, solana_secp256r1_program as secp256r1,
@@ -184,17 +182,18 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
         None => load_addresses_for_view(&view, bank)?,
     };
 
-    let Ok(view) = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+    let view = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
         view,
         loaded_addresses,
         bank.get_reserved_account_keys(),
-    ) else {
-        return Err(PacketHandlingError::Sanitization);
-    };
-
-    if validate_account_locks(view.account_keys(), transaction_account_lock_limit).is_err() {
-        return Err(PacketHandlingError::LockValidation);
-    }
+        transaction_account_lock_limits,
+    )
+    .map_err(|err| match err {
+        TransactionError::TooManyAccountLocks | TransactionError::AccountLoadedTwice => {
+            PacketHandlingError::LockValidation
+        }
+        _ => PacketHandlingError::Sanitization,
+    })?;
 
     Ok((view, deactivation_slot))
 }

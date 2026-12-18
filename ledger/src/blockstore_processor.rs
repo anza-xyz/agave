@@ -53,15 +53,11 @@ use {
             TransactionStatusSenderError,
         },
     },
-    solana_runtime_transaction::{
-        runtime_transaction::ReplayTransaction,
-        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
-    },
+    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_shred_version::compute_shred_version,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
-    solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::TransactionVerificationMode,
-    solana_transaction_error::{TransactionError, TransactionResult as Result},
+    solana_transaction_error::TransactionError,
     std::{
         cmp,
         collections::{HashMap, HashSet},
@@ -226,11 +222,6 @@ fn schedule_entries(
                     "no scheduler installed for bank of slot {} during replay",
                     bank.slot()
                 );
-                validate_entry_transactions(
-                    &transactions,
-                    bank.get_transaction_account_lock_limits(),
-                )?;
-
                 let indexes = starting_index..starting_index + transactions.len();
                 // Widening usize index to OrderedTaskId (= u128) won't ever fail.
                 let task_ids = indexes.map(|i| i.try_into().unwrap());
@@ -240,22 +231,6 @@ fn schedule_entries(
         }
     }
     Ok(None)
-}
-
-/// Validate an entry's transactions before scheduling: each transaction's account
-/// locks (count and duplicates). Does not take account locks - the unified scheduler orders conflicts.
-fn validate_entry_transactions(
-    transactions: &[ReplayTransaction],
-    tx_account_lock_limits: TransactionAccountLockLimits,
-) -> Result<()> {
-    for transaction in transactions {
-        validate_account_locks(
-            transaction.account_keys(),
-            tx_account_lock_limits.for_version(transaction.version().into())?,
-        )?;
-    }
-
-    Ok(())
 }
 
 #[derive(Error, Debug)]
@@ -2188,6 +2163,7 @@ pub mod tests {
             },
             shred::{ProcessShredsStats, Shred, Shredder},
         },
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -2224,7 +2200,10 @@ pub mod tests {
             },
             transaction_execution::TransactionStatusMessage,
         },
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         solana_sdk_ids::bpf_loader_upgradeable,
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
@@ -3964,6 +3943,7 @@ pub mod tests {
                             statically_loaded,
                             None,
                             &agave_reserved_account_keys::ReservedAccountKeys::empty_key_set(),
+                            TransactionAccountLockLimits::new(None, &FeatureSet::all_enabled()),
                         )
                     },
                 )
@@ -4539,59 +4519,6 @@ pub mod tests {
                 .map(|(_, bank, _)| bank.slot())
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([2, 3])
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_ok() {
-        let payer = Keypair::new();
-        let hash = Hash::new_unique();
-        let txs = vec![
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-        ];
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 10,
-                    v0: 10,
-                    v1: 10
-                }
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_too_many_locks() {
-        let txs = vec![ReplayTransaction::from(system_transaction::transfer(
-            &Keypair::new(),
-            &Pubkey::new_unique(),
-            1,
-            Hash::new_unique(),
-        ))];
-        // transfer touches >1 account; limit of 1 must reject
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 1,
-                    v0: 1,
-                    v1: 1
-                }
-            ),
-            Err(TransactionError::TooManyAccountLocks)
         );
     }
 
