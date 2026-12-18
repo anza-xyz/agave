@@ -153,7 +153,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     };
     let processing_config = TransactionProcessingConfig {
         recording_config,
-        limit_to_load_programs: true,
         ..Default::default()
     };
 

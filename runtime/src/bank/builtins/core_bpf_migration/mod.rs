@@ -843,8 +843,7 @@ pub(crate) mod tests {
                 &bank.transaction_processor.program_runtime_environment,
                 &mut program_cache_for_tx_batch,
                 &mut execute_timings,
-                false, // limit_to_load_programs
-                true,  // increment_usage_counter
+                true, // increment_usage_counter
             );
             let target_entry = program_cache_for_tx_batch
                 .find(&self.target_program_address)
