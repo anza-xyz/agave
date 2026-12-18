@@ -8,21 +8,17 @@ use {
     std::cmp::Ordering,
 };
 
-const SIZE_OF_ENTRY: usize = size_of::<(Epoch, u64, u64)>();
-
 impl<'account> VoteStateViewMut<'account> {
-    /// Adds a new epoch credits entry.  Since, it may have to change the layout,
-    /// self.frame might be invalidated.  Hence it consumes self.
     pub(super) fn epoch_credits_push_entry(
         mut self,
         frame: &VoteStateFrameV4,
         entry: (Epoch, u64, u64),
     ) -> Result<(), VoteStateViewError> {
-        let num_entries = self.get_num_entries(frame);
+        let num_entries = self.get_num_entries(frame)?;
         match num_entries.cmp(&MAX_EPOCH_CREDITS_HISTORY) {
             Ordering::Less => self.add_entry(frame, entry),
             Ordering::Equal => {
-                self.drop_oldest_entry_and_add_entry(frame, entry);
+                self.drop_oldest_entry_and_add_entry(frame, entry)?;
                 Ok(())
             }
             Ordering::Greater => {
@@ -36,33 +32,11 @@ impl<'account> VoteStateViewMut<'account> {
         &self,
         frame: &VoteStateFrameV4,
         index: usize,
-    ) -> (Epoch, u64, u64) {
-        let num_entries = self.get_num_entries(frame);
-        debug_assert!(index < num_entries);
-        let first_entry_start_offset = frame.epoch_credits_offset() + size_of::<usize>();
-
-        let epoch_start_offset = first_entry_start_offset + index * SIZE_OF_ENTRY;
-        let epoch_end_offset = epoch_start_offset + size_of::<Epoch>();
-        let epoch_bytes = self.data[epoch_start_offset..epoch_end_offset]
-            .try_into()
-            .expect("must be 8 bytes");
-        let epoch = Epoch::from_le_bytes(epoch_bytes);
-
-        let credits_start_offset = epoch_end_offset;
-        let credits_end_offset = credits_start_offset + size_of::<u64>();
-        let credits_bytes = self.data[credits_start_offset..credits_end_offset]
-            .try_into()
-            .expect("must be 8 bytes");
-        let credits = u64::from_le_bytes(credits_bytes);
-
-        let prev_credits_start_offset = credits_end_offset;
-        let prev_credits_end_offset = prev_credits_start_offset + size_of::<u64>();
-        let prev_credits_bytes = self.data[prev_credits_start_offset..prev_credits_end_offset]
-            .try_into()
-            .expect("must be 8 bytes");
-        let prev_credits = u64::from_le_bytes(prev_credits_bytes);
-
-        (epoch, credits, prev_credits)
+    ) -> Result<(Epoch, u64, u64), VoteStateViewError> {
+        let entry_size = wincode::serialized_size(&(0u64, 0u64, 0u64))? as usize;
+        let usize_size = wincode::serialized_size(&0usize)? as usize;
+        let start = frame.epoch_credits_offset() + usize_size + index * entry_size;
+        Ok(wincode::deserialize(&self.data[start..])?)
     }
 
     /// Sets the epoch credits entry at the given entry.
@@ -70,49 +44,49 @@ impl<'account> VoteStateViewMut<'account> {
         &mut self,
         frame: &VoteStateFrameV4,
         index: usize,
-        (epoch, credits, prev_credits): (Epoch, u64, u64),
-    ) {
-        let first_entry_start_offset = frame.epoch_credits_offset() + size_of::<usize>();
-        let last_entry_start_offset = first_entry_start_offset + index * SIZE_OF_ENTRY;
-        let offset = last_entry_start_offset;
-        for (i, value) in [epoch, credits, prev_credits].into_iter().enumerate() {
-            let start = offset + i * size_of::<u64>();
-            let end = start + size_of::<u64>();
-            self.data[start..end].copy_from_slice(&value.to_le_bytes());
-        }
+        entry: (Epoch, u64, u64),
+    ) -> Result<(), VoteStateViewError> {
+        let entry_size = wincode::serialized_size(&(0u64, 0u64, 0u64))? as usize;
+        let usize_size = wincode::serialized_size(&0usize)? as usize;
+        let start = frame.epoch_credits_offset() + usize_size + index * entry_size;
+        Ok(wincode::serialize_into(&mut self.data[start..], &entry)?)
     }
 
-    fn get_num_entries(&self, frame: &VoteStateFrameV4) -> usize {
-        let num_entries_start_offset = frame.epoch_credits_offset();
-        let num_entries_end_offset = num_entries_start_offset + size_of::<usize>();
-        let num_entries_bytes = self.data[num_entries_start_offset..num_entries_end_offset]
-            .try_into()
-            .expect("must be 8 bytes");
-        usize::from_le_bytes(num_entries_bytes)
+    fn get_num_entries(&self, frame: &VoteStateFrameV4) -> Result<usize, VoteStateViewError> {
+        let start = frame.epoch_credits_offset();
+        Ok(wincode::deserialize(&self.data[start..])?)
     }
 
-    fn set_num_entries(self, frame: &VoteStateFrameV4, num_entries: usize) {
-        let num_entries_start_offset = frame.epoch_credits_offset();
-        let num_entries_end_offset = num_entries_start_offset + size_of::<usize>();
-        self.data[num_entries_start_offset..num_entries_end_offset]
-            .copy_from_slice(&num_entries.to_le_bytes());
+    fn set_num_entries(
+        self,
+        frame: &VoteStateFrameV4,
+        num_entries: usize,
+    ) -> Result<(), VoteStateViewError> {
+        let start = frame.epoch_credits_offset();
+        Ok(wincode::serialize_into(
+            &mut self.data[start..],
+            &num_entries,
+        )?)
     }
 
     fn drop_oldest_entry_and_add_entry(
         &mut self,
         frame: &VoteStateFrameV4,
         entry: (Epoch, u64, u64),
-    ) {
-        let num_entries = self.get_num_entries(frame);
-        debug_assert_eq!(num_entries, MAX_EPOCH_CREDITS_HISTORY);
-        let first_entry_start_offset = frame.epoch_credits_offset() + size_of::<usize>();
-        let second_entry_start_offset = first_entry_start_offset + SIZE_OF_ENTRY;
-        let last_entry_end_offset = first_entry_start_offset + num_entries * SIZE_OF_ENTRY;
+    ) -> Result<(), VoteStateViewError> {
+        let entry_size = wincode::serialized_size(&(0u64, 0u64, 0u64))? as usize;
+        let usize_size = wincode::serialized_size(&0usize)? as usize;
+
+        let num_entries = self.get_num_entries(frame)?;
+
+        let first_entry_start_offset = frame.epoch_credits_offset() + usize_size;
+        let second_entry_start_offset = first_entry_start_offset + entry_size;
+        let last_entry_end_offset = first_entry_start_offset + num_entries * entry_size;
         self.data.copy_within(
             second_entry_start_offset..last_entry_end_offset,
             first_entry_start_offset,
         );
-        self.epoch_credits_set_entry(frame, MAX_EPOCH_CREDITS_HISTORY - 1, entry);
+        self.epoch_credits_set_entry(frame, MAX_EPOCH_CREDITS_HISTORY - 1, entry)
     }
 
     fn add_entry(
@@ -120,27 +94,28 @@ impl<'account> VoteStateViewMut<'account> {
         frame: &VoteStateFrameV4,
         entry: (Epoch, u64, u64),
     ) -> Result<(), VoteStateViewError> {
-        let num_entries = self.get_num_entries(frame);
-        debug_assert!(num_entries < MAX_EPOCH_CREDITS_HISTORY);
+        let entry_size = wincode::serialized_size(&(0u64, 0u64, 0u64))? as usize;
+        let usize_size = wincode::serialized_size(&0usize)? as usize;
+
+        let num_entries = self.get_num_entries(frame)?;
 
         // check if there is enough room.
         let current_size = frame.serialized_size();
-        let new_size = current_size + SIZE_OF_ENTRY;
+        let new_size = current_size + entry_size;
         if new_size > self.data.len() {
             return Err(VoteStateViewError::AccountDataTooSmall);
         }
 
         // make room for the entry
-        let first_entry_start_offset = frame.epoch_credits_offset() + size_of::<usize>();
-        let last_entry_end_offset = first_entry_start_offset + num_entries * SIZE_OF_ENTRY;
-        let new_last_entry_end_offset = last_entry_end_offset + SIZE_OF_ENTRY;
+        let first_entry_start_offset = frame.epoch_credits_offset() + usize_size;
+        let last_entry_end_offset = first_entry_start_offset + num_entries * entry_size;
+        let new_last_entry_end_offset = last_entry_end_offset + entry_size;
         self.data.copy_within(
             last_entry_end_offset..current_size,
             new_last_entry_end_offset,
         );
 
-        self.epoch_credits_set_entry(frame, num_entries, entry);
-        self.set_num_entries(frame, num_entries + 1);
-        Ok(())
+        self.epoch_credits_set_entry(frame, num_entries, entry)?;
+        self.set_num_entries(frame, num_entries + 1)
     }
 }

@@ -1,5 +1,4 @@
 #[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 use solana_vote_interface::state::MAX_EPOCH_CREDITS_HISTORY;
 use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
@@ -61,7 +60,7 @@ pub enum RewardStateError {
         reward_slot: Slot,
         bank_slot: Slot,
     },
-    #[error("Updating validator vailed with {0:?}")]
+    #[error("Updating validator failed with {0:?}")]
     UpdatingValidator(VoteStateViewError),
 }
 
@@ -88,11 +87,7 @@ impl VoteState {
                 info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
                 return None;
             }
-            Ok(mut view) => {
-                // Earlier versions of this module used to zero pad the account.
-                // Zero pad to keep compatibility
-                view.zero_pad()
-            }
+            Ok(mut view) => view.zero_pad().ok()?,
         }
         Some(Self {
             vote_pubkey,
@@ -100,7 +95,11 @@ impl VoteState {
         })
     }
 
-    fn serialize(self) -> (Pubkey, AccountSharedData) {
+    fn as_view_mut(&mut self) -> VoteStateViewMut<'_> {
+        VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor")
+    }
+
+    fn take(self) -> (Pubkey, AccountSharedData) {
         (self.vote_pubkey, AccountSharedData::from(self.account))
     }
 
@@ -110,21 +109,24 @@ impl VoteState {
         slot: Slot,
         slot_timestamp_ns: i64,
     ) -> Result<(), VoteStateViewError> {
-        let mut view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
-        let timestamp = BlockTimestamp {
-            slot,
-            timestamp: slot_timestamp_ns / 1_000_000_000,
-        };
-        view.maybe_update_last_timestamp(timestamp)?;
-        view.maybe_update_latest_vote_slot(slot)
+        let mut view = self.as_view_mut();
+        let latest_voted_slot = slot
+            .max(view.latest_vote_slot()?.unwrap_or(0))
+            .max(view.root_slot()?.unwrap_or(0));
+        view.set_latest_vote_slot(latest_voted_slot)?;
+        let timestamp = slot_timestamp_ns / 1_000_000_000;
+        if timestamp > view.last_timestamp()?.timestamp {
+            let timestamp = BlockTimestamp { slot, timestamp };
+            view.set_last_timestamp(timestamp)?;
+        }
+        Ok(())
     }
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
     fn maybe_update_root(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
-        let view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
-        view.maybe_update_root(slot)
+        let mut view = self.as_view_mut();
+        let latest_root = view.root_slot()?.unwrap_or(slot).max(slot);
+        view.set_root_slot(latest_root)
     }
 
     fn increment_credits(
@@ -132,9 +134,8 @@ impl VoteState {
         epoch: Epoch,
         reward: NonZero<u64>,
     ) -> Result<(), VoteStateViewError> {
-        let view =
-            VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor");
-        view.increment_credits(epoch, reward)
+        let view = self.as_view_mut();
+        view.increment_credits(epoch, reward.get())
     }
 }
 
@@ -372,7 +373,7 @@ fn update_accounts(
 
     Ok(updated_accounts
         .into_values()
-        .map(VoteState::serialize)
+        .map(VoteState::take)
         .collect())
 }
 
@@ -461,8 +462,8 @@ fn calc_slot_timestamp(bank: &Bank, slot: Slot, block_producer_time_nanos: i64) 
 }
 
 /// Credits `new_credits` to `epoch` in a vote account's `epoch_credits`.
-#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-pub(crate) fn increment_credits(
+#[cfg(feature = "dev-context-only-utils")]
+pub fn increment_credits(
     epoch_credits: &mut Vec<(Epoch, u64, u64)>,
     epoch: Epoch,
     new_credits: NonZero<u64>,

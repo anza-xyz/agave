@@ -1,9 +1,12 @@
 use {
-    crate::vote_state_view::{VoteStateViewError, frame_v4::VoteStateFrameV4},
+    crate::vote_state_view::{
+        VoteStateViewError::{self},
+        frame_v4::VoteStateFrameV4,
+    },
     core::fmt::Debug,
-    solana_clock::{Epoch, Slot, UnixTimestamp},
-    solana_vote_interface::state::{BlockTimestamp, VoteStateV4},
-    std::{cmp::Ordering, num::NonZero},
+    solana_clock::{Epoch, Slot},
+    solana_vote_interface::state::{BlockTimestamp, LandedVote, VoteStateV4},
+    std::cmp::Ordering,
 };
 
 mod epoch_credits;
@@ -49,9 +52,10 @@ impl<'account> VoteStateViewMut<'account> {
         }
     }
 
-    /// It is possible that some v4 accounts are not 0 padded.
-    pub fn zero_pad(&mut self) {
-        self.data[VoteStateV4::size_of()..].fill(0);
+    pub fn zero_pad(&mut self) -> Result<(), VoteStateViewError> {
+        let frame = VoteStateFrameV4::try_new(self.data)?;
+        self.data[frame.serialized_size()..].fill(0);
+        Ok(())
     }
 
     /// Increment pending delegator rewards, used during block reward deposit
@@ -81,53 +85,62 @@ impl<'account> VoteStateViewMut<'account> {
         pending_delegator_rewards
     }
 
-    pub fn maybe_update_last_timestamp(
+    pub fn last_timestamp(&self) -> Result<BlockTimestamp, VoteStateViewError> {
+        let frame = VoteStateFrameV4::try_new(self.data)?;
+        let start = frame.last_timestamp_offset();
+        Ok(wincode::deserialize(&self.data[start..])?)
+    }
+
+    pub fn set_last_timestamp(
         &mut self,
-        block_timestamp: BlockTimestamp,
+        timestamp: BlockTimestamp,
     ) -> Result<(), VoteStateViewError> {
         let frame = VoteStateFrameV4::try_new(self.data)?;
-        let slot_start = frame.last_timestamp_offset();
-        let timestamp_start = slot_start + size_of::<Slot>();
-        let timestamp_end = timestamp_start + size_of::<UnixTimestamp>();
-        let timestamp = i64::from_le_bytes(
-            self.data[timestamp_start..timestamp_end]
-                .try_into()
-                .expect("this should be 8 bytes so not fail"),
-        );
-        if block_timestamp.timestamp > timestamp {
-            self.data[slot_start..timestamp_start]
-                .copy_from_slice(&block_timestamp.slot.to_le_bytes());
-            self.data[timestamp_start..timestamp_end]
-                .copy_from_slice(&block_timestamp.timestamp.to_le_bytes());
-        }
-        Ok(())
+        let start = frame.last_timestamp_offset();
+        Ok(wincode::serialize_into(
+            &mut self.data[start..],
+            &timestamp,
+        )?)
     }
 
-    pub fn maybe_update_latest_vote_slot(mut self, slot: Slot) -> Result<(), VoteStateViewError> {
+    pub fn latest_vote_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
         let frame = VoteStateFrameV4::try_new(self.data)?;
-        let root_slot = self.read_root_slot(&frame);
-        let latest_slot = self.latest_vote_slot(&frame);
-        let slot_to_write = slot
-            .max(latest_slot.unwrap_or(0))
-            .max(root_slot.unwrap_or(0));
-        let num_landed_votes = frame.votes_len();
-        match num_landed_votes.cmp(&1) {
-            Ordering::Less => self.latest_vote_handle_empty_list(&frame, slot_to_write),
-            Ordering::Equal => self.latest_vote_handle_single_entry(&frame, slot_to_write),
-            Ordering::Greater => self.latest_vote_handle_multiple_entries(&frame, slot_to_write),
+        let num_entries = frame.votes_len();
+        let Some(index) = num_entries.checked_sub(1) else {
+            return Ok(None);
+        };
+        let entry_size = wincode::serialized_size(&LandedVote::default())? as usize;
+        let start = frame.votes_offset()
+            + wincode::serialized_size(&num_entries)? as usize
+            + index * entry_size;
+        let vote: LandedVote = wincode::deserialize(&self.data[start..])?;
+        Ok(Some(vote.slot()))
+    }
+
+    pub fn set_latest_vote_slot(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
+        let frame = VoteStateFrameV4::try_new(self.data)?;
+        let num_entries = frame.votes_len();
+        match num_entries.cmp(&1) {
+            Ordering::Less => self.latest_vote_handle_empty_list(&frame, slot),
+            Ordering::Equal => self.latest_vote_handle_single_entry(&frame, slot),
+            Ordering::Greater => self.latest_vote_handle_multiple_entries(&frame, slot),
         }
     }
 
-    pub fn maybe_update_root(self, new_root: Slot) -> Result<(), VoteStateViewError> {
+    pub fn root_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
         let frame = VoteStateFrameV4::try_new(self.data)?;
-        let option_tag_offset = frame.root_slot_offset();
-        let value_start_offset = option_tag_offset + 1;
-        let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
-        let current_root = self.read_root_slot(&frame);
+        let start = frame.root_slot_offset();
+        Ok(wincode::deserialize(&self.data[start..])?)
+    }
+
+    pub fn set_root_slot(&mut self, new_root: Slot) -> Result<(), VoteStateViewError> {
+        let frame = VoteStateFrameV4::try_new(self.data)?;
+        let start = frame.root_slot_offset();
+        let current_root: Option<Slot> = wincode::deserialize(&self.data[start..])?;
         match current_root {
             None => {
                 // make room after enum tag for the slot.
-                let tail_start = option_tag_offset + 1;
+                let tail_start = start + 1;
                 let tail_end = frame.serialized_size();
                 if tail_end + size_of::<Slot>() > self.data.len() {
                     return Err(VoteStateViewError::AccountDataTooSmall);
@@ -136,15 +149,14 @@ impl<'account> VoteStateViewMut<'account> {
                     .as_mut()
                     .copy_within(tail_start..tail_end, tail_start + size_of::<Slot>());
 
-                // now we can write out the root slot.
-                self.data[option_tag_offset] = 1;
-                self.data[value_start_offset..value_end_offset]
-                    .copy_from_slice(&new_root.to_le_bytes());
+                // now write the root slot.
+                wincode::serialize_into(&mut self.data[start..], &Some(new_root))
+                    .map_err(VoteStateViewError::WincodeWriteError)?;
             }
-            Some(current) => {
-                if current < new_root {
-                    self.data[value_start_offset..value_end_offset]
-                        .copy_from_slice(&new_root.to_le_bytes());
+            Some(current_root) => {
+                if current_root < new_root {
+                    wincode::serialize_into(&mut self.data[start..], &Some(new_root))
+                        .map_err(VoteStateViewError::WincodeWriteError)?;
                 }
             }
         }
@@ -154,20 +166,19 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn increment_credits(
         mut self,
         epoch: Epoch,
-        new_credits: NonZero<u64>,
+        new_credits: u64,
     ) -> Result<(), VoteStateViewError> {
         let frame = VoteStateFrameV4::try_new(self.data)?;
-        let new_credits = new_credits.get();
         let len = frame.epoch_credits_len();
-        let Some(last) = len.checked_sub(1) else {
+        let Some(last_entry_index) = len.checked_sub(1) else {
             return self.epoch_credits_push_entry(&frame, (epoch, new_credits, 0));
         };
 
-        let last_entry = self.epoch_credits_read_entry(&frame, last);
+        let last_entry = self.epoch_credits_read_entry(&frame, last_entry_index)?;
         if last_entry == AG_MIGRATION_EPOCH_CREDIT {
-            let final_tower_credits = match last.checked_sub(1) {
-                Some(prev) => {
-                    let prev_entry = self.epoch_credits_read_entry(&frame, prev);
+            let final_tower_credits = match last_entry_index.checked_sub(1) {
+                Some(prev_index) => {
+                    let prev_entry = self.epoch_credits_read_entry(&frame, prev_index)?;
                     assert_ne!(prev_entry, AG_MIGRATION_EPOCH_CREDIT);
                     prev_entry.1
                 }
@@ -188,26 +199,24 @@ impl<'account> VoteStateViewMut<'account> {
             // Same epoch, simply increment final credits.
             self.epoch_credits_set_entry(
                 &frame,
-                last,
+                last_entry_index,
                 (
                     entry_epoch,
                     final_credits.saturating_add(new_credits),
                     initial_credits,
                 ),
-            );
-            Ok(())
+            )
         } else if final_credits == initial_credits {
             // Latest epoch didn't earn any credits, reuse the entry.
             self.epoch_credits_set_entry(
                 &frame,
-                last,
+                last_entry_index,
                 (
                     epoch,
                     final_credits.saturating_add(new_credits),
                     initial_credits,
                 ),
-            );
-            Ok(())
+            )
         } else {
             self.epoch_credits_push_entry(
                 &frame,
@@ -217,22 +226,6 @@ impl<'account> VoteStateViewMut<'account> {
                     final_credits,
                 ),
             )
-        }
-    }
-
-    fn read_root_slot(&self, frame: &VoteStateFrameV4) -> Option<Slot> {
-        let option_tag_offset = frame.root_slot_offset();
-        let value_start_offset = option_tag_offset + 1;
-        let value_end_offset = option_tag_offset + 1 + size_of::<Slot>();
-        if frame.is_root_slot_some() {
-            let root = u64::from_le_bytes(
-                self.data[value_start_offset..value_end_offset]
-                    .try_into()
-                    .expect("this should be 8 bytes so not fail"),
-            );
-            Some(root)
-        } else {
-            None
         }
     }
 }
@@ -277,27 +270,33 @@ mod tests {
     }
 
     #[test]
-    fn maybe_update_latest_vote_slot() {
-        // (existing votes, root slot, slot passed in, expected latest vote slot)
-        let cases: &[(&[Slot], Option<Slot>, Slot, Slot)] = &[
-            (&[], None, 100, 100),
-            (&[], Some(200), 100, 200),
-            (&[50], None, 100, 100),
-            (&[150], None, 100, 150),
-            (&[10, 20, 30], None, 100, 100),
-            (&[10, 20, 300], Some(5), 100, 300),
-            (&[10, 20, 30], Some(500), 100, 500),
-            (&(0..31).collect::<Vec<_>>(), Some(0), 100, 100),
+    fn set_latest_vote_slot() {
+        // (existing votes, root slot, slot passed in)
+        //
+        // `set_latest_vote_slot` replaces the votes with a single entry for
+        // the given slot, regardless of the existing votes or root slot.
+        let cases: &[(&[Slot], Option<Slot>, Slot)] = &[
+            (&[], None, 100),
+            (&[], Some(200), 100),
+            (&[50], None, 100),
+            (&[150], None, 100),
+            (&[10, 20, 30], None, 100),
+            (&[10, 20, 300], Some(5), 100),
+            (&[10, 20, 30], Some(500), 100),
+            (&(0..31).collect::<Vec<_>>(), Some(0), 100),
         ];
-        for (votes, root_slot, slot, expected_slot) in cases {
+        for (votes, root_slot, slot) in cases {
             let mut bytes = serialize_v4(test_vote_state(votes, *root_slot));
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
-            view.maybe_update_latest_vote_slot(*slot).unwrap();
+            let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+            assert_eq!(view.latest_vote_slot().unwrap(), votes.last().copied());
+            view.set_latest_vote_slot(*slot).unwrap();
+            assert_eq!(view.latest_vote_slot().unwrap(), Some(*slot));
+            assert_eq!(view.root_slot().unwrap(), *root_slot);
 
             let mut expected = test_vote_state(votes, *root_slot);
             expected.votes = VecDeque::from([LandedVote {
                 latency: 0,
-                lockout: Lockout::new(*expected_slot),
+                lockout: Lockout::new(*slot),
             }]);
             assert_eq!(
                 bytes,
@@ -369,11 +368,10 @@ mod tests {
             };
             let mut bytes = serialize_v4(make_state(initial.clone()));
             let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
-            view.increment_credits(epoch, NonZero::new(credits).unwrap())
-                .unwrap();
+            view.increment_credits(epoch, credits).unwrap();
             let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
             // the frame must remain in sync for subsequent updates
-            view.maybe_update_last_timestamp(BlockTimestamp {
+            view.set_last_timestamp(BlockTimestamp {
                 slot: 99,
                 timestamp: 9_999,
             })
@@ -393,25 +391,41 @@ mod tests {
     }
 
     #[test]
-    fn maybe_update_root_then_latest_vote_slot() {
-        // Mirrors the order used when processing a finalization cert: the
-        // frame must stay in sync after the root slot is inserted.
+    fn set_root_slot_does_not_lower_root() {
+        let mut bytes = serialize_v4(test_vote_state(&[10, 20], Some(50)));
+        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        view.set_root_slot(40).unwrap();
+        assert_eq!(view.root_slot().unwrap(), Some(50));
+        assert_eq!(bytes, serialize_v4(test_vote_state(&[10, 20], Some(50))));
+    }
+
+    #[test]
+    fn set_root_then_latest_vote_slot() {
+        // Each setter re-derives the frame, so it must stay in sync after the
+        // root slot is inserted and the votes list is resized.
         for (votes, root_slot) in [
             (&[][..], None),
             (&[10, 20][..], None),
             (&[10, 20][..], Some(5)),
         ] {
             let mut bytes = serialize_v4(test_vote_state(votes, root_slot));
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
-            view.maybe_update_root(100).unwrap();
-            let view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
-            view.maybe_update_latest_vote_slot(100).unwrap();
             let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
-            view.maybe_update_last_timestamp(BlockTimestamp {
+            view.set_root_slot(100).unwrap();
+            view.set_latest_vote_slot(100).unwrap();
+            view.set_last_timestamp(BlockTimestamp {
                 slot: 100,
                 timestamp: 2_000,
             })
             .unwrap();
+            assert_eq!(view.root_slot().unwrap(), Some(100));
+            assert_eq!(view.latest_vote_slot().unwrap(), Some(100));
+            assert_eq!(
+                view.last_timestamp().unwrap(),
+                BlockTimestamp {
+                    slot: 100,
+                    timestamp: 2_000,
+                }
+            );
 
             let mut expected = test_vote_state(votes, Some(100));
             expected.votes = VecDeque::from([LandedVote {
@@ -461,19 +475,19 @@ mod tests {
 
         // Wrong discriminant
         bytes[0] = 0;
-        assert_eq!(
+        assert!(matches!(
             VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
             VoteStateViewError::UnsupportedVersion,
-        );
+        ));
         // restore discriminant
         bytes[0] = VOTE_STATE_V4_DISCRIMINANT as u8;
 
         // Too small
         bytes.resize(VoteStateV4::size_of() - 1, 0);
-        assert_eq!(
+        assert!(matches!(
             VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
             VoteStateViewError::AccountDataSizeIncorrect,
-        );
+        ));
     }
 
     #[test]
