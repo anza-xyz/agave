@@ -445,6 +445,7 @@ fn run_shred_sigverify(
     }
 
     verified_sender.send(verified_shreds)?;
+    stats.max_verified_queue_len = stats.max_verified_queue_len.max(verified_sender.len());
 
     stats.elapsed_micros += now.elapsed().as_micros() as u64;
 
@@ -531,6 +532,8 @@ struct ShredSigVerifyStats {
     num_retransmit_shreds: usize,
     /// Maximum observed number of queued retransmit batches since the previous report.
     max_retransmit_queue_len: usize,
+    /// Maximum observed number of queued verified shred batches since the previous report.
+    max_verified_queue_len: usize,
     elapsed_micros: u64,
     verify_micros: u64,
 }
@@ -550,6 +553,7 @@ impl ShredSigVerifyStats {
             num_retransmit_stage_overflow_shreds: 0,
             num_retransmit_shreds: 0,
             max_retransmit_queue_len: 0,
+            max_verified_queue_len: 0,
             elapsed_micros: 0,
             verify_micros: 0,
         }
@@ -580,6 +584,7 @@ impl ShredSigVerifyStats {
             ),
             ("num_retransmit_shreds", self.num_retransmit_shreds, i64),
             ("retransmit_queue_len", self.max_retransmit_queue_len, i64),
+            ("verified_queue_len", self.max_verified_queue_len, i64),
             (
                 "num_unknown_block_location",
                 self.worker_stats.num_unknown_block_location,
@@ -603,7 +608,7 @@ mod tests {
     use {
         super::*,
         agave_worker_pool::WorkerPool,
-        crossbeam_channel::unbounded,
+        crossbeam_channel::{bounded, unbounded},
         rand::Rng,
         solana_entry::entry::{Entry, create_ticks},
         solana_keypair::Keypair,
@@ -1275,7 +1280,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let (verified_tx, verified_rx) = unbounded();
+        let (verified_tx, verified_rx) = bounded(1);
         let mut stats = ShredSigVerifyStats::new(Instant::now());
 
         let result = run_shred_sigverify(
@@ -1288,6 +1293,7 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(result.is_ok(), "sigverify iteration must succeed");
+        assert_eq!(stats.max_verified_queue_len, 1);
 
         let verified_shreds = verified_rx.try_recv().unwrap();
         let verified: Vec<_> = verified_shreds
