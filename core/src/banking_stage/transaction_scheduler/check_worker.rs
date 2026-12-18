@@ -225,6 +225,7 @@ pub(crate) mod external {
             transaction_view::SanitizedTransactionView,
         },
         arrayvec::ArrayVec,
+        rts_alloc::MAX_ALLOC_SIZE,
         solana_account::ReadableAccount,
         solana_clock::Slot,
         solana_cost_model::cost_model::CostModel,
