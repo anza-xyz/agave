@@ -800,9 +800,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn"
-version = "0.11.12-vendor.2"
+version = "4.5.1-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e7b9bc1172ad60155504b1cb1d1bb12cd81bef5954a1e6cf9d48494caa0a926"
+checksum = "faefbbc6afe0d47fc2d5c549228d750c72a84f74cb4048c127114980380ca3b2"
 dependencies = [
  "anza-quinn-proto",
  "bytes",
@@ -820,9 +820,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn-proto"
-version = "0.11.19-vendor.2"
+version = "4.5.1-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7875802f6f47d4918cf7cd8d1d57aee54c9c329772e4169886b7cafb73e0a01c"
+checksum = "b362922585e655659bc95ebe4bdc2e53d0fe2fd3133361264b70bcd8403afbf9"
 dependencies = [
  "bytes",
  "fastbloom",
