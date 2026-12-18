@@ -54,7 +54,7 @@ use {
     },
     solana_rpc_client_api::response::SlotUpdate,
     solana_runtime::{
-        bank::{Bank, MAX_ALPENGLOW_VOTE_ACCOUNTS},
+        bank::{Bank, BankId, MAX_ALPENGLOW_VOTE_ACCOUNTS},
         bank_forks::BankForks,
         bank_forks_controller::{
             BankForksCommand, BankForksCommandReceiver, PendingFinalizedBlocks, SetRootCommand,
@@ -1077,7 +1077,7 @@ impl ReplayStage {
             (root_bank, slot_bank_ids_to_purge, removed_banks)
         };
 
-        Self::publish_removed_banks(slot_event_publisher, &removed_banks);
+        Self::publish_discarded_banks(slot_event_publisher, &slot_bank_ids_to_purge);
 
         // Mark these banks removed so that any ongoing RPC scans fail.
         // These have to be atomically marked together in the same batch, in order
@@ -2077,13 +2077,12 @@ impl ReplayStage {
         }
     }
 
-    fn publish_removed_banks(
+    fn publish_discarded_banks(
         slot_event_publisher: &mut Publisher<SlotEvent>,
-        removed_banks: &[BankWithScheduler],
+        discarded_banks: &[(Slot, BankId)],
     ) {
-        for bank in removed_banks {
-            let _ = slot_event_publisher
-                .publish(&SlotEvent::removed(bank.slot(), bank.bank_id().into()));
+        for &(slot, bank_id) in discarded_banks {
+            let _ = slot_event_publisher.publish(&SlotEvent::discarded(slot, bank_id.into()));
         }
     }
 
@@ -2166,7 +2165,7 @@ impl ReplayStage {
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
             my_pubkey,
-            |removed_banks| Self::publish_removed_banks(slot_event_publisher, removed_banks),
+            |orphans| Self::publish_discarded_banks(slot_event_publisher, orphans),
             |bank_forks| progress.handle_new_root(bank_forks),
         );
 
