@@ -439,7 +439,7 @@ impl SigVerifier {
             // Votes are allowed at or below the root if they are useful for rewards
             cmp::Ordering::Less | cmp::Ordering::Equal => {
                 if !rewards_wants_vote(
-                    &my_pubkey.0,
+                    my_pubkey,
                     &self.leader_schedule,
                     root_slot,
                     &unverified_vote.vote,
