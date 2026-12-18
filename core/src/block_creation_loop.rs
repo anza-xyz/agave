@@ -1554,6 +1554,8 @@ mod tests {
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }
+
+        fn notify_finalized(&self, _block: Block) {}
     }
 
     fn test_bank_forks_controller(
