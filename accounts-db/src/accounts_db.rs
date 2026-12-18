@@ -37,7 +37,7 @@ use {
         },
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
-        accounts_cache::{AccountsCache, SlotCache},
+        accounts_cache::{AccountsCache, SlotCache, SnapshotCachedRoots},
         accounts_db::stats::{
             AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
             ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
@@ -2584,6 +2584,30 @@ impl AccountsDb {
         )
     }
 
+    /// Returns the unflushed roots up to and including `max_root`, deduped, for a snapshot to hold
+    /// instead of flushing them. Each gets a new storage id for its file in the snapshot, and
+    /// roots left with no accounts are skipped.
+    ///
+    /// Must be called from the only thread that flushes, so these roots are not flushed while
+    /// the snapshot collects its storages.
+    pub fn cached_roots_for_snapshot(&self, max_root: Slot) -> SnapshotCachedRoots {
+        let mut newer_pubkeys = ahash::HashSet::default();
+        let roots = self
+            .accounts_cache
+            .roots_to_flush(Some(max_root))
+            .into_iter()
+            .rev()
+            .filter_map(|(_slot, bank_id)| {
+                let slot_cache = self.accounts_cache.bank_cache(bank_id)?;
+                let deduped = self
+                    .accounts_cache
+                    .new_deduped(&slot_cache, &mut newer_pubkeys);
+                (!deduped.is_empty()).then(|| (self.next_id(), deduped))
+            })
+            .collect();
+        SnapshotCachedRoots::new(roots)
+    }
+
     pub fn enable_bank_drop_callback(&self) {
         self.is_bank_drop_callback_enabled
             .store(true, Ordering::Release);
@@ -2882,11 +2906,16 @@ impl AccountsDb {
 
     /// true if write cache is too big and there are unflushed roots available to flush.
     /// If there are no unflushed roots, we cannot reduce cache size because unrooted
-    /// slots are not flushed.
+    /// slots are not flushed. Slot caches held by snapshots are not counted, as flushing
+    /// cannot free them.
     fn should_aggressively_flush_cache(&self) -> bool {
+        let flushable_size = self
+            .accounts_cache
+            .size()
+            .saturating_sub(self.accounts_cache.snapshot_footprint());
         self.write_cache_limit_bytes
             .unwrap_or(WRITE_CACHE_LIMIT_BYTES_DEFAULT)
-            < self.accounts_cache.size()
+            < flushable_size
             && self.accounts_cache.num_unflushed_roots() > 0
     }
 

@@ -1,5 +1,8 @@
 use {
-    crate::{ancestors::Ancestors, bank_id::BankId},
+    crate::{
+        account_storage_reader::SlotCacheReader, accounts_db::AccountsFileId, ancestors::Ancestors,
+        bank_id::BankId,
+    },
     dashmap::{
         DashMap,
         mapref::{entry::Entry, multiple::RefMulti},
@@ -60,6 +63,11 @@ impl Drop for SlotCache {
         if *self.slot_footprint.is_rooted.get_mut() {
             self.total_footprint
                 .rooted_bytes
+                .fetch_sub(slot_bytes, Ordering::Relaxed);
+        }
+        if *self.slot_footprint.is_snapshot.get_mut() {
+            self.total_footprint
+                .snapshot_bytes
                 .fetch_sub(slot_bytes, Ordering::Relaxed);
         }
         // broader cache no longer holds our size/counts in memory
@@ -284,6 +292,32 @@ impl AccountsCache {
         })
     }
 
+    /// Returns a new slot cache holding the accounts of `slot_cache` whose pubkeys are not in
+    /// `newer_pubkeys`, adding them to it. Called on roots newest first with the same set, this
+    /// holds only the newest version of each account. The new slot cache is not added to the
+    /// cache, but its accounts count towards the cache's size, as held by a snapshot, until it is
+    /// dropped.
+    pub(crate) fn new_deduped(
+        &self,
+        slot_cache: &SlotCache,
+        newer_pubkeys: &mut ahash::HashSet<Pubkey>,
+    ) -> Arc<SlotCache> {
+        let deduped = self.new_inner(slot_cache.slot());
+        for entry in slot_cache.iter_newest(newer_pubkeys) {
+            deduped.insert(entry.key(), AccountSharedData::clone(entry.value()));
+        }
+        deduped.mark_slot_frozen();
+        deduped
+            .slot_footprint
+            .is_snapshot
+            .store(true, Ordering::Relaxed);
+        let slot_bytes = deduped.slot_footprint.bytes.load(Ordering::Relaxed);
+        self.total_footprint
+            .snapshot_bytes
+            .fetch_add(slot_bytes, Ordering::Relaxed);
+        deduped
+    }
+
     pub fn size(&self) -> u64 {
         self.total_footprint()
     }
@@ -296,10 +330,17 @@ impl AccountsCache {
         self.total_footprint.rooted_bytes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn snapshot_footprint(&self) -> u64 {
+        self.total_footprint.snapshot_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn report_size(&self) {
         let total_footprint = self.total_footprint();
         let rooted_footprint = self.rooted_footprint();
-        let unrooted_footprint = total_footprint.saturating_sub(rooted_footprint);
+        let snapshot_footprint = self.snapshot_footprint();
+        let unrooted_footprint = total_footprint
+            .saturating_sub(rooted_footprint)
+            .saturating_sub(snapshot_footprint);
         datapoint_info!(
             "accounts_cache_size",
             ("num_roots", self.unflushed_roots.read().unwrap().len(), i64),
@@ -307,6 +348,7 @@ impl AccountsCache {
             ("total_footprint", total_footprint, i64),
             ("rooted_footprint", rooted_footprint, i64),
             ("unrooted_footprint", unrooted_footprint, i64),
+            ("snapshot_footprint", snapshot_footprint, i64),
             (
                 "total_accounts_count",
                 self.total_accounts_count.load(Ordering::Relaxed),
@@ -514,13 +556,17 @@ struct TotalFootprint {
     total_bytes: AtomicU64,
     /// approximate memory footprint, in bytes, for only *rooted* banks/slots
     rooted_bytes: AtomicU64,
+    /// approximate memory footprint, in bytes, for only slot caches held by snapshots
+    snapshot_bytes: AtomicU64,
 }
 
-/// Approximate memory footprint of this bank/slot, and whether it has been rooted.
+/// Approximate memory footprint of this bank/slot, whether it has been rooted, and whether it is
+/// held by a snapshot.
 #[derive(Debug, Default)]
 struct SlotFootprint {
     bytes: AtomicU64,
     is_rooted: AtomicBool,
+    is_snapshot: AtomicBool,
 }
 
 /// Calculates approximate memory usage of inserting `account` into the cache.
@@ -559,6 +605,32 @@ fn elem_size(account: &AccountSharedData) -> usize {
     const _: () = assert!(FIXED == 160);
 
     FIXED + account.capacity()
+}
+
+/// The roots that were still in the write cache when a snapshot was taken, held by the snapshot
+/// so they do not have to be flushed first. Each is a new slot cache holding only the newest
+/// version of each account, the accounts a flush with clean would store, so a flush can free the
+/// write cache's slot caches and the versions that were deduped away.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotCachedRoots {
+    roots: Vec<(AccountsFileId, Arc<SlotCache>)>,
+}
+
+impl SnapshotCachedRoots {
+    pub(crate) fn new(roots: Vec<(AccountsFileId, Arc<SlotCache>)>) -> Self {
+        Self { roots }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Returns a reader for each root
+    pub fn iter(&self) -> impl Iterator<Item = SlotCacheReader<'_>> {
+        self.roots
+            .iter()
+            .map(|(id, slot_cache)| SlotCacheReader::new(*id, slot_cache))
+    }
 }
 
 #[cfg(test)]
@@ -998,12 +1070,31 @@ mod tests {
         // ensure total footprint is correct
         assert_eq!(cache.total_footprint(), rooted_bytes + unrooted_bytes);
         assert_eq!(cache.rooted_footprint(), rooted_bytes);
+        assert_eq!(cache.snapshot_footprint(), 0);
+
+        // ensure a copy held by a snapshot counts as snapshot, not rooted or unrooted
+        let snapshot_cache = cache.new_deduped(&rooted_bank_cache, &mut ahash::HashSet::default());
+        let snapshot_footprint = &snapshot_cache.slot_footprint;
+        assert!(snapshot_footprint.is_snapshot.load(Ordering::Relaxed));
+        assert!(!snapshot_footprint.is_rooted.load(Ordering::Relaxed));
+        assert_eq!(
+            snapshot_footprint.bytes.load(Ordering::Relaxed),
+            rooted_bytes
+        );
+        assert_eq!(cache.total_footprint(), 2 * rooted_bytes + unrooted_bytes);
+        assert_eq!(cache.rooted_footprint(), rooted_bytes);
+        assert_eq!(cache.snapshot_footprint(), rooted_bytes);
 
         // ensure dropping a rooted slot properly updates total footprint
         drop(rooted_bank_cache);
         cache.remove_bank(rooted_bank_id).unwrap();
-        assert_eq!(cache.total_footprint(), unrooted_bytes);
+        assert_eq!(cache.total_footprint(), rooted_bytes + unrooted_bytes);
         assert_eq!(cache.rooted_footprint(), 0);
+
+        // ensure dropping the snapshot's copy properly updates total footprint
+        drop(snapshot_cache);
+        assert_eq!(cache.total_footprint(), unrooted_bytes);
+        assert_eq!(cache.snapshot_footprint(), 0);
 
         // ensure dropping an unrooted slot properly updates total footprint
         drop(unrooted_bank_cache);

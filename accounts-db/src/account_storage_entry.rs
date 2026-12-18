@@ -2,6 +2,7 @@ use {
     crate::{
         account_info::Offset,
         account_storage::stored_account_info::{StoredAccountInfo, StoredAccountInfoWithoutData},
+        account_storage_reader::SlotCacheReader,
         accounts_db::AccountsFileId,
         accounts_file::{AccountsFile, AccountsFileError, AccountsFileProvider},
         obsolete_accounts::ObsoleteAccounts,
@@ -264,6 +265,29 @@ impl AccountStorageEntry {
             .collect();
         offsets.extend(self.tombstone_offsets_read_lock().iter().copied());
         offsets
+    }
+
+    /// Creates a new storage in `path` holding the accounts of the slot cache `reader` reads, with
+    /// the reader's slot and id
+    pub fn new_from_slot_cache(
+        path: &Path,
+        reader: &SlotCacheReader,
+        provider: AccountsFileProvider,
+    ) -> Result<Self, AccountsFileError> {
+        let storage = Self::new(
+            path,
+            reader.slot(),
+            reader.id(),
+            reader.len_for_archive() as u64,
+            provider,
+        );
+        let entries: Vec<_> = reader.slot_cache().iter().collect();
+        let accounts: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.key(), entry.value().as_ref()))
+            .collect();
+        storage.write_accounts(&(reader.slot(), &accounts[..]))?;
+        Ok(storage)
     }
 
     /// Writes `accounts` to this storage.

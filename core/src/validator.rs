@@ -17,7 +17,7 @@ use {
         },
         resource_limits::{ResourceLimitError, adjust_nofile_limit},
         sample_performance_service::SamplePerformanceService,
-        snapshot_packager_service::SnapshotPackagerService,
+        snapshot_packager_service::{CachedRootsStorageConfig, SnapshotPackagerService},
         stats_reporter_service::StatsReporterService,
         system_monitor_service::{
             SystemMonitorService, SystemMonitorStatsReportConfig, XdpNetworkConfigReport,
@@ -1038,6 +1038,18 @@ impl Validator {
             snapshot_controller.clone(),
             enable_gossip_push,
             config.snapshot_packager_niceness_adj,
+            CachedRootsStorageConfig {
+                account_paths: bank_forks
+                    .read()
+                    .unwrap()
+                    .root_bank()
+                    .rc
+                    .accounts
+                    .accounts_db
+                    .paths
+                    .clone(),
+                accounts_file_provider: config.accounts_db_config.accounts_file_provider,
+            },
         );
         let snapshot_request_handler = SnapshotRequestHandler {
             snapshot_controller: snapshot_controller.clone(),
