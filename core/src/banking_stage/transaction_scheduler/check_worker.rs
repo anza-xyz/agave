@@ -429,8 +429,14 @@ pub(crate) mod external {
             let preloaded_addresses =
                 if flags & check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES != 0 {
                     response.resolve_flags |= resolve_flags::PERFORMED;
-                    let Ok((addresses, deactivation_slot)) =
-                        root_bank.load_addresses_for_view(&transaction)
+                    let Some((addresses, deactivation_slot)) = root_bank
+                        .load_addresses_for_view(&transaction)
+                        .ok()
+                        .filter(|(addresses, _)| {
+                            let num_addresses = addresses.as_ref().map_or(0, LoadedAddresses::len);
+                            let alloc_size = num_addresses * size_of::<Pubkey>();
+                            alloc_size <= MAX_ALLOC_SIZE
+                        })
                     else {
                         response.resolve_flags |= resolve_flags::FAILED;
                         if flags & check_message_flags::CALCULATE_SCHEDULING_DETAILS != 0 {
