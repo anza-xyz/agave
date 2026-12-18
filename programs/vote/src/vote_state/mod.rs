@@ -162,7 +162,7 @@ pub fn update_commission<S: std::hash::BuildHasher>(
     // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
-    vote_state.set_commission(commission);
+    vote_state.set_inflation_rewards_commission_bps(u16::from(commission).saturating_mul(100));
 
     vote_state.set_vote_account_state(vote_account)
 }
@@ -739,7 +739,7 @@ mod tests {
         let vote_state_v1_14_11 = VoteState1_14_11 {
             node_pubkey: vote_state.as_ref_v4().node_pubkey,
             authorized_withdrawer: *vote_state.authorized_withdrawer(),
-            commission: vote_state.commission(),
+            commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
             votes: vote_state
                 .latest_vote_slot()
                 .map(Lockout::new)

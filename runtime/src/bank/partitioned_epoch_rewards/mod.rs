@@ -1004,7 +1004,7 @@ mod tests {
             let mut vote_state = VoteStateHandler::new_v4(
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
             );
-            vote_state.set_commission(commission);
+            vote_state.set_inflation_rewards_commission_bps(u16::from(commission) * 100);
             increment_credits(
                 vote_state.epoch_credits_mut(),
                 bank.epoch(),

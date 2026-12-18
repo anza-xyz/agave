@@ -76,7 +76,10 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 200);
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_commission_bps,
+        20_000
+    );
     // Collectors are untouched.
     assert_eq!(
         vote_state.as_ref_v4().inflation_rewards_collector,
@@ -95,7 +98,10 @@ fn test_vote_update_commission() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 42);
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_commission_bps,
+        4_200
+    );
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
@@ -106,7 +112,59 @@ fn test_vote_update_commission() {
         Err(InstructionError::MissingRequiredSignature),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.commission(), 0);
+    assert_eq!(vote_state.as_ref_v4().inflation_rewards_commission_bps, 0);
+}
+
+#[test]
+fn test_vote_update_commission_conversions_to_bps() {
+    // Commission is stored in basis points (multiplied by 100), as per
+    // SIMD-0185.
+    let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
+        create_test_account_with_authorized();
+    let transaction_accounts = vec![
+        (vote_pubkey, vote_account),
+        (authorized_withdrawer, Account::default()),
+    ];
+    let instruction_accounts = vec![
+        AccountMeta {
+            pubkey: vote_pubkey,
+            is_signer: false,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: authorized_withdrawer,
+            is_signer: true,
+            is_writable: false,
+        },
+    ];
+
+    for (commission, expected_bps) in [
+        (0, 0),
+        (1, 100),
+        (5, 500),
+        (10, 1_000),
+        (25, 2_500),
+        (50, 5_000),
+        (75, 7_500),
+        (100, 10_000),
+        (255, 25_500),
+    ] {
+        let accounts = process_instruction_with_conformance_harness(
+            VoteProgramFeatures::default(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::UpdateCommission(commission)).unwrap(),
+                instruction_accounts.clone(),
+            ),
+            transaction_accounts.clone(),
+            Ok(()),
+        );
+        let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
+        assert_eq!(
+            vote_state.as_ref_v4().inflation_rewards_commission_bps,
+            expected_bps
+        );
+    }
 }
 
 #[test]
