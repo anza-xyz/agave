@@ -43,7 +43,13 @@ fn run() -> Result<(), String> {
     let vote_history = storage
         .load(&node_pubkey)
         .map_err(|e| format!("failed to load {}: {e}", path.display()))?;
-    println!("{}", vote_history.root());
+    let root = vote_history.root();
+    println!("Latest root: {root}");
+    let votes_cast_since = vote_history.votes_cast_since(root);
+    match votes_cast_since.into_iter().max_by_key(|v| v.slot()) {
+        None => println!("Validator cast no votes since root"),
+        Some(vote) => println!("Latest vote slot: {}", vote.slot()),
+    }
     Ok(())
 }
 
