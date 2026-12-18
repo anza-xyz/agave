@@ -8260,6 +8260,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-sbf-rust-float"
+version = "5.0.0-alpha.2"
+dependencies = [
+ "solana-account-info",
+ "solana-program-entrypoint",
+ "solana-program-error",
+ "solana-pubkey 4.4.0",
+]
+
+[[package]]
 name = "solana-sbf-rust-inner_instruction_alignment_check"
 version = "5.1.0-alpha.0"
 dependencies = [

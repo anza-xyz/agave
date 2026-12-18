@@ -267,7 +267,6 @@ fn test_program_sbf_sanity() {
     {
         programs.extend_from_slice(&[
             ("sbf_to_sbf", true),
-            ("float", true),
             ("multiple_static", true),
             ("noop", true),
             ("noop++", true),
@@ -296,6 +295,7 @@ fn test_program_sbf_sanity() {
             ("solana_sbf_rust_custom_heap", true),
             ("solana_sbf_rust_dep_crate", true),
             ("solana_sbf_rust_external_spend", false),
+            ("solana_sbf_rust_float", true),
             ("solana_sbf_rust_iter", true),
             ("solana_sbf_rust_many_args", true),
             ("solana_sbf_rust_mem", true),
