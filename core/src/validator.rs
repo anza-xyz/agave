@@ -1034,6 +1034,8 @@ impl Validator {
             snapshot_controller.clone(),
             enable_gossip_push,
             config.snapshot_packager_niceness_adj,
+            config.account_paths.clone(),
+            config.accounts_db_config.accounts_file_provider,
         );
         let snapshot_request_handler = SnapshotRequestHandler {
             snapshot_controller: snapshot_controller.clone(),

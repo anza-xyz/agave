@@ -37,7 +37,7 @@ use {
         },
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
-        accounts_cache::{AccountsCache, SlotCache},
+        accounts_cache::{AccountsCache, SlotCache, SnapshotCachedRoots},
         accounts_db::stats::{
             AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
             ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
@@ -2582,6 +2582,30 @@ impl AccountsDb {
             size,
             accounts_file_provider,
         )
+    }
+
+    /// Returns the unflushed roots up to and including `max_root`, deduped, for a snapshot to hold
+    /// instead of flushing them. Each gets a new storage id for its file in the snapshot, and
+    /// roots left with no accounts are skipped.
+    ///
+    /// Must be called from the only thread that flushes, so these roots are not flushed while
+    /// the snapshot collects its storages.
+    pub fn cached_roots_for_snapshot(&self, max_root: Slot) -> SnapshotCachedRoots {
+        let mut newer_pubkeys = ahash::HashSet::default();
+        let roots = self
+            .accounts_cache
+            .roots_to_flush(Some(max_root))
+            .into_iter()
+            .rev()
+            .filter_map(|(_slot, bank_id)| {
+                let slot_cache = self.accounts_cache.bank_cache(bank_id)?;
+                let deduped = self
+                    .accounts_cache
+                    .new_deduped(&slot_cache, &mut newer_pubkeys);
+                (!deduped.is_empty()).then(|| (self.next_id(), deduped))
+            })
+            .collect();
+        SnapshotCachedRoots::new(roots)
     }
 
     pub fn enable_bank_drop_callback(&self) {

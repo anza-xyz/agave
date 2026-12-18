@@ -643,6 +643,8 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
         snapshot_controller.clone(),
         false,
         0,
+        vec![snapshot_test_config.accounts_dir.clone()],
+        ACCOUNTS_DB_CONFIG_FOR_TESTING.accounts_file_provider,
     );
 
     let accounts_background_service =
@@ -830,6 +832,8 @@ fn test_fastboot_snapshots_teardown() {
         snapshot_controller.clone(),
         false,
         0,
+        vec![snapshot_test_config.accounts_dir.clone()],
+        ACCOUNTS_DB_CONFIG_FOR_TESTING.accounts_file_provider,
     );
 
     let mint_keypair = &snapshot_test_config.genesis_config_info.mint_keypair;
@@ -858,11 +862,17 @@ fn test_fastboot_snapshots_teardown() {
         if slot % FASTBOOT_SNAPSHOT_INTERVAL_SLOTS == 0 {
             bank.squash();
 
-            bank.force_flush_accounts_cache();
+            // Flush all but the newest roots, so the snapshot holds both storages and roots still
+            // in the write cache
+            let accounts_db = &bank.rc.accounts.accounts_db;
+            accounts_db.flush_accounts_cache(true, Some(slot - 2));
+            let cached_roots = accounts_db.cached_roots_for_snapshot(slot);
+            assert!(!cached_roots.is_empty());
             let snapshot_package = SnapshotPackage::new(
                 SnapshotKind::Fastboot,
                 &bank,
                 bank.get_snapshot_storages(None),
+                cached_roots,
                 bank.status_cache.read().unwrap().root_slot_deltas(),
             );
             pending_snapshot_packages
@@ -876,6 +886,15 @@ fn test_fastboot_snapshots_teardown() {
             }
         }
     }
+
+    // Flush the roots the last snapshot holds, so their slots also have storages that are not in
+    // the snapshot
+    bank_forks
+        .read()
+        .unwrap()
+        .get(LAST_SLOT)
+        .unwrap()
+        .force_flush_accounts_cache();
 
     let bank_snapshots = snapshot_utils::get_bank_snapshots(
         &snapshot_test_config.snapshot_config.bank_snapshots_dir,

@@ -3764,6 +3764,73 @@ fn test_select_pubkeys_to_store() {
     assert_eq!(plans[&5], deduped);
 }
 
+/// `cached_roots_for_snapshot` holds the roots up to `max_root`, deduped to the accounts a flush
+/// with clean would store, newest root first, skipping roots left empty. The held roots are
+/// unaffected by a later flush.
+#[test]
+fn test_cached_roots_for_snapshot() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let account = AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default());
+    let shared = Pubkey::new_unique();
+    let only_in_2 = Pubkey::new_unique();
+    let only_in_4 = Pubkey::new_unique();
+
+    // `shared` is written in roots 1, 2 and 3, so only its version in 3 is kept, and root 1
+    // is left with no accounts. Root 4 is above the snapshot's max root.
+    for slot in [1, 2, 3] {
+        db.store_for_tests((slot, &[(&shared, &account)][..]));
+    }
+    db.store_for_tests((2, &[(&only_in_2, &account)][..]));
+    db.store_for_tests((4, &[(&only_in_4, &account)][..]));
+    for slot in [1, 2, 3, 4] {
+        db.add_root_for_tests(slot);
+    }
+
+    let mut cached_roots = db.cached_roots_for_snapshot(3);
+    // Holding the roots leaves the write cache untouched, and flushing it leaves the held roots
+    // untouched
+    for slot in [1, 2, 3, 4] {
+        assert!(db.accounts_cache.contains(BankId::new(slot)));
+    }
+    db.flush_accounts_cache(true, Some(4));
+    assert_eq!(db.accounts_cache.num_slots(), 0);
+
+    let ids: Vec<_> = cached_roots.iter().map(|reader| reader.id()).collect();
+    for reader in cached_roots.iter() {
+        let mut archived = Vec::new();
+        let len_for_archive = reader.len_for_archive();
+        reader.write_to(&mut archived).unwrap();
+        assert_eq!(archived.len(), len_for_archive);
+    }
+    let pubkeys_by_slot: Vec<_> = cached_roots
+        .iter()
+        .map(|reader| {
+            let storage = AccountStorageEntry::new_from_slot_cache(
+                &db.paths[0],
+                &reader,
+                db.accounts_file_provider,
+            )
+            .unwrap();
+            let mut pubkeys = Vec::new();
+            storage
+                .accounts
+                .scan_pubkeys(|pubkey| pubkeys.push(*pubkey))
+                .unwrap();
+            (storage.slot(), pubkeys)
+        })
+        .collect();
+    assert_eq!(
+        pubkeys_by_slot,
+        vec![(3, vec![shared]), (2, vec![only_in_2])],
+    );
+    assert_ne!(ids[0], ids[1]);
+
+    // An incremental snapshot based on slot 2 holds only the roots above it
+    cached_roots.retain_newer_than(2);
+    let slots: Vec<_> = cached_roots.iter().map(|reader| reader.slot()).collect();
+    assert_eq!(slots, vec![3]);
+}
+
 #[test]
 fn test_flush_cache_clean() {
     let db = Arc::new(AccountsDb::new_for_tests_with_config(

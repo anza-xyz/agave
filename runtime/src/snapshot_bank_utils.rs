@@ -43,6 +43,7 @@ use {
     log::*,
     rand::{rng, seq::SliceRandom},
     solana_accounts_db::{
+        SnapshotCachedRoots,
         accounts_db::{AccountsDb, AccountsDbConfig, IndexGenerationInfo},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
@@ -770,6 +771,7 @@ pub fn bank_to_full_snapshot_archive(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
         bank.get_snapshot_storages(None),
+        SnapshotCachedRoots::default(),
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -795,6 +797,7 @@ pub fn bank_to_full_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        snapshot_package.cached_roots,
         &snapshot_config,
         &io_setup,
     )?;
@@ -835,6 +838,7 @@ pub fn bank_to_incremental_snapshot_archive(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
         bank.get_snapshot_storages(Some(full_snapshot_slot)),
+        SnapshotCachedRoots::default(),
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -869,6 +873,7 @@ pub fn bank_to_incremental_snapshot_archive(
         snapshot_package.hash,
         bank_snapshot_info.snapshot_dir,
         snapshot_storages,
+        snapshot_package.cached_roots,
         &snapshot_config,
         &io_setup,
     )?;
@@ -898,6 +903,7 @@ mod tests {
         },
         agave_snapshots::{
             SnapshotVersion, error::VerifySlotDeltasError, paths::get_bank_snapshot_dir,
+            snapshot_archive_info::SnapshotArchiveInfo,
         },
         agave_votor_messages::consensus_message::BlockId,
         semver::Version,
@@ -1007,6 +1013,62 @@ mod tests {
         )?;
 
         Ok(())
+    }
+
+    /// Like `bank_to_full_snapshot_archive` and `bank_to_incremental_snapshot_archive`, but holds
+    /// the roots still in the write cache instead of flushing them
+    fn bank_to_snapshot_archive_with_cached_roots(
+        snapshot_config: &SnapshotConfig,
+        bank: &Bank,
+        snapshot_archive_kind: SnapshotArchiveKind,
+    ) -> SnapshotArchiveInfo {
+        assert!(bank.is_complete());
+        assert!(bank.block_id().is_some());
+        bank.squash(); // Bank may not be a root
+        bank.rehash(); // Bank may have been manually modified by the caller
+
+        let base_slot = match snapshot_archive_kind {
+            SnapshotArchiveKind::Full => None,
+            SnapshotArchiveKind::Incremental(base_slot) => Some(base_slot),
+        };
+        let cached_roots = bank
+            .rc
+            .accounts
+            .accounts_db
+            .cached_roots_for_snapshot(bank.slot());
+        assert!(!cached_roots.is_empty());
+        let snapshot_package = SnapshotPackage::new(
+            SnapshotKind::Archive(snapshot_archive_kind),
+            bank,
+            bank.get_snapshot_storages(base_slot),
+            cached_roots,
+            bank.status_cache.read().unwrap().root_slot_deltas(),
+        );
+
+        let temp_bank_snapshots_dir =
+            tempfile::tempdir_in(&snapshot_config.bank_snapshots_dir).unwrap();
+        let io_setup = IoSetupState::default();
+        let bank_snapshot_info = snapshot_utils::serialize_snapshot(
+            temp_bank_snapshots_dir.path(),
+            snapshot_config.snapshot_version,
+            snapshot_package.bank_snapshot_package,
+            snapshot_package.snapshot_storages.as_slice(),
+            false,
+            &snapshot_package.startup_hints,
+            &io_setup,
+        )
+        .unwrap();
+        snapshot_utils::archive_snapshot_package(
+            snapshot_archive_kind,
+            snapshot_package.slot,
+            snapshot_package.hash,
+            bank_snapshot_info.snapshot_dir,
+            snapshot_package.snapshot_storages,
+            snapshot_package.cached_roots,
+            snapshot_config,
+            &io_setup,
+        )
+        .unwrap()
     }
 
     /// Test roundtrip of bank to a full snapshot, then back again.  This test creates the simplest
@@ -1398,6 +1460,134 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*bank4, roundtrip_bank);
+    }
+
+    /// Test roundtrip of banks to full and incremental snapshots that hold the roots still in the
+    /// write cache instead of flushing them, then back again. Nothing is flushed, so the
+    /// incremental snapshot must leave out the held roots at or below its base slot.
+    #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
+    fn test_roundtrip_bank_to_and_from_snapshots_with_cached_roots(
+        accounts_file_provider: AccountsFileProvider,
+    ) {
+        let key1 = Keypair::new();
+        let key2 = Keypair::new();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_with_leader(
+            1_000_000 * LAMPORTS_PER_SOL,
+            &Pubkey::new_unique(),
+            1_000_000 * LAMPORTS_PER_SOL,
+        );
+        let accounts_db_config = AccountsDbConfig {
+            accounts_file_provider,
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+        let (bank0, bank_forks) = Bank::new_with_paths_for_tests(
+            &genesis_config,
+            Some(BankTestConfig {
+                accounts_db_config: accounts_db_config.clone(),
+            }),
+            vec![],
+            None,
+        )
+        .wrap_with_bank_forks_for_tests();
+        let leader = *bank0.leader();
+        bank0
+            .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
+            .unwrap();
+        bank0
+            .transfer(2 * LAMPORTS_PER_SOL, &mint_keypair, &key2.pubkey())
+            .unwrap();
+        bank0.fill_bank_with_ticks_for_tests();
+
+        let slot = 1;
+        let bank1 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank0, leader, slot);
+        bank1
+            .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
+            .unwrap();
+        bank1.fill_bank_with_ticks_for_tests();
+        bank1.set_block_id(Some(BlockId::default()));
+
+        let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
+        let full_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+        let incremental_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+        let snapshot_config = snapshot_config_for_tests(
+            &bank_snapshots_dir,
+            &full_snapshot_archives_dir,
+            &incremental_snapshot_archives_dir,
+        );
+
+        let full_snapshot_slot = slot;
+        let full_snapshot_archive_info =
+            FullSnapshotArchiveInfo::new(bank_to_snapshot_archive_with_cached_roots(
+                &snapshot_config,
+                &bank1,
+                SnapshotArchiveKind::Full,
+            ));
+
+        let slot = slot + 1;
+        let bank2 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank1, leader, slot);
+        bank2
+            .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
+            .unwrap();
+        bank2
+            .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key2.pubkey())
+            .unwrap();
+        bank2.fill_bank_with_ticks_for_tests();
+
+        let slot = slot + 1;
+        let bank3 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank2, leader, slot);
+        bank3
+            .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
+            .unwrap();
+        bank3.fill_bank_with_ticks_for_tests();
+        bank3.set_block_id(Some(BlockId::default()));
+
+        let incremental_snapshot_archive_info = IncrementalSnapshotArchiveInfo::new(
+            full_snapshot_slot,
+            bank_to_snapshot_archive_with_cached_roots(
+                &snapshot_config,
+                &bank3,
+                SnapshotArchiveKind::Incremental(full_snapshot_slot),
+            ),
+        );
+        let latest_full_snapshot_archive_info =
+            FullSnapshotArchiveInfo::new(bank_to_snapshot_archive_with_cached_roots(
+                &snapshot_config,
+                &bank3,
+                SnapshotArchiveKind::Full,
+            ));
+
+        for (full_snapshot_archive_info, incremental_snapshot_archive_info) in [
+            (
+                &full_snapshot_archive_info,
+                Some(&incremental_snapshot_archive_info),
+            ),
+            (&latest_full_snapshot_archive_info, None),
+        ] {
+            let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+            let roundtrip_bank = bank_from_snapshot_archives(
+                &[accounts_dir],
+                full_snapshot_archive_info,
+                incremental_snapshot_archive_info,
+                &snapshot_config,
+                &genesis_config,
+                &RuntimeConfig::default(),
+                None,
+                None, // leader_for_tests
+                None,
+                false,
+                accounts_db_config.clone(),
+                None,
+                Arc::default(),
+            )
+            .unwrap();
+            assert_eq!(*bank3, roundtrip_bank);
+        }
     }
 
     /// Test rebuilding bank from the latest snapshot archives

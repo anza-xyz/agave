@@ -17,6 +17,7 @@ use {
     agave_snapshots::{SnapshotArchiveKind, SnapshotKind, error::SnapshotError},
     crossbeam_channel::{Receiver, SendError, Sender},
     log::*,
+    solana_accounts_db::SnapshotCachedRoots,
     solana_clock::Slot,
     solana_measure::{measure::Measure, measure_us},
     stats::StatsManager,
@@ -292,6 +293,7 @@ impl SnapshotRequestHandler {
             snapshot_kind,
             &snapshot_root_bank,
             snapshot_root_bank.get_snapshot_storages(None),
+            SnapshotCachedRoots::default(),
             status_cache_slot_deltas,
         );
         self.pending_snapshot_packages

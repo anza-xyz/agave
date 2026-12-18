@@ -1,5 +1,8 @@
 use {
-    crate::{ancestors::Ancestors, bank_id::BankId},
+    crate::{
+        account_storage_reader::SlotCacheReader, accounts_db::AccountsFileId, ancestors::Ancestors,
+        bank_id::BankId,
+    },
     dashmap::{
         DashMap,
         mapref::{entry::Entry, multiple::RefMulti},
@@ -284,6 +287,23 @@ impl AccountsCache {
         })
     }
 
+    /// Returns a new slot cache holding the accounts of `slot_cache` whose pubkeys are not in
+    /// `newer_pubkeys`, adding them to it. Called on roots newest first with the same set, this
+    /// holds only the newest version of each account. The new slot cache is not added to the
+    /// cache, but its accounts count towards the cache's size until it is dropped.
+    pub(crate) fn new_deduped(
+        &self,
+        slot_cache: &SlotCache,
+        newer_pubkeys: &mut ahash::HashSet<Pubkey>,
+    ) -> Arc<SlotCache> {
+        let deduped = self.new_inner(slot_cache.slot());
+        for entry in slot_cache.iter_newest(newer_pubkeys) {
+            deduped.insert(entry.key(), AccountSharedData::clone(entry.value()));
+        }
+        deduped.mark_slot_frozen();
+        deduped
+    }
+
     pub fn size(&self) -> u64 {
         self.total_footprint()
     }
@@ -559,6 +579,39 @@ fn elem_size(account: &AccountSharedData) -> usize {
     const _: () = assert!(FIXED == 160);
 
     FIXED + account.capacity()
+}
+
+/// The roots that were still in the write cache when a snapshot was taken, held by the snapshot
+/// so they do not have to be flushed first. Each is a new slot cache holding only the newest
+/// version of each account, the accounts a flush with clean would store, so a flush can free the
+/// write cache's slot caches and the versions that were deduped away.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotCachedRoots {
+    /// Ordered by slot, newest first, each with the id of its storage file in the snapshot
+    roots: Vec<(AccountsFileId, Arc<SlotCache>)>,
+}
+
+impl SnapshotCachedRoots {
+    pub(crate) fn new(roots: Vec<(AccountsFileId, Arc<SlotCache>)>) -> Self {
+        Self { roots }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Keeps only the roots newer than `slot`, as an incremental snapshot archives
+    pub fn retain_newer_than(&mut self, slot: Slot) {
+        self.roots
+            .retain(|(_, slot_cache)| slot_cache.slot() > slot);
+    }
+
+    /// Returns a reader for each root
+    pub fn iter(&self) -> impl Iterator<Item = SlotCacheReader<'_>> {
+        self.roots
+            .iter()
+            .map(|(id, slot_cache)| SlotCacheReader::new(*id, slot_cache))
+    }
 }
 
 #[cfg(test)]
