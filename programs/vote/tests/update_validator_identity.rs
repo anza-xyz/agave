@@ -64,7 +64,7 @@ fn test_vote_update_validator_identity() {
     );
     instruction_accounts[1].is_signer = true;
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_ne!(*vote_state.node_pubkey(), node_pubkey);
+    assert_ne!(vote_state.as_ref_v4().node_pubkey, node_pubkey);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[2].is_signer = false;
@@ -76,7 +76,7 @@ fn test_vote_update_validator_identity() {
     );
     instruction_accounts[2].is_signer = true;
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_ne!(*vote_state.node_pubkey(), node_pubkey);
+    assert_ne!(vote_state.as_ref_v4().node_pubkey, node_pubkey);
 
     // should pass
     let accounts = process_instruction_with_conformance_harness(
@@ -86,7 +86,7 @@ fn test_vote_update_validator_identity() {
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), node_pubkey);
+    assert_eq!(vote_state.as_ref_v4().node_pubkey, node_pubkey);
     assert_eq!(
         vote_state.as_ref_v4().block_revenue_collector,
         original_block_revenue_collector,
@@ -144,7 +144,7 @@ fn test_vote_update_validator_identity_preserves_custom_block_revenue_collector(
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node_pubkey);
+    assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node_pubkey);
     assert_eq!(
         vote_state.as_ref_v4().block_revenue_collector,
         block_revenue_collector,
