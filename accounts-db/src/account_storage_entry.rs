@@ -349,6 +349,24 @@ impl AccountStorageEntry {
     }
 }
 
+#[cfg(feature = "dev-context-only-utils")]
+impl AccountStorageEntry {
+    /// Marks every account in this storage obsolete at `slot`.
+    pub fn mark_all_accounts_obsolete_for_tests(&self, slot: Slot) {
+        let mut accounts = Vec::new();
+        self.accounts
+            .scan_accounts_without_data(|offset, account| {
+                accounts.push((offset, account.data_len));
+                ControlFlow::Continue(())
+            })
+            .expect("must scan accounts storage");
+        self.obsolete_accounts
+            .write()
+            .unwrap()
+            .mark_accounts_obsolete(accounts.into_iter(), slot);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
