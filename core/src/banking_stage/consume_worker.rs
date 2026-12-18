@@ -201,6 +201,7 @@ pub(crate) mod external {
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         arrayvec::ArrayVec,
+        rts_alloc::MAX_ALLOC_SIZE,
         solana_accounts_db::account_locks::TransactionAccountLockLimits,
         solana_cost_model::cost_model::CostModel,
         solana_runtime::{bank::Bank, bank_forks::SharableBanks},
@@ -634,8 +635,10 @@ pub(crate) mod external {
 
         /// Returns `true` if a message is valid and can be processed.
         fn validate_message(message: &PackToExecutionWorkerMessage) -> bool {
-            message.batch.num_transactions > 0
-                && usize::from(message.batch.num_transactions) <= MAX_TRANSACTIONS_PER_MESSAGE
+            let num_transactions = usize::from(message.batch.num_transactions);
+            num_transactions > 0
+                && num_transactions <= MAX_TRANSACTIONS_PER_MESSAGE
+                && num_transactions * size_of::<ExecutionResponse>() <= MAX_ALLOC_SIZE
                 && Self::validate_message_flags(message.flags)
         }
 
