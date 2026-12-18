@@ -1,16 +1,25 @@
 use {
-    crate::{vote_state_view::VoteStateViewError, vote_state_view_mut::v4_view::V4View},
+    crate::{
+        vote_state_view::VoteStateViewError,
+        vote_state_view_mut::{v4_view::V4View, v5_view::V5View},
+    },
     core::fmt::Debug,
     solana_clock::{Epoch, Slot},
+    solana_nullable::MaybeNull,
     solana_pubkey::Pubkey,
-    solana_vote_interface::state::{BlockTimestamp, VoteStateV4},
+    solana_vote_interface::state::{
+        BlockTimestamp, VoteStateV4,
+        vote_state_v5::{Commission, NullableSlot, VOTE_STATE_V5_DISCRIMINANT},
+    },
 };
 
 mod v4_view;
+mod v5_view;
 
 #[derive(Debug)]
 enum VersionedView<'account> {
     V4(V4View<'account>),
+    V5(V5View<'account>),
 }
 
 /// A view into a serialized VoteState.
@@ -30,7 +39,6 @@ const AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64:
 const _: () = assert!(VoteStateV4::size_of() > core::mem::size_of::<u32>());
 
 impl<'account> VoteStateViewMut<'account> {
-    /// Strict constructor that only works with the latest `VoteStateV4`
     pub fn try_new(data: &'account mut [u8]) -> Result<Self, VoteStateViewError> {
         let Some(version_bytes) = data.first_chunk::<4>() else {
             return Err(VoteStateViewError::AccountDataTooSmall);
@@ -40,6 +48,9 @@ impl<'account> VoteStateViewMut<'account> {
             VOTE_STATE_V4_DISCRIMINANT => Ok(Self {
                 inner: VersionedView::V4(V4View::try_new(data)?),
             }),
+            VOTE_STATE_V5_DISCRIMINANT => Ok(Self {
+                inner: VersionedView::V5(V5View::try_new(data)?),
+            }),
             _ => Err(VoteStateViewError::UnsupportedVersion),
         }
     }
@@ -48,6 +59,7 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn zero_pad(&mut self) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.zero_pad(),
+            VersionedView::V5(_) => Ok(()),
         }
     }
 
@@ -58,6 +70,12 @@ impl<'account> VoteStateViewMut<'account> {
     ) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.set_inflation_rewards_commission_bps(commission),
+            VersionedView::V5(view) => {
+                view.update(|state| {
+                    state.inflation_rewards_commission_bps = Commission::new(commission)
+                });
+                Ok(())
+            }
         }
     }
 
@@ -65,6 +83,10 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn inflation_rewards_commission_bps(&self) -> Result<u16, VoteStateViewError> {
         match &self.inner {
             VersionedView::V4(view) => view.inflation_rewards_commission_bps(),
+            VersionedView::V5(view) => Ok(view
+                .state()
+                .inflation_rewards_commission_bps
+                .get_unclamped()),
         }
     }
 
@@ -76,6 +98,13 @@ impl<'account> VoteStateViewMut<'account> {
     ) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.increment_pending_delegator_rewards_checked(lamports),
+            VersionedView::V5(view) => view.update(|state| {
+                state.pending_delegator_rewards = state
+                    .pending_delegator_rewards
+                    .checked_add(lamports)
+                    .ok_or(VoteStateViewError::ArithmeticError)?;
+                Ok(())
+            }),
         }
     }
 
@@ -85,6 +114,9 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn reset_pending_delegator_rewards(&mut self) -> Result<u64, VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.reset_pending_delegator_rewards(),
+            VersionedView::V5(view) => {
+                Ok(view.update(|state| core::mem::take(&mut state.pending_delegator_rewards)))
+            }
         }
     }
 
@@ -97,6 +129,10 @@ impl<'account> VoteStateViewMut<'account> {
     ) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.set_inflation_rewards_collector(collector),
+            VersionedView::V5(view) => {
+                view.update(|state| state.inflation_rewards_collector = *collector);
+                Ok(())
+            }
         }
     }
 
@@ -104,6 +140,7 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn last_timestamp(&self) -> Result<BlockTimestamp, VoteStateViewError> {
         match &self.inner {
             VersionedView::V4(view) => view.last_timestamp(),
+            VersionedView::V5(view) => Ok(view.state().last_timestamp.clone()),
         }
     }
 
@@ -114,6 +151,10 @@ impl<'account> VoteStateViewMut<'account> {
     ) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.set_last_timestamp(timestamp),
+            VersionedView::V5(view) => {
+                view.update(|state| state.last_timestamp = timestamp);
+                Ok(())
+            }
         }
     }
 
@@ -121,6 +162,7 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn latest_vote_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
         match &self.inner {
             VersionedView::V4(view) => view.latest_vote_slot(),
+            VersionedView::V5(view) => Ok(view.state().latest_vote.get().map(|s| s.0)),
         }
     }
 
@@ -128,6 +170,10 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn set_latest_vote_slot(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.set_latest_vote_slot(slot),
+            VersionedView::V5(view) => {
+                view.update(|state| state.latest_vote = MaybeNull::from(NullableSlot(slot)));
+                Ok(())
+            }
         }
     }
 
@@ -135,6 +181,7 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn root_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
         match &self.inner {
             VersionedView::V4(view) => view.root_slot(),
+            VersionedView::V5(view) => Ok(view.state().root_slot.get().map(|s| s.0)),
         }
     }
 
@@ -142,6 +189,10 @@ impl<'account> VoteStateViewMut<'account> {
     pub fn set_root_slot(&mut self, new_root: Slot) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.set_root_slot(new_root),
+            VersionedView::V5(view) => {
+                view.update(|state| state.root_slot = MaybeNull::from(NullableSlot(new_root)));
+                Ok(())
+            }
         }
     }
 
@@ -153,6 +204,10 @@ impl<'account> VoteStateViewMut<'account> {
     ) -> Result<(), VoteStateViewError> {
         match &mut self.inner {
             VersionedView::V4(view) => view.increment_credits(epoch, new_credits),
+            VersionedView::V5(view) => {
+                Ok(view
+                    .update(|state| state.accumulated_lamports_mut()?.update(epoch, new_credits))?)
+            }
         }
     }
 }
@@ -163,6 +218,7 @@ mod tests {
         super::*,
         solana_vote_interface::state::{
             LandedVote, Lockout, MAX_EPOCH_CREDITS_HISTORY, VoteStateVersions,
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         },
         std::collections::VecDeque,
     };
@@ -490,5 +546,98 @@ mod tests {
             panic!("Not vote state v4");
         };
         assert_eq!(v4.pending_delegator_rewards, 0);
+    }
+
+    /// A zero-filled V5 account at `offset` bytes past an aligned address.
+    /// Returns the backing buffer and the range of the account data in it.
+    fn v5_buffer(offset: usize) -> (Vec<u8>, core::ops::Range<usize>) {
+        let align = core::mem::align_of::<VoteStateV5>();
+        let mut buf = vec![0u8; VOTE_STATE_V5_SIZE + align];
+        let start = buf.as_ptr().align_offset(align) + offset;
+        let range = start..start + VOTE_STATE_V5_SIZE;
+        buf[range.clone()][..4].copy_from_slice(&VOTE_STATE_V5_DISCRIMINANT.to_le_bytes());
+        (buf, range)
+    }
+
+    /// Applies every V5 mutation and returns the resulting account data.
+    fn mutate_v5(data: &mut [u8], expect_owned: bool) -> Vec<u8> {
+        let collector = Pubkey::new_from_array([7; 32]);
+        let timestamp = BlockTimestamp {
+            slot: 7,
+            timestamp: 99,
+        };
+
+        let mut view = VoteStateViewMut::try_new(data).unwrap();
+        let VersionedView::V5(v5) = &view.inner else {
+            panic!("expected a V5 view");
+        };
+        assert_eq!(v5.is_owned(), expect_owned);
+
+        view.set_inflation_rewards_commission_bps(1_234).unwrap();
+        view.increment_pending_delegator_rewards_checked(40)
+            .unwrap();
+        view.increment_pending_delegator_rewards_checked(2).unwrap();
+        assert_eq!(view.reset_pending_delegator_rewards().unwrap(), 42);
+        view.increment_pending_delegator_rewards_checked(5).unwrap();
+        assert!(matches!(
+            view.increment_pending_delegator_rewards_checked(u64::MAX)
+                .unwrap_err(),
+            VoteStateViewError::ArithmeticError
+        ));
+        view.set_inflation_rewards_collector(&collector).unwrap();
+        view.set_last_timestamp(timestamp.clone()).unwrap();
+        view.set_latest_vote_slot(11).unwrap();
+        view.set_root_slot(10).unwrap();
+        view.increment_credits(3, 100).unwrap();
+
+        // A fresh view must read back what the previous one wrote.
+        let view = VoteStateViewMut::try_new(data).unwrap();
+        assert_eq!(view.inflation_rewards_commission_bps().unwrap(), 1_234);
+        assert_eq!(view.last_timestamp().unwrap(), timestamp);
+        assert_eq!(view.latest_vote_slot().unwrap(), Some(11));
+        assert_eq!(view.root_slot().unwrap(), Some(10));
+
+        let state = VoteStateV5::from_account_data_unaligned(data).unwrap();
+        assert_eq!(state.pending_delegator_rewards, 5);
+        assert_eq!(state.inflation_rewards_collector, collector);
+        let accumulated = state.accumulated_lamports_ref().unwrap();
+        assert_eq!(
+            accumulated
+                .entries()
+                .iter()
+                .map(|a| (a.epoch, a.lamports))
+                .collect::<Vec<_>>(),
+            [(3, 100)]
+        );
+
+        data.to_vec()
+    }
+
+    #[test]
+    fn v5_owned_view_writes_back_like_borrowed_view() {
+        let (mut aligned, range) = v5_buffer(0);
+        let borrowed = mutate_v5(&mut aligned[range], false);
+
+        // Every misalignment takes the owned path and must produce the same bytes.
+        for offset in 1..core::mem::align_of::<VoteStateV5>() {
+            let (mut misaligned, range) = v5_buffer(offset);
+            let owned = mutate_v5(&mut misaligned[range], true);
+            assert_eq!(owned, borrowed, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn v5_rejects_wrong_size() {
+        for len in [VOTE_STATE_V5_SIZE - 1, VOTE_STATE_V5_SIZE + 1] {
+            for offset in [0, 1] {
+                let (mut buf, range) = v5_buffer(offset);
+                buf.resize(buf.len() + 1, 0);
+                let data = &mut buf[range.start..range.start + len];
+                assert!(
+                    VoteStateViewMut::try_new(data).is_err(),
+                    "len {len} offset {offset}"
+                );
+            }
+        }
     }
 }
