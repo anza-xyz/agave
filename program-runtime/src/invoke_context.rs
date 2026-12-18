@@ -862,7 +862,7 @@ macro_rules! with_mock_invoke_context_with_feature_set {
         $all_accounts:expr $(,)?
     ) => {
         use {
-            solana_svm_callback::InvokeContextCallback,
+            solana_svm_callback::DefaultInvokeContextCallback,
             solana_svm_log_collector::LogCollector,
             $crate::{
                 __private::{
@@ -876,9 +876,6 @@ macro_rules! with_mock_invoke_context_with_feature_set {
                 sysvar_cache::SysvarCache,
             },
         };
-
-        struct MockInvokeContextCallback {}
-        impl InvokeContextCallback for MockInvokeContextCallback {}
 
         let compute_budget = SVMTransactionExecutionBudget::new_with_defaults(
             $feature_set.raise_cpi_nesting_limit_to_8,
@@ -904,7 +901,7 @@ macro_rules! with_mock_invoke_context_with_feature_set {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockInvokeContextCallback {},
+            &DefaultInvokeContextCallback,
             $feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -1168,6 +1165,7 @@ mod tests {
         },
         solana_secp256r1_program::{new_secp256r1_instruction_with_signature, sign_message},
         solana_signer::Signer,
+        solana_svm_callback::DefaultInvokeContextCallback,
         solana_svm_feature_set::SVMFeatureSet,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         solana_transaction_context::{MAX_ACCOUNTS_PER_INSTRUCTION, MAX_ACCOUNTS_PER_TRANSACTION},
@@ -2105,9 +2103,6 @@ mod tests {
         assert!(!message.is_signer(0));
     }
 
-    struct MockCallback {}
-    impl InvokeContextCallback for MockCallback {}
-
     fn create_loadable_account_for_test(name: &str) -> AccountSharedData {
         AccountSharedData::from(Account {
             lamports: 1,
@@ -2247,7 +2242,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2298,7 +2293,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2335,7 +2330,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2460,7 +2455,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2490,7 +2485,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2525,7 +2520,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,

@@ -62,6 +62,7 @@ solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true }
 solana-stake-interface = { workspace = true }
 solana-svm = { workspace = true, features = ["conformance"] }
+solana-svm-callback = { workspace = true, features = ["dev-context-only-utils"] }
 solana-svm-timings = { workspace = true }
 solana-syscalls = { workspace = true }
 solana-transaction = { workspace = true }

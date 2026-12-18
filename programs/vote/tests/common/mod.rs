@@ -10,8 +10,7 @@ use {
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
     solana_svm::conformance::{
-        callback::ConformanceCallback,
-        instr::{context::InstrContext, harness::execute_instr_with_callback},
+        instr::{context::InstrContext, harness::execute_instr},
         programs::keyed_account_for_builtin_pubkey,
     },
     solana_svm_feature_set::SVMFeatureSet,
@@ -109,7 +108,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
         instruction,
         cu_avail,
     };
-    let effects = execute_instr_with_callback(&context, &ConformanceCallback::default());
+    let effects = execute_instr(&context);
 
     assert_eq!(effects.result, expected_result.err());
     assert_eq!(cu_avail.saturating_sub(effects.cu_avail), expected_cus);

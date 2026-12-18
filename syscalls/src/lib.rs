@@ -2857,6 +2857,7 @@ mod tests {
         solana_stake_history::{
             SIZE as STAKE_HISTORY_ACCOUNT_SIZE, StakeHistory, StakeHistoryEntry,
         },
+        solana_svm_callback::InvokeContextCallback,
         solana_sysvar_id::SysvarId,
         solana_transaction_context::instruction_accounts::InstructionAccount,
         std::{
