@@ -513,6 +513,10 @@ impl SwitchBlockLock {
 }
 
 // ledger window
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    qualifier_attr::field_qualifiers(max_root(pub), update_parent_shred_parent_cache(pub))
+)]
 pub struct Blockstore {
     ledger_path: PathBuf,
     db: Arc<Rocks>,
