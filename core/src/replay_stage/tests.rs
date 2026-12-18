@@ -2616,6 +2616,7 @@ fn test_finalized_skipped_replay_stops_without_dead_mark() {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(new_frozen_slots.is_empty());
@@ -2812,7 +2813,15 @@ fn test_process_finalized_blocks() {
 
     // Replay doesn't create banks that finality excludes, even for a cleared cancelled bank, but
     // creates the banks of the finalized chain.
-    ReplayStage::clear_slots([4], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [4],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
     ReplayStage::generate_new_bank_forks(
         new_bank_forks_context(
             &blockstore,
@@ -2859,6 +2868,7 @@ fn test_complete_cancelled_bank_is_not_frozen() {
         &mut Vec::new(),
         &[ReplaySlotFromBlockstore::new(slot)],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(new_frozen_slots.is_empty());
@@ -2904,6 +2914,7 @@ fn test_update_parent_restarts_cancelled_slot() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -2979,6 +2990,7 @@ fn test_update_parent_restarts_cancelled_slot_at_boundary(parent_slot: Slot, res
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 

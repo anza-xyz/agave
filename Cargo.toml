@@ -26,6 +26,7 @@ members = [
     "cpu-utils",
     "download-utils",
     "entry",
+    "event-types",
     "faucet",
     "faucet-cli",
     "feature-set",
@@ -193,6 +194,7 @@ agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.1.0-alpha.0", 
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-cpu-utils = { path = "cpu-utils", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-event-system = "0.3.1"
+agave-event-types = { path = "event-types", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-feature-set = { path = "feature-set", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-fs = { path = "fs", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-geyser-plugin-host = { path = "geyser-plugin-host", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }

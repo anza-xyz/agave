@@ -53,7 +53,7 @@ pub enum SlotEvent {
 }
 
 impl SlotEvent {
-    pub(crate) fn execution_finished(slot: Slot, bank_id: BankId, succeeded: bool) -> Self {
+    pub fn execution_finished(slot: Slot, bank_id: BankId, succeeded: bool) -> Self {
         let (tid, pid) = cached_thread_and_process_id();
         Self::ExecutionFinished {
             pid,
@@ -65,7 +65,7 @@ impl SlotEvent {
         }
     }
 
-    pub(crate) fn rooted(slot: Slot, bank_id: BankId) -> Self {
+    pub fn rooted(slot: Slot, bank_id: BankId) -> Self {
         let (tid, pid) = cached_thread_and_process_id();
         Self::Rooted {
             pid,
@@ -76,7 +76,7 @@ impl SlotEvent {
         }
     }
 
-    pub(crate) fn discarded(slot: Slot, bank_id: BankId) -> Self {
+    pub fn discarded(slot: Slot, bank_id: BankId) -> Self {
         let (tid, pid) = cached_thread_and_process_id();
         Self::Discarded {
             pid,

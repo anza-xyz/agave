@@ -84,8 +84,8 @@ use {
 };
 
 mod dead_slots;
-pub mod events;
 mod finalized_chain;
+pub use agave_event_types::replay as events;
 #[cfg(test)]
 pub(crate) mod tests;
 mod update_parent;
