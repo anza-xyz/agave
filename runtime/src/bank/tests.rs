@@ -5993,11 +5993,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-<<<<<<< HEAD
-        "AX81kp8UhwbRDokhJZvz2hTuVAgaMjCERoekZve2iK4U",
-=======
-        "B8kbGjYuPE6rpFZsU5GgY733YT1Do7CtqDBodtfAMmiM",
->>>>>>> 8db7ebe (feature-set: Remove unused inflation feature (#17339))
+        "E7ScWbzqZoobF5kPrpFy8XG2roPnBWSBs5Gyz6gsRHXG",
     );
 }
 
@@ -7930,7 +7926,6 @@ fn test_debug_bank() {
     assert!(!debug.is_empty());
 }
 
-<<<<<<< HEAD
 #[derive(Debug)]
 enum AcceptableScanResults {
     DroppedSlotError,
@@ -8497,7 +8492,8 @@ fn test_remove_unrooted_scan_interleaved_with_mark_banks_removed() {
         // Test removing the slot before the scan starts, should error every time
         AcceptableScanResults::Both,
     );
-=======
+}
+
 fn request_inflation_activation(bank: &Bank, slot: Slot) {
     for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
         bank.store_account(
@@ -8519,7 +8515,6 @@ fn request_inflation_activation(bank: &Bank, slot: Slot) {
             ),
         );
     }
->>>>>>> 8db7ebe (feature-set: Remove unused inflation feature (#17339))
 }
 
 #[test]
