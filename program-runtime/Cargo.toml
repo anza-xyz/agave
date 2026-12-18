@@ -26,6 +26,7 @@ conformance = ["solana-svm-timings/conformance"]
 dev-context-only-utils = [
     "dep:qualifier_attr",
     "dep:solana-message",
+    "solana-svm-callback/dev-context-only-utils",
     "solana-transaction-context/dev-context-only-utils",
 ]
 dummy-for-ci-check = ["metrics"]

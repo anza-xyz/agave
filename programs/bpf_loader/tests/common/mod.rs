@@ -7,8 +7,7 @@ use {
     solana_pubkey::Pubkey,
     solana_sdk_ids::sysvar,
     solana_svm::conformance::{
-        callback::ConformanceCallback,
-        instr::{context::InstrContext, harness::execute_instr_with_callback},
+        instr::{context::InstrContext, harness::execute_instr},
         programs::keyed_account_for_builtin_pubkey,
     },
     solana_svm_feature_set::SVMFeatureSet,
@@ -111,7 +110,7 @@ pub fn process_instruction_with_conformance_harness(
             config,
         )
         .run(move || {
-            let effects = execute_instr_with_callback(&context, &ConformanceCallback::default());
+            let effects = execute_instr(&context);
             *result_for_test.lock().unwrap() = Some(effects);
         });
 
@@ -128,7 +127,7 @@ pub fn process_instruction_with_conformance_harness(
     };
 
     #[cfg(not(feature = "shuttle-test"))]
-    let effects = execute_instr_with_callback(&context, &ConformanceCallback::default());
+    let effects = execute_instr(&context);
 
     assert_eq!(effects.result, expected_result.err());
 

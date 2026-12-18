@@ -159,6 +159,7 @@ dependencies = [
  "solana-stake-history",
  "solana-stake-interface",
  "solana-svm",
+ "solana-svm-callback",
  "solana-svm-timings",
  "solana-syscalls",
  "solana-system-interface",

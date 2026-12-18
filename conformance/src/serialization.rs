@@ -12,7 +12,6 @@ use {
         program_cache::tx_batch::ProgramCacheForTxBatch, solana_sbpf::memory_region::MemoryRegion,
     },
     solana_svm::conformance::{
-        callback::DefaultCallback,
         fd_hash::fd_hash,
         instr::context::InstrContext,
         serialization::{SerializedParameters, push_and_serialize_parameters},
@@ -21,6 +20,7 @@ use {
             program_runtime_environments, sysvar_cache_from_accounts,
         },
     },
+    solana_svm_callback::DefaultInvokeContextCallback,
     std::ffi::c_int,
 };
 
@@ -50,7 +50,7 @@ pub fn execute_vm_serialize(input: ProtoInstrContext) -> ProtoVmSerializationEff
         execution_cost,
     } = prepare_invoke_context_fields(
         &instr_context,
-        &DefaultCallback,
+        &DefaultInvokeContextCallback,
         &loader_key,
         &sysvar_cache,
         &compute_budget,
