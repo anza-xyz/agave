@@ -75,9 +75,8 @@ impl DecisionMaker {
         };
         // PoH tick height no longer advances after Alpenglow activation.
         let (current_slot, _) = alpenglow_slot_progress(
-            slot_info.slot,
+            &slot_info,
             now.saturating_duration_since(slot_info.started_at),
-            slot_info.slot_duration,
         );
         if current_slot > last_leader_slot {
             return BufferedPacketsDecision::Forward;
@@ -122,7 +121,7 @@ mod tests {
             BufferedPacketsDecision::Forward
         );
 
-        clock.update(4, started_at, slot_duration);
+        clock.update(4, started_at, slot_duration, Duration::ZERO);
         // Exactly twenty slots away: do not buffer yet.
         assert_matches!(
             decision_maker.make_consume_or_forward_decision_at(started_at),
@@ -145,7 +144,7 @@ mod tests {
             BufferedPacketsDecision::ForwardAndHold
         );
 
-        clock.update(20, started_at, slot_duration);
+        clock.update(20, started_at, slot_duration, Duration::ZERO);
         assert_matches!(
             decision_maker.make_consume_or_forward_decision_at(started_at + slot_duration * 2),
             BufferedPacketsDecision::ForwardAndHold
@@ -156,7 +155,7 @@ mod tests {
             BufferedPacketsDecision::Hold
         );
         // The leader window has begun but no working bank is available.
-        clock.update(24, started_at, slot_duration);
+        clock.update(24, started_at, slot_duration, Duration::ZERO);
         assert_matches!(
             decision_maker.make_consume_or_forward_decision_at(started_at),
             BufferedPacketsDecision::Hold
@@ -168,7 +167,7 @@ mod tests {
             BufferedPacketsDecision::Hold
         );
         // A newer observation beyond our window must stop buffering.
-        clock.update(28, started_at, slot_duration);
+        clock.update(28, started_at, slot_duration, Duration::ZERO);
         assert_matches!(
             decision_maker.make_consume_or_forward_decision_at(started_at),
             BufferedPacketsDecision::Forward

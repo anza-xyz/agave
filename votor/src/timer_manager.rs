@@ -78,16 +78,19 @@ impl TimerManager {
     pub(crate) fn set_timeouts(
         &self,
         slot: Slot,
+        started_at: Instant,
         standstill_slot: Option<Slot>,
         delta_first_fec_set: Duration,
         delta_block: Duration,
+        handover_compensation: Duration,
     ) -> bool {
         let timeout_inserted = self.timers.write().set_timeouts(
             slot,
-            Instant::now(),
+            started_at,
             standstill_slot,
             delta_first_fec_set,
             delta_block,
+            handover_compensation,
         );
         if timeout_inserted {
             self.handle.thread().unpark();
@@ -128,8 +131,18 @@ mod tests {
         let delta_first_fec_set = delta_block;
         let slot = 52;
         let start = Instant::now();
-        assert!(timer_manager.set_timeouts(slot, None, delta_first_fec_set, delta_block));
-        assert!(!timer_manager.set_timeouts(slot, None, delta_first_fec_set, delta_block));
+        let set_timeouts = || {
+            timer_manager.set_timeouts(
+                slot,
+                start,
+                None,
+                delta_first_fec_set,
+                delta_block,
+                Duration::ZERO,
+            )
+        };
+        assert!(set_timeouts());
+        assert!(!set_timeouts());
         // Should see the first two timeout events at DELTA_TIMEOUT + delta_block.
         let mut timeouts_received = 0;
         while timeouts_received < 2 && Instant::now().duration_since(start) < Duration::from_secs(2)
@@ -174,15 +187,24 @@ mod tests {
 
         let old_slot = 52;
         let old_delta = Duration::from_secs(5);
-        assert!(timer_manager.set_timeouts(old_slot, None, old_delta, old_delta));
+        assert!(timer_manager.set_timeouts(
+            old_slot,
+            Instant::now(),
+            None,
+            old_delta,
+            old_delta,
+            Duration::ZERO,
+        ));
         std::thread::sleep(Duration::from_millis(500));
 
         let new_slot = 1_000;
         assert!(timer_manager.set_timeouts(
             new_slot,
+            Instant::now(),
             None,
             Duration::ZERO,
             Duration::from_millis(1),
+            Duration::ZERO,
         ));
 
         let event = event_receiver

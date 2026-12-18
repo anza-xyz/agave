@@ -15,7 +15,11 @@ use {
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
-    agave_votor::{event::LeaderWindowInfo, slot_clock::SharedAlpenglowSlotClock},
+    agave_votor::{
+        common::{flh_slot_time_compensation_enabled, leader_handover_compensation},
+        event::LeaderWindowInfo,
+        slot_clock::SharedAlpenglowSlotClock,
+    },
     agave_votor_messages::{
         consensus_message::{Block, BlockId},
         reward_certificate::{NotarRewardCertificate, SkipRewardCertificate},
@@ -45,7 +49,7 @@ use {
         bank_forks::{BankForks, SharableBanks},
         bank_forks_controller::{BankForksController, BankForksControllerError},
         block_component_processor::BlockComponentProcessor,
-        leader_schedule_utils::{last_of_consecutive_leader_slots, leader_slot_index},
+        leader_schedule_utils::last_of_consecutive_leader_slots,
         transaction_execution::{
             TransactionHistoryPurgeInput, TransactionHistoryPurgeSource, TransactionStatusSender,
         },
@@ -84,7 +88,7 @@ const TIME_TO_COMPLETE_BLOCK_BROADCAST: Duration = Duration::from_millis(6);
 // over a leader window. Agave will terminate block production early such that
 // an external observer views `bank.ns_per_slot()` time between consecutive block
 // completions.
-const BLOCK_PRODUCTION_BUFFER: Duration = Duration::from_millis(50);
+const LEGACY_BLOCK_PRODUCTION_BUFFER: Duration = Duration::from_millis(50);
 
 /// Source of a leader-window notification consumed by BCL.
 enum ParentSource {
@@ -378,7 +382,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
             start_slot,
             end_slot,
             parent_block,
-            block_timer,
+            ..
         } = info;
 
         trace!(
@@ -391,14 +395,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
             continue;
         }
 
-        if let Err(e) = produce_window(
-            fast_leader_handover,
-            start_slot,
-            end_slot,
-            parent_block,
-            block_timer,
-            &mut ctx,
-        ) {
+        if let Err(e) = produce_window(fast_leader_handover, info, &mut ctx) {
             // Give up on this leader window
             error!(
                 "{my_pubkey}: Unable to produce window {start_slot}-{end_slot}, skipping window: \
@@ -441,9 +438,7 @@ fn refresh_next_leader_slot(ctx: &LeaderContext) {
         .load()
         .map_or(schedule_bank.slot(), |clock| {
             let window_end = last_of_consecutive_leader_slots(clock.slot);
-            let remaining_slots = window_end - clock.slot + 1;
-            let window_duration = clock.slot_duration.saturating_mul(remaining_slots as u32);
-            if clock.started_at.elapsed() >= window_duration {
+            if clock.started_at.elapsed() >= clock.window_duration() {
                 window_end
             } else {
                 clock.slot.saturating_sub(1)
@@ -465,12 +460,40 @@ fn refresh_next_leader_slot(ctx: &LeaderContext) {
         .update_next_leader_slot(next_leader_slot);
 }
 
-/// Returns the elapsed leader-window time at which `slot` must be completed.
-fn block_timeout(bank: &Bank, slot: Slot) -> Duration {
-    Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot))
-        .saturating_mul((leader_slot_index(slot) as u32).saturating_add(1))
-        .saturating_sub(TIME_TO_COMPLETE_BLOCK_BROADCAST)
-        .saturating_sub(BLOCK_PRODUCTION_BUFFER)
+#[derive(Clone, Copy)]
+struct LeaderWindowTiming {
+    start_slot: Slot,
+    started_at: Instant,
+    compensation_enabled: bool,
+}
+
+impl LeaderWindowTiming {
+    fn new(root_bank: &Bank, start_slot: Slot, started_at: Instant) -> Self {
+        Self {
+            start_slot,
+            started_at,
+            compensation_enabled: flh_slot_time_compensation_enabled(root_bank, start_slot),
+        }
+    }
+
+    /// Returns the recording cutoff for `slot` relative to the window's timer.
+    fn recording_cutoff(self, bank: &Bank, slot: Slot) -> Duration {
+        // A restart can anchor the timer in the middle of a leader window.
+        let slot_offset = slot.saturating_sub(self.start_slot) as u32;
+        let production_buffer = if self.compensation_enabled {
+            leader_handover_compensation(self.start_slot, true)
+        } else {
+            LEGACY_BLOCK_PRODUCTION_BUFFER
+        };
+        Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot))
+            .saturating_mul(slot_offset.saturating_add(1))
+            .saturating_sub(TIME_TO_COMPLETE_BLOCK_BROADCAST)
+            .saturating_sub(production_buffer)
+    }
+
+    fn time_left(self, cutoff: Duration) -> Duration {
+        cutoff.saturating_sub(self.started_at.elapsed())
+    }
 }
 
 /// Select the freshest leader-window notification within one source.
@@ -602,30 +625,30 @@ fn produce_block_footer(
 
 fn produce_first_slot(
     fast_leader_handover: bool,
-    slot: Slot,
+    timing: &mut LeaderWindowTiming,
     parent_block: Block,
-    block_timer: &mut Instant,
     ctx: &mut LeaderContext,
 ) -> Result<(), StartLeaderError> {
+    let slot = timing.start_slot;
     let mut slot_metrics = SlotMetrics::new(slot, fast_leader_handover);
     let reward_cert_request = request_reward_certs(ctx, &mut slot_metrics, slot)?;
     let res = start_leader_wait_for_parent_replay(
         ctx,
         &mut slot_metrics,
+        *timing,
         slot,
         parent_block.slot,
         Some(parent_block.block_id),
-        *block_timer,
         /* entry_bytes_consumed */ 0,
     )
     .and_then(|working_bank| {
         produce_slot(
             ctx,
             &mut slot_metrics,
+            timing,
             slot,
             fast_leader_handover.then_some(parent_block),
             reward_cert_request,
-            block_timer,
             working_bank,
         )
     });
@@ -634,8 +657,8 @@ fn produce_first_slot(
 }
 
 fn produce_intra_window_slot(
+    timing: &mut LeaderWindowTiming,
     slot: Slot,
-    block_timer: &mut Instant,
     ctx: &mut LeaderContext,
 ) -> Result<(), StartLeaderError> {
     let mut slot_metrics = SlotMetrics::new(slot, false);
@@ -643,20 +666,20 @@ fn produce_intra_window_slot(
     let res = start_leader_wait_for_parent_replay(
         ctx,
         &mut slot_metrics,
+        *timing,
         slot,
         slot - 1,
         None,
-        *block_timer,
         /* entry_bytes_consumed */ 0,
     )
     .and_then(|working_bank| {
         produce_slot(
             ctx,
             &mut slot_metrics,
+            timing,
             slot,
             None,
             reward_cert_request,
-            block_timer,
             working_bank,
         )
     });
@@ -680,27 +703,27 @@ fn request_reward_certs(
 fn produce_slot(
     ctx: &mut LeaderContext,
     slot_metrics: &mut SlotMetrics,
+    timing: &mut LeaderWindowTiming,
     slot: Slot,
     optimistic_parent: Option<Block>,
     reward_cert_token: Option<RewardRequestToken>,
-    block_timer: &mut Instant,
     working_bank: Arc<Bank>,
 ) -> Result<(), StartLeaderError> {
-    let timeout = block_timeout(&working_bank, slot);
+    let timeout = timing.recording_cutoff(&working_bank, slot);
     trace!(
         "{}: waiting for leader bank {slot} to finish, remaining time: {}ms",
         ctx.my_pubkey,
-        timeout.saturating_sub(block_timer.elapsed()).as_millis()
+        timing.time_left(timeout).as_millis()
     );
 
     let mut bank_completion_measure = Measure::start("bank_completion");
     if let Err(e) = record_and_complete_block(
         ctx,
         slot_metrics,
+        timing,
         slot,
         optimistic_parent,
         reward_cert_token,
-        block_timer,
         timeout,
     ) {
         if ctx.exit.load(Ordering::Relaxed) {
@@ -725,27 +748,27 @@ fn produce_slot(
 /// `parent_block` as the first slot's parent while abiding to the `block_timer`
 fn produce_window(
     fast_leader_handover: bool,
-    start_slot: Slot,
-    end_slot: Slot,
-    parent_block: Block,
-    mut block_timer: Instant,
+    info: LeaderWindowInfo,
     ctx: &mut LeaderContext,
 ) -> Result<(), StartLeaderError> {
-    update_leader_window_clock(ctx, start_slot, block_timer);
+    let LeaderWindowInfo {
+        start_slot,
+        end_slot,
+        parent_block,
+        block_timer,
+    } = info;
+    let root_bank = ctx.sharable_banks.root();
+    let mut timing = LeaderWindowTiming::new(&root_bank, start_slot, block_timer);
+    update_leader_window_clock(ctx, &root_bank, timing);
+    drop(root_bank);
     let mut window_production_start = Measure::start("window_production");
 
-    produce_first_slot(
-        fast_leader_handover,
-        start_slot,
-        parent_block,
-        &mut block_timer,
-        ctx,
-    )?;
+    produce_first_slot(fast_leader_handover, &mut timing, parent_block, ctx)?;
     for slot in (start_slot + 1)..=end_slot {
         if ctx.exit.load(Ordering::Relaxed) {
             break;
         }
-        produce_intra_window_slot(slot, &mut block_timer, ctx)?;
+        produce_intra_window_slot(&mut timing, slot, ctx)?;
     }
     if !ctx.exit.load(Ordering::Relaxed) {
         trace!(
@@ -769,11 +792,11 @@ fn produce_window(
 fn record_and_complete_block(
     ctx: &mut LeaderContext,
     slot_metrics: &mut SlotMetrics,
+    timing: &mut LeaderWindowTiming,
     bank_slot: Slot,
     mut optimistic_parent: Option<Block>,
     reward_cert_token: Option<RewardRequestToken>,
-    block_timer: &mut Instant,
-    block_timeout: Duration,
+    mut block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
     let mut accumulated_txs = vec![];
     let window_has_moved_on = loop {
@@ -787,7 +810,7 @@ fn record_and_complete_block(
         }
 
         // Don't timeout until we've received ParentReady.
-        let block_time_left = time_left(*block_timer, block_timeout);
+        let block_time_left = timing.time_left(block_timeout);
         let select_timeout = if block_time_left.is_zero() {
             if optimistic_parent.is_none() {
                 // Happy path. We've reached the block timeout and have received
@@ -813,16 +836,18 @@ fn record_and_complete_block(
         select_biased! {
             recv(ctx.leader_window_info_receiver) -> msg => {
                 let info = msg.map_err(|_| PohRecorderError::ChannelDisconnected)?;
-                if process_parent_ready(
+                match process_parent_ready(
                     ctx,
                     slot_metrics,
+                    timing,
                     info,
                     bank_slot,
                     &mut optimistic_parent,
                     &mut accumulated_txs,
-                    block_timer,
                 )? {
-                    break true;
+                    ParentReadyAction::KeepCutoff => {}
+                    ParentReadyAction::SetCutoff(cutoff) => block_timeout = cutoff,
+                    ParentReadyAction::AbandonWindow => break true,
                 }
             },
             recv(ctx.record_receiver.inner()) -> msg => {
@@ -947,45 +972,48 @@ fn record_and_complete_block(
     Ok(())
 }
 
+enum ParentReadyAction {
+    KeepCutoff,
+    SetCutoff(Duration),
+    AbandonWindow,
+}
+
 /// Apply a ParentReady notification while a leader block is being produced.
-///
-/// Returns true when the notification proves this producer is behind and should
-/// abandon the current window. For matching optimistic windows, this may perform
-/// sad leader handover and restart the bank on the ParentReady parent.
 fn process_parent_ready(
     ctx: &mut LeaderContext,
     slot_metrics: &mut SlotMetrics,
+    timing: &mut LeaderWindowTiming,
     info: LeaderWindowInfo,
     bank_slot: Slot,
     optimistic_parent: &mut Option<Block>,
     accumulated_txs: &mut Vec<VersionedTransaction>,
-    block_timer: &mut Instant,
-) -> Result<bool, PohRecorderError> {
+) -> Result<ParentReadyAction, PohRecorderError> {
     if info.start_slot > bank_slot {
         // Window has moved on; we're behind.
         stash_parent_ready(ctx, info);
-        return Ok(true);
+        return Ok(ParentReadyAction::AbandonWindow);
     }
 
     if info.start_slot == bank_slot {
         if let Some(optimistic_parent_block) = optimistic_parent.take() {
-            handle_parent_ready(
+            let cutoff = handle_parent_ready(
                 ctx,
                 slot_metrics,
+                timing,
                 info,
                 optimistic_parent_block,
                 std::mem::take(accumulated_txs),
-                block_timer,
             )?;
+            return Ok(ParentReadyAction::SetCutoff(cutoff));
         }
-        return Ok(false);
+        return Ok(ParentReadyAction::KeepCutoff);
     }
 
     trace!(
         "{}: ignoring stale ParentReady for window {}-{} while producing slot {bank_slot}",
         ctx.my_pubkey, info.start_slot, info.end_slot
     );
-    Ok(false)
+    Ok(ParentReadyAction::KeepCutoff)
 }
 
 /// Stop record intake, drain any already-reserved records, and reset PoH after
@@ -1035,7 +1063,7 @@ fn send_update_parent(
 ///
 /// Happy path:
 /// - ParentReady matches optimistic parent
-/// - this is a no-op, and a win.
+/// - with SIMD-0630, start the shortened production budget at ParentReady.
 ///
 /// Sad path:
 /// - ParentReady does not match optimistic parent
@@ -1045,14 +1073,40 @@ fn send_update_parent(
 fn handle_parent_ready(
     ctx: &mut LeaderContext,
     slot_metrics: &mut SlotMetrics,
+    timing: &mut LeaderWindowTiming,
     leader_window_info: LeaderWindowInfo,
     optimistic_parent_block: Block,
     mut accumulated_txs: Vec<VersionedTransaction>,
-    block_timer: &mut Instant,
-) -> Result<Option<Arc<Bank>>, PohRecorderError> {
+) -> Result<Duration, PohRecorderError> {
+    // The root may have advanced since optimistic production began. Resolve the
+    // timing rule at ParentReady and keep it for the rest of the window.
+    let optimistic_compensation = timing.compensation_enabled;
+    timing.compensation_enabled =
+        flh_slot_time_compensation_enabled(&ctx.sharable_banks.root(), timing.start_slot);
+
     if leader_window_info.parent_block == optimistic_parent_block {
-        // Happy path: optimistic parent matches the one from ParentReady
-        return Ok(None);
+        let slot = leader_window_info.start_slot;
+        let bank = ctx
+            .poh_recorder
+            .read()
+            .unwrap()
+            .bank()
+            .expect("Bank cannot have been cleared as BlockCreationLoop is the only modifier");
+        if timing.compensation_enabled {
+            timing.started_at = leader_window_info.block_timer;
+        }
+        if timing.compensation_enabled || optimistic_compensation {
+            update_leader_window_clock(ctx, &bank, *timing);
+        }
+        let cutoff = timing.recording_cutoff(&bank, slot);
+        // The optimistic timer may have closed intake while waiting for ParentReady.
+        if timing.compensation_enabled
+            && ctx.record_receiver.is_shutdown()
+            && !timing.time_left(cutoff).is_zero()
+        {
+            ctx.record_receiver.resume(bank.bank_id());
+        }
+        return Ok(cutoff);
     }
 
     // Sad path: need to switch to the correct parent
@@ -1064,7 +1118,7 @@ fn handle_parent_ready(
 
     // If the optimistic parent doesn't match the one specified in ParentReady, then
     // this resets the block timer to the new parent's timer.
-    *block_timer = leader_window_info.block_timer;
+    timing.started_at = leader_window_info.block_timer;
 
     // Important: We must shutdown and drain the record receiver BEFORE sending the UpdateParent
     // marker. Otherwise, we could end up sending records for the old bank after the UpdateParent,
@@ -1129,14 +1183,14 @@ fn handle_parent_ready(
     let new_bank = start_leader_wait_for_parent_replay(
         ctx,
         slot_metrics,
+        *timing,
         slot,
         new_parent_slot,
         Some(new_parent_block_id),
-        *block_timer,
         entry_bytes_consumed,
     )
     .map_err(|_| PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot))?;
-    update_leader_window_clock(ctx, slot, *block_timer);
+    update_leader_window_clock(ctx, &new_bank, *timing);
 
     // Re-inject accumulated transactions back to banking stage for rescheduling
     let packets: Vec<BytesPacket> = accumulated_txs
@@ -1173,14 +1227,18 @@ fn handle_parent_ready(
             .map_err(|_| PohRecorderError::RescheduleTransactionsError(slot))?;
     }
 
-    Ok(Some(new_bank))
+    Ok(timing.recording_cutoff(&new_bank, slot))
 }
 
-fn update_leader_window_clock(ctx: &LeaderContext, slot: Slot, started_at: Instant) {
-    let slot_duration =
-        Duration::from_nanos_u128(ctx.sharable_banks.root().ns_per_slot_at_slot(slot));
-    ctx.alpenglow_slot_clock
-        .update_leader(slot, started_at, slot_duration);
+fn update_leader_window_clock(ctx: &LeaderContext, bank: &Bank, timing: LeaderWindowTiming) {
+    let slot = timing.start_slot;
+    let slot_duration = Duration::from_nanos_u128(bank.ns_per_slot_at_slot(slot));
+    ctx.alpenglow_slot_clock.update_leader(
+        slot,
+        timing.started_at,
+        slot_duration,
+        leader_handover_compensation(slot, timing.compensation_enabled),
+    );
 }
 
 /// Shut down record intake and synchronously process all already-reserved records.
@@ -1208,20 +1266,15 @@ fn shutdown_and_drain_record_receiver(
     Ok(())
 }
 
-/// Returns the time remaining until timeout.
-fn time_left(block_timer: Instant, timeout: Duration) -> Duration {
-    timeout.saturating_sub(block_timer.elapsed())
-}
-
 /// Similar to `maybe_start_leader`, however if replay of the parent block is lagging we retry
 /// until either replay finishes or we hit the block timeout.
 fn start_leader_wait_for_parent_replay(
     ctx: &mut LeaderContext,
     slot_metrics: &mut SlotMetrics,
+    timing: LeaderWindowTiming,
     slot: Slot,
     parent_slot: Slot,
     parent_block_id: Option<BlockId>,
-    block_timer: Instant,
     entry_bytes_consumed: u64,
 ) -> Result<Arc<Bank>, StartLeaderError> {
     trace!(
@@ -1229,11 +1282,11 @@ fn start_leader_wait_for_parent_replay(
         ctx.my_pubkey
     );
     let my_pubkey = ctx.my_pubkey;
-    let timeout = block_timeout(&ctx.bank_forks.read().unwrap().root_bank(), slot);
+    let timeout = timing.recording_cutoff(&ctx.sharable_banks.root(), slot);
     let end_slot = last_of_consecutive_leader_slots(slot);
 
     let mut slot_delay_measure = Measure::start("slot_delay");
-    while !time_left(block_timer, timeout).is_zero() {
+    while !timing.time_left(timeout).is_zero() {
         slot_metrics.attempt_start_leader_count += 1;
 
         // Check if the entire window is skipped.
@@ -1273,7 +1326,7 @@ fn start_leader_wait_for_parent_replay(
                 trace!(
                     "{my_pubkey}: Attempting to produce slot {slot}, however replay of the parent \
                      {parent_slot} is not yet finished, waiting. Block timer {}",
-                    block_timer.elapsed().as_millis()
+                    timing.started_at.elapsed().as_millis()
                 );
                 let highest_frozen_slot = ctx
                     .replay_highest_frozen
@@ -1284,7 +1337,7 @@ fn start_leader_wait_for_parent_replay(
                 // We wait until either we finish replay of the parent or the block timer finishes
                 let mut replay_behind_measure = Measure::start("replay_is_behind");
                 let _unused = {
-                    let timeout = time_left(block_timer, timeout);
+                    let timeout = timing.time_left(timeout);
                     ctx.replay_highest_frozen
                         .freeze_notification
                         .wait_timeout_while(highest_frozen_slot, timeout, |hfs| *hfs < parent_slot)
@@ -1301,7 +1354,7 @@ fn start_leader_wait_for_parent_replay(
                      has block id {actual:?}, expected {expected}; waiting for bank switch"
                 );
                 let mut replay_behind_measure = Measure::start("parent_block_id_mismatch");
-                let wait_timeout = time_left(block_timer, timeout).min(Duration::from_millis(100));
+                let wait_timeout = timing.time_left(timeout).min(Duration::from_millis(100));
                 if !wait_timeout.is_zero() {
                     let highest_frozen_slot = ctx
                         .replay_highest_frozen
@@ -1514,6 +1567,52 @@ mod tests {
             lamports,
             Hash::new_unique(),
         ))
+    }
+
+    #[test]
+    fn test_block_timeout_handover_compensation() {
+        let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1);
+        genesis_config.epoch_schedule = solana_epoch_schedule::EpochSchedule::custom(32, 32, false);
+        genesis_config.poh_config.target_tick_duration =
+            Duration::from_millis(200) / genesis_config.ticks_per_slot as u32;
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        bank.deactivate_feature(&agave_feature_set::flh_slot_time_compensation::id());
+        let started_at = Instant::now();
+        let legacy_timing = LeaderWindowTiming::new(&bank, 32, started_at);
+        assert_eq!(
+            legacy_timing.recording_cutoff(&bank, 32),
+            Duration::from_millis(144)
+        );
+        let legacy_restart_timing = LeaderWindowTiming::new(&bank, 33, started_at);
+        for (slot, cutoff_ms) in [(33, 144), (34, 344), (35, 544)] {
+            assert_eq!(
+                legacy_restart_timing.recording_cutoff(&bank, slot),
+                Duration::from_millis(cutoff_ms)
+            );
+        }
+
+        bank.activate_feature(&agave_feature_set::flh_slot_time_compensation::id());
+        // Later slots keep the rule selected at ParentReady.
+        assert_eq!(
+            legacy_timing.recording_cutoff(&bank, 33),
+            Duration::from_millis(344)
+        );
+        let timing = LeaderWindowTiming::new(&bank, 32, started_at);
+        for (slot, cutoff_ms) in [(32, 169), (33, 369), (34, 569), (35, 769)] {
+            assert_eq!(
+                timing.recording_cutoff(&bank, slot),
+                Duration::from_millis(cutoff_ms)
+            );
+        }
+
+        // Startup can begin production partway through the window.
+        let timing = LeaderWindowTiming::new(&bank, 33, started_at);
+        for (slot, cutoff_ms) in [(33, 194), (34, 394), (35, 594)] {
+            assert_eq!(
+                timing.recording_cutoff(&bank, slot),
+                Duration::from_millis(cutoff_ms)
+            );
+        }
     }
 
     fn fixed_leader_schedule(my_pubkey: Pubkey, root_bank: &Bank) -> Arc<LeaderScheduleCache> {
@@ -1776,13 +1875,13 @@ mod tests {
         // A window for the new identity can arrive before the loop refreshes its cached identity.
         let err = produce_window(
             false,
-            1,
-            3,
-            Block {
-                slot: 0,
-                block_id: parent_block_id,
+            LeaderWindowInfo {
+                parent_block: Block {
+                    slot: 0,
+                    block_id: parent_block_id,
+                },
+                ..leader_window_info(1, 0)
             },
-            Instant::now(),
             &mut ctx,
         )
         .unwrap_err();
@@ -1804,8 +1903,12 @@ mod tests {
 
         // After refreshing the identity, a later window can still start a bank.
         ctx.my_pubkey = new_identity;
-        ctx.alpenglow_slot_clock
-            .update(4, Instant::now(), Duration::from_millis(400));
+        ctx.alpenglow_slot_clock.update(
+            4,
+            Instant::now(),
+            Duration::from_millis(400),
+            Duration::ZERO,
+        );
         refresh_next_leader_slot(&ctx);
         assert_eq!(
             ctx.poh_recorder
@@ -1820,6 +1923,7 @@ mod tests {
             4,
             Instant::now() - Duration::from_secs(2),
             Duration::from_millis(400),
+            Duration::ZERO,
         );
         refresh_next_leader_slot(&ctx);
         assert_eq!(
@@ -1835,10 +1939,10 @@ mod tests {
         let bank = start_leader_wait_for_parent_replay(
             &mut ctx,
             &mut SlotMetrics::new(4, false),
+            LeaderWindowTiming::new(&root_bank, 4, Instant::now()),
             4,
             0,
             Some(parent_block_id),
-            Instant::now(),
             0,
         )
         .unwrap();
@@ -1872,17 +1976,12 @@ mod tests {
         // Slot 12 opens a leader window, and its parent (slot 11) never finishes
         // replay. Only a few ms of the slot's budget are left.
         let slot = 12;
-        let mut block_timer = Instant::now()
-            .checked_sub(block_timeout(&root_bank, slot) - Duration::from_millis(20))
+        let mut timing = LeaderWindowTiming::new(&root_bank, slot, Instant::now());
+        timing.started_at = Instant::now()
+            .checked_sub(timing.recording_cutoff(&root_bank, slot) - Duration::from_millis(20))
             .unwrap();
-        let err = produce_first_slot(
-            false,
-            slot,
-            Block::new_unique(slot - 1),
-            &mut block_timer,
-            &mut ctx,
-        )
-        .unwrap_err();
+        let err = produce_first_slot(false, &mut timing, Block::new_unique(slot - 1), &mut ctx)
+            .unwrap_err();
         assert!(matches!(err, StartLeaderError::ReplayIsBehind(11, 12)));
 
         // The reward certs were already requested while we waited for the parent.
@@ -1891,10 +1990,10 @@ mod tests {
 
         // Same for a slot later in the window.
         let slot = 13;
-        let mut block_timer = Instant::now()
-            .checked_sub(block_timeout(&root_bank, slot) - Duration::from_millis(20))
+        timing.started_at = Instant::now()
+            .checked_sub(timing.recording_cutoff(&root_bank, slot) - Duration::from_millis(20))
             .unwrap();
-        let err = produce_intra_window_slot(slot, &mut block_timer, &mut ctx).unwrap_err();
+        let err = produce_intra_window_slot(&mut timing, slot, &mut ctx).unwrap_err();
         assert!(matches!(err, StartLeaderError::ReplayIsBehind(12, 13)));
         let request = reward_request_receiver.try_recv().unwrap();
         assert_eq!(request.bank_slot, slot);
@@ -2008,13 +2107,14 @@ mod tests {
         let mut slot_metrics = SlotMetrics::new(1, true);
         let reward_cert_request = request_reward_certs(&ctx, &mut slot_metrics, 1).unwrap();
         let start = Instant::now();
+        let mut timing = LeaderWindowTiming::new(&ctx.sharable_banks.root(), 1, start);
         let result = record_and_complete_block(
             &mut ctx,
             &mut slot_metrics,
+            &mut timing,
             1,
             None,
             reward_cert_request,
-            &mut Instant::now(),
             Duration::ZERO,
         );
         assert!(matches!(result, Err(PohRecorderError::WindowMovedOn(1))));
@@ -2023,6 +2123,123 @@ mod tests {
         assert!(ctx.bank_forks.read().unwrap().get(1).is_none());
         assert!(ctx.record_receiver.is_shutdown());
         assert!(ctx.record_receiver.is_safe_to_restart());
+    }
+
+    fn setup_happy_leader_handover() -> (TestFixture, LeaderWindowInfo) {
+        let my_pubkey = Pubkey::new_unique();
+        let mut fixture =
+            TestFixture::new(my_pubkey, my_pubkey, Some(BlockId::new_unique()), (4, 7));
+        let parent_ready = leader_window_info(4, 3);
+        let parent = Bank::new_from_parent(fixture.root_bank.clone(), SlotLeader::new_unique(), 3);
+        parent.set_block_id(Some(parent_ready.parent_block.block_id));
+        parent.freeze();
+        let parent = fixture
+            .ctx
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(parent)
+            .clone_without_scheduler();
+        create_and_insert_leader_bank(4, parent, 0, &mut fixture.ctx).unwrap();
+        (fixture, parent_ready)
+    }
+
+    #[test]
+    fn test_happy_leader_handover_shifts_window_while_recording() {
+        let (mut fixture, mut parent_ready) = setup_happy_leader_handover();
+        let ctx = &mut fixture.ctx;
+        let bank = ctx.poh_recorder.read().unwrap().bank().unwrap();
+        let parent_ready_at = Instant::now() - Duration::from_millis(5);
+        let optimistic_start = parent_ready_at - Duration::from_millis(35);
+        let mut timing = LeaderWindowTiming::new(&fixture.root_bank, 4, optimistic_start);
+        assert!(timing.compensation_enabled);
+        assert!(!ctx.record_receiver.is_shutdown());
+        update_leader_window_clock(ctx, &bank, timing);
+
+        parent_ready.block_timer = parent_ready_at;
+        let mut optimistic_parent = Some(parent_ready.parent_block);
+        let action = process_parent_ready(
+            ctx,
+            &mut SlotMetrics::new(4, true),
+            &mut timing,
+            parent_ready,
+            4,
+            &mut optimistic_parent,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(optimistic_parent, None);
+        assert!(!ctx.record_receiver.is_shutdown());
+        assert_eq!(timing.started_at, parent_ready_at);
+        let clock = ctx.alpenglow_slot_clock.load().unwrap();
+        assert_eq!(clock.started_at, parent_ready_at);
+        let slot_duration = Duration::from_nanos_u128(bank.ns_per_slot_at_slot(4));
+        let first_slot = slot_duration - agave_votor::common::HANDOVER_COMPENSATION;
+        assert_eq!(clock.first_slot_duration(), first_slot);
+        let first_cutoff = first_slot - TIME_TO_COMPLETE_BLOCK_BROADCAST;
+        assert!(matches!(
+            action,
+            ParentReadyAction::SetCutoff(cutoff) if cutoff == first_cutoff
+        ));
+        for slot in 4..=7 {
+            assert_eq!(
+                timing.started_at + timing.recording_cutoff(&bank, slot),
+                parent_ready_at + first_cutoff + slot_duration * (slot - 4) as u32
+            );
+        }
+    }
+
+    #[test]
+    fn test_happy_leader_handover_resumes_recording() {
+        let (mut fixture, mut parent_ready) = setup_happy_leader_handover();
+        let ctx = &mut fixture.ctx;
+        let bank = ctx.poh_recorder.read().unwrap().bank().unwrap();
+        // Simulate an optimistic start before the root reflected activation.
+        let mut timing = LeaderWindowTiming {
+            start_slot: 4,
+            started_at: Instant::now(),
+            compensation_enabled: false,
+        };
+        timing.started_at -= timing.recording_cutoff(&bank, 4);
+        update_leader_window_clock(ctx, &bank, timing);
+        shutdown_and_drain_record_receiver(&ctx.poh_recorder, &mut ctx.record_receiver, None)
+            .unwrap();
+        let mut optimistic_parent = Some(parent_ready.parent_block);
+        let parent_ready_at = Instant::now();
+        parent_ready.block_timer = parent_ready_at;
+
+        let action = process_parent_ready(
+            ctx,
+            &mut SlotMetrics::new(4, true),
+            &mut timing,
+            parent_ready,
+            4,
+            &mut optimistic_parent,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            action,
+            ParentReadyAction::SetCutoff(cutoff) if cutoff == timing.recording_cutoff(&bank, 4)
+        ));
+        assert_eq!(optimistic_parent, None);
+        assert!(timing.compensation_enabled);
+        assert_eq!(timing.started_at, parent_ready_at);
+        assert_eq!(
+            ctx.alpenglow_slot_clock.load().unwrap().started_at,
+            parent_ready_at
+        );
+        assert!(
+            fixture
+                .record_sender
+                .try_send(Record::new(
+                    Hash::new_unique(),
+                    vec![versioned_transfer(1)],
+                    bank.bank_id(),
+                ))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2132,19 +2349,27 @@ mod tests {
             },
             block_timer: parent_ready_started_at,
         };
-        let new_bank = handle_parent_ready(
+        let mut timing = LeaderWindowTiming::new(&root_bank, leader_slot, Instant::now());
+        let action = process_parent_ready(
             &mut ctx,
             &mut SlotMetrics::new(leader_slot, true),
+            &mut timing,
             parent_ready,
-            Block {
+            leader_slot,
+            &mut Some(Block {
                 slot: optimistic_parent_slot,
                 block_id: optimistic_parent_block_id,
-            },
-            vec![accumulated_tx.clone()],
-            &mut Instant::now(),
+            }),
+            &mut vec![accumulated_tx.clone()],
         )
-        .unwrap()
-        .expect("sad handover should recreate the leader bank");
+        .unwrap();
+        let new_bank = ctx.poh_recorder.read().unwrap().bank().unwrap();
+        assert!(timing.compensation_enabled);
+        assert!(matches!(
+            action,
+            ParentReadyAction::SetCutoff(cutoff)
+                if cutoff == timing.recording_cutoff(&new_bank, leader_slot)
+        ));
 
         let (purge_slot, purge_source, purge_input) = purge_response_thread.join().unwrap();
         assert_eq!(purge_slot, leader_slot);
