@@ -88,6 +88,9 @@ Release channels have their own copy of this changelog:
 * Changed the default account storage file format to SplitFile.
 * Banking stage no longer takes bank account locks when executing transactions as leader.
   External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
+* `--xdp-zero-copy` now fails at startup with an actionable error when the interface is a bond or
+  its driver does not support AF_XDP zero copy (Linux 6.3+). The `xdp-network-config` metric
+  reports the zero copy mode the kernel actually bound.
 
 ### CLI
 
