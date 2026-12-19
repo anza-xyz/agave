@@ -65,6 +65,21 @@ impl VoteStateFrameV4 {
         }
     }
 
+    /// Number of entries in the `votes` list.
+    pub(crate) fn votes_len(&self) -> usize {
+        self.votes_frame.len()
+    }
+
+    /// Number of entries in the `epoch_credits` list.
+    pub(crate) fn epoch_credits_len(&self) -> usize {
+        self.epoch_credits_frame.len()
+    }
+
+    /// End of the serialized state (excluding trailing padding).
+    pub(crate) fn serialized_size(&self) -> usize {
+        self.last_timestamp_offset() + core::mem::size_of::<BlockTimestamp>()
+    }
+
     const fn node_pubkey_offset() -> usize {
         core::mem::size_of::<u32>() // version
     }
@@ -97,11 +112,11 @@ impl VoteStateFrameV4 {
         Self::pending_delegator_rewards_offset() + core::mem::size_of::<u64>()
     }
 
-    fn votes_offset(&self) -> usize {
+    pub(crate) fn votes_offset(&self) -> usize {
         Self::bls_pubkey_compressed_offset() + self.bls_pubkey_compressed_frame.total_size()
     }
 
-    fn root_slot_offset(&self) -> usize {
+    pub(crate) fn root_slot_offset(&self) -> usize {
         self.votes_offset() + self.votes_frame.total_size()
     }
 
@@ -109,11 +124,11 @@ impl VoteStateFrameV4 {
         self.root_slot_offset() + self.root_slot_frame.total_size()
     }
 
-    fn epoch_credits_offset(&self) -> usize {
+    pub(crate) fn epoch_credits_offset(&self) -> usize {
         self.authorized_voters_offset() + self.authorized_voters_frame.total_size()
     }
 
-    fn last_timestamp_offset(&self) -> usize {
+    pub(crate) fn last_timestamp_offset(&self) -> usize {
         self.epoch_credits_offset() + self.epoch_credits_frame.total_size()
     }
 }
@@ -139,10 +154,10 @@ mod tests {
 
         for i in 0..bytes.len() {
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes[..i]);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::AccountDataTooSmall)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::AccountDataTooSmall
+            ));
         }
 
         for has_trailing_bytes in [false, true] {
@@ -150,8 +165,8 @@ mod tests {
                 bytes.extend_from_slice(&[0; 42]);
             }
             assert_eq!(
-                VoteStateFrameV4::try_new(&bytes),
-                Ok(VoteStateFrameV4 {
+                VoteStateFrameV4::try_new(&bytes).unwrap(),
+                VoteStateFrameV4 {
                     bls_pubkey_compressed_frame: BlsPubkeyCompressedFrame { has_pubkey: false },
                     votes_frame: LandedVotesListFrame { len: 0 },
                     root_slot_frame: RootSlotFrame {
@@ -159,7 +174,7 @@ mod tests {
                     },
                     authorized_voters_frame: AuthorizedVotersListFrame { len: 0 },
                     epoch_credits_frame: AccumulatedLamportsListFrame { len: 0 },
-                })
+                }
             );
         }
     }
@@ -183,10 +198,10 @@ mod tests {
 
         for i in 0..bytes.len() {
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes[..i]);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::AccountDataTooSmall)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::AccountDataTooSmall
+            ));
         }
 
         for has_trailing_bytes in [false, true] {
@@ -194,8 +209,8 @@ mod tests {
                 bytes.extend_from_slice(&[0; 42]);
             }
             assert_eq!(
-                VoteStateFrameV4::try_new(&bytes),
-                Ok(VoteStateFrameV4 {
+                VoteStateFrameV4::try_new(&bytes).unwrap(),
+                VoteStateFrameV4 {
                     bls_pubkey_compressed_frame: BlsPubkeyCompressedFrame { has_pubkey: true },
                     votes_frame: LandedVotesListFrame { len: 1 },
                     root_slot_frame: RootSlotFrame {
@@ -203,7 +218,7 @@ mod tests {
                     },
                     authorized_voters_frame: AuthorizedVotersListFrame { len: 1 },
                     epoch_credits_frame: AccumulatedLamportsListFrame { len: 1 },
-                })
+                }
             );
         }
     }
@@ -216,10 +231,10 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes.extend_from_slice(&(2u8.to_le_bytes()));
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::InvalidBlsPubkeyCompressedOption)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::InvalidBlsPubkeyCompressedOption
+            ));
         }
 
         bytes.extend_from_slice(&[0; 1]);
@@ -228,10 +243,10 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes.extend_from_slice(&(256u64.to_le_bytes()));
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::InvalidVotesLength)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::InvalidVotesLength
+            ));
         }
 
         bytes.extend_from_slice(&[0; core::mem::size_of::<u64>()]);
@@ -240,10 +255,10 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes.extend_from_slice(&(2u8.to_le_bytes()));
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::InvalidRootSlotOption)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::InvalidRootSlotOption
+            ));
         }
 
         bytes.extend_from_slice(&[0; 1]);
@@ -252,10 +267,10 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes.extend_from_slice(&(256u64.to_le_bytes()));
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::InvalidAuthorizedVotersLength)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::InvalidAuthorizedVotersLength
+            ));
         }
 
         bytes.extend_from_slice(&[0; core::mem::size_of::<u64>()]);
@@ -264,10 +279,10 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes.extend_from_slice(&(256u64.to_le_bytes()));
             let vote_state_frame = VoteStateFrameV4::try_new(&bytes);
-            assert_eq!(
-                vote_state_frame,
-                Err(VoteStateViewError::InvalidEpochCreditsLength)
-            );
+            assert!(matches!(
+                vote_state_frame.unwrap_err(),
+                VoteStateViewError::InvalidEpochCreditsLength
+            ));
         }
     }
 
@@ -291,8 +306,8 @@ mod tests {
         bytes.extend_from_slice(&[0xFF; 42]);
 
         assert_eq!(
-            VoteStateFrameV4::try_new(&bytes),
-            Ok(VoteStateFrameV4 {
+            VoteStateFrameV4::try_new(&bytes).unwrap(),
+            VoteStateFrameV4 {
                 bls_pubkey_compressed_frame: BlsPubkeyCompressedFrame { has_pubkey: true },
                 votes_frame: LandedVotesListFrame { len: 1 },
                 root_slot_frame: RootSlotFrame {
@@ -300,7 +315,7 @@ mod tests {
                 },
                 authorized_voters_frame: AuthorizedVotersListFrame { len: 1 },
                 epoch_credits_frame: AccumulatedLamportsListFrame { len: 1 },
-            })
+            }
         );
     }
 
