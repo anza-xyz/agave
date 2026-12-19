@@ -3421,7 +3421,9 @@ impl Bank {
             self.accounts_data_size_initial += account.data().len() as u64;
         }
 
-        self.stakes_cache = StakesCache::new(Stakes::new_from_accounts_for_genesis(
+        self.stakes_cache = StakesCache::new(Stakes::new_from_in_memory_accounts(
+            0,
+            CowStakeHistory::default(),
             self.new_warmup_cooldown_rate_epoch(),
             genesis_config.accounts.iter(),
         ));
