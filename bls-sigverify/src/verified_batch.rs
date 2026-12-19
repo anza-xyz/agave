@@ -53,7 +53,7 @@ impl VerifiedBatch {
         channels: &SigVerifierChannels,
         stats: &mut VoteSenderStats,
     ) -> Result<(), SigVerifyVoteError> {
-        if rewards_wants_vote(&my_pubkey.0, leader_schedule, root_bank.slot(), &self.vote) {
+        if rewards_wants_vote(my_pubkey, leader_schedule, root_bank.slot(), &self.vote) {
             send_votes_to_rewards(
                 my_pubkey,
                 self.aggregates.clone(),
