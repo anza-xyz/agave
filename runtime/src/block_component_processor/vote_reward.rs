@@ -27,7 +27,13 @@ pub enum CalcVoteRewardUpdateVoteStatesError {
     #[error("allocating accounts failed with {0}")]
     AllocateAccounts(#[from] AllocateAccountsError),
     #[error("Processing reward state failed with {0}")]
-    RewardState(#[from] RewardStateError),
+    RewardStateTryNew(#[from] RewardStateTryNewError),
+    #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
+    MissingRewardSlotValidator {
+        pubkey: Pubkey,
+        reward_slot: Slot,
+        bank_slot: Slot,
+    },
 }
 
 /// Different types of error that happen when allocating memory for storing updated accounts.
@@ -41,24 +47,51 @@ pub enum AllocateAccountsError {
     RewardCert { bank_slot: Slot, reward_slot: Slot },
 }
 
-/// Different types of error that happen when looking up state to process the reward cert.
+/// Different types of errors that can happen when creating a new RewardState
+/// for processing the reward cert.
 ///
-/// These errors should cause the processing of the bank to fail.
+/// All of these error should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
 #[expect(clippy::enum_variant_names)]
-pub enum RewardStateError {
+pub enum RewardStateTryNewError {
     #[error("missing epoch stakes for reward_slot {reward_slot} in bank_slot {bank_slot}")]
     MissingEpochStakes { reward_slot: Slot, bank_slot: Slot },
     #[error("missing EpochInflationAccountState for bank_slot {bank_slot}")]
     MissingEpochInflationAccountState { bank_slot: Slot },
     #[error("missing epoch inflation state for in bank_slot {bank_slot}")]
     MissingEpochInflationState { bank_slot: Slot },
+}
+
+/// Errors that can happen when updating vote accounts while processing the reward cert.
+///
+/// Errors can be fatal (i.e. bank processing should fail) or non-fatal (bank processing can continue)
+#[derive(Debug, Error)]
+enum RewardStateUpdateAccountError {
     #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
     MissingRewardSlotValidator {
         pubkey: Pubkey,
         reward_slot: Slot,
         bank_slot: Slot,
     },
+}
+
+impl RewardStateUpdateAccountError {
+    /// Returns `Some(CalcVoteRewardUpdateVoteStatesError)` if the error is fatal.
+    fn into_fatal(self) -> Option<CalcVoteRewardUpdateVoteStatesError> {
+        match self {
+            Self::MissingRewardSlotValidator {
+                pubkey,
+                reward_slot,
+                bank_slot,
+            } => Some(
+                CalcVoteRewardUpdateVoteStatesError::MissingRewardSlotValidator {
+                    pubkey,
+                    reward_slot,
+                    bank_slot,
+                },
+            ),
+        }
+    }
 }
 
 /// Data needed to operate on `VoteStateHandler`.
@@ -174,10 +207,10 @@ impl<'a> RewardState<'a> {
         reward_slot: Slot,
         reward_validators: &'a HashSet<Pubkey>,
         block_producer_time_nanos: i64,
-    ) -> Result<Self, RewardStateError> {
+    ) -> Result<Self, RewardStateTryNewError> {
         let bank_slot = bank.slot();
         let epoch_stakes = bank.epoch_stakes_from_slot(reward_slot).ok_or(
-            RewardStateError::MissingEpochStakes {
+            RewardStateTryNewError::MissingEpochStakes {
                 reward_slot,
                 bank_slot,
             },
@@ -193,9 +226,9 @@ impl<'a> RewardState<'a> {
             // that activated Alpenglow should have created the account.
             debug_assert!(epoch_inflation_account_state.is_some());
             epoch_inflation_account_state
-                .ok_or(RewardStateError::MissingEpochInflationAccountState { bank_slot })?
+                .ok_or(RewardStateTryNewError::MissingEpochInflationAccountState { bank_slot })?
                 .get_epoch_state(current_epoch)
-                .ok_or(RewardStateError::MissingEpochInflationState { bank_slot })?
+                .ok_or(RewardStateTryNewError::MissingEpochInflationState { bank_slot })?
         };
         let reward_slot_timestamp_ns =
             calc_slot_timestamp(bank, reward_slot, block_producer_time_nanos);
@@ -219,15 +252,14 @@ impl<'a> RewardState<'a> {
         &self,
         validator: Pubkey,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<u64, RewardStateError> {
-        let (reward_slot_validator_stake, _) =
-            self.accounts
-                .get(&validator)
-                .ok_or(RewardStateError::MissingRewardSlotValidator {
-                    pubkey: validator,
-                    reward_slot: self.reward_slot,
-                    bank_slot: self.bank_slot,
-                })?;
+    ) -> Result<u64, RewardStateUpdateAccountError> {
+        let (reward_slot_validator_stake, _) = self.accounts.get(&validator).ok_or(
+            RewardStateUpdateAccountError::MissingRewardSlotValidator {
+                pubkey: validator,
+                reward_slot: self.reward_slot,
+                bank_slot: self.bank_slot,
+            },
+        )?;
         let (validator_reward, leader_reward) = calculate_reward(
             &self.epoch_inflation_state,
             self.total_stake,
@@ -246,7 +278,7 @@ impl<'a> RewardState<'a> {
         &self,
         vote_state: &mut VoteState,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<bool, RewardStateError> {
+    ) -> Result<bool, RewardStateUpdateAccountError> {
         if self.reward_validators.contains(&vote_state.vote_pubkey) {
             self.update_votes(vote_state);
             let reward =
@@ -365,11 +397,30 @@ fn update_accounts(
         };
         let account_updated = match (reward_state, final_cert_state) {
             (None, None) => false,
-            (Some(state), None) => state.update_account(&mut vote_state, &mut leader_reward)?,
+            (Some(state), None) => {
+                let res = state.update_account(&mut vote_state, &mut leader_reward);
+                match res {
+                    Ok(updated) => updated,
+                    Err(err) => {
+                        if let Some(fatal_err) = err.into_fatal() {
+                            return Err(fatal_err);
+                        }
+                        false
+                    }
+                }
+            }
             (None, Some(state)) => state.update_account(&mut vote_state),
             (Some(reward_state), Some(final_state)) => {
-                let reward_updated =
-                    reward_state.update_account(&mut vote_state, &mut leader_reward)?;
+                let res = reward_state.update_account(&mut vote_state, &mut leader_reward);
+                let reward_updated = match res {
+                    Ok(updated) => updated,
+                    Err(err) => {
+                        if let Some(fatal_err) = err.into_fatal() {
+                            return Err(fatal_err);
+                        }
+                        false
+                    }
+                };
                 let final_cert_updated = final_state.update_account(&mut vote_state);
                 reward_updated || final_cert_updated
             }
