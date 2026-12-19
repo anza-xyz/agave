@@ -39,8 +39,9 @@ use {
     solana_transaction_status_client_types::{
         EncodedConfirmedBlock, EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction,
         EncodedTransactionWithStatusMeta, Rewards, TransactionBinaryEncoding,
-        TransactionConfirmationStatus, TransactionStatus, UiCompiledInstruction, UiMessage,
-        UiRawMessage, UiTransaction, UiTransactionStatusMeta, option_serializer::OptionSerializer,
+        TransactionConfirmationStatus, TransactionStatus, UiCompiledInstruction, UiInstructionData,
+        UiMessage, UiRawMessage, UiTransaction, UiTransactionStatusMeta,
+        option_serializer::OptionSerializer,
     },
     solana_version::Version,
     solana_vote_interface::state::MAX_LOCKOUT_HISTORY,
@@ -253,7 +254,7 @@ impl RpcSender for MockSender {
                                     instructions: vec![UiCompiledInstruction {
                                         program_id_index: 2,
                                         accounts: vec![0, 1],
-                                        data: "3Bxs49DitAvXtoDR".to_string(),
+                                        data: UiInstructionData::LegacyBase58("3Bxs49DitAvXtoDR".to_string()),
                                         stack_height: Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
                                     }],
                                     address_table_lookups: None,
