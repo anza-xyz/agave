@@ -80,7 +80,7 @@ use {
         sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
         transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
-    accounts_lt_hash::AccountsLtHashAsyncProgress,
+    accounts_lt_hash::AccountsLtHashMode,
     agave_bls_cert_verify::cert_verify::{self, Error as CertVerifyError},
     agave_feature_set::{self as feature_set, FeatureSet},
     agave_math_utils::inflation,
@@ -706,7 +706,7 @@ impl PartialEq for Bank {
             compute_budget: _,
             transaction_account_lock_limit: _,
             fee_structure: _,
-            accounts_lt_hash_async_progress: _,
+            accounts_lt_hash_mode: _,
             block_id,
             expected_bank_hash: _,
             bank_hash_stats: _,
@@ -995,8 +995,8 @@ pub struct Bank {
     /// The value is only meaningful after freezing.
     accounts_lt_hash: Mutex<AccountsLtHash>,
 
-    /// Track progress of the asynchronous accounts lt hashing for this Bank.
-    accounts_lt_hash_async_progress: Arc<AccountsLtHashAsyncProgress>,
+    /// Child banks inherit the hashing mode and track their own updates.
+    accounts_lt_hash_mode: AccountsLtHashMode,
 
     /// The unique identifier for the corresponding block for this bank.
     /// None for banks that have not yet completed replay or for leader banks as we cannot populate block_id
@@ -1207,7 +1207,7 @@ struct NewEpochBundle {
 }
 
 impl Bank {
-    fn default_with_bank_rc(rc: BankRc) -> Self {
+    fn default_with_bank_rc(rc: BankRc, accounts_lt_hash_mode: AccountsLtHashMode) -> Self {
         let partitioned_rewards_stake_account_stores_per_block = rc
             .accounts
             .accounts_db
@@ -1277,7 +1277,7 @@ impl Bank {
             transaction_account_lock_limit: None,
             fee_structure: FeeStructure::default(),
             accounts_lt_hash: Mutex::new(AccountsLtHash(LtHash::identity())),
-            accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
+            accounts_lt_hash_mode,
             block_id: RwLock::new(None),
             expected_bank_hash: RwLock::new(None),
             bank_hash_stats: AtomicBankHashStats::default(),
@@ -1319,7 +1319,8 @@ impl Bank {
         let accounts_db =
             AccountsDb::new_with_config(paths, accounts_db_config, accounts_update_notifier, exit);
         let accounts = Accounts::new(Arc::new(accounts_db));
-        let mut bank = Self::default_with_bank_rc(BankRc::new(accounts));
+        let mut bank =
+            Self::default_with_bank_rc(BankRc::new(accounts), AccountsLtHashMode::new_async());
         bank.rc
             .accounts
             .accounts_db
@@ -1526,7 +1527,7 @@ impl Bank {
             transaction_account_lock_limit: parent.transaction_account_lock_limit,
             fee_structure: parent.fee_structure.clone(),
             accounts_lt_hash: Mutex::new(parent.accounts_lt_hash.lock().unwrap().clone()),
-            accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
+            accounts_lt_hash_mode: parent.accounts_lt_hash_mode.for_child(),
             block_id: RwLock::new(None),
             expected_bank_hash: RwLock::new(None),
             bank_hash_stats: AtomicBankHashStats::default(),
@@ -2270,7 +2271,7 @@ impl Bank {
             transaction_account_lock_limit: runtime_config.transaction_account_lock_limit,
             fee_structure: FeeStructure::default(),
             accounts_lt_hash: Mutex::new(fields.accounts_lt_hash),
-            accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
+            accounts_lt_hash_mode: AccountsLtHashMode::new_async(),
             block_id: RwLock::new(fields.block_id),
             bank_hash_stats: AtomicBankHashStats::new(&fields.bank_hash_stats),
             epoch_rewards_calculation_cache: Arc::new(Mutex::new(HashMap::default())),
@@ -6707,15 +6708,18 @@ impl Bank {
     /// Signals to the accounts lt hash manager that this bank has reached the end
     /// of its slot and needs all of its account updates as soon as possible.
     pub fn set_accounts_lt_hash_async_progress_is_at_end(&self) {
-        self.accounts_lt_hash_async_progress.set_is_at_end_of_slot();
+        if let AccountsLtHashMode::Async(progress) = &self.accounts_lt_hash_mode {
+            progress.set_is_at_end_of_slot();
+        }
     }
 
     /// Clears the bank-is-at-end-of-slot from `set_accounts_lt_hash_async_progress_is_at_end()`.
     ///
     /// To be called when a bank is EOL. Either during Bank::freeze(), or being discarded.
     pub fn clear_accounts_lt_hash_async_progress_is_at_end(&self) {
-        self.accounts_lt_hash_async_progress
-            .clear_is_at_end_of_slot();
+        if let AccountsLtHashMode::Async(progress) = &self.accounts_lt_hash_mode {
+            progress.clear_is_at_end_of_slot();
+        }
     }
 }
 
@@ -6800,7 +6804,7 @@ impl Bank {
     ) -> Self {
         let slot = fields.slot;
         let epoch = fields.epoch_schedule.get_epoch(slot);
-        let mut bank = Self::default_with_bank_rc(bank_rc);
+        let mut bank = Self::default_with_bank_rc(bank_rc, AccountsLtHashMode::AtFreeze);
         let ancestors = Ancestors::from(vec![(slot, bank.bank_id())]);
         let rent =
             Self::load_sysvar_for_snapshot_load(&bank.rc.accounts, &ancestors, &sysvar::rent::id());
@@ -6890,7 +6894,7 @@ impl Bank {
     /// applies activated features, recalculates partitioned rewards if
     /// mid-distribution, and runs `prepare_for_block_execution` to
     /// complete the `_new_from_parent`-equivalent initialization
-    /// (epoch processing, sysvar updates, LT hash cache).
+    /// (epoch processing and sysvar updates).
     pub fn new_for_block_tests(
         bank_rc: BankRc,
         fields: BankFieldsToDeserialize,
@@ -6972,7 +6976,7 @@ impl Bank {
     pub fn default_for_tests() -> Self {
         let accounts_db = AccountsDb::default_for_tests();
         let accounts = Accounts::new(Arc::new(accounts_db));
-        Self::default_with_bank_rc(BankRc::new(accounts))
+        Self::default_with_bank_rc(BankRc::new(accounts), AccountsLtHashMode::new_async())
     }
 
     pub fn new_with_bank_forks_for_tests(
