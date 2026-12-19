@@ -410,6 +410,12 @@ pub struct UiTransactionStatusMeta {
 
 impl From<TransactionStatusMeta> for UiTransactionStatusMeta {
     fn from(meta: TransactionStatusMeta) -> Self {
+        Self::encode(meta, TransactionBinaryEncoding::Base58)
+    }
+}
+
+impl UiTransactionStatusMeta {
+    pub fn encode(meta: TransactionStatusMeta, encoding: TransactionBinaryEncoding) -> Self {
         Self {
             err: meta.status.clone().map_err(Into::into).err(),
             status: meta.status.map_err(Into::into),
@@ -418,7 +424,11 @@ impl From<TransactionStatusMeta> for UiTransactionStatusMeta {
             post_balances: meta.post_balances,
             inner_instructions: meta
                 .inner_instructions
-                .map(|ixs| ixs.into_iter().map(Into::into).collect())
+                .map(|ixs| {
+                    ixs.into_iter()
+                        .map(|ix| UiInnerInstructions::encode(ix, encoding))
+                        .collect()
+                })
                 .into(),
             log_messages: meta.log_messages.into(),
             pre_token_balances: meta
@@ -576,17 +586,61 @@ pub struct UiRawMessage {
 
 impl From<&solana_message::VersionedMessage> for UiRawMessage {
     fn from(versioned: &solana_message::VersionedMessage) -> Self {
-        use solana_message::VersionedMessage;
-        match versioned {
-            VersionedMessage::Legacy(message) => UiRawMessage::from(message),
-            VersionedMessage::V0(message) => UiRawMessage::from(message),
-            VersionedMessage::V1(message) => UiRawMessage::from(message),
-        }
+        Self::encode(versioned, TransactionBinaryEncoding::Base58)
     }
 }
 
 impl From<&solana_message::v1::Message> for UiRawMessage {
     fn from(message: &solana_message::v1::Message) -> Self {
+        Self::encode_v1(message, TransactionBinaryEncoding::Base58)
+    }
+}
+
+impl From<&solana_message::v0::Message> for UiRawMessage {
+    fn from(message: &solana_message::v0::Message) -> Self {
+        Self::encode_v0(message, TransactionBinaryEncoding::Base58)
+    }
+}
+
+impl From<&solana_message::Message> for UiRawMessage {
+    fn from(message: &solana_message::Message) -> Self {
+        Self::encode_legacy(message, TransactionBinaryEncoding::Base58)
+    }
+}
+
+impl UiRawMessage {
+    fn encode_instructions(
+        instructions: &[CompiledInstruction],
+        encoding: TransactionBinaryEncoding,
+    ) -> Vec<UiCompiledInstruction> {
+        instructions
+            .iter()
+            .map(|ix| {
+                UiCompiledInstruction::encode(
+                    ix,
+                    Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
+                    encoding,
+                )
+            })
+            .collect()
+    }
+
+    pub fn encode(
+        versioned: &solana_message::VersionedMessage,
+        encoding: TransactionBinaryEncoding,
+    ) -> Self {
+        use solana_message::VersionedMessage;
+        match versioned {
+            VersionedMessage::Legacy(message) => Self::encode_legacy(message, encoding),
+            VersionedMessage::V0(message) => Self::encode_v0(message, encoding),
+            VersionedMessage::V1(message) => Self::encode_v1(message, encoding),
+        }
+    }
+
+    fn encode_v1(
+        message: &solana_message::v1::Message,
+        encoding: TransactionBinaryEncoding,
+    ) -> Self {
         Self {
             header: message.header,
             account_keys: message
@@ -595,21 +649,16 @@ impl From<&solana_message::v1::Message> for UiRawMessage {
                 .map(ToString::to_string)
                 .collect(),
             recent_blockhash: message.lifetime_specifier.to_string(),
-            instructions: message
-                .instructions
-                .iter()
-                .map(|ix| {
-                    UiCompiledInstruction::from(ix, Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32))
-                })
-                .collect(),
+            instructions: Self::encode_instructions(&message.instructions, encoding),
             address_table_lookups: None,
             transaction_config: Some(UiTransactionConfig::from(&message.config)),
         }
     }
-}
 
-impl From<&solana_message::v0::Message> for UiRawMessage {
-    fn from(message: &solana_message::v0::Message) -> Self {
+    fn encode_v0(
+        message: &solana_message::v0::Message,
+        encoding: TransactionBinaryEncoding,
+    ) -> Self {
         Self {
             header: message.header,
             account_keys: message
@@ -618,13 +667,7 @@ impl From<&solana_message::v0::Message> for UiRawMessage {
                 .map(ToString::to_string)
                 .collect(),
             recent_blockhash: message.recent_blockhash.to_string(),
-            instructions: message
-                .instructions
-                .iter()
-                .map(|ix| {
-                    UiCompiledInstruction::from(ix, Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32))
-                })
-                .collect(),
+            instructions: Self::encode_instructions(&message.instructions, encoding),
             address_table_lookups: Some(
                 message
                     .address_table_lookups
@@ -635,10 +678,11 @@ impl From<&solana_message::v0::Message> for UiRawMessage {
             transaction_config: None,
         }
     }
-}
 
-impl From<&solana_message::Message> for UiRawMessage {
-    fn from(message: &solana_message::Message) -> Self {
+    fn encode_legacy(
+        message: &solana_message::Message,
+        encoding: TransactionBinaryEncoding,
+    ) -> Self {
         Self {
             header: message.header,
             account_keys: message
@@ -647,15 +691,44 @@ impl From<&solana_message::Message> for UiRawMessage {
                 .map(ToString::to_string)
                 .collect(),
             recent_blockhash: message.recent_blockhash.to_string(),
-            instructions: message
-                .instructions
-                .iter()
-                .map(|ix| {
-                    UiCompiledInstruction::from(ix, Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32))
-                })
-                .collect(),
+            instructions: Self::encode_instructions(&message.instructions, encoding),
             address_table_lookups: None,
             transaction_config: None,
+        }
+    }
+}
+
+/// Raw instruction data in a JSON RPC response, either a base58 string or
+/// a `[data, "base64"]` pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UiInstructionData {
+    LegacyBase58(String),
+    Tagged(String, UiInstructionDataTag),
+}
+
+/// Only base64 carries a tag. Explicit base58 requests still return a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiInstructionDataTag {
+    Base64,
+}
+
+impl UiInstructionData {
+    pub fn encode(data: &[u8], encoding: TransactionBinaryEncoding) -> Self {
+        match encoding {
+            TransactionBinaryEncoding::Base58 => Self::LegacyBase58(base58::encode(data)),
+            TransactionBinaryEncoding::Base64 => {
+                Self::Tagged(BASE64_STANDARD.encode(data), UiInstructionDataTag::Base64)
+            }
+        }
+    }
+
+    /// Decode the instruction into its original bytes.
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::LegacyBase58(data) => bs58::decode(data).into_vec().ok(),
+            Self::Tagged(data, UiInstructionDataTag::Base64) => BASE64_STANDARD.decode(data).ok(),
         }
     }
 }
@@ -666,16 +739,24 @@ impl From<&solana_message::Message> for UiRawMessage {
 pub struct UiCompiledInstruction {
     pub program_id_index: u8,
     pub accounts: Vec<u8>,
-    pub data: String,
+    pub data: UiInstructionData,
     pub stack_height: Option<u32>,
 }
 
 impl UiCompiledInstruction {
     pub fn from(instruction: &CompiledInstruction, stack_height: Option<u32>) -> Self {
+        Self::encode(instruction, stack_height, TransactionBinaryEncoding::Base58)
+    }
+
+    fn encode(
+        instruction: &CompiledInstruction,
+        stack_height: Option<u32>,
+        encoding: TransactionBinaryEncoding,
+    ) -> Self {
         Self {
             program_id_index: instruction.program_id_index,
             accounts: instruction.accounts.clone(),
-            data: base58::encode(&instruction.data),
+            data: UiInstructionData::encode(&instruction.data, encoding),
             stack_height,
         }
     }
@@ -702,7 +783,7 @@ pub enum UiParsedInstruction {
 pub struct UiPartiallyDecodedInstruction {
     pub program_id: String,
     pub accounts: Vec<String>,
-    pub data: String,
+    pub data: UiInstructionData,
     pub stack_height: Option<u32>,
 }
 
@@ -726,6 +807,12 @@ pub struct UiInnerInstructions {
 
 impl From<InnerInstructions> for UiInnerInstructions {
     fn from(inner_instructions: InnerInstructions) -> Self {
+        Self::encode(inner_instructions, TransactionBinaryEncoding::Base58)
+    }
+}
+
+impl UiInnerInstructions {
+    fn encode(inner_instructions: InnerInstructions, encoding: TransactionBinaryEncoding) -> Self {
         Self {
             index: inner_instructions.index,
             instructions: inner_instructions
@@ -736,7 +823,11 @@ impl From<InnerInstructions> for UiInnerInstructions {
                          instruction: ix,
                          stack_height,
                      }| {
-                        UiInstruction::Compiled(UiCompiledInstruction::from(ix, *stack_height))
+                        UiInstruction::Compiled(UiCompiledInstruction::encode(
+                            ix,
+                            *stack_height,
+                            encoding,
+                        ))
                     },
                 )
                 .collect(),
@@ -892,6 +983,44 @@ mod test {
         serde_json::{from_value, json, to_value},
         test_case::test_case,
     };
+
+    #[test]
+    fn instruction_data_round_trips_in_stored_rpc_responses() {
+        use serde_json::json;
+
+        for fields in [
+            json!({"programIdIndex": 0, "accounts": []}),
+            json!({"programId": "program", "accounts": []}),
+        ] {
+            // This string is valid in both alphabets and means different bytes in each.
+            for (data, expected) in [
+                (json!("1111"), Some(vec![0; 4])),
+                (json!(["1111", "base64"]), Some(vec![215, 93, 117])),
+                (json!(""), Some(vec![])),
+                (json!(["", "base64"]), Some(vec![])),
+                (json!("0"), None),
+                (json!(["!", "base64"]), None),
+            ] {
+                let mut value = fields.clone();
+                value["data"] = data;
+                value["stackHeight"] = json!(2);
+                let instruction: UiInstruction = serde_json::from_value(value.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&instruction).unwrap(), value);
+                let bytes = match instruction {
+                    UiInstruction::Compiled(ix) => ix.data,
+                    UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(ix)) => ix.data,
+                    _ => panic!("expected raw instruction data"),
+                };
+                assert_eq!(bytes.decode(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn instruction_data_rejects_tagged_base58() {
+        let data = serde_json::json!(["1111", "base58"]);
+        assert!(serde_json::from_value::<UiInstructionData>(data).is_err());
+    }
 
     #[test]
     fn test_decode_invalid_transaction() {
