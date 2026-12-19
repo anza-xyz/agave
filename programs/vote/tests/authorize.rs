@@ -283,10 +283,7 @@ fn test_authorize_voter_with_bls() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().bls_pubkey_compressed,
-        Some(bls_pubkey)
-    );
+    assert_eq!(vote_state.bls_pubkey_compressed, Some(bls_pubkey));
 
     // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
     transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
@@ -333,10 +330,7 @@ fn test_authorize_voter_with_bls() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().bls_pubkey_compressed,
-        Some(new_bls_pubkey)
-    );
+    assert_eq!(vote_state.bls_pubkey_compressed, Some(new_bls_pubkey));
     instruction_accounts[0].is_signer = true;
     instruction_accounts.pop();
 }
@@ -480,7 +474,7 @@ fn test_bls_pubkey_rotation() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1));
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_1));
 
     // == Same epoch again ==
     // Epoch: 1
@@ -510,7 +504,7 @@ fn test_bls_pubkey_rotation() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
 
     // == New epoch ==
     // Epoch: 2
@@ -544,7 +538,7 @@ fn test_bls_pubkey_rotation() {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
+    assert_eq!(v4.bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
 }
 
 #[test]
@@ -874,15 +868,12 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
 
         let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
         assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_collector,
+            vote_state.inflation_rewards_collector,
             inflation_rewards_collector,
         );
+        assert_eq!(vote_state.block_revenue_collector, block_revenue_collector,);
         assert_eq!(
-            vote_state.as_ref_v4().block_revenue_collector,
-            block_revenue_collector,
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().pending_delegator_rewards,
+            vote_state.pending_delegator_rewards,
             pending_delegator_rewards,
         );
     }
