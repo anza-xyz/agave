@@ -2,12 +2,15 @@ name: Release
 
 on:
   push:
+    branches:
+      - master
+      - v[0-9]+.[0-9]+
     tags:
       - "*"
 
 jobs:
   trigger-buildkite-pipeline:
-    if: github.repository_owner == 'anza-xyz'
+    if: github.ref_type == 'tag' && github.repository_owner == 'anza-xyz'
     runs-on: ubuntu-26.04
     steps:
       - name: Build env vars JSON
@@ -29,7 +32,7 @@ jobs:
           message: ":github: Triggered from a GitHub Action"
 
   draft-release:
-    if: github.repository_owner == 'anza-xyz'
+    if: github.ref_type == 'tag' && github.repository_owner == 'anza-xyz'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -52,9 +55,99 @@ jobs:
             })
 
   publish-crates:
-    if: github.repository == 'anza-xyz/agave'
+    if: github.ref_type == 'tag' && github.repository == 'anza-xyz/agave'
     permissions:
       contents: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/publish-crates.yml
+
+  # Runs on every push, not only on tags.
+  publish-macos-tarball:
+    if: github.repository_owner == 'anza-xyz'
+    runs-on: macos-26
+    timeout-minutes: 90
+    concurrency:
+      group: publish-macos-tarball-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      # to attach the tarball to the GitHub release on a tag
+      contents: write
+      # to exchange a GitHub OIDC token for Google Cloud credentials
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner info
+        shell: bash
+        run: |
+          sw_vers
+          df -h .
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          source .github/scripts/install-all-deps.sh ${{ runner.os }}
+          # cargo-install-all.sh needs greadlink
+          brew install coreutils
+          # persist LIBCLANG_PATH for later steps
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
+
+      # Keyless login to Google Cloud, so ci/publish-tarball.sh can upload to the
+      # release bucket with gcloud.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
+
+      # same entrypoint as the buildkite "publish tarball (x86_64-unknown-linux-gnu)" step.
+      # ci/env.sh sets CI_BRANCH / CI_TAG, which the script needs to resolve the
+      # channel or tag to publish into.
+      - name: Publish tarball
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          source ci/env.sh
+          ci/publish-tarball.sh
+
+      # stable and beta are copies of their latest tag. Buildkite runs the same
+      # sync after the linux build; whichever finishes last moves the channels.
+      - name: Sync release channels
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::$GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN"
+          export GCS_RELEASE_BUCKET_WRITER_ACCESS_TOKEN
+          cargo xtask sync-release-channels \
+            --target x86_64-unknown-linux-gnu \
+            --target aarch64-apple-darwin
+
+      - name: Inspect outputs
+        if: always()
+        shell: bash
+        run: |
+          df -h .
+          du -sh target dev-bins/target 2>/dev/null || true
+          ls -lh solana-release-*.tar.bz2 solana-release-*.yml agave-install-init-* 2>/dev/null || true
+          for bin in solana-release/bin/*; do
+            [[ -f "$bin" ]] || continue
+            echo "--- $bin"
+            vtool -show-build "$bin" | grep -E 'minos|sdk' || true
+            otool -L "$bin" | tail -n +2
+          done
+          solana-release/bin/solana --version || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: solana-release-aarch64-apple-darwin
+          path: |
+            solana-release-aarch64-apple-darwin.tar.bz2
+            solana-release-aarch64-apple-darwin.yml
+            agave-install-init-aarch64-apple-darwin
+          if-no-files-found: error
+          retention-days: 7

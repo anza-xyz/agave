@@ -1,7 +1,7 @@
 use {
     super::channel_info::{self, ChannelInfo},
     crate::release_bucket::{DOWNLOAD_ROOT, ReleaseBucket, install_script},
-    anyhow::{Context, Result, bail},
+    anyhow::{Context, Result},
     clap::Args,
     log::{info, warn},
 };
@@ -21,7 +21,6 @@ pub async fn run(args: CommandArgs) -> Result<()> {
     let bucket = ReleaseBucket::new(args.dry_run)?;
     let info = channel_info::resolve().await?;
     let client = reqwest::Client::new();
-    let mut incomplete = Vec::new();
 
     for (channel, tag) in channel_tags(&info) {
         let mut missing = Vec::new();
@@ -31,13 +30,15 @@ pub async fn run(args: CommandArgs) -> Result<()> {
             }
         }
 
-        // Move all targets or none, so a channel never mixes releases.
+        // Move all targets or none, so a channel never mixes releases. Targets
+        // are built by separate pipelines that each run this once they have
+        // published, so a missing target is not an error: the last one to
+        // finish moves the channel.
         if !missing.is_empty() {
             warn!(
-                "{tag} is missing {}, leaving {channel} as is",
+                "{tag} is not yet published for {}, leaving {channel} as is",
                 missing.join(", ")
             );
-            incomplete.push(tag);
             continue;
         }
 
@@ -53,10 +54,6 @@ pub async fn run(args: CommandArgs) -> Result<()> {
         bucket
             .upload(install_script(channel)?, &format!("{channel}/install"))
             .await?;
-    }
-
-    if !incomplete.is_empty() {
-        bail!("incomplete releases: {}", incomplete.join(", "));
     }
 
     Ok(())
