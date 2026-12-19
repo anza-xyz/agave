@@ -1594,7 +1594,6 @@ fn test_load_and_execute_commit_transactions_fees_only() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -1659,7 +1658,6 @@ fn test_load_and_execute_commit_transactions_failure() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -1732,7 +1730,6 @@ fn test_load_and_execute_commit_transactions_success() {
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -4368,7 +4365,6 @@ fn test_pre_post_transaction_balances() {
             enable_transaction_balance_recording: true,
         },
         &mut ExecuteTimings::default(),
-        None,
     );
 
     let (native_pre, native_post, _, _) = balance_collector.unwrap().into_vecs();
@@ -8033,7 +8029,6 @@ fn test_tx_log_order() {
                 enable_transaction_balance_recording: false,
             },
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 
@@ -8147,7 +8142,6 @@ fn test_tx_return_data() {
                     enable_transaction_balance_recording: false,
                 },
                 &mut ExecuteTimings::default(),
-                None,
             )
             .0;
         let return_data = commit_results[0].as_ref().unwrap().return_data.clone();
@@ -10890,6 +10884,51 @@ fn test_failed_simulation_load_error() {
     );
 }
 
+/// Test that simulations apply the runtime config's log messages bytes limit
+#[test]
+fn test_simulation_log_messages_bytes_limit() {
+    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let invoke_log = format!("Program {} invoke [1]", system_program::id());
+    let success_log = format!("Program {} success", system_program::id());
+
+    let simulate_logs = |log_messages_bytes_limit: Option<usize>| {
+        let bank = Bank::new_from_genesis(
+            &genesis_config,
+            Arc::new(RuntimeConfig {
+                log_messages_bytes_limit,
+                ..RuntimeConfig::default()
+            }),
+            vec![],
+            None,
+            BankTestConfig::default().accounts_db_config,
+            None,
+            None,
+            Arc::default(),
+            None,
+            None,
+        );
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        // The limit must carry over to child banks
+        let bank = new_from_parent(bank);
+        let transaction = system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            genesis_config.rent.minimum_balance(0),
+            bank.last_blockhash(),
+        );
+        bank.freeze();
+        let sanitized = RuntimeTransaction::from_transaction_for_tests(transaction);
+        bank.simulate_transaction(&sanitized, false).logs
+    };
+
+    assert_eq!(simulate_logs(None), vec![invoke_log.clone(), success_log]);
+    // Room for the invoke line only (the collector stops at `>= limit`)
+    assert_eq!(
+        simulate_logs(Some(invoke_log.len() + 1)),
+        vec![invoke_log, "Log truncated".to_string()]
+    );
+}
+
 #[test]
 fn test_filter_program_errors_and_collect_fee_details() {
     // TX  | PROCESSING RESULT           | COLLECT            | COLLECT
@@ -11334,7 +11373,6 @@ fn test_temporary_account_execute_and_commit() {
         &batch,
         ExecutionRecordingConfig::default(),
         &mut ExecuteTimings::default(),
-        None,
     );
 
     assert_eq!(commit_results.len(), 2);
@@ -11421,7 +11459,6 @@ fn test_temporary_account_recreated_execute_and_commit() {
         &batch,
         ExecutionRecordingConfig::default(),
         &mut ExecuteTimings::default(),
-        None,
     );
 
     assert_eq!(commit_results.len(), 3);
@@ -11968,7 +12005,6 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0;
 

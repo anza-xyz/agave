@@ -252,7 +252,6 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         );
 
         for (commit_result, sanitized) in commit_results.iter().zip(batch.sanitized_transactions())

@@ -2237,9 +2237,10 @@ pub mod tests {
             exit,
         )
         .unwrap();
-        bank_forks.write().unwrap().install_scheduler_pool(
-            DefaultSchedulerPool::new_for_verification(None, None, None, None),
-        );
+        bank_forks
+            .write()
+            .unwrap()
+            .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(None, None, None));
 
         let leader_schedule_cache =
             LeaderScheduleCache::new_from_bank(&bank_forks.read().unwrap().root_bank());
@@ -2281,7 +2282,7 @@ pub mod tests {
         bank: &Arc<Bank>,
         entries: Vec<Entry>,
     ) -> result::Result<(), BlockstoreProcessorError> {
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None);
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None);
         process_entries_with_pool_for_tests(&pool, bank, entries)
     }
 
@@ -3678,7 +3679,7 @@ pub mod tests {
         slot_full: bool,
         prev_entry_hash: Hash,
     ) -> result::Result<(), BlockstoreProcessorError> {
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None);
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None);
         let mut progress = ConfirmationProgress::new(prev_entry_hash);
         let result = confirm_slot_entries_with_pool_for_tests(
             &pool,
@@ -3738,12 +3739,8 @@ pub mod tests {
             sender: transaction_status_sender,
             dependency_tracker: None,
         };
-        let pool = DefaultSchedulerPool::new_for_verification(
-            None,
-            None,
-            Some(transaction_status_sender),
-            None,
-        );
+        let pool =
+            DefaultSchedulerPool::new_for_verification(None, Some(transaction_status_sender), None);
         let mut progress = ConfirmationProgress::new(genesis_hash);
         let amount = genesis_config.rent.minimum_balance(0);
         let keypair1 = Keypair::new();

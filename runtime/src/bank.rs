@@ -705,6 +705,7 @@ impl PartialEq for Bank {
             collector_fee_details: _,
             compute_budget: _,
             transaction_account_lock_limit: _,
+            log_messages_bytes_limit: _,
             fee_structure: _,
             accounts_lt_hash_async_progress: _,
             block_id,
@@ -986,6 +987,10 @@ pub struct Bank {
 
     /// The max number of accounts that a transaction may lock.
     transaction_account_lock_limit: Option<usize>,
+
+    /// The max number of log message bytes kept per transaction; `None`
+    /// uses the log collector's default.
+    log_messages_bytes_limit: Option<usize>,
 
     /// Fee structure to use for assessing transaction fees.
     fee_structure: FeeStructure,
@@ -1275,6 +1280,7 @@ impl Bank {
             collector_fee_details: RwLock::new(CollectorFeeDetails::default()),
             compute_budget: None,
             transaction_account_lock_limit: None,
+            log_messages_bytes_limit: None,
             fee_structure: FeeStructure::default(),
             accounts_lt_hash: Mutex::new(AccountsLtHash(LtHash::identity())),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
@@ -1333,6 +1339,7 @@ impl Bank {
                 .set_execution_cost(compute_budget.to_cost());
         }
         bank.transaction_account_lock_limit = runtime_config.transaction_account_lock_limit;
+        bank.log_messages_bytes_limit = runtime_config.log_messages_bytes_limit;
         bank.transaction_debug_keys = debug_keys;
         bank.cluster_type = Some(genesis_config.cluster_type);
 
@@ -1524,6 +1531,7 @@ impl Bank {
             collector_fee_details: RwLock::new(CollectorFeeDetails::default()),
             compute_budget: parent.compute_budget,
             transaction_account_lock_limit: parent.transaction_account_lock_limit,
+            log_messages_bytes_limit: parent.log_messages_bytes_limit,
             fee_structure: parent.fee_structure.clone(),
             accounts_lt_hash: Mutex::new(parent.accounts_lt_hash.lock().unwrap().clone()),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
@@ -2268,6 +2276,7 @@ impl Bank {
             collector_fee_details: RwLock::new(CollectorFeeDetails::default()),
             compute_budget: runtime_config.compute_budget,
             transaction_account_lock_limit: runtime_config.transaction_account_lock_limit,
+            log_messages_bytes_limit: runtime_config.log_messages_bytes_limit,
             fee_structure: FeeStructure::default(),
             accounts_lt_hash: Mutex::new(fields.accounts_lt_hash),
             accounts_lt_hash_async_progress: Arc::new(AccountsLtHashAsyncProgress::new()),
@@ -3871,6 +3880,12 @@ impl Bank {
         TransactionAccountLockLimits::new(source)
     }
 
+    /// Get the max number of log message bytes kept per transaction; `None`
+    /// uses the log collector's default.
+    pub fn log_messages_bytes_limit(&self) -> Option<usize> {
+        self.log_messages_bytes_limit
+    }
+
     /// Prepare a transaction batch from a list of versioned transactions from
     /// an entry. Used for tests only.
     pub fn prepare_entry_batch(
@@ -4024,7 +4039,7 @@ impl Bank {
             &mut TransactionErrorMetrics::default(),
             TransactionProcessingConfig {
                 account_overrides: Some(&account_overrides),
-                log_messages_bytes_limit: None,
+                log_messages_bytes_limit: self.log_messages_bytes_limit(),
                 limit_to_load_programs: true,
                 recording_config: ExecutionRecordingConfig {
                     enable_cpi_recording,
@@ -4730,13 +4745,12 @@ impl Bank {
         batch: &TransactionBatch<impl TransactionWithMeta>,
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
-        log_messages_bytes_limit: Option<usize>,
     ) -> (Vec<TransactionCommitResult>, Option<BalanceCollector>) {
         self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
             recording_config,
             timings,
-            log_messages_bytes_limit,
+            self.log_messages_bytes_limit(),
             None::<fn(&_) -> _>,
         )
         .unwrap()
@@ -4747,14 +4761,13 @@ impl Bank {
         batch: &TransactionBatch<impl TransactionWithMeta>,
         recording_config: ExecutionRecordingConfig,
         timings: &mut ExecuteTimings,
-        log_messages_bytes_limit: Option<usize>,
         pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
     ) -> Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)> {
         self.do_load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
             recording_config,
             timings,
-            log_messages_bytes_limit,
+            self.log_messages_bytes_limit(),
             Some(pre_commit_callback),
         )
     }
@@ -4826,17 +4839,20 @@ impl Bank {
     ) -> Result<CommittedTransaction> {
         let batch = self.prepare_entry_batch(std::iter::once(tx.into()))?;
 
-        let (mut commit_results, ..) = self.load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig {
-                enable_cpi_recording: false,
-                enable_log_recording: true,
-                enable_return_data_recording: true,
-                enable_transaction_balance_recording: false,
-            },
-            &mut ExecuteTimings::default(),
-            Some(1000 * 1000),
-        );
+        let (mut commit_results, ..) = self
+            .do_load_execute_and_commit_transactions_with_pre_commit_callback(
+                &batch,
+                ExecutionRecordingConfig {
+                    enable_cpi_recording: false,
+                    enable_log_recording: true,
+                    enable_return_data_recording: true,
+                    enable_transaction_balance_recording: false,
+                },
+                &mut ExecuteTimings::default(),
+                Some(1000 * 1000),
+                None::<fn(&_) -> _>,
+            )
+            .unwrap();
 
         commit_results.remove(0)
     }
@@ -4869,7 +4885,6 @@ impl Bank {
             batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         )
         .0
         .into_iter()
