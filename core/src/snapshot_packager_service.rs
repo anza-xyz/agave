@@ -5,8 +5,12 @@ use {
         SnapshotKind, paths as snapshot_paths, snapshot_config::SnapshotConfig,
         snapshot_hash::StartingSnapshotHashes,
     },
+    rand::{Rng as _, rng},
     snapshot_gossip_manager::SnapshotGossipManager,
-    solana_accounts_db::account_storage_entry::AccountStorageEntry,
+    solana_accounts_db::{
+        SnapshotCachedRoots, account_storage_entry::AccountStorageEntry,
+        accounts_file::AccountsFileProvider,
+    },
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_measure::{meas_dur, measure::Measure, measure_us},
@@ -19,6 +23,7 @@ use {
         snapshot_utils,
     },
     std::{
+        path::PathBuf,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -42,18 +47,19 @@ impl SnapshotPackagerService {
         pending_snapshot_packages: Arc<Mutex<PendingSnapshotPackages>>,
         starting_snapshot_hashes: Option<StartingSnapshotHashes>,
         exit: Arc<AtomicBool>,
-        exit_backpressure: Option<Arc<AtomicBool>>,
+        exit_backpressure: Arc<AtomicBool>,
         cluster_info: Arc<ClusterInfo>,
         snapshot_controller: Arc<SnapshotController>,
         enable_gossip_push: bool,
         niceness_adj: i8,
+        account_paths: Vec<PathBuf>,
+        accounts_file_provider: AccountsFileProvider,
     ) -> Self {
         let t_snapshot_packager = Builder::new()
             .name("solSnapshotPkgr".to_string())
             .spawn(move || {
-                if let Some(exit_backpressure) = &exit_backpressure {
-                    exit_backpressure.store(true, Ordering::Relaxed);
-                }
+
+                exit_backpressure.store(true, Ordering::Relaxed);
                 info!("{} has started", Self::NAME);
                 let snapshot_config = snapshot_controller.snapshot_config();
                 renice_this_thread(niceness_adj).unwrap();
@@ -65,8 +71,12 @@ impl SnapshotPackagerService {
                     if exit.load(Ordering::Relaxed) {
                         if let Some(teardown_state) = teardown_state {
                             info!("Received exit request, tearing down...");
-                            let (_, dur) =
-                                meas_dur!(Self::teardown(teardown_state, snapshot_config));
+                            let (_, dur) = meas_dur!(Self::teardown(
+                                teardown_state,
+                                snapshot_config,
+                                &account_paths,
+                                accounts_file_provider,
+                            ));
                             info!("Teardown completed in {dur:?}.");
                         }
                         break;
@@ -88,36 +98,37 @@ impl SnapshotPackagerService {
 
                     snapshot_controller.set_latest_bank_snapshot_slot(snapshot_slot);
 
-                    if exit_backpressure.is_some() {
-                        // With exit backpressure, we will delay flushing snapshot storages
-                        // until we receive a graceful exit request.
-                        // Save the snapshot storages here, so we can flush later (as needed).
-                        // For fastboot snapshot packages, the bank snapshot is saved and
-                        // the rest of the snapshotting process is skipped
-                        if snapshot_kind == SnapshotKind::Fastboot {
-                            teardown_state = Some(TeardownState {
-                                snapshot_slot: snapshot_package.slot,
-                                snapshot_storages: snapshot_package.snapshot_storages.clone(),
-                                startup_hints: snapshot_package.startup_hints.clone(),
-                                bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
-                            });
 
-                            let handling_time = measure_handling.end_as_us();
-                            datapoint_info!(
-                                "snapshot_packager_service",
-                                ("enqueued_time_us", enqueued_time.as_micros(), i64),
-                                ("handling_time_us", handling_time, i64),
-                            );
+                    // With exit backpressure, we will delay flushing snapshot storages
+                    // until we receive a graceful exit request.
+                    // Save the snapshot storages here, so we can flush later (as needed).
+                    // For fastboot snapshot packages, the bank snapshot is saved and
+                    // the rest of the snapshotting process is skipped
+                    if snapshot_kind == SnapshotKind::Fastboot {
+                        teardown_state = Some(TeardownState {
+                            snapshot_slot: snapshot_package.slot,
+                            snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            cached_roots: snapshot_package.cached_roots.clone(),
+                            startup_hints: snapshot_package.startup_hints.clone(),
+                            bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
+                        });
 
-                            continue;
-                        } else {
-                            teardown_state = Some(TeardownState {
-                                snapshot_slot: snapshot_package.slot,
-                                snapshot_storages: snapshot_package.snapshot_storages.clone(),
-                                startup_hints: snapshot_package.startup_hints.clone(),
-                                bank_snapshot_package: None,
-                            });
-                        }
+                        let handling_time = measure_handling.end_as_us();
+                        datapoint_info!(
+                            "snapshot_packager_service",
+                            ("enqueued_time_us", enqueued_time.as_micros(), i64),
+                            ("handling_time_us", handling_time, i64),
+                        );
+
+                        continue;
+                    } else {
+                        teardown_state = Some(TeardownState {
+                            snapshot_slot: snapshot_package.slot,
+                            snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            cached_roots: snapshot_package.cached_roots.clone(),
+                            startup_hints: snapshot_package.startup_hints.clone(),
+                            bank_snapshot_package: None,
+                        });
                     }
 
                     let archive_time = Instant::now();
@@ -134,7 +145,7 @@ impl SnapshotPackagerService {
                         snapshot_config.snapshot_version,
                         snapshot_package.bank_snapshot_package,
                         snapshot_package.snapshot_storages.as_slice(),
-                        exit_backpressure.is_none(),
+                        false,
                         &snapshot_package.startup_hints,
                         &io_setup,
                     );
@@ -162,6 +173,7 @@ impl SnapshotPackagerService {
                             snapshot_hash,
                             &bank_snapshot_info.snapshot_dir,
                             snapshot_package.snapshot_storages,
+                            snapshot_package.cached_roots,
                             snapshot_config,
                             &io_setup,
                         ) {
@@ -213,9 +225,7 @@ impl SnapshotPackagerService {
                     );
                 }
                 info!("{} has stopped", Self::NAME);
-                if let Some(exit_backpressure) = &exit_backpressure {
-                    exit_backpressure.store(false, Ordering::Relaxed);
-                }
+                exit_backpressure.store(false, Ordering::Relaxed);
             })
             .unwrap();
 
@@ -236,10 +246,16 @@ impl SnapshotPackagerService {
     }
 
     /// Performs final operations before gracefully shutting down
-    fn teardown(state: TeardownState, snapshot_config: &SnapshotConfig) {
+    fn teardown(
+        state: TeardownState,
+        snapshot_config: &SnapshotConfig,
+        account_paths: &[PathBuf],
+        accounts_file_provider: AccountsFileProvider,
+    ) {
         let TeardownState {
             snapshot_slot,
-            snapshot_storages,
+            mut snapshot_storages,
+            cached_roots,
             bank_snapshot_package,
             startup_hints,
         } = state;
@@ -278,6 +294,25 @@ impl SnapshotPackagerService {
             }
             info!("Serializing bank snapshot... Done in {:?}", start.elapsed());
         }
+
+        info!("Writing cached roots to storage files...");
+        let start = Instant::now();
+        snapshot_storages.extend(cached_roots.iter().map(|reader| {
+            let path = &account_paths[rng().random_range(0..account_paths.len())];
+            let storage =
+                AccountStorageEntry::new_from_slot_cache(path, &reader, accounts_file_provider)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "failed to write cached root to storage! slot: {}, error: {err}",
+                            reader.slot(),
+                        )
+                    });
+            Arc::new(storage)
+        }));
+        info!(
+            "Writing cached roots to storage files... Done in {:?}",
+            start.elapsed(),
+        );
 
         info!("Flushing account storages...");
         let start = Instant::now();
@@ -368,6 +403,9 @@ struct TeardownState {
     snapshot_slot: Slot,
     /// The storages of the latest snapshot
     snapshot_storages: Vec<Arc<AccountStorageEntry>>,
+    /// The roots of the latest snapshot that were still in the write cache, written to storage
+    /// files at teardown
+    cached_roots: SnapshotCachedRoots,
     /// For fastboot snapshots archiving is not required so serialization of the bank snapshot
     /// can be deferred until teardown. In this case `bank_snapshot_package` will be `Some` and
     /// during teardown the bank snapshot will be serialized to storage. For other snapshot types

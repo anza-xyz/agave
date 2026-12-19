@@ -1022,8 +1022,7 @@ impl Validator {
         let pending_snapshot_packages = Arc::new(Mutex::new(PendingSnapshotPackages::default()));
         let exit_backpressure = config
             .validator_exit_backpressure
-            .get(SnapshotPackagerService::NAME)
-            .cloned();
+            .get(SnapshotPackagerService::NAME).cloned().expect("Exit backpressure must exist");
         let enable_gossip_push = true;
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
@@ -1034,6 +1033,8 @@ impl Validator {
             snapshot_controller.clone(),
             enable_gossip_push,
             config.snapshot_packager_niceness_adj,
+            config.account_paths.clone(),
+            config.accounts_db_config.accounts_file_provider,
         );
         let snapshot_request_handler = SnapshotRequestHandler {
             snapshot_controller: snapshot_controller.clone(),

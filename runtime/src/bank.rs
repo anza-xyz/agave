@@ -111,6 +111,7 @@ use {
         state_traits::StateMutWincode as _,
     },
     solana_accounts_db::{
+        SnapshotCachedRoots,
         account_storage_entry::AccountStorageEntry,
         accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
@@ -5569,6 +5570,22 @@ impl Bank {
         let requested_slots = start_slot..=self.slot();
 
         self.rc.accounts.accounts_db.get_storages(requested_slots).0
+    }
+
+    /// Get this bank's storages and the roots up to this bank's slot that are still in the write
+    /// cache, to use for a full snapshot.
+    ///
+    /// Every root is in exactly one of the two, as long as nothing flushes the write cache
+    /// concurrently.
+    pub fn get_snapshot_storages_and_cached_roots(
+        &self,
+    ) -> (Vec<Arc<AccountStorageEntry>>, SnapshotCachedRoots) {
+        let cached_roots = self
+            .rc
+            .accounts
+            .accounts_db
+            .cached_roots_for_snapshot(self.slot());
+        (self.get_snapshot_storages(None), cached_roots)
     }
 
     #[must_use]

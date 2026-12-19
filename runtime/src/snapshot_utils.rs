@@ -40,6 +40,7 @@ use {
     regex::Regex,
     semver::Version,
     solana_accounts_db::{
+        SnapshotCachedRoots,
         account_storage::AccountStorageMap,
         account_storage_entry::AccountStorageEntry,
         accounts_db::{AccountsFileId, AtomicAccountsFileId},
@@ -426,6 +427,7 @@ pub fn archive_snapshot_package(
     snapshot_hash: SnapshotHash,
     bank_snapshot_dir: impl AsRef<Path>,
     mut snapshot_storages: Vec<Arc<AccountStorageEntry>>,
+    mut cached_roots: SnapshotCachedRoots,
     snapshot_config: &SnapshotConfig,
     io_setup: &IoSetupState,
 ) -> Result<SnapshotArchiveInfo> {
@@ -440,6 +442,7 @@ pub fn archive_snapshot_package(
             // After the snapshot has been serialized, it is now safe (and required) to prune all
             // the storages that are *not* to be archived for this incremental snapshot.
             snapshot_storages.retain(|storage| storage.slot() > incremental_snapshot_base_slot);
+            cached_roots.retain_newer_than(incremental_snapshot_base_slot);
             snapshot_paths::build_incremental_snapshot_archive_path(
                 &snapshot_config.incremental_snapshot_archives_dir,
                 incremental_snapshot_base_slot,
@@ -455,6 +458,7 @@ pub fn archive_snapshot_package(
         snapshot_slot,
         snapshot_hash,
         snapshot_storages.as_slice(),
+        &cached_roots,
         &bank_snapshot_dir,
         snapshot_archive_path,
         snapshot_config.archive_format,

@@ -633,15 +633,18 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
     };
 
     let exit = Arc::new(AtomicBool::new(false));
+    let exit_backpressure = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages,
         None,
         exit.clone(),
-        None,
+        exit_backpressure,
         cluster_info,
         snapshot_controller.clone(),
         false,
         0,
+        vec![snapshot_test_config.accounts_dir.clone()],
+        ACCOUNTS_DB_CONFIG_FOR_TESTING.accounts_file_provider,
     );
 
     let accounts_background_service =
@@ -789,9 +792,8 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
     _ = snapshot_packager_service.join();
 }
 
-#[test_case(true)]
-#[test_case(false)]
-fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
+#[test]
+fn test_fastboot_snapshots_teardown() {
     agave_logger::setup();
     const FASTBOOT_SNAPSHOT_INTERVAL_SLOTS: Slot = 4;
     // Queue a few fastboot snapshots to make sure the newest one is processed during teardown
@@ -819,9 +821,7 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         bank_forks.read().unwrap().root(),
     ));
 
-    // Enable or disable backpressure based on the test case parameter
-    let exit_backpressure = exit_backpressure.then(|| Arc::new(AtomicBool::new(false)));
-
+    let exit_backpressure = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages.clone(),
@@ -832,6 +832,8 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         snapshot_controller.clone(),
         false,
         0,
+        vec![snapshot_test_config.accounts_dir.clone()],
+        ACCOUNTS_DB_CONFIG_FOR_TESTING.accounts_file_provider,
     );
 
     let mint_keypair = &snapshot_test_config.genesis_config_info.mint_keypair;
@@ -860,11 +862,17 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         if slot % FASTBOOT_SNAPSHOT_INTERVAL_SLOTS == 0 {
             bank.squash();
 
-            bank.force_flush_accounts_cache();
+            // Flush all but the newest roots, so the snapshot holds both storages and roots still
+            // in the write cache
+            let accounts_db = &bank.rc.accounts.accounts_db;
+            accounts_db.flush_accounts_cache(true, Some(slot - 2));
+            let cached_roots = accounts_db.cached_roots_for_snapshot(slot);
+            assert!(!cached_roots.is_empty());
             let snapshot_package = SnapshotPackage::new(
                 SnapshotKind::Fastboot,
                 &bank,
                 bank.get_snapshot_storages(None),
+                cached_roots,
                 bank.status_cache.read().unwrap().root_slot_deltas(),
             );
             pending_snapshot_packages
@@ -879,18 +887,22 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         }
     }
 
+    // Flush the roots the last snapshot holds, so their slots also have storages that are not in
+    // the snapshot
+    bank_forks
+        .read()
+        .unwrap()
+        .get(LAST_SLOT)
+        .unwrap()
+        .force_flush_accounts_cache();
+
     let bank_snapshots = snapshot_utils::get_bank_snapshots(
         &snapshot_test_config.snapshot_config.bank_snapshots_dir,
     );
 
-    if exit_backpressure.is_none() {
-        // Without backpressure, the fastboot snapshot should be present
-        assert!(!bank_snapshots.is_empty());
-    } else {
-        // With backpressure, the fastboot snapshot will not be written until teardown
-        // is triggered by writing true to exit below
-        assert!(bank_snapshots.is_empty());
-    }
+    // With backpressure, the fastboot snapshot will not be written until teardown
+    // is triggered by writing true to exit below
+    assert!(bank_snapshots.is_empty());
 
     // Stop the background services
     exit.store(true, Ordering::Relaxed);

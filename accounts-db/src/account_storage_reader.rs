@@ -1,7 +1,10 @@
 use {
     crate::{
         account_info::Offset,
+        account_storage::stored_account_info::StoredAccountInfo,
         account_storage_entry::AccountStorageEntry,
+        accounts_cache::SlotCache,
+        accounts_db::AccountsFileId,
         accounts_file::OpenFileForBulkRead,
         append_vec::{AppendVec, AppendVecAccountWriter},
     },
@@ -9,6 +12,7 @@ use {
         buffered_reader::{self, BufReaderWithOverflow, RequiredLenBufFileRead},
         io_setup::IoSetupState,
     },
+    solana_account::ReadableAccount,
     solana_clock::Slot,
     solana_system_interface::MAX_PERMITTED_DATA_LENGTH,
     std::{
@@ -209,6 +213,57 @@ impl<'s, 'r, R: RequiredLenBufFileRead<'s>> AccountStorageReader<'s, 'r, R> {
     }
 }
 
+/// Scans the accounts of a slot cache into an archive writer, as `AccountStorageReader` does for
+/// a storage
+pub struct SlotCacheReader<'a> {
+    id: AccountsFileId,
+    slot_cache: &'a SlotCache,
+}
+
+impl<'a> SlotCacheReader<'a> {
+    pub(crate) fn new(id: AccountsFileId, slot_cache: &'a SlotCache) -> Self {
+        Self { id, slot_cache }
+    }
+
+    /// The id of this slot cache's storage file, in the archive and in the bank snapshot
+    pub fn id(&self) -> AccountsFileId {
+        self.id
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot_cache.slot()
+    }
+
+    pub(crate) fn slot_cache(&self) -> &SlotCache {
+        self.slot_cache
+    }
+
+    /// Returns the number of bytes required to archive this slot cache, in the AppendVec format.
+    pub fn len_for_archive(&self) -> usize {
+        self.slot_cache
+            .iter()
+            .map(|entry| AppendVec::calculate_stored_size(entry.value().data().len()))
+            .sum()
+    }
+
+    /// Writes the accounts as AppendVec archive records.
+    pub fn write_to(self, output: impl Write) -> io::Result<()> {
+        let mut account_writer = AppendVecAccountWriter::new(output);
+        for entry in self.slot_cache.iter() {
+            let account = entry.value();
+            account_writer.write_account(&StoredAccountInfo {
+                pubkey: entry.key(),
+                lamports: account.lamports(),
+                owner: account.owner(),
+                data: account.data(),
+                executable: account.executable(),
+                rent_epoch: account.rent_epoch(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -216,7 +271,9 @@ mod tests {
         crate::{
             ObsoleteAccounts,
             account_storage_entry::AccountStorageEntry,
+            accounts_cache::AccountsCache,
             accounts_file::{self, AccountsFile, AccountsFileProvider},
+            bank_id::BankId,
             utils::create_account_shared_data,
         },
         agave_fs::{FileInfo, buffered_reader::FileBufRead as _, io_setup::IoSetupState},
@@ -777,5 +834,70 @@ mod tests {
             .unwrap();
         assert!(expected_accounts_iter.next().is_none());
         assert_eq!(archived_num_accounts, included_accounts.len());
+    }
+
+    #[test]
+    fn test_slot_cache_reader_write_to() {
+        let slot = 11;
+        let cache = AccountsCache::default();
+        let accounts: HashMap<_, _> = [0, 3, 256 * 1024 + 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, data_len)| {
+                let account = AccountSharedData::from(Account {
+                    lamports: 100 + i as u64,
+                    data: vec![i as u8 + 1; data_len],
+                    owner: Pubkey::new_unique(),
+                    executable: i == 1,
+                    rent_epoch: 42 + i as u64,
+                });
+                (Pubkey::new_unique(), account)
+            })
+            .collect();
+        for (pubkey, account) in &accounts {
+            cache.store(slot, BankId::new(slot), pubkey, account.clone());
+        }
+        let slot_cache = cache.bank_cache(BankId::new(slot)).unwrap();
+
+        let reader = SlotCacheReader::new(7, &slot_cache);
+        assert_eq!(reader.id(), 7);
+        assert_eq!(reader.slot(), slot);
+        let archive_len = reader.len_for_archive();
+        let expected_len: usize = accounts
+            .values()
+            .map(|account| AppendVec::calculate_stored_size(account.data().len()))
+            .sum();
+        assert_eq!(archive_len, expected_len);
+        let mut output_buf = Vec::new();
+        reader.write_to(&mut output_buf).unwrap();
+        assert_eq!(output_buf.len(), archive_len);
+
+        let temp_dir = TempDir::new().unwrap();
+        let archive_path = temp_dir.path().join("archive");
+        fs::write(&archive_path, output_buf).unwrap();
+        let archived_file_info = FileInfo::new_from_path(&archive_path).unwrap();
+        let archived_storage = AccountsFile::open_append_vec(archived_file_info).unwrap();
+        let mut archived_accounts = HashMap::new();
+        archived_storage
+            .scan_accounts(
+                &mut accounts_file::new_scan_accounts_reader(),
+                |_, account| {
+                    let archived = AccountSharedData::from(Account {
+                        lamports: account.lamports,
+                        data: account.data.to_vec(),
+                        owner: *account.owner,
+                        executable: account.executable,
+                        rent_epoch: account.rent_epoch,
+                    });
+                    assert!(
+                        archived_accounts
+                            .insert(*account.pubkey, archived)
+                            .is_none()
+                    );
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert_eq!(archived_accounts, accounts);
     }
 }
