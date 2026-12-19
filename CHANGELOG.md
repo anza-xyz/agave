@@ -107,6 +107,9 @@ Release channels have their own copy of this changelog:
   could be deployed.
 * `solana program close` now returns an error when the account address isn't valid, instead of
   closing every buffer account that matches the authority
+* `solana create-stake-account`, `solana stake-set-lockup` and `solana stake-set-lockup-checked` now
+  return an error when `--lockup-epoch` isn't a valid epoch. Previously the value was ignored, so the
+  stake account was created without an epoch lockup or the lockup epoch was left unchanged.
 
 ### solana-client
 
