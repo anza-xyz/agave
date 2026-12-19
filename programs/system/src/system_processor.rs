@@ -21,7 +21,6 @@ use {
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
     },
-    std::collections::HashSet,
 };
 
 // represents an address that may or may not have been generated
@@ -33,7 +32,7 @@ struct Address {
 }
 
 impl Address {
-    fn is_signer(&self, signers: &HashSet<Pubkey>) -> bool {
+    fn is_signer(&self, signers: &[Pubkey]) -> bool {
         if let Some(base) = self.base {
             signers.contains(&base)
         } else {
@@ -76,7 +75,7 @@ fn allocate(
     account: &mut BorrowedInstructionAccount,
     address: &Address,
     space: u64,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
 ) -> Result<(), InstructionError> {
     if !address.is_signer(signers) {
@@ -118,7 +117,7 @@ fn assign(
     account: &mut BorrowedInstructionAccount,
     address: &Address,
     owner: &Pubkey,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
 ) -> Result<(), InstructionError> {
     // no work to do, just return
@@ -139,7 +138,7 @@ fn allocate_and_assign(
     to_address: &Address,
     space: u64,
     owner: &Pubkey,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
 ) -> Result<(), InstructionError> {
     allocate(to, to_address, space, signers, invoke_context)?;
@@ -154,7 +153,7 @@ fn create_account(
     lamports: u64,
     space: u64,
     owner: &Pubkey,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
     instruction_context: &InstructionContext,
 ) -> Result<(), InstructionError> {
@@ -191,7 +190,7 @@ fn create_account_allow_prefund(
     from_and_lamports: Option<(IndexOfAccount, u64)>,
     space: u64,
     owner: &Pubkey,
-    signers: &HashSet<Pubkey>,
+    signers: &[Pubkey],
     invoke_context: &InvokeContext,
     instruction_context: &InstructionContext,
 ) -> Result<(), InstructionError> {
@@ -326,7 +325,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
 
     trace!("process_instruction: {instruction:?}");
 
-    let signers = instruction_context.get_signers()?;
     match instruction {
         SystemInstruction::CreateAccount {
             lamports,
@@ -346,7 +344,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 lamports,
                 space,
                 &owner,
-                &signers,
+                &instruction_context.get_signers()?,
                 invoke_context,
                 &instruction_context,
             )
@@ -372,7 +370,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 lamports,
                 space,
                 &owner,
-                &signers,
+                &instruction_context.get_signers()?,
                 invoke_context,
                 &instruction_context,
             )
@@ -385,7 +383,13 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 None,
                 invoke_context,
             )?;
-            assign(&mut account, &address, &owner, &signers, invoke_context)
+            assign(
+                &mut account,
+                &address,
+                &owner,
+                &instruction_context.get_signers()?,
+                invoke_context,
+            )
         }
         SystemInstruction::Transfer { lamports } => {
             instruction_context.check_number_of_instruction_accounts(2)?;
@@ -424,7 +428,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 );
                 return Err(SystemError::NonceNoRecentBlockhashes.into());
             }
-            advance_nonce_account(&mut me, &signers, invoke_context)
+            advance_nonce_account(&mut me, &instruction_context.get_signers()?, invoke_context)
         }
         SystemInstruction::WithdrawNonceAccount(lamports) => {
             instruction_context.check_number_of_instruction_accounts(2)?;
@@ -441,7 +445,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 lamports,
                 1,
                 &rent,
-                &signers,
+                &instruction_context.get_signers()?,
                 invoke_context,
                 &instruction_context,
             )
@@ -469,7 +473,12 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         SystemInstruction::AuthorizeNonceAccount(nonce_authority) => {
             instruction_context.check_number_of_instruction_accounts(1)?;
             let mut me = instruction_context.try_borrow_instruction_account(0)?;
-            authorize_nonce_account(&mut me, &nonce_authority, &signers, invoke_context)
+            authorize_nonce_account(
+                &mut me,
+                &nonce_authority,
+                &instruction_context.get_signers()?,
+                invoke_context,
+            )
         }
         SystemInstruction::UpgradeNonceAccount => {
             instruction_context.check_number_of_instruction_accounts(1)?;
@@ -494,7 +503,13 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 None,
                 invoke_context,
             )?;
-            allocate(&mut account, &address, space, &signers, invoke_context)
+            allocate(
+                &mut account,
+                &address,
+                space,
+                &instruction_context.get_signers()?,
+                invoke_context,
+            )
         }
         SystemInstruction::AllocateWithSeed {
             base,
@@ -514,7 +529,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 &address,
                 space,
                 &owner,
-                &signers,
+                &instruction_context.get_signers()?,
                 invoke_context,
             )
         }
@@ -526,7 +541,13 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 Some((&base, &seed, &owner)),
                 invoke_context,
             )?;
-            assign(&mut account, &address, &owner, &signers, invoke_context)
+            assign(
+                &mut account,
+                &address,
+                &owner,
+                &instruction_context.get_signers()?,
+                invoke_context,
+            )
         }
         SystemInstruction::CreateAccountAllowPrefund {
             lamports,
@@ -557,7 +578,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 from_and_lamports,
                 space,
                 &owner,
-                &signers,
+                &instruction_context.get_signers()?,
                 invoke_context,
                 &instruction_context,
             )

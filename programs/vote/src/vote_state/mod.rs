@@ -21,7 +21,6 @@ use {
         instruction_accounts::BorrowedInstructionAccount,
     },
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
-    std::collections::HashSet,
 };
 
 fn get_vote_state_handler_checked(
@@ -53,11 +52,11 @@ fn get_vote_state_handler_checked(
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
 /// but will implicitly withdraw authorization from the previously authorized
 /// key
-pub fn authorize<S: std::hash::BuildHasher, F>(
+pub fn authorize<F>(
     vote_account: &mut BorrowedInstructionAccount,
     authorized: &Pubkey,
     vote_authorize: VoteAuthorize,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     clock: &Clock,
     consume_pop_compute_units: F,
 ) -> Result<(), InstructionError>
@@ -132,10 +131,10 @@ where
 }
 
 /// Update the node_pubkey, requires signature of the authorized voter
-pub fn update_validator_identity<S: std::hash::BuildHasher>(
+pub fn update_validator_identity(
     vote_account: &mut BorrowedInstructionAccount,
     node_pubkey: &Pubkey,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
 ) -> Result<(), InstructionError> {
     let mut vote_state = get_vote_state_handler_checked(vote_account)?;
 
@@ -151,10 +150,10 @@ pub fn update_validator_identity<S: std::hash::BuildHasher>(
 }
 
 /// Update the vote account's commission
-pub fn update_commission<S: std::hash::BuildHasher>(
+pub fn update_commission(
     vote_account: &mut BorrowedInstructionAccount,
     commission: u8,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
 ) -> Result<(), InstructionError> {
     let vote_state_result = get_vote_state_handler_checked(vote_account);
     let mut vote_state = vote_state_result?;
@@ -168,11 +167,11 @@ pub fn update_commission<S: std::hash::BuildHasher>(
 }
 
 /// Update the vote account's commission in basis points (SIMD-0291, SIMD-0123).
-pub fn update_commission_bps<S: std::hash::BuildHasher>(
+pub fn update_commission_bps(
     vote_account: &mut BorrowedInstructionAccount,
     commission_bps: u16,
     kind: CommissionKind,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     block_revenue_sharing_enabled: bool,
 ) -> Result<(), InstructionError> {
     // Per SIMD-0291: BlockRevenue returns InvalidInstructionData unless
@@ -244,12 +243,12 @@ fn validate_and_resolve_collector_key(
 }
 
 /// Update the vote account's commission collector (SIMD-0232).
-pub fn update_commission_collector<S: std::hash::BuildHasher>(
+pub fn update_commission_collector(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
     new_collector_index: IndexOfAccount,
     kind: CommissionKind,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     rent: &Rent,
 ) -> Result<(), InstructionError> {
     let mut vote_account =
@@ -279,12 +278,12 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
 }
 
 /// Deposit delegator rewards into a vote account (SIMD-0123).
-pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
+pub fn deposit_delegator_rewards(
     invoke_context: &mut InvokeContext,
     vote_account_index: IndexOfAccount,
     sender_account_index: IndexOfAccount,
     deposit: u64,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
 ) -> Result<(), InstructionError> {
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
@@ -333,9 +332,9 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
     vote_state.set_vote_account_state(&mut vote_account)
 }
 
-fn verify_authorized_signer<S: std::hash::BuildHasher>(
+fn verify_authorized_signer(
     authorized: &Pubkey,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
 ) -> Result<(), InstructionError> {
     if signers.contains(authorized) {
         Ok(())
@@ -363,12 +362,12 @@ where
 }
 
 /// Withdraw funds from the vote account
-pub fn withdraw<S: std::hash::BuildHasher>(
+pub fn withdraw(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
     lamports: u64,
     to_account_index: IndexOfAccount,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     rent_sysvar: &Rent,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
@@ -439,13 +438,13 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 /// per SIMD-0464 (which delegates to the SIMD-0232 collector checks) and
 /// verifies the BLS proof of possession for the authorized voter BLS pubkey.
 #[allow(clippy::too_many_arguments)]
-pub fn initialize_account_v2<S: std::hash::BuildHasher, F>(
+pub fn initialize_account_v2<F>(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
     vote_init: &VoteInitV2,
     inflation_rewards_collector_index: IndexOfAccount,
     block_revenue_collector_index: IndexOfAccount,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     clock: &Clock,
     rent: &Rent,
     consume_pop_compute_units: F,
@@ -500,10 +499,10 @@ where
 /// Initialize the vote_state for a vote account
 /// Assumes that the account is being init as part of a account creation or balance transfer and
 /// that the transaction must be signed by the staker's keys
-pub fn initialize_account<S: std::hash::BuildHasher>(
+pub fn initialize_account(
     vote_account: &mut BorrowedInstructionAccount,
     vote_init: &VoteInit,
-    signers: &HashSet<Pubkey, S>,
+    signers: &[Pubkey],
     clock: &Clock,
 ) -> Result<(), InstructionError> {
     VoteStateHandler::check_vote_account_v4_length(vote_account)?;

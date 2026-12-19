@@ -14,7 +14,6 @@ use {
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
     solana_vote_interface::{instruction::VoteInstruction, program::id, state::VoteAuthorize},
-    std::collections::HashSet,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -32,25 +31,26 @@ where
     F: FnOnce() -> Result<(), InstructionError>,
 {
     let clock = get_sysvar_with_account_check::clock(invoke_context, instruction_context, 1)?;
-    let mut expected_authority_keys: HashSet<Pubkey> = HashSet::default();
-    if instruction_context.is_instruction_account_signer(2)? {
+    let expected_authority_key = if instruction_context.is_instruction_account_signer(2)? {
         let base_pubkey = instruction_context.get_key_of_instruction_account(2)?;
         // The conversion from `PubkeyError` to `InstructionError` through
         // num-traits is incorrect, but it's the existing behavior.
-        expected_authority_keys.insert(
+        Some(
             Pubkey::create_with_seed(
                 base_pubkey,
                 current_authority_derived_key_seed,
                 current_authority_derived_key_owner,
             )
             .map_err(|e| e as u64)?,
-        );
+        )
+    } else {
+        None
     };
     vote_state::authorize(
         vote_account,
         new_authority,
         authorization_type,
-        &expected_authority_keys,
+        expected_authority_key.as_slice(),
         &clock,
         consume_pop_compute_units,
     )
