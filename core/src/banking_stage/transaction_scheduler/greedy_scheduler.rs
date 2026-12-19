@@ -1,6 +1,7 @@
 use {
     super::{
-        scheduler::{Scheduler, SchedulingSummary},
+        in_flight_tracker::InFlightTracker,
+        scheduler::{Scheduler, SchedulingBudget, SchedulingSummary},
         scheduler_common::{
             SchedulingCommon, TransactionSchedulingError, TransactionSchedulingInfo, select_thread,
         },
@@ -10,7 +11,9 @@ use {
         transaction_state_container::StateContainer,
     },
     crate::banking_stage::{
-        consumer::{ENTRY_OVERHEAD_BYTES, TARGET_NUM_TRANSACTIONS_PER_BATCH},
+        consumer::{
+            ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD, TARGET_NUM_TRANSACTIONS_PER_BATCH,
+        },
         scheduler_messages::{ConsumeWork, FinishedConsumeWork},
     },
     agave_scheduling_utils::thread_aware_account_locks::{
@@ -18,7 +21,7 @@ use {
     },
     crossbeam_channel::{Receiver, Sender},
     solana_clock::Slot,
-    solana_cost_model::block_cost_limits::MAX_BLOCK_UNITS,
+    solana_cost_model::{block_cost_limits::MAX_BLOCK_UNITS, transaction_cost::TrackedCost},
     solana_ledger::shred::get_data_shred_bytes_per_batch_typical,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     std::num::Saturating,
@@ -29,6 +32,46 @@ use {
 // maximum transaction size (4096 / ~13% batch size).
 const DEFAULT_TARGET_ENTRY_BYTES_PER_BATCH: u64 =
     get_data_shred_bytes_per_batch_typical() * 15 / 100;
+
+impl SchedulingBudget {
+    fn subtract_in_flight(&mut self, tracker: &InFlightTracker) {
+        self.compute_units = self
+            .compute_units
+            .saturating_sub(tracker.cus_in_flight_per_thread().iter().sum());
+        // The bank may already have reserved some in-flight bytes. Count both
+        // until completion so unreserved batches cannot overshoot the target.
+        self.allocated_accounts_data_size = self
+            .allocated_accounts_data_size
+            .saturating_sub(tracker.allocation_in_flight());
+        self.entry_bytes = self
+            .entry_bytes
+            .saturating_sub(tracker.entry_bytes_in_flight());
+    }
+
+    fn can_schedule(&self) -> bool {
+        // CU pacing allows the last transaction to exceed the target so we
+        // don't skip higher-priority transactions in favor of cheaper ones.
+        self.compute_units > 0 && self.entry_bytes > SERIALIZED_ENTRIES_OVERHEAD
+    }
+
+    fn fits(&self, cost: &TrackedCost, transaction_bytes: u64) -> bool {
+        // Leave room for a new batch before choosing a thread and locking accounts.
+        cost.allocated_accounts_data_size <= self.allocated_accounts_data_size
+            && transaction_bytes.saturating_add(SERIALIZED_ENTRIES_OVERHEAD) <= self.entry_bytes
+    }
+
+    fn charge_batch_overhead(&mut self) {
+        self.entry_bytes = self.entry_bytes.saturating_sub(SERIALIZED_ENTRIES_OVERHEAD);
+    }
+
+    fn charge(&mut self, cost: &TrackedCost, transaction_bytes: u64) {
+        self.compute_units = self.compute_units.saturating_sub(cost.cost);
+        self.allocated_accounts_data_size = self
+            .allocated_accounts_data_size
+            .saturating_sub(cost.allocated_accounts_data_size);
+        self.entry_bytes = self.entry_bytes.saturating_sub(transaction_bytes);
+    }
+}
 
 pub(crate) struct GreedySchedulerConfig {
     pub target_scheduled_cus: u64,
@@ -84,16 +127,9 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         &mut self,
         container: &mut S,
         slot: Slot,
-        budget: u64,
+        mut remaining: SchedulingBudget,
     ) -> Result<SchedulingSummary, SchedulerError> {
-        // Subtract any in-flight compute units from the budget.
-        let mut budget = budget.saturating_sub(
-            self.common
-                .in_flight_tracker
-                .cus_in_flight_per_thread()
-                .iter()
-                .sum(),
-        );
+        remaining.subtract_in_flight(&self.common.in_flight_tracker);
 
         let starting_queue_size = container.queue_size();
         let starting_buffer_size = container.buffer_size();
@@ -131,7 +167,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
         let mut num_unschedulable_conflicts: usize = 0;
         let mut num_unschedulable_threads: usize = 0;
 
-        while budget > 0
+        while remaining.can_schedule()
             && num_scanned < self.config.max_scanned_transactions_per_scheduling_pass
             && !schedulable_threads.is_empty()
             && !container.is_empty()
@@ -147,6 +183,13 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
             let Some(transaction_state) = container.get_mut_transaction_state(id.id) else {
                 panic!("transaction state must exist")
             };
+
+            let cost = transaction_state.cost();
+            let transaction_bytes = transaction_state.transaction().serialized_size() as u64;
+            if !remaining.fits(&cost, transaction_bytes) {
+                self.unschedulables.push(id);
+                continue;
+            }
 
             // Now check if the transaction can actually be scheduled.
             match try_schedule_transaction(
@@ -175,14 +218,16 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                     thread_id,
                     transaction,
                     max_age,
-                    cost,
                 }) => {
-                    let transaction_bytes = transaction.serialized_size() as u64;
                     if self.common.batches.entry_bytes()[thread_id] + transaction_bytes
                         > self.config.target_entry_bytes_per_batch
                     {
                         num_sent += self.common.send_batches(slot)?;
                     }
+                    if self.common.batches.transactions()[thread_id].is_empty() {
+                        remaining.charge_batch_overhead();
+                    }
+                    remaining.charge(&cost, transaction_bytes);
 
                     num_scheduled += 1;
                     self.common.batches.add_transaction_to_batch(
@@ -193,7 +238,6 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                         cost,
                         transaction_bytes,
                     );
-                    budget = budget.saturating_sub(cost);
 
                     // If a hard batch target is reached, send all the batches.
                     if self.common.batches.transactions()[thread_id].len()
@@ -277,13 +321,11 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
     };
 
     let (transaction, max_age) = transaction_state.take_transaction_for_scheduling();
-    let cost = transaction_state.cost();
 
     Ok(TransactionSchedulingInfo {
         thread_id,
         transaction,
         max_age,
-        cost,
     })
 }
 
@@ -314,6 +356,11 @@ mod test {
     };
 
     const TEST_SLOT: Slot = 42;
+    const UNLIMITED_BUDGET: SchedulingBudget = SchedulingBudget {
+        compute_units: u64::MAX,
+        allocated_accounts_data_size: u64::MAX,
+        entry_bytes: u64::MAX,
+    };
 
     #[allow(clippy::type_complexity)]
     fn create_test_frame(
@@ -411,7 +458,7 @@ mod test {
         let mut container = create_container([(&Keypair::new(), &[programdata], 1, 1)]);
         container.insert_new_transaction(transaction, MaxAge::MAX, 2, 5000);
         let summary = scheduler
-            .schedule(&mut container, TEST_SLOT, u64::MAX)
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(summary.num_scheduled, 1);
         assert_eq!(summary.num_unschedulable_threads, 1);
@@ -428,7 +475,7 @@ mod test {
         assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
         assert_eq!(
             scheduler
-                .schedule(&mut container, TEST_SLOT, u64::MAX)
+                .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
                 .unwrap()
                 .num_scheduled,
             1
@@ -471,11 +518,7 @@ mod test {
 
         drop(work_receivers); // explicitly drop receivers
         assert_matches!(
-            scheduler.schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            ),
+            scheduler.schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET),
             Err(SchedulerError::DisconnectedSendChannel(_))
         );
     }
@@ -490,11 +533,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 2);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -511,14 +550,156 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                0, // zero budget
-            )
+            .schedule(&mut container, TEST_SLOT, SchedulingBudget::default())
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 0);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
+    }
+
+    #[test]
+    fn test_schedule_soft_compute_budget() {
+        let (mut scheduler, receivers, _finished) =
+            create_test_frame(1, GreedySchedulerConfig::default());
+        let mut container = create_container([
+            (&Keypair::new(), &[Pubkey::new_unique()], 1, 1),
+            (&Keypair::new(), &[Pubkey::new_unique()], 1, 2),
+        ]);
+        let budget = SchedulingBudget {
+            compute_units: 1,
+            ..UNLIMITED_BUDGET
+        };
+
+        // Both transactions cost 5,000 CUs. Only the higher-priority one should run.
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [1]);
+
+        // Its in-flight cost exhausts the next pass's budget.
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+        assert_eq!(container.queue_size(), 1);
+    }
+
+    #[test]
+    fn test_schedule_allocation_budget() {
+        let (mut scheduler, receivers, finished) =
+            create_test_frame(1, GreedySchedulerConfig::default());
+        let mut container = create_container([(&Keypair::new(), &[Pubkey::new_unique()], 1, 1)]);
+        for priority in [2, 3] {
+            let transaction =
+                prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1, priority);
+            let id = container.insert_map_only(TransactionState::new(
+                transaction,
+                MaxAge::MAX,
+                priority,
+                TrackedCost {
+                    cost: 5_000,
+                    allocated_accounts_data_size: 100,
+                },
+            ));
+            container.push_ids_into_queue(std::iter::once(id));
+        }
+
+        let budget = SchedulingBudget {
+            allocated_accounts_data_size: 100,
+            ..UNLIMITED_BUDGET
+        };
+        let initial_budget = SchedulingBudget {
+            allocated_accounts_data_size: 99,
+            ..budget
+        };
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, initial_budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [0]);
+        assert_eq!(container.queue_size(), 2);
+
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        let work = receivers[0].try_recv().unwrap();
+        assert_eq!(work.ids, [2]);
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+        assert_eq!(container.queue_size(), 1);
+
+        finished
+            .send(FinishedConsumeWork {
+                work,
+                retryable_indexes: vec![],
+            })
+            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [1]);
+    }
+
+    #[test]
+    fn test_schedule_entry_bytes_budget() {
+        let (mut scheduler, receivers, finished) =
+            create_test_frame(1, GreedySchedulerConfig::default());
+        let small = prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1, 1);
+        let large = prioritized_tranfers(
+            &Keypair::new(),
+            [Pubkey::new_unique(), Pubkey::new_unique()],
+            1,
+            2,
+        );
+        let small_bytes =
+            (small.serialized_size() as u64).saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
+        let large_bytes =
+            (large.serialized_size() as u64).saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
+        let mut container = TransactionStateContainer::with_capacity(2);
+        container.insert_new_transaction(small, MaxAge::MAX, 1, 5_000);
+        container.insert_new_transaction(large, MaxAge::MAX, 2, 5_000);
+
+        let mut budget = SchedulingBudget {
+            entry_bytes: small_bytes.saturating_sub(1),
+            ..UNLIMITED_BUDGET
+        };
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+
+        budget.entry_bytes = small_bytes;
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        let work = receivers[0].try_recv().unwrap();
+        assert_eq!(work.ids, [0]);
+
+        budget.entry_bytes = large_bytes;
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 0);
+        assert_eq!(container.queue_size(), 1);
+
+        finished
+            .send(FinishedConsumeWork {
+                work,
+                retryable_indexes: vec![],
+            })
+            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
+        let summary = scheduler
+            .schedule(&mut container, TEST_SLOT, budget)
+            .unwrap();
+        assert_eq!(summary.num_scheduled, 1);
+        assert_eq!(receivers[0].try_recv().unwrap().ids, [1]);
     }
 
     #[test]
@@ -536,11 +717,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 1);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -562,11 +739,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 1);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -588,11 +761,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 2);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -618,7 +787,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, u64::MAX)
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 3);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -647,11 +816,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 2);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -666,11 +831,7 @@ mod test {
             create_container((0..4).map(|i| (Keypair::new(), [Pubkey::new_unique()], 1, i)));
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 4);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 0);
@@ -706,11 +867,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 3);
         assert_eq!(scheduling_summary.num_unschedulable_conflicts, 1);
@@ -742,11 +899,7 @@ mod test {
         ]);
 
         let scheduling_summary = scheduler
-            .schedule(
-                &mut container,
-                TEST_SLOT,
-                u64::MAX, // no budget
-            )
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 3);
         assert_eq!(scheduling_summary.num_unschedulable_threads, 3);
