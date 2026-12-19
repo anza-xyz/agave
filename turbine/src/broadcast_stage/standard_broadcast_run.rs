@@ -178,7 +178,6 @@ impl StandardBroadcastRun {
         self.num_batches = 0;
 
         process_stats.receive_elapsed = 0;
-        process_stats.coalesce_elapsed = 0;
 
         Ok(())
     }

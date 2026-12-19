@@ -59,8 +59,7 @@ const _: () = const {
 const CLUSTER_NODES_CACHE_NUM_EPOCH_CAP: usize = MAX_LEADER_SCHEDULE_STAKES as usize;
 const CLUSTER_NODES_CACHE_TTL: Duration = Duration::from_secs(5);
 
-// Capacity in batches. One batch typically packs 1-2 FEC sets worth of bytes
-// (see get_target_batch_bytes_default), so this is at least 4 slots' worth of
+// Each batch consumes at least one FEC set, so this is at least 4 slots' worth of
 // broadcast traffic. Filling the channel means the consumer (blockstore record
 // or socket transmit) has fallen at least 4 slots behind, which means we've
 // been skipped already.
@@ -634,14 +633,13 @@ pub mod test {
             slot = bank.slot();
             let ticks = create_ticks(max_tick_height - start_tick_height, 0, Hash::default());
             for (i, tick) in ticks.into_iter().enumerate() {
+                let tick_height = start_tick_height + i as u64 + 1;
+                let message = RecorderMessage::Entry {
+                    entry: tick,
+                    ends_batch: tick_height == max_tick_height,
+                };
                 entry_sender
-                    .send((
-                        bank.clone(),
-                        (
-                            RecorderMessage::Entry(tick),
-                            start_tick_height + i as u64 + 1,
-                        ),
-                    ))
+                    .send((bank.clone(), (message, tick_height)))
                     .expect("Expect successful send to broadcast service");
             }
         }
