@@ -102,6 +102,8 @@ Release channels have their own copy of this changelog:
 * Added `solana blockhash`, which prints the latest blockhash at the configured commitment so it can be passed to `--blockhash` when signing offline. `--output json` also returns the last valid block height.
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* `airdrop --output json` and `--output json-compact` now print a single JSON object with the
+  signature, without the "Requesting airdrop" status line and the plain-text balance
 * `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
   upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
   could be deployed.
