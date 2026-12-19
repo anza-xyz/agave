@@ -21,6 +21,14 @@ use {
     std::{collections::HashMap, error, io, path::PathBuf, rc::Rc, time::Duration},
 };
 
+fn load_config(config_file: &str) -> Result<Config, Box<dyn error::Error>> {
+    match Config::load(config_file) {
+        Ok(config) => Ok(config),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(err) => Err(format!("Failed to load config file {config_file}: {err}").into()),
+    }
+}
+
 fn parse_settings(matches: &ArgMatches<'_>) -> Result<bool, Box<dyn error::Error>> {
     let parse_args = match matches.subcommand() {
         ("config", Some(matches)) => {
@@ -32,7 +40,7 @@ fn parse_settings(matches: &ArgMatches<'_>) -> Result<bool, Box<dyn error::Error
                 ))?;
                 return Ok(false);
             };
-            let mut config = Config::load(config_file).unwrap_or_default();
+            let mut config = load_config(config_file)?;
 
             match matches.subcommand() {
                 ("get", Some(subcommand_matches)) => {
@@ -147,7 +155,7 @@ pub fn parse_args<'a>(
     wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
 ) -> Result<(CliConfig<'a>, CliSigners), Box<dyn error::Error>> {
     let config = if let Some(config_file) = matches.value_of("config_file") {
-        Config::load(config_file).unwrap_or_default()
+        load_config(config_file)?
     } else {
         Config::default()
     };
@@ -276,4 +284,16 @@ fn is_broken_pipe(err: &(dyn error::Error + 'static)) -> bool {
         source = err.source();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, tempfile::tempdir};
+
+    #[test]
+    fn test_load_config_rejects_directory() {
+        let directory = tempdir().unwrap();
+        let config_file = directory.path().to_str().unwrap();
+        assert!(load_config(config_file).is_err());
+    }
 }
