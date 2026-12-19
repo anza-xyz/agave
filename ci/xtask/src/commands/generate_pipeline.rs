@@ -221,6 +221,7 @@ impl PullRequestPipelineFlags {
                 || changed_files.iter().any(|file| {
                     file == ".config/nextest.toml"
                         || file == "dev-bins/.config/nextest.toml"
+                        || file.ends_with(".so")
                         || file.ends_with("ci/stable/run-partition.sh")
                         || file.ends_with("ci/stable/common.sh")
                         || file.ends_with("ci/common/shared-functions.sh")
@@ -758,6 +759,21 @@ mod tests {
         assert!(f.shuttle);
         assert!(f.coverage);
         assert!(f.xdp_tests);
+    }
+
+    #[test]
+    fn test_program_binary_changes_trigger_stable_tests() {
+        for file in [
+            "cli/tests/fixtures/noop.so",
+            "program-binaries/src/programs/spl_memo-1.0.0.so",
+            "programs/bpf_loader/test_elfs/out/noop_aligned.so",
+            "svm/tests/example-programs/hello-solana/hello_solana_program.so",
+        ] {
+            let f = flags(&[file]);
+            assert!(f.stable, "{file}");
+            assert!(!f.stable_sbf);
+            assert!(!f.local_cluster);
+        }
     }
 
     #[test]
