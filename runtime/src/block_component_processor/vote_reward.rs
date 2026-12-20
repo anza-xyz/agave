@@ -28,12 +28,8 @@ pub enum CalcVoteRewardUpdateVoteStatesError {
     AllocateAccounts(#[from] AllocateAccountsError),
     #[error("Processing reward state failed with {0}")]
     RewardStateTryNew(#[from] RewardStateTryNewError),
-    #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
-    MissingRewardSlotValidator {
-        pubkey: Pubkey,
-        reward_slot: Slot,
-        bank_slot: Slot,
-    },
+    #[error("Updating account failed with {0} fatal error")]
+    UpdateAccount(#[from] UpdateFatalError),
 }
 
 /// Different types of error that happen when allocating memory for storing updated accounts.
@@ -62,36 +58,33 @@ pub enum RewardStateTryNewError {
     MissingEpochInflationState { bank_slot: Slot },
 }
 
-/// Errors that can happen when updating vote accounts while processing the reward cert.
-///
-/// Errors can be fatal (i.e. bank processing should fail) or non-fatal (bank processing can continue)
+/// Fatal or non fatal errors that can happen when updating accounts.
 #[derive(Debug, Error)]
-enum RewardStateUpdateAccountError {
+enum UpdateError {
+    #[error("updating account failed with {0} fatal")]
+    Fatal(#[from] UpdateFatalError),
+    #[error("updating account failed with {0} non-fatal error")]
+    NonFatal(#[from] UpdateNonFatalError),
+}
+
+/// Different types of non-fatal errors when updating accounts.
+#[derive(Debug, Error)]
+enum UpdateNonFatalError {
+    #[error("account not found")]
+    AccountNotFound,
+}
+
+/// Fatal errors that can happen when updating vote accounts.
+///
+/// These erros should cause the bank processing to fail.
+#[derive(Debug, Error)]
+pub enum UpdateFatalError {
     #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
     MissingRewardSlotValidator {
         pubkey: Pubkey,
         reward_slot: Slot,
         bank_slot: Slot,
     },
-}
-
-impl RewardStateUpdateAccountError {
-    /// Returns `Some(CalcVoteRewardUpdateVoteStatesError)` if the error is fatal.
-    fn into_fatal(self) -> Option<CalcVoteRewardUpdateVoteStatesError> {
-        match self {
-            Self::MissingRewardSlotValidator {
-                pubkey,
-                reward_slot,
-                bank_slot,
-            } => Some(
-                CalcVoteRewardUpdateVoteStatesError::MissingRewardSlotValidator {
-                    pubkey,
-                    reward_slot,
-                    bank_slot,
-                },
-            ),
-        }
-    }
 }
 
 /// Data needed to operate on `VoteStateHandler`.
@@ -252,14 +245,15 @@ impl<'a> RewardState<'a> {
         &self,
         validator: Pubkey,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<u64, RewardStateUpdateAccountError> {
-        let (reward_slot_validator_stake, _) = self.accounts.get(&validator).ok_or(
-            RewardStateUpdateAccountError::MissingRewardSlotValidator {
-                pubkey: validator,
-                reward_slot: self.reward_slot,
-                bank_slot: self.bank_slot,
-            },
-        )?;
+    ) -> Result<u64, UpdateFatalError> {
+        let (reward_slot_validator_stake, _) =
+            self.accounts
+                .get(&validator)
+                .ok_or(UpdateFatalError::MissingRewardSlotValidator {
+                    pubkey: validator,
+                    reward_slot: self.reward_slot,
+                    bank_slot: self.bank_slot,
+                })?;
         let (validator_reward, leader_reward) = calculate_reward(
             &self.epoch_inflation_state,
             self.total_stake,
@@ -278,7 +272,7 @@ impl<'a> RewardState<'a> {
         &self,
         vote_state: &mut VoteState,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<bool, RewardStateUpdateAccountError> {
+    ) -> Result<(), UpdateError> {
         if self.reward_validators.contains(&vote_state.vote_pubkey) {
             self.update_votes(vote_state);
             let reward =
@@ -290,9 +284,9 @@ impl<'a> RewardState<'a> {
                     reward,
                 );
             };
-            Ok(true)
+            Ok(())
         } else {
-            Ok(false)
+            Err(UpdateError::NonFatal(UpdateNonFatalError::AccountNotFound))
         }
     }
 
@@ -333,16 +327,15 @@ impl<'a> FinalCertState<'a> {
     }
 
     /// Updates the `root_slot` and the `votes` fields in the `VoteStateHandler`.
-    #[must_use]
-    fn update_account(&self, vote_state: &mut VoteState) -> bool {
+    fn update_account(&self, vote_state: &mut VoteState) -> Result<(), UpdateError> {
         if self.signers.contains(&vote_state.vote_pubkey) {
             vote_state.maybe_update_root(self.final_slot);
             // If a validator is included in the finalization cert, it must have voted for it.
             // So even if the reward cert is absent, we can still update votes.
             vote_state.maybe_update_votes(self.final_slot, self.final_slot_timestamp_ns);
-            true
+            Ok(())
         } else {
-            false
+            Err(UpdateError::NonFatal(UpdateNonFatalError::AccountNotFound))
         }
     }
 }
@@ -395,38 +388,24 @@ fn update_accounts(
         let Some(mut vote_state) = VoteState::try_new(vote_accounts, validator) else {
             continue;
         };
-        let account_updated = match (reward_state, final_cert_state) {
-            (None, None) => false,
-            (Some(state), None) => {
-                let res = state.update_account(&mut vote_state, &mut leader_reward);
-                match res {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        if let Some(fatal_err) = err.into_fatal() {
-                            return Err(fatal_err);
-                        }
-                        false
-                    }
-                }
-            }
+        let res = match (reward_state, final_cert_state) {
+            (None, None) => Ok(()),
+            (Some(state), None) => state.update_account(&mut vote_state, &mut leader_reward),
             (None, Some(state)) => state.update_account(&mut vote_state),
-            (Some(reward_state), Some(final_state)) => {
-                let res = reward_state.update_account(&mut vote_state, &mut leader_reward);
-                let reward_updated = match res {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        if let Some(fatal_err) = err.into_fatal() {
-                            return Err(fatal_err);
-                        }
-                        false
-                    }
-                };
-                let final_cert_updated = final_state.update_account(&mut vote_state);
-                reward_updated || final_cert_updated
-            }
+            (Some(reward_state), Some(final_state)) => reward_state
+                .update_account(&mut vote_state, &mut leader_reward)
+                .and_then(|()| final_state.update_account(&mut vote_state)),
         };
-        if account_updated {
-            updated_accounts.insert(vote_state.vote_pubkey, vote_state);
+        match res {
+            Ok(()) => {
+                updated_accounts.insert(vote_state.vote_pubkey, vote_state);
+            }
+            Err(UpdateError::Fatal(err)) => {
+                return Err(err.into());
+            }
+            Err(UpdateError::NonFatal(err)) => {
+                info!("updating account for validator {validator} failed with {err}");
+            }
         }
     }
 
