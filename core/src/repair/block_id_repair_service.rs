@@ -99,42 +99,93 @@ impl OutgoingMessage {
 
 /// We prioritize requests with lower slot #s,
 /// and then prefer metadata requests before shred requests.
+/// Remaining fields are compared deterministically so `Ord` is a total order
+/// consistent with the derived `PartialEq`, `Eq`, and `Hash`.
 impl Ord for OutgoingMessage {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use {
-            BlockIdRepairType::*, OutgoingMessage::*, ShredRepairType::ShredForBlockId,
+            BlockIdRepairType::{FecSetRoot, ParentAndFecSetCount},
+            OutgoingMessage::{Metadata, Shred},
+            ShredRepairType::{HighestShred, Orphan, ShredForBlockId},
             std::cmp::Ordering,
         };
 
-        if self.slot() != other.slot() {
-            // lower slot is higher priority
-            return other.slot().cmp(&self.slot());
-        }
+        other
+            .slot()
+            .cmp(&self.slot())
+            .then_with(|| match (self, other) {
+                // prioritize metadata requests
+                (Metadata(_), Shred(_)) => Ordering::Greater,
+                (Shred(_), Metadata(_)) => Ordering::Less,
 
-        match (&self, &other) {
-            // prioritize metadata requests
-            (Metadata(_), Shred(_)) => Ordering::Greater,
-            (Shred(_), Metadata(_)) => Ordering::Less,
+                // prioritize top level metadata request, then break ties on block_id
+                (
+                    Metadata(ParentAndFecSetCount { block_id: a, .. }),
+                    Metadata(ParentAndFecSetCount { block_id: b, .. }),
+                ) => a.as_bytes().cmp(b.as_bytes()),
+                (Metadata(ParentAndFecSetCount { .. }), Metadata(FecSetRoot { .. })) => {
+                    Ordering::Greater
+                }
+                (Metadata(FecSetRoot { .. }), Metadata(ParentAndFecSetCount { .. })) => {
+                    Ordering::Less
+                }
 
-            // prioritize top level metadata request
-            (Metadata(ParentAndFecSetCount { .. }), _) => Ordering::Greater,
-            (_, Metadata(ParentAndFecSetCount { .. })) => Ordering::Less,
+                // prioritize lower FEC set indices, then break ties on remaining fields
+                (
+                    Metadata(FecSetRoot {
+                        block_id: block_id_a,
+                        fec_set_index: index_a,
+                        fec_set_count: count_a,
+                        ..
+                    }),
+                    Metadata(FecSetRoot {
+                        block_id: block_id_b,
+                        fec_set_index: index_b,
+                        fec_set_count: count_b,
+                        ..
+                    }),
+                ) => index_b
+                    .cmp(index_a)
+                    .then_with(|| block_id_a.as_bytes().cmp(block_id_b.as_bytes()))
+                    .then_with(|| count_a.cmp(count_b)),
 
-            // prioritize lower shred indices
-            (
-                Metadata(FecSetRoot {
-                    fec_set_index: a, ..
-                }),
-                Metadata(FecSetRoot {
-                    fec_set_index: b, ..
-                }),
-            ) => b.cmp(a),
-            (Shred(ShredForBlockId { index: a, .. }), Shred(ShredForBlockId { index: b, .. })) => {
-                b.cmp(a)
-            }
+                // prioritize lower shred indices, then break ties on remaining fields
+                (
+                    Shred(ShredForBlockId {
+                        index: index_a,
+                        fec_set_merkle_root: root_a,
+                        block_id: block_id_a,
+                        ..
+                    }),
+                    Shred(ShredForBlockId {
+                        index: index_b,
+                        fec_set_merkle_root: root_b,
+                        block_id: block_id_b,
+                        ..
+                    }),
+                ) => index_b
+                    .cmp(index_a)
+                    .then_with(|| block_id_a.as_bytes().cmp(block_id_b.as_bytes()))
+                    .then_with(|| root_a.as_bytes().cmp(root_b.as_bytes())),
 
-            _ => Ordering::Equal,
-        }
+                // Keep all other shred repair variants totally ordered and consistent with Eq.
+                // (Slots are already equal here.)
+                (Shred(Orphan(_)), Shred(Orphan(_))) => Ordering::Equal,
+                (Shred(Orphan(_)), Shred(_)) => Ordering::Less,
+                (Shred(_), Shred(Orphan(_))) => Ordering::Greater,
+                (Shred(HighestShred(_, a)), Shred(HighestShred(_, b))) => a.cmp(b),
+                (Shred(HighestShred(_, _)), Shred(_)) => Ordering::Less,
+                (Shred(_), Shred(HighestShred(_, _))) => Ordering::Greater,
+                (Shred(ShredRepairType::Shred(_, a)), Shred(ShredRepairType::Shred(_, b))) => {
+                    a.cmp(b)
+                }
+                (Shred(ShredRepairType::Shred(_, _)), Shred(ShredForBlockId { .. })) => {
+                    Ordering::Less
+                }
+                (Shred(ShredForBlockId { .. }), Shred(ShredRepairType::Shred(_, _))) => {
+                    Ordering::Greater
+                }
+            })
     }
 }
 
@@ -2012,5 +2063,125 @@ mod tests {
             slot,
             block_id: block_ids[MAX_ALTERNATE_BLOCKS_PER_SLOT]
         }));
+    }
+
+    #[test]
+    fn test_outgoing_message_ord_eq_consistency() {
+        use {crate::repair::serve_repair::FecSetRoot, solana_hash::Hash, std::cmp::Ordering};
+
+        let block_id_a = BlockId::from(Hash::new_from_array([1; 32]));
+        let block_id_b = BlockId::from(Hash::new_from_array([2; 32]));
+        let root_a = FecSetRoot::from(Hash::new_from_array([3; 32]));
+        let root_b = FecSetRoot::from(Hash::new_from_array([4; 32]));
+
+        let slot1_parent_a = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
+            slot: 1,
+            block_id: block_id_a,
+        });
+        let slot1_parent_b = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
+            slot: 1,
+            block_id: block_id_b,
+        });
+        let slot1_fec_0_a_c1 = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
+            slot: 1,
+            block_id: block_id_a,
+            fec_set_index: 0,
+            fec_set_count: 1,
+        });
+        let slot1_fec_0_a_c2 = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
+            slot: 1,
+            block_id: block_id_a,
+            fec_set_index: 0,
+            fec_set_count: 2,
+        });
+        let slot1_fec_0_b_c1 = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
+            slot: 1,
+            block_id: block_id_b,
+            fec_set_index: 0,
+            fec_set_count: 1,
+        });
+        let slot1_fec_1_a = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
+            slot: 1,
+            block_id: block_id_a,
+            fec_set_index: 1,
+            fec_set_count: 1,
+        });
+        let slot1_shred_0_a_r1 = OutgoingMessage::Shred(ShredRepairType::ShredForBlockId {
+            slot: 1,
+            index: 0,
+            fec_set_merkle_root: root_a,
+            block_id: block_id_a,
+        });
+        let slot1_shred_0_a_r2 = OutgoingMessage::Shred(ShredRepairType::ShredForBlockId {
+            slot: 1,
+            index: 0,
+            fec_set_merkle_root: root_b,
+            block_id: block_id_a,
+        });
+        let slot1_shred_0_b_r1 = OutgoingMessage::Shred(ShredRepairType::ShredForBlockId {
+            slot: 1,
+            index: 0,
+            fec_set_merkle_root: root_a,
+            block_id: block_id_b,
+        });
+        let slot1_shred_1_a = OutgoingMessage::Shred(ShredRepairType::ShredForBlockId {
+            slot: 1,
+            index: 1,
+            fec_set_merkle_root: root_a,
+            block_id: block_id_a,
+        });
+        let slot1_orphan = OutgoingMessage::Shred(ShredRepairType::Orphan(1));
+        let slot1_highest = OutgoingMessage::Shred(ShredRepairType::HighestShred(1, 0));
+        let slot1_shred = OutgoingMessage::Shred(ShredRepairType::Shred(1, 0));
+        let slot2_parent_a = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
+            slot: 2,
+            block_id: block_id_a,
+        });
+
+        // Verify priority order is preserved.
+        assert!(slot1_parent_a > slot2_parent_a);
+        assert!(slot1_parent_a > slot1_fec_0_a_c1);
+        assert!(slot1_fec_0_a_c1 > slot1_fec_1_a);
+        assert!(slot1_fec_1_a > slot1_shred_0_a_r1);
+        assert!(slot1_shred_0_a_r1 > slot1_shred_1_a);
+
+        // Verify reflexivity, antisymmetry, and Ord/Eq consistency across all messages.
+        let messages = [
+            slot1_parent_a,
+            slot1_parent_b,
+            slot1_fec_0_a_c1,
+            slot1_fec_0_a_c2,
+            slot1_fec_0_b_c1,
+            slot1_fec_1_a,
+            slot1_shred_0_a_r1,
+            slot1_shred_0_a_r2,
+            slot1_shred_0_b_r1,
+            slot1_shred_1_a,
+            slot1_orphan,
+            slot1_highest,
+            slot1_shred,
+            slot2_parent_a,
+        ];
+        for (i, a) in messages.iter().enumerate() {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for (j, b) in messages.iter().enumerate() {
+                assert_eq!(a.cmp(b), b.cmp(a).reverse());
+                assert_eq!(a.cmp(b) == Ordering::Equal, a == b);
+                assert_eq!(a == b, i == j);
+            }
+        }
+
+        // Verify transitivity on all triples.
+        for a in &messages {
+            for b in &messages {
+                if a.cmp(b) == Ordering::Less {
+                    for c in &messages {
+                        if b.cmp(c) == Ordering::Less {
+                            assert_eq!(a.cmp(c), Ordering::Less);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
