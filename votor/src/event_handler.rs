@@ -39,6 +39,7 @@ use {
     },
     solana_signer::Signer,
     solana_validator_exit::Exit,
+    solana_vote_keys::NodePubkey,
     std::{
         collections::{BTreeMap, BTreeSet},
         sync::{
@@ -302,7 +303,7 @@ impl EventHandler {
                 debug_assert!(bank.is_frozen());
                 let now = Instant::now();
                 let event = ConsensusMetricsEvent::ReplayCompleted {
-                    leader: *bank.leader_id(),
+                    leader: NodePubkey(*bank.leader_id()),
                     slot,
                 };
                 nonblocking_send(
