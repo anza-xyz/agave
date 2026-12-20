@@ -18,12 +18,6 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 agave-unstable-api = []
 
-[dependencies]
-libc = { workspace = true }
-log = { workspace = true }
-slab = { workspace = true }
-smallvec = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { workspace = true }
 

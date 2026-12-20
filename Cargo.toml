@@ -23,7 +23,6 @@ members = [
     "connection-cache",
     "core",
     "cost-model",
-    "cpu-utils",
     "download-utils",
     "entry",
     "faucet",
@@ -191,7 +190,6 @@ Inflector = "0.11.4"
 agave-banking-stage-ingress-types = { path = "banking-stage-ingress-types", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-agave-cpu-utils = { path = "cpu-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-event-system = "0.3.1"
 agave-feature-set = { path = "feature-set", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 agave-fs = { path = "fs", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
@@ -542,7 +540,6 @@ stream-cancel = "0.8.2"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 sys-info = "0.9.1"
-sysctl = "0.7.1"
 tar = "0.4.46"
 tempfile = "3.27.0"
 test-case = "3.4.1"

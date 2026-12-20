@@ -175,13 +175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agave-cpu-utils"
-version = "5.0.0-alpha.2"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "agave-event-system"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -230,8 +223,6 @@ dependencies = [
  "io-uring",
  "libc",
  "log",
- "slab",
- "smallvec",
  "tempfile",
 ]
 
@@ -271,10 +262,6 @@ name = "agave-io-uring"
 version = "5.0.0-alpha.2"
 dependencies = [
  "io-uring",
- "libc",
- "log",
- "slab",
- "smallvec",
 ]
 
 [[package]]
@@ -643,17 +630,12 @@ dependencies = [
 name = "agave-xdp"
 version = "5.0.0-alpha.2"
 dependencies = [
- "agave-cpu-utils",
  "agave-xdp-ebpf",
- "arc-swap",
  "arrayvec",
  "aya",
  "bytes",
  "caps",
- "crossbeam-channel",
  "crossbeam-queue",
- "libc",
- "log",
  "thiserror 2.0.21",
 ]
 
@@ -2305,18 +2287,6 @@ name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
-name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "enum-iterator"
@@ -6490,7 +6460,6 @@ dependencies = [
  "strum",
  "strum_macros",
  "sys-info",
- "sysctl",
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
@@ -9476,20 +9445,6 @@ checksum = "0b3a0d0aba8bf96a0e1ddfdc352fc53b3df7f39318c71854910c3c4b024ae52c"
 dependencies = [
  "cc",
  "libc",
-]
-
-[[package]]
-name = "sysctl"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cca424247104946a59dacd27eaad296223b7feec3d168a6dd04585183091eb0b"
-dependencies = [
- "bitflags 2.13.2",
- "byteorder",
- "enum-as-inner",
- "libc",
- "thiserror 2.0.21",
- "walkdir",
 ]
 
 [[package]]
