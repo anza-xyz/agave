@@ -27,6 +27,7 @@ use {
     solana_signer::Signer,
     solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
     solana_transaction::Transaction,
+    solana_vote_keys::NodePubkey,
     std::{
         collections::{HashMap, hash_map::Entry},
         sync::{Arc, RwLock},
@@ -325,7 +326,7 @@ pub(crate) fn create_and_send_own_vote_message(
     };
 
     let channel_name = "own_vote_sender";
-    let my_pubkey = &context.cluster_info.id();
+    let my_pubkey = NodePubkey(context.cluster_info.id());
     match context.own_vote_sender.try_send(vote_msg.clone()) {
         Ok(()) => (),
         Err(TrySendError::Full(_)) => {
@@ -338,14 +339,14 @@ pub(crate) fn create_and_send_own_vote_message(
 
     let root_slot = context.sharable_banks.root().slot();
     if rewards_wants_vote(
-        my_pubkey,
+        &my_pubkey,
         &context.leader_schedule,
         root_slot,
         &vote_msg.vote,
     ) {
         let msg = RewardInput::Own(vote_msg.clone());
         nonblocking_send(
-            my_pubkey,
+            &my_pubkey.0,
             &context.own_reward_sender,
             msg,
             "own_reward_sender",
