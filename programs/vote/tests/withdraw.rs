@@ -18,9 +18,11 @@ use {
         vote_error::VoteError,
         vote_instruction::VoteInstruction,
         vote_state::{
-            VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions, handler::VoteStateHandler,
+            VoteAuthorize, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions,
+            handler::VoteStateHandler,
         },
     },
+    test_case::test_case,
 };
 
 mod common;
@@ -534,4 +536,81 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
     // Should pass - full close when pending = 0.
     let accounts = withdraw_with_pending(0, 100, rent_minimum_balance + 100, Ok(()));
     assert_eq!(accounts[0].1.lamports(), 0);
+}
+
+#[test_case(
+    VoteState1_14_11::size_of(),
+    |v3| VoteStateVersions::V1_14_11(Box::new(v3.into()));
+    "v1_14_11"
+)]
+#[test_case(
+    VoteStateV3::size_of(),
+    |v3| VoteStateVersions::V3(Box::new(v3));
+    "v3"
+)]
+#[allow(clippy::arithmetic_side_effects)]
+fn test_vote_withdraw_legacy_vote_state(
+    space: usize,
+    to_versions: fn(VoteStateV3) -> VoteStateVersions,
+) {
+    // Withdraw reads legacy vote states by converting them to V4, but never
+    // writes the converted state back.
+    let vote_pubkey = solana_pubkey::new_rand();
+    let v3 = VoteStateV3::new(
+        &VoteInit {
+            node_pubkey: solana_pubkey::new_rand(),
+            authorized_voter: vote_pubkey,
+            authorized_withdrawer: vote_pubkey,
+            commission: 0,
+        },
+        &Clock::default(),
+    );
+    let mut data = vec![0; space];
+    wincode::serialize_into(&mut data[..], &to_versions(v3)).unwrap();
+
+    let rent = Rent::default();
+    let rent_minimum_balance = rent.minimum_balance(space);
+    let surplus = 100;
+    let vote_account = Account::new_with_data(rent_minimum_balance + surplus, data.clone(), &id());
+
+    let recipient_pubkey = solana_pubkey::new_rand();
+    let withdraw = |lamports: u64| {
+        process_instruction_with_conformance_harness(
+            VoteProgramFeatures::default(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::Withdraw(lamports)).unwrap(),
+                vec![
+                    AccountMeta {
+                        pubkey: vote_pubkey,
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: recipient_pubkey,
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                ],
+            ),
+            vec![
+                (vote_pubkey, vote_account.clone()),
+                (recipient_pubkey, Account::default()),
+                (sysvar::clock::id(), create_default_clock_account()),
+                (sysvar::rent::id(), create_sysvar_account(&rent)),
+            ],
+            Ok(()),
+        )
+    };
+
+    // Partial withdraw leaves the legacy state untouched.
+    let accounts = withdraw(surplus);
+    assert_eq!(accounts[0].1.lamports(), rent_minimum_balance);
+    assert_eq!(accounts[0].1.data(), data);
+
+    // Full withdraw deinitializes the account, zeroing it in place, as per
+    // SIMD-0185.
+    let accounts = withdraw(rent_minimum_balance + surplus);
+    assert_eq!(accounts[0].1.lamports(), 0);
+    assert_eq!(accounts[0].1.data(), vec![0; space]);
 }
