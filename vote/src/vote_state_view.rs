@@ -88,6 +88,11 @@ impl VoteStateView {
         Ok(Self { data, frame })
     }
 
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn deconstruct(self) -> Arc<Vec<u8>> {
+        self.data
+    }
+
     pub fn node_pubkey(&self) -> &Pubkey {
         let offset = self.frame.offset(Field::NodePubkey);
         // SAFETY: `frame` was created from `data`.
