@@ -4031,7 +4031,6 @@ pub fn populate_blockstore_for_tests(
         };
     let pool = solana_unified_scheduler_pool::DefaultSchedulerPool::new_for_verification(
         None,
-        None,
         Some(transaction_status_sender),
         None,
     );
