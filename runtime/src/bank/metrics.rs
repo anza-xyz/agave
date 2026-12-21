@@ -219,6 +219,12 @@ pub(crate) fn report_loaded_programs_stats(cache: &ProgramCache, slot: Slot) {
     let misses = stats.misses.load(Ordering::Relaxed);
     let speculative_jit_compilations = stats.speculative_jit_compilations.load(Ordering::Relaxed);
     let execution_jit_compilations = stats.execution_jit_compilations.load(Ordering::Relaxed);
+    let speculative_jit_passes_stopped_slot_limit = stats
+        .speculative_jit_passes_stopped_slot_limit
+        .load(Ordering::Relaxed);
+    let speculative_jit_candidates_skipped_slot_limit = stats
+        .speculative_jit_candidates_skipped_slot_limit
+        .load(Ordering::Relaxed);
     let evictions: u64 = stats.evictions.values().sum();
     let reloads = stats.reloads.load(Ordering::Relaxed);
     let insertions = stats.insertions.load(Ordering::Relaxed);
@@ -242,6 +248,16 @@ pub(crate) fn report_loaded_programs_stats(cache: &ProgramCache, slot: Slot) {
         (
             "execution_jit_compilations",
             execution_jit_compilations,
+            i64
+        ),
+        (
+            "speculative_jit_passes_stopped_slot_limit",
+            speculative_jit_passes_stopped_slot_limit,
+            i64
+        ),
+        (
+            "speculative_jit_candidates_skipped_slot_limit",
+            speculative_jit_candidates_skipped_slot_limit,
             i64
         ),
         ("evictions", evictions, i64),

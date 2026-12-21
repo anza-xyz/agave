@@ -732,6 +732,14 @@ pub struct ConfirmationTiming {
     /// Number of speculative JIT jobs for this slot that could not be queued, because the job
     /// queue was full. Programs of such jobs are compiled on demand during execution.
     pub num_speculative_jit_jobs_dropped: u64,
+
+    /// Non-builtin instruction occurrences skipped by the per-transaction top-level cap,
+    /// counted before job-wide deduplication.
+    pub num_speculative_jit_top_level_candidates_skipped: u64,
+
+    /// Eligible account keys skipped by the per-transaction guess cap, counted before
+    /// job-wide deduplication and removal of selected top-level programs.
+    pub num_speculative_jit_cpi_guesses_skipped: u64,
 }
 
 impl Default for ConfirmationTiming {
@@ -748,6 +756,8 @@ impl Default for ConfirmationTiming {
             num_bank_switches: 0,
             num_speculative_jit_jobs_scheduled: 0,
             num_speculative_jit_jobs_dropped: 0,
+            num_speculative_jit_top_level_candidates_skipped: 0,
+            num_speculative_jit_cpi_guesses_skipped: 0,
         }
     }
 }
@@ -919,6 +929,16 @@ impl ReplaySlotStats {
                 (
                     "num_speculative_jit_jobs_dropped",
                     self.num_speculative_jit_jobs_dropped as i64,
+                    i64
+                ),
+                (
+                    "num_speculative_jit_top_level_candidates_skipped",
+                    self.num_speculative_jit_top_level_candidates_skipped as i64,
+                    i64
+                ),
+                (
+                    "num_speculative_jit_cpi_guesses_skipped",
+                    self.num_speculative_jit_cpi_guesses_skipped as i64,
                     i64
                 ),
                 (
@@ -1651,6 +1671,8 @@ fn confirm_slot_entries(
         transaction_verify_elapsed,
         num_speculative_jit_jobs_scheduled,
         num_speculative_jit_jobs_dropped,
+        num_speculative_jit_top_level_candidates_skipped,
+        num_speculative_jit_cpi_guesses_skipped,
         ..
     } = timing;
 
@@ -1756,7 +1778,11 @@ fn confirm_slot_entries(
     let SpeculativeJitCandidates {
         top_level_programs,
         guess_program_candidates,
+        top_level_candidates_skipped,
+        cpi_guesses_skipped,
     } = speculative_jit_candidates(bank, &entries);
+    *num_speculative_jit_top_level_candidates_skipped += top_level_candidates_skipped;
+    *num_speculative_jit_cpi_guesses_skipped += cpi_guesses_skipped;
     if !top_level_programs.is_empty() || !guess_program_candidates.is_empty() {
         let bank = Arc::downgrade(bank);
         if let Err(err) = speculative_jit_worker_pool().try_send(SpeculativeJitJob {
@@ -1853,6 +1879,8 @@ struct SpeculativeJitCandidates {
     top_level_programs: IndexSet<Pubkey, AHashRandomState>,
     /// Possible CPI program IDs.
     guess_program_candidates: IndexSet<Pubkey, AHashRandomState>,
+    top_level_candidates_skipped: u64,
+    cpi_guesses_skipped: u64,
 }
 
 fn speculative_jit_candidates(
@@ -1865,6 +1893,8 @@ fn speculative_jit_candidates(
     const MAX_TOP_LEVEL_PROGRAMS_PER_TX: usize = 8;
     let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
     let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
+    let mut top_level_candidates_skipped = 0;
+    let mut cpi_guesses_skipped = 0;
     {
         // Clone to avoid aqcuiring a lock for the entire iteration. The amount of copied
         // pubkeys is small, profiles showed no measurable difference in execution time.
@@ -1872,28 +1902,34 @@ fn speculative_jit_candidates(
         for entry in entries {
             if let EntryType::Transactions(transactions) = entry {
                 for tx in transactions {
+                    let mut top_level_candidates = tx
+                        .program_instructions_iter()
+                        .filter(|(program_id, _)| !builtins.contains(program_id));
                     top_level_programs.extend(
-                        tx.program_instructions_iter()
-                            .filter(|(program_id, _)| !builtins.contains(program_id))
+                        top_level_candidates
+                            .by_ref()
                             .take(MAX_TOP_LEVEL_PROGRAMS_PER_TX)
                             .map(|(program_id, _)| *program_id),
                     );
+                    top_level_candidates_skipped += top_level_candidates.count() as u64;
                     // `tx.program_instructions_iter()` only gives top-level instruction
                     // program IDs. We want CPI program IDs as well, and the only reliable way
                     // to retrieve them is to retrieve all account keys. We assume that every
                     // read-only, non-signer, non-builtin account might be a CPI program.
+                    let account_keys = tx.account_keys();
+                    let mut guess_candidates =
+                        account_keys.iter().enumerate().filter(|(index, key)| {
+                            !tx.is_signer(*index)
+                                && !tx.is_writable(*index)
+                                && !builtins.contains(key)
+                        });
                     guess_program_candidates.extend(
-                        tx.account_keys()
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, key)| {
-                                !tx.is_signer(*index)
-                                    && !tx.is_writable(*index)
-                                    && !builtins.contains(key)
-                            })
+                        guess_candidates
+                            .by_ref()
                             .take(MAX_GUESS_CANDIDATES_PER_TX.get())
                             .map(|(_, key)| *key),
                     );
+                    cpi_guesses_skipped += guess_candidates.count() as u64;
                 }
             }
         }
@@ -1904,6 +1940,8 @@ fn speculative_jit_candidates(
     SpeculativeJitCandidates {
         top_level_programs,
         guess_program_candidates,
+        top_level_candidates_skipped,
+        cpi_guesses_skipped,
     }
 }
 
@@ -5138,6 +5176,7 @@ pub mod tests {
         let SpeculativeJitCandidates {
             top_level_programs,
             guess_program_candidates,
+            ..
         } = speculative_jit_candidates(&bank, &entries);
 
         assert_eq!(

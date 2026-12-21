@@ -1114,18 +1114,28 @@ impl TransactionBatchProcessor {
         }
 
         let spec_jit_compiles_in_slot = self.spec_jit_compiles_in_slot();
+        let stopped_by_slot_limit = std::cell::Cell::new(false);
         let should_stop = || {
-            should_stop()
-                || spec_jit_compiles_in_slot.load(Ordering::Relaxed)
-                    >= MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT
+            if should_stop() {
+                return true;
+            }
+            if spec_jit_compiles_in_slot.load(Ordering::Relaxed)
+                >= MAX_SPECULATIVE_JIT_COMPILES_PER_SLOT
+            {
+                stopped_by_slot_limit.set(true);
+                return true;
+            }
+            false
         };
+        let mut unresolved_candidates = program_ids.len();
         let mut resolved_programs = AHashMap::new();
         let missing_programs = program_ids
             .take_while(|_| !should_stop())
             .filter_map(|program_id| {
+                unresolved_candidates -= 1;
                 let accounts = load_program_accounts(callbacks, program_id)?;
                 let (loader, deployment_slot) = accounts.cache_key()?;
-                resolved_programs.insert(*program_id, accounts);
+                resolved_programs.insert(*program_id, (accounts, false));
                 Some(ProgramToLoad {
                     program_id,
                     loader,
@@ -1144,8 +1154,8 @@ impl TransactionBatchProcessor {
             true,  // Count speculation as usage.
             should_stop,
             |key, execute_timings| {
-                let accounts = resolved_programs
-                    .get(key)
+                let (accounts, loaded) = resolved_programs
+                    .get_mut(key)
                     .expect("missing resolved program load");
                 let program = load_program_from_accounts(
                     &self.program_runtime_environment,
@@ -1154,6 +1164,7 @@ impl TransactionBatchProcessor {
                     execute_timings,
                     accounts,
                 );
+                *loaded = true;
                 spec_jit_compiles_in_slot.fetch_add(1, Ordering::Relaxed);
                 self.global_program_cache
                     .read()
@@ -1167,6 +1178,26 @@ impl TransactionBatchProcessor {
                 program
             },
         );
+        if stopped_by_slot_limit.get() {
+            let skipped = unresolved_candidates
+                + resolved_programs
+                    .iter()
+                    .filter(|(key, (_, loaded))| {
+                        !*loaded && program_cache_for_tx_batch.find(key).is_none()
+                    })
+                    .count();
+            if skipped > 0 {
+                let cache = self.global_program_cache.read().unwrap();
+                cache
+                    .stats
+                    .speculative_jit_passes_stopped_slot_limit
+                    .fetch_add(1, Ordering::Relaxed);
+                cache
+                    .stats
+                    .speculative_jit_candidates_skipped_slot_limit
+                    .fetch_add(skipped as u64, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Similar to replenish_program_cache() but only used in Bank::prepare_program_cache_for_upcoming_feature_set().
