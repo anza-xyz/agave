@@ -244,7 +244,14 @@ impl RouteMonitorState {
                 atomic_router.store(Arc::new(router));
                 self.pending_events = PendingEvents::default();
             }
-            Err(e) => warn!("failed to rebuild router from netlink: {e}"),
+            Err(e) => {
+                // Keep pending_events non-empty so that publish_if_needed() retries on the next
+                // interval. This matters for the initial publish in start(), which runs with no
+                // pending events: without this, a failure there would not be retried until an
+                // unrelated netlink notification arrives.
+                self.pending_events.errors = self.pending_events.errors.saturating_add(1);
+                warn!("failed to rebuild router from netlink: {e}");
+            }
         }
         self.last_publish = Instant::now();
     }
