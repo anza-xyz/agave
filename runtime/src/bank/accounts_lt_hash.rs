@@ -523,13 +523,14 @@ const LONG_STATE_OVERHEAD_COST: usize = 16 << 10;
 
 /// Short states per job: whole SIMD batches (at any lane count), picked to match `JOB_COST`.
 const SHORT_JOB_LEN: usize = 128;
+const _: () = assert!(SHORT_JOB_LEN.is_multiple_of(batch::MAX_LANES));
 
 /// Splits states into hashing jobs by mix direction x length class.
 #[derive(Default)]
 struct JobSplitter {
-    /// States fitting one batch lane, staged per `mix as usize` up to `SHORT_JOB_LEN` states.
+    /// States fitting one batch lane, staged per mix direction up to `SHORT_JOB_LEN` states.
     staged_short_states: [Vec<AccountState>; 2],
-    /// Longer states and their summed hashing cost, staged per `mix as usize` up to `JOB_COST`.
+    /// Longer states and their summed hashing cost, staged per mix direction up to `JOB_COST`.
     staged_long_states: [(Vec<AccountState>, usize); 2],
 }
 
@@ -562,7 +563,7 @@ impl JobSplitter {
         let staged_long_states = self.staged_long_states.map(|(states, _cost)| states);
         [self.staged_short_states, staged_long_states]
             .into_iter()
-            // Each pair is indexed by `mix as usize`.
+            // Each pair is indexed by `MixDirection` discriminant.
             .flat_map(|by_mix| by_mix.into_iter().zip([In, Out]))
             .filter(|(states, _)| !states.is_empty())
     }
@@ -793,8 +794,9 @@ struct AccountState {
 /// Whether a state mixes into or out of the lt hash.
 #[derive(Clone, Copy)]
 enum MixDirection {
-    In,
-    Out,
+    // Index the job splitter's staged states.
+    In = 0,
+    Out = 1,
 }
 
 /// Get the freelist of hashsets to use for seen accounts.
@@ -1576,24 +1578,22 @@ mod tests {
         }
     }
 
-    // Assumes SIMD lanes (num_lanes > 1), which only x86_64 has.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_job_splitter() {
         let state = |data_len| AccountState {
             address: Pubkey::new_unique(),
             account: AccountSharedData::new_with_data(1, vec![0; data_len], &Pubkey::default()),
         };
-        let long_job_len = JOB_COST.div_ceil(LONG_STATE_OVERHEAD_COST + batch::CHUNK_LEN + 1);
         let metadata_len = AccountsDb::lt_hash_input_len(&state(0).account);
+        let long_cost = LONG_STATE_OVERHEAD_COST + batch::CHUNK_LEN + 1;
+        let long_job_len = JOB_COST.div_ceil(long_cost);
 
         // Account data lengths counted back from the splitter's comparison boundaries.
         let short_data_len = batch::CHUNK_LEN - metadata_len;
         let long_data_len = short_data_len + 1;
-        let oversized_data_len = JOB_COST - LONG_STATE_OVERHEAD_COST - metadata_len;
+        let data_len_at_cost = |cost| cost - LONG_STATE_OVERHEAD_COST - metadata_len;
 
         let mut splitter = JobSplitter::default();
-        assert!(SHORT_JOB_LEN.is_multiple_of(batch::num_lanes()));
         let mut push = |mix, data_len| {
             let job = splitter.push(mix, state(data_len));
             job.map(|job| job.len())
@@ -1607,9 +1607,14 @@ mod tests {
             assert_eq!(push(MixDirection::Out, long_data_len), None);
         }
         // A state with `JOB_COST` or more is returned immediately as a single-state job.
-        assert_eq!(push(MixDirection::Out, oversized_data_len), Some(1));
+        assert_eq!(push(MixDirection::Out, data_len_at_cost(JOB_COST)), Some(1));
         assert_eq!(push(MixDirection::Out, long_data_len), Some(long_job_len));
         assert_eq!(push(MixDirection::Out, short_data_len), None);
+        assert_eq!(push(MixDirection::In, long_data_len), None);
+        // Long states of varying lengths close a job once their summed cost reaches `JOB_COST`.
+        let filler_data_len = data_len_at_cost(JOB_COST - 2 * long_cost);
+        assert_eq!(push(MixDirection::In, filler_data_len), None);
+        assert_eq!(push(MixDirection::In, long_data_len), Some(3));
         assert_eq!(push(MixDirection::In, long_data_len), None);
         let rest: Vec<_> = splitter
             .finish()

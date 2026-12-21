@@ -31,8 +31,9 @@ use {
 /// batch path; larger messages need the full Merkle tree and take the
 /// `blake3`-crate fallback.
 const NUM_CHUNK_WORDS: usize = CHUNK_LEN / 4;
-/// Widest SIMD lane count (AVX512 width) = max messages staged per batch.
-const MAX_LANES: usize = 16;
+/// Widest SIMD lane count (AVX512 width) = max messages staged per batch, a multiple
+/// of every possible `num_lanes()`.
+pub const MAX_LANES: usize = 16;
 
 /// Returns the number of messages in a full batch on this CPU.
 pub fn num_lanes() -> usize {
@@ -560,6 +561,7 @@ mod tests {
     #[test]
     fn num_lanes_matches_accumulator() {
         assert_eq!(num_lanes(), Accumulator::new().staging.lanes.len());
+        assert!(MAX_LANES.is_multiple_of(num_lanes()));
     }
 
     /// Counts bracketing both the 8- and 16-lane batch boundaries, plus several
