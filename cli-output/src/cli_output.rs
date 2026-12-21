@@ -30,7 +30,8 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_rpc_client_api::response::{
-        RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount, RpcVoteAccountInfo,
+        RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount, RpcVersionInfo,
+        RpcVoteAccountInfo,
     },
     solana_signature::Signature,
     solana_stake_history::StakeHistoryItem,
@@ -104,6 +105,13 @@ impl OutputFormat {
             } else {
                 OutputFormat::Display
             })
+    }
+}
+
+impl QuietDisplay for RpcVersionInfo {}
+impl VerboseDisplay for RpcVersionInfo {
+    fn write_str(&self, f: &mut dyn fmt::Write) -> fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 
