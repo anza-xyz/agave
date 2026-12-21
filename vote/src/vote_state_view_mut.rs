@@ -29,7 +29,7 @@ impl<'account> VoteStateViewMut<'account> {
     /// Strict constructor that only works with the latest `VoteStateV4`
     pub fn new_v4(data: &'account mut [u8]) -> Result<Self, VoteStateViewError> {
         if data.len() < VoteStateV4::size_of() {
-            return Err(VoteStateViewError::AccountDataSizeIncorrect);
+            return Err(VoteStateViewError::AccountDataTooSmall);
         }
         // Size was just checked, so this is safe
         let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
@@ -113,7 +113,7 @@ mod tests {
         bytes.resize(VoteStateV4::size_of() - 1, 0);
         assert_eq!(
             VoteStateViewMut::new_v4(&mut bytes).unwrap_err(),
-            VoteStateViewError::AccountDataSizeIncorrect,
+            VoteStateViewError::AccountDataTooSmall,
         );
     }
 
