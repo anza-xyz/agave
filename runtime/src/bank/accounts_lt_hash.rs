@@ -48,28 +48,30 @@ static NUM_ACCOUNTS_HASHER_THREADS: LazyLock<NonZeroUsize> = LazyLock::new(|| {
 // Maximum size, in bytes, for the seen-accounts freelist.
 const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 
-/// Cut off-chain updates into short chunks to limit the hashers' idle wait at the start
-/// of a burst near the freeze. Each chunk loads its accounts in one step and sends their
-/// states in one job per mix direction.
-const OFF_CHAIN_CHUNK_LEN: usize = 16;
+/// Use short chunks for updates sent directly to the executor. Off-chain writes
+/// load each chunk in one step and send one job per mix direction.
+const DIRECT_CHUNK_LEN: usize = 16;
 
-pub(super) enum AccountsLtHashMode {
-    /// Hash account updates in the background as the bank processes writes.
-    Async(Arc<AccountsLtHashAsyncProgress>),
-    /// Hash the bank's final writes on the caller at freeze.
-    AtFreeze,
+/// Each bank selects how to run its hash jobs. Only threaded banks access the
+/// global manager, which starts the manager thread and workers on first use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Executor {
+    Threads,
+    #[cfg(feature = "dev-context-only-utils")]
+    Inline,
 }
 
-impl AccountsLtHashMode {
-    pub(super) fn new_async() -> Self {
-        Self::Async(Arc::new(AccountsLtHashAsyncProgress::new()))
+impl Executor {
+    pub(super) fn is_threaded(self) -> bool {
+        self == Self::Threads
     }
 
-    pub(super) fn for_child(&self) -> Self {
-        match self {
-            Self::Async(_) => Self::new_async(),
-            Self::AtFreeze => Self::AtFreeze,
-        }
+    fn manager(self) -> Option<&'static AccountsLtHashManager> {
+        self.is_threaded().then(accounts_lt_hash_manager)
+    }
+
+    fn thread_pool(self) -> Option<&'static WorkerPool<AccountsLtHashChunk>> {
+        self.manager().map(|manager| manager.thread_pool.as_ref())
     }
 }
 
@@ -90,9 +92,6 @@ impl Bank {
         &self,
         accounts: &impl StorableAccounts<'a>,
     ) {
-        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
-            return;
-        };
         if accounts.is_empty() {
             return;
         }
@@ -103,7 +102,11 @@ impl Bank {
         {
             // Holding this lock lets us track all the keys without other writes
             // happening under us.
-            let mut written_accounts = async_progress.written_accounts.lock().unwrap();
+            let mut written_accounts = self
+                .accounts_lt_hash_async_progress
+                .written_accounts
+                .lock()
+                .unwrap();
             if written_accounts.capacity() == 0
                 && let Some(container) = seen_accounts_freelist().try_pop()
             {
@@ -134,6 +137,7 @@ impl Bank {
                 })
         });
 
+        let async_progress = &self.accounts_lt_hash_async_progress;
         async_progress.enqueue_for_dedup(writes.count_ones(), updates);
         async_progress
             .num_long_written_accounts
@@ -150,8 +154,8 @@ impl Bank {
     /// - Hashes both versions now, rather than deferring the current version to
     ///   freeze, except for accounts the bank already wrote on-chain (above).
     ///
-    /// If Some, `thread_pool_for_loading_accounts` will be used
-    /// to load the previous version of accounts in parallel.
+    /// Threaded banks can use `thread_pool_for_loading_accounts` to load
+    /// previous versions in parallel.
     pub fn enqueue_off_chain_accounts_lt_hash_updates<'a>(
         &self,
         accounts: &impl StorableAccounts<'a>,
@@ -186,16 +190,18 @@ impl Bank {
             }
         }
 
-        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
-            return;
-        };
         // Add the prev and curr states of each account to the pending count (the skipped ones
         // are subtracted at the end of `send_chunked()`).
-        async_progress.add_deduped_count(2 * accounts.len());
+        self.accounts_lt_hash_async_progress
+            .add_deduped_count(2 * accounts.len());
 
         let mut is_tracked_write: BitVec = BitVec::repeat(false, accounts.len());
         {
-            let written_accounts = async_progress.written_accounts.lock().unwrap();
+            let written_accounts = self
+                .accounts_lt_hash_async_progress
+                .written_accounts
+                .lock()
+                .unwrap();
             for index in 0..accounts.len() {
                 if written_accounts.contains(accounts.pubkey(index)) {
                     is_tracked_write.set(index, true);
@@ -206,10 +212,11 @@ impl Bank {
         // A closure that does the loading and spawning for one chunk, so code is
         // shared whether using the thread_pool_for_loading_accounts or not.
         let bank_accounts = &self.rc.accounts;
+        let async_progress = &self.accounts_lt_hash_async_progress;
         // Each load step should fill whole SIMD batches with its short states.
-        debug_assert!(OFF_CHAIN_CHUNK_LEN.is_multiple_of(batch::num_lanes()));
+        debug_assert!(DIRECT_CHUNK_LEN.is_multiple_of(batch::num_lanes()));
         let load_then_spawn = |start: usize| {
-            let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
+            let end = (start + DIRECT_CHUNK_LEN).min(accounts.len());
             let updates = (start..end).map(|index| {
                 let address = accounts.pubkey(index);
                 if is_tracked_write[index] {
@@ -225,69 +232,25 @@ impl Bank {
                 });
                 AccountsLtHashUpdate::new(*address, prev_account, curr_account)
             });
-            async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
-                updates,
-                [OFF_CHAIN_CHUNK_LEN; 2],
-            );
+            async_progress.send_chunked(updates, [DIRECT_CHUNK_LEN; 2]);
         };
 
-        if let Some(thread_pool_for_loading_accounts) = thread_pool_for_loading_accounts {
+        if let Some(thread_pool_for_loading_accounts) = thread_pool_for_loading_accounts
+            && async_progress.executor.is_threaded()
+        {
             // The previous version of accounts must be loaded before subsequent account
             // modifications occur, so ThreadPool::spawn() canot be used here.
             thread_pool_for_loading_accounts.install(|| {
                 (0..accounts.len())
                     .into_par_iter()
-                    .step_by(OFF_CHAIN_CHUNK_LEN)
+                    .step_by(DIRECT_CHUNK_LEN)
                     .for_each(load_then_spawn);
             });
         } else {
             (0..accounts.len())
-                .step_by(OFF_CHAIN_CHUNK_LEN)
+                .step_by(DIRECT_CHUNK_LEN)
                 .for_each(load_then_spawn);
         }
-    }
-
-    /// Hash the rooted parent versions and the final writes in separate batches.
-    fn hash_cached_accounts(&self) {
-        let accounts = &self.rc.accounts;
-        let cache = &accounts.accounts_db.accounts_cache;
-        let Some(slot_cache) = cache.bank_cache(self.bank_id()) else {
-            return;
-        };
-        let mut ancestors = self.ancestors.clone();
-        let removed = ancestors.remove_max_slot();
-        debug_assert_eq!(removed, Some(self.slot()));
-
-        // Return the hasher only after both batches complete, so a panic
-        // cannot carry a partial batch into the next fixture.
-        thread_local! {
-            static HASHER: Cell<Option<Box<batch::Accumulator>>> = const { Cell::new(None) };
-        }
-        let mut hasher = HASHER
-            .take()
-            .unwrap_or_else(|| Box::new(batch::Accumulator::new()));
-        for entry in slot_cache.iter() {
-            let address = entry.key();
-            if let Some((previous, _)) = cache.load_latest(address, &ancestors) {
-                AccountsDb::add_account_to_lt_hash(&mut hasher, &previous.account, address);
-            } else if let Some((previous, _)) =
-                accounts.load_do_not_populate_read_cache(&ancestors, address)
-            {
-                // A flushed parent may only be available in storage.
-                AccountsDb::add_account_to_lt_hash(&mut hasher, &previous, address);
-            }
-        }
-        let previous = hasher.take_lt_hash();
-        for entry in slot_cache.iter() {
-            AccountsDb::add_account_to_lt_hash(&mut hasher, &entry.value().account, entry.key());
-        }
-        let current = hasher.take_lt_hash();
-        HASHER.set(Some(hasher));
-
-        let mut lt_hash = self.accounts_lt_hash.lock().unwrap();
-        lt_hash.0.mix_out(&previous);
-        lt_hash.0.mix_in(&current);
     }
 
     /// Updates the accounts lt hash.
@@ -297,18 +260,18 @@ impl Bank {
     /// - mix out its previous state, and
     /// - mix in its current state
     ///
-    /// In `AtFreeze` mode, compute the delta directly from the write cache.
-    /// In `Async` mode, submit the final on-chain versions, wait for the
-    /// workers, and mix their combined delta into the bank.
+    /// This function waits for any queued or in-flight jobs on the accounts hasher threads,
+    /// computes their combined delta lt hash, then mixes it into the bank.
+    ///
+    /// For each account the bank wrote on-chain, we first send out its final
+    /// "current version" update, deferred until now, before calling `finish()`.
     pub fn finish_accounts_lt_hash_updates(&self) {
-        let AccountsLtHashMode::Async(async_progress) = &self.accounts_lt_hash_mode else {
-            return self.hash_cached_accounts();
-        };
         let timer = Instant::now();
-        let num_written_accounts = self.send_written_accounts_current_versions(async_progress);
+        let num_written_accounts = self.send_written_accounts_current_versions();
         let num_updates = {
             let mut accounts_lt_hash = self.accounts_lt_hash.lock().unwrap();
-            async_progress.finish(&mut accounts_lt_hash.0)
+            self.accounts_lt_hash_async_progress
+                .finish(&mut accounts_lt_hash.0)
         };
         let finish_time = timer.elapsed();
 
@@ -336,9 +299,12 @@ impl Bank {
             ),
             (
                 "num_banks_waiting",
-                accounts_lt_hash_manager()
-                    .num_banks_waiting
-                    .load(Ordering::Relaxed),
+                self.accounts_lt_hash_async_progress
+                    .executor
+                    .manager()
+                    .map_or(0, |manager| manager
+                        .num_banks_waiting
+                        .load(Ordering::Relaxed)),
                 i64
             ),
         );
@@ -348,10 +314,8 @@ impl Bank {
     /// the write cache holds it, to be mixed into the bank's lt hash.
     ///
     /// Returns the number of written accounts.
-    fn send_written_accounts_current_versions(
-        &self,
-        async_progress: &Arc<AccountsLtHashAsyncProgress>,
-    ) -> usize {
+    fn send_written_accounts_current_versions(&self) -> usize {
+        let async_progress = &self.accounts_lt_hash_async_progress;
         let written_accounts = mem::take(&mut *async_progress.written_accounts.lock().unwrap());
         let num_written_accounts = written_accounts.len();
         if num_written_accounts > 0 {
@@ -371,11 +335,7 @@ impl Bank {
                 .load(Ordering::Relaxed);
             let chunk_lens = [num_written_accounts - num_long, num_long].map(chunk_len);
             async_progress.add_deduped_count(2 * num_written_accounts);
-            async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
-                updates,
-                chunk_lens,
-            );
+            async_progress.send_chunked(updates, chunk_lens);
         }
         seen_accounts_freelist().try_push(written_accounts);
         num_written_accounts
@@ -384,6 +344,7 @@ impl Bank {
 
 /// Struct for tracking progress of the asynchronous accounts lt hashing for a Bank.
 pub struct AccountsLtHashAsyncProgress {
+    pub(super) executor: Executor,
     // Note: use [Mutex<CachePadded<LtHash>>] and *not* [CachePadded<Mutex<LtHash>>].
     // - In both ways each mutex is on its own separate cache line.
     // - In both ways the size used for each element, including padding, is the same.
@@ -429,8 +390,9 @@ pub struct AccountsLtHashAsyncProgress {
 
 impl AccountsLtHashAsyncProgress {
     /// Creates a new AccountsLtHashAsyncProgress instance that is suitable for a new Bank.
-    pub fn new() -> Self {
+    pub(super) fn new(executor: Executor) -> Self {
         Self {
+            executor,
             accumulators: array::from_fn(|_| Mutex::new(CachePadded::new(LtHash::identity()))),
             num_states_pending: AtomicUsize::new(0),
             num_updates_total: AtomicU64::new(0),
@@ -440,11 +402,8 @@ impl AccountsLtHashAsyncProgress {
         }
     }
 
-    /// Queues `updates` for asynchronous hashing.
-    ///
-    /// Returns without waiting for the hashing. The manager dedups updates across
-    /// calls and spawns them once per dedup interval, or on `finish()`, which forces
-    /// a queue flush. `updates` must hold at most `max_updates_count` updates.
+    /// Submit at most `max_updates_count` updates, one per written account.
+    /// The manager can deduplicate updates across calls before hashing them.
     fn enqueue_for_dedup(
         self: &Arc<Self>,
         max_updates_count: usize,
@@ -456,24 +415,28 @@ impl AccountsLtHashAsyncProgress {
         // threads sharing the counter.
         self.num_states_pending
             .fetch_add(2 * max_updates_count, Ordering::Relaxed);
-        let manager = accounts_lt_hash_manager();
-        let mut num_enqueued = 0;
-        for update in updates {
-            manager.queue.push(QueuedAccountsLtHashUpdate {
-                async_progress: Arc::clone(self),
-                inner: update,
-            });
-            num_enqueued += 1;
-        }
-        let num_skipped = max_updates_count - num_enqueued;
+        let num_updates = if let Some(manager) = self.executor.manager() {
+            let mut num_enqueued = 0;
+            for update in updates {
+                manager.queue.push(QueuedAccountsLtHashUpdate {
+                    async_progress: Arc::clone(self),
+                    inner: update,
+                });
+                num_enqueued += 1;
+            }
+            if num_enqueued > 0 && manager.num_banks_waiting.load(Ordering::Relaxed) > 0 {
+                manager.unparker.unpark();
+            }
+            num_enqueued
+        } else {
+            // `written_accounts` already selected the first write for each key.
+            self.send_chunked(updates, [DIRECT_CHUNK_LEN; 2])
+        };
+        // New accounts have no previous version and were filtered out by the caller.
+        let num_skipped = max_updates_count - num_updates;
         if num_skipped > 0 {
             self.num_states_pending
                 .fetch_sub(2 * num_skipped, Ordering::Relaxed);
-        }
-
-        // Wake up the manager in case updates were enqueued and banks are waiting.
-        if num_enqueued > 0 && manager.num_banks_waiting.load(Ordering::Relaxed) > 0 {
-            manager.unparker.unpark();
         }
     }
 
@@ -486,21 +449,29 @@ impl AccountsLtHashAsyncProgress {
         self.num_states_pending.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Spawns `updates` for asynchronous hashing, as jobs of account states sharing
-    /// a mix direction and chunked according to `chunk_lens`.
+    /// Splits updates into jobs by mix direction and size. Returns the number
+    /// of updates yielded by the iterator.
     ///
-    /// Returns without waiting for the hashing. `updates` must hold each account at
-    /// most once and be counted as pending twice, once per state.
+    /// Each account must appear at most once and be counted as pending twice,
+    /// once per state.
     ///
     /// Off-chain callers skip the queue, so the manager neither dedups nor delays their
     /// updates. They must call this only before the first `enqueue_for_dedup()` or
     /// after the last, so the two paths never interleave.
     fn send_chunked(
         self: &Arc<Self>,
-        thread_pool: &WorkerPool<AccountsLtHashChunk>,
         updates: impl IntoIterator<Item = AccountsLtHashUpdate>,
         chunk_lens: ChunkLens,
-    ) {
+    ) -> usize {
+        self.send_chunked_to(self.executor.thread_pool(), updates, chunk_lens)
+    }
+
+    fn send_chunked_to(
+        self: &Arc<Self>,
+        thread_pool: Option<&WorkerPool<AccountsLtHashChunk>>,
+        updates: impl IntoIterator<Item = AccountsLtHashUpdate>,
+        chunk_lens: ChunkLens,
+    ) -> usize {
         let mut num_updates = 0;
         let mut num_skipped_states = 0;
         let mut splitter = ChunkSplitter::new(chunk_lens);
@@ -526,7 +497,7 @@ impl AccountsLtHashAsyncProgress {
             }
         }
         self.num_updates_total
-            .fetch_add(num_updates, Ordering::Relaxed);
+            .fetch_add(num_updates as u64, Ordering::Relaxed);
         for (states, mix) in splitter.finish() {
             Arc::clone(self).send_chunk(thread_pool, mix, states);
         }
@@ -534,20 +505,35 @@ impl AccountsLtHashAsyncProgress {
             self.num_states_pending
                 .fetch_sub(num_skipped_states, Ordering::Relaxed);
         }
+        num_updates
     }
 
-    /// Sends `states` to `thread_pool` as one job.
+    /// Run the same job on a worker or on the calling thread.
     fn send_chunk(
         self: Arc<Self>,
-        thread_pool: &WorkerPool<AccountsLtHashChunk>,
+        thread_pool: Option<&WorkerPool<AccountsLtHashChunk>>,
         mix: MixDirection,
         states: Vec<AccountState>,
     ) {
-        thread_pool.send(AccountsLtHashChunk {
+        let chunk = AccountsLtHashChunk {
             async_progress: self,
             mix,
             states,
-        });
+        };
+        if let Some(pool) = thread_pool {
+            pool.send(chunk);
+        } else {
+            // Reuse the SIMD buffers. A panic drops the partial batch instead
+            // of leaving it for the next bank on this thread.
+            thread_local! {
+                static HASHER: Cell<Option<Box<batch::Accumulator>>> = const { Cell::new(None) };
+            }
+            let mut hasher = HASHER
+                .take()
+                .unwrap_or_else(|| Box::new(batch::Accumulator::new()));
+            chunk.hash(0, &mut hasher);
+            HASHER.set(Some(hasher));
+        }
     }
 
     /// Waits for all pending states to complete, then mixes the results into `lt_hash`.
@@ -579,8 +565,9 @@ impl AccountsLtHashAsyncProgress {
     /// so updates may still follow. The manager then flushes those updates without
     /// waiting to dedup them.
     pub fn set_is_at_end_of_slot(&self) {
-        if !self.is_at_end_of_slot.swap(true, Ordering::Relaxed) {
-            let manager = accounts_lt_hash_manager();
+        if !self.is_at_end_of_slot.swap(true, Ordering::Relaxed)
+            && let Some(manager) = self.executor.manager()
+        {
             manager.num_banks_waiting.fetch_add(1, Ordering::Relaxed);
             manager.unparker.unpark();
         }
@@ -590,10 +577,10 @@ impl AccountsLtHashAsyncProgress {
     ///
     /// To be called when a bank is EOL. Either during Bank::freeze(), or being discarded.
     pub fn clear_is_at_end_of_slot(&self) {
-        if self.is_at_end_of_slot.swap(false, Ordering::Relaxed) {
-            accounts_lt_hash_manager()
-                .num_banks_waiting
-                .fetch_sub(1, Ordering::Relaxed);
+        if self.is_at_end_of_slot.swap(false, Ordering::Relaxed)
+            && let Some(manager) = self.executor.manager()
+        {
+            manager.num_banks_waiting.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -843,8 +830,8 @@ impl BanksUpdates {
     fn send_all(&mut self, thread_pool: &WorkerPool<AccountsLtHashChunk>) {
         for mut bank in self.banks.drain(..) {
             let chunk_lens = bank.state_counts.map(chunk_len);
-            bank.async_progress.send_chunked(
-                thread_pool,
+            bank.async_progress.send_chunked_to(
+                Some(thread_pool),
                 bank.dedup_map.drain().map(|(_, update)| update),
                 chunk_lens,
             );
@@ -1616,8 +1603,8 @@ mod tests {
     #[test]
     fn test_deduplicate_account_updates() {
         let address = Pubkey::new_unique();
-        let async_progress1 = Arc::new(AccountsLtHashAsyncProgress::new());
-        let async_progress2 = Arc::new(AccountsLtHashAsyncProgress::new());
+        let async_progress1 = Arc::new(AccountsLtHashAsyncProgress::new(Executor::Threads));
+        let async_progress2 = Arc::new(AccountsLtHashAsyncProgress::new(Executor::Threads));
         let mut banks_updates = BanksUpdates::default();
 
         // Account for two states per queued update, as `enqueue_for_dedup()` does.
@@ -1755,11 +1742,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pipeline_matches_serial_hash() {
+    #[test_case(Executor::Threads)]
+    #[test_case(Executor::Inline)]
+    fn test_pipeline_matches_serial_hash(executor: Executor) {
         let owner = Pubkey::default();
         let mut accounts: Vec<_> = (0..64).map(|_| (Pubkey::new_unique(), None)).collect();
-        let async_progress = Arc::new(AccountsLtHashAsyncProgress::new());
+        let async_progress = Arc::new(AccountsLtHashAsyncProgress::new(executor));
         let mut expected_lt_hash = LtHash::identity();
         // Rewrite every account once per round, in a bank's phases: spawn at setup,
         // queue for transactions, spawn at freeze.
@@ -1792,13 +1780,13 @@ mod tests {
             }
             if spawn {
                 async_progress.add_deduped_count(2 * updates.len());
-                async_progress.send_chunked(
-                    &accounts_lt_hash_manager().thread_pool,
-                    updates,
-                    [batch::num_lanes(), OFF_CHAIN_CHUNK_LEN],
-                );
+                async_progress.send_chunked(updates, [batch::num_lanes(), DIRECT_CHUNK_LEN]);
             } else {
-                async_progress.enqueue_for_dedup(updates.len(), updates);
+                // Model a first write with no previous account to hash.
+                async_progress.enqueue_for_dedup(updates.len() + 1, updates);
+            }
+            if executor == Executor::Inline {
+                assert_eq!(async_progress.num_states_pending.load(Ordering::Relaxed), 0);
             }
         }
 

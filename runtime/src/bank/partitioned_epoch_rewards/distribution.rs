@@ -402,11 +402,10 @@ impl Bank {
             (self.slot(), &updated_stake_rewards[..]),
             // Reuse the rewards calculation thread pool to parallelize
             // loading the previous versions of the stake accounts.
-            matches!(
-                self.accounts_lt_hash_mode,
-                crate::bank::AccountsLtHashMode::Async(_)
-            )
-            .then(crate::bank::rewards_calculation_thread_pool),
+            self.accounts_lt_hash_async_progress
+                .executor
+                .is_threaded()
+                .then(crate::bank::rewards_calculation_thread_pool),
         );
         DistributionResults {
             stake_reward_lamports_minted,

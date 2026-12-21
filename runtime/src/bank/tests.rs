@@ -11721,10 +11721,10 @@ fn test_new_for_txn_tests_system_transfer() {
     };
 
     let bank = Bank::new_for_txn_tests(bank_rc, fields, FeatureSet::all_enabled(), epoch_stakes);
-    assert!(matches!(
-        bank.accounts_lt_hash_mode,
-        AccountsLtHashMode::AtFreeze
-    ));
+    assert_eq!(
+        bank.accounts_lt_hash_async_progress.executor,
+        LtHashExecutor::Inline
+    );
     let bank_forks = BankForks::new_rw_arc(bank);
     let bank = bank_forks.read().unwrap().root_bank();
 
@@ -11921,10 +11921,10 @@ fn test_new_for_block_tests_with_vote_account(rewrite_accounts: bool, flush_pare
         Stakes::<StakeAccount<Delegation>>::default(),
         accounts_data_size,
     );
-    assert!(matches!(
-        bank.accounts_lt_hash_mode,
-        AccountsLtHashMode::AtFreeze
-    ));
+    assert_eq!(
+        bank.accounts_lt_hash_async_progress.executor,
+        LtHashExecutor::Inline
+    );
     bank.set_accounts_lt_hash_async_progress_is_at_end();
     bank.clear_accounts_lt_hash_async_progress_is_at_end();
     let bank_forks = BankForks::new_rw_arc(bank);
@@ -11968,10 +11968,10 @@ fn test_new_for_block_tests_with_vote_account(rewrite_accounts: bool, flush_pare
         "8ZixvxzpQPr8zWvMyxoTsnFYFmUUKEytytyztDhgQ7oD"
     );
     let child = Bank::new_from_parent(bank, SlotLeader::default(), slot + 1);
-    assert!(matches!(
-        child.accounts_lt_hash_mode,
-        AccountsLtHashMode::AtFreeze
-    ));
+    assert_eq!(
+        child.accounts_lt_hash_async_progress.executor,
+        LtHashExecutor::Inline
+    );
     child.freeze();
 }
 
@@ -11980,12 +11980,14 @@ fn test_async_progress_for_child() {
     let (genesis, _) = solana_genesis_config::create_genesis_config(1_000_000_000);
     let parent = Arc::new(Bank::new_for_tests(&genesis));
     let child = Bank::new_from_parent(parent.clone(), SlotLeader::default(), 1);
-    let (AccountsLtHashMode::Async(parent_progress), AccountsLtHashMode::Async(child_progress)) =
-        (&parent.accounts_lt_hash_mode, &child.accounts_lt_hash_mode)
-    else {
-        panic!("expected async banks");
-    };
-    assert!(!Arc::ptr_eq(parent_progress, child_progress));
+    assert_eq!(
+        child.accounts_lt_hash_async_progress.executor,
+        LtHashExecutor::Threads
+    );
+    assert!(!Arc::ptr_eq(
+        &parent.accounts_lt_hash_async_progress,
+        &child.accounts_lt_hash_async_progress,
+    ));
 }
 
 #[test_case(false; "strict_fee_payer")]
