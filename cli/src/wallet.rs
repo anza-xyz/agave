@@ -731,8 +731,7 @@ pub async fn process_show_account(
             if let Some(output_file) = output_file {
                 let mut f = File::create(output_file)?;
                 f.write_all(account_string.as_bytes())?;
-                writeln!(&mut account_string)?;
-                writeln!(&mut account_string, "Wrote account to {output_file}")?;
+                eprintln!("Wrote account to {output_file}");
             }
         }
         OutputFormat::Display | OutputFormat::DisplayVerbose => {
@@ -1136,6 +1135,35 @@ pub fn process_verify_offchain_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_show_account_json_with_output_file() {
+        use {serde_json::json, solana_rpc_client_api::request::RpcRequest};
+
+        let pubkey = Pubkey::new_unique();
+        let account = CliAccount::new(&pubkey, &solana_account::Account::default(), false);
+        let response = json!({"context": {"slot": 1}, "value": account.keyed_account.account});
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = Some(file.path().to_str().unwrap().to_owned());
+        for output_format in [OutputFormat::Json, OutputFormat::JsonCompact] {
+            let rpc_client = RpcClient::new_mock_with_mocks(
+                String::new(),
+                std::collections::HashMap::from([(RpcRequest::GetAccountInfo, response.clone())]),
+            );
+            let config = CliConfig {
+                output_format,
+                ..CliConfig::default()
+            };
+            let output = process_show_account(&rpc_client, &config, &pubkey, &path, false)
+                .await
+                .unwrap();
+            assert_eq!(output, std::fs::read_to_string(file.path()).unwrap());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                json!(account)
+            );
+        }
+    }
 
     #[test]
     fn test_web_faucet_url() {
