@@ -11,7 +11,7 @@ use {
         rngs::SmallRng,
         seq::{IndexedRandom as _, IteratorRandom},
     },
-    solana_account::{AccountSharedData, ReadableAccount},
+    solana_account::AccountSharedData,
     solana_clock::Slot,
     solana_measure::{meas_dur, measure::Measure, measure_us},
     solana_pubkey::Pubkey,
@@ -193,7 +193,7 @@ impl ReadOnlyAccountsCache {
     }
 
     fn account_size(account: &AccountSharedData) -> usize {
-        CACHE_ENTRY_SIZE + account.data().len()
+        CACHE_ENTRY_SIZE + account.capacity()
     }
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
@@ -492,7 +492,7 @@ mod tests {
         super::*,
         rand::{Rng, SeedableRng},
         rand_chacha::ChaChaRng,
-        solana_account::Account,
+        solana_account::{Account, ReadableAccount},
         std::{
             collections::HashMap,
             iter::repeat_with,
