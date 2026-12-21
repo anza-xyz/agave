@@ -2796,10 +2796,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallKeccakP1600 {
         translate_mut!(
             invoke_context,
             abi,
-            let state: (&mut [[u8; 8]; 25]) = map(state_addr)?;
+            let state: (&mut [[u8; 8]; keccak::KECCAK_P1600_STATE_LANES]) = map(state_addr)?;
         );
 
-        let mut lanes = [0u64; 25];
+        let mut lanes = [0u64; keccak::KECCAK_P1600_STATE_LANES];
         for (lane, bytes) in lanes.iter_mut().zip(state.iter()) {
             *lane = u64::from_le_bytes(*bytes);
         }
