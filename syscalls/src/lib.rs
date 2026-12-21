@@ -9468,11 +9468,6 @@ mod tests {
         bytes
     }
 
-    fn keccak_p1600_cost(invoke_context: &InvokeContext, rounds: u64) -> u64 {
-        let execution_cost = invoke_context.get_execution_cost();
-        execution_cost.keccak_p1600_base_cost + execution_cost.keccak_p1600_round_cost * rounds
-    }
-
     fn keccak_p1600_mock_mapping(invoke_context: &mut InvokeContext, region: MemoryRegion) {
         let memory_mapping =
             unsafe { MemoryMapping::new(vec![region], &Config::default(), SBPFVersion::V3) }
@@ -9482,25 +9477,17 @@ mod tests {
             .mock_set_mapping_abi_v1(memory_mapping);
     }
 
-    #[test]
-    fn test_syscall_keccak_p1600_cost() {
-        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
-        // SIMD-0579: cost(rounds) = 10 + 5 * rounds
-        assert_eq!(keccak_p1600_cost(&invoke_context, 12), 70);
-        assert_eq!(keccak_p1600_cost(&invoke_context, 24), 130);
-    }
-
-    #[test_case([0; 25], 24, KECCAK_F1600_ZERO_STATE; "24 rounds zero state")]
-    #[test_case(KECCAK_F1600_ZERO_STATE, 24, KECCAK_F1600_ZERO_STATE_TWICE; "24 rounds chained")]
-    #[test_case(KECCAK_P1600_ZERO_STATE_AFTER_ROUND_11, 12, KECCAK_F1600_ZERO_STATE; "12 rounds")]
-    fn test_syscall_keccak_p1600(input: [u64; 25], rounds: u64, expected: [u64; 25]) {
+    // SIMD-0579: cost(rounds) = 10 + 5 * rounds
+    #[test_case([0; 25], 24, 130, KECCAK_F1600_ZERO_STATE; "24 rounds zero state")]
+    #[test_case(KECCAK_F1600_ZERO_STATE, 24, 130, KECCAK_F1600_ZERO_STATE_TWICE; "24 rounds chained")]
+    #[test_case(KECCAK_P1600_ZERO_STATE_AFTER_ROUND_11, 12, 70, KECCAK_F1600_ZERO_STATE; "12 rounds")]
+    fn test_syscall_keccak_p1600(input: [u64; 25], rounds: u64, cost: u64, expected: [u64; 25]) {
         prepare_mockup!(invoke_context, program_id, bpf_loader::id());
         let mut state = keccak_p1600_lanes_to_bytes(&input);
         keccak_p1600_mock_mapping(
             &mut invoke_context,
             MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
         );
-        let cost = keccak_p1600_cost(&invoke_context, rounds);
         invoke_context.mock_set_remaining(cost);
 
         let result =
@@ -9526,7 +9513,7 @@ mod tests {
             &mut invoke_context,
             MemoryRegion::new(&raw mut *state, KECCAK_P1600_STATE_VA),
         );
-        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+        invoke_context.mock_set_remaining(130);
 
         SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, 24, 0, 0, 0).unwrap();
         assert_eq!(
@@ -9566,16 +9553,16 @@ mod tests {
         assert_eq!(state, [0u8; 200]);
     }
 
-    #[test_case(12)]
-    #[test_case(24)]
-    fn test_syscall_keccak_p1600_insufficient_compute_units(rounds: u64) {
+    #[test_case(12, 70)]
+    #[test_case(24, 130)]
+    fn test_syscall_keccak_p1600_insufficient_compute_units(rounds: u64, cost: u64) {
         prepare_mockup!(invoke_context, program_id, bpf_loader::id());
         let mut state = [0u8; 200];
         keccak_p1600_mock_mapping(
             &mut invoke_context,
             MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
         );
-        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, rounds) - 1);
+        invoke_context.mock_set_remaining(cost - 1);
 
         let result =
             SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, rounds, 0, 0, 0);
@@ -9600,7 +9587,7 @@ mod tests {
             &mut invoke_context,
             MemoryRegion::new(&raw mut state, KECCAK_P1600_STATE_VA),
         );
-        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+        invoke_context.mock_set_remaining(130);
 
         let result = SyscallKeccakP1600::rust(
             &mut invoke_context,
@@ -9650,14 +9637,14 @@ mod tests {
             // `state_va + 200` overflows.
             u64::MAX - 7,
         ] {
-            invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+            invoke_context.mock_set_remaining(130);
             let result = SyscallKeccakP1600::rust(&mut invoke_context, state_va, 24, 0, 0, 0);
             assert_access_violation!(result, state_va, 200);
         }
         assert_eq!(state, [0u8; 200]);
 
         // Positive control on the same mapping.
-        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 24));
+        invoke_context.mock_set_remaining(130);
         SyscallKeccakP1600::rust(&mut invoke_context, KECCAK_P1600_STATE_VA, 24, 0, 0, 0).unwrap();
         assert_eq!(state, keccak_p1600_lanes_to_bytes(&KECCAK_F1600_ZERO_STATE));
     }
@@ -9685,7 +9672,7 @@ mod tests {
         );
 
         // 3. Alignment is checked before translation.
-        invoke_context.mock_set_remaining(keccak_p1600_cost(&invoke_context, 12));
+        invoke_context.mock_set_remaining(70);
         let result =
             SyscallKeccakP1600::rust(&mut invoke_context, unaligned_unmapped_va, 12, 0, 0, 0);
         assert_matches!(
