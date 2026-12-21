@@ -698,7 +698,7 @@ pub mod tests {
             bounded(1024);
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
         let (bank_forks_controller, bank_forks_controller_receiver) =
-            BankForksControllerHandle::new();
+            BankForksControllerHandle::new(exit.clone());
         let bank_forks_controller = Arc::new(bank_forks_controller);
         let (reward_vote_aggregates_sender, _reward_vote_aggregates_receiver) = bounded(1024);
 

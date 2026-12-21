@@ -8,7 +8,10 @@ use {
     std::{
         collections::BTreeMap,
         fmt,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     },
     thiserror::Error,
@@ -94,10 +97,11 @@ pub struct BankForksControllerHandle {
     pending_finalized_blocks: Arc<Mutex<PendingFinalizedBlocks>>,
     /// Wakes replay up when a pending request is updated.
     pending_signal_sender: Sender<()>,
+    exit: Arc<AtomicBool>,
 }
 
 impl BankForksControllerHandle {
-    pub fn new() -> (Self, BankForksCommandReceiver) {
+    pub fn new(exit: Arc<AtomicBool>) -> (Self, BankForksCommandReceiver) {
         let (sender, receiver) = bounded(CHANNEL_SIZE);
         let (pending_signal_sender, pending_signal_receiver) = bounded(1);
         let pending_set_root = Arc::new(Mutex::new(None));
@@ -108,6 +112,7 @@ impl BankForksControllerHandle {
                 pending_set_root: pending_set_root.clone(),
                 pending_finalized_blocks: pending_finalized_blocks.clone(),
                 pending_signal_sender,
+                exit,
             },
             BankForksCommandReceiver {
                 receiver,
@@ -135,6 +140,9 @@ impl BankForksControllerHandle {
 
         let response_wait_start = Instant::now();
         let response = loop {
+            if self.exit.load(Ordering::Relaxed) {
+                return Err(BankForksControllerError::Disconnected);
+            }
             match response_receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(response) => break response,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -257,12 +265,12 @@ mod tests {
         super::*,
         crate::{bank::SlotLeader, bank_forks::BankForks, genesis_utils::create_genesis_config},
         agave_votor_messages::consensus_message::BlockId,
-        std::{thread, time::Duration},
+        std::{assert_matches, thread, time::Duration},
     };
 
     #[test]
     fn test_bank_forks_controller_keeps_highest_pending_set_root() {
-        let (controller, receiver) = BankForksControllerHandle::new();
+        let (controller, receiver) = BankForksControllerHandle::new(Arc::default());
 
         let block_id_5 = BlockId::new_unique();
         controller.enqueue_set_root(Block {
@@ -285,7 +293,7 @@ mod tests {
 
     #[test]
     fn test_bank_forks_controller_signals_pending_set_root() {
-        let (controller, receiver) = BankForksControllerHandle::new();
+        let (controller, receiver) = BankForksControllerHandle::new(Arc::default());
 
         controller.enqueue_set_root(Block::new_unique(1));
         receiver
@@ -306,7 +314,7 @@ mod tests {
 
     #[test]
     fn test_bank_forks_controller_signals_pending_finalized_blocks() {
-        let (controller, receiver) = BankForksControllerHandle::new();
+        let (controller, receiver) = BankForksControllerHandle::new(Arc::default());
         let block1 = Block::new_unique(1);
         let block3 = Block::new_unique(3);
 
@@ -328,6 +336,38 @@ mod tests {
         );
         assert_eq!(finalized[&block3], first_notified_at);
         assert!(receiver.take_finalized_blocks().is_empty());
+    }
+
+    #[test]
+    fn test_insert_bank_returns_when_replay_stops_with_queued_command() {
+        let genesis = create_genesis_config(10_000);
+        let parent_bank = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let slot = 1;
+        let bank = Bank::new_from_parent(parent_bank, SlotLeader::default(), slot);
+        let exit = Arc::<AtomicBool>::default();
+        let (controller, receiver) = BankForksControllerHandle::new(exit.clone());
+        let (result_sender, result_receiver) = bounded(1);
+        thread::spawn(move || {
+            let result = controller.insert_bank(bank).map(|_| ());
+            result_sender.send(result).unwrap();
+        });
+        let queue_timeout = Duration::from_secs(5);
+        let queue_start = Instant::now();
+        while receiver.receiver().is_empty() {
+            assert!(
+                queue_start.elapsed() < queue_timeout,
+                "insert_bank must queue its command"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        drop(receiver);
+        exit.store(true, Ordering::Relaxed);
+
+        let result = result_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("insert_bank must return once replay stops");
+        assert_matches!(result, Err(BankForksControllerError::Disconnected));
     }
 
     #[test]
@@ -369,7 +409,7 @@ mod tests {
     fn test_bank_forks_controller_insert_and_set_root() {
         let genesis = create_genesis_config(10_000);
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
-        let (controller, receiver) = BankForksControllerHandle::new();
+        let (controller, receiver) = BankForksControllerHandle::new(Arc::default());
         let replay_bank_forks = bank_forks.clone();
         let (root_sender, root_receiver) = bounded(1);
         let replay_thread = thread::spawn(move || {
