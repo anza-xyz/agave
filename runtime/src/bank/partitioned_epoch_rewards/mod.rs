@@ -433,11 +433,8 @@ mod tests {
                 tests::create_genesis_config,
             },
             bank_forks::BankForks,
-            block_component_processor::vote_reward::{
-                epoch_inflation_account_state::{
-                    EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
-                },
-                increment_credits,
+            block_component_processor::vote_reward::epoch_inflation_account_state::{
+                EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
             },
             genesis_utils::{
                 GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_leader,
@@ -469,12 +466,11 @@ mod tests {
         solana_stake_interface::{stake_flags::StakeFlags, state::StakeStateV2},
         solana_system_transaction as system_transaction,
         solana_sysvar::epoch_rewards::{self, EpochRewards},
+        solana_vote::vote_state_view_mut::VoteStateViewMut,
         solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
-        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             assert_matches,
             collections::HashSet,
-            num::NonZero,
             sync::{Arc, RwLock},
         },
     };
@@ -1001,17 +997,12 @@ mod tests {
             let mut vote_account = bank
                 .get_account(&vote_pubkey)
                 .unwrap_or_else(|| panic!("missing vote account {vote_pubkey:?}"));
-            let mut vote_state = VoteStateHandler::new_v4(
-                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-            );
-            vote_state.set_inflation_rewards_commission_bps(u16::from(commission) * 100);
-            increment_credits(
-                vote_state.epoch_credits_mut(),
-                bank.epoch(),
-                NonZero::new(42).unwrap(),
-            );
-            let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
-            vote_account.set_state(&versioned).unwrap();
+            let mut vote_state =
+                VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+            vote_state
+                .set_inflation_rewards_commission_bps(u16::from(commission) * 100)
+                .unwrap();
+            vote_state.increment_credits(bank.epoch(), 42).unwrap();
             bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
         }
     }

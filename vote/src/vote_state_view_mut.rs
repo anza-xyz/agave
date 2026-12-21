@@ -65,6 +65,20 @@ impl<'account> VoteStateViewMut<'account> {
         Ok(())
     }
 
+    pub fn set_inflation_rewards_commission_bps(
+        &mut self,
+        commission: u16,
+    ) -> Result<(), VoteStateViewError> {
+        let start = VoteStateFrameV4::inflation_rewards_commission_offset();
+        wincode::serialize_into(&mut self.data[start..], &commission)?;
+        Ok(())
+    }
+
+    pub fn inflation_rewards_commission_bps(&self) -> Result<u16, VoteStateViewError> {
+        let start = VoteStateFrameV4::inflation_rewards_commission_offset();
+        Ok(wincode::deserialize(&self.data[start..])?)
+    }
+
     /// Increment pending delegator rewards, used during block reward deposit
     pub fn increment_pending_delegator_rewards_checked(&mut self, lamports: u64) -> Option<()> {
         let current_pending_delegator_rewards = u64::from_le_bytes(
