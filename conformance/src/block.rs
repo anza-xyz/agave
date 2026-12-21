@@ -353,8 +353,29 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
         let stakes = bank.stakes();
         let mut entries = stakes.stake_delegations_vec();
         entries.sort_unstable_by_key(|(pubkey, _)| **pubkey);
+        let remove_inactive_stakes = bank.feature_set.snapshot().remove_inactive_stakes;
+        let new_rate_activation_epoch = bank.new_warmup_cooldown_rate_epoch();
+        let in_rewards = bank
+            .get_sysvar_cache_for_tests()
+            .get_epoch_rewards()
+            .is_ok_and(|epoch_rewards| epoch_rewards.active);
         entries
             .into_iter()
+            .filter(|(_, stake_account)| {
+                let inert = |epoch| {
+                    let status = stake_account
+                        .delegation()
+                        .stake_activating_and_deactivating_v2(
+                            epoch,
+                            &stakes.stake_history,
+                            new_rate_activation_epoch,
+                        );
+                    status.effective == 0 && status.activating == 0
+                };
+                !remove_inactive_stakes
+                    || !inert(bank.epoch())
+                    || (in_rewards && !inert(bank.epoch().saturating_sub(1)))
+            })
             .map(|(pubkey, stake_account)| {
                 let delegation = stake_account.delegation();
                 protos::StakeDelegation {
