@@ -22,7 +22,14 @@ impl<'account> VoteStateViewMut<'account> {
                 Ok(())
             }
             Ordering::Greater => {
-                unreachable!("should never be larger")
+                // This should never happen in practice but defense in depth.
+                if cfg!(debug_assertions) {
+                    panic!(
+                        "num_entries {num_entries} should never be larger than \
+                         MAX_EPOCH_CREDITS_HISTORY {MAX_EPOCH_CREDITS_HISTORY}"
+                    );
+                }
+                Err(VoteStateViewError::InvalidEpochCreditsLength)
             }
         }
     }

@@ -4,7 +4,7 @@ use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
     log::{error, info},
-    solana_account::{Account, AccountSharedData},
+    solana_account::{AccountSharedData, WritableAccount},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote::{
@@ -93,7 +93,7 @@ pub enum UpdateFatalError {
 struct VoteState {
     vote_pubkey: Pubkey,
     /// A copy of the vote account, updated in place via `VoteStateViewMut`.
-    account: Account,
+    account: AccountSharedData,
 }
 
 impl VoteState {
@@ -105,9 +105,8 @@ impl VoteState {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let mut account = Account::from(vote_account.account().clone());
-
-        match VoteStateViewMut::new_v4(&mut account.data) {
+        let mut account = vote_account.account().clone();
+        match VoteStateViewMut::new_v4(account.data_as_mut_slice()) {
             Err(e) => {
                 info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
                 return None;
@@ -121,11 +120,12 @@ impl VoteState {
     }
 
     fn as_view_mut(&mut self) -> VoteStateViewMut<'_> {
-        VoteStateViewMut::new_v4(&mut self.account.data).expect("validated in constructor")
+        VoteStateViewMut::new_v4(self.account.data_as_mut_slice())
+            .expect("validated in constructor")
     }
 
     fn take(self) -> (Pubkey, AccountSharedData) {
-        (self.vote_pubkey, AccountSharedData::from(self.account))
+        (self.vote_pubkey, self.account)
     }
 
     /// Updates `votes` and `last_timestamp` in the vote state.
