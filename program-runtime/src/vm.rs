@@ -436,9 +436,8 @@ pub fn execute<'a, 'b: 'a>(
                 }
                 if let EbpfError::AccessViolation(access_type, vm_addr, len, _section_name) = error
                 {
-                    // If virtual_address_space_adjustments is enabled and a program tries to write to a readonly
-                    // region we'll get a memory access violation. Map it to a more specific
-                    // error so it's easier for developers to see what happened.
+                    // If a program tries to write to a readonly region we'll get a memory access violation.
+                    // Map it to a more specific error so it's easier for developers to see what happened.
                     if let Some((instruction_account_index, vm_addr_range)) = account_region_addrs
                         .iter()
                         .enumerate()

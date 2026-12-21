@@ -1929,7 +1929,7 @@ mod tests {
 /// the access once, and installs the copy in the mapping if the retry succeeds.
 ///
 /// After every access, the account's region in the mapping is expected to cover exactly the
-/// account's current data (same length and, with direct mapping, the same host buffer).
+/// account's current data (same length and same host buffer).
 #[cfg(all(test, not(target_arch = "sbf"), not(target_arch = "bpf")))]
 #[expect(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod access_violation_handler_tests {
@@ -1985,8 +1985,6 @@ mod access_violation_handler_tests {
         vm: MockVm,
         /// Keeps the account's buffer shared, if requested.
         _other_owner: Option<AccountSharedData>,
-        /// Backing memory of the serialized region (without direct mapping) and of the next region.
-        _serialized: Vec<u8>,
         _next: Box<[u8; 16]>,
     }
 
@@ -2017,7 +2015,6 @@ mod access_violation_handler_tests {
                 .update_accounts_resize_delta(0, resize_delta as usize)
                 .unwrap();
 
-            let serialized = Vec::new();
             // As `create_memory_region_of_account` in program-runtime.
             let account = accounts.try_borrow(0).unwrap();
             let mut region = if shared {
@@ -2053,7 +2050,6 @@ mod access_violation_handler_tests {
                     mapping: Some(mapping),
                 },
                 _other_owner: other_owner,
-                _serialized: serialized,
                 _next: next,
             }
         }
@@ -2112,9 +2108,9 @@ mod access_violation_handler_tests {
     /// How the account is mapped into the VM.
     #[derive(Clone, Copy, Debug)]
     enum Mapping {
-        /// Direct mapping of the account's own (unique) buffer, writable.
+        /// The account's own (unique) buffer, writable.
         Unique,
-        /// Direct mapping of a buffer shared with another owner (copy-on-write), read-only.
+        /// A buffer shared with another owner (copy-on-write), read-only.
         Shared,
     }
 

@@ -18,7 +18,7 @@ use {
     std::mem::{self, size_of},
 };
 
-/// Modifies the memory mapping in serialization and CPI return for virtual_address_space_adjustments
+/// Modifies the memory mapping in serialization and CPI return
 pub fn modify_memory_region_of_account(
     account: &mut BorrowedInstructionAccount<'_, '_>,
     region: &mut MemoryRegion,

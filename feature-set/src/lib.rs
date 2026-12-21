@@ -26,8 +26,6 @@ pub struct FeatureSnapshot {
     pub simplify_alt_bn128_syscall_error_codes: bool,
     pub enable_big_mod_exp_syscall: bool,
     pub remove_bpf_loader_incorrect_program_id: bool,
-    pub virtual_address_space_adjustments: bool,
-    pub account_data_direct_mapping: bool,
     pub last_restart_slot_sysvar: bool,
     pub enable_poseidon_syscall: bool,
     pub enable_alt_bn128_compression_syscall: bool,
@@ -111,8 +109,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             remove_bpf_loader_incorrect_program_id: is_active(
                 &remove_bpf_loader_incorrect_program_id::ID,
             ),
-            virtual_address_space_adjustments: is_active(&virtual_address_space_adjustments::ID),
-            account_data_direct_mapping: is_active(&account_data_direct_mapping::ID),
             last_restart_slot_sysvar: is_active(&last_restart_slot_sysvar::ID),
             enable_poseidon_syscall: is_active(&enable_poseidon_syscall::ID),
             enable_alt_bn128_compression_syscall: is_active(
@@ -301,8 +297,6 @@ impl FeatureSet {
         let snapshot = &self.snapshot;
         SVMFeatureSet {
             move_precompile_verification_to_svm: snapshot.move_precompile_verification_to_svm,
-            virtual_address_space_adjustments: snapshot.virtual_address_space_adjustments,
-            account_data_direct_mapping: snapshot.account_data_direct_mapping,
             enable_bpf_loader_set_authority_checked_ix: snapshot
                 .enable_bpf_loader_set_authority_checked_ix,
             blake3_syscall_enabled: snapshot.blake3_syscall_enabled,
@@ -376,8 +370,6 @@ impl FeatureSet {
             disable_sbpf_v0_execution,
             reenable_sbpf_v0_execution,
             move_precompile_verification_to_svm,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
             enable_bpf_loader_set_authority_checked_ix,
             blake3_syscall_enabled,
             disable_fees_sysvar,
