@@ -986,14 +986,24 @@ impl TransactionBatchProcessor {
             increment_usage_counter,
             || false, // Execution needs all the programs.
             |key, execute_timings| {
-                load_program_with_pubkey(
+                let program = load_program_with_pubkey(
                     account_loader,
                     program_runtime_environment_for_execution,
                     key,
                     self.slot,
                     execute_timings,
                 )
-                .expect("called load_program_with_pubkey() with nonexistent account")
+                .expect("called load_program_with_pubkey() with nonexistent account");
+                self.global_program_cache
+                    .read()
+                    .unwrap()
+                    .stats
+                    .execution_jit_compilations
+                    .fetch_add(
+                        program.stats.compilations.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                program
             },
         )
     }
@@ -1145,6 +1155,15 @@ impl TransactionBatchProcessor {
                     accounts,
                 );
                 spec_jit_compiles_in_slot.fetch_add(1, Ordering::Relaxed);
+                self.global_program_cache
+                    .read()
+                    .unwrap()
+                    .stats
+                    .speculative_jit_compilations
+                    .fetch_add(
+                        program.stats.compilations.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
                 program
             },
         );

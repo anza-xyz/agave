@@ -153,6 +153,10 @@ pub struct ProgramCacheStats {
     pub hits: AtomicU64,
     /// a program was not found and loaded instead
     pub misses: AtomicU64,
+    /// Successful JIT compilations performed by speculative workers, excluding cache hits.
+    pub speculative_jit_compilations: AtomicU64,
+    /// Successful JIT compilations performed while replenishing the cache for execution.
+    pub execution_jit_compilations: AtomicU64,
     /// a compiled executable was unloaded
     pub evictions: HashMap<Pubkey, u64>,
     /// an unloaded program was loaded again (opposite of eviction)
@@ -182,6 +186,9 @@ impl ProgramCacheStats {
     pub fn log(&self) {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
+        let speculative_jit_compilations =
+            self.speculative_jit_compilations.load(Ordering::Relaxed);
+        let execution_jit_compilations = self.execution_jit_compilations.load(Ordering::Relaxed);
         let evictions: u64 = self.evictions.values().sum();
         let reloads = self.reloads.load(Ordering::Relaxed);
         let insertions = self.insertions.load(Ordering::Relaxed);
@@ -197,7 +204,8 @@ impl ProgramCacheStats {
              {evictions}, Reloads: {reloads}, Insertions: {insertions}, Replacements: \
              {replacements}, One-Hit-Wonders: {one_hit_wonders}, Prunes-Stale: {prunes_stale}, \
              Prunes-Orphan: {prunes_orphan}, Prunes-Environment: {prunes_environment}, Empty: \
-             {empty_entries}, Water-Level: {water_level}"
+             {empty_entries}, Water-Level: {water_level}, Speculative-JIT-Compilations: \
+             {speculative_jit_compilations}, Execution-JIT-Compilations: {execution_jit_compilations}"
         );
 
         if log_enabled!(log::Level::Trace) && !self.evictions.is_empty() {
