@@ -44,6 +44,22 @@ fn nominal_default() {
     nominal_test_helper(ledger_path.path().to_str().unwrap());
 }
 
+#[test]
+fn create_snapshot_with_no_snapshot_flag() {
+    let genesis_config = create_genesis_config(100).genesis_config;
+    let (ledger_path, _blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+    let output_dir = get_tmp_ledger_path_auto_delete!();
+    let output = run_ledger_tool(&[
+        "-l",
+        ledger_path.path().to_str().unwrap(),
+        "create-snapshot",
+        "--no-snapshot",
+        "0",
+        output_dir.path().to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+}
+
 fn insert_test_shreds(ledger_path: &Path, ending_slot: u64) {
     let blockstore = Blockstore::open(ledger_path).unwrap();
     let (shreds, _) = blockstore::make_many_slot_entries(
