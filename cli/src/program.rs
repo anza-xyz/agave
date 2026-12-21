@@ -329,10 +329,10 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .validator(is_parsable::<u64>)
                                 .default_value("1000")
                                 .help(
-                                    "Delay between checks of whether the write transactions \
-                                     have landed. Transactions that have not landed are resent \
-                                     after each check. The default is 1000 ms. Should be at \
-                                     least the duration of a slot.",
+                                    "Delay between checks of whether the write transactions have \
+                                     landed. Transactions that have not landed are resent after \
+                                     each check. The default is 1000 ms. Should be at least the \
+                                     duration of a slot.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
@@ -484,10 +484,10 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .validator(is_parsable::<u64>)
                                 .default_value("1000")
                                 .help(
-                                    "Delay between checks of whether the write transactions \
-                                     have landed. Transactions that have not landed are resent \
-                                     after each check. The default is 1000 ms. Should be at \
-                                     least the duration of a slot.",
+                                    "Delay between checks of whether the write transactions have \
+                                     landed. Transactions that have not landed are resent after \
+                                     each check. The default is 1000 ms. Should be at least the \
+                                     duration of a slot.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
