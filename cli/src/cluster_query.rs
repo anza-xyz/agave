@@ -1602,9 +1602,9 @@ pub async fn process_show_stakes(
                 .into_iter()
                 .chain(vote_accounts.delinquent)
                 .filter_map(|vote_acc| {
-                    if pubkeys.remove(&vote_acc.node_pubkey)
-                        || pubkeys.remove(&vote_acc.vote_pubkey)
-                    {
+                    let identity_match = pubkeys.remove(&vote_acc.node_pubkey);
+                    let vote_match = pubkeys.remove(&vote_acc.vote_pubkey);
+                    if identity_match || vote_match {
                         Pubkey::from_str(&vote_acc.vote_pubkey).ok()
                     } else {
                         None
@@ -2147,6 +2147,44 @@ mod tests {
     fn make_tmp_file() -> (String, NamedTempFile) {
         let tmp_file = NamedTempFile::new().unwrap();
         (String::from(tmp_file.path().to_str().unwrap()), tmp_file)
+    }
+
+    #[tokio::test]
+    async fn test_stakes_reports_only_unmatched_pubkeys() {
+        let identity = Pubkey::new_unique();
+        let vote = Pubkey::new_unique();
+        let unknown = Pubkey::new_unique();
+        let accounts = json!({
+            "current": [{
+                "nodePubkey": identity.to_string(),
+                "votePubkey": vote.to_string(),
+                "activatedStake": 1,
+                "commission": 0,
+                "epochVoteAccount": true,
+                "epochCredits": [],
+                "lastVote": 1,
+                "rootSlot": 0,
+            }],
+            "delinquent": [],
+        });
+        let rpc_client = RpcClient::new_mock_with_mocks(
+            String::new(),
+            HashMap::from([(RpcRequest::GetVoteAccounts, accounts)]),
+        );
+        let pubkeys = [identity, vote, unknown];
+        let err = process_show_stakes(
+            &rpc_client,
+            &CliConfig::default(),
+            false,
+            Some(&pubkeys),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("RPC request error: Failed to retrieve matching vote account for {unknown}.")
+        );
     }
 
     #[tokio::test]
