@@ -1,5 +1,13 @@
 //! Cross-domain conformance harnesses for Agave.
 
+use {
+    solana_accounts_db::{
+        accounts::Accounts,
+        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
+    },
+    std::{num::NonZeroUsize, sync::Arc},
+};
+
 pub mod block;
 pub mod cost;
 pub mod elf_loader;
@@ -12,6 +20,18 @@ pub mod shred;
 pub mod svm_txn;
 pub mod syscall;
 pub mod txn;
+
+fn new_accounts_for_conformance() -> Accounts {
+    let config = AccountsDbConfig {
+        num_background_threads: NonZeroUsize::new(1),
+        read_cache_limit_bytes: Some((0, 0)),
+        read_cache_num_shards: Some(2),
+        skip_initial_hash_calc: true,
+        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+    };
+    let accounts_db = AccountsDb::new_for_tests_with_config(Vec::new(), config);
+    Accounts::new(Arc::new(accounts_db))
+}
 
 /// Pins Rayon pools to one threadNo-op; required by Firedancer's conformance
 /// tooling.

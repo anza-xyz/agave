@@ -23,6 +23,7 @@ dev-context-only-utils = [
     "agave-votor-messages/dev-context-only-utils",
     "solana-tpu-client-next/dev-context-only-utils",
     "agave-votor-transport/dev-context-only-utils",
+    "solana-gossip/dev-context-only-utils",
 ]
 
 [dependencies]

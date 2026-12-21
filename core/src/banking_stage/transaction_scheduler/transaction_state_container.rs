@@ -330,12 +330,16 @@ mod tests {
     use {
         super::*,
         crate::banking_stage::scheduler_messages::MaxAge,
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
         solana_perf::packet::BytesPacket,
+        solana_runtime_transaction::transaction_limits::{
+            AccountLockLimitSource, TransactionAccountLockLimits,
+        },
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{
@@ -488,6 +492,9 @@ mod tests {
                 view,
                 None,
                 &reserved_addresses,
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 

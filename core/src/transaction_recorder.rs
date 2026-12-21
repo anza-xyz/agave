@@ -1,11 +1,9 @@
 use {
-    crate::{
-        poh_recorder::{PohRecorderError, Record},
-        record_channels::{RecordSender, RecordSenderError},
-    },
+    crate::record_channels::{Record, RecordSender, RecordSenderError},
     solana_entry::entry::hash_transactions,
     solana_hash::Hash,
     solana_measure::measure_us,
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::bank::BankId,
     solana_transaction::versioned::VersionedTransaction,
     std::num::Saturating,

@@ -52,6 +52,33 @@ fn update_parent_replay_offset(slot: Slot, slot_meta: &SlotMeta, root: Slot) -> 
     (root <= parent_slot && parent_slot < slot).then_some(u64::from(slot_meta.replay_fec_set_index))
 }
 
+/// Whether `bank` was created on the parent that the UpdateParent recorded in
+/// `slot_meta` switches to, i.e. it was already restarted from the UpdateParent.
+fn is_restarted_from_update_parent(bank: &Bank, slot_meta: &SlotMeta) -> bool {
+    let parent_slot = bank.parent_slot();
+
+    slot_meta.has_update_parent()
+        && slot_meta.parent_slot == Some(parent_slot)
+        // Genesis doesn't have a block id.
+        && (parent_slot == 0 || bank.parent_block_id() == Some(slot_meta.parent_block_id))
+}
+
+/// Whether replay still has to restart `bank` from the UpdateParent recorded in
+/// blockstore: the UpdateParent is usable and `bank` was not yet recreated on
+/// its parent.
+pub(super) fn awaits_update_parent_restart(
+    blockstore: &Blockstore,
+    bank: &Bank,
+    root: Slot,
+) -> bool {
+    let slot = bank.slot();
+    let Some(slot_meta) = blockstore.meta(slot).expect("Blockstore should not fail") else {
+        return false;
+    };
+    update_parent_replay_offset(slot, &slot_meta, root).is_some()
+        && !is_restarted_from_update_parent(bank, &slot_meta)
+}
+
 /// Decide whether a newly discovered child bank should replay from the
 /// beginning, from an `UpdateParent` FEC set, or wait for coherent metadata.
 pub(super) fn child_bank_replay_start(
@@ -139,6 +166,9 @@ fn try_restart_slot_from_update_parent(
     if bank.is_none() && !progress.contains_key(&slot) {
         return Ok(false);
     }
+    // A bank whose replay was cancelled is cleared too: its cancellation was decided from its
+    // parent before the UpdateParent, so the bank recreated on the new parent is decided again.
+    // Clearing waits for its in-flight execution, which is rare enough to accept.
     if bank.as_ref().is_some_and(|bank| {
         !bank.should_replay_from_blockstore()
             || !bank.feature_set.snapshot().alpenglow_fast_leader_handover
@@ -169,8 +199,16 @@ fn try_restart_slot_from_update_parent(
             if failed_index == replay_fec_set_index
     );
 
+    // Replay normally restarts a bank that is at the boundary when it reaches the UpdateParent
+    // marker, but a cancelled bank is never replayed again. So unless it is the bank already
+    // recreated on the new parent, it is restarted here.
+    let cancelled_before_restart = bank.as_ref().is_some_and(|bank| {
+        bank.is_replay_cancel_requested() && !is_restarted_from_update_parent(bank, &slot_meta)
+    });
     if current_num_shreds > replay_fec_set_index
-        || (current_num_shreds == replay_fec_set_index && !failed_at_replay_fec_set_index)
+        || (current_num_shreds == replay_fec_set_index
+            && !failed_at_replay_fec_set_index
+            && !cancelled_before_restart)
     {
         return Ok(false);
     }

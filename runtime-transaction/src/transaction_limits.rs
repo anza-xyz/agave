@@ -1,4 +1,4 @@
-//! Protocol limits checked before constructing a statically loaded runtime transaction.
+//! Protocol limits checked while constructing a runtime transaction.
 //! Format validity is established separately by SDK / transaction-view sanitization.
 
 use {
@@ -8,12 +8,16 @@ use {
     solana_compute_budget::compute_budget_limits::{MAX_HEAP_FRAME_BYTES, MIN_HEAP_FRAME_BYTES},
     solana_message::{AccountKeys, v1},
     solana_pubkey::Pubkey,
-    solana_svm_transaction::svm_transaction::SVMStaticTransaction,
+    solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
     solana_transaction::versioned::TransactionVersion,
     solana_transaction_context::{MAX_ACCOUNTS_PER_INSTRUCTION, MAX_INSTRUCTION_TRACE_LENGTH},
     solana_transaction_error::{TransactionError, TransactionResult},
     std::cell::RefCell,
 };
+
+/// Default maximum number of accounts a transaction may reference.
+/// The runtime configuration may override this limit.
+pub const DEFAULT_TX_ACCOUNT_LOCKS: usize = 64;
 
 /// Maximum serialized transaction size for legacy and v0 transactions, in bytes.
 const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
@@ -22,33 +26,43 @@ pub const MAX_V1_TRANSACTION_SIZE: usize = 4096;
 const MAX_V1_SIGNATURES: usize = 12;
 const MAX_V1_ACCOUNTS: usize = 128;
 
-/// Default maximum number of accounts a transaction may lock.
-/// The runtime configuration may override this limit.
-pub const DEFAULT_TX_ACCOUNT_LOCKS: usize = 64;
-
-/// Account lock limits selected by transaction format.
-#[derive(Clone, Copy)]
+/// Account count limits selected by transaction format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransactionAccountLockLimits {
     pub legacy: usize,
     pub v0: usize,
     pub v1: usize,
 }
 
+pub enum AccountLockLimitSource<'a> {
+    Features(&'a FeatureSet),
+    Override(usize),
+}
+
 impl TransactionAccountLockLimits {
-    pub fn new(override_limit: Option<usize>, feature_set: &FeatureSet) -> Self {
-        let features = feature_set.snapshot();
-        let v1 = match (
-            features.increase_tx_v1_account_lock_limit_96,
-            features.increase_tx_v1_account_lock_limit_128,
-        ) {
-            (true, true) => 128,
-            (true, false) => 96,
-            (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
-        };
-        Self {
-            legacy: override_limit.unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS),
-            v0: override_limit.unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS),
-            v1: override_limit.unwrap_or(v1),
+    pub fn new(source: AccountLockLimitSource) -> Self {
+        match source {
+            AccountLockLimitSource::Features(feature_set) => {
+                let features = feature_set.snapshot();
+                let v1 = match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                };
+                Self {
+                    legacy: DEFAULT_TX_ACCOUNT_LOCKS,
+                    v0: DEFAULT_TX_ACCOUNT_LOCKS,
+                    v1,
+                }
+            }
+            AccountLockLimitSource::Override(limit) => Self {
+                legacy: limit,
+                v0: limit,
+                v1: limit,
+            },
         }
     }
 
@@ -62,26 +76,30 @@ impl TransactionAccountLockLimits {
     }
 }
 
-/// Validates the account count limit and rejects duplicate accounts.
-pub fn validate_account_locks(
-    account_keys: AccountKeys,
-    tx_account_lock_limit: usize,
-) -> TransactionResult<()> {
-    if account_keys.len() > tx_account_lock_limit {
+/// Rejects transactions that reference more than `limit` accounts.
+pub fn validate_account_count(account_keys: AccountKeys, limit: usize) -> TransactionResult<()> {
+    if account_keys.len() > limit {
         Err(TransactionError::TooManyAccountLocks)
-    } else if has_duplicates(&account_keys) {
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_unique_account_keys(account_keys: AccountKeys) -> TransactionResult<()> {
+    if has_duplicates(&account_keys) {
         Err(TransactionError::AccountLoadedTwice)
     } else {
         Ok(())
     }
 }
 
-pub(crate) fn validate_unique_account_keys(account_keys: AccountKeys) -> TransactionResult<()> {
-    if has_duplicates(&account_keys) {
-        Err(TransactionError::AccountLoadedTwice)
-    } else {
-        Ok(())
-    }
+pub(crate) fn validate_account_keys(
+    transaction: &impl SVMMessage,
+    limits: TransactionAccountLockLimits,
+) -> TransactionResult<()> {
+    let limit = limits.for_version(transaction.version())?;
+    validate_account_count(transaction.account_keys(), limit)?;
+    validate_unique_account_keys(transaction.account_keys())
 }
 
 fn has_duplicates(account_keys: &AccountKeys) -> bool {
@@ -296,6 +314,9 @@ mod tests {
                         static_tx,
                         address_loader,
                         &HashSet::new(),
+                        TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                            &FeatureSet::all_enabled()
+                        )),
                     )
                     .err(),
                     Some(TransactionError::AccountLoadedTwice),
@@ -315,6 +336,9 @@ mod tests {
                     static_tx,
                     loaded_addresses,
                     &HashSet::new(),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled()
+                    )),
                 )
                 .err(),
                 Some(TransactionError::AccountLoadedTwice),
@@ -347,6 +371,9 @@ mod tests {
                 sdk_tx,
                 SimpleAddressLoader::Enabled(loaded_addresses.clone()),
                 &HashSet::new(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled()
+                )),
             )
             .err(),
             Some(TransactionError::AccountLoadedTwice),
@@ -361,6 +388,9 @@ mod tests {
                 static_tx,
                 Some(loaded_addresses),
                 &HashSet::new(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled()
+                )),
             )
             .err(),
             Some(TransactionError::AccountLoadedTwice),
@@ -552,6 +582,53 @@ mod tests {
         }
     }
 
+    #[test_case(false, false, 64; "defaults")]
+    #[test_case(true, false, 96; "v1_96")]
+    #[test_case(true, true, 128; "v1_128")]
+    #[test_case(false, true, 64; "v1_128_requires_96")]
+    fn test_transaction_account_lock_limits_from_features(
+        feature_96_active: bool,
+        feature_128_active: bool,
+        expected_v1_limit: usize,
+    ) {
+        let mut feature_set = FeatureSet::all_enabled();
+        for (feature_id, active) in [
+            (
+                agave_feature_set::increase_tx_v1_account_lock_limit_96::id(),
+                feature_96_active,
+            ),
+            (
+                agave_feature_set::increase_tx_v1_account_lock_limit_128::id(),
+                feature_128_active,
+            ),
+        ] {
+            if !active {
+                feature_set.deactivate(&feature_id);
+            }
+        }
+        assert_eq!(
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(&feature_set)),
+            TransactionAccountLockLimits {
+                legacy: DEFAULT_TX_ACCOUNT_LOCKS,
+                v0: DEFAULT_TX_ACCOUNT_LOCKS,
+                v1: expected_v1_limit,
+            }
+        );
+    }
+
+    #[test]
+    fn test_transaction_account_lock_limits_override() {
+        let limit = 32;
+        assert_eq!(
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Override(limit)),
+            TransactionAccountLockLimits {
+                legacy: limit,
+                v0: limit,
+                v1: limit,
+            }
+        );
+    }
+
     #[test]
     fn test_transaction_account_lock_limits_for_version() {
         let limits = TransactionAccountLockLimits {
@@ -568,71 +645,64 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_validate_account_locks_valid_no_dynamic() {
-        let static_keys = &[Pubkey::new_unique(), Pubkey::new_unique()];
-        let account_keys = AccountKeys::new(static_keys, None);
-        assert!(validate_account_locks(account_keys, DEFAULT_TX_ACCOUNT_LOCKS).is_ok());
-    }
-
-    #[test]
-    fn test_validate_account_locks_too_many_no_dynamic() {
-        let static_keys = &[Pubkey::new_unique(), Pubkey::new_unique()];
-        let account_keys = AccountKeys::new(static_keys, None);
+    #[test_case(2, Ok(()); "at_limit")]
+    #[test_case(1, Err(TransactionError::TooManyAccountLocks); "above_limit")]
+    fn test_validate_account_count(limit: usize, expected: TransactionResult<()>) {
+        let static_keys = [Pubkey::new_unique(), Pubkey::new_unique()];
         assert_eq!(
-            validate_account_locks(account_keys, 1),
-            Err(TransactionError::TooManyAccountLocks)
+            validate_account_count(AccountKeys::new(&static_keys, None), limit),
+            expected
         );
     }
 
-    #[test]
-    fn test_validate_account_locks_duplicate_no_dynamic() {
-        let duplicate_key = Pubkey::new_unique();
-        let static_keys = &[duplicate_key, Pubkey::new_unique(), duplicate_key];
-        let account_keys = AccountKeys::new(static_keys, None);
+    #[test_case(TransactionVersion::Legacy; "legacy")]
+    #[test_case(TransactionVersion::V0; "v0")]
+    #[test_case(TransactionVersion::V1; "v1")]
+    fn test_resolved_constructors_enforce_account_lock_limits(version: TransactionVersion) {
+        // The test transaction references two accounts.
+        let limit = 1;
+        let limits = TransactionAccountLockLimits {
+            legacy: limit,
+            v0: limit,
+            v1: limit,
+        };
+        let tx = transaction(version, vec![]);
+        let bytes = wincode::serialize(&tx).unwrap();
+
+        let static_tx =
+            RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(tx, MessageHash::Compute)
+                .unwrap();
+        let address_loader = if matches!(version, TransactionVersion::V0) {
+            SimpleAddressLoader::Enabled(LoadedAddresses::default())
+        } else {
+            SimpleAddressLoader::Disabled
+        };
         assert_eq!(
-            validate_account_locks(account_keys, DEFAULT_TX_ACCOUNT_LOCKS),
-            Err(TransactionError::AccountLoadedTwice)
+            RuntimeTransaction::<SanitizedTransaction>::try_from(
+                static_tx,
+                address_loader,
+                &HashSet::new(),
+                limits,
+            )
+            .err(),
+            Some(TransactionError::TooManyAccountLocks),
         );
-    }
 
-    #[test]
-    fn test_validate_account_locks_valid_dynamic() {
-        let static_keys = &[Pubkey::new_unique(), Pubkey::new_unique()];
-        let dynamic_keys = LoadedAddresses {
-            writable: vec![Pubkey::new_unique()],
-            readonly: vec![Pubkey::new_unique()],
-        };
-        let account_keys = AccountKeys::new(static_keys, Some(&dynamic_keys));
-        assert!(validate_account_locks(account_keys, DEFAULT_TX_ACCOUNT_LOCKS).is_ok());
-    }
-
-    #[test]
-    fn test_validate_account_locks_too_many_dynamic() {
-        let static_keys = &[Pubkey::new_unique()];
-        let dynamic_keys = LoadedAddresses {
-            writable: vec![Pubkey::new_unique()],
-            readonly: vec![Pubkey::new_unique()],
-        };
-        let account_keys = AccountKeys::new(static_keys, Some(&dynamic_keys));
+        let view = SanitizedTransactionView::try_new_sanitized(&bytes[..]).unwrap();
+        let static_tx =
+            RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(view, MessageHash::Compute)
+                .unwrap();
+        let loaded_addresses =
+            matches!(version, TransactionVersion::V0).then(LoadedAddresses::default);
         assert_eq!(
-            validate_account_locks(account_keys, 2),
-            Err(TransactionError::TooManyAccountLocks)
-        );
-    }
-
-    #[test]
-    fn test_validate_account_locks_duplicate_dynamic() {
-        let duplicate_key = Pubkey::new_unique();
-        let static_keys = &[duplicate_key];
-        let dynamic_keys = LoadedAddresses {
-            writable: vec![Pubkey::new_unique()],
-            readonly: vec![duplicate_key],
-        };
-        let account_keys = AccountKeys::new(static_keys, Some(&dynamic_keys));
-        assert_eq!(
-            validate_account_locks(account_keys, DEFAULT_TX_ACCOUNT_LOCKS),
-            Err(TransactionError::AccountLoadedTwice)
+            RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+                static_tx,
+                loaded_addresses,
+                &HashSet::new(),
+                limits,
+            )
+            .err(),
+            Some(TransactionError::TooManyAccountLocks),
         );
     }
 }

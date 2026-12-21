@@ -427,6 +427,7 @@ mod tests {
                 },
                 tests::create_genesis_config,
             },
+            block_component_processor::vote_reward::increment_credits,
             inflation_rewards::{
                 points::{CalculationEnvironment, DelegatedVoteState, null_tracer},
                 redeem_rewards,
@@ -1251,7 +1252,8 @@ mod tests {
         // This delegation is the vote account's entire stake, so its reward is
         // the vote account's reward credits. Keep one credit when inflation is
         // disabled to also exercise advancing credits without paying rewards.
-        vote_state.increment_credits(
+        increment_credits(
+            vote_state.epoch_credits_mut(),
             rewarded_epoch,
             NonZero::new(total_rewards_for_epoch.max(1)).unwrap(),
         );

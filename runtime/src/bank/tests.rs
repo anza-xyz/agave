@@ -9,6 +9,7 @@ use {
         bank::{BankRc, partitioned_epoch_rewards::EpochRewardPhase},
         bank_client::BankClient,
         bank_forks::BankForks,
+        block_component_processor::vote_reward::increment_credits,
         epoch_stakes::VersionedEpochStakes,
         genesis_utils::{
             self, GenesisConfigInfo, ValidatorVoteKeypairs, activate_all_features,
@@ -4667,22 +4668,22 @@ fn test_transaction_account_lock_limit(
 
 #[test_case(
     65,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "above_previous_limit"
 )]
 #[test_case(
     96,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "at_new_limit"
 )]
 #[test_case(
     97,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
+    Err(TransactionError::TooManyAccountLocks),
     0;
     "above_new_limit"
 )]
@@ -4706,14 +4707,14 @@ fn test_tx_v1_account_lock_limit_activation(
 // directly in runtime-transaction (`test_validate_transaction_count_limits`).
 #[test_case(
     97,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "above_previous_limit"
 )]
 #[test_case(
     100,
-    Ok(vec![Err(TransactionError::TooManyAccountLocks)]),
+    Err(TransactionError::TooManyAccountLocks),
     Ok(vec![Ok(())]),
     1_000_000;
     "fits_size_limit"
@@ -4808,29 +4809,16 @@ fn assert_tx_v1_account_lock_limit_activation(
 #[test]
 fn test_prepare_unlocked_batch_with_results() {
     let (genesis_config, mint_keypair) = create_genesis_config(500);
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    // A transfer locks three accounts: payer, recipient and the system program.
-    bank.transaction_account_lock_limit = Some(3);
+    let bank = Bank::new_for_tests(&genesis_config);
     let transfer =
         |to: &Pubkey| system_transaction::transfer(&mint_keypair, to, 1, genesis_config.hash());
 
     let valid = transfer(&Pubkey::new_unique());
-    let mut too_many_accounts = transfer(&Pubkey::new_unique());
-    too_many_accounts
-        .message
-        .account_keys
-        .push(Pubkey::new_unique());
-    let txs: Vec<_> = [
-        valid.clone(),
-        valid,
-        too_many_accounts,
-        transfer(&Pubkey::new_unique()),
-    ]
-    .into_iter()
-    .map(RuntimeTransaction::from_transaction_for_tests)
-    .collect();
+    let txs: Vec<_> = [valid.clone(), valid, transfer(&Pubkey::new_unique())]
+        .into_iter()
+        .map(RuntimeTransaction::from_transaction_for_tests)
+        .collect();
     let earlier_results = [
-        Ok(()),
         Ok(()),
         Ok(()),
         Err(TransactionError::WouldExceedMaxBlockCostLimit),
@@ -4842,7 +4830,6 @@ fn test_prepare_unlocked_batch_with_results() {
         &vec![
             Ok(()),
             Err(TransactionError::AlreadyProcessed),
-            Err(TransactionError::TooManyAccountLocks),
             Err(TransactionError::WouldExceedMaxBlockCostLimit),
         ]
     );
@@ -4881,6 +4868,34 @@ fn test_process_transaction_with_too_many_account_locks() {
 
     let result = bank.process_transaction(&tx);
     assert_eq!(result, Err(TransactionError::TooManyAccountLocks));
+}
+
+#[test_case(false, Ok(()); "same_epoch")]
+#[test_case(true, Err(TransactionError::TooManyAccountLocks); "other_epoch")]
+fn test_resanitize_transaction_minimally_account_count(
+    sanitized_in_other_epoch: bool,
+    expected: Result<()>,
+) {
+    let (genesis_config, mint_keypair) = create_genesis_config(500);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    // A transfer references three accounts: payer, recipient and the system program.
+    bank.transaction_account_lock_limit = Some(2);
+    let transaction = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+        &mint_keypair,
+        &Pubkey::new_unique(),
+        1,
+        genesis_config.hash(),
+    ));
+    let sanitized_epoch = if sanitized_in_other_epoch {
+        bank.epoch() + 1
+    } else {
+        bank.epoch()
+    };
+
+    assert_eq!(
+        bank.resanitize_transaction_minimally(&transaction, sanitized_epoch, Slot::MAX),
+        expected
+    );
 }
 
 #[test]
@@ -5207,7 +5222,11 @@ fn test_bank_hash_consistency() {
     let mut vote_state = VoteStateHandler::new_v4(
         VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
     );
-    vote_state.increment_credits(bank.epoch(), NonZero::new(4).unwrap());
+    increment_credits(
+        vote_state.epoch_credits_mut(),
+        bank.epoch(),
+        NonZero::new(4).unwrap(),
+    );
     vote_account
         .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
         .unwrap();
@@ -5352,7 +5371,11 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
         let mut vote_state = VoteStateHandler::new_v4(
             VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
         );
-        vote_state.increment_credits(bank0.epoch(), NonZero::new(42).unwrap());
+        increment_credits(
+            vote_state.epoch_credits_mut(),
+            bank0.epoch(),
+            NonZero::new(42).unwrap(),
+        );
         vote_account
             .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
             .unwrap();
@@ -5590,7 +5613,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "5gRXwciLjKc9Fda928pTL7g4mQ1Dikf6A2Pr4E8qvwDP",
+        "9264hCc5Czc5gh4BFio5foXKeK36M3A1nLjAPE53jqUX",
     );
 }
 
@@ -6747,15 +6770,19 @@ fn test_simd_0607_historical_slot_time_decay() {
     );
 }
 
+fn activate_inflation_features(genesis_config: &mut GenesisConfig) {
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        activate_feature(genesis_config, pair.vote_id);
+        activate_feature(genesis_config, pair.enable_id);
+    }
+}
+
 #[test]
 fn test_simd_0607_activation_and_double_disinflation_anchor() {
     let (mut genesis_config, _) = solana_genesis_config::create_genesis_config(1_000_000_000);
     genesis_utils::add_genesis_vote_reward_account(&mut genesis_config);
     genesis_config.inflation = Inflation::full();
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    activate_inflation_features(&mut genesis_config);
     let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     let capitalization = 1_000_000_000_000_000;
 
@@ -6925,10 +6952,7 @@ fn test_simd_0607_uses_specified_initial_rate_on_testnet() {
     genesis_config.cluster_type = ClusterType::Testnet;
     genesis_config.inflation = Inflation::full();
     genesis_config.inflation.initial = 0.15;
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    activate_inflation_features(&mut genesis_config);
     let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     assert_eq!(bank.inflation().initial, 0.15);
 
@@ -6967,10 +6991,7 @@ fn test_double_disinflation_rate_epoch_transition() {
     let (mut genesis_config, _mint_keypair) = create_genesis_config(1_000_000);
     genesis_config.accounts.remove(&feature_id).unwrap();
     genesis_config.inflation = Inflation::full();
-    activate_feature(
-        &mut genesis_config,
-        feature_set::full_inflation::devnet_and_testnet::id(),
-    );
+    activate_inflation_features(&mut genesis_config);
     activate_feature(
         &mut genesis_config,
         feature_set::remove_runtime_float_ops::id(),
@@ -7517,6 +7538,29 @@ fn test_debug_bank() {
     assert!(!debug.is_empty());
 }
 
+fn request_inflation_activation(bank: &Bank, slot: Slot) {
+    for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
+        bank.store_account(
+            &pair.vote_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(slot),
+                },
+                42,
+            ),
+        );
+        bank.store_account(
+            &pair.enable_id,
+            &feature::create_account(
+                &Feature {
+                    activated_at: Some(slot),
+                },
+                42,
+            ),
+        );
+    }
+}
+
 #[test]
 fn test_get_inflation_start_slot_devnet_testnet() {
     let GenesisConfigInfo {
@@ -7525,10 +7569,6 @@ fn test_get_inflation_start_slot_devnet_testnet() {
     genesis_config
         .accounts
         .remove(&feature_set::pico_inflation::id())
-        .unwrap();
-    genesis_config
-        .accounts
-        .remove(&feature_set::full_inflation::devnet_and_testnet::id())
         .unwrap();
     for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
         genesis_config.accounts.remove(&pair.vote_id).unwrap();
@@ -7561,17 +7601,8 @@ fn test_get_inflation_start_slot_devnet_testnet() {
     bank = new_from_parent(Arc::new(bank));
     assert_eq!(bank.slot(), 3);
 
-    // Request `full_inflation::devnet_and_testnet` activation,
-    // which takes priority over pico_inflation
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(2),
-            },
-            42,
-        ),
-    );
+    // Request inflation activation, which takes priority over pico_inflation
+    request_inflation_activation(&bank, 2);
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_start_slot(), 2);
 
@@ -7607,10 +7638,6 @@ fn test_get_inflation_start_slot_mainnet() {
     genesis_config
         .accounts
         .remove(&feature_set::pico_inflation::id())
-        .unwrap();
-    genesis_config
-        .accounts
-        .remove(&feature_set::full_inflation::devnet_and_testnet::id())
         .unwrap();
     for pair in feature_set::FULL_INFLATION_FEATURE_PAIRS.iter() {
         genesis_config.accounts.remove(&pair.vote_id).unwrap();
@@ -7670,17 +7697,9 @@ fn test_get_inflation_start_slot_mainnet() {
     bank = new_from_parent(Arc::new(bank));
     assert_eq!(bank.slot(), 4);
 
-    // Request `full_inflation::devnet_and_testnet` activation,
-    // which should have no effect on `get_inflation_start_slot`
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(bank.slot()),
-            },
-            42,
-        ),
-    );
+    // Request inflation activation, which should have no effect on
+    // `get_inflation_start_slot`
+    request_inflation_activation(&bank, bank.slot());
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_start_slot(), 2);
 }
@@ -7719,17 +7738,8 @@ fn test_get_inflation_num_slots_with_activations() {
     }
     assert_eq!(bank.get_inflation_num_slots(), 2 * slots_per_epoch);
 
-    // Activate full_inflation::devnet_and_testnet
-    let full_inflation_activation_slot = bank.slot();
-    bank.store_account(
-        &feature_set::full_inflation::devnet_and_testnet::id(),
-        &feature::create_account(
-            &Feature {
-                activated_at: Some(full_inflation_activation_slot),
-            },
-            42,
-        ),
-    );
+    // Activate full inflation
+    request_inflation_activation(&bank, bank.slot());
     bank.feature_set = Arc::new(bank.compute_active_feature_set(true).0);
     assert_eq!(bank.get_inflation_num_slots(), slots_per_epoch);
     for _ in 0..slots_per_epoch {
@@ -7951,6 +7961,9 @@ fn test_collect_transaction_logs() {
         solana_transaction::sanitized::MessageHash::Compute,
         solana_message::SimpleAddressLoader::Disabled,
         &HashSet::new(),
+        TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+            &FeatureSet::all_enabled(),
+        )),
     )
     .unwrap();
     let mut config = TransactionLogCollectorConfig {
@@ -11988,4 +12001,52 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
         bank.capitalization(),
         bank.calculate_capitalization_for_tests()
     );
+}
+
+#[test]
+fn test_request_replay_cancel_rejects_execution_without_blocking() {
+    let (genesis_config, _mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let bank = Bank::new_for_tests(&genesis_config);
+    assert!(!bank.is_replay_cancel_requested());
+
+    // Hold an execution guard, like an in-flight transaction would. Unlike
+    // `quiesce_transaction_execution`, requesting a replay cancel must not wait for it.
+    let in_flight_guard = bank.try_enter_transaction_execution().unwrap();
+    std::thread::scope(|scope| {
+        let (done_sender, done_receiver) = crossbeam_channel::bounded(1);
+        let bank = &bank;
+        scope.spawn(move || {
+            bank.request_replay_cancel();
+            done_sender.send(()).unwrap();
+        });
+        let result = done_receiver.recv_timeout(Duration::from_secs(10));
+        // Release the guard even on timeout so a blocking regression fails instead of hanging
+        // while the scoped thread joins.
+        drop(in_flight_guard);
+        result.expect("request_replay_cancel must not wait for in-flight execution");
+    });
+    assert!(bank.is_replay_cancel_requested());
+    assert!(bank.try_enter_transaction_execution().is_none());
+}
+
+#[test]
+fn test_quiesce_and_request_replay_cancel_are_independent() {
+    let (genesis_config, _mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let parent = Arc::new(Bank::new_for_tests(&genesis_config));
+
+    // Quiescing a bank whose replay was cancelled keeps both requests.
+    let bank = Bank::new_from_parent(parent.clone(), SlotLeader::default(), 1);
+    bank.request_replay_cancel();
+    assert!(!bank.is_quiesce_requested());
+    bank.quiesce_transaction_execution();
+    assert!(bank.is_quiesce_requested());
+    assert!(bank.is_replay_cancel_requested());
+    assert!(bank.try_enter_transaction_execution().is_none());
+
+    // Quiescing doesn't request a replay cancel.
+    let bank = Bank::new_from_parent(parent, SlotLeader::default(), 2);
+    bank.quiesce_transaction_execution();
+    assert!(bank.is_quiesce_requested());
+    assert!(!bank.is_replay_cancel_requested());
+    assert!(bank.try_enter_transaction_execution().is_none());
 }

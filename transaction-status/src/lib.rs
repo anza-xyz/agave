@@ -11,10 +11,10 @@ pub use {
         TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionDetails,
         TransactionStatus, TransactionStatusMeta, TransactionTokenBalance, UiAccountsList,
         UiAddressTableLookup, UiCompiledInstruction, UiConfirmedBlock, UiInnerInstructions,
-        UiInstruction, UiLoadedAddresses, UiMessage, UiParsedInstruction, UiParsedMessage,
-        UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiTransaction,
-        UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
-        UiTransactionTokenBalance, option_serializer,
+        UiInstruction, UiInstructionData, UiInstructionDataTag, UiLoadedAddresses, UiMessage,
+        UiParsedInstruction, UiParsedMessage, UiPartiallyDecodedInstruction, UiRawMessage,
+        UiReturnDataEncoding, UiTransaction, UiTransactionEncoding, UiTransactionReturnData,
+        UiTransactionStatusMeta, UiTransactionTokenBalance, option_serializer,
     },
 };
 use {
@@ -29,7 +29,6 @@ use {
     base64::{Engine, prelude::BASE64_STANDARD},
     serde::{Deserialize, Serialize},
     solana_clock::{Slot, UnixTimestamp},
-    solana_entry::block_component::VersionedBlockMarker,
     solana_hash::Hash,
     solana_instruction::TRANSACTION_LEVEL_STACK_HEIGHT,
     solana_message::{
@@ -104,7 +103,7 @@ fn make_ui_partially_decoded_instruction(
             .iter()
             .map(|&i| account_keys[i as usize].to_string())
             .collect(),
-        data: base58::encode(&instruction.data),
+        data: UiInstructionData::LegacyBase58(base58::encode(&instruction.data)),
         stack_height,
     }
 }
@@ -392,15 +391,6 @@ impl ConfirmedBlock {
             block_height: self.block_height,
         })
     }
-}
-
-// Confirmed block with type guarantees that transaction metadata is always
-// present, as well as the entry data and block markers needed to
-// cryptographically verify the block. Used for uploading to BigTable.
-pub struct VersionedConfirmedBlockWithSplitComponents {
-    pub block: VersionedConfirmedBlock,
-    pub entries: Vec<EntrySummary>,
-    pub markers: Vec<VersionedBlockMarker>,
 }
 
 // Data needed to reconstruct an Entry, given an ordered list of transactions in

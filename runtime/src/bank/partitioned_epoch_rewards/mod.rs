@@ -433,8 +433,11 @@ mod tests {
                 tests::create_genesis_config,
             },
             bank_forks::BankForks,
-            block_component_processor::vote_reward::epoch_inflation_account_state::{
-                EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
+            block_component_processor::vote_reward::{
+                epoch_inflation_account_state::{
+                    EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
+                },
+                increment_credits,
             },
             genesis_utils::{
                 GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_leader,
@@ -1001,8 +1004,12 @@ mod tests {
             let mut vote_state = VoteStateHandler::new_v4(
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
             );
-            vote_state.set_commission(commission);
-            vote_state.increment_credits(bank.epoch(), NonZero::new(42).unwrap());
+            vote_state.set_inflation_rewards_commission_bps(u16::from(commission) * 100);
+            increment_credits(
+                vote_state.epoch_credits_mut(),
+                bank.epoch(),
+                NonZero::new(42).unwrap(),
+            );
             let versioned = VoteStateVersions::V4(Box::new(vote_state.as_ref_v4().clone()));
             vote_account.set_state(&versioned).unwrap();
             bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);

@@ -1,12 +1,15 @@
 use {
     crate::compute_budget::ComputeUnitConfig,
+    solana_builtins_default_costs::{
+        BuiltinMigrationFeatureIndex, get_builtin_migration_feature_index,
+    },
     solana_clap_utils::compute_budget::ComputeUnitLimit,
     solana_hash::Hash,
     solana_instruction::Instruction,
     solana_message::{VersionedMessage, v1::TransactionConfig},
     solana_program_runtime::execution_budget::{
-        DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_LIMIT,
-        MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
+        DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT, MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT,
+        MAX_COMPUTE_UNIT_LIMIT, MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
     },
     solana_pubkey::Pubkey,
     solana_system_interface::instruction::advance_nonce_account,
@@ -67,12 +70,18 @@ impl MessageBuilder {
     pub(crate) fn build(self, payer: &Pubkey) -> VersionedMessage {
         let compute_unit_limit = match self.compute_unit_limit {
             ComputeUnitLimit::Static(limit) => limit,
-            ComputeUnitLimit::Simulated | ComputeUnitLimit::SimulatedWithExtraPercentage(_) => {
+            ComputeUnitLimit::Simulated | ComputeUnitLimit::SimulatedWithExtraPercentage(_)
+                if self.compute_unit_price.is_some() =>
+            {
                 MAX_COMPUTE_UNIT_LIMIT
             }
-            ComputeUnitLimit::Default => u32::try_from(self.instructions.len())
-                .unwrap_or(u32::MAX)
-                .saturating_mul(DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT),
+            ComputeUnitLimit::Default
+            | ComputeUnitLimit::Simulated
+            | ComputeUnitLimit::SimulatedWithExtraPercentage(_) => self
+                .instructions
+                .iter()
+                .map(|instruction| default_compute_unit_limit(&instruction.program_id))
+                .fold(0, u32::saturating_add),
         }
         .min(MAX_COMPUTE_UNIT_LIMIT);
         let config = TransactionConfig {
@@ -92,6 +101,18 @@ impl MessageBuilder {
             )
             .expect("CLI message compilation must succeed"),
         )
+    }
+}
+
+fn default_compute_unit_limit(program_id: &Pubkey) -> u32 {
+    match get_builtin_migration_feature_index(program_id) {
+        BuiltinMigrationFeatureIndex::BuiltinNoMigrationFeature => {
+            MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT
+        }
+        BuiltinMigrationFeatureIndex::NotBuiltin
+        | BuiltinMigrationFeatureIndex::BuiltinWithMigrationFeature(_) => {
+            DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT
+        }
     }
 }
 
@@ -139,6 +160,40 @@ mod tests {
             message.account_keys[usize::from(message.instructions[2].program_id_index)],
             Pubkey::from(memo_program_id().to_bytes())
         );
+    }
+
+    #[test]
+    fn builder_uses_runtime_default_limit_unless_simulating() {
+        let payer = Pubkey::new_unique();
+        let default_limit =
+            2 * MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT + DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT;
+        for (compute_unit_price, compute_unit_limit, expected_limit) in [
+            (None, ComputeUnitLimit::Default, default_limit),
+            (Some(1_000_000), ComputeUnitLimit::Default, default_limit),
+            (None, ComputeUnitLimit::Simulated, default_limit),
+            (
+                Some(1_000_000),
+                ComputeUnitLimit::Simulated,
+                MAX_COMPUTE_UNIT_LIMIT,
+            ),
+        ] {
+            let built = MessageBuilder::new(vec![transfer(&payer, &Pubkey::new_unique(), 5)])
+                .with_memo(Some("memo"))
+                .with_compute_unit_config(&ComputeUnitConfig {
+                    compute_unit_price,
+                    compute_unit_limit,
+                })
+                .with_nonce(&Pubkey::new_unique(), &payer)
+                .build(&payer);
+            let VersionedMessage::V1(message) = built else {
+                unreachable!()
+            };
+            assert_eq!(message.config.compute_unit_limit, Some(expected_limit));
+            assert_eq!(
+                message.config.priority_fee,
+                compute_unit_price.map(|_| u64::from(expected_limit))
+            );
+        }
     }
 
     #[test]

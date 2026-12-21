@@ -114,6 +114,7 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .long("limit-num-slots")
                         .value_name("SLOTS")
                         .takes_value(true)
+                        .validator(is_slot)
                         .help("Limit the number of slots to the last <N> slots"),
                 ),
         )
@@ -181,6 +182,7 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                         .index(1)
                         .takes_value(true)
                         .value_name("SLOT")
+                        .validator(is_slot)
                         .help("Slot number of the block to query"),
                 ),
         )
@@ -267,12 +269,14 @@ impl ClusterQuerySubCommands for App<'_, '_> {
                     Arg::with_name("epoch")
                         .long("epoch")
                         .takes_value(true)
+                        .validator(is_epoch)
                         .help("Epoch to show block production for [default: current epoch]"),
                 )
                 .arg(
                     Arg::with_name("slot_limit")
                         .long("slot-limit")
                         .takes_value(true)
+                        .validator(is_slot)
                         .help(
                             "Limit results to this many slots from the end of the epoch [default: \
                              full epoch]",
@@ -987,7 +991,7 @@ pub async fn process_get_recent_priority_fees(
     let mut max = 0;
     let mut total = Saturating(0);
     let fees_len: u64 = fees.len().try_into().unwrap();
-    let num_slots = limit_num_slots.unwrap_or(fees_len).min(fees_len).max(1);
+    let num_slots = limit_num_slots.unwrap_or(fees_len).max(1).min(fees_len);
 
     let mut cli_fees = Vec::with_capacity(fees.len());
     for RpcPrioritizationFee {
@@ -1009,7 +1013,7 @@ pub async fn process_get_recent_priority_fees(
         .output_format
         .formatted_string(&CliPrioritizationFeeStats {
             fees: cli_fees,
-            min,
+            min: if num_slots == 0 { 0 } else { min },
             max,
             average: total.0.checked_div(num_slots).unwrap_or(0),
             num_slots,
@@ -2134,13 +2138,34 @@ mod tests {
     use {
         super::*,
         crate::{clap_app::get_clap_app, cli::parse_command},
+        serde_json::json,
         solana_keypair::{Keypair, write_keypair},
+        solana_rpc_client_api::request::RpcRequest,
         tempfile::NamedTempFile,
     };
 
     fn make_tmp_file() -> (String, NamedTempFile) {
         let tmp_file = NamedTempFile::new().unwrap();
         (String::from(tmp_file.path().to_str().unwrap()), tmp_file)
+    }
+
+    #[tokio::test]
+    async fn test_empty_recent_priority_fees() {
+        let rpc_client = RpcClient::new_mock_with_mocks(
+            String::new(),
+            HashMap::from([(RpcRequest::GetRecentPrioritizationFees, json!([]))]),
+        );
+        let config = CliConfig {
+            output_format: OutputFormat::Json,
+            ..CliConfig::default()
+        };
+        let output = process_get_recent_priority_fees(&rpc_client, &config, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            json!({"fees": [], "num_slots": 0, "min": 0, "max": 0, "average": 0})
+        );
     }
 
     #[test]
@@ -2257,5 +2282,16 @@ mod tests {
             parse_command(&test_transaction_count, &default_signer, &mut None).unwrap(),
             CliCommandInfo::without_signers(CliCommand::GetTransactionCount)
         );
+    }
+
+    #[test_case::test_case(&["test", "block-time", "1O0"])]
+    #[test_case::test_case(&["test", "block-production", "--epoch", "bad"])]
+    #[test_case::test_case(&["test", "block-production", "--slot-limit", "2.5"])]
+    #[test_case::test_case(&["test", "recent-prioritization-fees", "--limit-num-slots", "bad"])]
+    fn test_invalid_slot_and_epoch_arguments(args: &[&str]) {
+        let err = get_clap_app("test", "desc", "version")
+            .get_matches_from_safe(args)
+            .unwrap_err();
+        assert_eq!(err.kind, clap::ErrorKind::ValueValidation);
     }
 }

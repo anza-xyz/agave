@@ -262,7 +262,7 @@ impl FeatureSet {
 
     /// List of enabled features that trigger full inflation
     pub fn full_inflation_features_enabled(&self) -> AHashSet<Pubkey> {
-        let mut hash_set = FULL_INFLATION_FEATURE_PAIRS
+        FULL_INFLATION_FEATURE_PAIRS
             .iter()
             .filter_map(|pair| {
                 if self.is_active(&pair.vote_id) && self.is_active(&pair.enable_id) {
@@ -271,12 +271,7 @@ impl FeatureSet {
                     None
                 }
             })
-            .collect::<AHashSet<_>>();
-
-        if self.is_active(&full_inflation::devnet_and_testnet::id()) {
-            hash_set.insert(full_inflation::devnet_and_testnet::id());
-        }
-        hash_set
+            .collect::<AHashSet<_>>()
     }
 
     /// All features enabled, useful for testing
@@ -433,10 +428,6 @@ pub mod pico_inflation {
 }
 
 pub mod full_inflation {
-    pub mod devnet_and_testnet {
-        solana_pubkey::declare_id!("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
-    }
-
     pub mod mainnet {
         pub mod certusone {
             pub mod vote {
@@ -1659,31 +1650,31 @@ pub mod loaderv3_programdata_size_floor {
 }
 
 pub mod raise_block_limit_200ms_60m {
-    solana_pubkey::declare_id!("iBRL9Qs3HzfcseQX3qveEVdSeWebqW9AT4UEoiTis1A");
+    solana_pubkey::declare_id!("A9wSW9VPPhixVKrwjz1CdkAxGpcezUCt9BYsj1WUiUu2");
 }
 
 pub mod raise_block_limit_200ms_70m {
-    solana_pubkey::declare_id!("iBRLacTyPUjZT3FbojPK8wVJmnaWzu3SiMktZxk4szT");
+    solana_pubkey::declare_id!("G9f2BtauT3xkt14x8UxHrBwF7meBucbH5qGvvULJt5qK");
 }
 
 pub mod raise_block_limit_200ms_80m {
-    solana_pubkey::declare_id!("iBRLJsQJEcYfkvGkwUQMNGZNq32FmKEJcSgPHRygwtc");
+    solana_pubkey::declare_id!("BNcHqpmTrQj658vkD97NfvjrPALgSSfAasxB3ApiZcM5");
 }
 
 pub mod raise_block_limit_200ms_90m {
-    solana_pubkey::declare_id!("iBRLLdADRxQBWUjSKf2tSStb4H3JDckTNCBtp5ohh4i");
+    solana_pubkey::declare_id!("Ei7CkzE6f6v78ytXNkjQLU5gic2kp8r6M3uyU5PygqAN");
 }
 
 pub mod raise_block_limit_200ms_100m {
-    solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
+    solana_pubkey::declare_id!("7EbmGQFmSqsnyg6be5B48LdDGQDZnjQLPxa6fmV9GmzZ");
 }
 
 pub mod increase_tx_v1_account_lock_limit_128 {
-    solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
+    solana_pubkey::declare_id!("CqijsG1WUeeLRtFNE89UdY7Z1cnhJ4WLgrSS4knP4xSY");
 }
 
 pub mod reject_unregistered_static_syscalls {
-    solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
+    solana_pubkey::declare_id!("7HrJticRVir4GC82hM3hnYL6pcsbVKUvrLWmKQekbnug");
 }
 
 /// Lifecycle of a feature in this release. The bank determines activation at a
@@ -1720,11 +1711,6 @@ pub static FEATURES: &[(Pubkey, &str, FeatureStatus)] = {
             CleanedUp,
         ),
         (pico_inflation::id(), "pico inflation", Activated),
-        (
-            full_inflation::devnet_and_testnet::id(),
-            "full inflation on devnet and testnet",
-            Implemented,
-        ),
         (
             spl_token_v2_multisig_fix::id(),
             "spl-token multisig fix",
@@ -3256,22 +3242,6 @@ pub static FULL_INFLATION_FEATURE_PAIRS: LazyLock<AHashSet<FullInflationFeatureP
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_full_inflation_features_enabled_devnet_and_testnet() {
-        let mut feature_set = FeatureSet::default();
-        assert!(feature_set.full_inflation_features_enabled().is_empty());
-        feature_set
-            .active
-            .insert(full_inflation::devnet_and_testnet::id(), 42);
-        assert_eq!(
-            feature_set.full_inflation_features_enabled(),
-            [full_inflation::devnet_and_testnet::id()]
-                .iter()
-                .cloned()
-                .collect()
-        );
-    }
 
     #[test]
     fn test_full_inflation_features_enabled() {
