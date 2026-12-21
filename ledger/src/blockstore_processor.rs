@@ -1866,7 +1866,9 @@ fn speculative_jit_candidates(
     let mut top_level_programs = IndexSet::with_hasher(AHashRandomState::default());
     let mut guess_program_candidates = IndexSet::with_hasher(AHashRandomState::default());
     {
-        let builtins = bank.builtin_program_ids();
+        // Clone to avoid aqcuiring a lock for the entire iteration. The amount of copied
+        // pubkeys is small, profiles showed no measurable difference in execution time.
+        let builtins = bank.builtin_program_ids().clone();
         for entry in entries {
             if let EntryType::Transactions(transactions) = entry {
                 for tx in transactions {
