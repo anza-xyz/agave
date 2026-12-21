@@ -125,7 +125,7 @@ use {
     },
     solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH,
     solana_transaction_error::{TransactionError, TransactionResult as Result},
-    solana_vote::vote_account::VoteAccount,
+    solana_vote::{vote_account::VoteAccount, vote_state_view_mut::VoteStateViewMut},
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
         vote_instruction,
@@ -5219,17 +5219,8 @@ fn test_bank_hash_consistency() {
     // Change vote account data and replace its genesis stake account.
     let vote_pubkey = validator_keypairs[0].vote_keypair.pubkey();
     let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-    let mut vote_state = VoteStateHandler::new_v4(
-        VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-    );
-    increment_credits(
-        vote_state.epoch_credits_mut(),
-        bank.epoch(),
-        NonZero::new(4).unwrap(),
-    );
-    vote_account
-        .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
-        .unwrap();
+    let vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+    vote_state.increment_credits(bank.epoch(), 4).unwrap();
     bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 
     let stake_pubkey = validator_keypairs[0].stake_keypair.pubkey();
