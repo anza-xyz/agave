@@ -20,6 +20,7 @@ use {
     solana_unified_scheduler_pool::{
         DefaultTaskHandler, HandlerContext, PooledScheduler, SchedulerPool, TaskHandler,
     },
+    solana_vote_keys::NodePubkey,
     std::sync::Mutex,
 };
 
@@ -100,7 +101,7 @@ fn test_scheduler_waited_by_drop_bank_service() {
 
     info!("calling set_bank_forks_root()...");
     root_utils::set_bank_forks_root(
-        &Pubkey::new_unique(),
+        &NodePubkey(Pubkey::new_unique()),
         root,
         &bank_forks,
         None, // snapshot_controller

@@ -1,7 +1,7 @@
 use {
     agave_votor_messages::fraction::Fraction,
     crossbeam_channel::{Sender, TrySendError},
-    solana_pubkey::Pubkey,
+    solana_vote_keys::NodePubkey,
     std::time::Duration,
 };
 
@@ -31,7 +31,7 @@ pub(crate) const DELTA_STANDSTILL: Duration = Duration::from_millis(10_000);
 /// Returns:
 /// - Err(channel_name) on channel disconnect.
 pub(crate) fn nonblocking_send<T>(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     sender: &Sender<T>,
     msg: T,
     channel_name: &'static str,
@@ -48,7 +48,7 @@ pub(crate) fn nonblocking_send<T>(
 
 /// Wrapper to do blocking send if channel is full.  Returns Err(channel_name) on channel disconnect.
 pub(crate) fn blocking_send<T>(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     sender: &Sender<T>,
     msg: T,
     channel_name: &'static str,

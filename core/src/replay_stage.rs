@@ -63,6 +63,7 @@ use {
         },
     },
     solana_time_utils::timestamp,
+    solana_vote_keys::NodePubkey,
     std::{
         collections::{BTreeSet, HashMap, HashSet},
         num::{NonZeroUsize, Saturating},
@@ -2056,6 +2057,7 @@ impl ReplayStage {
         my_pubkey: &Pubkey,
         progress: &mut ProgressMap,
     ) {
+        let my_pubkey = NodePubkey(*my_pubkey);
         let bank_id = {
             let bank_forks = context.bank_forks.read().unwrap();
             if !command.matches_frozen_bank(&bank_forks) {
@@ -2085,7 +2087,7 @@ impl ReplayStage {
             &context.leader_schedule_cache,
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
-            my_pubkey,
+            &my_pubkey,
             |bank_forks| progress.handle_new_root(bank_forks),
         );
 
@@ -2093,7 +2095,7 @@ impl ReplayStage {
         // forks is rooted, so commitment cache readers never see a root the
         // blockstore doesn't have yet.
         commitment::update_commitment_cache(
-            my_pubkey,
+            &my_pubkey,
             CommitmentType::Rooted,
             new_root,
             bank_id,
