@@ -1188,6 +1188,24 @@ impl AtomicBankHashStats {
     }
 }
 
+/// Controls stake activation and vote account refresh at an epoch boundary.
+enum StakeActivation {
+    Parallel,
+    /// Block fixtures run both passes on the calling thread.
+    #[cfg(feature = "dev-context-only-utils")]
+    Sequential,
+}
+
+impl StakeActivation {
+    fn thread_pool(self, thread_pool: &ThreadPool) -> Option<&ThreadPool> {
+        match self {
+            Self::Parallel => Some(thread_pool),
+            #[cfg(feature = "dev-context-only-utils")]
+            Self::Sequential => None,
+        }
+    }
+}
+
 struct NewEpochBundle {
     stake_history: CowStakeHistory,
     /// Vote accounts computed from the stakes cache for the current
@@ -1556,6 +1574,7 @@ impl Bank {
             parent.capitalization(),
             parent.block_height(),
             reward_calc_tracer,
+            StakeActivation::Parallel,
         );
 
         time.stop();
@@ -1806,6 +1825,7 @@ impl Bank {
         rewarded_epoch: Epoch,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
         rewards_metrics: &mut RewardsMetrics,
+        stake_activation: StakeActivation,
     ) -> NewEpochBundle {
         // Add new entry to stakes.stake_history, set appropriate epoch and
         // update vote accounts with warmed up stakes before saving a
@@ -1823,7 +1843,7 @@ impl Bank {
             calculate_activated_stake_time_us,
         ) = measure_us!(stakes.calculate_activated_stake(
             self.epoch(),
-            thread_pool,
+            stake_activation.thread_pool(thread_pool),
             self.new_warmup_cooldown_rate_epoch(),
             &stake_delegations,
             self.feature_set.snapshot().remove_inactive_stakes,
@@ -1873,6 +1893,7 @@ impl Bank {
         parent_capitalization: u64,
         parent_height: u64,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
+        stake_activation: StakeActivation,
     ) {
         let epoch = self.epoch();
         let slot = self.slot();
@@ -1898,6 +1919,7 @@ impl Bank {
             parent_epoch,
             reward_calc_tracer,
             &mut rewards_metrics,
+            stake_activation,
         );
 
         self.stakes_cache.activate_epoch(
@@ -2032,6 +2054,7 @@ impl Bank {
         parent_capitalization: u64,
         parent_block_height: u64,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
+        stake_activation: StakeActivation,
     ) -> PrepareBlockExecutionStats {
         let slot = self.slot;
 
@@ -2044,6 +2067,7 @@ impl Bank {
                     parent_capitalization,
                     parent_block_height,
                     reward_calc_tracer,
+                    stake_activation,
                 );
             } else {
                 // Save a snapshot of stakes for use in consensus and stake weighted networking
@@ -6950,6 +6974,7 @@ impl Bank {
             parent_capitalization,
             bank.block_height.saturating_sub(1),
             null_tracer(),
+            StakeActivation::Sequential,
         );
 
         // The Alpenglow clock update detects an epoch boundary through the
