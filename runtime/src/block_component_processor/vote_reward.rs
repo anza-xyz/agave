@@ -26,23 +26,10 @@ pub(crate) mod epoch_inflation_account_state;
 /// These errors should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
 pub enum CalcVoteRewardUpdateVoteStatesError {
-    #[error("allocating accounts failed with {0}")]
-    AllocateAccounts(#[from] AllocateAccountsError),
     #[error("Processing reward state failed with {0}")]
     RewardStateTryNew(#[from] RewardStateTryNewError),
     #[error("Updating account failed with fatal error {0}")]
     UpdateAccount(#[from] UpdateFatalError),
-}
-
-/// Different types of error that happen when allocating memory for storing updated accounts.
-///
-/// These errors should cause the processing of the bank to fail.
-#[derive(Debug, Error)]
-pub enum AllocateAccountsError {
-    #[error("did not find rank map for final_slot={final_slot} in bank_slot={bank_slot}")]
-    FinalCert { bank_slot: Slot, final_slot: Slot },
-    #[error("did not find rank map for reward_slot={reward_slot} in bank_slot={bank_slot}")]
-    RewardCert { bank_slot: Slot, reward_slot: Slot },
 }
 
 /// Different types of errors that can happen when creating a new RewardState
