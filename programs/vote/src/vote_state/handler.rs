@@ -4,15 +4,16 @@
 //! operations required by the vote program, so that callers do not depend on
 //! the layout of a specific vote state version.
 
-#[cfg(feature = "dev-context-only-utils")]
-use qualifier_attr::qualifiers;
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 #[cfg(test)]
 use solana_vote_interface::authorized_voters::AuthorizedVoters;
+#[cfg(feature = "dev-context-only-utils")]
+use {qualifier_attr::qualifiers, solana_vote_interface::state::vote_state_v5::VOTE_STATE_V5_SIZE};
 use {
     solana_clock::{Clock, Epoch, Slot},
     solana_instruction_error::InstructionError,
+    solana_nullable::MaybeNull,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::{
@@ -20,6 +21,7 @@ use {
         state::{
             BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout, VoteInit,
             VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateV4,
+            vote_state_v5::{Commission, NullableSlot, VoteStateV5},
         },
     },
     std::collections::VecDeque,
@@ -81,7 +83,14 @@ enum TargetVoteState<'borrow, 'context, 'ix_data> {
         state: VoteStateV4,
         vote_account: &'borrow mut BorrowedInstructionAccount<'context, 'ix_data>,
     },
-    // New vote state versions will be added here...
+    V5Borrowed {
+        state: &'borrow mut VoteStateV5,
+        pubkey: Pubkey,
+    },
+    V5Owned {
+        state: VoteStateV5,
+        pubkey: Pubkey,
+    },
 }
 
 /// Vote state handler for
@@ -98,6 +107,8 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
     pub(crate) fn vote_account_pubkey(&self) -> &Pubkey {
         match &self.target_state {
             TargetVoteState::V4 { vote_account, .. } => vote_account.get_key(),
+            TargetVoteState::V5Borrowed { pubkey, .. } => pubkey,
+            TargetVoteState::V5Owned { pubkey, .. } => pubkey,
         }
     }
 
@@ -105,6 +116,8 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => &state.authorized_withdrawer,
+            TargetVoteState::V5Borrowed { state, .. } => &state.authorized_withdrawer,
+            TargetVoteState::V5Owned { state, .. } => &state.authorized_withdrawer,
         }
     }
 
@@ -113,13 +126,27 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
             TargetVoteState::V4 { state, .. } => {
                 state.authorized_withdrawer = authorized_withdrawer
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.authorized_withdrawer = authorized_withdrawer
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.authorized_withdrawer = authorized_withdrawer
+            }
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
+    pub(crate) fn authorized_voters(&self) -> AuthorizedVoters {
         match &self.target_state {
-            TargetVoteState::V4 { state, .. } => &state.authorized_voters,
+            TargetVoteState::V4 { state, .. } => state.authorized_voters.clone(),
+            TargetVoteState::V5Borrowed { state, .. } => {
+                let authorized_voter = state.authorized_voter();
+                AuthorizedVoters::new(authorized_voter.epoch, authorized_voter.pubkey)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                let authorized_voter = state.authorized_voter();
+                AuthorizedVoters::new(authorized_voter.epoch, authorized_voter.pubkey)
+            }
         }
     }
 
@@ -158,6 +185,20 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
 
                 Ok(())
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.set_authorized_voter(target_epoch, *authorized_pubkey)?;
+                if let Some(bls_pubkey) = bls_pubkey {
+                    state.bls_pubkey_compressed = *bls_pubkey;
+                }
+                Ok(())
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.set_authorized_voter(target_epoch, *authorized_pubkey)?;
+                if let Some(bls_pubkey) = bls_pubkey {
+                    state.bls_pubkey_compressed = *bls_pubkey;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -179,6 +220,20 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
                     .purge_authorized_voters(current_epoch.saturating_sub(1));
                 Ok(pubkey)
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                let voter = state.authorized_voter();
+                if voter.epoch > current_epoch {
+                    return Err(InstructionError::InvalidAccountData);
+                }
+                Ok(voter.pubkey)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                let voter = state.authorized_voter();
+                if voter.epoch > current_epoch {
+                    return Err(InstructionError::InvalidAccountData);
+                }
+                Ok(voter.pubkey)
+            }
         }
     }
 
@@ -188,6 +243,12 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
             TargetVoteState::V4 { state, .. } => {
                 state.inflation_rewards_commission_bps = commission_bps
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.inflation_rewards_commission_bps = Commission::new(commission_bps)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.inflation_rewards_commission_bps = Commission::new(commission_bps)
+            }
         }
     }
 
@@ -196,30 +257,46 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
             TargetVoteState::V4 { state, .. } => {
                 state.block_revenue_commission_bps = commission_bps
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.block_revenue_commission_bps = Commission::new(commission_bps)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.block_revenue_commission_bps = Commission::new(commission_bps)
+            }
         }
     }
 
     pub(crate) fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => state.node_pubkey = node_pubkey,
+            TargetVoteState::V5Borrowed { state, .. } => state.node_pubkey = node_pubkey,
+            TargetVoteState::V5Owned { state, .. } => state.node_pubkey = node_pubkey,
         }
     }
 
     pub(crate) fn set_inflation_rewards_collector(&mut self, collector: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => state.inflation_rewards_collector = collector,
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.inflation_rewards_collector = collector
+            }
+            TargetVoteState::V5Owned { state, .. } => state.inflation_rewards_collector = collector,
         }
     }
 
     pub(crate) fn set_block_revenue_collector(&mut self, collector: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => state.block_revenue_collector = collector,
+            TargetVoteState::V5Borrowed { state, .. } => state.block_revenue_collector = collector,
+            TargetVoteState::V5Owned { state, .. } => state.block_revenue_collector = collector,
         }
     }
 
     pub(crate) fn pending_delegator_rewards(&self) -> u64 {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => state.pending_delegator_rewards,
+            TargetVoteState::V5Borrowed { state, .. } => state.pending_delegator_rewards,
+            TargetVoteState::V5Owned { state, .. } => state.pending_delegator_rewards,
         }
     }
 
@@ -227,15 +304,15 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
         &mut self,
         amount: u64,
     ) -> Result<(), InstructionError> {
-        match &mut self.target_state {
-            TargetVoteState::V4 { state, .. } => {
-                state.pending_delegator_rewards = state
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?;
-                Ok(())
-            }
-        }
+        let pending_delegator_rewards = match &mut self.target_state {
+            TargetVoteState::V4 { state, .. } => &mut state.pending_delegator_rewards,
+            TargetVoteState::V5Borrowed { state, .. } => &mut state.pending_delegator_rewards,
+            TargetVoteState::V5Owned { state, .. } => &mut state.pending_delegator_rewards,
+        };
+        *pending_delegator_rewards = pending_delegator_rewards
+            .checked_add(amount)
+            .ok_or(InstructionError::ArithmeticOverflow)?;
+        Ok(())
     }
 
     pub fn set_latest_vote_slot(&mut self, slot: Slot) {
@@ -246,37 +323,79 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
                     latency: 0,
                 }])
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.latest_vote = NullableSlot(slot).into()
+            }
+            TargetVoteState::V5Owned { state, .. } => state.latest_vote = NullableSlot(slot).into(),
         }
     }
 
     pub fn latest_vote_slot(&self) -> Option<Slot> {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => state.votes.back().map(|vote| vote.lockout.slot()),
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.latest_vote.get().map(|NullableSlot(slot)| slot)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.latest_vote.get().map(|NullableSlot(slot)| slot)
+            }
         }
     }
 
     pub fn root_slot(&self) -> Option<Slot> {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => state.root_slot,
+            TargetVoteState::V5Borrowed { state, .. } => {
+                state.root_slot.get().map(|NullableSlot(slot)| slot)
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                state.root_slot.get().map(|NullableSlot(slot)| slot)
+            }
         }
     }
 
     pub fn set_root_slot(&mut self, root_slot: Option<Slot>) {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => state.root_slot = root_slot,
+            TargetVoteState::V5Borrowed { state, .. } => match root_slot {
+                None => state.root_slot = MaybeNull::default(),
+                Some(root_slot) => state.root_slot = NullableSlot(root_slot).into(),
+            },
+            TargetVoteState::V5Owned { state, .. } => match root_slot {
+                None => state.root_slot = MaybeNull::default(),
+                Some(root_slot) => state.root_slot = NullableSlot(root_slot).into(),
+            },
         }
     }
 
     pub(crate) fn last_epoch_entry(&self) -> Option<&(Epoch, u64, u64)> {
         match &self.target_state {
-            TargetVoteState::V4(v4) => v4.epoch_credits.iter().last(),
+            TargetVoteState::V4 { state, .. } => state.epoch_credits.iter().last(),
+            TargetVoteState::V5Borrowed { .. } => unimplemented!(),
+            TargetVoteState::V5Owned { .. } => unimplemented!(),
         }
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
+    pub fn epoch_credits(&self) -> Vec<(Epoch, u64, u64)> {
         match &self.target_state {
-            TargetVoteState::V4 { state, .. } => &state.epoch_credits,
+            TargetVoteState::V4 { state, .. } => state.epoch_credits.clone(),
+            TargetVoteState::V5Borrowed { state, .. } => {
+                let accumulated_lamports = state.accumulated_lamports_ref().unwrap();
+                accumulated_lamports
+                    .entries()
+                    .iter()
+                    .map(|e| (e.epoch, e.lamports, e.prev_lamports))
+                    .collect()
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                let accumulated_lamports = state.accumulated_lamports_ref().unwrap();
+                accumulated_lamports
+                    .entries()
+                    .iter()
+                    .map(|e| (e.epoch, e.lamports, e.prev_lamports))
+                    .collect()
+            }
         }
     }
 
@@ -284,18 +403,25 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
     pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => &mut state.epoch_credits,
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => {
+                unreachable!("should not be used with v5")
+            }
         }
     }
 
     pub fn last_timestamp(&self) -> &BlockTimestamp {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => &state.last_timestamp,
+            TargetVoteState::V5Borrowed { state, .. } => &state.last_timestamp,
+            TargetVoteState::V5Owned { state, .. } => &state.last_timestamp,
         }
     }
 
     pub fn set_last_timestamp(&mut self, timestamp: BlockTimestamp) {
         match &mut self.target_state {
             TargetVoteState::V4 { state, .. } => state.last_timestamp = timestamp,
+            TargetVoteState::V5Borrowed { state, .. } => state.last_timestamp = timestamp,
+            TargetVoteState::V5Owned { state, .. } => state.last_timestamp = timestamp,
         }
     }
 
@@ -320,12 +446,14 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
                 // Vote account is large enough to store the newest version of vote state
                 vote_account.set_state(&VoteStateVersionsRef::V4(state))
             }
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => Ok(()),
         }
     }
 
     pub(crate) fn has_bls_pubkey(&self) -> bool {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => state.bls_pubkey_compressed.is_some(),
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => true,
         }
     }
 
@@ -369,6 +497,23 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
         }
     }
 
+    pub(crate) fn new_v5(
+        data: &'borrow mut [u8],
+        pubkey: Pubkey,
+    ) -> Result<Self, InstructionError> {
+        if VoteStateV5::from_account_data_ref(data).is_ok() {
+            let state = VoteStateV5::from_account_data_mut(data)?;
+            Ok(Self {
+                target_state: TargetVoteState::V5Borrowed { state, pubkey },
+            })
+        } else {
+            let state = VoteStateV5::from_account_data_unaligned(data)?;
+            Ok(Self {
+                target_state: TargetVoteState::V5Owned { state, pubkey },
+            })
+        }
+    }
+
     /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
@@ -389,6 +534,9 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         match &self.target_state {
             TargetVoteState::V4 { state, .. } => state,
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => {
+                panic!("vote state is V5, not V4")
+            }
         }
     }
 
@@ -396,6 +544,9 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
     pub fn unwrap_v4(self) -> VoteStateV4 {
         match self.target_state {
             TargetVoteState::V4 { state, .. } => state,
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => {
+                panic!("vote state is V5, not V4")
+            }
         }
     }
 
@@ -411,6 +562,16 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
                 wincode::serialize_into(&mut data, &versioned)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
+            TargetVoteState::V5Borrowed { state, .. } => {
+                // v5 carries its own discriminant, so it is serialized directly.
+                wincode::serialize_into(&mut data, &**state)
+                    .map_err(|_e| InstructionError::InvalidAccountData)?;
+            }
+            TargetVoteState::V5Owned { state, .. } => {
+                // v5 carries its own discriminant, so it is serialized directly.
+                wincode::serialize_into(&mut data, &state)
+                    .map_err(|_e| InstructionError::InvalidAccountData)?;
+            }
         }
         if data.len() > len {
             return Err(InstructionError::InvalidAccountData);
@@ -419,9 +580,15 @@ impl<'borrow, 'context, 'ix_data> VoteStateHandler<'borrow, 'context, 'ix_data> 
         Ok(data)
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn serialize(self) -> Vec<u8> {
-        self.serialize_padded(VoteStateV4::size_of()).unwrap()
+        let len = match &self.target_state {
+            TargetVoteState::V4 { .. } => VoteStateV4::size_of(),
+            TargetVoteState::V5Borrowed { .. } | TargetVoteState::V5Owned { .. } => {
+                VOTE_STATE_V5_SIZE
+            }
+        };
+        self.serialize_padded(len).unwrap()
     }
 }
 
@@ -996,7 +1163,8 @@ mod tests {
             .unwrap();
         let mut vote_state = VoteStateHandler::new_v4(vote_state, &mut vote_account);
         let mut max_sized_data = vec![0; max_size];
-        let (start_leader_schedule_epoch, _) = vote_state.authorized_voters().last().unwrap();
+        let authorized_voters = vote_state.authorized_voters();
+        let (start_leader_schedule_epoch, _) = authorized_voters.last().unwrap();
         let start_current_epoch =
             start_leader_schedule_epoch - MAX_LEADER_SCHEDULE_EPOCH_OFFSET + 1;
 

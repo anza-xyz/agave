@@ -20,7 +20,10 @@ use {
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
     },
-    solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
+    solana_vote_interface::{
+        error::VoteError, instruction::CommissionKind, program::id,
+        state::vote_state_v5::VOTE_STATE_V5_DISCRIMINANT,
+    },
     std::collections::HashSet,
 };
 
@@ -45,6 +48,11 @@ fn get_vote_state_handler_checked<'borrow, 'context, 'ix_data>(
             let vote_state =
                 handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
             Ok(VoteStateHandler::new_v4(vote_state, vote_account))
+        }
+        VOTE_STATE_V5_DISCRIMINANT => {
+            let pubkey = *vote_account.get_key();
+            let data = vote_account.get_data_mut().unwrap();
+            VoteStateHandler::new_v5(data, pubkey)
         }
         _ => Err(InstructionError::InvalidAccountData),
     }

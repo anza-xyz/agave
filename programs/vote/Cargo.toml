@@ -38,6 +38,7 @@ solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-instruction = { workspace = true }
 solana-instruction-error = { workspace = true }
+solana-nullable = { workspace = true }
 solana-packet = { workspace = true, features = ["wincode"] }
 solana-program-runtime = { workspace = true }
 solana-pubkey = { workspace = true, features = ["curve25519"] }
