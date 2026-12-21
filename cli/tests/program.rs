@@ -3308,6 +3308,7 @@ async fn test_cli_program_upgrade_completes_partial_buffer() {
             compute_unit_price: None,
             max_sign_attempts: 5,
             send_interval: std::time::Duration::from_millis(5),
+            check_interval: std::time::Duration::from_millis(1000),
             auto_extend: true,
             use_rpc: true,
             generate_ephemeral_program_id: false,
