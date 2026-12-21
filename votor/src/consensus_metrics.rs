@@ -8,11 +8,10 @@ use {
     crossbeam_channel::RecvTimeoutError,
     solana_clock::{Epoch, Slot},
     solana_metrics::datapoint_info,
-    solana_pubkey::Pubkey,
     solana_runtime::{
         bank_forks::SharableBanks, leader_schedule_utils::first_of_consecutive_leader_slots,
     },
-    solana_vote_keys::VoteAccountAddress,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::{
         collections::{BTreeMap, BTreeSet, HashMap},
         num::Saturating,
@@ -70,7 +69,7 @@ struct EpochMetrics {
     node_metrics: HashMap<VoteAccountAddress, NodeVoteMetrics>,
 
     /// Tracks when replay completed when the given leader produced the block.
-    leader_metrics: HashMap<Pubkey, WelfordStats>,
+    leader_metrics: HashMap<NodePubkey, WelfordStats>,
 
     /// Tracks when an event was received before start-of-window event.
     missing_start_of_window: Saturating<usize>,
@@ -200,7 +199,7 @@ impl ConsensusMetrics {
     }
 
     /// Records when a block for `slot` was seen and the `leader` is responsible for producing it.
-    fn record_replay_completed(&mut self, leader: Pubkey, slot: Slot, received: Instant) {
+    fn record_replay_completed(&mut self, leader: NodePubkey, slot: Slot, received: Instant) {
         let maybe_start = self.compute_start_of_slot(slot);
         let epoch_metrics = self.epoch_metrics_for_slot(slot);
         let Some(start) = maybe_start else {
@@ -469,14 +468,14 @@ mod tests {
         let mut metrics = new_metrics();
         let slot = 42;
         let first_slot_in_window = first_of_consecutive_leader_slots(slot);
-        let leader = Keypair::new().pubkey();
+        let leader = NodePubkey(Keypair::new().pubkey());
 
         let start = Instant::now();
         let slot_duration =
             Duration::from_nanos_u128(metrics.sharable_banks.root().ns_per_slot_at_slot(slot));
         metrics.record_parent_ready_seen(first_slot_in_window, start);
         metrics.record_replay_completed(
-            leader,
+            leader.clone(),
             slot,
             start + slot_duration * 2 + Duration::from_millis(1),
         );

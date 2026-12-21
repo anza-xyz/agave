@@ -100,7 +100,6 @@ dependencies = [
  "solana-metrics",
  "solana-packet",
  "solana-perf",
- "solana-pubkey 4.4.0",
  "solana-runtime",
  "solana-signer-store",
  "solana-streamer",
