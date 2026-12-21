@@ -181,6 +181,7 @@ impl StakeSubCommands for App<'_, '_> {
                         .long("lockup-epoch")
                         .value_name("NUMBER")
                         .takes_value(true)
+                        .validator(is_epoch)
                         .help(
                             "The epoch height at which this account will be available for \
                              withdrawal",
@@ -607,6 +608,7 @@ impl StakeSubCommands for App<'_, '_> {
                         .long("lockup-epoch")
                         .value_name("NUMBER")
                         .takes_value(true)
+                        .validator(is_epoch)
                         .help(
                             "The epoch height at which this account will be available for \
                              withdrawal",
@@ -664,6 +666,7 @@ impl StakeSubCommands for App<'_, '_> {
                         .long("lockup-epoch")
                         .value_name("NUMBER")
                         .takes_value(true)
+                        .validator(is_epoch)
                         .help(
                             "The epoch height at which this account will be available for \
                              withdrawal",
@@ -5211,5 +5214,21 @@ mod tests {
                 signers: vec![Box::new(read_keypair_file(&default_keypair_file).unwrap()),],
             }
         );
+    }
+
+    #[test_case::test_case("create-stake-account", &["50", "--lockup-epoch", "12x"])]
+    #[test_case::test_case("stake-set-lockup", &["--lockup-epoch", "12x"])]
+    #[test_case::test_case("stake-set-lockup-checked", &["--lockup-epoch", "12x"])]
+    #[test_case::test_case("stake-set-lockup", &["--lockup-epoch", "18446744073709551616"])]
+    fn test_invalid_lockup_epoch_is_rejected(subcommand: &str, args: &[&str]) {
+        let stake_account = Pubkey::new_unique().to_string();
+        let args = ["test", subcommand, stake_account.as_str()]
+            .into_iter()
+            .chain(args.iter().copied());
+        let err = get_clap_app("test", "desc", "version")
+            .get_matches_from_safe(args)
+            .unwrap_err();
+        assert_eq!(err.kind, clap::ErrorKind::ValueValidation);
+        assert!(err.message.contains("--lockup-epoch"), "{}", err.message);
     }
 }
