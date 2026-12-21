@@ -27,7 +27,7 @@ mod frame_v3;
 pub(crate) mod frame_v4;
 mod list_view;
 
-#[derive(Debug, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 pub enum VoteStateViewError {
     #[error("account data is too small")]
     AccountDataTooSmall,
@@ -45,6 +45,10 @@ pub enum VoteStateViewError {
     OldVersion,
     #[error("unsupported version")]
     UnsupportedVersion,
+    #[error("deserializing with wincode failed with {0}")]
+    WincodeReadError(#[from] wincode::ReadError),
+    #[error("serializing with wincode failed with {0}")]
+    WincodeWriteError(#[from] wincode::WriteError),
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;
@@ -753,7 +757,10 @@ mod tests {
         for i in 0..4 {
             let vote_data = Arc::new(vec![0; i]);
             let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-            assert_eq!(vote_state_view_err, VoteStateViewError::AccountDataTooSmall);
+            assert!(matches!(
+                vote_state_view_err,
+                VoteStateViewError::AccountDataTooSmall
+            ));
         }
     }
 
@@ -761,14 +768,20 @@ mod tests {
     fn test_vote_state_view_old_version() {
         let vote_data = Arc::new(0u32.to_le_bytes().to_vec());
         let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-        assert_eq!(vote_state_view_err, VoteStateViewError::OldVersion);
+        assert!(matches!(
+            vote_state_view_err,
+            VoteStateViewError::OldVersion
+        ));
     }
 
     #[test]
     fn test_vote_state_view_unsupported_version() {
         let vote_data = Arc::new(4u32.to_le_bytes().to_vec());
         let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-        assert_eq!(vote_state_view_err, VoteStateViewError::UnsupportedVersion);
+        assert!(matches!(
+            vote_state_view_err,
+            VoteStateViewError::UnsupportedVersion
+        ));
     }
 
     #[test]
