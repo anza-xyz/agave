@@ -18,6 +18,7 @@ use {
     solana_pubkey::Pubkey,
     solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout},
     std::sync::Arc,
+    thiserror::Error,
 };
 
 mod field_frames;
@@ -26,17 +27,24 @@ mod frame_v3;
 pub(crate) mod frame_v4;
 mod list_view;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum VoteStateViewError {
+    #[error("account data is too small")]
     AccountDataTooSmall,
+    #[error("invalid votes length")]
     InvalidVotesLength,
+    #[error("invalid root slot option")]
     InvalidRootSlotOption,
+    #[error("invalid bls pubkey compression option")]
     InvalidBlsPubkeyCompressedOption,
+    #[error("invalid authorized voters length")]
     InvalidAuthorizedVotersLength,
+    #[error("invalid epoch credits length")]
     InvalidEpochCreditsLength,
+    #[error("old version")]
     OldVersion,
+    #[error("unsupported version")]
     UnsupportedVersion,
-    AccountDataSizeIncorrect,
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;
