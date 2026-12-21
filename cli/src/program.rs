@@ -319,10 +319,8 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .default_value("5")
                                 .help(
                                     "Delay between consecutive write transactions within a send \
-                                     pass, which caps the send rate at 1000 / interval TPS. The \
-                                     default of 5 ms allows about 200 TPS. Applies to both the \
-                                     TPU and --use-rpc transports, and to TPU resends. Use 0 to \
-                                     disable throttling.",
+                                     pass. Applies to both the TPU and --use-rpc transports, and \
+                                     to TPU resends. Use 0 to disable throttling.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
@@ -462,10 +460,8 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .default_value("5")
                                 .help(
                                     "Delay between consecutive write transactions within a send \
-                                     pass, which caps the send rate at 1000 / interval TPS. The \
-                                     default of 5 ms allows about 200 TPS. Applies to both the \
-                                     TPU and --use-rpc transports, and to TPU resends. Use 0 to \
-                                     disable throttling.",
+                                     pass. Applies to both the TPU and --use-rpc transports, and \
+                                     to TPU resends. Use 0 to disable throttling.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
