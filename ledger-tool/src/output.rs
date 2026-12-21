@@ -35,8 +35,9 @@ use {
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::{
         BlockEncodingOptions, ConfirmedBlock, Encodable, EncodedConfirmedBlock,
-        EncodedTransactionWithStatusMeta, EntrySummary, Rewards, TransactionDetails,
-        UiTransactionEncoding, VersionedConfirmedBlock, VersionedTransactionWithStatusMeta,
+        EncodedTransactionWithStatusMeta, EntrySummary, Rewards, TransactionBinaryEncoding,
+        TransactionDetails, UiTransactionEncoding, VersionedConfirmedBlock,
+        VersionedTransactionWithStatusMeta,
     },
     std::{
         cell::RefCell,
@@ -746,6 +747,7 @@ pub(crate) fn encode_confirmed_block(
     let encoded_block = confirmed_block.encode_with_options(
         UiTransactionEncoding::Base64,
         BlockEncodingOptions {
+            instruction_data_encoding: TransactionBinaryEncoding::Base58,
             transaction_details: TransactionDetails::Full,
             show_rewards: true,
             max_supported_transaction_version: Some(1),
@@ -761,7 +763,10 @@ fn encode_versioned_transactions(block: BlockWithoutMetadata) -> EncodedConfirme
         .transactions
         .into_iter()
         .map(|transaction| EncodedTransactionWithStatusMeta {
-            transaction: transaction.encode(UiTransactionEncoding::Base64),
+            transaction: transaction.encode(
+                UiTransactionEncoding::Base64,
+                TransactionBinaryEncoding::Base58,
+            ),
             meta: None,
             version: None,
         })

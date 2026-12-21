@@ -81,8 +81,8 @@ use {
     solana_transaction_status::{
         BlockEncodingOptions, ConfirmedBlock, ConfirmedTransactionStatusWithSignature,
         ConfirmedTransactionWithStatusMeta, EncodedConfirmedTransactionWithStatusMeta, Reward,
-        RewardType, TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionEncoding,
-        TransactionStatus, UiConfirmedBlock, UiTransactionEncoding, map_inner_instructions,
+        RewardType, TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionStatus,
+        UiConfirmedBlock, UiTransactionEncoding, map_inner_instructions,
     },
     solana_validator_exit::Exit,
     solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY,
@@ -686,7 +686,8 @@ impl JsonRpcRequestProcessor {
         let Ok(Some(epoch_boundary_block)) = self
             .get_block(
                 first_confirmed_block_in_epoch,
-                Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                RpcBlockConfig::rewards_with_commitment(config.commitment),
+                TransactionBinaryEncoding::Base58,
             )
             .await
         else {
@@ -813,7 +814,8 @@ impl JsonRpcRequestProcessor {
                 let Ok(Some(block)) = self
                     .get_block(
                         slot,
-                        Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                        RpcBlockConfig::rewards_with_commitment(config.commitment),
+                        TransactionBinaryEncoding::Base58,
                     )
                     .await
                 else {
@@ -1213,18 +1215,6 @@ impl JsonRpcRequestProcessor {
     pub async fn get_block(
         &self,
         slot: Slot,
-        config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
-    ) -> Result<Option<UiConfirmedBlock>> {
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
-        self.get_block_with_encoding(slot, config, TransactionBinaryEncoding::Base58)
-            .await
-    }
-
-    async fn get_block_with_encoding(
-        &self,
-        slot: Slot,
         config: RpcBlockConfig,
         instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<UiConfirmedBlock>> {
@@ -1235,12 +1225,12 @@ impl JsonRpcRequestProcessor {
             config.max_supported_transaction_version,
         )?;
         let encoding_options = BlockEncodingOptions {
+            instruction_data_encoding,
             transaction_details: config.transaction_details.unwrap_or_default(),
             show_rewards: config.rewards.unwrap_or(true),
             max_supported_transaction_version: config.max_supported_transaction_version,
         };
         let commitment = config.commitment.unwrap_or_default();
-        let encoding = TransactionEncoding::new(encoding, instruction_data_encoding);
         check_is_at_least_confirmed(commitment)?;
 
         // Block is old enough to be finalized
@@ -1728,18 +1718,6 @@ impl JsonRpcRequestProcessor {
     pub async fn get_transaction(
         &self,
         signature: Signature,
-        config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
-    ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>> {
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
-        self.get_transaction_with_encoding(signature, config, TransactionBinaryEncoding::Base58)
-            .await
-    }
-
-    async fn get_transaction_with_encoding(
-        &self,
-        signature: Signature,
         config: RpcTransactionConfig,
         instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>> {
@@ -1751,7 +1729,6 @@ impl JsonRpcRequestProcessor {
             max_supported_transaction_version,
         )?;
         let commitment = config.commitment.unwrap_or_default();
-        let encoding = TransactionEncoding::new(encoding, instruction_data_encoding);
         check_is_at_least_confirmed(commitment)?;
 
         let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()))?;
@@ -1786,10 +1763,14 @@ impl JsonRpcRequestProcessor {
             .await
             .expect("Failed to spawn blocking task");
 
-        let encode_transaction =
-                |confirmed_tx_with_meta: ConfirmedTransactionWithStatusMeta| -> Result<EncodedConfirmedTransactionWithStatusMeta> {
-                    Ok(confirmed_tx_with_meta.encode(encoding, max_supported_transaction_version).map_err(RpcCustomError::from)?)
-                };
+        let encode_transaction = |tx: ConfirmedTransactionWithStatusMeta| {
+            tx.encode(
+                encoding,
+                instruction_data_encoding,
+                max_supported_transaction_version,
+            )
+            .map_err(|err| RpcCustomError::from(err).into())
+        };
         let is_in_confirmed_bank = |slot| {
             commitment.is_confirmed()
                 && confirmed_bank
@@ -3652,7 +3633,11 @@ pub mod rpc_full {
                 map_inner_instructions(info)
                     .map(|converted| match inner_instructions_encoding {
                         UiTransactionEncoding::Json => UiInnerInstructions::from(converted),
-                        _ => parse_ui_inner_instructions(converted, &account_keys),
+                        _ => parse_ui_inner_instructions(
+                            converted,
+                            &account_keys,
+                            TransactionBinaryEncoding::Base58,
+                        ),
                     })
                     .collect()
             });
@@ -3696,7 +3681,7 @@ pub mod rpc_full {
             debug!("get_block rpc request received: {slot:?}");
             let (config, instruction_data_encoding) = output_config(config);
             Box::pin(async move {
-                meta.get_block_with_encoding(slot, config, instruction_data_encoding)
+                meta.get_block(slot, config, instruction_data_encoding)
                     .await
             })
         }
@@ -3749,12 +3734,8 @@ pub mod rpc_full {
             }
             let (config, instruction_data_encoding) = output_config(config);
             Box::pin(async move {
-                meta.get_transaction_with_encoding(
-                    signature.unwrap(),
-                    config,
-                    instruction_data_encoding,
-                )
-                .await
+                meta.get_transaction(signature.unwrap(), config, instruction_data_encoding)
+                    .await
             })
         }
 

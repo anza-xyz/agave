@@ -590,24 +590,6 @@ impl From<&solana_message::VersionedMessage> for UiRawMessage {
     }
 }
 
-impl From<&solana_message::v1::Message> for UiRawMessage {
-    fn from(message: &solana_message::v1::Message) -> Self {
-        Self::encode_v1(message, TransactionBinaryEncoding::Base58)
-    }
-}
-
-impl From<&solana_message::v0::Message> for UiRawMessage {
-    fn from(message: &solana_message::v0::Message) -> Self {
-        Self::encode_v0(message, TransactionBinaryEncoding::Base58)
-    }
-}
-
-impl From<&solana_message::Message> for UiRawMessage {
-    fn from(message: &solana_message::Message) -> Self {
-        Self::encode_legacy(message, TransactionBinaryEncoding::Base58)
-    }
-}
-
 impl UiRawMessage {
     fn encode_instructions(
         instructions: &[CompiledInstruction],
@@ -637,7 +619,7 @@ impl UiRawMessage {
         }
     }
 
-    fn encode_v1(
+    pub fn encode_v1(
         message: &solana_message::v1::Message,
         encoding: TransactionBinaryEncoding,
     ) -> Self {
@@ -655,7 +637,7 @@ impl UiRawMessage {
         }
     }
 
-    fn encode_v0(
+    pub fn encode_v0(
         message: &solana_message::v0::Message,
         encoding: TransactionBinaryEncoding,
     ) -> Self {
@@ -679,7 +661,7 @@ impl UiRawMessage {
         }
     }
 
-    fn encode_legacy(
+    pub fn encode_legacy(
         message: &solana_message::Message,
         encoding: TransactionBinaryEncoding,
     ) -> Self {
@@ -744,11 +726,7 @@ pub struct UiCompiledInstruction {
 }
 
 impl UiCompiledInstruction {
-    pub fn from(instruction: &CompiledInstruction, stack_height: Option<u32>) -> Self {
-        Self::encode(instruction, stack_height, TransactionBinaryEncoding::Base58)
-    }
-
-    fn encode(
+    pub fn encode(
         instruction: &CompiledInstruction,
         stack_height: Option<u32>,
         encoding: TransactionBinaryEncoding,
