@@ -1,7 +1,13 @@
 use {
-    crate::vote_state_view::{
-        VoteStateViewError::{self},
-        frame_v4::VoteStateFrameV4,
+    crate::{
+        vote_state_view::{
+            VoteStateViewError::{self},
+            frame_v4::VoteStateFrameV4,
+        },
+        vote_state_view_mut::latest_slot::{
+            latest_vote_handle_empty_list, latest_vote_handle_multiple_entries,
+            latest_vote_handle_single_entry,
+        },
     },
     core::fmt::Debug,
     solana_clock::{Epoch, Slot},
@@ -20,6 +26,7 @@ mod latest_slot;
 #[derive(Debug)]
 pub struct VoteStateViewMut<'account> {
     data: &'account mut [u8],
+    frame: VoteStateFrameV4,
 }
 
 const VOTE_STATE_V4_DISCRIMINANT: u32 = 3;
@@ -46,15 +53,15 @@ impl<'account> VoteStateViewMut<'account> {
                 if data.len() < VoteStateV4::size_of() {
                     return Err(VoteStateViewError::AccountDataTooSmall);
                 }
-                Ok(Self { data })
+                let frame = VoteStateFrameV4::try_new(data)?;
+                Ok(Self { data, frame })
             }
             _ => Err(VoteStateViewError::UnsupportedVersion),
         }
     }
 
     pub fn zero_pad(&mut self) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        self.data[frame.serialized_size()..].fill(0);
+        self.data[self.frame.serialized_size()..].fill(0);
         Ok(())
     }
 
@@ -86,8 +93,7 @@ impl<'account> VoteStateViewMut<'account> {
     }
 
     pub fn last_timestamp(&self) -> Result<BlockTimestamp, VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let start = frame.last_timestamp_offset();
+        let start = self.frame.last_timestamp_offset();
         Ok(wincode::deserialize(&self.data[start..])?)
     }
 
@@ -95,8 +101,7 @@ impl<'account> VoteStateViewMut<'account> {
         &mut self,
         timestamp: BlockTimestamp,
     ) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let start = frame.last_timestamp_offset();
+        let start = self.frame.last_timestamp_offset();
         Ok(wincode::serialize_into(
             &mut self.data[start..],
             &timestamp,
@@ -104,13 +109,12 @@ impl<'account> VoteStateViewMut<'account> {
     }
 
     pub fn latest_vote_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let num_entries = frame.votes_len();
+        let num_entries = self.frame.votes_len();
         let Some(index) = num_entries.checked_sub(1) else {
             return Ok(None);
         };
         let entry_size = wincode::serialized_size(&LandedVote::default())? as usize;
-        let start = frame.votes_offset()
+        let start = self.frame.votes_offset()
             + wincode::serialized_size(&num_entries)? as usize
             + index * entry_size;
         let vote: LandedVote = wincode::deserialize(&self.data[start..])?;
@@ -118,30 +122,37 @@ impl<'account> VoteStateViewMut<'account> {
     }
 
     pub fn set_latest_vote_slot(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let num_entries = frame.votes_len();
+        let num_entries = self.frame.votes_len();
         match num_entries.cmp(&1) {
-            Ordering::Less => self.latest_vote_handle_empty_list(&frame, slot),
-            Ordering::Equal => self.latest_vote_handle_single_entry(&frame, slot),
-            Ordering::Greater => self.latest_vote_handle_multiple_entries(&frame, slot),
+            Ordering::Less => {
+                // this function will invalidate the frame so rebuild it.
+                latest_vote_handle_empty_list(&self.frame, self.data, slot)?;
+                self.frame = VoteStateFrameV4::try_new(self.data)?;
+                Ok(())
+            }
+            Ordering::Equal => latest_vote_handle_single_entry(&self.frame, self.data, slot),
+            Ordering::Greater => {
+                // this function will invalidate the frame so rebuild it.
+                latest_vote_handle_multiple_entries(&self.frame, self.data, slot)?;
+                self.frame = VoteStateFrameV4::try_new(self.data)?;
+                Ok(())
+            }
         }
     }
 
     pub fn root_slot(&self) -> Result<Option<Slot>, VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let start = frame.root_slot_offset();
+        let start = self.frame.root_slot_offset();
         Ok(wincode::deserialize(&self.data[start..])?)
     }
 
     pub fn set_root_slot(&mut self, new_root: Slot) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let start = frame.root_slot_offset();
+        let start = self.frame.root_slot_offset();
         let current_root: Option<Slot> = wincode::deserialize(&self.data[start..])?;
         match current_root {
             None => {
                 // make room after enum tag for the slot.
                 let tail_start = start + 1;
-                let tail_end = frame.serialized_size();
+                let tail_end = self.frame.serialized_size();
                 if tail_end + size_of::<Slot>() > self.data.len() {
                     return Err(VoteStateViewError::AccountDataTooSmall);
                 }
@@ -152,6 +163,8 @@ impl<'account> VoteStateViewMut<'account> {
                 // now write the root slot.
                 wincode::serialize_into(&mut self.data[start..], &Some(new_root))
                     .map_err(VoteStateViewError::WincodeWriteError)?;
+                // The operations above invalidated the frame so rebuild it.
+                self.frame = VoteStateFrameV4::try_new(self.data)?;
             }
             Some(current_root) => {
                 if current_root < new_root {
@@ -168,37 +181,32 @@ impl<'account> VoteStateViewMut<'account> {
         epoch: Epoch,
         new_credits: u64,
     ) -> Result<(), VoteStateViewError> {
-        let frame = VoteStateFrameV4::try_new(self.data)?;
-        let len = frame.epoch_credits_len();
+        let len = self.frame.epoch_credits_len();
         let Some(last_entry_index) = len.checked_sub(1) else {
-            return self.epoch_credits_push_entry(&frame, (epoch, new_credits, 0));
+            return self.epoch_credits_push_entry((epoch, new_credits, 0));
         };
 
-        let last_entry = self.epoch_credits_read_entry(&frame, last_entry_index)?;
+        let last_entry = self.epoch_credits_read_entry(last_entry_index)?;
         if last_entry == AG_MIGRATION_EPOCH_CREDIT {
             let final_tower_credits = match last_entry_index.checked_sub(1) {
                 Some(prev_index) => {
-                    let prev_entry = self.epoch_credits_read_entry(&frame, prev_index)?;
+                    let prev_entry = self.epoch_credits_read_entry(prev_index)?;
                     assert_ne!(prev_entry, AG_MIGRATION_EPOCH_CREDIT);
                     prev_entry.1
                 }
                 None => 0,
             };
-            return self.epoch_credits_push_entry(
-                &frame,
-                (
-                    epoch,
-                    new_credits.saturating_add(final_tower_credits),
-                    final_tower_credits,
-                ),
-            );
+            return self.epoch_credits_push_entry((
+                epoch,
+                new_credits.saturating_add(final_tower_credits),
+                final_tower_credits,
+            ));
         }
 
         let (entry_epoch, final_credits, initial_credits) = last_entry;
         if entry_epoch == epoch {
             // Same epoch, simply increment final credits.
             self.epoch_credits_set_entry(
-                &frame,
                 last_entry_index,
                 (
                     entry_epoch,
@@ -209,7 +217,6 @@ impl<'account> VoteStateViewMut<'account> {
         } else if final_credits == initial_credits {
             // Latest epoch didn't earn any credits, reuse the entry.
             self.epoch_credits_set_entry(
-                &frame,
                 last_entry_index,
                 (
                     epoch,
@@ -218,14 +225,11 @@ impl<'account> VoteStateViewMut<'account> {
                 ),
             )
         } else {
-            self.epoch_credits_push_entry(
-                &frame,
-                (
-                    epoch,
-                    new_credits.saturating_add(final_credits),
-                    final_credits,
-                ),
-            )
+            self.epoch_credits_push_entry((
+                epoch,
+                new_credits.saturating_add(final_credits),
+                final_credits,
+            ))
         }
     }
 }

@@ -366,7 +366,7 @@ fn update_accounts(
     vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
     validators: impl Iterator<Item = Pubkey>,
 ) -> Result<Vec<(Pubkey, AccountSharedData)>, CalcVoteRewardUpdateVoteStatesError> {
-    let mut updated_accounts = HashMap::new();
+    let mut updated_accounts = HashMap::with_capacity(validators.size_hint().0 + 1);
     let mut leader_reward = 0;
     for validator in validators {
         let Some(mut vote_state) = VoteState::try_new(vote_accounts, validator) else {
