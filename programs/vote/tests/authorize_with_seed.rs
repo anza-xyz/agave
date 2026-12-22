@@ -1,6 +1,8 @@
 use {
     common::{
-        VoteProgramFeatures, create_sysvar_account, process_instruction_with_conformance_harness,
+        VoteProgramFeatures, VoteStateVersion, create_sysvar_account,
+        create_versioned_test_account_with_provided_authorized,
+        process_instruction_with_conformance_harness,
         process_instruction_with_conformance_harness_and_cu_check,
     },
     solana_account::{Account, state_traits::StateMutWincode as _},
@@ -21,6 +23,7 @@ use {
             VoteStateV4, VoteStateVersions, create_bls_pubkey_and_proof_of_possession,
         },
     },
+    test_case::test_case,
 };
 
 mod common;
@@ -36,7 +39,9 @@ struct VoteAccountTestFixtureWithAuthorities {
     withdrawer_seed: String,
 }
 
-fn create_test_account_with_authorized_from_seed() -> VoteAccountTestFixtureWithAuthorities {
+fn create_test_account_with_authorized_from_seed(
+    version: VoteStateVersion,
+) -> VoteAccountTestFixtureWithAuthorities {
     let vote_pubkey = Pubkey::new_unique();
     let voter_base_key = Pubkey::new_unique();
     let voter_owner = Pubkey::new_unique();
@@ -53,23 +58,32 @@ fn create_test_account_with_authorized_from_seed() -> VoteAccountTestFixtureWith
     )
     .unwrap();
 
-    let vote_state = VoteStateV4::new_with_defaults(
-        &vote_pubkey,
-        &VoteInit {
-            node_pubkey: Pubkey::new_unique(),
-            authorized_voter,
-            authorized_withdrawer,
-            commission: 0,
-        },
-        &Clock::default(),
-    );
-    let vote_account = Account::new_data_with_space(
-        100,
-        &VoteStateVersions::V4(Box::new(vote_state)),
-        VoteStateV4::size_of(),
-        &id(),
-    )
-    .unwrap();
+    let vote_account = match version {
+        VoteStateVersion::V4 => {
+            let vote_state = VoteStateV4::new_with_defaults(
+                &vote_pubkey,
+                &VoteInit {
+                    node_pubkey: Pubkey::new_unique(),
+                    authorized_voter,
+                    authorized_withdrawer,
+                    commission: 0,
+                },
+                &Clock::default(),
+            );
+            Account::new_data_with_space(
+                100,
+                &VoteStateVersions::V4(Box::new(vote_state)),
+                VoteStateV4::size_of(),
+                &id(),
+            )
+            .unwrap()
+        }
+        VoteStateVersion::V5 => create_versioned_test_account_with_provided_authorized(
+            version,
+            &authorized_voter,
+            &authorized_withdrawer,
+        ),
+    };
 
     VoteAccountTestFixtureWithAuthorities {
         vote_account,
@@ -121,7 +135,10 @@ fn perform_authorize_with_seed_test(
         },
     ];
 
-    let features = VoteProgramFeatures::default();
+    let features = VoteProgramFeatures {
+        vote_state_v5: true,
+        ..Default::default()
+    };
     let expected_cus = if matches!(authorization_type, VoteAuthorize::VoterWithBLS(_)) {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS
     } else {
@@ -259,7 +276,10 @@ fn perform_authorize_checked_with_seed_test(
         },
     ];
 
-    let features = VoteProgramFeatures::default();
+    let features = VoteProgramFeatures {
+        vote_state_v5: true,
+        ..Default::default()
+    };
     let expected_cus = if matches!(authorization_type, VoteAuthorize::VoterWithBLS(_)) {
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS
     } else {
@@ -371,8 +391,9 @@ fn perform_authorize_checked_with_seed_test(
     );
 }
 
-#[test]
-fn test_voter_base_key_can_authorize_new_voter() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_voter_base_key_can_authorize_new_voter(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         voter_base_key,
@@ -380,7 +401,7 @@ fn test_voter_base_key_can_authorize_new_voter() {
         voter_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_voter_pubkey = Pubkey::new_unique();
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -399,8 +420,9 @@ fn test_voter_base_key_can_authorize_new_voter() {
     );
 }
 
-#[test]
-fn test_withdrawer_base_key_can_authorize_new_voter() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_withdrawer_base_key_can_authorize_new_voter(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         withdrawer_base_key,
@@ -408,7 +430,7 @@ fn test_withdrawer_base_key_can_authorize_new_voter() {
         withdrawer_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_voter_pubkey = Pubkey::new_unique();
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -427,8 +449,9 @@ fn test_withdrawer_base_key_can_authorize_new_voter() {
     );
 }
 
-#[test]
-fn test_voter_base_key_can_not_authorize_new_withdrawer() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_voter_base_key_can_not_authorize_new_withdrawer(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         voter_base_key,
@@ -436,7 +459,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
         voter_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_withdrawer_pubkey = Pubkey::new_unique();
     let clock = Clock {
         epoch: 1,
@@ -469,6 +492,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
     // Despite having Voter authority, you may not change the Withdrawer authority.
     process_instruction_with_conformance_harness(
         VoteProgramFeatures {
+            vote_state_v5: true,
             ..Default::default()
         },
         Instruction::new_with_bytes(
@@ -489,8 +513,9 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
     );
 }
 
-#[test]
-fn test_withdrawer_base_key_can_authorize_new_withdrawer() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_withdrawer_base_key_can_authorize_new_withdrawer(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         withdrawer_base_key,
@@ -498,7 +523,7 @@ fn test_withdrawer_base_key_can_authorize_new_withdrawer() {
         withdrawer_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_withdrawer_pubkey = Pubkey::new_unique();
     perform_authorize_with_seed_test(
         VoteAuthorize::Withdrawer,
@@ -511,8 +536,9 @@ fn test_withdrawer_base_key_can_authorize_new_withdrawer() {
     );
 }
 
-#[test]
-fn test_voter_base_key_can_authorize_new_voter_checked() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_voter_base_key_can_authorize_new_voter_checked(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         voter_base_key,
@@ -520,7 +546,7 @@ fn test_voter_base_key_can_authorize_new_voter_checked() {
         voter_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_voter_pubkey = Pubkey::new_unique();
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -539,8 +565,9 @@ fn test_voter_base_key_can_authorize_new_voter_checked() {
     );
 }
 
-#[test]
-fn test_withdrawer_base_key_can_authorize_new_voter_checked() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_withdrawer_base_key_can_authorize_new_voter_checked(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         withdrawer_base_key,
@@ -548,7 +575,7 @@ fn test_withdrawer_base_key_can_authorize_new_voter_checked() {
         withdrawer_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_voter_pubkey = Pubkey::new_unique();
     let (bls_pubkey, bls_proof_of_possession) =
         create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -567,8 +594,9 @@ fn test_withdrawer_base_key_can_authorize_new_voter_checked() {
     );
 }
 
-#[test]
-fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_voter_base_key_can_not_authorize_new_withdrawer_checked(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         voter_base_key,
@@ -576,7 +604,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
         voter_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_withdrawer_pubkey = Pubkey::new_unique();
     let clock = Clock {
         epoch: 1,
@@ -615,6 +643,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
     // Despite having Voter authority, you may not change the Withdrawer authority.
     process_instruction_with_conformance_harness(
         VoteProgramFeatures {
+            vote_state_v5: true,
             ..Default::default()
         },
         Instruction::new_with_bytes(
@@ -634,8 +663,9 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
     );
 }
 
-#[test]
-fn test_withdrawer_base_key_can_authorize_new_withdrawer_checked() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_withdrawer_base_key_can_authorize_new_withdrawer_checked(version: VoteStateVersion) {
     let VoteAccountTestFixtureWithAuthorities {
         vote_pubkey,
         withdrawer_base_key,
@@ -643,7 +673,7 @@ fn test_withdrawer_base_key_can_authorize_new_withdrawer_checked() {
         withdrawer_seed,
         vote_account,
         ..
-    } = create_test_account_with_authorized_from_seed();
+    } = create_test_account_with_authorized_from_seed(version);
     let new_withdrawer_pubkey = Pubkey::new_unique();
     perform_authorize_checked_with_seed_test(
         VoteAuthorize::Withdrawer,

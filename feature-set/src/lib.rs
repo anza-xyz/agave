@@ -84,6 +84,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub vote_state_v5: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -195,6 +196,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             reject_unregistered_static_syscalls: is_active(
                 &reject_unregistered_static_syscalls::ID,
             ),
+            vote_state_v5: is_active(&vote_state_v5::ID),
         }
     }
 }
@@ -346,6 +348,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
+            vote_state_v5: snapshot.vote_state_v5,
         }
     }
 
@@ -410,6 +413,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program,
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
+            vote_state_v5,
         }
     }
 }
@@ -1672,6 +1676,10 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("7HrJticRVir4GC82hM3hnYL6pcsbVKUvrLWmKQekbnug");
 }
 
+pub mod vote_state_v5 {
+    solana_pubkey::declare_id!("VoteStateV511111111111111111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2820,6 +2828,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
         ),
+        (vote_state_v5::id(), "SIMD-0701: Vote state V5"),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
     ]

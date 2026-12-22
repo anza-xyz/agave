@@ -72,6 +72,7 @@ fn test_initialize_vote_account(block_revenue_sharing: bool, vote_account_initia
     let features = VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
+        ..Default::default()
     };
 
     let accounts = process_instruction_with_conformance_harness(
@@ -188,6 +189,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
     let features = VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
+        ..Default::default()
     };
 
     let all_v2_features_enabled = block_revenue_sharing && vote_account_initialize_v2;
@@ -219,7 +221,6 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
                             expected_inflation_rewards_collector: Pubkey,
                             expected_block_revenue_collector: Pubkey| {
         let v4 = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
-        let v4 = v4.as_ref_v4();
         assert_eq!(v4.node_pubkey, node_pubkey);
         assert_eq!(v4.authorized_withdrawer, authorized_withdrawer);
         assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));

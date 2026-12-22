@@ -1,25 +1,24 @@
 use {
     common::{
-        VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
-        create_sysvar_account, create_test_account, create_test_account_with_authorized,
-        process_instruction_with_conformance_harness, vote_state_size_of,
+        VoteProgramFeatures, VoteStateVersion, create_default_clock_account,
+        create_default_rent_account, create_sysvar_account, create_versioned_test_account,
+        create_versioned_test_account_with_authorized,
+        process_instruction_with_conformance_harness, serialize_vote_state_v4, vote_state_size_of,
     },
-    solana_account::{
-        Account, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
-    },
+    solana_account::{Account, ReadableAccount, WritableAccount},
     solana_clock::Clock,
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sdk_ids::sysvar,
+    solana_vote_interface::state::vote_state_v5::VoteStateV5,
     solana_vote_program::{
         id,
         vote_error::VoteError,
         vote_instruction::VoteInstruction,
         vote_state::{
             VoteAuthorize, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions,
-            handler::VoteStateHandler,
         },
     },
     test_case::test_case,
@@ -27,47 +26,93 @@ use {
 
 mod common;
 
-fn create_test_account_with_epoch_credits(credits_to_append: &[u64]) -> (Pubkey, Account) {
-    let vote_pubkey = solana_pubkey::new_rand();
-    let node_pubkey = solana_pubkey::new_rand();
+fn create_test_account_with_epoch_credits(
+    version: VoteStateVersion,
+    credits_to_append: &[u64],
+) -> (Pubkey, Account) {
+    match version {
+        VoteStateVersion::V4 => {
+            let vote_pubkey = solana_pubkey::new_rand();
+            let node_pubkey = solana_pubkey::new_rand();
 
-    let vote_init = VoteInit {
-        node_pubkey,
-        authorized_voter: vote_pubkey,
-        authorized_withdrawer: vote_pubkey,
-        commission: 0,
-    };
-    let clock = Clock::default();
+            let vote_init = VoteInit {
+                node_pubkey,
+                authorized_voter: vote_pubkey,
+                authorized_withdrawer: vote_pubkey,
+                commission: 0,
+            };
+            let clock = Clock::default();
 
-    let space = vote_state_size_of();
-    let lamports = Rent::default().minimum_balance(space);
+            let space = vote_state_size_of();
+            let lamports = Rent::default().minimum_balance(space);
 
-    let mut v4 = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
+            let mut v4 = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
 
-    let epoch_credits = &mut v4.epoch_credits;
-    epoch_credits.clear();
+            let epoch_credits = &mut v4.epoch_credits;
+            epoch_credits.clear();
 
-    let mut current_epoch_credits: u64 = 0;
-    let mut previous_epoch_credits = 0;
-    for (epoch, credits) in credits_to_append.iter().enumerate() {
-        current_epoch_credits = current_epoch_credits.saturating_add(*credits);
-        epoch_credits.push((
-            u64::try_from(epoch).unwrap(),
-            current_epoch_credits,
-            previous_epoch_credits,
-        ));
-        previous_epoch_credits = current_epoch_credits;
+            let mut current_epoch_credits: u64 = 0;
+            let mut previous_epoch_credits = 0;
+            for (epoch, credits) in credits_to_append.iter().enumerate() {
+                current_epoch_credits = current_epoch_credits.saturating_add(*credits);
+                epoch_credits.push((
+                    u64::try_from(epoch).unwrap(),
+                    current_epoch_credits,
+                    previous_epoch_credits,
+                ));
+                previous_epoch_credits = current_epoch_credits;
+            }
+
+            let account = Account::new_with_data(lamports, serialize_vote_state_v4(v4), &id());
+
+            (vote_pubkey, account)
+        }
+        VoteStateVersion::V5 => {
+            let (vote_pubkey, mut account) = create_versioned_test_account(version);
+            let mut vote_state = VoteStateV5::from_account_data_unaligned(account.data()).unwrap();
+            {
+                let mut accumulated_lamports = vote_state.accumulated_lamports_mut().unwrap();
+                for (epoch, credits) in credits_to_append.iter().enumerate() {
+                    accumulated_lamports
+                        .update(u64::try_from(epoch).unwrap(), *credits)
+                        .unwrap();
+                }
+            }
+            vote_state.write_account_data(&mut account.data).unwrap();
+            (vote_pubkey, account)
+        }
     }
-
-    let vote_state = VoteStateHandler::new_v4(v4);
-    let account = Account::new_with_data(lamports, vote_state.serialize(), &id());
-
-    (vote_pubkey, account)
 }
 
-#[test]
-fn test_vote_withdraw() {
-    let (vote_pubkey, vote_account) = create_test_account();
+fn set_pending_delegator_rewards(
+    version: VoteStateVersion,
+    vote_account: &mut Account,
+    vote_pubkey: &Pubkey,
+    pending_delegator_rewards: u64,
+) {
+    match version {
+        VoteStateVersion::V4 => {
+            let mut vote_state =
+                VoteStateV4::deserialize(vote_account.data(), vote_pubkey).unwrap();
+            vote_state.pending_delegator_rewards = pending_delegator_rewards;
+            vote_account.data = serialize_vote_state_v4(vote_state);
+        }
+        VoteStateVersion::V5 => {
+            let mut vote_state =
+                VoteStateV5::from_account_data_unaligned(vote_account.data()).unwrap();
+            vote_state.pending_delegator_rewards = pending_delegator_rewards;
+            vote_state
+                .write_account_data(&mut vote_account.data)
+                .unwrap();
+        }
+    }
+}
+
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+#[allow(clippy::arithmetic_side_effects)]
+fn test_vote_withdraw(version: VoteStateVersion) {
+    let (vote_pubkey, vote_account) = create_versioned_test_account(version);
     let lamports = vote_account.lamports();
     let authorized_withdrawer_pubkey = solana_pubkey::new_rand();
     let mut transaction_accounts = vec![
@@ -90,6 +135,7 @@ fn test_vote_withdraw() {
     ];
 
     let features = VoteProgramFeatures {
+        vote_state_v5: true,
         ..Default::default()
     };
 
@@ -127,9 +173,8 @@ fn test_vote_withdraw() {
     );
     assert_eq!(accounts[0].1.lamports(), 0);
     assert_eq!(accounts[3].1.lamports(), lamports);
-    let post_state: VoteStateVersions = accounts[0].1.state().unwrap();
     // State has been deinitialized since balance is zero
-    assert!(post_state.is_uninitialized());
+    assert!(accounts[0].1.data().iter().all(|byte| *byte == 0));
 
     // should fail, unsigned
     transaction_accounts[0] = (vote_pubkey, vote_account);
@@ -185,13 +230,15 @@ fn test_vote_withdraw() {
     assert_eq!(accounts[3].1.lamports(), withdraw_lamports);
 }
 
-#[test]
-fn test_vote_state_withdraw() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+#[allow(clippy::arithmetic_side_effects)]
+fn test_vote_state_withdraw(version: VoteStateVersion) {
     let authorized_withdrawer_pubkey = solana_pubkey::new_rand();
     let (vote_pubkey_1, vote_account_with_epoch_credits_1) =
-        create_test_account_with_epoch_credits(&[2, 1]);
+        create_test_account_with_epoch_credits(version, &[2, 1]);
     let (vote_pubkey_2, vote_account_with_epoch_credits_2) =
-        create_test_account_with_epoch_credits(&[2, 1, 3]);
+        create_test_account_with_epoch_credits(version, &[2, 1, 3]);
     let clock = Clock {
         epoch: 3,
         ..Clock::default()
@@ -223,6 +270,7 @@ fn test_vote_state_withdraw() {
     ];
 
     let features = VoteProgramFeatures {
+        vote_state_v5: true,
         ..Default::default()
     };
 
@@ -281,11 +329,12 @@ fn test_vote_state_withdraw() {
     );
 }
 
-#[test]
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
 #[allow(clippy::arithmetic_side_effects)]
-fn test_vote_withdraw_rent_exempt_boundary() {
+fn test_vote_withdraw_rent_exempt_boundary(version: VoteStateVersion) {
     let rent = Rent::default();
-    let rent_minimum_balance = rent.minimum_balance(VoteStateV4::size_of());
+    let rent_minimum_balance = rent.minimum_balance(version.size());
 
     // Withdraws `withdraw_lamports` from a vote account funded with
     // `surplus_lamports` above the rent-exempt minimum.
@@ -294,10 +343,13 @@ fn test_vote_withdraw_rent_exempt_boundary() {
          withdraw_lamports: u64,
          expected_result: Result<(), InstructionError>| {
             let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-                create_test_account_with_authorized();
+                create_versioned_test_account_with_authorized(version);
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
-                VoteProgramFeatures::default(),
+                VoteProgramFeatures {
+                    vote_state_v5: true,
+                    ..Default::default()
+                },
                 Instruction::new_with_bytes(
                     id(),
                     &wincode::serialize(&VoteInstruction::Withdraw(withdraw_lamports)).unwrap(),
@@ -340,26 +392,23 @@ fn test_vote_withdraw_rent_exempt_boundary() {
     withdraw_with_surplus(100, 101, Err(InstructionError::InsufficientFunds));
 }
 
-#[test]
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
 #[allow(clippy::arithmetic_side_effects)]
-fn test_withdraw_pending_delegator_rewards() {
+fn test_withdraw_pending_delegator_rewards(version: VoteStateVersion) {
     let rent_sysvar = Rent::default();
-    let rent_minimum_balance = rent_sysvar.minimum_balance(VoteStateV4::size_of());
+    let rent_minimum_balance = rent_sysvar.minimum_balance(version.size());
 
     let pending_rewards = 500_000;
     let extra_for_withdraw = 100_000;
     let vote_account_lamports = rent_minimum_balance + pending_rewards + extra_for_withdraw;
 
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
 
     // Set some pending delegator rewards.
-    {
-        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
-        vote_account.set_lamports(vote_account_lamports);
-    };
+    set_pending_delegator_rewards(version, &mut vote_account, &vote_pubkey, pending_rewards);
+    vote_account.set_lamports(vote_account_lamports);
 
     let features = VoteProgramFeatures::all_enabled();
 
@@ -434,12 +483,8 @@ fn test_withdraw_pending_delegator_rewards() {
     }
 
     // Now clear pending delegator rewards.
-    {
-        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        vote_state.pending_delegator_rewards = 0;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
-        vote_account.set_lamports(vote_account_lamports);
-    };
+    set_pending_delegator_rewards(version, &mut vote_account, &vote_pubkey, 0);
+    vote_account.set_lamports(vote_account_lamports);
 
     // Should pass, no pending delegator rewards, so we can close the whole
     // thing out.
@@ -460,18 +505,19 @@ fn test_withdraw_pending_delegator_rewards() {
     );
 
     assert_eq!(accounts[0].1.lamports(), 0);
-    assert_eq!(accounts[0].1.data(), vec![0; VoteStateV4::size_of()]);
+    assert_eq!(accounts[0].1.data(), vec![0; version.size()]);
     assert_eq!(accounts[1].1.lamports(), vote_account_lamports);
 }
 
-#[test]
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
 #[allow(clippy::arithmetic_side_effects)]
-fn test_withdraw_pending_delegator_rewards_boundary() {
+fn test_withdraw_pending_delegator_rewards_boundary(version: VoteStateVersion) {
     // Withdrawable balance is `lamports - rent_exempt_minimum -
     // pending_delegator_rewards`, and full close is blocked while any rewards
     // are pending (SIMD-0123).
     let rent = Rent::default();
-    let rent_minimum_balance = rent.minimum_balance(VoteStateV4::size_of());
+    let rent_minimum_balance = rent.minimum_balance(version.size());
 
     // Withdraws `withdraw_lamports` from a vote account holding
     // `pending_delegator_rewards`, funded with `surplus_lamports` above the
@@ -482,14 +528,19 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
          withdraw_lamports: u64,
          expected_result: Result<(), InstructionError>| {
             let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-                create_test_account_with_authorized();
-            let mut vote_state =
-                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-            vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+                create_versioned_test_account_with_authorized(version);
+            set_pending_delegator_rewards(
+                version,
+                &mut vote_account,
+                &vote_pubkey,
+                pending_delegator_rewards,
+            );
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
-                VoteProgramFeatures::default(),
+                VoteProgramFeatures {
+                    vote_state_v5: true,
+                    ..Default::default()
+                },
                 Instruction::new_with_bytes(
                     id(),
                     &wincode::serialize(&VoteInstruction::Withdraw(withdraw_lamports)).unwrap(),

@@ -15,10 +15,14 @@ use {
     },
     solana_svm_feature_set::SVMFeatureSet,
     solana_sysvar_id::SysvarId,
-    solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
+    solana_vote_interface::state::{
+        BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInitV2,
+        vote_state_v5::{VOTE_STATE_V5_DISCRIMINANT, VOTE_STATE_V5_SIZE, VoteStateV5},
+    },
     solana_vote_program::{
+        VoteState,
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -45,17 +49,45 @@ pub fn vote_state_size_of() -> usize {
     VoteStateV4::size_of()
 }
 
-pub fn deserialize_vote_state_for_test(
-    account_data: &[u8],
-    vote_pubkey: &Pubkey,
-) -> VoteStateHandler {
-    VoteStateHandler::new_v4(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+pub fn deserialize_vote_state_for_test(account_data: &[u8], vote_pubkey: &Pubkey) -> VoteStateV4 {
+    VoteStateV4::deserialize(account_data, vote_pubkey).unwrap()
+}
+
+pub fn serialize_vote_state_v4(vote_state: VoteStateV4) -> Vec<u8> {
+    let mut data = wincode::serialize(&VoteStateVersions::new_v4(vote_state)).unwrap();
+    data.resize(VoteStateV4::size_of(), 0);
+    data
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum VoteStateVersion {
+    V4,
+    V5,
+}
+
+impl VoteStateVersion {
+    pub fn size(self) -> usize {
+        match self {
+            Self::V4 => VoteStateV4::size_of(),
+            Self::V5 => VOTE_STATE_V5_SIZE,
+        }
+    }
+}
+
+pub fn deserialize_vote_state(account_data: &[u8], vote_pubkey: &Pubkey) -> Box<dyn VoteState> {
+    let discriminant = u32::from_le_bytes(*account_data.first_chunk::<4>().unwrap());
+    if discriminant == VOTE_STATE_V5_DISCRIMINANT {
+        Box::new(VoteStateV5::from_account_data_unaligned(account_data).unwrap())
+    } else {
+        Box::new(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct VoteProgramFeatures {
     pub block_revenue_sharing: bool,
     pub vote_account_initialize_v2: bool,
+    pub vote_state_v5: bool,
 }
 
 impl VoteProgramFeatures {
@@ -63,6 +95,7 @@ impl VoteProgramFeatures {
         Self {
             block_revenue_sharing: true,
             vote_account_initialize_v2: true,
+            vote_state_v5: true,
         }
     }
 }
@@ -94,6 +127,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
     let VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
+        vote_state_v5,
     } = features;
     add_required_accounts(&mut transaction_accounts, &instruction.program_id);
 
@@ -102,6 +136,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
         feature_set: SVMFeatureSet {
             block_revenue_sharing,
             vote_account_initialize_v2,
+            vote_state_v5,
             ..SVMFeatureSet::all_enabled()
         },
         accounts: transaction_accounts,
@@ -195,4 +230,73 @@ pub fn create_test_account_with_provided_authorized(
         100,
     )
     .into()
+}
+
+pub fn create_versioned_test_account(version: VoteStateVersion) -> (Pubkey, Account) {
+    match version {
+        VoteStateVersion::V4 => create_test_account(),
+        VoteStateVersion::V5 => {
+            let vote_pubkey = solana_pubkey::new_rand();
+            let mut account = create_versioned_test_account_with_provided_authorized(
+                version,
+                &vote_pubkey,
+                &vote_pubkey,
+            );
+            account.lamports = Rent::default().minimum_balance(VOTE_STATE_V5_SIZE);
+            (vote_pubkey, account)
+        }
+    }
+}
+
+pub fn create_versioned_test_account_with_authorized(
+    version: VoteStateVersion,
+) -> (Pubkey, Pubkey, Pubkey, Account) {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let authorized_voter = solana_pubkey::new_rand();
+    let authorized_withdrawer = solana_pubkey::new_rand();
+    let account = create_versioned_test_account_with_provided_authorized(
+        version,
+        &authorized_voter,
+        &authorized_withdrawer,
+    );
+
+    (
+        vote_pubkey,
+        authorized_voter,
+        authorized_withdrawer,
+        account,
+    )
+}
+
+pub fn create_versioned_test_account_with_provided_authorized(
+    version: VoteStateVersion,
+    authorized_voter: &Pubkey,
+    authorized_withdrawer: &Pubkey,
+) -> Account {
+    match version {
+        VoteStateVersion::V4 => {
+            create_test_account_with_provided_authorized(authorized_voter, authorized_withdrawer)
+        }
+        VoteStateVersion::V5 => {
+            let node_pubkey = solana_pubkey::new_rand();
+            let vote_state = VoteStateV5::new(
+                &VoteInitV2 {
+                    node_pubkey,
+                    authorized_voter: *authorized_voter,
+                    authorized_voter_bls_pubkey: [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                    authorized_voter_bls_proof_of_possession: [0;
+                        BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+                    authorized_withdrawer: *authorized_withdrawer,
+                    inflation_rewards_commission_bps: 0,
+                    block_revenue_commission_bps: 0,
+                },
+                *authorized_withdrawer,
+                node_pubkey,
+                &Clock::default(),
+            );
+            let mut data = vec![0; VOTE_STATE_V5_SIZE];
+            vote_state.write_account_data(&mut data).unwrap();
+            Account::new_with_data(100, data, &solana_vote_program::id())
+        }
+    }
 }
