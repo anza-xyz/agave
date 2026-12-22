@@ -217,9 +217,11 @@ impl ProgramCacheStats {
              {replacements}, One-Hit-Wonders: {one_hit_wonders}, Prunes-Stale: {prunes_stale}, \
              Prunes-Orphan: {prunes_orphan}, Prunes-Environment: {prunes_environment}, Empty: \
              {empty_entries}, Water-Level: {water_level}, Speculative-JIT-Compilations: \
-             {speculative_jit_compilations}, Execution-JIT-Compilations: {execution_jit_compilations}, \
-             Speculative-JIT-Passes-Stopped-Slot-Limit: {speculative_jit_passes_stopped_slot_limit}, \
-             Speculative-JIT-Candidates-Skipped-Slot-Limit: {speculative_jit_candidates_skipped_slot_limit}"
+             {speculative_jit_compilations}, Execution-JIT-Compilations: \
+             {execution_jit_compilations}, Speculative-JIT-Passes-Stopped-Slot-Limit: \
+             {speculative_jit_passes_stopped_slot_limit}, \
+             Speculative-JIT-Candidates-Skipped-Slot-Limit: \
+             {speculative_jit_candidates_skipped_slot_limit}"
         );
 
         if log_enabled!(log::Level::Trace) && !self.evictions.is_empty() {
