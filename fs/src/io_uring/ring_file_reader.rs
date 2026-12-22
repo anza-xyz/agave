@@ -3,7 +3,7 @@ use {
     agave_io_uring::{Completion, Ring, RingAccess as _, RingOp, io_uring_supported},
     io_uring::{IoUring, opcode, squeue, types},
     log::warn,
-    std::{collections::VecDeque, io, mem, os::fd::RawFd, time::Duration},
+    std::{collections::VecDeque, io, os::fd::RawFd, time::Duration},
 };
 
 /// Maximum number of iowq workers, which run the reads that set `use_iowq_thread`
@@ -15,26 +15,27 @@ pub struct Read<T> {
     pub len: usize,
     pub buf: Vec<u8>,
     pub use_iowq_thread: bool,
-    pub token: T,
+    pub context: T,
 }
 
 pub struct Completed<T> {
     pub buf: Vec<u8>,
     pub res: io::Result<()>,
-    pub token: T,
+    pub context: T,
 }
 
 /// Completed reads with their buffer
 type CompletedReads<T> = VecDeque<Completed<T>>;
 
-struct ReadOp<T>(Read<T>);
+/// Option so complete can move the context out
+struct ReadOp<T>(Option<Read<T>>);
 
 /// Each read is pushed, completes in any order and is then handled in `reap`.
-pub struct RingFileReader<T: Copy> {
+pub struct RingFileReader<T> {
     ring: Ring<CompletedReads<T>, ReadOp<T>>,
 }
 
-impl<T: Copy> RingFileReader<T> {
+impl<T> RingFileReader<T> {
     /// Creates a reader with at most `max_in_flight` reads in flight
     pub fn new(max_in_flight: u32) -> io::Result<Self> {
         if !io_uring_supported() {
@@ -64,8 +65,8 @@ impl<T: Copy> RingFileReader<T> {
     /// number of reads are in flight.
     pub fn try_push(&mut self, read: Read<T>) -> Result<(), Read<T>> {
         self.ring
-            .try_push(ReadOp(read))
-            .map_err(|ReadOp(read)| read)
+            .try_push(ReadOp(Some(read)))
+            .map_err(|ReadOp(read)| read.expect("a failed read is not taken so the option is some"))
     }
 
     /// Submits queued reads
@@ -91,7 +92,7 @@ impl<T: Copy> RingFileReader<T> {
                 if let Some(next) = on_read(completed) {
                     // the completed read's slot is free, so there is room for the next
                     self.ring
-                        .try_push(ReadOp(next))
+                        .try_push(ReadOp(Some(next)))
                         .ok()
                         .expect("a completed read leaves room for the next");
                     pushed_next = true;
@@ -110,7 +111,7 @@ impl<T: Copy> RingFileReader<T> {
     }
 }
 
-impl<T: Copy> Drop for RingFileReader<T> {
+impl<T> Drop for RingFileReader<T> {
     fn drop(&mut self) {
         // the kernel writes into the reads' buffer, so let them finish before freeing them
         if let Err(err) = self.drain() {
@@ -119,9 +120,12 @@ impl<T: Copy> Drop for RingFileReader<T> {
     }
 }
 
-impl<T: Copy> RingOp<CompletedReads<T>> for ReadOp<T> {
+impl<T> RingOp<CompletedReads<T>> for ReadOp<T> {
     fn entry(&mut self) -> squeue::Entry {
-        let read = &mut self.0;
+        let read = self
+            .0
+            .as_mut()
+            .expect("entry is called before complete so the option is some");
         // Ensure there is enough room in the buffer for the read
         assert!(read.len <= read.buf.capacity());
         let entry = opcode::Read::new(types::Fd(read.fd), read.buf.as_mut_ptr(), read.len as u32)
@@ -139,10 +143,12 @@ impl<T: Copy> RingOp<CompletedReads<T>> for ReadOp<T> {
         completion: &mut Completion<CompletedReads<T>, Self>,
         res: io::Result<i32>,
     ) -> io::Result<()> {
-        let read = &mut self.0;
-        let mut buf = mem::take(&mut read.buf);
-        let len = read.len;
-        let token = read.token;
+        let Read {
+            len,
+            mut buf,
+            context,
+            ..
+        } = self.0.take().expect("a read completes once");
         let res = res.and_then(|bytes_read| {
             if bytes_read as usize != len {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -153,7 +159,7 @@ impl<T: Copy> RingOp<CompletedReads<T>> for ReadOp<T> {
         });
         completion
             .context_mut()
-            .push_back(Completed { buf, res, token });
+            .push_back(Completed { buf, res, context });
         Ok(())
     }
 }
@@ -216,14 +222,14 @@ mod tests {
                     len: 300,
                     buf: Vec::with_capacity(300),
                     use_iowq_thread: false,
-                    token: 5,
+                    context: 5,
                 })
                 .is_ok()
         );
 
         let completion = wait_for_completed(&mut reader, &mut completed);
         assert!(completion.res.is_ok());
-        assert_eq!(completion.token, 5);
+        assert_eq!(completion.context, 5);
         assert_eq!(completion.buf, expected_bytes(100, 300));
         assert!(completed.is_empty());
     }
@@ -242,7 +248,7 @@ mod tests {
                     len: 300,
                     buf: Vec::with_capacity(300),
                     use_iowq_thread: false,
-                    token: 0,
+                    context: 0,
                 })
                 .is_ok()
         );
@@ -261,7 +267,7 @@ mod tests {
                     len: 1,
                     buf: Vec::with_capacity(300),
                     use_iowq_thread: false,
-                    token: 0,
+                    context: 0,
                 })
                 .is_ok()
         );
@@ -286,7 +292,7 @@ mod tests {
                     len: READ_LEN,
                     buf: Vec::with_capacity(READ_LEN),
                     use_iowq_thread: false,
-                    token: 0,
+                    context: 0,
                 })
                 .is_ok()
         );
@@ -297,7 +303,7 @@ mod tests {
             reader
                 .reap(|read| {
                     assert!(read.res.is_ok());
-                    if read.token == 1 {
+                    if read.context == 1 {
                         last = Some(read);
                         return None;
                     }
@@ -309,7 +315,7 @@ mod tests {
                         len: READ_LEN,
                         buf: read.buf,
                         use_iowq_thread: false,
-                        token: 1,
+                        context: 1,
                     })
                 })
                 .unwrap();
@@ -332,7 +338,7 @@ mod tests {
                 offset: (index * READ_LEN) as FileSize,
                 buf: Vec::with_capacity(READ_LEN),
                 use_iowq_thread: index % 2 == 0,
-                token: (index * READ_LEN) as u64,
+                context: (index * READ_LEN) as u64,
             };
             // wait for a completion once `MAX_IN_FLIGHT` reads are in flight
             while let Err(full) = reader.try_push(read) {
@@ -347,7 +353,7 @@ mod tests {
             assert!(completion.res.is_ok());
             assert_eq!(
                 completion.buf,
-                expected_bytes(completion.token as usize, READ_LEN)
+                expected_bytes(completion.context as usize, READ_LEN)
             );
         }
         assert!(completed.is_empty());

@@ -49,7 +49,7 @@ impl ReadOp {
             len: read_len,
             buf: buffer,
             use_iowq_thread: false,
-            token: account.pubkey,
+            context: account.pubkey,
         };
         let op = Self {
             account,
@@ -78,7 +78,7 @@ impl ReadOp {
             len: data_len,
             buf,
             use_iowq_thread: true,
-            token: account.pubkey,
+            context: account.pubkey,
         };
         let op = Self {
             account,
@@ -115,7 +115,7 @@ impl ReadOp {
             len: data_entry_fixed_size,
             buf,
             use_iowq_thread: false,
-            token: account.pubkey,
+            context: account.pubkey,
         };
         let op = Self {
             account,

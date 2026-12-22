@@ -190,7 +190,7 @@ impl RingPrefetcher {
         self.reader.reap(|read| {
             let op = self
                 .reads
-                .remove(&read.token)
+                .remove(&read.context)
                 .expect("a read in the reader has its state");
             // from push to completion, so it includes time queued
             let read_us = op.pushed().elapsed().as_micros() as u64;
@@ -203,7 +203,7 @@ impl RingPrefetcher {
                     None
                 }
                 Completed::NextRead(next_read, op) => {
-                    self.reads.insert(next_read.token, op);
+                    self.reads.insert(next_read.context, op);
                     Some(next_read)
                 }
             }
