@@ -44,6 +44,11 @@ static NUM_ACCOUNTS_HASHER_THREADS: LazyLock<NonZeroUsize> = LazyLock::new(|| {
     NonZeroUsize::new(num_threads).unwrap()
 });
 
+static CORES_OUTNUMBER_HASHERS: LazyLock<bool> = LazyLock::new(|| {
+    thread::available_parallelism()
+        .is_ok_and(|num_cores| num_cores.get() > NUM_ACCOUNTS_HASHER_THREADS.get())
+});
+
 // Maximum size, in bytes, for the seen-accounts freelist.
 const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 
@@ -477,8 +482,12 @@ impl AccountsLtHashAsyncProgress {
         // without waiting out its dedup interval.
         self.set_is_at_end_of_slot();
         while self.num_states_pending.load(Ordering::Relaxed) > 0 {
-            // Spin, do not yield! This is called by Bank::freeze() and we want to be fast.
-            hint::spin_loop();
+            // Spin to keep Bank::freeze() fast, unless it starves hashers.
+            if *CORES_OUTNUMBER_HASHERS {
+                hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
         }
 
         for thread_accumulator in self.accumulators.iter() {
