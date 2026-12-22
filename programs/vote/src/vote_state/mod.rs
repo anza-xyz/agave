@@ -6,7 +6,10 @@ pub mod handler;
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
     crate::{
-        state::v4::{VoteStateVersionsInline, deserialize_into_v4},
+        state::{
+            VoteState,
+            v4::{VoteStateVersionsInline, deserialize_into_v4},
+        },
         version::{Version, peek_version},
     },
     handler::VoteStateHandler,
@@ -140,20 +143,14 @@ pub fn update_validator_identity<S: std::hash::BuildHasher>(
 }
 
 /// Update the vote account's commission
-pub fn update_commission<S: std::hash::BuildHasher>(
-    vote_account: &mut BorrowedInstructionAccount,
+pub fn update_commission<S: std::hash::BuildHasher, T: VoteState>(
+    vote_state: &mut T,
     commission: u8,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let vote_state_result = get_vote_state_handler_checked(vote_account);
-    let mut vote_state = vote_state_result?;
-
-    // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
     vote_state.set_inflation_rewards_commission_bps(u16::from(commission).saturating_mul(100));
-
-    vote_state.set_vote_account_state(vote_account)
+    Ok(())
 }
 
 /// Update the vote account's commission in basis points (SIMD-0291, SIMD-0123).

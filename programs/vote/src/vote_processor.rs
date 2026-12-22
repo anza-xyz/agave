@@ -1,7 +1,11 @@
 //! Vote program processor
 
 use {
-    crate::vote_state,
+    crate::{
+        state::v4::{deserialize_into_v4, serialize_v4_checked},
+        version::{Version, peek_version},
+        vote_state::{self, update_commission},
+    },
     log::*,
     solana_instruction_error::InstructionError,
     solana_packet::PACKET_DATA_WINCODE_CONFIG,
@@ -13,7 +17,11 @@ use {
     solana_transaction_context::{
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
-    solana_vote_interface::{instruction::VoteInstruction, program::id, state::VoteAuthorize},
+    solana_vote_interface::{
+        instruction::VoteInstruction,
+        program::id,
+        state::{VoteAuthorize, vote_state_v5::VoteStateV5},
+    },
     std::collections::HashSet,
 };
 
@@ -63,6 +71,10 @@ fn is_init_account_v2_enabled(invoke_context: &InvokeContext) -> bool {
         && feature_set.vote_account_initialize_v2
 }
 
+fn is_vote_state_v5_enabled(invoke_context: &InvokeContext) -> bool {
+    invoke_context.get_feature_set().vote_state_v5
+}
+
 // Citing `runtime/src/block_cost_limit.rs`, vote has statically defined 2100
 // units; can consume based on instructions in the future like `bpf_loader` does.
 pub const DEFAULT_COMPUTE_UNITS: u64 = 2_100;
@@ -84,6 +96,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
 
     let signers = instruction_context.get_signers()?;
     let is_init_account_v2_enabled = is_init_account_v2_enabled(invoke_context);
+    let is_v5_enabled = is_vote_state_v5_enabled(invoke_context);
     let consume_pop_compute_units = || {
         invoke_context
             .consume_checked(BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS)
@@ -150,9 +163,19 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             let node_pubkey = instruction_context.get_key_of_instruction_account(1)?;
             vote_state::update_validator_identity(&mut me, node_pubkey, &signers)
         }
-        VoteInstruction::UpdateCommission(commission) => {
-            vote_state::update_commission(&mut me, commission, &signers)
-        }
+        VoteInstruction::UpdateCommission(commission) => match peek_version(me.get_data())? {
+            Version::V4OrOlder => {
+                let mut v4 = deserialize_into_v4(&me)?;
+                update_commission(&mut v4, commission, &signers)?;
+                serialize_v4_checked(&mut me, &v4)
+            }
+            Version::V5 if is_v5_enabled => {
+                let mut v5 = VoteStateV5::from_account_data_unaligned(me.get_data())?;
+                update_commission(&mut v5, commission, &signers)?;
+                v5.write_account_data(me.get_data_mut()?)
+            }
+            Version::V5 => Err(InstructionError::InvalidAccountData),
+        },
         VoteInstruction::RemovedVote
         | VoteInstruction::RemovedVoteSwitch
         | VoteInstruction::RemovedUpdateVoteState

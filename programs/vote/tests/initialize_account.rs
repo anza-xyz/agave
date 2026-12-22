@@ -72,6 +72,7 @@ fn test_initialize_vote_account(block_revenue_sharing: bool, vote_account_initia
     let features = VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
+        ..Default::default()
     };
 
     let accounts = process_instruction_with_conformance_harness(
@@ -188,6 +189,7 @@ fn test_initialize_vote_account_v2(block_revenue_sharing: bool, vote_account_ini
     let features = VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
+        ..Default::default()
     };
 
     let all_v2_features_enabled = block_revenue_sharing && vote_account_initialize_v2;

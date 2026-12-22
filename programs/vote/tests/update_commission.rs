@@ -1,8 +1,9 @@
 use {
     common::{
-        VoteProgramFeatures, create_sysvar_account, create_test_account_with_authorized,
-        create_test_account_with_provided_authorized, deserialize_vote_state_for_test,
-        process_instruction_with_conformance_harness,
+        VoteProgramFeatures, VoteStateVersion, create_sysvar_account,
+        create_test_account_with_authorized, create_test_account_with_provided_authorized,
+        create_versioned_test_account_with_authorized, deserialize_vote_state,
+        deserialize_vote_state_for_test, process_instruction_with_conformance_harness,
     },
     solana_account::{Account, ReadableAccount},
     solana_clock::Clock,
@@ -18,14 +19,16 @@ use {
         vote_instruction::VoteInstruction,
         vote_state::{VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions},
     },
+    test_case::test_case,
 };
 
 mod common;
 
-#[test]
-fn test_vote_update_commission() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_vote_update_commission(version: VoteStateVersion) {
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
     let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommission(42)).unwrap();
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
@@ -54,14 +57,16 @@ fn test_vote_update_commission() {
     ];
 
     let features = VoteProgramFeatures {
+        vote_state_v5: true,
         ..Default::default()
     };
 
     let (original_inflation_rewards_collector, original_block_revenue_collector) = {
-        let vote_state =
-            deserialize_vote_state_for_test(transaction_accounts[0].1.data(), &vote_pubkey);
-        let v4 = vote_state.as_ref_v4();
-        (v4.inflation_rewards_collector, v4.block_revenue_collector)
+        let vote_state = deserialize_vote_state(transaction_accounts[0].1.data(), &vote_pubkey);
+        (
+            *vote_state.inflation_rewards_collector(),
+            *vote_state.block_revenue_collector(),
+        )
     };
 
     // should pass
@@ -75,19 +80,16 @@ fn test_vote_update_commission() {
         transaction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_commission_bps,
-        20_000
-    );
+    let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.inflation_rewards_commission_bps(), 20_000);
     // Collectors are untouched.
     assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_collector,
-        original_inflation_rewards_collector,
+        vote_state.inflation_rewards_collector(),
+        &original_inflation_rewards_collector,
     );
     assert_eq!(
-        vote_state.as_ref_v4().block_revenue_collector,
-        original_block_revenue_collector,
+        vote_state.block_revenue_collector(),
+        &original_block_revenue_collector,
     );
 
     // should pass
@@ -97,11 +99,8 @@ fn test_vote_update_commission() {
         transaction_accounts.clone(),
         Ok(()),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().inflation_rewards_commission_bps,
-        4_200
-    );
+    let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.inflation_rewards_commission_bps(), 4_200);
 
     // should fail, authorized_withdrawer didn't sign the transaction
     instruction_accounts[1].is_signer = false;
@@ -111,16 +110,17 @@ fn test_vote_update_commission() {
         transaction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.as_ref_v4().inflation_rewards_commission_bps, 0);
+    let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.inflation_rewards_commission_bps(), 0);
 }
 
-#[test]
-fn test_vote_update_commission_conversions_to_bps() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_vote_update_commission_conversions_to_bps(version: VoteStateVersion) {
     // Commission is stored in basis points (multiplied by 100), as per
     // SIMD-0185.
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (authorized_withdrawer, Account::default()),
@@ -150,7 +150,10 @@ fn test_vote_update_commission_conversions_to_bps() {
         (255, 25_500),
     ] {
         let accounts = process_instruction_with_conformance_harness(
-            VoteProgramFeatures::default(),
+            VoteProgramFeatures {
+                vote_state_v5: true,
+                ..Default::default()
+            },
             Instruction::new_with_bytes(
                 id(),
                 &wincode::serialize(&VoteInstruction::UpdateCommission(commission)).unwrap(),
@@ -159,11 +162,8 @@ fn test_vote_update_commission_conversions_to_bps() {
             transaction_accounts.clone(),
             Ok(()),
         );
-        let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-        assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_commission_bps,
-            expected_bps
-        );
+        let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+        assert_eq!(vote_state.inflation_rewards_commission_bps(), expected_bps);
     }
 }
 
