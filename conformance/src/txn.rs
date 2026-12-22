@@ -406,7 +406,7 @@ mod tests {
         solana_signature::Signature,
         solana_slot_hashes::SlotHashes,
         solana_svm::{
-            conformance::fd_hash::fd_hash_or_zero,
+            conformance::{fd_hash::fd_hash_or_zero, feature_set::feature_u64},
             transaction_processing_result::ProcessedTransaction,
         },
         solana_sysvar_id::SysvarId,
@@ -416,11 +416,6 @@ mod tests {
 
     const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 
-    /// A fixture addresses a feature by the first eight bytes of its pubkey.
-    fn feature_id(pubkey: &Pubkey) -> u64 {
-        u64::from_le_bytes(pubkey.to_bytes()[..8].try_into().unwrap())
-    }
-
     /// Every feature except `disable_sbpf_v0_execution`, so the v0
     /// `complex-transfer` program loads. `set_exempt_rent_epoch_max` is among
     /// them, matching the accounts' `u64::MAX` rent epoch.
@@ -429,7 +424,7 @@ mod tests {
             features: FEATURE_NAMES
                 .keys()
                 .filter(|pubkey| **pubkey != disable_sbpf_v0_execution::id())
-                .map(feature_id)
+                .map(feature_u64)
                 .collect(),
         }
     }

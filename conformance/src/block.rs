@@ -37,8 +37,10 @@ use {
     solana_stake_interface::state::Delegation,
     solana_svm::{
         conformance::{
-            account_state::account_from_proto, fd_hash::fd_hash,
-            feature_set::feature_set_from_proto, setup::sysvar_from_accounts,
+            account_state::account_from_proto,
+            fd_hash::fd_hash,
+            feature_set::{feature_set_from_proto, feature_u64},
+            setup::sysvar_from_accounts,
             versioned_transaction::versioned_transaction_from_proto,
         },
         transaction_processor::ExecutionRecordingConfig,
@@ -392,10 +394,7 @@ fn feature_accounts_from_proto(
     let indexed_features: HashMap<u64, Pubkey> = feature_set
         .active()
         .keys()
-        .map(|pubkey| {
-            let bytes = pubkey.to_bytes();
-            (u64::from_le_bytes(bytes[..8].try_into().unwrap()), *pubkey)
-        })
+        .map(|pubkey| (feature_u64(pubkey), *pubkey))
         .collect();
     let feature = Feature {
         activated_at: Some(0),

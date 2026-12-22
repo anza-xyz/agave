@@ -10,11 +10,8 @@ use {
     std::sync::LazyLock,
 };
 
-/// A snapshot of features for faster access without a hash lookup.
-/// It should contain only features that have not been activated on
-/// all clusters.
-/// The order of fields should match the declaration order in
-/// [`FEATURE_NAMES`].
+/// Cached activation checks for the bank.
+/// Keep fields in the declaration order of [`FEATURES`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FeatureSnapshot {
     pub blake3_syscall_enabled: bool,
@@ -1672,1161 +1669,1538 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("7HrJticRVir4GC82hM3hnYL6pcsbVKUvrLWmKQekbnug");
 }
 
-pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
-    [
-        (secp256k1_program_enabled::id(), "secp256k1 program"),
+/// Lifecycle of a feature in this release. The bank determines activation at a
+/// particular slot from feature accounts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeatureStatus {
+    /// The feature ID is reserved for a future implementation.
+    Reserved,
+    /// The implementation is available behind the feature gate.
+    Implemented,
+    /// Activated on all clusters.
+    Activated,
+    /// The feature-off path has been removed.
+    CleanedUp,
+    /// The feature was abandoned or its implementation was reverted.
+    Reverted,
+}
+
+/// Feature IDs, descriptions, and lifecycle statuses in declaration order.
+/// Update a feature's status here as it moves through implementation,
+/// activation, and cleanup.
+pub static FEATURES: &[(Pubkey, &str, FeatureStatus)] = {
+    use FeatureStatus::{Activated, CleanedUp, Implemented, Reverted};
+
+    &[
+        (
+            secp256k1_program_enabled::id(),
+            "secp256k1 program",
+            CleanedUp,
+        ),
         (
             deprecate_rewards_sysvar::id(),
             "deprecate unused rewards sysvar",
+            CleanedUp,
         ),
-        (pico_inflation::id(), "pico inflation"),
-        (spl_token_v2_multisig_fix::id(), "spl-token multisig fix"),
+        (pico_inflation::id(), "pico inflation", Activated),
+        (
+            spl_token_v2_multisig_fix::id(),
+            "spl-token multisig fix",
+            CleanedUp,
+        ),
         (
             no_overflow_rent_distribution::id(),
             "no overflow rent distribution",
+            CleanedUp,
         ),
         (
             filter_stake_delegation_accounts::id(),
             "filter stake_delegation_accounts #14062",
+            CleanedUp,
         ),
         (
             require_custodian_for_locked_stake_authorize::id(),
             "require custodian to authorize withdrawer change for locked stake",
+            CleanedUp,
         ),
         (
             spl_token_v2_self_transfer_fix::id(),
             "spl-token self-transfer fix",
+            CleanedUp,
         ),
         (
             full_inflation::mainnet::certusone::enable::id(),
             "full inflation enabled by Certus One",
+            Implemented,
         ),
         (
             full_inflation::mainnet::certusone::vote::id(),
             "community vote allowing Certus One to enable full inflation",
+            Implemented,
         ),
         (
             warp_timestamp_again::id(),
             "warp timestamp again, adjust bounding to 25% fast 80% slow #15204",
+            CleanedUp,
         ),
-        (check_init_vote_data::id(), "check initialized Vote data"),
+        (
+            check_init_vote_data::id(),
+            "check initialized Vote data",
+            CleanedUp,
+        ),
         (
             secp256k1_recover_syscall_enabled::id(),
             "secp256k1_recover syscall",
+            CleanedUp,
         ),
         (
             system_transfer_zero_check::id(),
             "perform all checks for transfers of 0 lamports",
+            CleanedUp,
         ),
-        (blake3_syscall_enabled::id(), "blake3 syscall"),
+        (blake3_syscall_enabled::id(), "blake3 syscall", Implemented),
         (
             dedupe_config_program_signers::id(),
             "dedupe config program signers",
+            CleanedUp,
         ),
         (
             verify_tx_signatures_len::id(),
             "prohibit extra transaction signatures",
+            CleanedUp,
         ),
         (
             vote_stake_checked_instructions::id(),
             "vote/state program checked instructions #18345",
+            CleanedUp,
         ),
         (
             rent_for_sysvars::id(),
             "collect rent from accounts owned by sysvars",
+            CleanedUp,
         ),
         (
             libsecp256k1_0_5_upgrade_enabled::id(),
             "upgrade libsecp256k1 to v0.5.0",
+            CleanedUp,
         ),
-        (tx_wide_compute_cap::id(), "transaction wide compute cap"),
+        (
+            tx_wide_compute_cap::id(),
+            "transaction wide compute cap",
+            CleanedUp,
+        ),
         (
             spl_token_v2_set_authority_fix::id(),
             "spl-token set_authority fix",
+            CleanedUp,
         ),
         (
             merge_nonce_error_into_system_error::id(),
             "merge NonceError into SystemError",
+            CleanedUp,
         ),
-        (disable_fees_sysvar::id(), "disable fees sysvar"),
+        (disable_fees_sysvar::id(), "disable fees sysvar", Activated),
         (
             stake_merge_with_unmatched_credits_observed::id(),
             "allow merging active stakes with unmatched credits_observed #18985",
+            CleanedUp,
         ),
         (
             zk_token_sdk_enabled::id(),
             "enable Zk Token proof program and syscalls",
+            Reverted,
         ),
         (
             curve25519_syscall_enabled::id(),
             "enable curve25519 syscalls",
+            CleanedUp,
         ),
         (
             versioned_tx_message_enabled::id(),
             "enable versioned transaction message processing",
+            CleanedUp,
         ),
         (
             libsecp256k1_fail_on_bad_count2::id(),
             "fail libsecp256k1_verify if count appears wrong",
+            CleanedUp,
         ),
         (
             instructions_sysvar_owned_by_sysvar::id(),
             "fix owner for instructions sysvar",
+            CleanedUp,
         ),
         (
             stake_program_advance_activating_credits_observed::id(),
             "Enable advancing credits observed for activation epoch #19309",
+            CleanedUp,
         ),
         (
             credits_auto_rewind::id(),
             "Auto rewind stake's credits_observed if (accidental) vote recreation is detected \
              #22546",
+            CleanedUp,
         ),
         (
             demote_program_write_locks::id(),
             "demote program write locks to readonly, except when upgradeable loader present \
              #19593 #20265",
+            CleanedUp,
         ),
         (
             ed25519_program_enabled::id(),
             "enable builtin ed25519 signature verify program",
+            CleanedUp,
         ),
         (
             return_data_syscall_enabled::id(),
             "enable sol_{set,get}_return_data syscall",
+            CleanedUp,
         ),
         (
             reduce_required_deploy_balance::id(),
             "reduce required payer balance for program deploys",
+            CleanedUp,
         ),
         (
             sol_log_data_syscall_enabled::id(),
             "enable sol_log_data syscall",
+            CleanedUp,
         ),
         (
             stakes_remove_delegation_if_inactive::id(),
             "remove delegations from stakes cache when inactive",
+            CleanedUp,
         ),
         (
             do_support_realloc::id(),
             "support account data reallocation",
+            CleanedUp,
         ),
         (
             prevent_calling_precompiles_as_programs::id(),
             "prevent calling precompiles as programs",
+            CleanedUp,
         ),
         (
             optimize_epoch_boundary_updates::id(),
             "optimize epoch boundary updates",
+            CleanedUp,
         ),
         (
             remove_native_loader::id(),
             "remove support for the native loader",
+            CleanedUp,
         ),
         (
             send_to_tpu_vote_port::id(),
             "send votes to the tpu vote port",
+            CleanedUp,
         ),
-        (requestable_heap_size::id(), "Requestable heap frame size"),
-        (disable_fee_calculator::id(), "deprecate fee calculator"),
+        (
+            requestable_heap_size::id(),
+            "Requestable heap frame size",
+            CleanedUp,
+        ),
+        (
+            disable_fee_calculator::id(),
+            "deprecate fee calculator",
+            CleanedUp,
+        ),
         (
             add_compute_budget_program::id(),
             "Add compute_budget_program",
+            CleanedUp,
         ),
-        (nonce_must_be_writable::id(), "nonce must be writable"),
-        (spl_token_v3_3_0_release::id(), "spl-token v3.3.0 release"),
-        (leave_nonce_on_success::id(), "leave nonce as is on success"),
+        (
+            nonce_must_be_writable::id(),
+            "nonce must be writable",
+            CleanedUp,
+        ),
+        (
+            spl_token_v3_3_0_release::id(),
+            "spl-token v3.3.0 release",
+            CleanedUp,
+        ),
+        (
+            leave_nonce_on_success::id(),
+            "leave nonce as is on success",
+            CleanedUp,
+        ),
         (
             reject_empty_instruction_without_program::id(),
             "fail instructions which have native_loader as program_id directly",
+            CleanedUp,
         ),
         (
             fixed_memcpy_nonoverlapping_check::id(),
             "use correct check for nonoverlapping regions in memcpy syscall",
+            CleanedUp,
         ),
         (
             reject_non_rent_exempt_vote_withdraws::id(),
             "fail vote withdraw instructions which leave the account non-rent-exempt",
+            CleanedUp,
         ),
         (
             evict_invalid_stakes_cache_entries::id(),
             "evict invalid stakes cache entries on epoch boundaries",
+            CleanedUp,
         ),
         (
             allow_votes_to_directly_update_vote_state::id(),
             "enable direct vote state update",
+            CleanedUp,
         ),
         (
             max_tx_account_locks::id(),
             "enforce max number of locked accounts per transaction",
+            CleanedUp,
         ),
         (
             require_rent_exempt_accounts::id(),
             "require all new transaction accounts with data to be rent-exempt",
+            CleanedUp,
         ),
         (
             filter_votes_outside_slot_hashes::id(),
             "filter vote slots older than the slot hashes history",
+            CleanedUp,
         ),
-        (update_syscall_base_costs::id(), "update syscall base costs"),
+        (
+            update_syscall_base_costs::id(),
+            "update syscall base costs",
+            CleanedUp,
+        ),
         (
             stake_deactivate_delinquent_instruction::id(),
             "enable the deactivate delinquent stake instruction #23932",
+            CleanedUp,
         ),
         (
             vote_withdraw_authority_may_change_authorized_voter::id(),
             "vote account withdraw authority may change the authorized voter #22521",
+            CleanedUp,
         ),
         (
             spl_associated_token_account_v1_0_4::id(),
             "SPL Associated Token Account Program release version 1.0.4, tied to token 3.3.0 \
              #22648",
+            CleanedUp,
         ),
         (
             reject_vote_account_close_unless_zero_credit_epoch::id(),
             "fail vote account withdraw to 0 unless account earned 0 credits in last completed \
              epoch",
+            CleanedUp,
         ),
         (
             add_get_processed_sibling_instruction_syscall::id(),
             "add add_get_processed_sibling_instruction_syscall",
+            CleanedUp,
         ),
         (
             bank_transaction_count_fix::id(),
             "fixes Bank::transaction_count to include all committed transactions, not just \
              successful ones",
+            CleanedUp,
         ),
         (
             disable_bpf_deprecated_load_instructions::id(),
             "disable ldabs* and ldind* SBF instructions",
+            CleanedUp,
         ),
         (
             disable_bpf_unresolved_symbols_at_runtime::id(),
             "disable reporting of unresolved SBF symbols at runtime",
+            CleanedUp,
         ),
         (
             record_instruction_in_transaction_context_push::id(),
             "move the CPI stack overflow check to the end of push",
+            CleanedUp,
         ),
-        (syscall_saturated_math::id(), "syscalls use saturated math"),
+        (
+            syscall_saturated_math::id(),
+            "syscalls use saturated math",
+            CleanedUp,
+        ),
         (
             check_physical_overlapping::id(),
             "check physical overlapping regions",
+            CleanedUp,
         ),
         (
             limit_secp256k1_recovery_id::id(),
             "limit secp256k1 recovery id",
+            CleanedUp,
         ),
         (
             disable_deprecated_loader::id(),
             "disable the deprecated BPF loader",
+            CleanedUp,
         ),
         (
             check_slice_translation_size::id(),
             "check size when translating slices",
+            CleanedUp,
         ),
         (
             stake_split_uses_rent_sysvar::id(),
             "stake split instruction uses rent sysvar",
+            CleanedUp,
         ),
         (
             add_get_minimum_delegation_instruction_to_stake_program::id(),
             "add GetMinimumDelegation instruction to stake program",
+            CleanedUp,
         ),
         (
             error_on_syscall_bpf_function_hash_collisions::id(),
             "error on bpf function hash collisions",
+            CleanedUp,
         ),
-        (reject_callx_r10::id(), "Reject bpf callx r10 instructions"),
+        (
+            reject_callx_r10::id(),
+            "Reject bpf callx r10 instructions",
+            CleanedUp,
+        ),
         (
             drop_redundant_turbine_path::id(),
             "drop redundant turbine path",
+            CleanedUp,
         ),
         (
             executables_incur_cpi_data_cost::id(),
             "Executables incur CPI data costs",
+            CleanedUp,
         ),
         (
             fix_recent_blockhashes::id(),
             "stop adding hashes for skipped slots to recent blockhashes",
+            CleanedUp,
         ),
         (
             update_rewards_from_cached_accounts::id(),
             "update rewards from cached accounts",
+            CleanedUp,
         ),
         (
             spl_token_v3_4_0::id(),
             "SPL Token Program version 3.4.0 release #24740",
+            CleanedUp,
         ),
         (
             spl_associated_token_account_v1_1_0::id(),
             "SPL Associated Token Account Program version 1.1.0 release #24741",
+            CleanedUp,
         ),
         (
             default_units_per_instruction::id(),
             "Default max tx-wide compute units calculated per instruction",
+            CleanedUp,
         ),
         (
             stake_allow_zero_undelegated_amount::id(),
             "Allow zero-lamport undelegated amount for initialized stakes #24670",
+            CleanedUp,
         ),
         (
             require_static_program_ids_in_transaction::id(),
             "require static program ids in versioned transactions",
+            CleanedUp,
         ),
         (
             stake_raise_minimum_delegation_to_1_sol::id(),
             "Raise minimum stake delegation to 1.0 SOL #24357",
+            Reverted,
         ),
         (
             add_set_compute_unit_price_ix::id(),
             "add compute budget ix for setting a compute unit price",
+            CleanedUp,
         ),
         (
             disable_deploy_of_alloc_free_syscall::id(),
             "disable new deployments of deprecated sol_alloc_free_ syscall",
+            CleanedUp,
         ),
         (
             include_account_index_in_rent_error::id(),
             "include account index in rent tx error #25190",
+            CleanedUp,
         ),
         (
             add_shred_type_to_shred_seed::id(),
             "add shred-type to shred seed #25556",
+            CleanedUp,
         ),
         (
             warp_timestamp_with_a_vengeance::id(),
             "warp timestamp again, adjust bounding to 150% slow #25666",
+            CleanedUp,
         ),
         (
             separate_nonce_from_blockhash::id(),
             "separate durable nonce and blockhash domains #25744",
+            CleanedUp,
         ),
-        (enable_durable_nonce::id(), "enable durable nonce #25744"),
+        (
+            enable_durable_nonce::id(),
+            "enable durable nonce #25744",
+            CleanedUp,
+        ),
         (
             vote_state_update_credit_per_dequeue::id(),
             "Calculate vote credits for VoteStateUpdate per vote dequeue to match credit awards \
              for Vote instruction",
+            CleanedUp,
         ),
-        (quick_bail_on_panic::id(), "quick bail on panic"),
-        (nonce_must_be_authorized::id(), "nonce must be authorized"),
+        (quick_bail_on_panic::id(), "quick bail on panic", CleanedUp),
+        (
+            nonce_must_be_authorized::id(),
+            "nonce must be authorized",
+            CleanedUp,
+        ),
         (
             nonce_must_be_advanceable::id(),
             "durable nonces must be advanceable",
+            CleanedUp,
         ),
         (
             vote_authorize_with_seed::id(),
             "An instruction you can use to change a vote accounts authority when the current \
              authority is a derived key #25860",
+            CleanedUp,
         ),
         (
             preserve_rent_epoch_for_rent_exempt_accounts::id(),
             "preserve rent epoch for rent exempt accounts #26479",
+            CleanedUp,
         ),
         (
             enable_bpf_loader_extend_program_ix::id(),
             "enable bpf upgradeable loader ExtendProgram instruction #25234",
+            CleanedUp,
         ),
-        (skip_rent_rewrites::id(), "SIMD-0183: Skip rent rewrites"),
+        (
+            skip_rent_rewrites::id(),
+            "SIMD-0183: Skip rent rewrites",
+            CleanedUp,
+        ),
         (
             enable_early_verification_of_account_modifications::id(),
             "enable early verification of account modifications #25899",
+            CleanedUp,
         ),
         (
             disable_rehash_for_rent_epoch::id(),
             "on accounts hash calculation, do not try to rehash accounts #28934",
+            CleanedUp,
         ),
         (
             account_hash_ignore_slot::id(),
             "ignore slot when calculating an account hash #28420",
+            CleanedUp,
         ),
         (
             set_exempt_rent_epoch_max::id(),
             "set rent epoch to Epoch::MAX for rent-exempt accounts #28683",
+            CleanedUp,
         ),
         (
             on_load_preserve_rent_epoch_for_rent_exempt_accounts::id(),
             "on bank load account, do not try to fix up rent_epoch #28541",
+            CleanedUp,
         ),
         (
             prevent_crediting_accounts_that_end_rent_paying::id(),
             "prevent crediting rent paying accounts #26606",
+            CleanedUp,
         ),
         (
             cap_bpf_program_instruction_accounts::id(),
             "enforce max number of accounts per bpf program instruction #26628",
+            CleanedUp,
         ),
         (
             loosen_cpi_size_restriction::id(),
             "loosen cpi size restrictions #26641",
+            CleanedUp,
         ),
         (
             use_default_units_in_fee_calculation::id(),
             "use default units per instruction in fee calculation #26785",
+            CleanedUp,
         ),
         (
             compact_vote_state_updates::id(),
             "Compact vote state updates to lower block size",
+            CleanedUp,
         ),
         (
             incremental_snapshot_only_incremental_hash_calculation::id(),
             "only hash accounts in incremental snapshot during incremental snapshot creation \
              #26799",
+            CleanedUp,
         ),
         (
             disable_cpi_setting_executable_and_rent_epoch::id(),
             "disable setting is_executable and_rent_epoch in CPI #26987",
+            CleanedUp,
         ),
         (
             relax_authority_signer_check_for_lookup_table_creation::id(),
             "relax authority signer check for lookup table creation #27205",
+            CleanedUp,
         ),
         (
             stop_sibling_instruction_search_at_parent::id(),
             "stop the search in get_processed_sibling_instruction when the parent instruction is \
              reached #27289",
+            CleanedUp,
         ),
         (
             vote_state_update_root_fix::id(),
             "fix root in vote state updates #27361",
+            CleanedUp,
         ),
         (
             cap_accounts_data_allocations_per_transaction::id(),
             "cap accounts data allocations per transaction #27375",
+            CleanedUp,
         ),
         (
             epoch_accounts_hash::id(),
             "enable epoch accounts hash calculation #27539",
+            CleanedUp,
         ),
         (
             remove_deprecated_request_unit_ix::id(),
             "remove support for RequestUnitsDeprecated instruction #27500",
+            CleanedUp,
         ),
         (
             limit_max_instruction_trace_length::id(),
             "limit max instruction trace length #27939",
+            CleanedUp,
         ),
         (
             check_syscall_outputs_do_not_overlap::id(),
             "check syscall outputs do_not overlap #28600",
+            CleanedUp,
         ),
         (
             enable_bpf_loader_set_authority_checked_ix::id(),
             "enable bpf upgradeable loader SetAuthorityChecked instruction #28424",
+            Activated,
         ),
         (
             enable_alt_bn128_syscall::id(),
             "add alt_bn128 syscalls #27961",
+            Activated,
         ),
         (
             simplify_alt_bn128_syscall_error_codes::id(),
             "SIMD-0129: simplify alt_bn128 syscall error codes",
+            CleanedUp,
         ),
         (
             enable_program_redeployment_cooldown::id(),
             "enable program redeployment cooldown #29135",
+            CleanedUp,
         ),
         (
             commission_updates_only_allowed_in_first_half_of_epoch::id(),
             "validator commission updates are only allowed in the first half of an epoch #29362",
+            CleanedUp,
         ),
         (
             enable_turbine_fanout_experiments::id(),
             "enable turbine fanout experiments #29393",
+            CleanedUp,
         ),
         (
             disable_turbine_fanout_experiments::id(),
             "disable turbine fanout experiments #29393",
+            CleanedUp,
         ),
         (
             move_serialized_len_ptr_in_cpi::id(),
             "cpi ignore serialized_len_ptr #29592",
+            CleanedUp,
         ),
         (
             update_hashes_per_tick::id(),
             "Update desired hashes per tick on epoch boundary",
+            CleanedUp,
         ),
         (
             enable_big_mod_exp_syscall::id(),
             "SIMD-0529: big_integer mod_exp syscall",
+            Implemented,
         ),
         (
             disable_builtin_loader_ownership_chains::id(),
             "disable builtin loader ownership chains #29956",
+            CleanedUp,
         ),
         (
             cap_transaction_accounts_data_size::id(),
             "cap transaction accounts data size up to a limit #27839",
+            CleanedUp,
         ),
         (
             remove_congestion_multiplier_from_fee_calculation::id(),
             "Remove congestion multiplier from transaction fee calculation #29881",
+            CleanedUp,
         ),
         (
             enable_request_heap_frame_ix::id(),
             "Enable transaction to request heap frame using compute budget instruction #30076",
+            CleanedUp,
         ),
         (
             prevent_rent_paying_rent_recipients::id(),
             "prevent recipients of rent rewards from ending in rent-paying state #30151",
+            CleanedUp,
         ),
         (
             delay_visibility_of_program_deployment::id(),
             "delay visibility of program upgrades #30085",
+            CleanedUp,
         ),
         (
             apply_cost_tracker_during_replay::id(),
             "apply cost tracker to blocks during replay #29595",
+            CleanedUp,
         ),
         (
             add_set_tx_loaded_accounts_data_size_instruction::id(),
             "add compute budget instruction for setting account data size per transaction #30366",
+            CleanedUp,
         ),
         (
             switch_to_new_elf_parser::id(),
             "switch to new ELF parser #30497",
+            CleanedUp,
         ),
         (
             round_up_heap_size::id(),
             "round up heap size when calculating heap cost #30679",
+            CleanedUp,
         ),
         (
             remove_bpf_loader_incorrect_program_id::id(),
             "stop incorrectly throwing IncorrectProgramId in bpf_loader #30747",
+            CleanedUp,
         ),
         (
             include_loaded_accounts_data_size_in_fee_calculation::id(),
             "include transaction loaded accounts data size in base fee calculation #30657",
+            Reverted,
         ),
         (
             native_programs_consume_cu::id(),
             "Native program should consume compute units #30620",
+            CleanedUp,
         ),
         (
             simplify_writable_program_account_check::id(),
             "Simplify checks performed for writable upgradeable program accounts #30559",
+            CleanedUp,
         ),
         (
             stop_truncating_strings_in_syscalls::id(),
             "Stop truncating strings in syscalls #31029",
+            CleanedUp,
         ),
         (
             clean_up_delegation_errors::id(),
             "Return InsufficientDelegation instead of InsufficientFunds or InsufficientStake \
              where applicable #31206",
+            CleanedUp,
         ),
         (
             vote_state_add_vote_latency::id(),
             "replace Lockout with LandedVote (including vote latency) in vote state #31264",
+            CleanedUp,
         ),
         (
             checked_arithmetic_in_fee_validation::id(),
             "checked arithmetic in fee validation #31273",
+            CleanedUp,
         ),
         (
             syscall_parameter_address_restrictions::id(),
             "SIMD-0459: Syscall Parameter Address Restrictions",
+            CleanedUp,
         ),
         (
             virtual_address_space_adjustments::id(),
             "SIMD-0460: Virtual Address Space Adjustments",
+            Activated,
         ),
         (
             account_data_direct_mapping::id(),
             "enable account data direct mapping",
+            Activated,
         ),
         (
             last_restart_slot_sysvar::id(),
             "SIMD-0047: Enable new sysvar last_restart_slot",
+            Activated,
         ),
         (
             reduce_stake_warmup_cooldown::id(),
             "reduce stake warmup cooldown from 25% to 9%",
+            Activated,
         ),
         (
             revise_turbine_epoch_stakes::id(),
             "revise turbine epoch stakes",
+            CleanedUp,
         ),
-        (enable_poseidon_syscall::id(), "Enable Poseidon syscall"),
+        (
+            enable_poseidon_syscall::id(),
+            "Enable Poseidon syscall",
+            Activated,
+        ),
         (
             timely_vote_credits::id(),
             "use timeliness of votes in determining credits to award",
+            CleanedUp,
         ),
-        (enable_loader_v4::id(), "SIMD-0167: Enable Loader-v4"),
+        (
+            enable_loader_v4::id(),
+            "SIMD-0167: Enable Loader-v4",
+            Reverted,
+        ),
         (
             require_rent_exempt_split_destination::id(),
             "Require stake split destination account to be rent exempt",
+            CleanedUp,
         ),
         (
             better_error_codes_for_tx_lamport_check::id(),
             "better error codes for tx lamport check #33353",
+            CleanedUp,
         ),
         (
             enable_alt_bn128_compression_syscall::id(),
             "add alt_bn128 compression syscalls",
+            Activated,
         ),
         (
             update_hashes_per_tick2::id(),
             "Update desired hashes per tick to 2.8M",
+            CleanedUp,
         ),
         (
             update_hashes_per_tick3::id(),
             "Update desired hashes per tick to 4.4M",
+            CleanedUp,
         ),
         (
             update_hashes_per_tick4::id(),
             "Update desired hashes per tick to 7.6M",
+            CleanedUp,
         ),
         (
             update_hashes_per_tick5::id(),
             "Update desired hashes per tick to 9.2M",
+            CleanedUp,
         ),
         (
             update_hashes_per_tick6::id(),
             "Update desired hashes per tick to 10M",
+            CleanedUp,
         ),
         (
             validate_fee_collector_account::id(),
             "validate fee collector account #33888",
+            CleanedUp,
         ),
         (
             disable_rent_fees_collection::id(),
             "SIMD-0084: Disable rent fees collection",
+            CleanedUp,
         ),
         (
             enable_zk_transfer_with_fee::id(),
             "enable Zk Token proof program transfer with fee",
+            Reverted,
         ),
-        (drop_legacy_shreds::id(), "drops legacy shreds #34328"),
+        (
+            drop_legacy_shreds::id(),
+            "drops legacy shreds #34328",
+            CleanedUp,
+        ),
         (
             allow_commission_decrease_at_any_time::id(),
             "Allow commission decrease at any time in epoch #33843",
+            CleanedUp,
         ),
         (
             consume_blockstore_duplicate_proofs::id(),
             "consume duplicate proofs from blockstore in consensus #34372",
+            CleanedUp,
         ),
         (
             add_new_reserved_account_keys::id(),
             "SIMD-0105: Maintain Dynamic Set of Reserved Account Keys",
+            CleanedUp,
         ),
         (
             index_erasure_conflict_duplicate_proofs::id(),
             "generate duplicate proofs for index and erasure conflicts #34360",
+            CleanedUp,
         ),
         (
             merkle_conflict_duplicate_proofs::id(),
             "generate duplicate proofs for merkle root conflicts #34270",
+            CleanedUp,
         ),
         (
             disable_bpf_loader_instructions::id(),
             "disable bpf loader management instructions #34194",
+            CleanedUp,
         ),
         (
             enable_zk_proof_from_account::id(),
             "Enable zk token proof program to read proof from accounts instead of instruction \
              data #34750",
+            Reverted,
         ),
         (
             curve25519_restrict_msm_length::id(),
             "restrict curve25519 multiscalar multiplication vector lengths #34763",
+            CleanedUp,
         ),
         (
             cost_model_requested_write_lock_cost::id(),
             "cost model uses number of requested write locks #34819",
+            CleanedUp,
         ),
         (
             enable_gossip_duplicate_proof_ingestion::id(),
             "enable gossip duplicate proof ingestion #32963",
+            CleanedUp,
         ),
         (
             enable_chained_merkle_shreds::id(),
             "Enable chained Merkle shreds #34916",
+            CleanedUp,
         ),
         (
             remove_rounding_in_fee_calculation::id(),
             "Removing unwanted rounding in fee calculation #34982",
+            CleanedUp,
         ),
         (
             deprecate_unused_legacy_vote_plumbing::id(),
             "Deprecate unused legacy vote tx plumbing",
+            CleanedUp,
         ),
         (
             enable_tower_sync_ix::id(),
             "Enable tower sync vote instruction",
+            CleanedUp,
         ),
         (
             reward_full_priority_fee::id(),
             "SIMD-0096: Reward full priority fee to validators",
+            CleanedUp,
         ),
         (
             abort_on_invalid_curve::id(),
             "SIMD-0137: Abort when elliptic curve syscalls invoked on invalid curve id",
+            CleanedUp,
         ),
         (
             get_sysvar_syscall_enabled::id(),
             "SIMD-0127: Enable syscall for fetching Sysvar bytes",
+            Activated,
         ),
         (
             migrate_feature_gate_program_to_core_bpf::id(),
             "SIMD-0089: Migrate Feature Gate program to Core BPF (programify)",
+            CleanedUp,
         ),
-        (vote_only_full_fec_sets::id(), "vote only full fec sets"),
+        (
+            vote_only_full_fec_sets::id(),
+            "vote only full fec sets",
+            CleanedUp,
+        ),
         (
             migrate_config_program_to_core_bpf::id(),
             "SIMD-0140: Migrate Config program to Core BPF",
+            CleanedUp,
         ),
         (
             enable_get_epoch_stake_syscall::id(),
             "SIMD-0133: Enable syscall: sol_get_epoch_stake",
+            Activated,
         ),
         (
             migrate_address_lookup_table_program_to_core_bpf::id(),
             "SIMD-0128: Migrate Address Lookup Table program to Core BPF",
+            CleanedUp,
         ),
         (
             zk_elgamal_proof_program_enabled::id(),
             "SIMD-0153: Enable ZkElGamalProof program",
+            Activated,
         ),
         (
             move_stake_and_move_lamports_ixs::id(),
             "Enable MoveStake and MoveLamports stake program instructions #1610",
+            CleanedUp,
         ),
         (
             ed25519_precompile_verify_strict::id(),
             "SIMD-0152: Use strict verification in ed25519 precompile",
+            CleanedUp,
         ),
         (
             move_precompile_verification_to_svm::id(),
             "SIMD-0159: Move precompile verification into SVM",
+            CleanedUp,
         ),
         (
             relax_transaction_loading_constraints::id(),
             "SIMD-0191: Relax Transaction Loading Constraints",
+            CleanedUp,
         ),
         (
             partitioned_epoch_rewards_superfeature::id(),
             "SIMD-0118: replaces enable_partitioned_epoch_reward to enable partitioned rewards at \
              epoch boundary",
+            CleanedUp,
         ),
         #[cfg(feature = "dev-context-only-utils")]
         (
             disable_sbpf_v0_execution::id(),
             "SIMD-0161: Disables execution of SBPFv0 programs",
+            Implemented,
         ),
         #[cfg(feature = "dev-context-only-utils")]
         (
             reenable_sbpf_v0_execution::id(),
             "Re-enables execution of SBPFv0 programs",
+            Implemented,
         ),
         (
             enable_sbpf_v1_deployment_and_execution::id(),
             "SIMD-0166: Enable deployment and execution of SBPFv1 programs",
+            CleanedUp,
         ),
         (
             enable_sbpf_v2_deployment_and_execution::id(),
             "SIMD-0173 and SIMD-0174: Enable deployment and execution of SBPFv2 programs",
+            CleanedUp,
         ),
         (
             enable_sbpf_v3_deployment_and_execution::id(),
             "SIMD-0178, SIMD-0189 and SIMD-0377: Enable deployment and execution of SBPFv3 \
              programs",
+            CleanedUp,
         ),
         (
             disable_sbpf_v0_v1_v2_deployment::id(),
             "SIMD-0500: Disable deployment of SBPF v0, v1 and v2 programs",
+            Activated,
         ),
         (
             remove_accounts_executable_flag_checks::id(),
             "SIMD-0162: Remove checks of accounts is_executable flag",
+            CleanedUp,
         ),
         (
             disable_account_loader_special_case::id(),
             "Disable account loader special case #3513",
+            CleanedUp,
         ),
         (
             accounts_lt_hash::id(),
             "SIMD-0215: enables lattice-based accounts hash",
+            CleanedUp,
         ),
         (
             snapshots_lt_hash::id(),
             "SIMD-0220: snapshots use lattice-based accounts hash",
+            CleanedUp,
         ),
         (
             remove_accounts_delta_hash::id(),
             "SIMD-0223: removes accounts delta hash",
+            CleanedUp,
         ),
         (
             enable_secp256r1_precompile::id(),
             "SIMD-0075: Enable secp256r1 precompile",
+            CleanedUp,
         ),
         (
             migrate_stake_program_to_core_bpf::id(),
             "SIMD-0196: Migrate Stake program to Core BPF #3655",
+            CleanedUp,
         ),
         (
             deplete_cu_meter_on_vm_failure::id(),
             "SIMD-0182: Deplete compute meter for vm errors #3993",
+            CleanedUp,
         ),
         (
             reserve_minimal_cus_for_builtin_instructions::id(),
             "SIMD-0170: Reserve minimal CUs for builtin instructions #2562",
+            CleanedUp,
         ),
         (
             raise_block_limits_to_50m::id(),
             "SIMD-0207: Raise block limit to 50M",
+            CleanedUp,
         ),
         (
             fix_alt_bn128_multiplication_input_length::id(),
             "SIMD-0222: fix alt_bn128 multiplication input length #3686",
+            CleanedUp,
         ),
         (
             drop_unchained_merkle_shreds::id(),
             "drops unchained Merkle shreds #2149",
+            CleanedUp,
         ),
         (
             relax_intrabatch_account_locks::id(),
             "SIMD-0083: Allow batched transactions to read/write and write/write the same accounts",
+            CleanedUp,
         ),
         (
             disable_partitioned_rent_collection::id(),
             "SIMD-0175: Disable partitioned rent collection #4562",
+            CleanedUp,
         ),
         (
             enable_vote_address_leader_schedule::id(),
             "SIMD-0180: Enable vote address leader schedule #4573",
+            CleanedUp,
         ),
         (
             require_static_nonce_account::id(),
             "SIMD-0242: Static Nonce Account Only",
+            CleanedUp,
         ),
         (
             raise_block_limits_to_60m::id(),
             "SIMD-0256: Raise block limit to 60M",
+            CleanedUp,
         ),
         (
             mask_out_rent_epoch_in_vm_serialization::id(),
             "SIMD-0267: Sets rent_epoch to a constant in the VM",
+            CleanedUp,
         ),
         (
             enable_extend_program_checked::id(),
             "Enable ExtendProgramChecked instruction",
+            Reverted,
         ),
         (
             formalize_loaded_transaction_data_size::id(),
             "SIMD-0186: Loaded transaction data size specification",
+            CleanedUp,
         ),
         (
             alpenglow::id(),
             "SIMD-0326: Alpenglow: new consensus algorithm",
+            Activated,
         ),
         (
             reduce_slot_time_to_350ms::id(),
             "SIMD-0525: Reduce slot time to 350ms",
+            Activated,
         ),
         (
             reduce_slot_time_to_300ms::id(),
             "SIMD-0525: Reduce slot time to 300ms",
+            Activated,
         ),
         (
             reduce_slot_time_to_250ms::id(),
             "SIMD-0525: Reduce slot time to 250ms",
+            Activated,
         ),
         (
             reduce_slot_time_to_200ms::id(),
             "SIMD-0525: Reduce slot time to 200ms",
+            Activated,
         ),
         (
             disable_zk_elgamal_proof_program::id(),
             "Disables zk-elgamal-proof program",
+            Activated,
         ),
         (
             reenable_zk_elgamal_proof_program::id(),
             "Re-enables zk-elgamal-proof program",
+            Activated,
         ),
         (
             raise_block_limits_to_100m::id(),
             "SIMD-0286: Raise block limit to 100M",
+            CleanedUp,
         ),
         (
             raise_account_cu_limit::id(),
             "SIMD-0306: Raise account CU limit to 40% max",
+            CleanedUp,
         ),
         (
             raise_cpi_nesting_limit_to_8::id(),
             "SIMD-0268: Raise CPI nesting limit from 4 to 8",
+            Implemented,
         ),
         (
             enforce_fixed_fec_set::id(),
             "SIMD-0317: Enforce 32 data + 32 coding shreds",
+            CleanedUp,
         ),
         (
             enforce_correct_proof_size::id(),
             "SIMD-0317: Enforce the Merkle proof size of a fixed 32:32 FEC set",
+            Activated,
         ),
         (
             stricter_shred_validation::id(),
             "SIMD-0504: Stricter shred validation",
+            Implemented,
         ),
         (
             provide_instruction_data_offset_in_vm_r2::id(),
             "SIMD-0321: Provide instruction data offset in VM r2",
+            CleanedUp,
         ),
         (
             create_account_allow_prefund::id(),
             "SIMD-0312: Enable CreateAccountAllowPrefund system program instruction",
+            Activated,
         ),
         (
             static_instruction_limit::id(),
             "SIMD-0160: static instruction limit",
+            CleanedUp,
         ),
         (
             discard_unexpected_data_complete_shreds::id(),
             "SIMD-0337: Markers for Alpenglow Fast Leader Handover, DATA_COMPLETE_SHRED placement \
              rules",
+            CleanedUp,
         ),
-        (vote_state_v4::id(), "SIMD-0185: Vote State v4"),
+        (vote_state_v4::id(), "SIMD-0185: Vote State v4", CleanedUp),
         (
             switch_to_chacha8_turbine::id(),
             "SIMD-0332: Reduce ChaCha rounds for Turbine from 20 to 8",
+            CleanedUp,
         ),
         (
             delay_commission_updates::id(),
             "SIMD-0249: Delay Commission Updates",
+            CleanedUp,
         ),
         (
             increase_cpi_account_info_limit::id(),
             "SIMD-0339: Increase CPI Account Infos Limit",
+            CleanedUp,
         ),
         (
             deprecate_rent_exemption_threshold::id(),
             "SIMD-0194: Deprecate rent exemption threshold",
+            CleanedUp,
         ),
         (
             poseidon_enforce_padding::id(),
             "SIMD-0359: Enforce padding in Poseidon hash inputs",
+            CleanedUp,
         ),
         (
             fix_alt_bn128_pairing_length_check::id(),
             "SIMD-0334: Fix alt_bn128_pairing length check",
+            CleanedUp,
         ),
         (
             replace_spl_token_with_p_token::id(),
             "SIMD-0266: Efficient Token program",
+            CleanedUp,
         ),
         (
             alt_bn128_little_endian::id(),
             "SIMD-0284: Add little-endian compatibility for alt_bn128",
+            Activated,
         ),
         (
             bls_pubkey_management_in_vote_account::id(),
             "SIMD-0387: BLS Pubkey Management in Vote Account",
+            Activated,
         ),
         (
             relax_programdata_account_check_migration::id(),
             "SIMD-0444: Relax program data account check in migration",
+            Activated,
         ),
         (
             enable_alt_bn128_g2_syscalls::id(),
             "SIMD-0302: Add alt_bn128 G2 syscalls",
+            Activated,
         ),
         (
             commission_rate_in_basis_points::id(),
             "SIMD-0291: Commission Rate in Basis Points",
+            CleanedUp,
         ),
         (
             custom_commission_collector::id(),
             "SIMD-0232: Custom Commission Collector",
+            CleanedUp,
         ),
         (
             enable_bls12_381_syscall::id(),
             "SIMD-0388: BLS12-381 syscalls",
+            CleanedUp,
         ),
         (
             set_lamports_per_byte_to_6333::id(),
             "SIMD-0437-1: Set lamports per byte to 6333",
+            Activated,
         ),
         (
             set_lamports_per_byte_to_5080::id(),
             "SIMD-0437-2: Set lamports per byte to 5080",
+            Activated,
         ),
         (
             set_lamports_per_byte_to_2575::id(),
             "SIMD-0437-3: Set lamports per byte to 2575",
+            Activated,
         ),
         (
             set_lamports_per_byte_to_1322::id(),
             "SIMD-0437-4: Set lamports per byte to 1322",
+            Implemented,
         ),
         (
             set_lamports_per_byte_to_696::id(),
             "SIMD-0437-5: Set lamports per byte to 696",
+            Implemented,
         ),
         (
             remove_simple_vote_from_cost_model::id(),
             "SIMD-0458: Stop using static SimpleVote transaction cost",
+            CleanedUp,
         ),
         (
             limit_instruction_accounts::id(),
             "SIMD-0406: Maximum instruction accounts",
+            CleanedUp,
         ),
         (
             block_revenue_sharing::id(),
             "SIMD-0123: Block Revenue Sharing",
+            Implemented,
         ),
         (
             vote_account_initialize_v2::id(),
             "SIMD-0464: Vote Account Initialize V2",
+            Implemented,
         ),
         (
             validate_chained_block_id::id(),
             "SIMD-0340: Validate chained block ID",
+            CleanedUp,
         ),
         (
             validator_admission_ticket::id(),
             "SIMD-0357: Alpenglow VAT implementation",
+            CleanedUp,
         ),
         (
             direct_account_pointers_in_program_input::id(),
             "SIMD-0449: Direct Account Pointers in Program Input",
+            Activated,
         ),
         (
             upgrade_bpf_stake_program_to_v5::id(),
             "SIMD-0490: Upgrade BPF Stake Program to v5.0.0",
+            CleanedUp,
         ),
         (
             loader_v3_minimum_extend_program_size::id(),
             "SIMD-0431: Loader V3 minimum extend program size",
+            CleanedUp,
         ),
-        (enable_sha512_syscall::id(), "SIMD-0512: SHA512 Syscall"),
+        (
+            enable_sha512_syscall::id(),
+            "SIMD-0512: SHA512 Syscall",
+            Activated,
+        ),
         (
             relax_post_exec_min_balance_check::id(),
             "SIMD-0392: Relaxation of post-execution min_balance check",
+            CleanedUp,
         ),
-        (enable_tx_v1::id(), "SIMD-0385: Transaction V1"),
+        (enable_tx_v1::id(), "SIMD-0385: Transaction V1", CleanedUp),
         (
             define_ltds_fee_only_semantics::id(),
             "SIMD-0186 Amendment: Define fee-only semantics",
+            CleanedUp,
         ),
         (
             set_lamports_per_byte_to_6960::id(),
             "SIMD-0438: Reset lamports per byte to legacy value of 6960",
+            Implemented,
         ),
         (
             validate_chained_block_id_2::id(),
             "SIMD-0340: Encompassing check for validate chained block ID",
+            CleanedUp,
         ),
         (
             upgrade_bpf_stake_program_to_v5_1::id(),
             "SIMD-0391: Upgrade BPF Stake Program to v5.1.0 (fixed-point warmup/cooldown)",
+            CleanedUp,
         ),
         (
             alpenglow_fast_leader_handover::id(),
             "SIMD-0326: Alpenglow fast leader handover",
+            Implemented,
         ),
         (
             relax_fee_payer_constraint::id(),
             "SIMD-0290: Relax block constraint requiring valid fee-payer",
+            Implemented,
         ),
         (
             double_disinflation_rate::id(),
             "SIMD-0550: Double disinflation rate",
+            Implemented,
         ),
         (
             remove_inactive_stakes::id(),
             "SIMD-0599: Remove inactive stakes from stake delegations",
+            Activated,
         ),
         (
             loader_v3_set_program_data_to_elf_length::id(),
             "SIMD-0433: Loader V3 Set Program Data to ELF Length",
+            Activated,
         ),
         (
             early_instruction_trace_overflow_detection::id(),
             "SIMD-0582: Early detection of instruction trace overflow",
+            Implemented,
         ),
         (
             unbound_loader_v3_instruction_data::id(),
             "SIMD-0648: Unbound LoaderV3 Instruction Data",
+            Implemented,
         ),
         (
             pass_input_metadata_in_vm_r3_r5::id(),
             "SIMD-0683: Pass ABIv1 input metadata via registers r3-r5",
+            Implemented,
         ),
         (
             secp256r1_syscall_enabled::id(),
             "SIMD-0565: Enable secp256r1 syscalls",
+            Implemented,
         ),
         (
             single_program_runtime_environment::id(),
             "SIMD-0688: Single Program Runtime Environment",
+            Implemented,
         ),
         (
             loader_v3_allow_prefunded_programdata::id(),
             "SIMD-0684: Loader V3 Allow Prefunded ProgramData",
+            Implemented,
         ),
         (
             core_bpf_hash_validation::id(),
             "SIMD-0690: Hash validation in Core BPF program migrations and upgrades",
+            Implemented,
         ),
         (
             loader_v3_remove_extend_program::id(),
             "SIMD-0685: Loader V3 Remove ExtendProgram",
+            Implemented,
         ),
         (
             remove_runtime_float_ops::id(),
             "SIMD-0607: Remove floating point from runtime inflation",
+            Implemented,
         ),
         (
             replace_ata_with_p_ata::id(),
             "SIMD-0567: CU-optimized ATA program",
+            Implemented,
         ),
         (
             increase_tx_v1_account_lock_limit_96::id(),
             "SIMD-0596: Increase transaction v1 account lock limit to 96",
+            Implemented,
         ),
         (
             invoke_signed_v2::id(),
             "SIMD-0670: ABIv1 invoke signed v2 syscall",
+            Implemented,
         ),
         (
             loaderv3_programdata_size_floor::id(),
             "Apply a minimum loaded data size to loader-v3 ProgramData accounts",
+            CleanedUp,
         ),
         (
             raise_block_limit_200ms_60m::id(),
             "SIMD-0698: Raise the 200ms block limit to 60M CUs",
+            Implemented,
         ),
         (
             raise_block_limit_200ms_70m::id(),
             "SIMD-0698: Raise the 200ms block limit to 70M CUs",
+            Implemented,
         ),
         (
             raise_block_limit_200ms_80m::id(),
             "SIMD-0698: Raise the 200ms block limit to 80M CUs",
+            Implemented,
         ),
         (
             raise_block_limit_200ms_90m::id(),
             "SIMD-0698: Raise the 200ms block limit to 90M CUs",
+            Implemented,
         ),
         (
             raise_block_limit_200ms_100m::id(),
             "SIMD-0698: Raise the 200ms block limit to 100M CUs",
+            Implemented,
         ),
         (
             increase_tx_v1_account_lock_limit_128::id(),
             "SIMD-0743: Increase transaction v1 account lock limit to 128",
+            Implemented,
         ),
         (
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
+            Implemented,
         ),
         /*************** ADD NEW FEATURES HERE ***************/
-        /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
+        // Add a `FeatureSnapshot` field when runtime code needs a cached activation check.
     ]
-    .iter()
-    .cloned()
-    .collect()
-});
+};
+
+pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> =
+    LazyLock::new(|| FEATURES.iter().map(|&(id, name, _)| (id, name)).collect());
 
 /// Unique identifier of the current software's feature set
 pub static ID: LazyLock<Hash> = LazyLock::new(|| {
