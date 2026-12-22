@@ -2038,7 +2038,12 @@ mod access_violation_handler_tests {
             };
             let mapping = unsafe {
                 MemoryMapping::from_regions(
-                    vec![MemoryRegion::new_empty(0), region, next_region],
+                    // The regions before the input have to be there.
+                    (0..MM_INPUT_START)
+                        .step_by(config.aligned_region_size)
+                        .map(MemoryRegion::new_empty)
+                        .chain([region, next_region])
+                        .collect(),
                     &config,
                     SBPFVersion::V3,
                 )

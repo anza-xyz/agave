@@ -590,7 +590,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            invoke_context::BpfAllocator, memory_context::MemoryContext, with_mock_invoke_context,
+            invoke_context::BpfAllocator,
+            memory_context::{MemoryContext, mock_memory_mapping},
+            with_mock_invoke_context,
         },
         solana_account::{Account, AccountSharedData},
         solana_account_info::AccountInfo,
@@ -1445,8 +1447,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             unsafe {
-                MemoryMapping::from_regions(regions, &config, *config.enabled_sbpf_versions.end())
-                    .unwrap()
+                mock_memory_mapping(regions, &config, *config.enabled_sbpf_versions.end()).unwrap()
             }
         };
         invoke_context
@@ -1642,7 +1643,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let account_metadata = &accounts_metadata[0];
         let vm_data_addr = account_metadata.vm_data_addr;
         let (_region_index, region) = memory_mapping.find_region(vm_data_addr).unwrap();

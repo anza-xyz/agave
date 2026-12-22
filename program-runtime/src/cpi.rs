@@ -1229,7 +1229,7 @@ mod tests {
         crate::{
             invoke_context::BpfAllocator,
             memory::translate_type,
-            memory_context::{MemoryContext, SerializedAccountMetadata},
+            memory_context::{MemoryContext, SerializedAccountMetadata, mock_memory_mapping},
             with_mock_invoke_context_with_feature_set,
         },
         solana_account::{Account, AccountSharedData, ReadableAccount},
@@ -1757,7 +1757,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -1792,7 +1792,7 @@ mod tests {
             ..Config::default()
         };
         let mapping =
-            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .set_memory_context_abi_v1(MemoryContext::new(
@@ -1823,7 +1823,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -1886,7 +1886,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -1943,7 +1943,7 @@ mod tests {
         let other_key = Pubkey::new_unique();
         transaction_accounts.push((other_key, account.clone(), true));
 
-        let account_metas_addr = MM_HEAP_START;
+        let account_metas_addr = MM_INPUT_START;
         let (_runtime_memory, account_metas, mut regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
 
@@ -1959,7 +1959,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -2038,7 +2038,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
         mock_invoke_context!(
             invoke_context,
@@ -2101,7 +2101,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping =
-            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+            unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
 
         let account_info =
             translate_type::<stable::AccountInfo>(&memory_mapping, vm_addr, ABI::V0).unwrap();
@@ -2150,7 +2150,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping = unsafe {
-            MemoryMapping::from_regions(
+            mock_memory_mapping(
                 mock_caller_account.regions.split_off(0),
                 &config,
                 SBPFVersion::V3,
@@ -2320,7 +2320,7 @@ mod tests {
             ..Config::default()
         };
         let memory_mapping = unsafe {
-            MemoryMapping::from_regions(
+            mock_memory_mapping(
                 mock_caller_account.regions.clone(),
                 &config,
                 SBPFVersion::V3,
