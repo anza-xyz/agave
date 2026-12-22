@@ -14,9 +14,7 @@ use {
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
-    solana_vote_interface::state::{
-        BlockTimestamp, LandedVote, Lockout, VoteInit, VoteInitV2, VoteStateV4,
-    },
+    solana_vote_interface::state::{BlockTimestamp, LandedVote, Lockout, VoteInitV2, VoteStateV4},
     std::collections::VecDeque,
 };
 
@@ -116,16 +114,6 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn init_v4_account(
-        vote_account: &mut BorrowedInstructionAccount,
-        vote_init: &VoteInit,
-        clock: &Clock,
-    ) -> Result<(), InstructionError> {
-        let vote_state = VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
-        let handler = Self::new_v4(vote_state);
-        handler.set_vote_account_state(vote_account)
-    }
-
     pub(crate) fn init_v4_account_with_collectors(
         vote_account: &mut BorrowedInstructionAccount,
         vote_init: &VoteInitV2,
@@ -220,7 +208,9 @@ mod tests {
             id,
             state::{
                 VoteState,
-                v4::{get_and_update_authorized_voter, try_convert_to_vote_state_v4},
+                v4::{
+                    get_and_update_authorized_voter, init_v4_account, try_convert_to_vote_state_v4,
+                },
             },
         },
         solana_account::AccountSharedData,
@@ -651,7 +641,7 @@ mod tests {
             .unwrap();
 
         // Initialize.
-        let result = VoteStateHandler::init_v4_account(&mut vote_account, vote_init, clock);
+        let result = init_v4_account(&mut vote_account, vote_init, clock);
         assert_eq!(result, expected_result);
 
         if result.is_ok() {
@@ -861,11 +851,7 @@ mod tests {
             .try_borrow_instruction_account(0)
             .unwrap();
 
-        let result = VoteStateHandler::init_v4_account(
-            &mut vote_account_borrowed,
-            &vote_init,
-            &Clock::default(),
-        );
+        let result = init_v4_account(&mut vote_account_borrowed, &vote_init, &Clock::default());
 
         assert_eq!(result, expected_result);
     }

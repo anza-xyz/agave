@@ -1,12 +1,12 @@
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
-    solana_clock::Epoch,
+    solana_clock::{Clock, Epoch},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::state::{
-        LandedVote, Lockout, VoteState1_14_11, VoteStateV3, VoteStateV4,
+        LandedVote, Lockout, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4,
     },
     std::collections::VecDeque,
     wincode::{SchemaRead, SchemaWrite},
@@ -92,6 +92,15 @@ pub(crate) fn serialize_v4_checked(
     }
     // Vote account is large enough to store the newest version of vote state
     vote_account.set_state(&VoteStateVersionsRef::V4(state))
+}
+
+pub(crate) fn init_v4_account(
+    vote_account: &mut BorrowedInstructionAccount,
+    vote_init: &VoteInit,
+    clock: &Clock,
+) -> Result<(), InstructionError> {
+    let vote_state = VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
+    serialize_v4_checked(vote_account, &vote_state)
 }
 
 pub(crate) fn get_and_update_authorized_voter(
