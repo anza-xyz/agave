@@ -3094,6 +3094,47 @@ fn test_flush_purged_zero_lamport_account() {
     assert!(accounts.accounts_index.contains(&pubkey_live));
 }
 
+/// An account the full snapshot holds from the write cache must get a tombstone when a later
+/// flush dedupes its held version away: the full snapshot has it alive, so incremental
+/// snapshots need the tombstone even though the account never had an index entry.
+#[test]
+fn test_flush_full_snapshot_cached_account_keeps_tombstone() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let pubkey = Pubkey::new_unique();
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
+
+    // Already flushed at slot 0, so it has an index entry and needs no tracking
+    let indexed_pubkey = Pubkey::new_unique();
+    db.store_for_tests((0, [(&indexed_pubkey, &live_account)].as_slice()));
+    db.add_root_for_tests(0);
+    db.flush_accounts_cache(true, Some(0));
+
+    // Created at slot 1, which the full snapshot at slot 1 holds from the write cache
+    db.store_for_tests((
+        1,
+        [(&pubkey, &live_account), (&indexed_pubkey, &live_account)].as_slice(),
+    ));
+    db.add_root_for_tests(1);
+    db.set_latest_full_snapshot_slot(1);
+    let _cached_roots = db.cached_roots_for_snapshot(1);
+    {
+        let full_snapshot_cached_pubkeys = db.full_snapshot_cached_pubkeys.read().unwrap();
+        assert!(full_snapshot_cached_pubkeys.contains(&pubkey));
+        assert!(!full_snapshot_cached_pubkeys.contains(&indexed_pubkey));
+    }
+
+    // Closed at slot 2, then both roots are flushed in one batch with clean
+    db.store_for_tests((2, [(&pubkey, &zero_account)].as_slice()));
+    db.add_root_for_tests(2);
+    db.flush_accounts_cache(true, Some(2));
+
+    let storage = db.storage.get_slot_storage_entry(2).unwrap();
+    assert_eq!(storage.num_tombstones(), 1);
+    // The tombstone is written, so the full snapshot no longer needs the pubkey kept
+    assert!(db.full_snapshot_cached_pubkeys.read().unwrap().is_empty());
+}
+
 /// When clean converts a zero-lamport single-ref account to a tombstone, the pubkey's
 /// index entry is purged.
 #[test]
