@@ -5,6 +5,20 @@ use {
     solana_pubkey::Pubkey,
 };
 
+/// One entry of the array written by the `sol_get_leaders` syscall, laid out as
+/// specified by SIMD-0558.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeaderInfo {
+    /// Identity of the leader.
+    pub identity: Pubkey,
+    /// Vote account of the leader.
+    pub vote: Pubkey,
+}
+
+const _: () = assert!(size_of::<LeaderInfo>() == 64);
+const _: () = assert!(align_of::<LeaderInfo>() == 1);
+
 /// Callback used by InvokeContext in SVM
 pub trait InvokeContextCallback {
     /// Returns the total current epoch stake for the network.
@@ -30,6 +44,11 @@ pub trait InvokeContextCallback {
         _instruction_datas: Vec<&[u8]>,
     ) -> Result<(), PrecompileError> {
         Err(PrecompileError::InvalidPublicKey)
+    }
+
+    /// Returns the leader of the current slot for the `sol_get_leaders` syscall.
+    fn get_leader_info(&self) -> LeaderInfo {
+        LeaderInfo::default()
     }
 }
 

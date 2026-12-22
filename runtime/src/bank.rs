@@ -194,7 +194,7 @@ use {
         },
     },
     solana_svm_callback::{
-        AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
+        AccountLoadCallback, InvokeContextCallback, LeaderInfo, TransactionProcessingCallback,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
@@ -6758,6 +6758,13 @@ impl InvokeContextCallback for Bank {
             precompile.verify(data, &instruction_datas, &self.feature_set)
         } else {
             Err(PrecompileError::InvalidPublicKey)
+        }
+    }
+
+    fn get_leader_info(&self) -> LeaderInfo {
+        LeaderInfo {
+            identity: self.leader.id,
+            vote: self.leader.vote_address,
         }
     }
 }

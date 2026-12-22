@@ -84,6 +84,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub enable_get_leaders_syscall: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -195,6 +196,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             reject_unregistered_static_syscalls: is_active(
                 &reject_unregistered_static_syscalls::ID,
             ),
+            enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
         }
     }
 }
@@ -346,6 +348,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
+            enable_get_leaders_syscall: snapshot.enable_get_leaders_syscall,
         }
     }
 
@@ -410,6 +413,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program,
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
+            enable_get_leaders_syscall,
         }
     }
 }
@@ -1672,6 +1676,10 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("7HrJticRVir4GC82hM3hnYL6pcsbVKUvrLWmKQekbnug");
 }
 
+pub mod enable_get_leaders_syscall {
+    solana_pubkey::declare_id!("CrFqZvFQLu4V7XEDNRxAgKJFChCVn5WDFbFfCLZe4Lxk");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -1692,6 +1700,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_custodian_for_locked_stake_authorize::id(),
             "require custodian to authorize withdrawer change for locked stake",
+        ),
+        (
+            enable_get_leaders_syscall::id(),
+            "SIMD-0558: enable sol_get_leaders syscall",
         ),
         (
             spl_token_v2_self_transfer_fix::id(),

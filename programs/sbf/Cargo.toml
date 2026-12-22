@@ -69,6 +69,7 @@ members = [
     "rust/spoof1",
     "rust/spoof1_system",
     "rust/syscall-get-epoch-stake",
+    "rust/syscall-get-leaders",
     "rust/sysvar",
     "rust/upgradeable",
     "rust/upgraded",
