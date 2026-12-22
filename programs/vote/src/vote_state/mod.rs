@@ -2,10 +2,10 @@
 //! Receive and processes votes from validators
 
 pub mod handler;
+pub(crate) mod v4;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::vote_state::handler::VoteStateVersionsInline,
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -22,6 +22,10 @@ use {
     },
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
     std::collections::HashSet,
+    v4::{
+        VoteStateVersionsInline, deserialize_into_v4, init_v4_account,
+        init_v4_account_with_collectors,
+    },
 };
 
 fn get_vote_state_handler_checked(
@@ -34,16 +38,7 @@ fn get_vote_state_handler_checked(
     let version = u32::from_le_bytes(*version_bytes);
     match version {
         1..=3 => {
-            // New flow after v4 feature gate activation:
-            // 1. Deserialize as `VoteStateVersions`
-            // 2. Check for uninitialized
-            // 3. Convert
-            let versioned = VoteStateVersionsInline::deserialize(data)?;
-            if versioned.is_uninitialized() {
-                return Err(InstructionError::UninitializedAccount);
-            }
-            let vote_state =
-                handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+            let vote_state = deserialize_into_v4(vote_account)?;
             Ok(VoteStateHandler::new_v4(vote_state))
         }
         _ => Err(InstructionError::InvalidAccountData),
@@ -491,7 +486,7 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_v4_account_with_collectors(
+    init_v4_account_with_collectors(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
@@ -521,7 +516,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     // node must agree to accept this vote account
     verify_authorized_signer(&vote_init.node_pubkey, signers)?;
 
-    VoteStateHandler::init_v4_account(vote_account, vote_init, clock)
+    init_v4_account(vote_account, vote_init, clock)
 }
 
 pub fn create_v4_account_with_authorized(
