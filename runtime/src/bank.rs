@@ -6021,23 +6021,12 @@ impl Bank {
         debug!("Added precompiled program {program_id:?}");
     }
 
-    // Call AccountsDb::clean_accounts()
-    //
-    // This fn is meant to be called by the snapshot handler in Accounts Background Service.  If
-    // calling from elsewhere, ensure the same invariants hold/expectations are met.
+    /// Clean through the snapshot root after flushing its write cache. Cache
+    /// pressure may have flushed the root earlier without reclaiming older
+    /// versions. Archiving relies on having at most one indexed version of
+    /// each pubkey at or below this slot.
     pub(crate) fn clean_accounts(&self) {
-        // Don't clean the slot we're snapshotting because it may have zero-lamport
-        // accounts that were included in the bank delta hash when the bank was frozen,
-        // and if we clean them here, any newly created snapshot's hash for this bank
-        // may not match the frozen hash.
-        //
-        // So when we're snapshotting, the highest slot to clean is lowered by one.
-        let highest_slot_to_clean = self.slot().saturating_sub(1);
-
-        self.rc
-            .accounts
-            .accounts_db
-            .clean_accounts(highest_slot_to_clean);
+        self.rc.accounts.accounts_db.clean_accounts(self.slot());
     }
 
     pub fn print_accounts_stats(&self) {

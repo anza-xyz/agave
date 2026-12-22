@@ -46,6 +46,8 @@ const STORAGE_FILE_OPEN_CHUNK_SIZE: usize = 25
         + INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.1);
 
 /// Archives a snapshot into `archive_path`
+///
+/// Capture the storages after flushing and cleaning through `snapshot_slot`.
 pub fn archive_snapshot(
     snapshot_archive_kind: SnapshotArchiveKind,
     snapshot_slot: Slot,
@@ -148,13 +150,14 @@ pub fn archive_snapshot(
                 matches!(snapshot_archive_kind, SnapshotArchiveKind::Incremental(_));
             let use_direct_io = io_setup.use_direct_io && !use_page_cache;
 
-            // Tombstones must always be included in the snapshot archive.
-            // This is to handle the scenario where a long-running RPC scan_accounts()
-            // causes snapshot handling to flush the write cache _without_ also cleaning,
-            // which could allow an account to have duplicates: an older open version and a new closed (zero lamport) version.
-            // If the newer closed (tombstone) version is filtered out, the older open
-            // version would remain, and revive the now-zombie account.
-            let tombstones_filter = TombstonesFilter::Include;
+            // Full snapshots omit tombstones: cleaning through `snapshot_slot`
+            // marks older versions obsolete before packaging, even after an
+            // aggressive flush without clean. Incrementals still include
+            // tombstones to propagate deletions against the base full snapshot.
+            let tombstones_filter = match snapshot_archive_kind {
+                SnapshotArchiveKind::Full => TombstonesFilter::Exclude,
+                SnapshotArchiveKind::Incremental(_) => TombstonesFilter::Include,
+            };
 
             // Walk storages and their (lazily-opened) file handles in chunks,
             // bounding how many archive-mode fds are simultaneously open.
@@ -207,9 +210,9 @@ pub fn archive_snapshot(
                     .map_err(|err| {
                         E::AccountStorageReaderError(err, storage.path().to_path_buf())
                     })?;
-                    // It is possible that every account in a storage is marked obsolete as of
-                    // the snapshot slot. This can happen if there was a `flush-without-clean`,
-                    // and then a later `clean` marked every account obsolete.
+                    // Every account in a storage may be excluded as obsolete as of the
+                    // snapshot slot (e.g. a `flush-without-clean` followed by a later `clean`)
+                    // or as an omitted tombstone in a full snapshot.
                     // Such a storage has no accounts to archive, and a zero-byte append vec is
                     // invalid, causing issues at startup. In that case, skip the storage.
                     if reader.len_for_archive() == 0 {

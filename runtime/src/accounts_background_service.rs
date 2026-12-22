@@ -490,11 +490,9 @@ impl AccountsBackgroundService {
                         //
                         // Proof: Assume for contradiction that we find a snapshot request for slot
                         // `N` here, but cleanup has already happened on some slot `M >= N`.
-                        // Because the call to `bank.clean_accounts(true)` (in the code below)
-                        // implies we only clean slots `<= bank - 1`, then that means in some
-                        // *previous* iteration of this loop, we must have gotten a root bank for
-                        // slot some slot `R` where `R > N`, but did not see the snapshot for `N`
-                        // in the snapshot request channel.
+                        // Since background cleaning below stops before the flush boundary,
+                        // a previous iteration must have seen a root bank at some slot
+                        // `R > N` but missed the snapshot for `N` in the request channel.
                         //
                         // However, this is impossible because BankForks.set_root() will always
                         // flush the snapshot request for `N` to the snapshot request channel
@@ -543,9 +541,9 @@ impl AccountsBackgroundService {
                                 .snapshot_request_handler
                                 .peek_next_snapshot_request_slot(max_flush_slot);
 
-                            // We cannot clean past the next snapshot request slot because it may
-                            // have zero-lamport accounts.  See the comments in
-                            // Bank::clean_accounts() for more information.
+                            // Stop before any pending snapshot root so flush-with-clean keeps its
+                            // accounts intact and full snapshots advance
+                            // `latest_full_snapshot_slot` before cleaning.
                             let max_clean_slot_inclusive = cmp::min(
                                 next_snapshot_request_slot.unwrap_or(Slot::MAX),
                                 max_flush_slot,
