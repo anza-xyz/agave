@@ -167,11 +167,12 @@ fn test_vote_update_commission_conversions_to_bps(version: VoteStateVersion) {
     }
 }
 
-#[test]
-fn test_vote_update_commission_bps() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_vote_update_commission_bps(version: VoteStateVersion) {
     // Test UpdateCommissionBps instruction (SIMD-0291).
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
 
     let transaction_accounts = vec![
         (vote_pubkey, vote_account.clone()),
@@ -194,12 +195,10 @@ fn test_vote_update_commission_bps() {
     let features = VoteProgramFeatures::all_enabled();
 
     let get_commission_bps = |vote_account: &Account, kind: &CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        let vote_state = deserialize_vote_state(vote_account.data(), &vote_pubkey);
         match kind {
-            CommissionKind::InflationRewards => {
-                vote_state.as_ref_v4().inflation_rewards_commission_bps
-            }
-            CommissionKind::BlockRevenue => vote_state.as_ref_v4().block_revenue_commission_bps,
+            CommissionKind::InflationRewards => vote_state.inflation_rewards_commission_bps(),
+            CommissionKind::BlockRevenue => vote_state.block_revenue_commission_bps(),
         }
     };
 
@@ -330,12 +329,13 @@ fn test_vote_update_commission_bps() {
     assert_ne!(stored_commission_bps, commission_bps); // New value not set
 }
 
-#[test]
-fn test_vote_update_commission_bps_sequential_updates() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_vote_update_commission_bps_sequential_updates(version: VoteStateVersion) {
     // Unlike `UpdateCommission`, SIMD-0291 has no timing restrictions (per
     // SIMD-0249). Updates are always allowed regardless of epoch position.
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
     let instruction_accounts = vec![
         AccountMeta {
             pubkey: vote_pubkey,
@@ -373,15 +373,12 @@ fn test_vote_update_commission_bps_sequential_updates() {
             );
             vote_account = accounts[0].1.clone();
         }
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        let vote_state = deserialize_vote_state(vote_account.data(), &vote_pubkey);
         assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_commission_bps,
-            commission_bps,
+            vote_state.inflation_rewards_commission_bps(),
+            commission_bps
         );
-        assert_eq!(
-            vote_state.as_ref_v4().block_revenue_commission_bps,
-            commission_bps,
-        );
+        assert_eq!(vote_state.block_revenue_commission_bps(), commission_bps);
     };
 
     // There's no timing check for SIMD-0291, so just go back and forth

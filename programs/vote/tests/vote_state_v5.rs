@@ -7,6 +7,7 @@ use {
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
+    solana_vote_interface::instruction::CommissionKind,
     solana_vote_program::vote_instruction,
     test_case::test_case,
 };
@@ -14,6 +15,8 @@ use {
 mod common;
 
 #[test_case(|vote, withdrawer| vote_instruction::update_commission(vote, withdrawer, 42); "update_commission")]
+#[test_case(|vote, withdrawer| vote_instruction::update_commission_bps(vote, withdrawer, CommissionKind::InflationRewards, 42); "update_commission_bps_inflation_rewards")]
+#[test_case(|vote, withdrawer| vote_instruction::update_commission_bps(vote, withdrawer, CommissionKind::BlockRevenue, 42); "update_commission_bps_block_revenue")]
 #[test_case(|vote, withdrawer| vote_instruction::update_validator_identity(vote, withdrawer, &Pubkey::new_unique()); "update_validator_identity")]
 fn test_v5_disabled(build_instruction: fn(&Pubkey, &Pubkey) -> Instruction) {
     // Without the vote state v5 feature, V5 accounts are rejected and left

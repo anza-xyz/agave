@@ -147,36 +147,20 @@ pub fn update_commission<S: std::hash::BuildHasher, T: VoteState>(
 }
 
 /// Update the vote account's commission in basis points (SIMD-0291, SIMD-0123).
-pub fn update_commission_bps<S: std::hash::BuildHasher>(
-    vote_account: &mut BorrowedInstructionAccount,
+pub fn update_commission_bps<S: std::hash::BuildHasher, T: VoteState>(
+    vote_state: &mut T,
     commission_bps: u16,
     kind: CommissionKind,
     signers: &HashSet<Pubkey, S>,
-    block_revenue_sharing_enabled: bool,
 ) -> Result<(), InstructionError> {
-    // Per SIMD-0291: BlockRevenue returns InvalidInstructionData unless
-    // SIMD-0123 (block_revenue_sharing) is enabled.
-    if matches!(kind, CommissionKind::BlockRevenue) && !block_revenue_sharing_enabled {
-        return Err(InstructionError::InvalidInstructionData);
-    }
-
-    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
-
-    // No commission update rule, per SIMD-0249 and SIMD-0291.
-
-    // Require authorized withdrawer to sign.
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
     match kind {
         CommissionKind::InflationRewards => {
-            vote_state.set_inflation_rewards_commission_bps(commission_bps);
+            vote_state.set_inflation_rewards_commission_bps(commission_bps)
         }
-        CommissionKind::BlockRevenue => {
-            vote_state.set_block_revenue_commission_bps(commission_bps);
-        }
+        CommissionKind::BlockRevenue => vote_state.set_block_revenue_commission_bps(commission_bps),
     }
-
-    vote_state.set_vote_account_state(vote_account)
+    Ok(())
 }
 
 /// Validates the collector per SIMD-0232 and returns its pubkey.

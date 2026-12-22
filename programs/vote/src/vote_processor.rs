@@ -4,7 +4,7 @@ use {
     crate::{
         state::v4::{deserialize_into_v4, serialize_v4_checked},
         version::{Version, peek_version},
-        vote_state::{self, update_commission, update_validator_identity},
+        vote_state::{self, update_commission, update_commission_bps, update_validator_identity},
     },
     log::*,
     solana_instruction_error::InstructionError,
@@ -18,7 +18,7 @@ use {
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
     solana_vote_interface::{
-        instruction::VoteInstruction,
+        instruction::{CommissionKind, VoteInstruction},
         program::id,
         state::{VoteAuthorize, vote_state_v5::VoteStateV5},
     },
@@ -71,6 +71,10 @@ fn is_init_account_v2_enabled(invoke_context: &InvokeContext) -> bool {
         && feature_set.vote_account_initialize_v2
 }
 
+fn is_block_revenue_sharing_enabled(invoke_context: &InvokeContext) -> bool {
+    invoke_context.get_feature_set().block_revenue_sharing
+}
+
 fn is_vote_state_v5_enabled(invoke_context: &InvokeContext) -> bool {
     invoke_context.get_feature_set().vote_state_v5
 }
@@ -96,6 +100,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
 
     let signers = instruction_context.get_signers()?;
     let is_init_account_v2_enabled = is_init_account_v2_enabled(invoke_context);
+    let is_block_revenue_sharing_enabled = is_block_revenue_sharing_enabled(invoke_context);
     let is_v5_enabled = is_vote_state_v5_enabled(invoke_context);
     let consume_pop_compute_units = || {
         invoke_context
@@ -262,13 +267,26 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         VoteInstruction::UpdateCommissionBps {
             commission_bps,
             kind,
-        } => vote_state::update_commission_bps(
-            &mut me,
-            commission_bps,
-            kind,
-            &signers,
-            invoke_context.get_feature_set().block_revenue_sharing,
-        ),
+        } => {
+            // Per SIMD-0291: BlockRevenue returns InvalidInstructionData unless
+            // SIMD-0123 (block_revenue_sharing) is enabled.
+            if matches!(kind, CommissionKind::BlockRevenue) && !is_block_revenue_sharing_enabled {
+                return Err(InstructionError::InvalidInstructionData);
+            }
+            match peek_version(me.get_data())? {
+                Version::V4OrOlder => {
+                    let mut v4 = deserialize_into_v4(&me)?;
+                    update_commission_bps(&mut v4, commission_bps, kind, &signers)?;
+                    serialize_v4_checked(&mut me, &v4)
+                }
+                Version::V5 if is_v5_enabled => {
+                    let mut v5 = VoteStateV5::from_account_data_unaligned(me.get_data())?;
+                    update_commission_bps(&mut v5, commission_bps, kind, &signers)?;
+                    v5.write_account_data(me.get_data_mut()?)
+                }
+                Version::V5 => Err(InstructionError::InvalidAccountData),
+            }
+        }
         VoteInstruction::UpdateCommissionCollector(kind) => {
             instruction_context.check_number_of_instruction_accounts(3)?;
 
