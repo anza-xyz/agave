@@ -88,7 +88,7 @@ impl VoteStateFrameV4 {
         Self::node_pubkey_offset() + core::mem::size_of::<Pubkey>()
     }
 
-    const fn inflation_rewards_collector_offset() -> usize {
+    pub(crate) const fn inflation_rewards_collector_offset() -> usize {
         Self::authorized_withdrawer_offset() + core::mem::size_of::<Pubkey>()
     }
 
