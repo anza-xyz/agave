@@ -10,9 +10,8 @@ and follows a [Backwards Compatibility Policy](https://docs.anza.xyz/backwards-c
 Release channels have their own copy of this changelog:
 
 * [edge - v5.1](#510-unreleased)
-* [alpha - v5.0](https://github.com/anza-xyz/agave/blob/v5.0/CHANGELOG.md)
-* [beta - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
-* [stable - v4.4](https://github.com/anza-xyz/agave/blob/v4.4/CHANGELOG.md)
+* [beta - v5.0](https://github.com/anza-xyz/agave/blob/v5.0/CHANGELOG.md)
+* [stable - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
 
 ## 5.1.0-Unreleased
 
