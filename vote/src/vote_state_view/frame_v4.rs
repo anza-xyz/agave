@@ -96,7 +96,7 @@ impl VoteStateFrameV4 {
         Self::inflation_rewards_collector_offset() + core::mem::size_of::<Pubkey>()
     }
 
-    const fn inflation_rewards_commission_offset() -> usize {
+    pub(crate) const fn inflation_rewards_commission_offset() -> usize {
         Self::block_revenue_collector_offset() + core::mem::size_of::<Pubkey>()
     }
 
