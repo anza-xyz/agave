@@ -9,7 +9,6 @@ use {
         bank::{BankRc, partitioned_epoch_rewards::EpochRewardPhase},
         bank_client::BankClient,
         bank_forks::BankForks,
-        block_component_processor::vote_reward::increment_credits,
         epoch_stakes::VersionedEpochStakes,
         genesis_utils::{
             self, GenesisConfigInfo, ValidatorVoteKeypairs, activate_all_features,
@@ -130,9 +129,8 @@ use {
     solana_vote_program::{
         vote_instruction,
         vote_state::{
-            self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions,
-            VoterWithBLSArgs, create_bls_pubkey_and_proof_of_possession,
-            create_v4_account_with_authorized, handler::VoteStateHandler,
+            self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoterWithBLSArgs,
+            create_bls_pubkey_and_proof_of_possession, create_v4_account_with_authorized,
         },
     },
     spl_generic_token::token,
@@ -141,7 +139,6 @@ use {
         collections::{BTreeMap, HashMap, HashSet},
         convert::TryInto,
         io::Cursor,
-        num::NonZero,
         str::FromStr,
         sync::{
             Arc,
@@ -5359,17 +5356,8 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     for (validator_index, validator_keypairs) in validator_keypairs.iter().enumerate() {
         let vote_pubkey = validator_keypairs.vote_keypair.pubkey();
         let mut vote_account = bank0.get_account(&vote_pubkey).unwrap();
-        let mut vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-        );
-        increment_credits(
-            vote_state.epoch_credits_mut(),
-            bank0.epoch(),
-            NonZero::new(42).unwrap(),
-        );
-        vote_account
-            .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
-            .unwrap();
+        let vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+        vote_state.increment_credits(bank0.epoch(), 42).unwrap();
         bank0.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 
         for stake_index in 0..SNAPSHOT_STAKES_PER_VALIDATOR {
