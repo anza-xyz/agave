@@ -4,14 +4,13 @@ use {
     criterion::{Criterion, criterion_group, criterion_main},
     itertools::iproduct,
     solana_account::{
-        Account, AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _,
+        Account, AccountSharedData, WritableAccount, state_traits::StateMutWincode as _,
     },
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, SlotLeader},
         bank_forks::BankForks,
-        block_component_processor::increment_credits,
         genesis_utils::{
             GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
         },
@@ -23,11 +22,9 @@ use {
         state::{Delegation, Meta, Stake, StakeStateV2},
     },
     solana_sysvar::epoch_rewards::{self, EpochRewards},
-    solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote::vote_state_view_mut::VoteStateViewMut,
     std::{
         hint::black_box,
-        num::NonZero,
         sync::{Arc, RwLock},
         time::Duration,
     },
@@ -91,26 +88,25 @@ fn populate_vote_accounts(
 ) {
     for vote_pubkey in vote_pubkeys.into_iter() {
         let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
+        let mut vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
 
-        let mut v4 = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        v4.pending_delegator_rewards = PENDING_DELEGATOR_REWARDS;
         if external_inflation_collector {
             let commission_collector = Pubkey::new_unique();
-            v4.inflation_rewards_collector = commission_collector;
+            vote_state
+                .set_inflation_rewards_collector(&commission_collector)
+                .unwrap();
             let lamports = bank.rent_collector().rent.minimum_balance(0);
             let account = AccountSharedData::empty(lamports, &solana_sdk_ids::system_program::id());
             bank.store_account(&commission_collector, &account);
         }
 
-        let mut vote_state = VoteStateHandler::new_v4(v4);
-        increment_credits(
-            vote_state.epoch_credits_mut(),
-            bank.epoch(),
-            NonZero::new(SYNTHETIC_REWARD_CREDITS).unwrap(),
-        );
-
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.unwrap_v4()));
-        vote_account.set_state(&versioned).unwrap();
+        vote_state.reset_pending_delegator_rewards();
+        vote_state
+            .increment_pending_delegator_rewards_checked(PENDING_DELEGATOR_REWARDS)
+            .unwrap();
+        vote_state
+            .increment_credits(bank.epoch(), SYNTHETIC_REWARD_CREDITS)
+            .unwrap();
 
         bank.store_account(&vote_pubkey, &vote_account);
     }

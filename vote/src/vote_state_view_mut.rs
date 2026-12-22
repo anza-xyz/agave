@@ -11,6 +11,7 @@ use {
     },
     core::fmt::Debug,
     solana_clock::{Epoch, Slot},
+    solana_pubkey::Pubkey,
     solana_vote_interface::state::{BlockTimestamp, LandedVote, VoteStateV4},
     std::cmp::Ordering,
 };
@@ -104,6 +105,16 @@ impl<'account> VoteStateViewMut<'account> {
         self.data[PENDING_DELEGATOR_REWARDS_START_OFFSET..PENDING_DELEGATOR_REWARDS_END_OFFSET]
             .copy_from_slice(&0u64.to_le_bytes());
         pending_delegator_rewards
+    }
+
+    /// Set the account that receives the validator's inflation rewards
+    /// commission
+    pub fn set_inflation_rewards_collector(
+        &mut self,
+        collector: &Pubkey,
+    ) -> Result<(), VoteStateViewError> {
+        let start = VoteStateFrameV4::inflation_rewards_collector_offset();
+        Ok(wincode::serialize_into(&mut self.data[start..], collector)?)
     }
 
     pub fn last_timestamp(&self) -> Result<BlockTimestamp, VoteStateViewError> {
@@ -539,6 +550,22 @@ mod tests {
             view.increment_pending_delegator_rewards_checked(1)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn set_inflation_rewards_collector() {
+        let vote_state = test_vote_state(&[10, 20], Some(5));
+        let mut bytes = serialize_v4(vote_state.clone());
+
+        let collector = Pubkey::new_unique();
+        let mut view = VoteStateViewMut::new_v4(&mut bytes).unwrap();
+        view.set_inflation_rewards_collector(&collector).unwrap();
+
+        let expected = VoteStateV4 {
+            inflation_rewards_collector: collector,
+            ..vote_state
+        };
+        assert_eq!(bytes, serialize_v4(expected));
     }
 
     #[test]
