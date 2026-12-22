@@ -8261,7 +8261,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-float"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
