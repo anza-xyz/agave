@@ -6,7 +6,7 @@ use {
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::state::{
-        LandedVote, Lockout, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4,
+        LandedVote, Lockout, VoteInit, VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateV4,
     },
     std::collections::VecDeque,
     wincode::{SchemaRead, SchemaWrite},
@@ -100,6 +100,22 @@ pub(crate) fn init_v4_account(
     clock: &Clock,
 ) -> Result<(), InstructionError> {
     let vote_state = VoteStateV4::new_with_defaults(vote_account.get_key(), vote_init, clock);
+    serialize_v4_checked(vote_account, &vote_state)
+}
+
+pub(crate) fn init_v4_account_with_collectors(
+    vote_account: &mut BorrowedInstructionAccount,
+    vote_init: &VoteInitV2,
+    inflation_rewards_collector: &Pubkey,
+    block_revenue_collector: &Pubkey,
+    clock: &Clock,
+) -> Result<(), InstructionError> {
+    let vote_state = VoteStateV4::new(
+        vote_init,
+        inflation_rewards_collector,
+        block_revenue_collector,
+        clock,
+    );
     serialize_v4_checked(vote_account, &vote_state)
 }
 

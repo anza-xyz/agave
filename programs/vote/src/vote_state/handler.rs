@@ -10,11 +10,10 @@ use qualifier_attr::qualifiers;
 use solana_vote_interface::authorized_voters::AuthorizedVoters;
 use {
     crate::state::v4::{VoteStateVersionsInline, VoteStateVersionsRef, serialize_v4_checked},
-    solana_clock::{Clock, Epoch, Slot},
+    solana_clock::{Epoch, Slot},
     solana_instruction_error::InstructionError,
-    solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
-    solana_vote_interface::state::{BlockTimestamp, LandedVote, Lockout, VoteInitV2, VoteStateV4},
+    solana_vote_interface::state::{BlockTimestamp, LandedVote, Lockout, VoteStateV4},
     std::collections::VecDeque,
 };
 
@@ -114,23 +113,6 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn init_v4_account_with_collectors(
-        vote_account: &mut BorrowedInstructionAccount,
-        vote_init: &VoteInitV2,
-        inflation_rewards_collector: &Pubkey,
-        block_revenue_collector: &Pubkey,
-        clock: &Clock,
-    ) -> Result<(), InstructionError> {
-        let vote_state = VoteStateV4::new(
-            vote_init,
-            inflation_rewards_collector,
-            block_revenue_collector,
-            clock,
-        );
-        let handler = Self::new_v4(vote_state);
-        handler.set_vote_account_state(vote_account)
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self {
@@ -209,7 +191,8 @@ mod tests {
             state::{
                 VoteState,
                 v4::{
-                    get_and_update_authorized_voter, init_v4_account, try_convert_to_vote_state_v4,
+                    get_and_update_authorized_voter, init_v4_account,
+                    init_v4_account_with_collectors, try_convert_to_vote_state_v4,
                 },
             },
         },
@@ -228,7 +211,7 @@ mod tests {
             state::{
                 BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE,
                 BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteInit,
-                VoteState1_14_11, VoteStateV3, VoteStateVersions,
+                VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateVersions,
             },
         },
         std::collections::VecDeque,
@@ -942,7 +925,7 @@ mod tests {
             .try_borrow_instruction_account(0)
             .unwrap();
 
-        VoteStateHandler::init_v4_account_with_collectors(
+        init_v4_account_with_collectors(
             &mut vote_account,
             &vote_init,
             &inflation_rewards_collector,

@@ -7,7 +7,7 @@ pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
     crate::state::{
         VoteState,
-        v4::{VoteStateVersionsInline, init_v4_account},
+        v4::{VoteStateVersionsInline, init_v4_account, init_v4_account_with_collectors},
     },
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
@@ -402,7 +402,7 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_v4_account_with_collectors(
+    init_v4_account_with_collectors(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
