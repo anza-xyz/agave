@@ -604,10 +604,10 @@ mod tests {
         solana_signer::Signer,
         solana_signer_store::encode_base2,
         solana_stake_interface::state::StakeStateV2,
+        solana_vote::vote_state_view::VoteStateView,
         solana_vote_interface::state::{
             BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, VoteStateV4, VoteStateVersions,
         },
-        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             collections::HashMap,
             sync::{Arc, RwLock},
@@ -630,15 +630,17 @@ mod tests {
         Arc::new(Bank::new_from_parent(parent_bank, leader, slot))
     }
 
-    fn vote_state_from_account(account: &AccountSharedData) -> VoteStateHandler {
-        let versions = wincode::deserialize(account.data()).unwrap();
-        VoteStateHandler::try_new_from_vote_state_versions(versions).unwrap()
-    }
-
-    fn vote_state_from_bank(bank: &Bank, vote_pubkey: &Pubkey) -> VoteStateHandler {
+    fn vote_state_from_bank(bank: &Bank, vote_pubkey: &Pubkey) -> VoteStateView {
         let vote_accounts = bank.vote_accounts();
         let (_, vote_account) = vote_accounts.get(vote_pubkey).unwrap();
-        vote_state_from_account(vote_account.account())
+        vote_account.vote_state_view().clone()
+    }
+
+    fn epoch_credits(vote_state: &VoteStateView) -> Vec<(Epoch, u64, u64)> {
+        vote_state
+            .accumulated_lamports_iter()
+            .map(Into::into)
+            .collect()
     }
 
     fn build_fast_finalization_cert(
@@ -680,23 +682,6 @@ mod tests {
         };
 
         calculate_reward(&epoch_state, circulating_supply, circulating_supply);
-    }
-
-    #[test]
-    fn increment_credits_works() {
-        let mut handle = VoteStateHandler::default_v4();
-        let epoch = 1234;
-        let credits = 543432;
-        increment_credits(
-            handle.epoch_credits_mut(),
-            epoch,
-            NonZero::new(credits).unwrap(),
-        );
-        let (got_epoch, got_final_credits, got_initial_credits) =
-            *handle.epoch_credits().last().unwrap();
-        assert_eq!(got_epoch, epoch);
-        assert_eq!(got_final_credits, credits);
-        assert_eq!(got_initial_credits, 0);
     }
 
     fn calc_reward_for_test(
@@ -782,15 +767,16 @@ mod tests {
             .iter()
             .map(|validator| {
                 let (_, vote_account) = vote_accounts.get(validator).unwrap();
-                let vote_state = vote_state_from_account(vote_account.account());
-                assert_eq!(vote_state.epoch_credits().len(), 1);
-                let got_reward = vote_state.epoch_credits()[0].1;
+                let vote_state = vote_account.vote_state_view();
+                let epoch_credits = epoch_credits(vote_state);
+                assert_eq!(epoch_credits.len(), 1);
+                let got_reward = epoch_credits[0].1;
                 let total_stake = bank
                     .epoch_stakes_from_slot(reward_slot)
                     .unwrap()
                     .total_stake();
                 let reward_epoch = bank.epoch_schedule.get_epoch(reward_slot);
-                assert_eq!(vote_state.last_timestamp(), &slot_timestamp);
+                assert_eq!(vote_state.last_timestamp(), slot_timestamp);
                 let (expected_validator_reward, expected_leader_reward_per_validator) =
                     calc_reward_for_test(
                         &bank,
@@ -880,10 +866,10 @@ mod tests {
         )
         .unwrap();
 
-        let handle = vote_state_from_bank(&bank, &target_vote_pubkey);
-        assert_eq!(handle.root_slot(), Some(final_cert.slot().slot()));
+        let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
+        assert_eq!(vote_state.root_slot(), Some(final_cert.slot().slot()));
         assert_eq!(
-            handle.latest_vote_slot().unwrap(),
+            vote_state.last_voted_slot().unwrap(),
             final_cert.slot().slot().max(reward_slot)
         );
     }
@@ -953,7 +939,7 @@ mod tests {
 
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(vote_state.root_slot(), None);
-        assert_eq!(vote_state.latest_vote_slot().unwrap(), reward_slot);
+        assert_eq!(vote_state.last_voted_slot().unwrap(), reward_slot);
     }
 
     #[test]
@@ -1011,11 +997,11 @@ mod tests {
         .unwrap();
         let vote_accounts = bank.vote_accounts();
         for (add, (_, vote_account)) in vote_accounts.iter() {
-            let vote_state = vote_state_from_account(vote_account.account());
+            let vote_state = vote_account.vote_state_view();
             if add == &vote_pubkey {
-                assert!(!vote_state.epoch_credits().is_empty());
+                assert_ne!(vote_state.num_accumulated_lamports(), 0);
             } else {
-                assert!(vote_state.epoch_credits().is_empty());
+                assert_eq!(vote_state.num_accumulated_lamports(), 0);
             }
         }
     }
@@ -1572,7 +1558,7 @@ mod tests {
         for (vote_pubkey, expected_rewards) in &expected_vote_rewards {
             let vote_state = vote_state_from_bank(&rewarded_bank, vote_pubkey);
             let mut actual_rewards = HashMap::new();
-            for &(epoch, final_credits, initial_credits) in vote_state.epoch_credits() {
+            for (epoch, final_credits, initial_credits) in epoch_credits(&vote_state) {
                 let credits = final_credits - initial_credits;
                 if credits != 0 {
                     *actual_rewards.entry(epoch).or_default() += credits;
@@ -1669,8 +1655,8 @@ mod tests {
         let expected_epoch_credits =
             slots_per_epoch * (epoch_state.max_possible_validator_reward / slots_per_epoch);
         let vote_state = vote_state_from_bank(&bank, &leader.vote_address);
-        let &(credit_epoch, final_credits, initial_credits) =
-            vote_state.epoch_credits().last().unwrap();
+        let (credit_epoch, final_credits, initial_credits) =
+            *epoch_credits(&vote_state).last().unwrap();
         assert_eq!(credit_epoch, processing_epoch);
         assert_eq!(final_credits - initial_credits, expected_epoch_credits);
 
