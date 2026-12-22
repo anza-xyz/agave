@@ -348,15 +348,17 @@ fn process_static_action(action: Action, matches: &ArgMatches<'_>) {
     let mut analysis = LazyAnalysis::new(&verified_executable);
     match action {
         Action::Cfg => {
-            let mut file = File::create("cfg.dot").unwrap();
+            let mut output = String::new();
             analysis
                 .analyze()
-                .visualize_graphically(&mut file, None)
+                .visualize_graphically(&mut output, None)
                 .unwrap();
+            std::fs::write("cfg.dot", output).unwrap();
         }
         Action::Dis => {
-            let stdout = std::io::stdout();
-            analysis.analyze().disassemble(&mut stdout.lock()).unwrap();
+            let mut output = String::new();
+            analysis.analyze().disassemble(&mut output).unwrap();
+            print!("{output}");
         }
     };
 }
@@ -594,6 +596,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                                  executable,
                                  register_trace| {
                 let mut analysis = LazyAnalysis::new(executable);
+                let mut trace = String::new();
+                analysis
+                    .analyze()
+                    .disassemble_register_trace(&mut trace, register_trace)
+                    .unwrap();
                 if trace_option == "stdout" {
                     writeln!(
                         &mut std::io::stdout(),
@@ -602,10 +609,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                         instruction_context.get_program_key(),
                     )
                     .unwrap();
-                    analysis
-                        .analyze()
-                        .disassemble_register_trace(&mut std::io::stdout(), register_trace)
-                        .unwrap();
+                    print!("{trace}");
                 } else {
                     let filename = format!(
                         "{}.{}",
@@ -620,10 +624,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                         instruction_context.get_program_key(),
                     )
                     .unwrap();
-                    analysis
-                        .analyze()
-                        .disassemble_register_trace(&mut fd, register_trace)
-                        .unwrap();
+                    fd.write_all(trace.as_bytes()).unwrap();
                 }
             });
     }

@@ -10185,8 +10185,7 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 [[package]]
 name = "solana-sbpf"
 version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cf91e388dbd162f0e18d124789b01e975693224eb6fa63ba907abf8a5cfe2a3"
+source = "git+https://github.com/anza-xyz/sbpf?rev=385639026adbc7b73d037859bb26b41c080bcb28#385639026adbc7b73d037859bb26b41c080bcb28"
 dependencies = [
  "byteorder",
  "combine 3.8.1",

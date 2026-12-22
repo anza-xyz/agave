@@ -215,10 +215,7 @@ mod tests {
     #[test_case(ABI::V1, false; "abi_v1_rejects_unaligned")]
     fn test_translate_unaligned_pointer(abi: ABI, is_allowed: bool) {
         let mut memory = AlignedMemory::<HOST_ALIGN>::zero_filled(32);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
         let mapping = unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;
@@ -240,10 +237,7 @@ mod tests {
     #[test]
     fn test_translate_type_rejects_unaligned_pointer_abi_v1() {
         let mut memory = AlignedMemory::<HOST_ALIGN>::zero_filled(32);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
         let mapping = unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;

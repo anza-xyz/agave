@@ -266,15 +266,23 @@ unsafe fn create_memory_mapping(
     input_memory_regions: Vec<MemoryRegion>,
     config: &Config,
     sbpf_version: SBPFVersion,
-) -> MemoryMapping {
+) -> Box<MemoryMapping> {
+    let rodata = rodata.as_slice() as *const [u8];
     // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
-    let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
-        MM_RODATA_START
+    let [rodata_region, bytecode_region] = if sbpf_version.enable_lower_rodata_vaddr() {
+        [
+            MemoryRegion::new(rodata, MM_RODATA_START),
+            MemoryRegion::new_empty(MM_BYTECODE_START),
+        ]
     } else {
-        MM_BYTECODE_START
+        [
+            MemoryRegion::new_empty(MM_RODATA_START),
+            MemoryRegion::new(rodata, MM_BYTECODE_START),
+        ]
     };
     let regions = [
-        MemoryRegion::new(rodata.as_slice() as *const [u8], rodata_start),
+        rodata_region,
+        bytecode_region,
         MemoryRegion::new(stack.as_slice_mut() as *mut [u8], MM_STACK_START),
         MemoryRegion::new(heap.as_slice_mut() as *mut [u8], MM_HEAP_START),
     ]

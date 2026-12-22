@@ -1424,7 +1424,6 @@ mod tests {
         invoke_context.push().unwrap();
 
         let config = Config {
-            aligned_memory_mapping: false,
             enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
             ..Config::default()
         };
@@ -1638,10 +1637,7 @@ mod tests {
             false, // direct_account_pointers_in_program_input
         )
         .unwrap();
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let account_metadata = &accounts_metadata[0];

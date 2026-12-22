@@ -1952,7 +1952,7 @@ mod access_violation_handler_tests {
 
     struct MockVm {
         transaction_context: TransactionContext<'static>,
-        mapping: Option<MemoryMapping>,
+        mapping: Option<Box<MemoryMapping>>,
     }
 
     impl ContextObject for MockVm {
@@ -2032,10 +2032,7 @@ mod access_violation_handler_tests {
             let next_region =
                 MemoryRegion::new(&raw mut next[..], VADDR + (len + REALLOC_PADDING) as u64);
 
-            let config = Config {
-                aligned_memory_mapping: false,
-                ..Config::default()
-            };
+            let config = Config::default();
             let mapping = unsafe {
                 MemoryMapping::from_regions(
                     // The regions before the input have to be there.

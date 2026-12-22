@@ -348,7 +348,6 @@ pub fn create_program_runtime_environment(
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
-        aligned_memory_mapping: false,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,
         // Warning, do not use `Config::default()` so that configuration here is explicit.
@@ -3374,10 +3373,7 @@ mod tests {
         };
         ($invoke_context:ident, $heap:ident, $loader_key:expr) => {
             prepare_mockup!($invoke_context, program_id, $loader_key);
-            let config = Config {
-                aligned_memory_mapping: false,
-                ..Config::default()
-            };
+            let config = Config::default();
             let mut $heap =
                 AlignedMemory::<{ HOST_ALIGN }>::zero_filled(MAX_HEAP_FRAME_BYTES as usize);
             let regions = vec![MemoryRegion::new(&mut $heap, ebpf::MM_HEAP_START)];
@@ -3421,10 +3417,7 @@ mod tests {
             .configure_top_level_instruction_for_tests(1, vec![], vec![])
             .unwrap();
         invoke_context.push().unwrap();
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mut heap = AlignedMemory::<{ HOST_ALIGN }>::zero_filled(MAX_HEAP_FRAME_BYTES as usize);
         let regions = vec![MemoryRegion::new(&mut heap, ebpf::MM_HEAP_START)];
         let mapping = unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };

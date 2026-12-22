@@ -1752,10 +1752,7 @@ mod tests {
         }
         .into_region(vm_addr);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
@@ -1787,10 +1784,7 @@ mod tests {
         let vm_addr = MM_INPUT_START;
         let (_mem, region) = mock_signers(&[b"foo", &[bump_seed]], vm_addr);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mapping =
             unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
         invoke_context
@@ -1818,10 +1812,7 @@ mod tests {
         let (_mem, region, account_metadata) =
             MockAccountInfo::new(key, &account).into_region(vm_addr);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
 
@@ -1881,10 +1872,7 @@ mod tests {
         let (_runtime_memory, _account_metas, regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
@@ -1954,10 +1942,7 @@ mod tests {
         other_account_metas[0].account_index = 1;
         regions.extend(other_regions);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
@@ -2033,10 +2018,7 @@ mod tests {
 
         // Simulate a guest selecting an account outside the serialized account metadata.
         account_metas[0].account_index = account_index;
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
 
@@ -2096,10 +2078,7 @@ mod tests {
         let (_mem, region, account_metadata) =
             MockAccountInfo::new(key, &account).into_region(vm_addr);
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping =
             unsafe { mock_memory_mapping(vec![region], &config, SBPFVersion::V3).unwrap() };
 
@@ -2145,10 +2124,7 @@ mod tests {
         let mut mock_caller_account =
             MockCallerAccount::new(1234, *account.owner(), account.data());
 
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping = unsafe {
             mock_memory_mapping(
                 mock_caller_account.regions.split_off(0),
@@ -2315,10 +2291,7 @@ mod tests {
 
         let mut mock_caller_account =
             MockCallerAccount::new(account.lamports(), *account.owner(), account.data());
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let memory_mapping = unsafe {
             mock_memory_mapping(
                 mock_caller_account.regions.clone(),

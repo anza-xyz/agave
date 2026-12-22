@@ -83,11 +83,11 @@ impl MemoryContexts {
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: MemoryMapping) {
+    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: Box<MemoryMapping>) {
         self.contexts = vec![MemoryContextType::ABIv1(MemoryContext {
             allocator: BpfAllocator::new(0),
             accounts_metadata: vec![],
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         })];
     }
 
@@ -114,12 +114,12 @@ impl MemoryContext {
     pub fn new(
         allocator: BpfAllocator,
         accounts_metadata: Vec<SerializedAccountMetadata>,
-        memory_mapping: MemoryMapping,
+        memory_mapping: Box<MemoryMapping>,
     ) -> Self {
         Self {
             allocator,
             accounts_metadata,
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         }
     }
 }
@@ -138,7 +138,8 @@ pub struct SerializedAccountMetadata {
 
 /// Creates a mapping of `regions` for tests, which may leave out the aligned regions.
 ///
-/// The ones that `regions` do not have are empty, as programs always run with all of them.
+/// [`MemoryMapping::initialize`] requires all of them. The ones that `regions` do not have are
+/// empty.
 ///
 /// # Safety
 ///
@@ -148,10 +149,9 @@ pub unsafe fn mock_memory_mapping(
     mut regions: Vec<MemoryRegion>,
     config: &Config,
     sbpf_version: SBPFVersion,
-) -> Result<MemoryMapping, EbpfError> {
-    // The rodata, bytecode, stack, heap and the first input region.
-    for slot in 0..5u64 {
-        let start = slot.saturating_mul(config.aligned_region_size as u64);
+) -> Result<Box<MemoryMapping>, EbpfError> {
+    for slot in 0..sbpf_version.aligned_memory_regions() {
+        let start = (slot as u64).saturating_mul(config.aligned_region_size as u64);
         if !regions.iter().any(|r| r.vm_addr_range().start == start) {
             regions.push(MemoryRegion::new_empty(start));
         }
