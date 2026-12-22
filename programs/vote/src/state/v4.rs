@@ -1,6 +1,7 @@
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
+    solana_clock::Epoch,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
@@ -91,6 +92,23 @@ pub(crate) fn serialize_v4_checked(
     }
     // Vote account is large enough to store the newest version of vote state
     vote_account.set_state(&VoteStateVersionsRef::V4(state))
+}
+
+pub(crate) fn get_and_update_authorized_voter(
+    vote_state: &mut VoteStateV4,
+    current_epoch: Epoch,
+) -> Result<Pubkey, InstructionError> {
+    let pubkey = vote_state
+        .authorized_voters
+        .get_and_cache_authorized_voter_for_epoch(current_epoch)
+        .ok_or(InstructionError::InvalidAccountData)?;
+    // Per SIMD-0185, v4 retains voters for `current_epoch - 1` through
+    // `current_epoch + 2`. Only purge entries for epochs less than
+    // `current_epoch - 1`.
+    vote_state
+        .authorized_voters
+        .purge_authorized_voters(current_epoch.saturating_sub(1));
+    Ok(pubkey)
 }
 
 pub(crate) fn try_convert_to_vote_state_v4(

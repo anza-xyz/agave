@@ -5,11 +5,12 @@ use {
         state::v4::{deserialize_into_v4, serialize_v4_checked},
         version::{Version, peek_version},
         vote_state::{
-            self, update_commission, update_commission_bps, update_commission_collector,
+            self, authorize, update_commission, update_commission_bps, update_commission_collector,
             update_validator_identity,
         },
     },
     log::*,
+    solana_clock::Clock,
     solana_instruction_error::InstructionError,
     solana_packet::PACKET_DATA_WINCODE_CONFIG,
     solana_program_runtime::{
@@ -29,10 +30,55 @@ use {
 };
 
 #[allow(clippy::too_many_arguments)]
+fn process_authorize<S: std::hash::BuildHasher, F>(
+    vote_account: &mut BorrowedInstructionAccount,
+    is_v5_enabled: bool,
+    authorized: &Pubkey,
+    vote_authorize: VoteAuthorize,
+    signers: &HashSet<Pubkey, S>,
+    clock: &Clock,
+    consume_pop_compute_units: F,
+) -> Result<(), InstructionError>
+where
+    F: FnOnce() -> Result<(), InstructionError>,
+{
+    match peek_version(vote_account.get_data())? {
+        Version::V4OrOlder => {
+            let mut v4 = deserialize_into_v4(vote_account)?;
+            authorize(
+                &mut v4,
+                vote_account.get_key(),
+                authorized,
+                vote_authorize,
+                signers,
+                clock,
+                consume_pop_compute_units,
+            )?;
+            serialize_v4_checked(vote_account, &v4)
+        }
+        Version::V5 if is_v5_enabled => {
+            let mut v5 = VoteStateV5::from_account_data_unaligned(vote_account.get_data())?;
+            authorize(
+                &mut v5,
+                vote_account.get_key(),
+                authorized,
+                vote_authorize,
+                signers,
+                clock,
+                consume_pop_compute_units,
+            )?;
+            v5.write_account_data(vote_account.get_data_mut()?)
+        }
+        Version::V5 => Err(InstructionError::InvalidAccountData),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_authorize_with_seed_instruction<F>(
     invoke_context: &InvokeContext,
     instruction_context: &InstructionContext,
     vote_account: &mut BorrowedInstructionAccount,
+    is_v5_enabled: bool,
     new_authority: &Pubkey,
     authorization_type: VoteAuthorize,
     current_authority_derived_key_owner: &Pubkey,
@@ -57,8 +103,9 @@ where
             .map_err(|e| e as u64)?,
         );
     };
-    vote_state::authorize(
+    process_authorize(
         vote_account,
+        is_v5_enabled,
         new_authority,
         authorization_type,
         &expected_authority_keys,
@@ -127,8 +174,9 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         VoteInstruction::Authorize(voter_pubkey, vote_authorize) => {
             let clock =
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 1)?;
-            vote_state::authorize(
+            process_authorize(
                 &mut me,
+                is_v5_enabled,
                 &voter_pubkey,
                 vote_authorize,
                 &signers,
@@ -142,6 +190,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 invoke_context,
                 &instruction_context,
                 &mut me,
+                is_v5_enabled,
                 &args.new_authority,
                 args.authorization_type,
                 &args.current_authority_derived_key_owner,
@@ -159,6 +208,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 invoke_context,
                 &instruction_context,
                 &mut me,
+                is_v5_enabled,
                 new_authority,
                 args.authorization_type,
                 &args.current_authority_derived_key_owner,
@@ -234,8 +284,9 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             }
             let clock =
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 1)?;
-            vote_state::authorize(
+            process_authorize(
                 &mut me,
+                is_v5_enabled,
                 voter_pubkey,
                 vote_authorize,
                 &signers,

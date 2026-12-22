@@ -220,6 +220,21 @@ pub fn create_test_account_with_provided_authorized(
     .into()
 }
 
+pub fn create_versioned_test_account(version: VoteStateVersion) -> (Pubkey, Account) {
+    match version {
+        VoteStateVersion::V4 => create_test_account(),
+        VoteStateVersion::V5 => {
+            let vote_pubkey = solana_pubkey::new_rand();
+            let account = create_versioned_test_account_with_provided_authorized(
+                version,
+                &vote_pubkey,
+                &vote_pubkey,
+            );
+            (vote_pubkey, account)
+        }
+    }
+}
+
 pub fn create_versioned_test_account_with_authorized(
     version: VoteStateVersion,
 ) -> (Pubkey, Pubkey, Pubkey, Account) {

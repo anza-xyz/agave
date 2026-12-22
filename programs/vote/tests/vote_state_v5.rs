@@ -7,13 +7,18 @@ use {
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
-    solana_vote_interface::instruction::CommissionKind,
+    solana_sdk_ids::sysvar,
+    solana_vote_interface::{instruction::CommissionKind, state::VoteAuthorize},
     solana_vote_program::vote_instruction,
     test_case::test_case,
 };
 
 mod common;
 
+#[test_case(|vote, withdrawer| vote_instruction::authorize(vote, withdrawer, &Pubkey::new_unique(), VoteAuthorize::Withdrawer); "authorize")]
+#[test_case(|vote, withdrawer| vote_instruction::authorize_checked(vote, withdrawer, &Pubkey::new_unique(), VoteAuthorize::Withdrawer); "authorize_checked")]
+#[test_case(|vote, withdrawer| vote_instruction::authorize_with_seed(vote, withdrawer, &Pubkey::new_unique(), "seed", &Pubkey::new_unique(), VoteAuthorize::Withdrawer); "authorize_with_seed")]
+#[test_case(|vote, withdrawer| vote_instruction::authorize_checked_with_seed(vote, withdrawer, &Pubkey::new_unique(), "seed", &Pubkey::new_unique(), VoteAuthorize::Withdrawer); "authorize_checked_with_seed")]
 #[test_case(|vote, withdrawer| vote_instruction::update_commission(vote, withdrawer, 42); "update_commission")]
 #[test_case(|vote, withdrawer| vote_instruction::update_commission_bps(vote, withdrawer, CommissionKind::InflationRewards, 42); "update_commission_bps_inflation_rewards")]
 #[test_case(|vote, withdrawer| vote_instruction::update_commission_bps(vote, withdrawer, CommissionKind::BlockRevenue, 42); "update_commission_bps_block_revenue")]
@@ -26,9 +31,11 @@ fn test_v5_disabled(build_instruction: fn(&Pubkey, &Pubkey) -> Instruction) {
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
         create_versioned_test_account_with_authorized(VoteStateVersion::V5);
     let instruction = build_instruction(&vote_pubkey, &authorized_withdrawer);
+    // The clock and rent sysvars are left out so the harness supplies them.
     let transaction_accounts = instruction
         .accounts
         .iter()
+        .filter(|meta| meta.pubkey != sysvar::clock::id() && meta.pubkey != sysvar::rent::id())
         .map(|meta| {
             let account = if meta.pubkey == vote_pubkey {
                 vote_account.clone()

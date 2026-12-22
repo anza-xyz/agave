@@ -1,7 +1,7 @@
 use {
     common::{
-        VoteProgramFeatures, create_default_clock_account, create_sysvar_account,
-        create_test_account, deserialize_vote_state_for_test,
+        VoteProgramFeatures, VoteStateVersion, create_default_clock_account, create_sysvar_account,
+        create_versioned_test_account, deserialize_vote_state, deserialize_vote_state_for_test,
         process_instruction_with_conformance_harness,
         process_instruction_with_conformance_harness_and_cu_check,
     },
@@ -27,6 +27,7 @@ use {
             create_bls_pubkey_and_proof_of_possession,
         },
     },
+    test_case::test_case,
 };
 
 mod common;
@@ -154,10 +155,11 @@ fn test_authorize_voter() {
     instruction_accounts.pop();
 }
 
-#[test]
-fn test_authorize_voter_with_bls() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_authorize_voter_with_bls(version: VoteStateVersion) {
     agave_logger::setup();
-    let (vote_pubkey, vote_account) = create_test_account();
+    let (vote_pubkey, vote_account) = create_versioned_test_account(version);
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
@@ -194,7 +196,10 @@ fn test_authorize_voter_with_bls() {
         },
     ];
 
-    let features = VoteProgramFeatures::default();
+    let features = VoteProgramFeatures {
+        vote_state_v5: true,
+        ..Default::default()
+    };
 
     // Legacy authorization is accepted when the account has no BLS key.
     let (new_vote_pubkey, vote_account_no_bls_key) = create_test_account_no_bls_key();
@@ -230,7 +235,7 @@ fn test_authorize_voter_with_bls() {
         Ok(()),
     );
     // However, once the BLS key is set, the old instruction should be rejected
-    let (new_vote_pubkey, vote_account_with_bls_key) = create_test_account();
+    let (new_vote_pubkey, vote_account_with_bls_key) = create_versioned_test_account(version);
     let new_authorized_voter_pubkey = solana_pubkey::new_rand();
     let old_instruction_data = wincode::serialize(&VoteInstruction::Authorize(
         new_authorized_voter_pubkey,
@@ -282,11 +287,8 @@ fn test_authorize_voter_with_bls() {
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().bls_pubkey_compressed,
-        Some(bls_pubkey)
-    );
+    let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.bls_pubkey_compressed(), Some(bls_pubkey));
 
     // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
     transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
@@ -332,18 +334,16 @@ fn test_authorize_voter_with_bls() {
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
-    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().bls_pubkey_compressed,
-        Some(new_bls_pubkey)
-    );
+    let vote_state = deserialize_vote_state(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.bls_pubkey_compressed(), Some(new_bls_pubkey));
     instruction_accounts[0].is_signer = true;
     instruction_accounts.pop();
 }
 
-#[test]
-fn test_authorize_voter_with_bls_bad_proof_of_possession() {
-    let (vote_pubkey, vote_account) = create_test_account();
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_authorize_voter_with_bls_bad_proof_of_possession(version: VoteStateVersion) {
+    let (vote_pubkey, vote_account) = create_versioned_test_account(version);
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
         epoch: 1,
@@ -380,7 +380,10 @@ fn test_authorize_voter_with_bls_bad_proof_of_possession() {
         ))
         .unwrap();
         process_instruction_with_conformance_harness_and_cu_check(
-            VoteProgramFeatures::default(),
+            VoteProgramFeatures {
+                vote_state_v5: true,
+                ..Default::default()
+            },
             Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             transaction_accounts.clone(),
             Err(InstructionError::InvalidArgument),

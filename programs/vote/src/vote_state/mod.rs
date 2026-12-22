@@ -45,8 +45,10 @@ fn get_vote_state_handler_checked(
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
 /// but will implicitly withdraw authorization from the previously authorized
 /// key
-pub fn authorize<S: std::hash::BuildHasher, F>(
-    vote_account: &mut BorrowedInstructionAccount,
+#[allow(clippy::too_many_arguments)]
+pub fn authorize<S: std::hash::BuildHasher, F, T: VoteState>(
+    vote_state: &mut T,
+    vote_account_pubkey: &Pubkey,
     authorized: &Pubkey,
     vote_authorize: VoteAuthorize,
     signers: &HashSet<Pubkey, S>,
@@ -56,8 +58,6 @@ pub fn authorize<S: std::hash::BuildHasher, F>(
 where
     F: FnOnce() -> Result<(), InstructionError>,
 {
-    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
-
     match vote_authorize {
         VoteAuthorize::Voter => {
             if vote_state.has_bls_pubkey() {
@@ -65,7 +65,6 @@ where
             }
             let authorized_withdrawer_signer =
                 verify_authorized_signer(vote_state.authorized_withdrawer(), signers).is_ok();
-
             vote_state.set_new_authorized_voter(
                 authorized,
                 clock.epoch,
@@ -75,31 +74,28 @@ where
                     .ok_or(InstructionError::InvalidAccountData)?,
                 None,
                 |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
                     if authorized_withdrawer_signer {
                         Ok(())
                     } else {
                         verify_authorized_signer(&epoch_authorized_voter, signers)
                     }
                 },
-            )?;
+            )
         }
         VoteAuthorize::Withdrawer => {
-            // current authorized withdrawer must say "yay"
             verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
             vote_state.set_authorized_withdrawer(*authorized);
+            Ok(())
         }
         VoteAuthorize::VoterWithBLS(args) => {
             let authorized_withdrawer_signer =
                 verify_authorized_signer(vote_state.authorized_withdrawer(), signers).is_ok();
-
             verify_bls_proof_of_possession(
-                vote_account.get_key(),
+                vote_account_pubkey,
                 &args.bls_pubkey,
                 &args.bls_proof_of_possession,
                 consume_pop_compute_units,
             )?;
-
             vote_state.set_new_authorized_voter(
                 authorized,
                 clock.epoch,
@@ -109,18 +105,15 @@ where
                     .ok_or(InstructionError::InvalidAccountData)?,
                 Some(&args.bls_pubkey),
                 |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
                     if authorized_withdrawer_signer {
                         Ok(())
                     } else {
                         verify_authorized_signer(&epoch_authorized_voter, signers)
                     }
                 },
-            )?;
+            )
         }
     }
-
-    vote_state.set_vote_account_state(vote_account)
 }
 
 /// Update the node_pubkey, requires signature of the authorized voter
@@ -633,7 +626,7 @@ mod tests {
         }
     }
 
-    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateHandler {
+    fn vote_state_new_for_test(vote_pubkey: &Pubkey) -> VoteStateV4 {
         let auth_pubkey = solana_pubkey::new_rand();
         let vote_init = VoteInit {
             node_pubkey: solana_pubkey::new_rand(),
@@ -642,11 +635,7 @@ mod tests {
             commission: 0,
         };
         let clock = Clock::default();
-        VoteStateHandler::new_v4(VoteStateV4::new_with_defaults(
-            vote_pubkey,
-            &vote_init,
-            &clock,
-        ))
+        VoteStateV4::new_with_defaults(vote_pubkey, &vote_init, &clock)
     }
 
     #[test]
@@ -655,7 +644,7 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.epoch_credits_mut().push((0, 100, 0));
+        vote_state.epoch_credits.push((0, 100, 0));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -666,7 +655,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.epoch_credits_mut().push((1, 300, 100));
+        vote_state.epoch_credits.push((1, 300, 100));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -677,7 +666,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.epoch_credits_mut().push((2, 600, 300));
+        vote_state.epoch_credits.push((2, 600, 300));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -690,6 +679,7 @@ mod tests {
         );
 
         // Simulate an account.
+        let mut vote_state = VoteStateHandler::new_v4(vote_state);
         vote_state.set_root_slot(Some(103));
         vote_state.set_latest_vote_slot(136);
 
@@ -1358,7 +1348,7 @@ mod tests {
             VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap(),
         );
         assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, None);
-        assert!(!v4.has_bls_pubkey());
+        assert!(!v4.as_ref_v4().has_bls_pubkey());
         assert_eq!(v4.as_ref_v4().last_timestamp, last_timestamp);
     }
 }
