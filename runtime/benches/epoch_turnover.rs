@@ -88,7 +88,7 @@ fn populate_vote_accounts(
 ) {
     for vote_pubkey in vote_pubkeys.into_iter() {
         let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-        let mut vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+        let mut vote_state = VoteStateViewMut::try_new(vote_account.data_as_mut_slice()).unwrap();
 
         if external_inflation_collector {
             let commission_collector = Pubkey::new_unique();
@@ -100,7 +100,7 @@ fn populate_vote_accounts(
             bank.store_account(&commission_collector, &account);
         }
 
-        vote_state.reset_pending_delegator_rewards();
+        vote_state.reset_pending_delegator_rewards().unwrap();
         vote_state
             .increment_pending_delegator_rewards_checked(PENDING_DELEGATOR_REWARDS)
             .unwrap();

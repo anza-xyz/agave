@@ -49,6 +49,8 @@ pub enum VoteStateViewError {
     WincodeReadError(#[from] wincode::ReadError),
     #[error("serializing with wincode failed with {0}")]
     WincodeWriteError(#[from] wincode::WriteError),
+    #[error("arithmetic error")]
+    ArithmeticError,
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;

@@ -998,7 +998,7 @@ mod tests {
                 .get_account(&vote_pubkey)
                 .unwrap_or_else(|| panic!("missing vote account {vote_pubkey:?}"));
             let mut vote_state =
-                VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+                VoteStateViewMut::try_new(vote_account.data_as_mut_slice()).unwrap();
             vote_state
                 .set_inflation_rewards_commission_bps(u16::from(commission) * 100)
                 .unwrap();
