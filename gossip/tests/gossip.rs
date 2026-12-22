@@ -11,7 +11,7 @@ use {
         node::Node,
     },
     solana_keypair::Keypair,
-    solana_net_utils::SocketAddrSpace,
+    solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
     solana_perf::packet::PACKET_DATA_SIZE,
     solana_signer::Signer,
     solana_streamer::sendmmsg::{SendPktsError, multi_target_send},
@@ -87,23 +87,14 @@ fn retransmit_to(
     peers: &[&ContactInfo],
     data: &[u8],
     socket: &UdpSocket,
-    forwarded: bool,
     socket_addr_space: &SocketAddrSpace,
 ) {
     trace!("retransmit orders {}", peers.len());
-    let dests: Vec<_> = if forwarded {
-        peers
-            .iter()
-            .filter_map(|peer| peer.tvu(Protocol::UDP))
-            .filter(|addr| socket_addr_space.check(addr))
-            .collect()
-    } else {
-        peers
-            .iter()
-            .filter_map(|peer| peer.tvu(Protocol::UDP))
-            .filter(|addr| socket_addr_space.check(addr))
-            .collect()
-    };
+    let dests = peers
+        .iter()
+        .filter_map(|peer| peer.tvu(Protocol::UDP))
+        .filter(|addr| socket_addr_space.check(addr))
+        .collect::<Vec<_>>();
     if let Err(SendPktsError::IoError(ioerr)) = multi_target_send(socket, data, &dests) {
         error!(
             "retransmit_to multi_target_send error: {:?}, {} destinations",
@@ -187,7 +178,7 @@ fn gossip_rstar() {
 }
 
 #[test]
-pub fn cluster_info_retransmit() {
+fn cluster_info_retransmit() {
     agave_logger::setup();
     let exit = Arc::new(AtomicBool::new(false));
     trace!("c1:");
@@ -222,8 +213,7 @@ pub fn cluster_info_retransmit() {
     retransmit_to(
         &retransmit_peers,
         &data,
-        &tn1,
-        false,
+        &bind_to_localhost_unique().unwrap(),
         &SocketAddrSpace::Unspecified,
     );
     let res: Vec<_> = [tn1, tn2, tn3]
