@@ -62,8 +62,7 @@ const PAGE_CACHE_READ_US: u64 = 20;
 type CompletedAccount = (AccountRead, Result<AccountSharedData, AccountsFileError>);
 
 pub struct RingPrefetcher {
-    reader: RingFileReader<Pubkey>,
-    reads: ahash::HashMap<Pubkey, ReadOp>,
+    reader: RingFileReader<ReadOp>,
     completed: VecDeque<CompletedAccount>,
     /// what this pass did so far
     pass_stats: PrefetchAccountsStatsSub,
@@ -80,10 +79,6 @@ impl RingPrefetcher {
         let reader = RingFileReader::new(MAX_IN_FLIGHT)?;
         Ok(Self {
             reader,
-            reads: ahash::HashMap::with_capacity_and_hasher(
-                MAX_IN_FLIGHT as usize * 2,
-                ahash::RandomState::default(),
-            ),
             completed: VecDeque::with_capacity(MAX_IN_FLIGHT as usize),
             pass_stats: PrefetchAccountsStatsSub::default(),
             meta_entry_buffers: (0..MAX_IN_FLIGHT)
@@ -157,10 +152,8 @@ impl RingPrefetcher {
             .unwrap_or_else(|| Vec::with_capacity(META_ENTRY_BUFFER_SIZE));
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
-            Ok((read, op)) => match self.reader.try_push(read) {
-                Ok(()) => {
-                    self.reads.insert(pubkey, op);
-                }
+            Ok(read) => match self.reader.try_push(read) {
+                Ok(()) => {}
                 // the reader is full, so drop this prefetch
                 Err(read) => {
                     self.meta_entry_buffers.push(read.buf);
@@ -188,10 +181,7 @@ impl RingPrefetcher {
         }
         self.reader.submit()?;
         self.reader.reap(|read| {
-            let op = self
-                .reads
-                .remove(&read.context)
-                .expect("a read in the reader has its state");
+            let op = read.context;
             // from push to completion, so it includes time queued
             let read_us = op.pushed().elapsed().as_micros() as u64;
             Self::count_read(&mut self.pass_stats, op.is_data_read(), read_us);
@@ -202,10 +192,7 @@ impl RingPrefetcher {
                     self.completed.push_back((account, account_data));
                     None
                 }
-                Completed::NextRead(next_read, op) => {
-                    self.reads.insert(next_read.context, op);
-                    Some(next_read)
-                }
+                Completed::NextRead(next_read) => Some(next_read),
             }
         })?;
         while let Some((account, account_data)) = self.completed.pop_front() {

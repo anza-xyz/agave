@@ -10,7 +10,6 @@ use {
         accounts_file::AccountsFileError,
     },
     solana_account::AccountSharedData,
-    solana_pubkey::Pubkey,
     std::{io, os::fd::AsRawFd as _, time::Instant},
 };
 
@@ -22,12 +21,12 @@ pub struct ReadOp {
 }
 
 impl ReadOp {
-    /// A read of the account's meta entry into `buffer`. Errors if its offset is at or past the end
-    /// of the accounts.
+    /// A read of the account's meta entry into `buffer`, which carries its state. Errors if its
+    /// offset is at or past the end of the accounts.
     pub fn try_new_meta_entry_read(
         account: AccountRead,
         buffer: Vec<u8>,
-    ) -> Result<(agave_fs::Read<Pubkey>, Self), AccountsFileError> {
+    ) -> Result<agave_fs::Read<Self>, AccountsFileError> {
         let (file, file_len) = account.accessor.accounts_file().meta_entry_file();
         let fd = file.as_raw_fd();
         let file_offset = account.accessor.meta_entry_file_offset();
@@ -43,20 +42,18 @@ impl ReadOp {
             )
             .into());
         }
-        let read = agave_fs::Read {
+        Ok(agave_fs::Read {
             fd,
             offset: file_offset,
             len: read_len,
             buf: buffer,
             use_iowq_thread: false,
-            context: account.pubkey,
-        };
-        let op = Self {
-            account,
-            pushed: Instant::now(),
-            read: Read::MetaEntry(MetaEntryOp { file_offset }),
-        };
-        Ok((read, op))
+            context: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::MetaEntry(MetaEntryOp { file_offset }),
+            },
+        })
     }
 
     fn new_data_read(
@@ -72,23 +69,21 @@ impl ReadOp {
             .expect("a data entry read is of the data file")
             .0
             .as_raw_fd();
-        let read = agave_fs::Read {
+        Completed::NextRead(agave_fs::Read {
             fd,
             offset: data_offset,
             len: data_len,
             buf,
             use_iowq_thread: true,
-            context: account.pubkey,
-        };
-        let op = Self {
-            account,
-            pushed: Instant::now(),
-            read: Read::Data(DataOp {
-                account_meta,
-                data_offset,
-            }),
-        };
-        Completed::NextRead(read, op)
+            context: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::Data(DataOp {
+                    account_meta,
+                    data_offset,
+                }),
+            },
+        })
     }
 
     /// The read of the fixed portion of a split file's data entry, after its `data`
@@ -109,20 +104,18 @@ impl ReadOp {
 
         // data_entry_fixed should be after data
         let offset = data_offset + data.len() as u64;
-        let read = agave_fs::Read {
+        Completed::NextRead(agave_fs::Read {
             fd,
             offset,
             len: data_entry_fixed_size,
             buf,
             use_iowq_thread: false,
-            context: account.pubkey,
-        };
-        let op = Self {
-            account,
-            pushed: Instant::now(),
-            read: Read::DataEntryFixed(DataEntryFixedOp { account_meta, data }),
-        };
-        Completed::NextRead(read, op)
+            context: Self {
+                account,
+                pushed: Instant::now(),
+                read: Read::DataEntryFixed(DataEntryFixedOp { account_meta, data }),
+            },
+        })
     }
 
     /// Whether this reads the account's data after its meta entry
@@ -162,8 +155,8 @@ impl ReadOp {
 pub enum Completed {
     /// the account, or why it could not be read
     Account(AccountRead, Result<AccountSharedData, AccountsFileError>),
-    /// another read the account needs, and its state
-    NextRead(agave_fs::Read<Pubkey>, ReadOp),
+    /// another read the account needs
+    NextRead(agave_fs::Read<ReadOp>),
 }
 
 enum Read {
