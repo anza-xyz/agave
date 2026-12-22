@@ -124,22 +124,15 @@ where
 }
 
 /// Update the node_pubkey, requires signature of the authorized voter
-pub fn update_validator_identity<S: std::hash::BuildHasher>(
-    vote_account: &mut BorrowedInstructionAccount,
+pub fn update_validator_identity<S: std::hash::BuildHasher, T: VoteState>(
+    vote_state: &mut T,
     node_pubkey: &Pubkey,
     signers: &HashSet<Pubkey, S>,
 ) -> Result<(), InstructionError> {
-    let mut vote_state = get_vote_state_handler_checked(vote_account)?;
-
-    // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
-    // new node must say "yay"
     verify_authorized_signer(node_pubkey, signers)?;
-
     vote_state.set_node_pubkey(*node_pubkey);
-
-    vote_state.set_vote_account_state(vote_account)
+    Ok(())
 }
 
 /// Update the vote account's commission

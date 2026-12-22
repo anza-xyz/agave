@@ -19,6 +19,9 @@ pub trait VoteState {
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     fn inflation_rewards_commission_bps(&self) -> u16;
     fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16);
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    fn node_pubkey(&self) -> &Pubkey;
+    fn set_node_pubkey(&mut self, node_pubkey: Pubkey);
 }
 
 impl VoteState for VoteStateV4 {
@@ -44,6 +47,15 @@ impl VoteState for VoteStateV4 {
     fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         self.inflation_rewards_commission_bps = commission_bps;
     }
+
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    fn node_pubkey(&self) -> &Pubkey {
+        &self.node_pubkey
+    }
+
+    fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
+        self.node_pubkey = node_pubkey;
+    }
 }
 
 impl VoteState for VoteStateV5 {
@@ -68,5 +80,14 @@ impl VoteState for VoteStateV5 {
 
     fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         self.inflation_rewards_commission_bps = Commission::new(commission_bps);
+    }
+
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    fn node_pubkey(&self) -> &Pubkey {
+        &self.node_pubkey
+    }
+
+    fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
+        self.node_pubkey = node_pubkey;
     }
 }

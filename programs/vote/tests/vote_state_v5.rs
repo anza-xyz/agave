@@ -14,6 +14,7 @@ use {
 mod common;
 
 #[test_case(|vote, withdrawer| vote_instruction::update_commission(vote, withdrawer, 42); "update_commission")]
+#[test_case(|vote, withdrawer| vote_instruction::update_validator_identity(vote, withdrawer, &Pubkey::new_unique()); "update_validator_identity")]
 fn test_v5_disabled(build_instruction: fn(&Pubkey, &Pubkey) -> Instruction) {
     // Without the vote state v5 feature, V5 accounts are rejected and left
     // untouched.
