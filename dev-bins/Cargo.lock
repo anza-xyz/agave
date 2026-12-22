@@ -115,7 +115,7 @@ dependencies = [
  "agave-feature-set",
  "agave-shred-wire-format",
  "agave-transaction-view",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "bv",
  "bytes",
  "clap 4.6.1",
@@ -212,7 +212,7 @@ dependencies = [
 name = "agave-feature-set"
 version = "5.1.0-alpha.0"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "solana-epoch-schedule",
  "solana-hash",
  "solana-pubkey 4.4.0",
@@ -459,7 +459,7 @@ name = "agave-scheduling-utils"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-scheduler-bindings",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "rts-alloc",
  "solana-pubkey 4.4.0",
  "solana-transaction-error",
@@ -510,7 +510,7 @@ dependencies = [
 name = "agave-store-tool"
 version = "5.1.0-alpha.0"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "clap 2.34.0",
  "rayon",
  "solana-account",
@@ -676,13 +676,14 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if 1.0.5",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -874,7 +875,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43d68f2d516162846c1238e755a7c4d131b892b70cc70c471a8e3ca3ed818fce"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "ark-ff",
  "ark-poly",
  "ark-serialize",
@@ -938,7 +939,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "579305839da207f02b89cd1679e50e67b4331e2f9294a57693e5051b7703fe27"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "ark-ff",
  "ark-serialize",
  "ark-std",
@@ -5889,7 +5890,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "agave-fs",
  "agave-memory",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "blake3",
  "dashmap",
  "hashbrown 0.17.2",
@@ -6119,7 +6120,7 @@ dependencies = [
 name = "solana-bucket-map"
 version = "5.1.0-alpha.0"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "bv",
  "bytemuck",
  "bytemuck_derive",
@@ -6155,7 +6156,7 @@ name = "solana-builtins-default-costs"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
 ]
@@ -6384,7 +6385,7 @@ dependencies = [
  "agave-votor-transport",
  "agave-wake-channel",
  "agave-xdp",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "anyhow",
  "arc-swap",
  "arrayvec",
@@ -6504,7 +6505,7 @@ name = "solana-cost-model"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "log",
  "solana-compute-budget",
  "solana-packet",
@@ -7417,7 +7418,7 @@ name = "solana-perf"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-transaction-view",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "arc-swap",
  "bitflags 2.13.2",
  "bytes",
@@ -7867,7 +7868,7 @@ dependencies = [
  "agave-transaction-view",
  "agave-votor-messages",
  "agave-worker-pool",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "arc-swap",
  "arrayref",
  "base64 0.23.1",
@@ -7992,7 +7993,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-transaction-view",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "bytes",
  "solana-compute-budget",
  "solana-compute-budget-instruction",
@@ -8433,7 +8434,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-precompiles",
- "ahash 0.8.12",
+ "ahash 0.8.17",
  "log",
  "prost",
  "protosol",
