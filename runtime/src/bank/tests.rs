@@ -5216,7 +5216,7 @@ fn test_bank_hash_consistency() {
     // Change vote account data and replace its genesis stake account.
     let vote_pubkey = validator_keypairs[0].vote_keypair.pubkey();
     let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-    let vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+    let mut vote_state = VoteStateViewMut::try_new(vote_account.data_as_mut_slice()).unwrap();
     vote_state.increment_credits(bank.epoch(), 4).unwrap();
     bank.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 
@@ -5356,7 +5356,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
     for (validator_index, validator_keypairs) in validator_keypairs.iter().enumerate() {
         let vote_pubkey = validator_keypairs.vote_keypair.pubkey();
         let mut vote_account = bank0.get_account(&vote_pubkey).unwrap();
-        let vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+        let mut vote_state = VoteStateViewMut::try_new(vote_account.data_as_mut_slice()).unwrap();
         vote_state.increment_credits(bank0.epoch(), 42).unwrap();
         bank0.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 

@@ -16,7 +16,7 @@ use {
     },
     solana_sdk_ids::incinerator,
     solana_system_interface::program as system_program,
-    solana_vote::vote_state_view_mut::VoteStateViewMut,
+    solana_vote::{vote_state_view::VoteStateViewError, vote_state_view_mut::VoteStateViewMut},
     std::{result::Result, sync::atomic::Ordering::Relaxed},
     thiserror::Error,
 };
@@ -282,13 +282,15 @@ impl Bank {
         }
 
         let account_data = account.data_as_mut_slice();
-        let mut vote_state = VoteStateViewMut::new_v4(account_data)
+        let mut vote_state = VoteStateViewMut::try_new(account_data)
             .map_err(|_| DepositFeeError::InvalidVoteAccount)?;
 
         vote_state
             .increment_pending_delegator_rewards_checked(fees)
-            .ok_or(DepositFeeError::LamportOverflow)?;
-
+            .map_err(|err| match err {
+                VoteStateViewError::ArithmeticError => DepositFeeError::LamportOverflow,
+                _ => DepositFeeError::InvalidVoteAccount,
+            })?;
         account
             .checked_add_lamports(fees)
             .map_err(|_| DepositFeeError::LamportOverflow)?;
