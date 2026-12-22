@@ -85,7 +85,7 @@ use {
     solana_stake_interface::{self as stake, state::StakeStateV2},
     solana_system_interface::program as system_program,
     solana_transaction::sanitized::MessageHash,
-    solana_transaction_status::parse_ui_instruction,
+    solana_transaction_status::{TransactionBinaryEncoding, parse_ui_instruction},
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_vote::vote_state_view::VoteStateView,
     solana_vote_program::{
@@ -763,6 +763,7 @@ fn record_transactions(
                                 ix,
                                 &message.account_keys(),
                                 Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
+                                TransactionBinaryEncoding::Base58,
                             )
                         })
                         .collect();

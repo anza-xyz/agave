@@ -686,7 +686,8 @@ impl JsonRpcRequestProcessor {
         let Ok(Some(epoch_boundary_block)) = self
             .get_block(
                 first_confirmed_block_in_epoch,
-                Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                RpcBlockConfig::rewards_with_commitment(config.commitment),
+                TransactionBinaryEncoding::Base58,
             )
             .await
         else {
@@ -813,7 +814,8 @@ impl JsonRpcRequestProcessor {
                 let Ok(Some(block)) = self
                     .get_block(
                         slot,
-                        Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                        RpcBlockConfig::rewards_with_commitment(config.commitment),
+                        TransactionBinaryEncoding::Base58,
                     )
                     .await
                 else {
@@ -1210,23 +1212,20 @@ impl JsonRpcRequestProcessor {
             )
     }
 
-    #[allow(clippy::result_large_err)]
     pub async fn get_block(
         &self,
         slot: Slot,
-        config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+        config: RpcBlockConfig,
+        instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<UiConfirmedBlock>> {
         self.check_if_transaction_history_enabled()?;
-
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Json);
         validate_max_supported_transaction_version_for_encoding(
             encoding,
             config.max_supported_transaction_version,
         )?;
         let encoding_options = BlockEncodingOptions {
+            instruction_data_encoding,
             transaction_details: config.transaction_details.unwrap_or_default(),
             show_rewards: config.rewards.unwrap_or(true),
             max_supported_transaction_version: config.max_supported_transaction_version,
@@ -1259,12 +1258,11 @@ impl JsonRpcRequestProcessor {
                 let mut encoded_block = self
                     .runtime
                     .spawn_blocking(move || {
-                        confirmed_block
-                            .encode_with_options(encoding, encoding_options)
-                            .map_err(RpcCustomError::from)
+                        confirmed_block.encode_with_options(encoding, encoding_options)
                     })
                     .await
-                    .expect("Failed to spawn blocking task")?;
+                    .expect("Failed to spawn blocking task")
+                    .map_err(RpcCustomError::from)?;
                 if slot == 0 {
                     encoded_block.block_time = Some(self.genesis_creation_time()?);
                     encoded_block.block_height = Some(0);
@@ -1329,12 +1327,11 @@ impl JsonRpcRequestProcessor {
                         let encoded_block = self
                             .runtime
                             .spawn_blocking(move || {
-                                confirmed_block
-                                    .encode_with_options(encoding, encoding_options)
-                                    .map_err(RpcCustomError::from)
+                                confirmed_block.encode_with_options(encoding, encoding_options)
                             })
                             .await
-                            .expect("Failed to spawn blocking task")?;
+                            .expect("Failed to spawn blocking task")
+                            .map_err(RpcCustomError::from)?;
 
                         Ok(encoded_block)
                     })
@@ -1721,13 +1718,10 @@ impl JsonRpcRequestProcessor {
     pub async fn get_transaction(
         &self,
         signature: Signature,
-        config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+        config: RpcTransactionConfig,
+        instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>> {
         self.check_if_transaction_history_enabled()?;
-
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Json);
         let max_supported_transaction_version = config.max_supported_transaction_version;
         validate_max_supported_transaction_version_for_encoding(
@@ -1769,10 +1763,14 @@ impl JsonRpcRequestProcessor {
             .await
             .expect("Failed to spawn blocking task");
 
-        let encode_transaction =
-                |confirmed_tx_with_meta: ConfirmedTransactionWithStatusMeta| -> Result<EncodedConfirmedTransactionWithStatusMeta> {
-                    Ok(confirmed_tx_with_meta.encode(encoding, max_supported_transaction_version).map_err(RpcCustomError::from)?)
-                };
+        let encode_transaction = |tx: ConfirmedTransactionWithStatusMeta| {
+            tx.encode(
+                encoding,
+                instruction_data_encoding,
+                max_supported_transaction_version,
+            )
+            .map_err(|err| RpcCustomError::from(err).into())
+        };
         let is_in_confirmed_bank = |slot| {
             commitment.is_confirmed()
                 && confirmed_bank
@@ -2981,6 +2979,35 @@ pub mod rpc_full {
             UiInnerInstructions, UiLoadedAddresses, parse_ui_inner_instructions,
         },
     };
+
+    // Keep the additional wire option out of existing Rust config literals.
+    #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct InstructionDataConfig<T> {
+        #[serde(flatten)]
+        pub config: T,
+        #[serde(default = "base58")]
+        pub instruction_data_encoding: TransactionBinaryEncoding,
+    }
+
+    fn base58() -> TransactionBinaryEncoding {
+        TransactionBinaryEncoding::Base58
+    }
+
+    fn output_config<T: EncodingConfig + Default>(
+        config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<T>>>,
+    ) -> (T, TransactionBinaryEncoding) {
+        match config {
+            Some(RpcEncodingConfigWrapper::Current(Some(config))) => {
+                (config.config, config.instruction_data_encoding)
+            }
+            Some(RpcEncodingConfigWrapper::Deprecated(encoding)) => {
+                (T::new_with_encoding(&encoding), base58())
+            }
+            _ => (T::default(), base58()),
+        }
+    }
+
     #[rpc]
     pub trait Full {
         type Metadata;
@@ -3050,7 +3077,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             slot: Slot,
-            config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcBlockConfig>>>,
         ) -> BoxFuture<Result<Option<UiConfirmedBlock>>>;
 
         #[rpc(meta, name = "getBlockTime")]
@@ -3083,7 +3110,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             signature_str: String,
-            config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcTransactionConfig>>>,
         ) -> BoxFuture<Result<Option<EncodedConfirmedTransactionWithStatusMeta>>>;
 
         #[rpc(meta, name = "getSignaturesForAddress")]
@@ -3606,7 +3633,11 @@ pub mod rpc_full {
                 map_inner_instructions(info)
                     .map(|converted| match inner_instructions_encoding {
                         UiTransactionEncoding::Json => UiInnerInstructions::from(converted),
-                        _ => parse_ui_inner_instructions(converted, &account_keys),
+                        _ => parse_ui_inner_instructions(
+                            converted,
+                            &account_keys,
+                            TransactionBinaryEncoding::Base58,
+                        ),
                     })
                     .collect()
             });
@@ -3645,10 +3676,14 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             slot: Slot,
-            config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcBlockConfig>>>,
         ) -> BoxFuture<Result<Option<UiConfirmedBlock>>> {
             debug!("get_block rpc request received: {slot:?}");
-            Box::pin(async move { meta.get_block(slot, config).await })
+            let (config, instruction_data_encoding) = output_config(config);
+            Box::pin(async move {
+                meta.get_block(slot, config, instruction_data_encoding)
+                    .await
+            })
         }
 
         fn get_blocks(
@@ -3690,14 +3725,18 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             signature_str: String,
-            config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcTransactionConfig>>>,
         ) -> BoxFuture<Result<Option<EncodedConfirmedTransactionWithStatusMeta>>> {
             debug!("get_transaction rpc request received: {signature_str:?}");
             let signature = verify_signature(&signature_str);
             if let Err(err) = signature {
                 return Box::pin(future::err(err));
             }
-            Box::pin(async move { meta.get_transaction(signature.unwrap(), config).await })
+            let (config, instruction_data_encoding) = output_config(config);
+            Box::pin(async move {
+                meta.get_transaction(signature.unwrap(), config, instruction_data_encoding)
+                    .await
+            })
         }
 
         fn get_signatures_for_address(
@@ -7868,6 +7907,69 @@ pub mod tests {
         rpc.max_complete_and_rooted_transaction_status_slot
             .store(slot, Ordering::SeqCst);
         assert_eq!(parse_success_result::<Value>(get_block()), expected);
+    }
+
+    #[test]
+    fn test_instruction_data_encoding() {
+        let rpc = RpcHandler::start();
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0].to_string();
+        rpc.working_bank().freeze();
+
+        for (method, key) in [("getBlock", json!(0)), ("getTransaction", json!(signature))] {
+            let call = |config: Value| {
+                rpc.handle_request_sync(create_test_request(method, Some(json!([key, config]))))
+            };
+            let fetch = |config| parse_success_result::<Value>(call(config));
+            let legacy = fetch(json!({}));
+            let omitted: Value = parse_success_result(
+                rpc.handle_request_sync(create_test_request(method, Some(json!([key])))),
+            );
+            assert_eq!(legacy, omitted);
+            assert_eq!(legacy, fetch(json!("json")));
+            assert_eq!(legacy, fetch(json!({"instructionDataEncoding": "base58"})));
+            let opt_in = fetch(json!({"instructionDataEncoding": "base64"}));
+            let data = if method == "getBlock" {
+                "/transactions/0/transaction/message/instructions/0/data"
+            } else {
+                "/transaction/message/instructions/0/data"
+            };
+            let bytes = bs58::decode(legacy.pointer(data).unwrap().as_str().unwrap())
+                .into_vec()
+                .unwrap();
+            assert_eq!(
+                *opt_in.pointer(data).unwrap(),
+                json!([BASE64_STANDARD.encode(bytes), "base64"])
+            );
+            // The test block contains only system transfers, which parse fully.
+            for encoding in ["binary", "base58", "base64", "jsonParsed"] {
+                let original = fetch(json!({"encoding": encoding}));
+                assert_eq!(
+                    original,
+                    fetch(json!({"encoding": encoding, "instructionDataEncoding": "base64"}))
+                );
+            }
+            for invalid in [json!("json"), json!("base64+zstd"), Value::Null, json!(64)] {
+                assert_eq!(
+                    parse_failure_response(call(json!({"instructionDataEncoding": invalid}))).0,
+                    ErrorCode::InvalidParams.code()
+                );
+            }
+        }
+        for details in ["accounts", "signatures", "none"] {
+            let fetch =
+                |config| {
+                    parse_success_result::<Value>(rpc.handle_request_sync(create_test_request(
+                        "getBlock",
+                        Some(json!([0, config])),
+                    )))
+                };
+            assert_eq!(
+                fetch(json!({"transactionDetails": details})),
+                fetch(json!({
+                    "transactionDetails": details, "instructionDataEncoding": "base64"
+                }))
+            );
+        }
     }
 
     #[test]
