@@ -47,9 +47,13 @@ const MAX_IN_FLIGHT: u32 = 64;
 /// How long to wait for a completion when reads are in flight and the queue is empty. Pubkeys
 /// that arrive during the wait are not seen until it ends, so it is kept short.
 const COMPLETION_WAIT: Duration = Duration::from_micros(10);
-/// Maximum number of pubkeys a pass takes from the queue. Completions are handled whenever a read
-/// is pushed and at the end of each pass, so this bounds how long they wait behind pubkeys that
-/// push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
+/// Number of queued reads that are submitted together, with one syscall rather than one per read.
+/// On mainnet, deeper batches saved few submits, because most were then the waits of an idle pass,
+/// and at 32 and more the ring filled between submits and prefetches were dropped.
+const SUBMIT_BATCH: usize = 8;
+/// Maximum number of pubkeys a pass takes from the queue. Completions are handled every
+/// `SUBMIT_BATCH` reads and at the end of each pass, so this bounds how long they wait behind
+/// pubkeys that push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
 /// `MAX_IN_FLIGHT` reads are in flight, the prefetch of another account is dropped.
 const MAX_PUBKEYS_PER_PASS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 /// How long an idle thread waits for pubkeys before checking whether to exit
@@ -123,27 +127,37 @@ impl RingPrefetcher {
                 // nothing else to do, so wait briefly for a read to complete
                 self.reader.submit_and_wait(COMPLETION_WAIT)?;
             }
-            self.submit_and_handle_completions()?;
+            self.handle_completions()?;
             let pass_stats = mem::take(&mut self.pass_stats);
             self.stats.accumulate_sub_stats(pass_stats);
         }
         Ok(())
     }
 
-    /// Pushes a read of each account that is not cached or already being read
+    /// Pushes a read of each account that is not cached or already being read, and submits them
+    /// every `SUBMIT_BATCH` reads and at the end
     fn dispatch(&mut self, pubkeys: impl ExactSizeIterator<Item = Pubkey>) -> io::Result<()> {
         self.pass_stats.num_received += pubkeys.len() as u64;
+        let mut num_queued = 0;
         for pubkey in pubkeys {
-            if let Some(account) = self.in_flight.start(&self.db, pubkey, &mut self.pass_stats) {
-                // pushing and submitting handle completions too
-                self.push_read(account)?;
+            if let Some(account) = self.in_flight.start(&self.db, pubkey, &mut self.pass_stats)
+                && self.push_read(account)
+            {
+                num_queued += 1;
+                if num_queued == SUBMIT_BATCH {
+                    self.submit_and_handle_completions()?;
+                    num_queued = 0;
+                }
             }
+        }
+        if num_queued > 0 {
+            self.submit_and_handle_completions()?;
         }
         Ok(())
     }
 
-    /// Pushes a read of the account's meta entry
-    fn push_read(&mut self, account: AccountRead) -> io::Result<()> {
+    /// Pushes a read of the account's meta entry. Returns whether it was queued without submitting
+    fn push_read(&mut self, account: AccountRead) -> bool {
         self.pass_stats.max_in_flight = self.pass_stats.max_in_flight.max(self.in_flight.len());
         // a buffer from the pool of one per read in flight
         let buffer = self
@@ -153,33 +167,32 @@ impl RingPrefetcher {
         let (pubkey, slot) = (account.pubkey, account.slot);
         match ReadOp::try_new_meta_entry_read(account, buffer) {
             Ok(read) => match self.reader.try_push(read) {
-                Ok(()) => {}
+                Ok(()) => return true,
                 // the reader is full, so drop this prefetch
                 Err(read) => {
                     self.meta_entry_buffers.push(read.buf);
                     self.pass_stats.num_dropped_io_uring_queue_full += 1;
-                    self.in_flight
-                        .finish(&self.db, pubkey, slot, None, &mut self.pass_stats);
                 }
             },
-            Err(_) => {
-                self.pass_stats.num_past_end += 1;
-                self.in_flight
-                    .finish(&self.db, pubkey, slot, None, &mut self.pass_stats);
-            }
+            Err(_) => self.pass_stats.num_past_end += 1,
         }
-        // Submit each read as it is pushed, not at the end of the batch. A read that hits the page
-        // cache completes during its own submit, so waiting would delay it.
-        self.submit_and_handle_completions()
+        self.in_flight
+            .finish(&self.db, pubkey, slot, None, &mut self.pass_stats);
+        false
     }
 
     /// Submits queued reads, then handles every completed read. Page cache hits complete during the
     /// submit, so their accounts finish without waiting for the next pass.
     fn submit_and_handle_completions(&mut self) -> io::Result<()> {
+        self.reader.submit()?;
+        self.handle_completions()
+    }
+
+    /// Handles completions. May enqueue new reads if reads require follow-up
+    fn handle_completions(&mut self) -> io::Result<()> {
         if self.in_flight.is_empty() {
             return Ok(());
         }
-        self.reader.submit()?;
         self.reader.reap(|read| {
             let op = read.context;
             // from push to completion, so it includes time queued

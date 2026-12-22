@@ -79,30 +79,23 @@ impl<T> RingFileReader<T> {
         self.ring.submit_and_wait(1, Some(timeout)).map(|_| ())
     }
 
-    /// Pops read completions and calls on_read callback. If on_read returns another read,
-    /// the new read is enqueued.
+    /// Pops read completions and calls on_read for each. A read that on_read returns is queued
+    /// for the next `submit`.
     pub fn reap(
         &mut self,
         mut on_read: impl FnMut(Completed<T>) -> Option<Read<T>>,
     ) -> io::Result<()> {
-        loop {
-            self.ring.process_completions()?;
-            let mut pushed_next = false;
-            while let Some(completed) = self.ring.context_mut().pop_front() {
-                if let Some(next) = on_read(completed) {
-                    // the completed read's slot is free, so there is room for the next
-                    self.ring
-                        .try_push(ReadOp(Some(next)))
-                        .ok()
-                        .expect("a completed read leaves room for the next");
-                    pushed_next = true;
-                }
+        self.ring.process_completions()?;
+        while let Some(completed) = self.ring.context_mut().pop_front() {
+            if let Some(next) = on_read(completed) {
+                // the completed read's slot is free, so there is room for the next
+                self.ring
+                    .try_push(ReadOp(Some(next)))
+                    .ok()
+                    .expect("a completed read leaves room for the next");
             }
-            if !pushed_next {
-                return Ok(());
-            }
-            self.ring.submit()?;
         }
+        Ok(())
     }
 
     /// Waits for every read in flight to complete
