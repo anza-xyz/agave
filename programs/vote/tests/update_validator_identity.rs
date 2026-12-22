@@ -148,9 +148,6 @@ fn test_vote_update_validator_identity_preserves_custom_block_revenue_collector(
         Ok(()),
     );
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node_pubkey);
-    assert_eq!(
-        vote_state.as_ref_v4().block_revenue_collector,
-        block_revenue_collector,
-    );
+    assert_eq!(vote_state.node_pubkey, new_node_pubkey);
+    assert_eq!(vote_state.block_revenue_collector, block_revenue_collector,);
 }

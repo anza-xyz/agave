@@ -22,7 +22,7 @@ use {
     solana_vote_program::{
         VoteState,
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4, VoteStateVersions},
     },
 };
 
@@ -49,11 +49,14 @@ pub fn vote_state_size_of() -> usize {
     VoteStateV4::size_of()
 }
 
-pub fn deserialize_vote_state_for_test(
-    account_data: &[u8],
-    vote_pubkey: &Pubkey,
-) -> VoteStateHandler {
-    VoteStateHandler::new_v4(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+pub fn deserialize_vote_state_for_test(account_data: &[u8], vote_pubkey: &Pubkey) -> VoteStateV4 {
+    VoteStateV4::deserialize(account_data, vote_pubkey).unwrap()
+}
+
+pub fn serialize_vote_state_v4(vote_state: VoteStateV4) -> Vec<u8> {
+    let mut data = wincode::serialize(&VoteStateVersions::new_v4(vote_state)).unwrap();
+    data.resize(VoteStateV4::size_of(), 0);
+    data
 }
 
 #[derive(Clone, Copy, Debug)]

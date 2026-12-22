@@ -890,11 +890,11 @@ fn test_vote_update_commission_collector_v3_to_v4_conversion() {
         );
         let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
         assert_eq!(
-            vote_state.as_ref_v4().inflation_rewards_collector,
+            vote_state.inflation_rewards_collector,
             expected_inflation_rewards_collector,
         );
         assert_eq!(
-            vote_state.as_ref_v4().block_revenue_collector,
+            vote_state.block_revenue_collector,
             expected_block_revenue_collector,
         );
     }

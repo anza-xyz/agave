@@ -180,15 +180,29 @@ fn landed_votes_from_lockouts(lockouts: VecDeque<Lockout>) -> VecDeque<LandedVot
     lockouts.into_iter().map(|lockout| lockout.into()).collect()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
+#[allow(clippy::type_complexity)]
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        solana_clock::Clock,
+        crate::{id, state::VoteState},
+        solana_account::AccountSharedData,
+        solana_epoch_schedule::MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
+        solana_rent::Rent,
+        solana_sdk_ids::native_loader,
+        solana_transaction_context::{
+            instruction_accounts::InstructionAccount, transaction::TransactionContext,
+        },
         solana_vote_interface::{
             authorized_voters::AuthorizedVoters,
-            state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInit},
+            error::VoteError,
+            state::{
+                BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE,
+                BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteStateVersions,
+            },
         },
+        test_case::test_case,
     };
 
     /// Default block revenue commission rate in basis points (100%) per SIMD-0185.
@@ -344,5 +358,735 @@ mod tests {
             // Should be an exact copy.
             assert_eq!(vote_state_v4, initial_vote_state_v4);
         }
+    }
+
+    fn mock_transaction_context(
+        vote_pubkey: Pubkey,
+        vote_account: AccountSharedData,
+        rent: Rent,
+    ) -> TransactionContext<'static> {
+        let program_account = AccountSharedData::empty(0, &native_loader::id());
+        let mut transaction_context = TransactionContext::new(
+            vec![(id(), program_account), (vote_pubkey, vote_account)],
+            rent,
+            0,
+            0,
+            1,
+        );
+        transaction_context
+            .configure_top_level_instruction_for_tests(
+                0,
+                vec![InstructionAccount::new(1, false, true)],
+                vec![],
+            )
+            .unwrap();
+        transaction_context
+    }
+
+    fn get_max_sized_vote_state_v4() -> VoteStateV4 {
+        let mut authorized_voters = AuthorizedVoters::default();
+        for i in 0..=MAX_LEADER_SCHEDULE_EPOCH_OFFSET {
+            authorized_voters.insert(i, Pubkey::new_unique());
+        }
+
+        VoteStateV4 {
+            votes: VecDeque::from(vec![LandedVote::default(); MAX_LOCKOUT_HISTORY]),
+            root_slot: Some(u64::MAX),
+            epoch_credits: vec![(0, 0, 0); MAX_EPOCH_CREDITS_HISTORY],
+            authorized_voters,
+            bls_pubkey_compressed: Some([255; BLS_PUBLIC_KEY_COMPRESSED_SIZE]),
+            ..Default::default()
+        }
+    }
+
+    fn set_new_authorized_voter_and_assert(
+        vote_state: &mut VoteStateV4,
+        original_voter: Pubkey,
+        epoch_offset: Epoch,
+    ) {
+        let new_voter = Pubkey::new_unique();
+        // Set a new authorized voter
+        vote_state
+            .set_new_authorized_voter(&new_voter, 0, epoch_offset, None, |_| Ok(()))
+            .unwrap();
+
+        // Trying to set authorized voter for same epoch again should fail
+        assert_eq!(
+            vote_state.set_new_authorized_voter(&new_voter, 0, epoch_offset, None, |_| Ok(())),
+            Err(VoteError::TooSoonToReauthorize.into())
+        );
+
+        // Setting the same authorized voter again should succeed
+        vote_state
+            .set_new_authorized_voter(&new_voter, 2, 2 + epoch_offset, None, |_| Ok(()))
+            .unwrap();
+
+        // Set a third and fourth authorized voter
+        let new_voter2 = Pubkey::new_unique();
+        vote_state
+            .set_new_authorized_voter(&new_voter2, 3, 3 + epoch_offset, None, |_| Ok(()))
+            .unwrap();
+
+        let new_voter3 = Pubkey::new_unique();
+        vote_state
+            .set_new_authorized_voter(&new_voter3, 6, 6 + epoch_offset, None, |_| Ok(()))
+            .unwrap();
+
+        // Check can set back to original voter
+        vote_state
+            .set_new_authorized_voter(&original_voter, 9, 9 + epoch_offset, None, |_| Ok(()))
+            .unwrap();
+
+        // Run with these voters for a while, check the ranges of authorized
+        // voters is correct
+        for i in 9..epoch_offset {
+            assert_eq!(
+                get_and_update_authorized_voter(vote_state, i).unwrap(),
+                original_voter
+            );
+        }
+        for i in epoch_offset..3 + epoch_offset {
+            assert_eq!(
+                get_and_update_authorized_voter(vote_state, i).unwrap(),
+                new_voter
+            );
+        }
+        for i in 3 + epoch_offset..6 + epoch_offset {
+            assert_eq!(
+                get_and_update_authorized_voter(vote_state, i).unwrap(),
+                new_voter2
+            );
+        }
+        for i in 6 + epoch_offset..9 + epoch_offset {
+            assert_eq!(
+                get_and_update_authorized_voter(vote_state, i).unwrap(),
+                new_voter3
+            );
+        }
+        for i in 9 + epoch_offset..=10 + epoch_offset {
+            assert_eq!(
+                get_and_update_authorized_voter(vote_state, i).unwrap(),
+                original_voter
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_new_authorized_voter() {
+        let vote_pubkey = Pubkey::new_unique();
+        let original_voter = Pubkey::new_unique();
+        let epoch_offset = 15;
+
+        let vote_init = VoteInit {
+            node_pubkey: original_voter,
+            authorized_voter: original_voter,
+            authorized_withdrawer: original_voter,
+            commission: 0,
+        };
+        let clock = Clock::default();
+
+        let mut vote_state = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
+
+        set_new_authorized_voter_and_assert(&mut vote_state, original_voter, epoch_offset);
+
+        {
+            let voter_a = Pubkey::new_unique();
+            let voter_b = Pubkey::new_unique();
+
+            let mut v4 = VoteStateV4 {
+                authorized_voters: AuthorizedVoters::new(0, Pubkey::new_unique()),
+                ..Default::default()
+            };
+            v4.set_new_authorized_voter(&voter_a, 0, 10, None, |_| Ok(()))
+                .unwrap();
+            v4.set_new_authorized_voter(&voter_b, 0, 5, None, |_| Ok(()))
+                .unwrap();
+        }
+    }
+
+    fn assert_authorized_voter_is_locked_within_epoch(
+        vote_state: &mut VoteStateV4,
+        original_voter: &Pubkey,
+    ) {
+        // Test that it's not possible to set a new authorized
+        // voter within the same epoch, even if none has been
+        // explicitly set before
+        let new_voter = Pubkey::new_unique();
+        assert_eq!(
+            vote_state.set_new_authorized_voter(&new_voter, 1, 1, None, |_| Ok(())),
+            Err(VoteError::TooSoonToReauthorize.into())
+        );
+        assert_eq!(
+            vote_state.authorized_voters.get_authorized_voter(1),
+            Some(*original_voter)
+        );
+        // Set a new authorized voter for a future epoch
+        assert_eq!(
+            vote_state.set_new_authorized_voter(&new_voter, 1, 2, None, |_| Ok(())),
+            Ok(())
+        );
+        // Test that it's not possible to set a new authorized
+        // voter within the same epoch, even if none has been
+        // explicitly set before
+        assert_eq!(
+            vote_state.set_new_authorized_voter(original_voter, 3, 3, None, |_| Ok(())),
+            Err(VoteError::TooSoonToReauthorize.into())
+        );
+        assert_eq!(
+            vote_state.authorized_voters.get_authorized_voter(3),
+            Some(new_voter)
+        );
+    }
+
+    #[test]
+    fn test_authorized_voter_is_locked_within_epoch() {
+        let vote_pubkey = Pubkey::new_unique();
+        let original_voter = Pubkey::new_unique();
+
+        let vote_init = VoteInit {
+            node_pubkey: original_voter,
+            authorized_voter: original_voter,
+            authorized_withdrawer: original_voter,
+            commission: 0,
+        };
+        let clock = Clock::default();
+
+        let mut vote_state = VoteStateV4::new_with_defaults(&vote_pubkey, &vote_init, &clock);
+        assert_authorized_voter_is_locked_within_epoch(&mut vote_state, &original_voter);
+    }
+
+    #[test]
+    fn test_get_and_update_authorized_voter() {
+        let vote_pubkey = Pubkey::new_unique();
+        let original_voter = Pubkey::new_unique();
+        let mut vote_state = VoteStateV4::new_with_defaults(
+            &vote_pubkey,
+            &VoteInit {
+                node_pubkey: original_voter,
+                authorized_voter: original_voter,
+                authorized_withdrawer: original_voter,
+                commission: 0,
+            },
+            &Clock::default(),
+        );
+
+        // Run the same exercise as the v3 test to start.
+
+        assert_eq!(vote_state.authorized_voters.len(), 1);
+        assert_eq!(
+            *vote_state.authorized_voters.first().unwrap().1,
+            original_voter
+        );
+
+        // If no new authorized voter was set, the same authorized voter
+        // is locked into the next epoch
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 1).unwrap(),
+            original_voter
+        );
+
+        // Try to get the authorized voter for epoch 5, implies
+        // the authorized voter for epochs 1-4 were unchanged
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 5).unwrap(),
+            original_voter
+        );
+
+        // Just like with the v3 tests, authorized voters for epochs 0..5 should
+        // be purged, but only because we didn't cache an entry for current - 1.
+        assert_eq!(vote_state.authorized_voters.len(), 1);
+        for i in 0..5 {
+            assert!(
+                vote_state
+                    .authorized_voters
+                    .get_authorized_voter(i)
+                    .is_none()
+            );
+        }
+
+        // Say we're in epoch 7. Cache entries for both epochs 6 and 7.
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 6).unwrap(),
+            original_voter
+        );
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 7).unwrap(),
+            original_voter
+        );
+
+        // Now we should have length 2.
+        assert_eq!(vote_state.authorized_voters.len(), 2);
+
+        // 0..=5 should still be purged.
+        for i in 0..=5 {
+            assert!(
+                vote_state
+                    .authorized_voters
+                    .get_authorized_voter(i)
+                    .is_none()
+            );
+        }
+
+        // Set an authorized voter change at epoch 9.
+        let new_authorized_voter = Pubkey::new_unique();
+        vote_state
+            .set_new_authorized_voter(&new_authorized_voter, 7, 9, None, |_| Ok(()))
+            .unwrap();
+
+        // Try to get the authorized voter for epoch 8, unchanged
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 8).unwrap(),
+            original_voter
+        );
+
+        // Try to get the authorized voter for epoch 9 and onwards, should
+        // be the new authorized voter
+        for i in 9..12 {
+            assert_eq!(
+                get_and_update_authorized_voter(&mut vote_state, i).unwrap(),
+                new_authorized_voter
+            );
+        }
+        assert_eq!(vote_state.authorized_voters.len(), 2);
+
+        // If we skip a few epochs ahead, only the current epoch is retained.
+        assert_eq!(
+            get_and_update_authorized_voter(&mut vote_state, 15).unwrap(),
+            new_authorized_voter
+        );
+        assert_eq!(vote_state.authorized_voters.len(), 1);
+
+        // V4 purge boundary: at epoch 11 with voter set at epoch 10,
+        // V4 retains epoch 10 (purge range 0..10) while V3 would not.
+        {
+            let voter_10 = Pubkey::new_unique();
+            let voter_15 = Pubkey::new_unique();
+            let mut v4 = VoteStateV4 {
+                authorized_voters: AuthorizedVoters::new(0, Pubkey::new_unique()),
+                ..Default::default()
+            };
+            v4.authorized_voters.insert(10, voter_10);
+            v4.authorized_voters.insert(15, voter_15);
+            let v4_voter = get_and_update_authorized_voter(&mut v4, 11).unwrap();
+            assert_eq!(v4_voter, voter_10);
+            // V4 purge range 0..10: epoch 10 retained.
+            assert!(v4.authorized_voters.get_authorized_voter(10).is_some());
+        }
+
+        // Epoch 0: saturating_sub(1) = 0, purge range 0..0 is empty.
+        {
+            let voter = Pubkey::new_unique();
+            let mut v4 = VoteStateV4 {
+                authorized_voters: AuthorizedVoters::new(0, voter),
+                ..Default::default()
+            };
+            let result = get_and_update_authorized_voter(&mut v4, 0).unwrap();
+            assert_eq!(result, voter);
+            assert!(!v4.authorized_voters.is_empty());
+        }
+    }
+
+    #[test_case(
+        VoteStateV4::size_of(),
+        get_max_sized_vote_state_v4(),
+        |vote_state, data| {
+            let versioned = VoteStateVersions::new_v4(vote_state);
+            VoteStateV4::serialize(&versioned, data).unwrap();
+        };
+        "VoteStateV4"
+    )]
+    fn test_vote_state_max_size(
+        max_size: usize,
+        mut vote_state: VoteStateV4,
+        verify_serialize: fn(VoteStateV4, &mut [u8]),
+    ) {
+        let mut max_sized_data = vec![0; max_size];
+        let (start_leader_schedule_epoch, _) = vote_state.authorized_voters.last().unwrap();
+        let start_current_epoch =
+            start_leader_schedule_epoch - MAX_LEADER_SCHEDULE_EPOCH_OFFSET + 1;
+
+        for i in start_current_epoch..start_current_epoch + 2 * MAX_LEADER_SCHEDULE_EPOCH_OFFSET {
+            vote_state
+                .set_new_authorized_voter(
+                    &Pubkey::new_unique(),
+                    i,
+                    i + MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+            verify_serialize(vote_state.clone(), &mut max_sized_data);
+        }
+    }
+
+    fn init_vote_account_state_v4_and_assert(
+        vote_pubkey: Pubkey,
+        vote_account: AccountSharedData,
+        vote_init: &VoteInit,
+        clock: &Clock,
+        rent: Rent,
+        expected_result: Result<(), InstructionError>,
+    ) {
+        let transaction_context = mock_transaction_context(vote_pubkey, vote_account, rent);
+        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
+        let mut vote_account = instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap();
+
+        // Initialize.
+        let result = init_v4_account(&mut vote_account, vote_init, clock);
+        assert_eq!(result, expected_result);
+
+        if result.is_ok() {
+            let vote_state_versions = vote_account.get_state::<VoteStateVersions>().unwrap();
+            assert!(matches!(vote_state_versions, VoteStateVersions::V4(_)));
+            assert!(!vote_state_versions.is_uninitialized());
+
+            // Verify fields.
+            if let VoteStateVersions::V4(v4) = vote_state_versions {
+                assert_eq!(v4.node_pubkey, vote_init.node_pubkey);
+                assert_eq!(
+                    v4.authorized_voters.get_authorized_voter(clock.epoch),
+                    Some(vote_init.authorized_voter)
+                );
+                assert_eq!(v4.authorized_withdrawer, vote_init.authorized_withdrawer);
+                assert_eq!(
+                    v4.inflation_rewards_commission_bps,
+                    (vote_init.commission as u16) * 100
+                );
+
+                // SIMD-0185 fields
+                assert_eq!(v4.inflation_rewards_collector, vote_pubkey);
+                assert_eq!(v4.block_revenue_collector, vote_init.node_pubkey);
+                assert_eq!(
+                    v4.block_revenue_commission_bps,
+                    DEFAULT_BLOCK_REVENUE_COMMISSION_BPS
+                );
+
+                // Fields that should be default
+                assert_eq!(v4.pending_delegator_rewards, 0);
+                assert_eq!(v4.bls_pubkey_compressed, None);
+                assert!(v4.votes.is_empty());
+                assert_eq!(v4.root_slot, None);
+                assert!(v4.epoch_credits.is_empty());
+                assert_eq!(v4.last_timestamp, BlockTimestamp::default());
+            } else {
+                panic!("should be v4");
+            }
+        }
+    }
+
+    #[test]
+    fn test_init_vote_account_state_v4() {
+        let vote_pubkey = Pubkey::new_unique();
+        let vote_init = VoteInit {
+            node_pubkey: Pubkey::new_unique(),
+            authorized_voter: Pubkey::new_unique(),
+            authorized_withdrawer: Pubkey::new_unique(),
+            commission: 5,
+        };
+        let clock = Clock::default();
+        let rent = Rent::default();
+
+        // First create a vote account that's too small for v4.
+        let v1_14_11_size = VoteState1_14_11::size_of();
+        let lamports = rent.minimum_balance(v1_14_11_size);
+        let vote_account =
+            AccountSharedData::new_with_data(lamports, vec![0; v1_14_11_size], &id());
+
+        // Initialize - should fail.
+        init_vote_account_state_v4_and_assert(
+            vote_pubkey,
+            vote_account,
+            &vote_init,
+            &clock,
+            rent.clone(),
+            Err(InstructionError::AccountNotRentExempt),
+        );
+
+        // Create a vote account that's too small for v4, but has enough
+        // lamports for resize.
+        let v4_size = VoteStateV4::size_of();
+        let lamports = rent.minimum_balance(v4_size);
+        let vote_account =
+            AccountSharedData::new_with_data(lamports, vec![0; v1_14_11_size], &id());
+
+        // Initialize - should resize and create v4.
+        init_vote_account_state_v4_and_assert(
+            vote_pubkey,
+            vote_account,
+            &vote_init,
+            &clock,
+            rent.clone(),
+            Ok(()),
+        );
+
+        // Now create a vote account that's large enough for v4.
+        let lamports = rent.minimum_balance(v4_size);
+        let vote_account = AccountSharedData::new_with_data(lamports, vec![0; v4_size], &id());
+
+        // Initialize - should create v4.
+        init_vote_account_state_v4_and_assert(
+            vote_pubkey,
+            vote_account,
+            &vote_init,
+            &clock,
+            rent,
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn test_v4_migration_with_pre_existing_voters() {
+        // Verify V4 purge rules apply to the migrated voter map from
+        // both V1_14_11 and V3.
+        let vote_pubkey = Pubkey::new_unique();
+        let voter_5 = Pubkey::new_unique();
+        let voter_7 = Pubkey::new_unique();
+        let voter_9 = Pubkey::new_unique();
+
+        let build_voters = || {
+            let mut voters = AuthorizedVoters::new(0, Pubkey::new_unique());
+            voters.insert(5, voter_5);
+            voters.insert(7, voter_7);
+            voters.insert(9, voter_9);
+            voters
+        };
+
+        let assert_purge = |vote_state: &mut VoteStateV4| {
+            // Advance to epoch 10. V4 purge range 0..9.
+            let voter = get_and_update_authorized_voter(vote_state, 10).unwrap();
+            assert_eq!(voter, voter_9);
+            assert!(
+                vote_state
+                    .authorized_voters
+                    .get_authorized_voter(9)
+                    .is_some()
+            );
+            assert!(
+                vote_state
+                    .authorized_voters
+                    .get_authorized_voter(7)
+                    .is_none()
+            );
+            assert!(
+                vote_state
+                    .authorized_voters
+                    .get_authorized_voter(5)
+                    .is_none()
+            );
+        };
+
+        // V1_14_11 → V4
+        {
+            let v1 = VoteState1_14_11 {
+                authorized_voters: build_voters(),
+                ..Default::default()
+            };
+            let versioned = VoteStateVersionsInline::V1_14_11(v1);
+            let mut v4 = try_convert_to_vote_state_v4(versioned, &vote_pubkey).unwrap();
+            assert_purge(&mut v4);
+        }
+
+        // V3 → V4
+        {
+            let v3 = VoteStateV3 {
+                authorized_voters: build_voters(),
+                ..Default::default()
+            };
+            let versioned = VoteStateVersionsInline::V3(v3);
+            let mut v4 = try_convert_to_vote_state_v4(versioned, &vote_pubkey).unwrap();
+            assert_purge(&mut v4);
+        }
+    }
+
+    #[test]
+    fn test_v3_v4_size_equality() {
+        let v3_size = VoteStateV3::size_of();
+        let v4_size = VoteStateV4::size_of();
+        assert_eq!(v3_size, v4_size, "V3 and V4 should have the same size");
+    }
+
+    #[test_case(
+        VoteState1_14_11::size_of(),
+        false,
+        Err(InstructionError::AccountNotRentExempt);
+        "v1_14_11 size insufficient lamports - no fallback"
+    )]
+    #[test_case(
+        VoteState1_14_11::size_of(),
+        true,
+        Ok(());
+        "v1_14_11 size sufficient lamports - resize and succeed"
+    )]
+    #[test_case(
+        VoteStateV4::size_of(),
+        true,
+        Ok(());
+        "v4 properly sized with rent-exempt lamports - succeed"
+    )]
+    fn test_v4_resize_behavior(
+        account_size: usize,
+        sufficient_lamports: bool,
+        expected_result: Result<(), InstructionError>,
+    ) {
+        let vote_pubkey = Pubkey::new_unique();
+        let node_pubkey = Pubkey::new_unique();
+        let authorized_voter = Pubkey::new_unique();
+        let authorized_withdrawer = Pubkey::new_unique();
+        let rent = Rent::default();
+
+        let vote_init = VoteInit {
+            node_pubkey,
+            authorized_voter,
+            authorized_withdrawer,
+            commission: 42,
+        };
+
+        let lamports = if sufficient_lamports {
+            rent.minimum_balance(VoteStateV4::size_of())
+        } else {
+            rent.minimum_balance(account_size)
+        };
+
+        let vote_account = AccountSharedData::new_with_data(lamports, vec![0; account_size], &id());
+
+        let transaction_context = mock_transaction_context(vote_pubkey, vote_account, rent);
+        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
+        let mut vote_account_borrowed = instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap();
+
+        let result = init_v4_account(&mut vote_account_borrowed, &vote_init, &Clock::default());
+
+        assert_eq!(result, expected_result);
+    }
+
+    #[test]
+    fn test_get_and_update_authorized_voter_v4_with_bls() {
+        let vote_pubkey = Pubkey::new_unique();
+        let original_voter = Pubkey::new_unique();
+        let mut vote_state = VoteStateV4::new_with_defaults(
+            &vote_pubkey,
+            &VoteInit {
+                node_pubkey: original_voter,
+                authorized_voter: original_voter,
+                authorized_withdrawer: original_voter,
+                commission: 0,
+            },
+            &Clock::default(),
+        );
+
+        // It has some initial authorized voter but no BLS pubkey.
+        assert_eq!(vote_state.authorized_voters.len(), 1);
+        assert_eq!(
+            *vote_state.authorized_voters.first().unwrap().1,
+            original_voter
+        );
+        assert!(!vote_state.has_bls_pubkey());
+
+        // Update authorized voter with BLS pubkey.
+        let new_voter = Pubkey::new_unique();
+        let bls_pubkey_compressed = [3u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
+        vote_state
+            .set_new_authorized_voter(&new_voter, 0, 1, Some(&bls_pubkey_compressed), |_| Ok(()))
+            .unwrap();
+        assert_eq!(vote_state.authorized_voters.len(), 2);
+        assert_eq!(*vote_state.authorized_voters.last().unwrap().1, new_voter);
+        assert_eq!(
+            vote_state.bls_pubkey_compressed,
+            Some(bls_pubkey_compressed)
+        );
+        assert!(vote_state.has_bls_pubkey());
+
+        // Now update authorized voter again with another BLS pubkey.
+        let newer_voter = Pubkey::new_unique();
+        let newer_bls_pubkey_compressed = [7u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
+        vote_state
+            .set_new_authorized_voter(
+                &newer_voter,
+                1,
+                2,
+                Some(&newer_bls_pubkey_compressed),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(vote_state.authorized_voters.len(), 3);
+        assert_eq!(*vote_state.authorized_voters.last().unwrap().1, newer_voter);
+        assert_eq!(
+            vote_state.bls_pubkey_compressed,
+            Some(newer_bls_pubkey_compressed)
+        );
+        assert!(vote_state.has_bls_pubkey());
+    }
+
+    #[test]
+    fn test_init_vote_account_state_v2() {
+        let vote_pubkey = Pubkey::new_unique();
+        let inflation_rewards_collector = Pubkey::new_unique();
+        let block_revenue_collector = Pubkey::new_unique();
+        let vote_init = VoteInitV2 {
+            node_pubkey: Pubkey::new_unique(),
+            authorized_voter: Pubkey::new_unique(),
+            authorized_voter_bls_pubkey: [7u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            authorized_voter_bls_proof_of_possession: [8u8;
+                BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+            authorized_withdrawer: Pubkey::new_unique(),
+            inflation_rewards_commission_bps: 1_234,
+            block_revenue_commission_bps: 5_678,
+        };
+        let clock = Clock::default();
+        let rent = Rent::default();
+
+        let v4_size = VoteStateV4::size_of();
+        let lamports = rent.minimum_balance(v4_size);
+        let vote_account = AccountSharedData::new_with_data(lamports, vec![0; v4_size], &id());
+
+        let transaction_context = mock_transaction_context(vote_pubkey, vote_account, rent);
+        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
+        let mut vote_account = instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap();
+
+        init_v4_account_with_collectors(
+            &mut vote_account,
+            &vote_init,
+            &inflation_rewards_collector,
+            &block_revenue_collector,
+            &clock,
+        )
+        .unwrap();
+
+        let VoteStateVersions::V4(v4) = vote_account.get_state::<VoteStateVersions>().unwrap()
+        else {
+            panic!("should be v4");
+        };
+
+        assert_eq!(v4.node_pubkey, vote_init.node_pubkey);
+        assert_eq!(
+            v4.authorized_voters.get_authorized_voter(clock.epoch),
+            Some(vote_init.authorized_voter),
+        );
+        assert_eq!(v4.authorized_withdrawer, vote_init.authorized_withdrawer);
+        assert_eq!(
+            v4.bls_pubkey_compressed,
+            Some(vote_init.authorized_voter_bls_pubkey),
+        );
+        assert_eq!(
+            v4.inflation_rewards_commission_bps,
+            vote_init.inflation_rewards_commission_bps,
+        );
+        assert_eq!(
+            v4.block_revenue_commission_bps,
+            vote_init.block_revenue_commission_bps,
+        );
+        assert_eq!(v4.inflation_rewards_collector, inflation_rewards_collector);
+        assert_eq!(v4.block_revenue_collector, block_revenue_collector);
+        assert_eq!(v4.pending_delegator_rewards, 0);
+        assert!(v4.votes.is_empty());
+        assert_eq!(v4.root_slot, None);
+        assert!(v4.epoch_credits.is_empty());
+        assert_eq!(v4.last_timestamp, BlockTimestamp::default());
     }
 }

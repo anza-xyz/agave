@@ -1,8 +1,6 @@
 //! Vote state, vote program
 //! Receive and processes votes from validators
 
-pub mod handler;
-
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
     crate::state::{
@@ -447,8 +445,7 @@ pub fn create_bls_proof_of_possession(
 mod tests {
     use {
         super::*,
-        crate::state::v4::deserialize_into_v4,
-        handler::VoteStateHandler,
+        crate::state::v4::{deserialize_into_v4, serialize_v4_checked},
         solana_account::{AccountSharedData, ReadableAccount},
         solana_transaction_context::{
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
@@ -587,25 +584,23 @@ mod tests {
         );
 
         // Simulate an account.
-        let mut vote_state = VoteStateHandler::new_v4(vote_state);
-        vote_state.set_root_slot(Some(103));
-        vote_state.set_latest_vote_slot(136);
+        vote_state.root_slot = Some(103);
+        vote_state.votes = VecDeque::from([LandedVote {
+            lockout: Lockout::new(136),
+            latency: 0,
+        }]);
 
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
-            node_pubkey: vote_state.as_ref_v4().node_pubkey,
-            authorized_withdrawer: vote_state.as_ref_v4().authorized_withdrawer,
-            commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
-            votes: vote_state
-                .latest_vote_slot()
-                .map(Lockout::new)
-                .into_iter()
-                .collect(),
-            root_slot: vote_state.root_slot(),
-            authorized_voters: vote_state.authorized_voters().clone(),
-            epoch_credits: vote_state.as_ref_v4().epoch_credits.clone(),
-            last_timestamp: vote_state.last_timestamp().clone(),
+            node_pubkey: vote_state.node_pubkey,
+            authorized_withdrawer: vote_state.authorized_withdrawer,
+            commission: (vote_state.inflation_rewards_commission_bps / 100) as u8,
+            votes: vote_state.votes.iter().map(|vote| vote.lockout).collect(),
+            root_slot: vote_state.root_slot,
+            authorized_voters: vote_state.authorized_voters.clone(),
+            epoch_credits: vote_state.epoch_credits.clone(),
+            last_timestamp: vote_state.last_timestamp.clone(),
             prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
         let version1_14_11_serialized =
@@ -646,8 +641,7 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V1_14_11(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
+        let converted_vote_state = deserialize_into_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -658,15 +652,12 @@ mod tests {
         // enough lamports for V1_14_11.
         // V4 will throw an error.
         assert_eq!(
-            vote_state
-                .clone()
-                .set_vote_account_state(&mut borrowed_account),
+            serialize_v4_checked(&mut borrowed_account, &vote_state),
             Err(InstructionError::AccountNotRentExempt)
         );
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
+        let converted_vote_state = deserialize_into_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -680,9 +671,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            vote_state
-                .clone()
-                .set_vote_account_state(&mut borrowed_account),
+            serialize_v4_checked(&mut borrowed_account, &vote_state),
             Ok(())
         );
 
@@ -691,8 +680,7 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V4(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state =
-            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
+        let converted_vote_state = deserialize_into_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
@@ -946,7 +934,7 @@ mod tests {
         // V4 deserializer must ignore trailing bytes left over from a
         // V3 to V4 conversion in a fixed-size account buffer.
         //
-        // The conversion and serialization is driven through the handler, ie.
+        // The conversion and serialization is driven through the program, ie.
         // `deserialize_into_v4`/`try_convert_to_vote_state_v4`.
         //
         // We conduct this test through `deserialize_into_v4` to
@@ -969,7 +957,7 @@ mod tests {
         let mut vote_account_data = vec![0u8; buf_size];
         wincode::serialize_into(&mut vote_account_data[..], &v3_versioned).unwrap();
 
-        // Drive V3 to V4 conversion through the program handler.
+        // Drive V3 to V4 conversion through the program.
         let rent = Rent::default();
         let lamports = rent.minimum_balance(buf_size) + 1_000_000;
         let vote_account = AccountSharedData::new_with_data(lamports, vote_account_data, &id());
@@ -983,11 +971,11 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // `deserialize_into_v4` triggers the full deser -> conversion
-        // path; `set_vote_account_state` writes it back.
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        // path; `serialize_v4_checked` writes it back.
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
-        // Inspect raw account data written by the handler.
+        // Inspect raw account data written by the program.
         let account_data = borrowed.get_data();
         let v4_serialized_len = {
             let v4 = VoteStateV4::deserialize(account_data, &vote_pubkey).unwrap();
@@ -1014,11 +1002,11 @@ mod tests {
         assert_eq!(deserialized.last_timestamp, last_timestamp);
 
         // Fill the trailing region with non-zero garbage, then round-trip
-        // through the handler again to verify the program handles it.
+        // through the program again to verify it handles it.
         borrowed.get_data_mut().unwrap()[v4_serialized_len..].fill(0xDE);
 
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
         assert_eq!(deserialized.node_pubkey, node_pubkey);
@@ -1037,16 +1025,16 @@ mod tests {
     #[test]
     fn test_v3_to_v4_trailing_bytes_shrink_and_regrow() {
         // Exercises the full lifecycle of trailing-byte behavior in a
-        // fixed-size account buffer, driven through the program handlers
-        // `deserialize_into_v4` and `set_vote_account_state`:
+        // fixed-size account buffer, driven through
+        // `deserialize_into_v4` and `serialize_v4_checked`:
         // * Step 1: Start with a max-size V3 state (all collections full).
-        // * Step 2: Convert V3 -> V4 via the handler. V4's serialized form
+        // * Step 2: Convert V3 -> V4 via the program. V4's serialized form
         //           is smaller, leaving trailing garbage.
         // * Step 3: Clear all votes, simulating the extreme case of a
         //           validator whose entire tower has expired, which shrinks
         //           the v4 vote state.
         // * Step 4: Re-add votes incrementally, round-tripping through the
-        //           handler each time to verify the program handles the
+        //           program each time to verify the program handles the
         //           growing serialized region over stale trailing bytes.
 
         let vote_pubkey = solana_pubkey::new_rand();
@@ -1079,9 +1067,9 @@ mod tests {
         let ix = transaction_context.get_next_instruction_context().unwrap();
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
-        // Step 2: V3 -> V4 conversion via the handler.
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        // Step 2: V3 -> V4 conversion via the program.
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
         let v4_after_convert = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
         let v4_serialized_len =
@@ -1138,9 +1126,9 @@ mod tests {
              {trailing_len_after_convert}",
         );
 
-        // Round-trip through the handler with the stale bytes.
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        // Round-trip through the program with the stale bytes.
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
         assert!(deserialized.votes.is_empty(),);
@@ -1151,11 +1139,11 @@ mod tests {
         // Step 3b: Fill trailing with explicit garbage and round-trip again.
         //
         // Overwrite the trailing region with a non-zero pattern to verify
-        // the handler is not sensitive to arbitrary trailing content.
+        // the program is not sensitive to arbitrary trailing content.
         borrowed.get_data_mut().unwrap()[v4_empty_serialized_len..].fill(0xCD);
 
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
         assert!(deserialized.votes.is_empty());
@@ -1166,7 +1154,7 @@ mod tests {
         // Step 4: Re-add votes, growing the serialized region.
         //
         // Incrementally add votes back, writing each state and filling
-        // trailing with garbage, then round-tripping through the handler
+        // trailing with garbage, then round-tripping through the program
         // to verify it handles the growing data region correctly.
         let mut v4_regrowing = v4_empty_votes;
         for i in 0..MAX_LOCKOUT_HISTORY {
@@ -1194,9 +1182,9 @@ mod tests {
                 borrowed.get_data_mut().unwrap()[current_serialized_len..].fill(0xEF);
             }
 
-            // Round-trip through the handler to verify.
-            let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-            vote_state.set_vote_account_state(&mut borrowed).unwrap();
+            // Round-trip through the program to verify.
+            let vote_state = deserialize_into_v4(&borrowed).unwrap();
+            serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
             let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
             assert_eq!(
@@ -1251,15 +1239,13 @@ mod tests {
         let ix = transaction_context.get_next_instruction_context().unwrap();
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
-        // Drive conversion through the handler.
-        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
-        vote_state.set_vote_account_state(&mut borrowed).unwrap();
+        // Drive conversion through the instruction path.
+        let vote_state = deserialize_into_v4(&borrowed).unwrap();
+        serialize_v4_checked(&mut borrowed, &vote_state).unwrap();
 
-        let v4 = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap(),
-        );
-        assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, None);
-        assert!(!v4.as_ref_v4().has_bls_pubkey());
-        assert_eq!(v4.as_ref_v4().last_timestamp, last_timestamp);
+        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
+        assert_eq!(v4.bls_pubkey_compressed, None);
+        assert!(!v4.has_bls_pubkey());
+        assert_eq!(v4.last_timestamp, last_timestamp);
     }
 }

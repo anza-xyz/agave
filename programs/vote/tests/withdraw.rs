@@ -3,7 +3,7 @@ use {
         VoteProgramFeatures, VoteStateVersion, create_default_clock_account,
         create_default_rent_account, create_sysvar_account, create_versioned_test_account,
         create_versioned_test_account_with_authorized,
-        process_instruction_with_conformance_harness, vote_state_size_of,
+        process_instruction_with_conformance_harness, serialize_vote_state_v4, vote_state_size_of,
     },
     solana_account::{Account, ReadableAccount, WritableAccount},
     solana_clock::Clock,
@@ -19,7 +19,6 @@ use {
         vote_instruction::VoteInstruction,
         vote_state::{
             VoteAuthorize, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions,
-            handler::VoteStateHandler,
         },
     },
     test_case::test_case,
@@ -64,8 +63,7 @@ fn create_test_account_with_epoch_credits(
                 previous_epoch_credits = current_epoch_credits;
             }
 
-            let vote_state = VoteStateHandler::new_v4(v4);
-            let account = Account::new_with_data(lamports, vote_state.serialize(), &id());
+            let account = Account::new_with_data(lamports, serialize_vote_state_v4(v4), &id());
 
             (vote_pubkey, account)
         }
@@ -97,7 +95,7 @@ fn set_pending_delegator_rewards(
             let mut vote_state =
                 VoteStateV4::deserialize(vote_account.data(), vote_pubkey).unwrap();
             vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+            vote_account.data = serialize_vote_state_v4(vote_state);
         }
         VoteStateVersion::V5 => {
             let mut vote_state =
