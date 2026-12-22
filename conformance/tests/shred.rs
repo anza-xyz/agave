@@ -115,13 +115,17 @@ fn test_recovers_fec_set_and_resets_cached_blockstore() {
 
 #[test]
 fn test_reports_contiguous_fec_sets_without_merkle_chaining() {
-    // Each set has a zero chained root. Only the gap should stop reporting.
     let step = DATA_SHREDS_PER_FEC_BLOCK as u32;
     let shreds = [0, step, 3 * step]
         .into_iter()
         .flat_map(|index| make_recoverable_fec_set(33, 32, index).0)
         .collect();
-    let sets = execute_shred_parse(&context_at_root(32, shreds)).fec_set_results;
+    let effects = execute_shred_parse(&context_at_root(32, shreds));
+    assert_eq!(
+        effects.block_parse_result,
+        BlockParseResult::Accepted as i32
+    );
+    let sets = effects.fec_set_results;
     assert_eq!(sets.len(), 2);
     assert_eq!(sets[0].fec_set_index, 0);
     assert_eq!(sets[1].fec_set_index, step);
