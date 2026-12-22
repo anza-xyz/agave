@@ -5192,9 +5192,13 @@ mod tests {
             assert_access_violation!(result, result_addr, size_of::<LeaderInfo>() as u64);
             assert_eq!(entries, [LeaderInfo::default(); 2]);
 
-            // With nothing to write, the same addresses are never accessed.
-            let (result, ..) = call_get_leaders(result_addr, 0, writable, 110);
+            // With nothing to write, the same addresses are never accessed, and
+            // only the base cost is charged.
+            let compute_cost = SVMTransactionExecutionCost::default();
+            let base_cost = compute_cost.sysvar_base_cost + compute_cost.mem_op_base_cost;
+            let (result, _, remaining) = call_get_leaders(result_addr, 0, writable, 1_000);
             assert_eq!(result.unwrap(), 1);
+            assert_eq!(1_000 - remaining, base_cost);
         }
     }
 

@@ -1677,7 +1677,7 @@ pub mod reject_unregistered_static_syscalls {
 }
 
 pub mod enable_get_leaders_syscall {
-    solana_pubkey::declare_id!("CrFqZvFQLu4V7XEDNRxAgKJFChCVn5WDFbFfCLZe4Lxk");
+    solana_pubkey::declare_id!("So1GetLeaders111111111111111111111111111111");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
