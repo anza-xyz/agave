@@ -5170,7 +5170,13 @@ pub mod tests {
         let tx =
             RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(tx, MessageHash::Compute)
                 .unwrap();
-        let tx = ReplayTransaction::try_new(tx, None, &HashSet::new()).unwrap();
+        let tx = ReplayTransaction::try_new(
+            tx,
+            None,
+            &HashSet::new(),
+            bank.get_transaction_account_lock_limits(),
+        )
+        .unwrap();
         let entries = vec![EntryType::Transactions(vec![tx])];
 
         let SpeculativeJitCandidates {

@@ -1058,10 +1058,9 @@ impl TxExecutionGuard<'_> {
     /// Long-running work holding this guard delays the retirement, so it should check this
     /// periodically and drop the guard when it returns `true`.
     pub fn quiesce_requested(&self) -> bool {
-        self.bank
-            .transaction_execution_gate
-            .quiesce_requested
-            .load(Acquire)
+        self.bank.transaction_execution_gate.state.load(Acquire)
+            & TransactionExecutionGate::QUIESCE_REQUESTED
+            != 0
     }
 
     /// Loads and executes transactions against the Bank that admitted this guard.
