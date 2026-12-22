@@ -394,8 +394,7 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         }
 
         let reject_active_vote_account_close = vote_state
-            .epoch_credits()
-            .last()
+            .last_epoch_entry()
             .map(|(last_epoch_with_credits, _, _)| {
                 let current_epoch = clock.epoch;
                 // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
