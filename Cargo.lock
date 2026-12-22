@@ -11528,7 +11528,6 @@ dependencies = [
  "solana-slot-hashes",
  "solana-svm",
  "solana-svm-feature-set",
- "solana-system-interface",
  "solana-system-program",
  "solana-sysvar-id",
  "solana-transaction-context",

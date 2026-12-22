@@ -7,12 +7,15 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
 #[cfg(test)]
-use solana_vote_interface::authorized_voters::AuthorizedVoters;
 use {
-    crate::state::v4::{VoteStateVersionsInline, VoteStateVersionsRef, serialize_v4_checked},
+    crate::state::v4::serialize_v4_checked,
+    solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
+    solana_vote_interface::authorized_voters::AuthorizedVoters,
+};
+use {
+    crate::state::v4::{VoteStateVersionsInline, VoteStateVersionsRef},
     solana_clock::{Epoch, Slot},
     solana_instruction_error::InstructionError,
-    solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::state::{BlockTimestamp, LandedVote, Lockout, VoteStateV4},
     std::collections::VecDeque,
 };
@@ -39,21 +42,6 @@ impl VoteStateHandler {
     pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.authorized_voters,
-        }
-    }
-
-    pub(crate) fn add_pending_delegator_rewards(
-        &mut self,
-        amount: u64,
-    ) -> Result<(), InstructionError> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.pending_delegator_rewards = v4
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?;
-                Ok(())
-            }
         }
     }
 
@@ -104,6 +92,7 @@ impl VoteStateHandler {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_vote_account_state(
         &self,
         vote_account: &mut BorrowedInstructionAccount,

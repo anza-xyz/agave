@@ -9802,7 +9802,6 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-rent",
  "solana-sdk-ids",
- "solana-system-interface",
  "solana-transaction-context",
  "solana-vote-interface",
  "wincode",

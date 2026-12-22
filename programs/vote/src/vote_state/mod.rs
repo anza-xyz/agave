@@ -9,16 +9,13 @@ use {
         VoteState,
         v4::{VoteStateVersionsInline, init_v4_account, init_v4_account_with_collectors},
     },
-    handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
     solana_clock::Clock,
     solana_instruction_error::InstructionError,
-    solana_program_runtime::invoke_context::InvokeContext,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sdk_ids::system_program,
-    solana_system_interface::instruction as system_instruction,
     solana_transaction_context::{
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
@@ -208,61 +205,6 @@ pub fn update_commission_collector<S: std::hash::BuildHasher, T: VoteState>(
         CommissionKind::BlockRevenue => vote_state.set_block_revenue_collector(new_collector_key),
     }
     Ok(())
-}
-
-/// Deposit delegator rewards into a vote account (SIMD-0123).
-pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
-    invoke_context: &mut InvokeContext,
-    vote_account_index: IndexOfAccount,
-    sender_account_index: IndexOfAccount,
-    deposit: u64,
-    signers: &HashSet<Pubkey, S>,
-) -> Result<(), InstructionError> {
-    let transaction_context = &invoke_context.transaction_context;
-    let instruction_context = transaction_context.get_current_instruction_context()?;
-
-    let vote_address = *instruction_context.get_key_of_instruction_account(vote_account_index)?;
-    let source_address =
-        *instruction_context.get_key_of_instruction_account(sender_account_index)?;
-
-    // Source account must sign the transfer.
-    verify_authorized_signer(&source_address, signers)?;
-
-    // SIMD-0123 states we must validate the vote account deserializes to a v4
-    // *before* attempting CPI, then update the `pending_delegator_rewards`
-    // field *last*.
-    // We can deserialize it, and hold onto the deserialized payload in-memory.
-    // This way, we can drop the account borrow but avoid re-deserializing
-    // later, since we know only lamports will change.
-    let mut vote_state = {
-        let vote_account =
-            instruction_context.try_borrow_instruction_account(vote_account_index)?;
-
-        // Can't use `deserialize_into_v4`, since it will convert
-        // the underlying vote state to v4.
-        // SIMD-0123 requires an *initialized v4*.
-        let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-        if let VoteStateVersionsInline::V4(vote_state_v4) = versioned {
-            Ok(VoteStateHandler::new_v4(vote_state_v4))
-        } else {
-            Err(InstructionError::InvalidAccountData)
-        }
-    }?;
-
-    // CPI to System: Transfer from sender to vote account.
-    invoke_context.native_invoke_signed(
-        system_instruction::transfer(&source_address, &vote_address, deposit),
-        &[],
-    )?;
-
-    // Update `pending_delegator_rewards`.
-    let transaction_context = &invoke_context.transaction_context;
-    let instruction_context = transaction_context.get_current_instruction_context()?;
-    let mut vote_account =
-        instruction_context.try_borrow_instruction_account(vote_account_index)?;
-
-    vote_state.add_pending_delegator_rewards(deposit)?;
-    vote_state.set_vote_account_state(&mut vote_account)
 }
 
 fn verify_authorized_signer<S: std::hash::BuildHasher>(
@@ -506,6 +448,7 @@ mod tests {
     use {
         super::*,
         crate::state::v4::deserialize_into_v4,
+        handler::VoteStateHandler,
         solana_account::{AccountSharedData, ReadableAccount},
         solana_transaction_context::{
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
