@@ -36,10 +36,9 @@ use {
     },
     solana_measure::measure_us,
     solana_perf::packet::packet_config,
-    solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyToRankMap},
     solana_streamer::evicting_sender::EvictingSender,
-    solana_vote_keys::NodePubkey,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::{
         cmp,
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -440,7 +439,7 @@ impl SigVerifier {
             // Votes are allowed at or below the root if they are useful for rewards
             cmp::Ordering::Less | cmp::Ordering::Equal => {
                 if !rewards_wants_vote(
-                    &my_pubkey.0,
+                    my_pubkey,
                     &self.leader_schedule,
                     root_slot,
                     &unverified_vote.vote,
@@ -494,13 +493,13 @@ impl SigVerifier {
         }
     }
 
-    /// If this vote should be verified, then returns the [`UnverifiedVotePayload`].
+    /// If this vote should be verified, then returns the [`UnverifiedVotePayload`] and the `VoteAccountAddress` of the validator.
     fn keep_vote(
         &mut self,
         rank_map: &BLSPubkeyToRankMap,
         msg: UnverifiedVoteMessage,
         sender_identity_pubkey: NodePubkey,
-    ) -> Option<(UnverifiedVotePayload, Pubkey)> {
+    ) -> Option<(UnverifiedVotePayload, VoteAccountAddress)> {
         let (rank, entry) = rank_map
             .get_ranked_entry_for_node(&sender_identity_pubkey.0)
             .or_else(|| {
@@ -516,7 +515,7 @@ impl SigVerifier {
                     stake: entry.stake,
                     rank,
                 },
-                entry.vote_account_pubkey,
+                VoteAccountAddress(entry.vote_account_pubkey),
             )),
             Err(VotePoolError::Duplicate) => {
                 self.stats.vote_pool_duplicate += 1;

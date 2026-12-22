@@ -161,3 +161,140 @@ macro_rules! deploy_program {
         load_program_metrics.submit_datapoint(&mut $invoke_context.timings);
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::program_cache::{
+            entry::ProgramCacheEntryType, env::get_mock_program_runtime_environment,
+            metrics::ProgramStatistics,
+        },
+        solana_sdk_ids::bpf_loader_upgradeable,
+        solana_svm_type_overrides::sync::atomic::{AtomicU64, Ordering},
+        std::{fs::File, io::Read},
+    };
+
+    fn deploy_test_program(
+        program_cache: &mut ProgramCacheForTxBatch,
+        program_id: Pubkey,
+    ) -> Result<(), InstructionError> {
+        let mut file = File::open("../programs/bpf_loader/test_elfs/out/sbpfv3_return_ok.so")
+            .expect("file open failed");
+        let mut elf = Vec::new();
+        file.read_to_end(&mut elf).unwrap();
+        deploy_program(
+            /* log_collector */ None,
+            #[cfg(feature = "metrics")]
+            &mut LoadProgramMetrics::default(),
+            program_cache,
+            get_mock_program_runtime_environment(),
+            true, // disable_sbpf_v0_v1_v2_deployment
+            true, // reject_unregistered_static_syscalls
+            &program_id,
+            &bpf_loader_upgradeable::id(),
+            &elf,
+            2_u64,
+        )
+    }
+
+    // Concurrency rationale: these tests construct `ProgramCacheEntry` instances
+    // directly. The struct's `latest_access_slot: AtomicU64` field is defined in
+    // `solana-program-runtime`; under the `shuttle-test` feature
+    // `solana-svm-type-overrides` swaps `std::sync::atomic::AtomicU64` for
+    // `shuttle::sync::atomic::AtomicU64`, whose Shuttle-backed operations
+    // (load, fetch_max, and similar) must run inside an active Shuttle
+    // scheduler. We therefore extract the test bodies into `do_test_*` helpers
+    // and drive them via `shuttle::check_random` stubs when the feature is on.
+    // We use `check_random` only (no `check_dfs` companion) because the test
+    // bodies spawn no Shuttle threads, so DFS gives no meaningful interleaving
+    // coverage; `check_random` is enough to provide the scheduler context.
+    // This matches the single-scheduler pattern used in
+    // `net-utils/src/token_bucket.rs` and `core/src/record_channels.rs`.
+    //
+    // 100 iterations is intentionally low: the test bodies are single-threaded
+    // (no `shuttle::thread::spawn`), so additional iterations validate only
+    // the harness wiring, not concurrent interleavings. Bump this if a future
+    // refactor introduces real concurrency in the test bodies.
+    #[cfg(feature = "shuttle-test")]
+    const PROGRAM_USAGE_COUNT_RANDOM_ITERATIONS: usize = 100;
+
+    #[test]
+    fn test_program_usage_count_on_upgrade() {
+        #[cfg(feature = "shuttle-test")]
+        shuttle::check_random(
+            do_test_program_usage_count_on_upgrade,
+            PROGRAM_USAGE_COUNT_RANDOM_ITERATIONS,
+        );
+        #[cfg(not(feature = "shuttle-test"))]
+        do_test_program_usage_count_on_upgrade();
+    }
+
+    fn do_test_program_usage_count_on_upgrade() {
+        let program_id = Pubkey::new_unique();
+        let env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
+        let stats = ProgramStatistics {
+            uses: 100.into(),
+            ..Default::default()
+        };
+        let program = ProgramCacheEntry {
+            program: ProgramCacheEntryType::Unloaded(env),
+            account_owner: ProgramCacheEntryOwner::LoaderV2,
+            deployment_slot: 0,
+            stats: stats.into(),
+            latest_access_slot: AtomicU64::new(0),
+        };
+        let mut program_cache = ProgramCacheForTxBatch::default();
+        program_cache.replenish(program_id, Arc::new(program));
+        program_cache.set_slot_for_tests(2);
+
+        assert_eq!(deploy_test_program(&mut program_cache, program_id), Ok(()));
+
+        let updated_program = program_cache
+            .find(&program_id)
+            .expect("Didn't find upgraded program in the cache");
+
+        assert_eq!(updated_program.deployment_slot, 2);
+        assert_eq!(updated_program.stats.uses.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn test_program_usage_count_on_non_upgrade() {
+        #[cfg(feature = "shuttle-test")]
+        shuttle::check_random(
+            do_test_program_usage_count_on_non_upgrade,
+            PROGRAM_USAGE_COUNT_RANDOM_ITERATIONS,
+        );
+        #[cfg(not(feature = "shuttle-test"))]
+        do_test_program_usage_count_on_non_upgrade();
+    }
+
+    fn do_test_program_usage_count_on_non_upgrade() {
+        let program_id = Pubkey::new_unique();
+        let env = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
+        let stats = ProgramStatistics {
+            uses: 100.into(),
+            ..Default::default()
+        };
+        let program = ProgramCacheEntry {
+            program: ProgramCacheEntryType::Unloaded(env),
+            account_owner: ProgramCacheEntryOwner::LoaderV2,
+            deployment_slot: 0,
+            stats: stats.into(),
+            latest_access_slot: AtomicU64::new(0),
+        };
+        let mut program_cache = ProgramCacheForTxBatch::default();
+        program_cache.replenish(program_id, Arc::new(program));
+        program_cache.set_slot_for_tests(2);
+
+        let program_id2 = Pubkey::new_unique();
+        assert_eq!(deploy_test_program(&mut program_cache, program_id2), Ok(()));
+
+        let program2 = program_cache
+            .find(&program_id2)
+            .expect("Didn't find upgraded program in the cache");
+
+        assert_eq!(program2.deployment_slot, 2);
+        assert_eq!(program2.stats.uses.load(Ordering::Relaxed), 0);
+    }
+}

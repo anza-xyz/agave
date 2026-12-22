@@ -1,5 +1,3 @@
-#![cfg(feature = "ffi")]
-
 //! Shred parse conformance tests.
 
 use {

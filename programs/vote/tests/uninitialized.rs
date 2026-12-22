@@ -2,15 +2,15 @@ use {
     common::{
         VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
         create_sysvar_account, create_test_account_with_authorized,
-        deserialize_vote_state_for_test, process_instruction, process_instruction_with_cu_check,
-        vote_state_size_of,
+        deserialize_vote_state_for_test, process_instruction_with_conformance_harness,
+        process_instruction_with_conformance_harness_and_cu_check, vote_state_size_of,
     },
     solana_account::{
-        AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
+        Account, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
     },
     solana_clock::Clock,
     solana_epoch_schedule::EpochSchedule,
-    solana_instruction::AccountMeta,
+    solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -46,8 +46,8 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     let recipient_pubkey = solana_pubkey::new_rand();
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
-        (recipient_pubkey, AccountSharedData::default()),
-        (authorized_withdrawer, AccountSharedData::default()),
+        (recipient_pubkey, Account::default()),
+        (authorized_withdrawer, Account::default()),
         (sysvar::rent::id(), create_default_rent_account()),
         (sysvar::clock::id(), create_default_clock_account()),
     ];
@@ -70,14 +70,17 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     ];
 
     // Withdraw all lamports to deinitialize.
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::Withdraw(lamports)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Withdraw(lamports)).unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Ok(()),
     );
-    let deinitialized_vote_account = &accounts[0];
+    let deinitialized_vote_account = &accounts[0].1;
 
     // Account data should be all zeros.
     assert!(deinitialized_vote_account.data().iter().all(|&b| b == 0));
@@ -87,29 +90,32 @@ fn test_deinitialized_account_full_lifecycle_v4() {
         epoch: 100,
         ..Clock::default()
     });
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::Authorize(
-            solana_pubkey::new_rand(),
-            VoteAuthorize::Voter,
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                solana_pubkey::new_rand(),
+                VoteAuthorize::Voter,
+            ))
+            .unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, deinitialized_vote_account.clone()),
             (sysvar::clock::id(), clock_account),
-            (authorized_withdrawer, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: true,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
+            (authorized_withdrawer, Account::default()),
         ],
         Err(InstructionError::InvalidAccountData),
     );
@@ -127,48 +133,54 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     let rent = Rent::default();
     funded_account.set_lamports(rent.minimum_balance(funded_account.data().len()));
 
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::InitializeAccount(new_vote_init)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::InitializeAccount(new_vote_init)).unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::rent::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: new_node_pubkey,
+                    is_signer: true,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, funded_account),
             (sysvar::rent::id(), create_default_rent_account()),
             (sysvar::clock::id(), create_default_clock_account()),
-            (new_node_pubkey, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::rent::id(),
-                is_signer: false,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: new_node_pubkey,
-                is_signer: true,
-                is_writable: false,
-            },
+            (new_node_pubkey, Account::default()),
         ],
         Ok(()),
     );
 
     // Verify the re-initialized account is a clean V4.
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node_pubkey);
     assert_eq!(
         *vote_state.authorized_withdrawer(),
         new_vote_init.authorized_withdrawer
     );
-    assert_eq!(vote_state.commission(), 10);
+    assert_eq!(
+        vote_state.as_ref_v4().inflation_rewards_commission_bps,
+        1_000
+    );
     assert!(vote_state.latest_vote_slot().is_none());
     assert!(vote_state.epoch_credits().is_empty());
 }
@@ -188,68 +200,74 @@ fn test_uninitialized_v3_blocked_under_v4() {
 
     let rent = Rent::default();
     let lamports = rent.minimum_balance(target_len);
-    let vote_account = AccountSharedData::new_with_data(lamports, data, &id());
+    let vote_account = Account::new_with_data(lamports, data, &id());
 
     let authorized_withdrawer = solana_pubkey::new_rand();
     let features = VoteProgramFeatures::all_enabled();
 
     // Authorize should fail.
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::Authorize(
-            solana_pubkey::new_rand(),
-            VoteAuthorize::Voter,
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(
+                solana_pubkey::new_rand(),
+                VoteAuthorize::Voter,
+            ))
+            .unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: authorized_withdrawer,
+                    is_signer: true,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, vote_account.clone()),
             (sysvar::clock::id(), create_default_clock_account()),
-            (authorized_withdrawer, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: authorized_withdrawer,
-                is_signer: true,
-                is_writable: false,
-            },
+            (authorized_withdrawer, Account::default()),
         ],
         Err(InstructionError::UninitializedAccount),
     );
 
     // UpdateCommission should fail.
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::UpdateCommission(50)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::UpdateCommission(50)).unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: authorized_withdrawer,
+                    is_signer: true,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, vote_account.clone()),
-            (authorized_withdrawer, AccountSharedData::default()),
+            (authorized_withdrawer, Account::default()),
             (sysvar::clock::id(), create_default_clock_account()),
             (
                 sysvar::epoch_schedule::id(),
                 create_sysvar_account(&solana_epoch_schedule::EpochSchedule::without_warmup()),
             ),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: authorized_withdrawer,
-                is_signer: true,
-                is_writable: false,
-            },
         ],
         Err(InstructionError::UninitializedAccount),
     );
@@ -262,46 +280,49 @@ fn test_uninitialized_v3_blocked_under_v4() {
         authorized_withdrawer: solana_pubkey::new_rand(),
         commission: 5,
     };
-    let accounts = process_instruction(
+    let accounts = process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::InitializeAccount(vote_init)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::InitializeAccount(vote_init)).unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: sysvar::rent::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: sysvar::clock::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: new_node,
+                    is_signer: true,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, vote_account.clone()),
             (sysvar::rent::id(), create_default_rent_account()),
             (sysvar::clock::id(), create_default_clock_account()),
-            (new_node, AccountSharedData::default()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: sysvar::rent::id(),
-                is_signer: false,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: sysvar::clock::id(),
-                is_signer: false,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: new_node,
-                is_signer: true,
-                is_writable: false,
-            },
+            (new_node, Account::default()),
         ],
         Ok(()),
     );
 
     // Verify re-initialized as V4.
-    let versioned: VoteStateVersions = accounts[0].state().unwrap();
+    let versioned: VoteStateVersions = accounts[0].1.state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
-    assert_eq!(*vote_state.node_pubkey(), new_node);
-    assert_eq!(vote_state.commission(), 5);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
+    assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node);
+    assert_eq!(vote_state.as_ref_v4().inflation_rewards_commission_bps, 500);
 
     // InitializeAccountV2 should also work for the escape hatch.
     let new_node = solana_pubkey::new_rand();
@@ -319,52 +340,55 @@ fn test_uninitialized_v3_blocked_under_v4() {
         block_revenue_commission_bps: 5_678,
     };
 
-    let collector_account = AccountSharedData::empty(
+    let collector_account = Account::empty(
         rent.minimum_balance(0),
         &solana_sdk_ids::system_program::id(),
     );
 
-    let accounts = process_instruction_with_cu_check(
+    let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::InitializeAccountV2(vote_init_v2)).unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::InitializeAccountV2(vote_init_v2)).unwrap(),
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: new_node,
+                    is_signer: true,
+                    is_writable: false,
+                },
+                AccountMeta {
+                    pubkey: inflation_rewards_collector,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: block_revenue_collector,
+                    is_signer: false,
+                    is_writable: true,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, vote_account),
-            (new_node, AccountSharedData::default()),
+            (new_node, Account::default()),
             (inflation_rewards_collector, collector_account.clone()),
             (block_revenue_collector, collector_account),
             (sysvar::rent::id(), create_default_rent_account()),
             (sysvar::clock::id(), create_default_clock_account()),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: new_node,
-                is_signer: true,
-                is_writable: false,
-            },
-            AccountMeta {
-                pubkey: inflation_rewards_collector,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: block_revenue_collector,
-                is_signer: false,
-                is_writable: true,
-            },
         ],
         Ok(()),
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
 
     // Verify re-initialized as V4 with the v2-specific fields.
-    let versioned: VoteStateVersions = accounts[0].state().unwrap();
+    let versioned: VoteStateVersions = accounts[0].1.state().unwrap();
     assert!(matches!(versioned, VoteStateVersions::V4(_)));
-    let vote_state = deserialize_vote_state_for_test(accounts[0].data(), &vote_pubkey);
+    let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     let v4 = vote_state.as_ref_v4();
     assert_eq!(v4.node_pubkey, new_node);
     assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));
@@ -384,7 +408,7 @@ fn test_uninitialized_v3_blocked_under_v4() {
 fn test_uninitialized_vote_account() {
     // Set up uninitialized vote account.
     let vote_pubkey = solana_pubkey::new_rand();
-    let vote_account = AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+    let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
 
     let expected_error = InstructionError::InvalidAccountData;
 
@@ -420,19 +444,17 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::AuthorizeWithSeed
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let current_authority_base_key = Pubkey::new_unique();
         let current_authority_owner = Pubkey::new_unique();
         let new_authority_pubkey = Pubkey::new_unique();
@@ -450,7 +472,7 @@ fn test_uninitialized_vote_account() {
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
             (sysvar::clock::id(), create_default_clock_account()),
-            (current_authority_base_key, AccountSharedData::default()),
+            (current_authority_base_key, Account::default()),
         ];
 
         let instruction_accounts = vec![
@@ -471,19 +493,17 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::AuthorizeCheckedWithSeed
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let current_authority_base_key = Pubkey::new_unique();
         let current_authority_owner = Pubkey::new_unique();
         let new_authority_pubkey = Pubkey::new_unique();
@@ -500,8 +520,8 @@ fn test_uninitialized_vote_account() {
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
             (sysvar::clock::id(), create_default_clock_account()),
-            (current_authority_base_key, AccountSharedData::default()),
-            (new_authority_pubkey, AccountSharedData::default()),
+            (current_authority_base_key, Account::default()),
+            (new_authority_pubkey, Account::default()),
         ];
 
         let instruction_accounts = vec![
@@ -527,19 +547,17 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::UpdateValidatorIdentity
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let node_pubkey = Pubkey::new_unique();
         let authorized_withdrawer = Pubkey::new_unique();
 
@@ -548,8 +566,8 @@ fn test_uninitialized_vote_account() {
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (node_pubkey, AccountSharedData::default()),
-            (authorized_withdrawer, AccountSharedData::default()),
+            (node_pubkey, Account::default()),
+            (authorized_withdrawer, Account::default()),
         ];
 
         let instruction_accounts = vec![
@@ -570,26 +588,24 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::UpdateCommission
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let authorized_withdrawer = Pubkey::new_unique();
 
         let instruction_data = wincode::serialize(&VoteInstruction::UpdateCommission(42)).unwrap();
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (authorized_withdrawer, AccountSharedData::default()),
+            (authorized_withdrawer, Account::default()),
             (
                 sysvar::clock::id(),
                 create_sysvar_account(&Clock::default()),
@@ -613,26 +629,24 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::Withdraw
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let recipient = Pubkey::new_unique();
 
         let instruction_data = wincode::serialize(&VoteInstruction::Withdraw(10)).unwrap();
 
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
-            (recipient, AccountSharedData::default()),
+            (recipient, Account::default()),
             (sysvar::clock::id(), create_default_clock_account()),
             (sysvar::rent::id(), create_default_rent_account()),
         ];
@@ -650,19 +664,17 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error.clone()),
         );
     }
 
     // VoteInstruction::AuthorizeChecked
     {
-        let vote_account =
-            AccountSharedData::new_with_data(100, vec![0; vote_state_size_of()], &id());
+        let vote_account = Account::new_with_data(100, vec![0; vote_state_size_of()], &id());
         let authorized_pubkey = Pubkey::new_unique();
         let new_authorized_pubkey = Pubkey::new_unique();
 
@@ -672,8 +684,8 @@ fn test_uninitialized_vote_account() {
         let transaction_accounts = vec![
             (vote_pubkey, vote_account),
             (sysvar::clock::id(), create_default_clock_account()),
-            (authorized_pubkey, AccountSharedData::default()),
-            (new_authorized_pubkey, AccountSharedData::default()),
+            (authorized_pubkey, Account::default()),
+            (new_authorized_pubkey, Account::default()),
         ];
 
         let instruction_accounts = vec![
@@ -699,11 +711,10 @@ fn test_uninitialized_vote_account() {
             },
         ];
 
-        process_instruction(
+        process_instruction_with_conformance_harness(
             features,
-            &instruction_data,
+            Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts),
             transaction_accounts,
-            instruction_accounts,
             Err(expected_error),
         );
     }

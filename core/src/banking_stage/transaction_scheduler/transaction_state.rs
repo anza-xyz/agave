@@ -1,4 +1,7 @@
-use {crate::banking_stage::scheduler_messages::MaxAge, solana_pubkey::Pubkey};
+use {
+    crate::banking_stage::scheduler_messages::MaxAge,
+    solana_cost_model::transaction_cost::TrackedCost, solana_pubkey::Pubkey,
+};
 
 /// TransactionState is used to track the state of a transaction in the transaction scheduler
 /// and banking stage as a whole.
@@ -21,14 +24,14 @@ pub(crate) struct TransactionState<Tx> {
     /// Order in which the transaction entered the scheduler's container.
     arrival_order: u64,
     /// Estimated cost of the transaction.
-    cost: u64,
+    cost: TrackedCost,
     /// Nonce address, if this is a validated nonce transaction.
     nonce_address: Option<Pubkey>,
 }
 
 impl<Tx> TransactionState<Tx> {
     /// Creates a new `TransactionState` in the `Unprocessed` state.
-    pub(crate) fn new(transaction: Tx, max_age: MaxAge, priority: u64, cost: u64) -> Self {
+    pub(crate) fn new(transaction: Tx, max_age: MaxAge, priority: u64, cost: TrackedCost) -> Self {
         Self {
             transaction: Some(transaction),
             max_age,
@@ -55,7 +58,7 @@ impl<Tx> TransactionState<Tx> {
     }
 
     /// Return the cost of the transaction.
-    pub(crate) fn cost(&self) -> u64 {
+    pub(crate) fn cost(&self) -> TrackedCost {
         self.cost
     }
 
@@ -136,7 +139,10 @@ mod tests {
             RuntimeTransaction::from_transaction_for_tests(tx),
             MaxAge::MAX,
             compute_unit_price,
-            TEST_TRANSACTION_COST,
+            TrackedCost {
+                cost: TEST_TRANSACTION_COST,
+                ..TrackedCost::default()
+            },
         )
     }
 

@@ -21,6 +21,7 @@ use {
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime::epoch_stakes::VersionedEpochStakes,
+    solana_vote_keys::VoteAccountAddress,
     std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
 };
 
@@ -61,7 +62,7 @@ impl RepairWeight {
     pub fn add_voters(
         &mut self,
         blockstore: &Blockstore,
-        voters: impl Iterator<Item = (Slot, Vec<Pubkey>)>,
+        voters: impl Iterator<Item = (Slot, Vec<VoteAccountAddress>)>,
         epoch_stakes: &HashMap<Epoch, VersionedEpochStakes>,
         epoch_schedule: &EpochSchedule,
     ) {
@@ -127,7 +128,7 @@ impl RepairWeight {
             // add the votes to the list of updates
             let subtree_updates = all_subtree_updates.entry(tree_root).or_default();
             for pubkey in pubkey_voters {
-                let cur_max = subtree_updates.entry(pubkey).or_default();
+                let cur_max = subtree_updates.entry(pubkey.0).or_default();
                 *cur_max = std::cmp::max(*cur_max, slot);
             }
         }
@@ -796,7 +797,7 @@ mod test {
         // Try to add a vote for slot < root and a slot that is unrooted
         for old_slot in &[2, 4] {
             assert!(!repair_weight.slot_to_tree.contains_key(old_slot));
-            let votes = vec![(*old_slot, vec![Pubkey::default()])];
+            let votes = vec![(*old_slot, vec![VoteAccountAddress(Pubkey::default())])];
             repair_weight.add_voters(
                 &blockstore,
                 votes.into_iter(),
@@ -1096,7 +1097,10 @@ mod test {
         let blockstore = setup_orphans();
         let stake = 100;
         let (bank, vote_pubkeys) = bank_utils::setup_bank_and_vote_pubkeys_for_tests(2, stake);
-        let votes = vec![(8, vec![vote_pubkeys[0]]), (20, vec![vote_pubkeys[1]])];
+        let votes = vec![
+            (8, vec![vote_pubkeys[0].clone()]),
+            (20, vec![vote_pubkeys[1].clone()]),
+        ];
         let mut repair_weight = RepairWeight::new(0);
         repair_weight.add_voters(
             &blockstore,
@@ -1142,7 +1146,7 @@ mod test {
         repairs = vec![];
         outstanding_repairs = HashMap::new();
         processed_slots = vec![repair_weight.root].into_iter().collect();
-        let votes = vec![(10, vec![vote_pubkeys[0]])];
+        let votes = vec![(10, vec![vote_pubkeys[0].clone()])];
         repair_weight.add_voters(
             &blockstore,
             votes.into_iter(),
@@ -1197,7 +1201,7 @@ mod test {
         repairs = vec![];
         outstanding_repairs = HashMap::new();
         processed_slots = vec![repair_weight.root].into_iter().collect();
-        let votes = vec![(20, vec![vote_pubkeys[0]])];
+        let votes = vec![(20, vec![vote_pubkeys[0].clone()])];
         repair_weight.add_voters(
             &blockstore,
             votes.into_iter(),
@@ -1242,7 +1246,7 @@ mod test {
         let blockstore = setup_orphans();
         let stake = 100;
         let (bank, vote_pubkeys) = bank_utils::setup_bank_and_vote_pubkeys_for_tests(2, stake);
-        let votes = vec![(8, vec![vote_pubkeys[0]])];
+        let votes = vec![(8, vec![vote_pubkeys[0].clone()])];
         let mut repair_weight = RepairWeight::new(0);
         repair_weight.add_voters(
             &blockstore,

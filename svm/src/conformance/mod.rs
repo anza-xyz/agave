@@ -2,6 +2,7 @@
 
 #[cfg(feature = "conformance")]
 pub mod account_state;
+#[cfg(feature = "conformance")]
 pub mod callback;
 #[cfg(feature = "conformance")]
 pub mod direct_mapping;

@@ -53,15 +53,11 @@ use {
             TransactionStatusSenderError,
         },
     },
-    solana_runtime_transaction::{
-        runtime_transaction::ReplayTransaction,
-        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
-    },
+    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_shred_version::compute_shred_version,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
-    solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::TransactionVerificationMode,
-    solana_transaction_error::{TransactionError, TransactionResult as Result},
+    solana_transaction_error::TransactionError,
     std::{
         cmp,
         collections::{HashMap, HashSet},
@@ -226,11 +222,6 @@ fn schedule_entries(
                     "no scheduler installed for bank of slot {} during replay",
                     bank.slot()
                 );
-                validate_entry_transactions(
-                    &transactions,
-                    bank.get_transaction_account_lock_limits(),
-                )?;
-
                 let indexes = starting_index..starting_index + transactions.len();
                 // Widening usize index to OrderedTaskId (= u128) won't ever fail.
                 let task_ids = indexes.map(|i| i.try_into().unwrap());
@@ -240,22 +231,6 @@ fn schedule_entries(
         }
     }
     Ok(None)
-}
-
-/// Validate an entry's transactions before scheduling: each transaction's account
-/// locks (count and duplicates). Does not take account locks - the unified scheduler orders conflicts.
-fn validate_entry_transactions(
-    transactions: &[ReplayTransaction],
-    tx_account_lock_limits: TransactionAccountLockLimits,
-) -> Result<()> {
-    for transaction in transactions {
-        validate_account_locks(
-            transaction.account_keys(),
-            tx_account_lock_limits.for_version(transaction.version().into())?,
-        )?;
-    }
-
-    Ok(())
 }
 
 #[derive(Error, Debug)]
@@ -486,7 +461,7 @@ pub fn process_blockstore_from_root(
             if bank_slots.len() > 1 { "s" } else { "" },
             bank_slots.iter().map(|slot| slot.to_string()).join(", "),
         );
-        assert!(bank_forks.active_bank_slots().is_empty());
+        assert!(bank_forks.active_bank_slots().next().is_none());
     }
 
     Ok(())
@@ -1816,6 +1791,11 @@ fn process_next_slots(
         // Only process full slots in blockstore_processor, replay_stage
         // handles any partials
         if next_meta.is_full() {
+            if bank.slot().saturating_add(1) != *next_slot && leader_slot_index(*next_slot) != 0 {
+                // Intrawindow slots must be descendants, skip replay of violators
+                continue;
+            }
+
             if !opts.skip_inter_slot_verification {
                 let parent_block_id = bank.block_id();
                 if bank.slot() != 0 && parent_block_id != Some(next_meta.parent_block_id) {
@@ -2188,6 +2168,7 @@ pub mod tests {
             },
             shred::{ProcessShredsStats, Shred, Shredder},
         },
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -2224,7 +2205,10 @@ pub mod tests {
             },
             transaction_execution::TransactionStatusMessage,
         },
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_sdk_ids::bpf_loader_upgradeable,
         solana_signer::Signer,
         solana_system_interface::error::SystemError,
@@ -2369,7 +2353,7 @@ pub mod tests {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
-        fill_blockstore_slot_with_transactions(&blockstore, &genesis_config, 3, 0, hash0, vec![]);
+        fill_blockstore_slot_with_transactions(&blockstore, &genesis_config, 4, 0, hash0, vec![]);
         let id0 = blockstore.get_block_id(0).unwrap().unwrap().into();
         write_slot_components(
             &blockstore,
@@ -2388,7 +2372,7 @@ pub mod tests {
 
         let (forks, _) =
             test_process_blockstore(&genesis_config, &blockstore, &ProcessOptions::default());
-        assert_eq!(frozen_bank_slots(&forks.read().unwrap()), &[0, 3]);
+        assert_eq!(frozen_bank_slots(&forks.read().unwrap()), &[0, 4]);
         assert!(!blockstore.is_dead(1));
         assert!(!blockstore.is_dead(2));
     }
@@ -2454,7 +2438,9 @@ pub mod tests {
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
         let last = genesis_config.epoch_schedule.get_last_slot_in_epoch(0);
         let mut hash = hash0;
-        for (slot, parent) in [(last, 0), (last + 1, last), (last + 2, last + 1)] {
+        let first = last - leader_slot_index(last) as u64;
+        let mut parent = 0;
+        for slot in first..=last + 2 {
             hash = fill_blockstore_slot_with_transactions(
                 &blockstore,
                 &genesis_config,
@@ -2463,6 +2449,7 @@ pub mod tests {
                 hash,
                 vec![],
             );
+            parent = slot;
         }
         blockstore.set_roots([last, last + 1].iter()).unwrap();
         let mut opts = ProcessOptions {
@@ -3964,6 +3951,9 @@ pub mod tests {
                             statically_loaded,
                             None,
                             &agave_reserved_account_keys::ReservedAccountKeys::empty_key_set(),
+                            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                                &FeatureSet::all_enabled(),
+                            )),
                         )
                     },
                 )
@@ -4478,7 +4468,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_startup_parent_id_check() {
+    fn test_startup_parent_slot_and_block_id_checks() {
         let ledger_path = get_tmp_ledger_path_auto_delete!();
         let blockstore = Blockstore::open(ledger_path.path()).unwrap();
 
@@ -4491,9 +4481,13 @@ pub mod tests {
 
         let leader_schedule_cache = LeaderScheduleCache::new_from_bank(&parent_bank);
         let mut parent_meta = SlotMeta::new(1, Some(0));
-        parent_meta.next_slots = smallvec::smallvec![2, 3];
+        parent_meta.next_slots = smallvec::smallvec![2, 3, 4];
 
-        for (slot, block_id) in [(2, BlockId::new_unique()), (3, parent_block_id)] {
+        for (slot, block_id) in [
+            (2, BlockId::new_unique()),
+            (3, parent_block_id),
+            (4, parent_block_id),
+        ] {
             let mut meta = SlotMeta::new(slot, Some(1));
             meta.consumed = 1;
             meta.received = 1;
@@ -4516,7 +4510,8 @@ pub mod tests {
         .unwrap();
 
         assert_eq!(pending_slots.len(), 1);
-        assert_eq!(pending_slots[0].1.slot(), 3);
+        assert_eq!(pending_slots[0].1.slot(), 4);
+        assert!(!blockstore.is_dead(3));
 
         pending_slots.clear();
         process_next_slots(
@@ -4538,60 +4533,7 @@ pub mod tests {
                 .iter()
                 .map(|(_, bank, _)| bank.slot())
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from([2, 3])
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_ok() {
-        let payer = Keypair::new();
-        let hash = Hash::new_unique();
-        let txs = vec![
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-            ReplayTransaction::from(system_transaction::transfer(
-                &payer,
-                &Pubkey::new_unique(),
-                1,
-                hash,
-            )),
-        ];
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 10,
-                    v0: 10,
-                    v1: 10
-                }
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn test_validate_entry_transactions_too_many_locks() {
-        let txs = vec![ReplayTransaction::from(system_transaction::transfer(
-            &Keypair::new(),
-            &Pubkey::new_unique(),
-            1,
-            Hash::new_unique(),
-        ))];
-        // transfer touches >1 account; limit of 1 must reject
-        assert_eq!(
-            validate_entry_transactions(
-                &txs,
-                TransactionAccountLockLimits {
-                    legacy: 1,
-                    v0: 1,
-                    v1: 1
-                }
-            ),
-            Err(TransactionError::TooManyAccountLocks)
+            BTreeSet::from([2, 4])
         );
     }
 

@@ -45,6 +45,7 @@ use {
     solana_signer::Signer,
     solana_signer_store::encode_base2,
     solana_streamer::evicting_sender::EvictingSender,
+    solana_vote_keys::VoteAccountAddress,
     std::{
         collections::HashSet,
         net::{Ipv4Addr, SocketAddr},
@@ -472,7 +473,9 @@ fn test_blssigverifier_send_packets() {
         assert_eq!(slot, 5);
         assert_eq!(
             pubkeys.as_slice(),
-            &[ctx.validator_keypairs[vote_rank1].vote_keypair.pubkey()]
+            &[VoteAccountAddress(
+                ctx.validator_keypairs[vote_rank1].vote_keypair.pubkey()
+            )]
         );
     }
 
@@ -499,7 +502,9 @@ fn test_blssigverifier_send_packets() {
         assert_eq!(slot, 6);
         assert_eq!(
             pubkeys.as_slice(),
-            &[ctx.validator_keypairs[vote_rank2].vote_keypair.pubkey()]
+            &[VoteAccountAddress(
+                ctx.validator_keypairs[vote_rank2].vote_keypair.pubkey()
+            )]
         );
     }
 
@@ -525,7 +530,9 @@ fn test_blssigverifier_send_packets() {
         assert_eq!(slot, 7);
         assert_eq!(
             pubkeys.as_slice(),
-            &[ctx.validator_keypairs[vote_rank3].vote_keypair.pubkey()]
+            &[VoteAccountAddress(
+                ctx.validator_keypairs[vote_rank3].vote_keypair.pubkey()
+            )]
         );
     }
 }
@@ -1581,9 +1588,11 @@ fn votes_are_bounded_by_highest_parent_ready() {
         assert_eq!(slot, max_vote_slot);
         assert_eq!(
             pubkeys.as_slice(),
-            &[ctx.validator_keypairs[accepted_vote_rank]
-                .vote_keypair
-                .pubkey(),]
+            &[VoteAccountAddress(
+                ctx.validator_keypairs[accepted_vote_rank]
+                    .vote_keypair
+                    .pubkey()
+            )]
         );
     }
     expect_no_receive(&ctx.repair_receiver);

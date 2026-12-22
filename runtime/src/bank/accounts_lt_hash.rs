@@ -48,8 +48,8 @@ static NUM_ACCOUNTS_HASHER_THREADS: LazyLock<NonZeroUsize> = LazyLock::new(|| {
 const MAX_BYTES_SEEN_ACCOUNTS_FREELIST: usize = 10_000_000;
 
 /// Cut off-chain updates into short chunks to limit the hashers' idle wait at the start
-/// of a burst near the freeze. Each chunk loads its accounts in one step and sends their
-/// states in one job per mix direction.
+/// of a burst near the freeze. Each chunk loads its accounts in one step and then sends
+/// their states.
 const OFF_CHAIN_CHUNK_LEN: usize = 16;
 
 impl Bank {
@@ -98,14 +98,12 @@ impl Bank {
 
         // Their previous versions, to mix out. An account the bank creates has
         // none.
-        let mut num_long_prev_accounts = 0;
         let updates = writes.iter_ones().filter_map(|index| {
             let address = accounts.pubkey(index);
             self.rc
                 .accounts
                 .load_do_not_populate_read_cache(&self.ancestors, address)
                 .map(|(prev_account, _slot)| {
-                    num_long_prev_accounts += usize::from(is_long(&prev_account));
                     AccountsLtHashUpdate::new(
                         *address,
                         Some(prev_account),
@@ -114,11 +112,8 @@ impl Bank {
                 })
         });
 
-        let async_progress = &self.accounts_lt_hash_async_progress;
-        async_progress.enqueue_for_dedup(writes.count_ones(), updates);
-        async_progress
-            .num_long_written_accounts
-            .fetch_add(num_long_prev_accounts, Ordering::Relaxed);
+        self.accounts_lt_hash_async_progress
+            .enqueue_for_dedup(writes.count_ones(), updates);
     }
 
     /// Enqueues the accounts lt hash updates for `accounts` to the accounts hasher threads.
@@ -168,7 +163,7 @@ impl Bank {
         }
 
         // Add the prev and curr states of each account to the pending count (the skipped ones
-        // are subtracted at the end of `send_chunked()`).
+        // are subtracted at the end of `send_jobs()`).
         self.accounts_lt_hash_async_progress
             .add_deduped_count(2 * accounts.len());
 
@@ -189,8 +184,6 @@ impl Bank {
         // A closure that does the loading and spawning for one chunk, so code is
         // shared whether using the thread_pool_for_loading_accounts or not.
         let bank_accounts = &self.rc.accounts;
-        // Each load step should fill whole SIMD batches with its short states.
-        debug_assert!(OFF_CHAIN_CHUNK_LEN.is_multiple_of(batch::num_lanes()));
         let load_then_spawn = |start: usize| {
             let end = (start + OFF_CHAIN_CHUNK_LEN).min(accounts.len());
             let updates = (start..end).map(|index| {
@@ -208,11 +201,8 @@ impl Bank {
                 });
                 AccountsLtHashUpdate::new(*address, prev_account, curr_account)
             });
-            self.accounts_lt_hash_async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
-                updates,
-                [OFF_CHAIN_CHUNK_LEN; 2],
-            );
+            self.accounts_lt_hash_async_progress
+                .send_jobs(&accounts_lt_hash_manager().thread_pool, updates);
         };
 
         if let Some(thread_pool_for_loading_accounts) = thread_pool_for_loading_accounts {
@@ -299,22 +289,13 @@ impl Bank {
                 // An account the bank closed has no version to mix in.
                 let curr_account = accounts_cache
                     .load(self.bank_id(), address)
-                    .filter(|(cached_account, _slot)| cached_account.account.lamports() != 0)
-                    .map(|(cached_account, _slot)| cached_account.account.clone());
+                    .filter(|(cached_account, _slot)| cached_account.lamports() != 0)
+                    .map(|(cached_account, _slot)| AccountSharedData::clone(&cached_account));
                 // The previous version was enqueued on the first write.
                 AccountsLtHashUpdate::new(*address, None, curr_account)
             });
-            // Size chunks from previous versions to send jobs without waiting for all loads.
-            let num_long = async_progress
-                .num_long_written_accounts
-                .load(Ordering::Relaxed);
-            let chunk_lens = [num_written_accounts - num_long, num_long].map(chunk_len);
             async_progress.add_deduped_count(2 * num_written_accounts);
-            async_progress.send_chunked(
-                &accounts_lt_hash_manager().thread_pool,
-                updates,
-                chunk_lens,
-            );
+            async_progress.send_jobs(&accounts_lt_hash_manager().thread_pool, updates);
         }
         seen_accounts_freelist().try_push(written_accounts);
         num_written_accounts
@@ -357,8 +338,6 @@ pub struct AccountsLtHashAsyncProgress {
     // The accounts the bank wrote on-chain, whose previous versions we've
     // enqueued and whose current versions we'll hash at freeze time.
     written_accounts: Mutex<ahash::HashSet<Pubkey>>,
-    /// Number of `written_accounts` whose previous version is long.
-    num_long_written_accounts: AtomicUsize,
     /// Flag to indicate if the bank has reached the end of the slot.
     /// When true, this causes the manager to send account updates to
     /// the thread pool for processing as quickly as possible.
@@ -374,7 +353,6 @@ impl AccountsLtHashAsyncProgress {
             num_states_pending: AtomicUsize::new(0),
             num_updates_total: AtomicU64::new(0),
             written_accounts: Mutex::new(ahash::HashSet::default()),
-            num_long_written_accounts: AtomicUsize::new(0),
             is_at_end_of_slot: AtomicBool::new(false),
         }
     }
@@ -390,7 +368,7 @@ impl AccountsLtHashAsyncProgress {
         updates: impl IntoIterator<Item = AccountsLtHashUpdate>,
     ) {
         // Account for both states of all queued updates in the pending count before queueing
-        // (`send_chunked()` subtracts the skipped ones), so a worker cannot drive it below zero.
+        // (`send_jobs()` subtracts the skipped ones), so a worker cannot drive it below zero.
         // Updating the counter once rather than per account minimizes contention among the
         // threads sharing the counter.
         self.num_states_pending
@@ -418,7 +396,7 @@ impl AccountsLtHashAsyncProgress {
 
     /// Adds `count` to the pending states count.
     ///
-    /// Off-chain callers call this once before their series of `send_chunked()`
+    /// Off-chain callers call this once before their series of `send_jobs()`
     /// calls, with two states per update, similarly to `enqueue_for_dedup()` for queued
     /// updates.
     fn add_deduped_count(&self, count: usize) {
@@ -426,7 +404,7 @@ impl AccountsLtHashAsyncProgress {
     }
 
     /// Spawns `updates` for asynchronous hashing, as jobs of account states sharing
-    /// a mix direction and chunked according to `chunk_lens`.
+    /// a mix direction and about `JOB_COST` hashing cost.
     ///
     /// Returns without waiting for the hashing. `updates` must hold each account at
     /// most once and be counted as pending twice, once per state.
@@ -434,15 +412,14 @@ impl AccountsLtHashAsyncProgress {
     /// Off-chain callers skip the queue, so the manager neither dedups nor delays their
     /// updates. They must call this only before the first `enqueue_for_dedup()` or
     /// after the last, so the two paths never interleave.
-    fn send_chunked(
+    fn send_jobs(
         self: &Arc<Self>,
-        thread_pool: &WorkerPool<AccountsLtHashChunk>,
+        thread_pool: &WorkerPool<AccountsLtHashJob>,
         updates: impl IntoIterator<Item = AccountsLtHashUpdate>,
-        chunk_lens: ChunkLens,
     ) {
         let mut num_updates = 0;
         let mut num_skipped_states = 0;
-        let mut splitter = ChunkSplitter::new(chunk_lens);
+        let mut splitter = JobSplitter::default();
         for update in updates {
             num_updates += 1;
             let AccountsLtHashUpdate {
@@ -460,14 +437,14 @@ impl AccountsLtHashAsyncProgress {
                 };
                 let state = AccountState { address, account };
                 if let Some(states) = splitter.push(mix, state) {
-                    Arc::clone(self).send_chunk(thread_pool, mix, states);
+                    Arc::clone(self).send_job(thread_pool, mix, states);
                 }
             }
         }
         self.num_updates_total
             .fetch_add(num_updates, Ordering::Relaxed);
         for (states, mix) in splitter.finish() {
-            Arc::clone(self).send_chunk(thread_pool, mix, states);
+            Arc::clone(self).send_job(thread_pool, mix, states);
         }
         if num_skipped_states > 0 {
             self.num_states_pending
@@ -476,13 +453,13 @@ impl AccountsLtHashAsyncProgress {
     }
 
     /// Sends `states` to `thread_pool` as one job.
-    fn send_chunk(
+    fn send_job(
         self: Arc<Self>,
-        thread_pool: &WorkerPool<AccountsLtHashChunk>,
+        thread_pool: &WorkerPool<AccountsLtHashJob>,
         mix: MixDirection,
         states: Vec<AccountState>,
     ) {
-        thread_pool.send(AccountsLtHashChunk {
+        thread_pool.send(AccountsLtHashJob {
             async_progress: self,
             mix,
             states,
@@ -537,64 +514,59 @@ impl AccountsLtHashAsyncProgress {
     }
 }
 
-/// Number of states per chunk, as `[short, long]`.
-type ChunkLens = [usize; 2];
+/// Hashing cost of one job (~30 us), the hashers' unit of work, in bytes of long-state
+/// input - balances the cost of handing over each job against the freeze's tail latency.
+const JOB_COST: usize = 128 << 10;
 
-/// Splits states into jobs of one mix direction, keeping short states apart from long ones.
-struct ChunkSplitter {
-    chunk_lens: ChunkLens,
-    /// The states collected so far, by `[is_long][mix as usize]`.
-    chunks: [[Vec<AccountState>; 2]; 2],
+/// Fixed hashing cost of a long state, added to its input length.
+const LONG_STATE_OVERHEAD_COST: usize = 16 << 10;
+
+/// Short states per job: whole SIMD batches (at any lane count), picked to match `JOB_COST`.
+const SHORT_JOB_LEN: usize = 128;
+const _: () = assert!(SHORT_JOB_LEN.is_multiple_of(batch::MAX_LANES));
+
+/// Splits states into hashing jobs by mix direction x length class.
+#[derive(Default)]
+struct JobSplitter {
+    /// States fitting one batch lane, staged per mix direction up to `SHORT_JOB_LEN` states.
+    staged_short_states: [Vec<AccountState>; 2],
+    /// Longer states and their summed hashing cost, staged per mix direction up to `JOB_COST`.
+    staged_long_states: [(Vec<AccountState>, usize); 2],
 }
 
-impl ChunkSplitter {
-    fn new([short_len, long_len]: ChunkLens) -> Self {
-        Self {
-            // Rounding up to the lane count helps to match short states to SIMD batches.
-            chunk_lens: [short_len.next_multiple_of(batch::num_lanes()), long_len],
-            chunks: Default::default(),
-        }
-    }
-
-    /// Returns a job once the states of the same kind reach their chunk length.
+impl JobSplitter {
+    /// Stages `state` and, if it completes a job, returns all of that job's states.
     #[must_use]
     fn push(&mut self, mix: MixDirection, state: AccountState) -> Option<Vec<AccountState>> {
-        let kind_index = usize::from(is_long(&state.account));
-        let chunk_len = self.chunk_lens[kind_index];
-        let chunk = &mut self.chunks[kind_index][mix as usize];
-        if chunk.is_empty() {
-            chunk.reserve_exact(chunk_len);
+        let input_len = AccountsDb::lt_hash_input_len(&state.account);
+        if input_len <= batch::CHUNK_LEN {
+            let staged = &mut self.staged_short_states[mix as usize];
+            staged.push(state);
+            return (staged.len() == SHORT_JOB_LEN).then(|| mem::take(staged));
         }
-        chunk.push(state);
-        (chunk.len() == chunk_len).then(|| mem::take(chunk))
+        let cost = LONG_STATE_OVERHEAD_COST + input_len;
+        if cost >= JOB_COST {
+            return Some(vec![state]);
+        }
+        let (staged, staged_cost) = &mut self.staged_long_states[mix as usize];
+        staged.push(state);
+        *staged_cost += cost;
+        (*staged_cost >= JOB_COST).then(|| {
+            *staged_cost = 0;
+            mem::take(staged)
+        })
     }
 
-    /// Returns the partly filled jobs.
+    /// Returns the remaining staged states as jobs.
     fn finish(self) -> impl Iterator<Item = (Vec<AccountState>, MixDirection)> {
         use MixDirection::{In, Out};
-        self.chunks
+        let staged_long_states = self.staged_long_states.map(|(states, _cost)| states);
+        [self.staged_short_states, staged_long_states]
             .into_iter()
-            .flatten()
-            // Each pair of chunks is in `MixDirection` discriminant order.
-            .zip([In, Out, In, Out])
-            .filter(|(chunk, _)| !chunk.is_empty())
+            // Each pair is indexed by `MixDirection` discriminant.
+            .flat_map(|by_mix| by_mix.into_iter().zip([In, Out]))
+            .filter(|(states, _)| !states.is_empty())
     }
-}
-
-/// Returns whether the account's hash input exceeds one lane of the batched hasher.
-fn is_long(account: &AccountSharedData) -> bool {
-    AccountsDb::lt_hash_input_len(account) > batch::CHUNK_LEN
-}
-
-/// Returns how many states to put in each chunk, given the states to send in both mix
-/// directions.
-fn chunk_len(num_states: usize) -> usize {
-    /// One chunk keeps every worker busy, and a second one lets work-stealing
-    /// rebalance a chunk full of large accounts.
-    const CHUNKS_PER_THREAD: usize = 2;
-    num_states
-        .div_ceil(NUM_ACCOUNTS_HASHER_THREADS.get() * CHUNKS_PER_THREAD)
-        .max(1)
 }
 
 /// Returns the global accounts lt hash manager.
@@ -620,7 +592,7 @@ struct AccountsLtHashManager {
     /// When non-zero, updates are spawned immediately; the manager does not wait to dedup.
     num_banks_waiting: Arc<AtomicUsize>,
     /// the workers hashing the updates
-    thread_pool: Arc<WorkerPool<AccountsLtHashChunk>>,
+    thread_pool: Arc<WorkerPool<AccountsLtHashJob>>,
 }
 
 impl AccountsLtHashManager {
@@ -719,8 +691,6 @@ struct BankUpdates {
     /// Duplicate updates skipped in this round, to be subtracted after all updates get sent
     /// through `send_all()`.
     num_duplicates: usize,
-    /// Present states in `dedup_map`, as `[short, long]`.
-    state_counts: [usize; 2],
 }
 
 impl BanksUpdates {
@@ -749,43 +719,28 @@ impl BanksUpdates {
                     async_progress,
                     dedup_map: self.dedup_map_freelist.pop().unwrap_or_default(),
                     num_duplicates: 0,
-                    state_counts: [0; 2],
                 });
                 self.banks.last_mut().expect("just pushed")
             }
         };
         match bank.dedup_map.entry(update.address) {
             Entry::Vacant(entry) => {
-                for account in [&update.prev_account, &update.curr_account]
-                    .into_iter()
-                    .flatten()
-                {
-                    bank.state_counts[usize::from(is_long(account))] += 1;
-                }
                 entry.insert(update);
             }
             Entry::Occupied(mut entry) => {
                 bank.num_duplicates += 1;
                 let held = entry.get_mut();
-                if let Some(account) = &held.curr_account {
-                    bank.state_counts[usize::from(is_long(account))] -= 1;
-                }
-                if let Some(account) = &update.curr_account {
-                    bank.state_counts[usize::from(is_long(account))] += 1;
-                }
                 held.curr_account = update.curr_account;
             }
         }
     }
 
-    /// Spawns every bank's updates in chunks and empties every bank.
-    fn send_all(&mut self, thread_pool: &WorkerPool<AccountsLtHashChunk>) {
+    /// Spawns every bank's updates in jobs and empties every bank.
+    fn send_all(&mut self, thread_pool: &WorkerPool<AccountsLtHashJob>) {
         for mut bank in self.banks.drain(..) {
-            let chunk_lens = bank.state_counts.map(chunk_len);
-            bank.async_progress.send_chunked(
+            bank.async_progress.send_jobs(
                 thread_pool,
                 bank.dedup_map.drain().map(|(_, update)| update),
-                chunk_lens,
             );
             // Subtract two states per duplicate: `enqueue_for_dedup()` counted them, but
             // duplicates were never included in jobs.
@@ -839,8 +794,9 @@ struct AccountState {
 /// Whether a state mixes into or out of the lt hash.
 #[derive(Clone, Copy)]
 enum MixDirection {
-    In,
-    Out,
+    // Index the job splitter's staged states.
+    In = 0,
+    Out = 1,
 }
 
 /// Get the freelist of hashsets to use for seen accounts.
@@ -971,14 +927,14 @@ struct FreelistStats {
     capacity_bytes: usize,
 }
 
-/// A chunk of account states from one bank to hash on a worker, all sharing a mix direction.
-struct AccountsLtHashChunk {
+/// A job of account states from one bank to hash on a worker, all sharing a mix direction.
+struct AccountsLtHashJob {
     async_progress: Arc<AccountsLtHashAsyncProgress>,
     mix: MixDirection,
     states: Vec<AccountState>,
 }
 
-impl AccountsLtHashChunk {
+impl AccountsLtHashJob {
     /// Hashes the states through `hasher` into the accumulator of worker `worker_id`.
     fn hash(&self, worker_id: usize, hasher: &mut batch::Accumulator) {
         let mut accumulator = self.async_progress.accumulators[worker_id].lock().unwrap();
@@ -993,9 +949,9 @@ impl AccountsLtHashChunk {
     }
 }
 
-impl Drop for AccountsLtHashChunk {
+impl Drop for AccountsLtHashJob {
     fn drop(&mut self) {
-        // The chunk drops after `hash()` releases the accumulator, so `finish()` cannot
+        // The job drops after `hash()` releases the accumulator, so `finish()` cannot
         // observe zero pending states until they are accumulated. A panic while hashing
         // poisons the accumulator instead, so `finish()` panics rather than waiting
         // forever.
@@ -1006,8 +962,8 @@ impl Drop for AccountsLtHashChunk {
 }
 
 /// Spawns the worker pool for asynchronous accounts hashing.
-fn new_accounts_hasher_thread_pool() -> WorkerPool<AccountsLtHashChunk> {
-    /// Each queued job is a chunk of updates, and updates arrive gradually as replay
+fn new_accounts_hasher_thread_pool() -> WorkerPool<AccountsLtHashJob> {
+    /// Each queued job holds a part of the updates, and updates arrive gradually as replay
     /// proceeds, so the headroom is pretty generous. However, occasional bursts such as the
     /// footer's vote accounts queue many jobs at once, and the headroom should keep the
     /// replay thread from blocking when it queues hashing.
@@ -1018,7 +974,7 @@ fn new_accounts_hasher_thread_pool() -> WorkerPool<AccountsLtHashChunk> {
     };
     WorkerPool::spawn(config, |worker_id| {
         let mut hasher = batch::Accumulator::new();
-        move |chunk: AccountsLtHashChunk| chunk.hash(worker_id, &mut hasher)
+        move |job: AccountsLtHashJob| job.hash(worker_id, &mut hasher)
     })
     .expect("new accounts hasher worker pool")
 }
@@ -1622,35 +1578,49 @@ mod tests {
         }
     }
 
-    // Assumes SIMD lanes (num_lanes > 1), which only x86_64 has.
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn test_chunk_splitter() {
-        const SHORT_LEN: usize = 100;
-        const HEAVY_LEN: usize = 2000;
+    fn test_job_splitter() {
         let state = |data_len| AccountState {
             address: Pubkey::new_unique(),
             account: AccountSharedData::new_with_data(1, vec![0; data_len], &Pubkey::default()),
         };
-        let num_lanes = batch::num_lanes();
-        let mut splitter = ChunkSplitter::new([1, 3]);
+        let metadata_len = AccountsDb::lt_hash_input_len(&state(0).account);
+        let long_cost = LONG_STATE_OVERHEAD_COST + batch::CHUNK_LEN + 1;
+        let long_job_len = JOB_COST.div_ceil(long_cost);
+
+        // Account data lengths counted back from the splitter's comparison boundaries.
+        let short_data_len = batch::CHUNK_LEN - metadata_len;
+        let long_data_len = short_data_len + 1;
+        let data_len_at_cost = |cost| cost - LONG_STATE_OVERHEAD_COST - metadata_len;
+
+        let mut splitter = JobSplitter::default();
         let mut push = |mix, data_len| {
             let job = splitter.push(mix, state(data_len));
             job.map(|job| job.len())
         };
-        for _ in 1..num_lanes {
-            assert_eq!(push(MixDirection::In, SHORT_LEN), None);
+        for _ in 1..SHORT_JOB_LEN {
+            assert_eq!(push(MixDirection::In, short_data_len), None);
         }
-        assert_eq!(push(MixDirection::Out, HEAVY_LEN), None);
-        assert_eq!(push(MixDirection::In, SHORT_LEN), Some(num_lanes));
-        assert_eq!(push(MixDirection::Out, HEAVY_LEN), None);
-        assert_eq!(push(MixDirection::Out, HEAVY_LEN), Some(3));
-        assert_eq!(push(MixDirection::Out, SHORT_LEN), None);
+        assert_eq!(push(MixDirection::Out, long_data_len), None);
+        assert_eq!(push(MixDirection::In, short_data_len), Some(SHORT_JOB_LEN));
+        for _ in 2..long_job_len {
+            assert_eq!(push(MixDirection::Out, long_data_len), None);
+        }
+        // A state with `JOB_COST` or more is returned immediately as a single-state job.
+        assert_eq!(push(MixDirection::Out, data_len_at_cost(JOB_COST)), Some(1));
+        assert_eq!(push(MixDirection::Out, long_data_len), Some(long_job_len));
+        assert_eq!(push(MixDirection::Out, short_data_len), None);
+        assert_eq!(push(MixDirection::In, long_data_len), None);
+        // Long states of varying lengths close a job once their summed cost reaches `JOB_COST`.
+        let filler_data_len = data_len_at_cost(JOB_COST - 2 * long_cost);
+        assert_eq!(push(MixDirection::In, filler_data_len), None);
+        assert_eq!(push(MixDirection::In, long_data_len), Some(3));
+        assert_eq!(push(MixDirection::In, long_data_len), None);
         let rest: Vec<_> = splitter
             .finish()
             .map(|(states, mix)| (matches!(mix, MixDirection::In), states.len()))
             .collect();
-        assert_eq!(rest, [(false, 1)]);
+        assert_eq!(rest, [(false, 1), (true, 1)]);
     }
 
     /// A transaction writes the leader's accounts, then freeze deposits fees into
@@ -1731,11 +1701,7 @@ mod tests {
             }
             if spawn {
                 async_progress.add_deduped_count(2 * updates.len());
-                async_progress.send_chunked(
-                    &accounts_lt_hash_manager().thread_pool,
-                    updates,
-                    [batch::num_lanes(), OFF_CHAIN_CHUNK_LEN],
-                );
+                async_progress.send_jobs(&accounts_lt_hash_manager().thread_pool, updates);
             } else {
                 async_progress.enqueue_for_dedup(updates.len(), updates);
             }

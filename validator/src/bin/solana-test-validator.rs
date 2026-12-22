@@ -129,6 +129,13 @@ fn main() {
     info!("Starting validator with: {:#?}", std::env::args_os());
     solana_core::validator::report_target_features();
 
+    if matches.is_present("account_indexes") {
+        warn!(
+            "--account-index is deprecated. RPC methods using secondary account indexes have been \
+             removed, rendering this arg useless."
+        );
+    }
+
     // TODO: Ideally test-validator should *only* allow private addresses.
     let socket_addr_space = SocketAddrSpace::new(/*allow_private_addr=*/ true);
     let cli_config = if let Some(config_file) = matches.value_of("config_file") {

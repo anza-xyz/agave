@@ -1,12 +1,11 @@
 use {
     super::{
-        AccountsIndexConfig, DiskIndexValue, IndexValue, Startup,
+        AccountsIndexConfig, DiskIndexValue, IndexLimit, IndexValue, Startup,
         bucket_map_holder::BucketMapHolder, in_mem_accounts_index::InMemAccountsIndex,
     },
     crate::{accounts_index, waitable_condvar::WaitableCondvar},
     std::{
         fmt::Debug,
-        num::NonZeroUsize,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -17,7 +16,7 @@ use {
 
 /// Manages the lifetime of the background processing threads.
 pub struct AccountsIndexStorage<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> {
-    _bg_threads: BgThreads,
+    _bg_threads: Option<BgThreads>,
 
     pub storage: Arc<BucketMapHolder<T, U>>,
     pub in_mem: Box<[Arc<InMemAccountsIndex<T, U>>]>,
@@ -52,21 +51,12 @@ impl BgThreads {
     fn new<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>>(
         storage: &Arc<BucketMapHolder<T, U>>,
         in_mem: &[Arc<InMemAccountsIndex<T, U>>],
-        threads: NonZeroUsize,
         exit: Arc<AtomicBool>,
     ) -> Self {
-        let is_disk_index_enabled = storage.is_disk_index_enabled();
-        let num_threads = if is_disk_index_enabled {
-            threads.get()
-        } else {
-            // no disk index, so only need 1 thread to report stats
-            1
-        };
-
         // stop signal used for THIS batch of bg threads
         let local_exit = Arc::new(AtomicBool::default());
         let handles = Some(
-            (0..num_threads)
+            (0..storage.threads)
                 .map(|idx| {
                     // the first thread we start is special
                     let can_advance_age = idx == 0;
@@ -107,13 +97,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndexStorage<
         self.storage.set_startup(is_startup);
     }
 
-    /// allocate BucketMapHolder and InMemAccountsIndex[]
     pub fn new(bins: usize, config: &AccountsIndexConfig, exit: Arc<AtomicBool>) -> Self {
-        let num_flush_threads = config
-            .num_flush_threads
-            .unwrap_or_else(accounts_index::default_num_flush_threads);
-
-        let storage = Arc::new(BucketMapHolder::new(bins, config, num_flush_threads.get()));
+        let num_threads = match config.index_limit {
+            IndexLimit::InMemOnly => 0,
+            IndexLimit::Threshold(_) => config
+                .num_flush_threads
+                .unwrap_or_else(accounts_index::default_num_flush_threads)
+                .get(),
+        };
+        let storage = Arc::new(BucketMapHolder::new(bins, config, num_threads));
 
         let num_initial_accounts = config.num_initial_accounts;
         let in_mem: Box<_> = (0..bins)
@@ -121,7 +113,9 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndexStorage<
             .collect();
 
         Self {
-            _bg_threads: BgThreads::new(&storage, &in_mem, num_flush_threads, exit),
+            _bg_threads: storage
+                .is_disk_index_enabled()
+                .then(|| BgThreads::new(&storage, &in_mem, exit)),
             storage,
             in_mem,
         }

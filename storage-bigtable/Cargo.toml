@@ -44,7 +44,7 @@ prost-types = { workspace = true }
 smpl_jwt = { workspace = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
-solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi-wincode"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }

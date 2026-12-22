@@ -26,8 +26,6 @@ pub struct FeatureSnapshot {
     pub simplify_alt_bn128_syscall_error_codes: bool,
     pub enable_big_mod_exp_syscall: bool,
     pub remove_bpf_loader_incorrect_program_id: bool,
-    pub virtual_address_space_adjustments: bool,
-    pub account_data_direct_mapping: bool,
     pub last_restart_slot_sysvar: bool,
     pub enable_poseidon_syscall: bool,
     pub enable_alt_bn128_compression_syscall: bool,
@@ -35,10 +33,11 @@ pub struct FeatureSnapshot {
     pub enable_get_epoch_stake_syscall: bool,
     pub move_stake_and_move_lamports_ixs: bool,
     pub move_precompile_verification_to_svm: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub disable_sbpf_v0_execution: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub reenable_sbpf_v0_execution: bool,
     pub disable_sbpf_v0_v1_v2_deployment: bool,
-    pub deplete_cu_meter_on_vm_failure: bool,
     pub fix_alt_bn128_multiplication_input_length: bool,
     pub formalize_loaded_transaction_data_size: bool,
     pub alpenglow: bool,
@@ -110,8 +109,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             remove_bpf_loader_incorrect_program_id: is_active(
                 &remove_bpf_loader_incorrect_program_id::ID,
             ),
-            virtual_address_space_adjustments: is_active(&virtual_address_space_adjustments::ID),
-            account_data_direct_mapping: is_active(&account_data_direct_mapping::ID),
             last_restart_slot_sysvar: is_active(&last_restart_slot_sysvar::ID),
             enable_poseidon_syscall: is_active(&enable_poseidon_syscall::ID),
             enable_alt_bn128_compression_syscall: is_active(
@@ -123,10 +120,11 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             move_precompile_verification_to_svm: is_active(
                 &move_precompile_verification_to_svm::ID,
             ),
+            #[cfg(feature = "dev-context-only-utils")]
             disable_sbpf_v0_execution: is_active(&disable_sbpf_v0_execution::ID),
+            #[cfg(feature = "dev-context-only-utils")]
             reenable_sbpf_v0_execution: is_active(&reenable_sbpf_v0_execution::ID),
             disable_sbpf_v0_v1_v2_deployment: is_active(&disable_sbpf_v0_v1_v2_deployment::ID),
-            deplete_cu_meter_on_vm_failure: is_active(&deplete_cu_meter_on_vm_failure::ID),
             fix_alt_bn128_multiplication_input_length: is_active(
                 &fix_alt_bn128_multiplication_input_length::ID,
             ),
@@ -263,7 +261,7 @@ impl FeatureSet {
 
     /// List of enabled features that trigger full inflation
     pub fn full_inflation_features_enabled(&self) -> AHashSet<Pubkey> {
-        let mut hash_set = FULL_INFLATION_FEATURE_PAIRS
+        FULL_INFLATION_FEATURE_PAIRS
             .iter()
             .filter_map(|pair| {
                 if self.is_active(&pair.vote_id) && self.is_active(&pair.enable_id) {
@@ -272,12 +270,7 @@ impl FeatureSet {
                     None
                 }
             })
-            .collect::<AHashSet<_>>();
-
-        if self.is_active(&full_inflation::devnet_and_testnet::id()) {
-            hash_set.insert(full_inflation::devnet_and_testnet::id());
-        }
-        hash_set
+            .collect::<AHashSet<_>>()
     }
 
     /// All features enabled, useful for testing
@@ -304,11 +297,8 @@ impl FeatureSet {
         let snapshot = &self.snapshot;
         SVMFeatureSet {
             move_precompile_verification_to_svm: snapshot.move_precompile_verification_to_svm,
-            virtual_address_space_adjustments: snapshot.virtual_address_space_adjustments,
-            account_data_direct_mapping: snapshot.account_data_direct_mapping,
             enable_bpf_loader_set_authority_checked_ix: snapshot
                 .enable_bpf_loader_set_authority_checked_ix,
-            deplete_cu_meter_on_vm_failure: snapshot.deplete_cu_meter_on_vm_failure,
             blake3_syscall_enabled: snapshot.blake3_syscall_enabled,
             disable_fees_sysvar: snapshot.disable_fees_sysvar,
             enable_alt_bn128_compression_syscall: snapshot.enable_alt_bn128_compression_syscall,
@@ -316,7 +306,9 @@ impl FeatureSet {
             enable_big_mod_exp_syscall: snapshot.enable_big_mod_exp_syscall,
             enable_get_epoch_stake_syscall: snapshot.enable_get_epoch_stake_syscall,
             enable_poseidon_syscall: snapshot.enable_poseidon_syscall,
+            #[cfg(feature = "dev-context-only-utils")]
             disable_sbpf_v0_execution: snapshot.disable_sbpf_v0_execution,
+            #[cfg(feature = "dev-context-only-utils")]
             reenable_sbpf_v0_execution: snapshot.reenable_sbpf_v0_execution,
             disable_sbpf_v0_v1_v2_deployment: snapshot.disable_sbpf_v0_v1_v2_deployment,
             get_sysvar_syscall_enabled: snapshot.get_sysvar_syscall_enabled,
@@ -362,11 +354,7 @@ impl FeatureSet {
     pub fn from_runtime_features(runtime_features: &SVMFeatureSet) -> Self {
         macro_rules! from_fields {
             ($($field:ident),* $(,)?) => {{
-                // These two share their first 8 bytes, which is how conformance
-                // fixtures identify a feature, so leave both inactive.
                 let SVMFeatureSet {
-                    disable_sbpf_v0_execution: _,
-                    reenable_sbpf_v0_execution: _,
                     $($field),*
                 } = *runtime_features;
                 let mut feature_set = Self::default();
@@ -379,11 +367,10 @@ impl FeatureSet {
             }};
         }
         from_fields! {
+            disable_sbpf_v0_execution,
+            reenable_sbpf_v0_execution,
             move_precompile_verification_to_svm,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
             enable_bpf_loader_set_authority_checked_ix,
-            deplete_cu_meter_on_vm_failure,
             blake3_syscall_enabled,
             disable_fees_sysvar,
             enable_alt_bn128_compression_syscall,
@@ -436,10 +423,6 @@ pub mod pico_inflation {
 }
 
 pub mod full_inflation {
-    pub mod devnet_and_testnet {
-        solana_pubkey::declare_id!("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
-    }
-
     pub mod mainnet {
         pub mod certusone {
             pub mod vote {
@@ -1233,10 +1216,12 @@ pub mod relax_transaction_loading_constraints {
     solana_pubkey::declare_id!("PaymEPK2oqwT9TXAVfadjztH2H6KfLEB9Hhd5Q5frvP");
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 pub mod disable_sbpf_v0_execution {
-    solana_pubkey::declare_id!("TestFeature11111111111111111111111111111111");
+    solana_pubkey::declare_id!("XTestFeature1111111111111111111111111111111");
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 pub mod reenable_sbpf_v0_execution {
     solana_pubkey::declare_id!("TestFeature21111111111111111111111111111111");
 }
@@ -1660,31 +1645,31 @@ pub mod loaderv3_programdata_size_floor {
 }
 
 pub mod raise_block_limit_200ms_60m {
-    solana_pubkey::declare_id!("iBRL9Qs3HzfcseQX3qveEVdSeWebqW9AT4UEoiTis1A");
+    solana_pubkey::declare_id!("A9wSW9VPPhixVKrwjz1CdkAxGpcezUCt9BYsj1WUiUu2");
 }
 
 pub mod raise_block_limit_200ms_70m {
-    solana_pubkey::declare_id!("iBRLacTyPUjZT3FbojPK8wVJmnaWzu3SiMktZxk4szT");
+    solana_pubkey::declare_id!("G9f2BtauT3xkt14x8UxHrBwF7meBucbH5qGvvULJt5qK");
 }
 
 pub mod raise_block_limit_200ms_80m {
-    solana_pubkey::declare_id!("iBRLJsQJEcYfkvGkwUQMNGZNq32FmKEJcSgPHRygwtc");
+    solana_pubkey::declare_id!("BNcHqpmTrQj658vkD97NfvjrPALgSSfAasxB3ApiZcM5");
 }
 
 pub mod raise_block_limit_200ms_90m {
-    solana_pubkey::declare_id!("iBRLLdADRxQBWUjSKf2tSStb4H3JDckTNCBtp5ohh4i");
+    solana_pubkey::declare_id!("Ei7CkzE6f6v78ytXNkjQLU5gic2kp8r6M3uyU5PygqAN");
 }
 
 pub mod raise_block_limit_200ms_100m {
-    solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
+    solana_pubkey::declare_id!("7EbmGQFmSqsnyg6be5B48LdDGQDZnjQLPxa6fmV9GmzZ");
 }
 
 pub mod increase_tx_v1_account_lock_limit_128 {
-    solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
+    solana_pubkey::declare_id!("CqijsG1WUeeLRtFNE89UdY7Z1cnhJ4WLgrSS4knP4xSY");
 }
 
 pub mod reject_unregistered_static_syscalls {
-    solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
+    solana_pubkey::declare_id!("7HrJticRVir4GC82hM3hnYL6pcsbVKUvrLWmKQekbnug");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
@@ -1695,10 +1680,6 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "deprecate unused rewards sysvar",
         ),
         (pico_inflation::id(), "pico inflation"),
-        (
-            full_inflation::devnet_and_testnet::id(),
-            "full inflation on devnet and testnet",
-        ),
         (spl_token_v2_multisig_fix::id(), "spl-token multisig fix"),
         (
             no_overflow_rent_distribution::id(),
@@ -2428,10 +2409,12 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0118: replaces enable_partitioned_epoch_reward to enable partitioned rewards at \
              epoch boundary",
         ),
+        #[cfg(feature = "dev-context-only-utils")]
         (
             disable_sbpf_v0_execution::id(),
             "SIMD-0161: Disables execution of SBPFv0 programs",
         ),
+        #[cfg(feature = "dev-context-only-utils")]
         (
             reenable_sbpf_v0_execution::id(),
             "Re-enables execution of SBPFv0 programs",
@@ -2877,22 +2860,6 @@ pub static FULL_INFLATION_FEATURE_PAIRS: LazyLock<AHashSet<FullInflationFeatureP
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_full_inflation_features_enabled_devnet_and_testnet() {
-        let mut feature_set = FeatureSet::default();
-        assert!(feature_set.full_inflation_features_enabled().is_empty());
-        feature_set
-            .active
-            .insert(full_inflation::devnet_and_testnet::id(), 42);
-        assert_eq!(
-            feature_set.full_inflation_features_enabled(),
-            [full_inflation::devnet_and_testnet::id()]
-                .iter()
-                .cloned()
-                .collect()
-        );
-    }
 
     #[test]
     fn test_full_inflation_features_enabled() {

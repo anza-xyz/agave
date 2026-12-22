@@ -18,11 +18,7 @@ use {
     prost::Message,
     protosol::protos::{BlockParseResult, FecSetParseResult, ShredParseContext, ShredParseEffects},
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
-    solana_accounts_db::{
-        accounts::Accounts,
-        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
-        ancestors::Ancestors,
-    },
+    solana_accounts_db::ancestors::Ancestors,
     solana_clock::{DEFAULT_HASHES_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Slot},
     solana_entry::block_component::{
         BlockComponent, BlockFinalizationCert, BlockFooterV1, BlockMarkerV1, ParsedBlockComponent,
@@ -49,7 +45,8 @@ use {
         leader_schedule_utils::leader_slot_index,
     },
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_limits::validate_account_locks,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{validate_account_count, validate_unique_account_keys},
     },
     solana_sdk_ids::sysvar,
     solana_signer_store::{Decoded, decode},
@@ -59,7 +56,6 @@ use {
         cell::{Cell, RefCell},
         collections::{BTreeMap, HashMap},
         ffi::c_int,
-        num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::{Arc, atomic::Ordering},
     },
@@ -453,10 +449,9 @@ fn replay_slot(
                         .get_transaction_account_lock_limits()
                         .for_version(tx.version().into())
                         .and_then(|limit| {
-                            validate_account_locks(
-                                AccountKeys::new(tx.static_account_keys(), None),
-                                limit,
-                            )
+                            let account_keys = AccountKeys::new(tx.static_account_keys(), None);
+                            validate_account_count(account_keys.clone(), limit)?;
+                            validate_unique_account_keys(account_keys)
                         })
                         .is_err();
                     let invalid_tx = match (*tx).clone().sanitize() {
@@ -513,7 +508,7 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
     let epoch = epoch_schedule.get_epoch(root_slot);
     let parent_slot = root_slot.saturating_sub(1);
 
-    let bank_rc = BankRc::new(create_accounts_db());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
     let bank_id = bank_rc.next_bank_id();
     let rent_account = AccountSharedData::new_data(1, &Rent::default(), &sysvar::id()).unwrap();
     bank_rc.accounts.store_accounts(
@@ -553,20 +548,6 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
         feature_set,
         epoch_stakes,
     ))
-}
-
-fn create_accounts_db() -> Accounts {
-    let single_thread = NonZeroUsize::new(1).unwrap();
-    let accounts_db_config = AccountsDbConfig {
-        num_background_threads: Some(single_thread),
-        read_cache_num_shards: Some(2),
-        skip_initial_hash_calc: true,
-        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-    };
-    Accounts::new(Arc::new(AccountsDb::new_for_tests_with_config(
-        vec![],
-        accounts_db_config,
-    )))
 }
 
 /// Conformance harness entry point for shred parsing.

@@ -7,7 +7,8 @@ use {
     solana_clock::Slot,
     solana_entry::block_component::{BlockHeaderV1, VersionedBlockMarker},
     solana_measure::measure::Measure,
-    solana_transaction_status::{EntrySummary, VersionedConfirmedBlockWithSplitComponents},
+    solana_storage_bigtable::VersionedConfirmedBlockWithSplitComponents,
+    solana_transaction_status::EntrySummary,
     std::{
         cmp::{max, min},
         collections::HashSet,

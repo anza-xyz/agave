@@ -22,10 +22,7 @@ use {
     solana_svm_transaction::message_address_table_lookup::SVMMessageAddressTableLookup,
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
-    std::{
-        collections::HashMap,
-        sync::{Arc, atomic::Ordering},
-    },
+    std::sync::{Arc, atomic::Ordering},
 };
 
 /// Accounts loading and storing on top of [`AccountsDb`].
@@ -180,7 +177,7 @@ impl Accounts {
                 // Cache only has one version per key, don't need to worry about versioning
                 func(loaded_account)
             },
-            |accum: &mut HashMap<Pubkey, B>, stored_account, data| {
+            |accum: &mut ahash::HashMap<Pubkey, B>, stored_account, data| {
                 // SAFETY: We called scan_account_storage() with
                 // ScanAccountStorageData::DataRefForStorage, so `data` must be Some.
                 let data = data.unwrap();

@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "agave-banking-stage-ingress-types"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
  "solana-perf",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "agave-bls-cert-verify"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-votor-messages",
  "bitvec",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "agave-bls-sigverify"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-math-utils",
@@ -101,7 +101,6 @@ dependencies = [
  "solana-metrics",
  "solana-packet",
  "solana-perf",
- "solana-pubkey 4.4.0",
  "solana-runtime",
  "solana-signer-store",
  "solana-streamer",
@@ -112,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "agave-cpu-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "libc",
 ]
@@ -147,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "agave-feature-set"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "ahash 0.8.12",
  "solana-epoch-schedule",
@@ -159,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "agave-fs"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-io-uring",
  "agave-memory",
@@ -173,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "agave-geyser-plugin-host"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-geyser-plugin-interface",
  "json5",
@@ -204,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "agave-io-uring"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "io-uring",
  "libc",
@@ -215,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "agave-jemalloc"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
  "solana-metrics",
@@ -227,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "agave-logger"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "env_logger",
  "libc",
@@ -236,14 +235,14 @@ dependencies = [
 
 [[package]]
 name = "agave-math-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "num-traits",
 ]
 
 [[package]]
 name = "agave-memory"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "allocator-api2",
  "libc",
@@ -252,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "agave-precompiles"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "k256",
@@ -271,14 +270,14 @@ dependencies = [
 
 [[package]]
 name = "agave-random"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "rand 0.9.4",
 ]
 
 [[package]]
 name = "agave-reserved-account-keys"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "solana-pubkey 4.4.0",
@@ -307,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "agave-scheduling-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-scheduler-bindings",
  "ahash 0.8.12",
@@ -318,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "agave-shred-wire-format"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-clock",
  "solana-hash",
@@ -331,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "agave-snapshots"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-fs",
  "agave-worker-pool",
@@ -376,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "agave-validator"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-cpu-utils",
  "agave-event-system",
@@ -428,7 +427,6 @@ dependencies = [
  "solana-inflation",
  "solana-keypair",
  "solana-ledger",
- "solana-message",
  "solana-metrics",
  "solana-native-token",
  "solana-net-utils",
@@ -441,6 +439,7 @@ dependencies = [
  "solana-rpc-client",
  "solana-rpc-client-api",
  "solana-runtime",
+ "solana-runtime-transaction",
  "solana-sdk-ids",
  "solana-send-transaction-service",
  "solana-signer",
@@ -460,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "agave-votor"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-bls-sigverify",
  "agave-logger",
@@ -497,6 +496,7 @@ dependencies = [
  "solana-tls-utils",
  "solana-transaction",
  "solana-validator-exit",
+ "solana-vote-keys",
  "thiserror 2.0.21",
  "tokio",
  "wincode",
@@ -504,12 +504,12 @@ dependencies = [
 
 [[package]]
 name = "agave-votor-messages"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "log",
  "serde",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-bls-signatures",
  "solana-clock",
  "solana-epoch-schedule",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "agave-votor-transport"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "anza-quinn",
  "arrayvec",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "agave-wake-channel"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "atomic-wait",
  "crossbeam-channel",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "agave-worker-pool"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-wake-channel",
  "thiserror 2.0.21",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "agave-xdp"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-cpu-utils",
  "agave-xdp-ebpf",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "agave-xdp-ebpf"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "aya-ebpf",
 ]
@@ -729,9 +729,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn"
-version = "0.11.12-vendor.2"
+version = "4.5.1-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e7b9bc1172ad60155504b1cb1d1bb12cd81bef5954a1e6cf9d48494caa0a926"
+checksum = "faefbbc6afe0d47fc2d5c549228d750c72a84f74cb4048c127114980380ca3b2"
 dependencies = [
  "anza-quinn-proto",
  "bytes",
@@ -749,9 +749,9 @@ dependencies = [
 
 [[package]]
 name = "anza-quinn-proto"
-version = "0.11.19-vendor.2"
+version = "4.5.1-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7875802f6f47d4918cf7cd8d1d57aee54c9c329772e4169886b7cafb73e0a01c"
+checksum = "b362922585e655659bc95ebe4bdc2e53d0fe2fd3133361264b70bcd8403afbf9"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -1384,9 +1384,9 @@ dependencies = [
 
 [[package]]
 name = "bytesize"
-version = "2.7.0"
+version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
+checksum = "91f31660ea130ce1816a0025f078cc9805aa40e6d4bf9e6f464effaea7c4c6fc"
 
 [[package]]
 name = "bzip2"
@@ -1513,9 +1513,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -2227,9 +2227,9 @@ dependencies = [
 
 [[package]]
 name = "env_logger"
-version = "0.11.12"
+version = "0.11.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
+checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2902,9 +2902,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.11.1"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2928,7 +2928,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c93eb611681b207e1fe55d5a71ecf91572ec8a6705cdb6857f7d8d5242cf58"
 dependencies = [
  "http 1.6.0",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-util",
  "rustls",
  "rustls-pki-types",
@@ -2944,7 +2944,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -2959,7 +2959,7 @@ checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
 dependencies = [
  "bytes",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-util",
  "native-tls",
  "tokio",
@@ -2969,9 +2969,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2980,12 +2980,13 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.0.1",
  "httparse",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "ipnet",
  "libc",
  "percent-encoding 2.3.2",
  "pin-project-lite",
  "socket2 0.6.5",
+ "sync_wrapper",
  "tokio",
  "tower-service",
  "tracing",
@@ -3184,9 +3185,9 @@ checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -4262,22 +4263,22 @@ dependencies = [
 
 [[package]]
 name = "pin-project"
-version = "1.1.5"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6bf43b791c5b9e34c3d182969b4abb522f9343702850a2e57f460d00d09b4b3"
+checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
 dependencies = [
  "pin-project-internal",
 ]
 
 [[package]]
 name = "pin-project-internal"
-version = "1.1.5"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f38a4412a78282e09a2cf38d195ea5420d15ba0602cb375210efbc877243965"
+checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -4293,7 +4294,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cababcb62a2e739c7078ae16eda02789a6e3edd21bbdded864e85c38a7914d"
 dependencies = [
  "solana-account-view 2.1.0",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-define-syscall 5.4.0",
  "solana-instruction-view",
  "solana-program-error",
@@ -4926,7 +4927,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.0.1",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-rustls",
  "hyper-util",
  "js-sys",
@@ -4966,7 +4967,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.0.1",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-tls",
  "hyper-util",
  "js-sys",
@@ -5127,9 +5128,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "log",
  "once_cell",
@@ -5322,9 +5323,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5351,18 +5352,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5687,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "solana-account-decoder"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "Inflector",
  "base64 0.23.1",
@@ -5730,7 +5731,7 @@ dependencies = [
 
 [[package]]
 name = "solana-account-decoder-client-types"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -5747,7 +5748,7 @@ version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57ad0fe88ccbdba196bb7657534e9caf69397e9b503371261eebd9ad1d7a9ed7"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-program-error",
  "solana-program-memory",
  "wincode",
@@ -5759,7 +5760,7 @@ version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1acd7ff34cf7f09e238921b5aa64d9e517b2e92642c153a5dc15d99c8e25af3d"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-program-error",
 ]
 
@@ -5769,13 +5770,13 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d648359fbdc962a6d4435b8a05b6f4920fa9ea2c12bb92d0284c7eefb81551f"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-program-error",
 ]
 
 [[package]]
 name = "solana-accounts-db"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-fs",
  "agave-memory",
@@ -5805,7 +5806,6 @@ dependencies = [
  "solana-measure",
  "solana-message",
  "solana-metrics",
- "solana-nohash-hasher",
  "solana-nonce",
  "solana-pubkey 4.4.0",
  "solana-rent",
@@ -5831,14 +5831,14 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2ecac8e1b7f74c2baa9e774c42817e3e75b20787134b76cc4d45e8a604488f5"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
 ]
 
 [[package]]
 name = "solana-address"
-version = "2.9.1"
+version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be0593f366326b960d2ec7b1a3d21608e59e2aa85a95211ea5413294affe5af4"
+checksum = "eb9545648a9ea12d28272087d8eea2fc98b4eb31195025b28a112174dc3010ab"
 dependencies = [
  "borsh",
  "bytemuck",
@@ -5907,7 +5907,7 @@ dependencies = [
 
 [[package]]
 name = "solana-bloom"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "bv",
  "fnv",
@@ -5983,7 +5983,7 @@ dependencies = [
 
 [[package]]
 name = "solana-bpf-loader-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "qualifier_attr",
  "solana-account",
@@ -6008,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "solana-bucket-map"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "ahash 0.8.12",
  "bv",
@@ -6026,7 +6026,7 @@ dependencies = [
 
 [[package]]
 name = "solana-builtins"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "solana-bpf-loader-program",
@@ -6043,7 +6043,7 @@ dependencies = [
 
 [[package]]
 name = "solana-builtins-default-costs"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -6053,7 +6053,7 @@ dependencies = [
 
 [[package]]
 name = "solana-clap-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "bip39",
  "bs58",
@@ -6083,7 +6083,7 @@ dependencies = [
 
 [[package]]
 name = "solana-cli-config"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "dirs-next",
  "serde",
@@ -6094,7 +6094,7 @@ dependencies = [
 
 [[package]]
 name = "solana-cli-output"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
@@ -6196,7 +6196,7 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-fee-structure",
  "solana-program-runtime",
@@ -6204,7 +6204,7 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget-instruction"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "solana-borsh",
@@ -6232,7 +6232,7 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program-runtime",
 ]
@@ -6255,7 +6255,7 @@ dependencies = [
 
 [[package]]
 name = "solana-core"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-banking-stage-ingress-types",
  "agave-bls-cert-verify",
@@ -6375,6 +6375,8 @@ dependencies = [
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
+ "solana-vote",
+ "solana-vote-keys",
  "solana-vote-program",
  "static_assertions",
  "strum",
@@ -6392,7 +6394,7 @@ dependencies = [
 
 [[package]]
 name = "solana-cost-model"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -6468,7 +6470,7 @@ dependencies = [
 
 [[package]]
 name = "solana-download-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6532,7 +6534,7 @@ dependencies = [
 
 [[package]]
 name = "solana-entry"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-transaction-view",
  "agave-votor-messages",
@@ -6542,7 +6544,7 @@ dependencies = [
  "num_cpus",
  "rayon",
  "smallvec",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-bls-signatures",
  "solana-clock",
  "solana-cost-model",
@@ -6593,7 +6595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ee8beac9bff4db9225e57d532d169b0be5e447f1e6601a2f50f27a01bf5518f"
 dependencies = [
  "siphasher 0.3.11",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-hash",
 ]
 
@@ -6642,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "solana-faucet"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -6685,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "solana-fee"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-fee-structure",
  "solana-svm-transaction",
@@ -6754,7 +6756,7 @@ dependencies = [
 
 [[package]]
 name = "solana-genesis-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6771,14 +6773,14 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef3bc859fc036ed490146793557386cbfae614ebba4adc704c37d94350824ed4"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-define-syscall 5.4.0",
  "solana-program-error",
 ]
 
 [[package]]
 name = "solana-geyser-plugin-manager"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-geyser-plugin-host",
  "agave-geyser-plugin-interface",
@@ -6811,7 +6813,7 @@ dependencies = [
 
 [[package]]
 name = "solana-gossip"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-logger",
  "agave-random",
@@ -6955,7 +6957,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ab7a27d0c4214b9f7389c3dd00b68c93093a67f1dcc5b7893aebe299bbcbb47"
 dependencies = [
  "solana-account-view 2.1.0",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-define-syscall 5.4.0",
  "solana-program-error",
 ]
@@ -6996,12 +6998,13 @@ dependencies = [
 
 [[package]]
 name = "solana-keccak-hasher"
-version = "3.1.0"
+version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed1c0d16d6fdeba12291a1f068cdf0d479d9bff1141bf44afd7aa9d485f65ef8"
+checksum = "e01733466a7650ec6fa531cddbcce8bbdc25b34bc6797ebd283407fcd593ba4c"
 dependencies = [
+ "keccak 0.1.6",
  "sha3",
- "solana-define-syscall 4.0.1",
+ "solana-define-syscall 5.4.0",
  "solana-hash",
 ]
 
@@ -7014,7 +7017,7 @@ dependencies = [
  "five8",
  "five8_core",
  "rand 0.9.4",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-derivation-path",
  "solana-ed25519 0.2.4",
  "solana-seed-derivable",
@@ -7041,7 +7044,7 @@ dependencies = [
 
 [[package]]
 name = "solana-lattice-hash"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "arrayvec",
  "base64 0.23.1",
@@ -7052,7 +7055,7 @@ dependencies = [
 
 [[package]]
 name = "solana-leader-schedule"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-random",
  "itertools 0.15.0",
@@ -7064,7 +7067,7 @@ dependencies = [
 
 [[package]]
 name = "solana-ledger"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-reserved-account-keys",
@@ -7086,7 +7089,6 @@ dependencies = [
  "lazy-lru",
  "log",
  "lru 0.19.2",
- "mockall",
  "num_enum",
  "parking_lot 0.13.0",
  "prost",
@@ -7195,11 +7197,11 @@ dependencies = [
 
 [[package]]
 name = "solana-measure"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-merkle-tree"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-hash",
  "solana-sha256-hasher",
@@ -7214,7 +7216,7 @@ dependencies = [
  "blake3",
  "serde",
  "serde_derive",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-sanitize",
@@ -7226,7 +7228,7 @@ dependencies = [
 
 [[package]]
 name = "solana-metrics"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
  "gethostname",
@@ -7255,7 +7257,7 @@ checksum = "ae8dd4c280dca9d046139eb5b7a5ac9ad10403fbd64964c7d7571214950d758f"
 
 [[package]]
 name = "solana-net-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-xdp",
  "anza-quinn",
@@ -7345,7 +7347,7 @@ dependencies = [
 
 [[package]]
 name = "solana-perf"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-transaction-view",
  "ahash 0.8.12",
@@ -7379,7 +7381,7 @@ dependencies = [
 
 [[package]]
 name = "solana-poh"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-votor-messages",
  "arc-swap",
@@ -7489,7 +7491,7 @@ dependencies = [
 
 [[package]]
 name = "solana-program-binaries"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account",
  "solana-loader-v3-interface",
@@ -7549,7 +7551,7 @@ dependencies = [
 
 [[package]]
 name = "solana-program-runtime"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "itertools 0.15.0",
@@ -7609,12 +7611,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2b8ba5d677d77a76d557b59ce7ecf9a8578743089cb25c73990752c5f005885"
 dependencies = [
  "rand 0.9.4",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
 ]
 
 [[package]]
 name = "solana-rayon-threadlimit"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
  "num_cpus",
@@ -7622,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "solana-remote-wallet"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "console 0.16.8",
  "dialoguer",
@@ -7669,7 +7671,7 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-math-utils",
@@ -7753,7 +7755,7 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-votor-messages",
  "async-trait",
@@ -7792,7 +7794,7 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client-api"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "anyhow",
  "jsonrpc-core",
@@ -7810,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client-types"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -7818,7 +7820,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-account-decoder-client-types",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-clock",
  "solana-commitment-config",
  "solana-fee-calculator",
@@ -7833,7 +7835,7 @@ dependencies = [
 
 [[package]]
 name = "solana-runtime"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-feature-set",
@@ -7954,6 +7956,7 @@ dependencies = [
  "solana-version",
  "solana-vote",
  "solana-vote-interface",
+ "solana-vote-keys",
  "solana-vote-program",
  "spl-generic-token",
  "static_assertions",
@@ -7966,7 +7969,7 @@ dependencies = [
 
 [[package]]
 name = "solana-runtime-transaction"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-transaction-view",
@@ -7995,7 +7998,7 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 
 [[package]]
 name = "solana-sbf-programs"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-logger",
@@ -8051,7 +8054,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-128bit"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program-entrypoint",
  "solana-sbf-rust-128bit-dep",
@@ -8059,11 +8062,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-128bit-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-sbf-rust-account-mem"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8074,7 +8077,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-account-mem-deprecated"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program",
@@ -8085,7 +8088,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-alloc"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-msg",
  "solana-program",
@@ -8094,7 +8097,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-alt-bn128"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-bn254",
  "solana-msg",
@@ -8103,7 +8106,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-alt-bn128-compression"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-bn254",
  "solana-msg",
@@ -8112,7 +8115,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-big-mod-exp"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "array-bytes",
  "solana-big-mod-exp",
@@ -8122,7 +8125,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-call-args"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "borsh",
  "solana-account-info",
@@ -8134,7 +8137,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-call-depth"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-msg",
  "solana-program",
@@ -8143,7 +8146,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-caller-access"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8156,7 +8159,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-curve25519"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-curve25519",
  "solana-msg",
@@ -8165,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-custom-heap"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8176,7 +8179,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-dep-crate"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "byteorder",
  "solana-program-entrypoint",
@@ -8184,7 +8187,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-deprecated-loader"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8199,11 +8202,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-direct-account-pointers"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-account-view 3.0.0",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-cpi",
  "solana-program-entrypoint",
  "solana-program-error",
@@ -8211,7 +8214,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-divide-by-zero"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8221,7 +8224,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-dup-accounts"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8234,7 +8237,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-error-handling"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "num-derive 0.5.1",
  "num-traits",
@@ -8248,7 +8251,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-external-spend"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8258,7 +8261,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-inner_instruction_alignment_check"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8271,11 +8274,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-input-metadata-r3-r5"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-account-view 3.0.0",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-cpi",
  "solana-program-entrypoint",
  "solana-program-error",
@@ -8283,7 +8286,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-instruction-introspection"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8297,7 +8300,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoke"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8316,7 +8319,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoke-and-error"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8328,7 +8331,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoke-and-ok"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8340,7 +8343,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoke-and-return"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8352,11 +8355,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoke-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-sbf-rust-invoke-signed-v2"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-define-syscall 3.0.0",
@@ -8367,7 +8370,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoked"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8382,7 +8385,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-invoked-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-instruction 4.0.0",
  "solana-pubkey 4.4.0",
@@ -8390,7 +8393,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-iter"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program",
  "solana-program-entrypoint",
@@ -8398,7 +8401,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-log-data"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program",
@@ -8409,7 +8412,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-many-args"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-msg",
  "solana-program",
@@ -8419,7 +8422,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-many-args-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-msg",
  "solana-program",
@@ -8427,7 +8430,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-mem"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8439,11 +8442,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-mem-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-sbf-rust-membuiltins"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program-entrypoint",
  "solana-sbf-rust-mem-dep",
@@ -8451,7 +8454,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-noop"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8461,7 +8464,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-panic"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8472,7 +8475,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-param-passing"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program",
  "solana-program-entrypoint",
@@ -8481,11 +8484,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-param-passing-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-sbf-rust-poseidon"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-msg",
  "solana-poseidon",
@@ -8494,7 +8497,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-r2-instruction-data-pointer"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-cpi",
  "solana-program-entrypoint",
@@ -8502,7 +8505,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-rand"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8513,7 +8516,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-realloc"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8527,7 +8530,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-realloc-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-instruction 4.0.0",
  "solana-pubkey 4.4.0",
@@ -8535,7 +8538,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-realloc-invoke"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8551,11 +8554,11 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-realloc-invoke-dep"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-sbf-rust-ro-account_modify"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8568,7 +8571,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-ro-modify"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8581,7 +8584,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-sanity"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8594,7 +8597,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-secp256k1-recover"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-hash",
  "solana-msg",
@@ -8604,7 +8607,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-sha"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "blake3",
  "solana-blake3-hasher",
@@ -8617,7 +8620,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-sibling-inner-instructions"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8629,7 +8632,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-sibling-instructions"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8642,7 +8645,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-simulation"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-clock",
@@ -8656,7 +8659,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-spoof1"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-instruction 4.0.0",
@@ -8670,7 +8673,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-spoof1-system"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-program-entrypoint",
@@ -8680,7 +8683,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-sysvar"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-define-syscall 3.0.0",
@@ -8699,7 +8702,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-upgradeable"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8711,7 +8714,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-rust-upgraded"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8723,7 +8726,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbf-syscall-get-epoch-stake"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account-info",
  "solana-msg",
@@ -8735,9 +8738,9 @@ dependencies = [
 
 [[package]]
 name = "solana-sbpf"
-version = "0.31.0"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10e56a2adc4c17c29be0f9625ae1ad9785c3cace334ad138acccf03af126b55f"
+checksum = "5cf91e388dbd162f0e18d124789b01e975693224eb6fa63ba907abf8a5cfe2a3"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -8758,7 +8761,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "def234c1956ff616d46c9dd953f251fa7096ddbaa6d52b165218de97882b7280"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
 ]
 
 [[package]]
@@ -8838,7 +8841,7 @@ dependencies = [
 
 [[package]]
 name = "solana-send-transaction-service"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "crossbeam-channel",
  "itertools 0.15.0",
@@ -9065,7 +9068,7 @@ dependencies = [
 
 [[package]]
 name = "solana-storage-bigtable"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-reserved-account-keys",
  "base64 0.23.1",
@@ -9100,7 +9103,7 @@ dependencies = [
 
 [[package]]
 name = "solana-storage-proto"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "bs58",
  "prost",
@@ -9125,7 +9128,7 @@ dependencies = [
 
 [[package]]
 name = "solana-streamer"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-wake-channel",
  "anza-quinn",
@@ -9159,7 +9162,7 @@ dependencies = [
 
 [[package]]
 name = "solana-svm"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -9212,7 +9215,7 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-callback"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-account",
  "solana-clock",
@@ -9222,22 +9225,22 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-feature-set"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-svm-log-collector"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "solana-svm-measure"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 
 [[package]]
 name = "solana-svm-timings"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "eager",
  "enum-iterator",
@@ -9260,14 +9263,14 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-type-overrides"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "rand 0.9.4",
 ]
 
 [[package]]
 name = "solana-syscalls"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "k256",
  "num-traits",
@@ -9316,7 +9319,7 @@ dependencies = [
  "num-traits",
  "serde",
  "serde_derive",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-instruction 3.5.1",
  "solana-msg",
  "solana-program-error",
@@ -9325,7 +9328,7 @@ dependencies = [
 
 [[package]]
 name = "solana-system-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
  "solana-account",
@@ -9401,13 +9404,13 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17358d1e9a13e5b9c2264d301102126cf11a47fd394cdf3dec174fe7bc96e1de"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-sdk-ids",
 ]
 
 [[package]]
 name = "solana-test-validator"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "agave-snapshots",
@@ -9468,7 +9471,7 @@ checksum = "0ced92c60aa76ec4780a9d93f3bd64dfa916e1b998eacc6f1c110f3f444f02c9"
 
 [[package]]
 name = "solana-tls-utils"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "anza-quinn",
  "rustls",
@@ -9480,7 +9483,7 @@ dependencies = [
 
 [[package]]
 name = "solana-tpu-client-next"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "anza-quinn",
  "async-trait",
@@ -9517,7 +9520,7 @@ checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
 dependencies = [
  "serde",
  "serde_derive",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
@@ -9533,7 +9536,7 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-context"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "qualifier_attr",
  "serde",
@@ -9563,7 +9566,7 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-status"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
@@ -9575,7 +9578,6 @@ dependencies = [
  "solana-account-decoder",
  "solana-address-lookup-table-interface",
  "solana-clock",
- "solana-entry",
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-loader-v2-interface",
@@ -9605,7 +9607,7 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-status-client-types"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -9627,7 +9629,7 @@ dependencies = [
 
 [[package]]
 name = "solana-turbine"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-shred-wire-format",
  "agave-votor",
@@ -9674,7 +9676,7 @@ dependencies = [
 
 [[package]]
 name = "solana-unified-scheduler-logic"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-clock",
  "solana-hash",
@@ -9686,7 +9688,7 @@ dependencies = [
 
 [[package]]
 name = "solana-unified-scheduler-pool"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-jemalloc",
  "agave-wake-channel",
@@ -9718,7 +9720,7 @@ checksum = "c5d2face763df5afeaa9509b9019968860e69cc1531ec8b4a2e6c7b702204d5a"
 
 [[package]]
 name = "solana-version"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
  "rand 0.9.4",
@@ -9730,7 +9732,7 @@ dependencies = [
 
 [[package]]
 name = "solana-vote"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
  "qualifier_attr",
@@ -9782,12 +9784,12 @@ version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "065767486ad35b79a7a3b22ad38aa0fd9417527de66f203f3d0ed3c51fe0ddc0"
 dependencies = [
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
 ]
 
 [[package]]
 name = "solana-vote-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "log",
  "solana-account",
@@ -9835,7 +9837,7 @@ dependencies = [
  "bytemuck_derive",
  "num-derive 0.5.1",
  "num-traits",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-sdk-ids",
@@ -9844,7 +9846,7 @@ dependencies = [
 
 [[package]]
 name = "solana-zk-elgamal-proof-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "bytemuck",
  "solana-instruction 4.0.0",
@@ -9877,7 +9879,7 @@ dependencies = [
  "sha2 0.11.0",
  "sha3",
  "shake",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-derivation-path",
  "solana-seed-derivable",
  "solana-seed-phrase",
@@ -9905,7 +9907,7 @@ dependencies = [
 
 [[package]]
 name = "solana-zk-token-proof-program"
-version = "5.0.0-alpha.2"
+version = "5.1.0-alpha.0"
 dependencies = [
  "solana-program-runtime",
 ]
@@ -9928,13 +9930,17 @@ dependencies = [
 
 [[package]]
 name = "spl-associated-token-account-interface"
-version = "2.0.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6433917b60441d68d99a17e121d9db0ea15a9a69c0e5afa34649cf5ba12612f"
+checksum = "8209ea28aaf9b727e112cb59df151e3c79b8d9d79fa45994bfe21067d708190e"
 dependencies = [
  "borsh",
+ "num-derive 0.5.1",
+ "num-traits",
  "solana-instruction 3.5.1",
- "solana-pubkey 3.0.0",
+ "solana-program-error",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
 ]
 
 [[package]]
@@ -10007,7 +10013,7 @@ dependencies = [
  "num_enum",
  "pinocchio",
  "solana-account-info",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-instruction 3.5.1",
  "solana-nullable",
  "solana-program-error",
@@ -10034,7 +10040,7 @@ dependencies = [
  "pinocchio",
  "solana-account-info",
  "solana-account-view 2.1.0",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-curve25519",
  "solana-instruction 3.5.1",
  "solana-instructions-sysvar 4.0.0",
@@ -10056,7 +10062,7 @@ dependencies = [
  "num-derive 0.4.2",
  "num-traits",
  "num_enum",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-instruction 3.5.1",
  "solana-nullable",
  "solana-program-error",
@@ -10095,7 +10101,7 @@ dependencies = [
  "num-derive 0.4.2",
  "num-traits",
  "num_enum",
- "solana-address 2.9.1",
+ "solana-address 2.10.0",
  "solana-borsh",
  "solana-instruction 3.5.1",
  "solana-nullable",
@@ -10609,9 +10615,9 @@ dependencies = [
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -10620,7 +10626,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.0.1",
  "http-body-util",
- "hyper 1.11.1",
+ "hyper 1.13.1",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding 2.3.2",
@@ -10638,9 +10644,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-build"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac6d916d206ed7bdda1778ddff9bda43303789c258877e7bc22fb44ee5c984b4"
+checksum = "9f4e7394dec76dde7ff659c98b3811284b3c5b9d07e93f1fc8b11e5bb8f85bd2"
 dependencies = [
  "prettyplease 0.2.37",
  "proc-macro2",
@@ -10650,9 +10656,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost",
@@ -10661,9 +10667,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost-build"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ea216ddc448e08e7839ab09e20e60b06b6a1c32745ccb212c0ebd161c199f1b"
+checksum = "9dd5b286cbca4792d6754dd3d65bd3f5ecf0c5166b5e25494bff9458a3f7c87d"
 dependencies = [
  "prettyplease 0.2.37",
  "proc-macro2",
@@ -10813,9 +10819,9 @@ dependencies = [
 
 [[package]]
 name = "try-lock"
-version = "0.2.2"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e604eb7b43c06650e854be16a2a03155743d3752dd1c943f6829e26b7a36e382"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "typenum"
@@ -11008,11 +11014,10 @@ dependencies = [
 
 [[package]]
 name = "want"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ce8a968cb1cd110d136ff8b819a556d6fb6d919363c61534f6860c7eb172ba0"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
 dependencies = [
- "log",
  "try-lock",
 ]
 

@@ -1,20 +1,22 @@
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
-    super::vote_history_storage::{
-        Result, SavedVoteHistory, SavedVoteHistoryVersions, VoteHistoryStorage,
-    },
+    super::vote_history_storage::{Result, VoteHistoryStorage},
     agave_votor_messages::{
         consensus_message::{Block, BlockId},
         vote::Vote,
         wire::VotePayloadToSign,
     },
     solana_clock::Slot,
-    solana_keypair::Keypair,
     solana_pubkey::Pubkey,
     std::collections::{HashMap, HashSet, hash_map::Entry},
     thiserror::Error,
     wincode::{SchemaRead, SchemaWrite},
+};
+#[cfg(test)]
+use {
+    crate::vote_history_storage::{SavedVoteHistory, SavedVoteHistoryVersions},
+    solana_keypair::Keypair,
 };
 
 // Dummy shred version used for persisted votes - will be re-signed with the
@@ -286,7 +288,8 @@ impl VoteHistory {
     }
 
     /// Save the vote history to `vote_history_storage` signed by `node_keypair`
-    pub fn save(
+    #[cfg(test)]
+    fn save(
         &self,
         vote_history_storage: &dyn VoteHistoryStorage,
         node_keypair: &Keypair,
@@ -324,6 +327,12 @@ pub enum VoteHistoryError {
 
     #[error("The vote history is useless because of new hard fork: {0}")]
     HardFork(Slot),
+
+    #[error(
+        "Flushing pending vote history for root {root_slot} failed as an earlier store had failed \
+         {error}."
+    )]
+    EarlierFail { root_slot: Slot, error: String },
 }
 
 impl VoteHistoryError {

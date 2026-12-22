@@ -13,7 +13,6 @@ use {
     rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator},
     solana_account::AccountSharedData,
     solana_clock::Slot,
-    solana_nohash_hasher::IntMap,
     solana_pubkey::Pubkey,
     std::{
         ops::{Index, Range},
@@ -27,7 +26,7 @@ use {
 pub(crate) mod meta_entry_read;
 pub mod stored_account_info;
 
-pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>>;
+pub type AccountStorageMap = DashMap<Slot, Arc<AccountStorageEntry>, ahash::RandomState>;
 
 #[derive(Default, Debug)]
 pub struct AccountStorage {
@@ -36,7 +35,7 @@ pub struct AccountStorage {
     /// while shrink is operating on a slot, there can be 2 append vecs active for that slot
     /// Once the index has been updated to only refer to the new append vec, the single entry for the slot in 'map' can be updated.
     /// Entries in 'shrink_in_progress_map' can be found by 'get_account_storage_entry'
-    shrink_in_progress_map: RwLock<IntMap<Slot, Arc<AccountStorageEntry>>>,
+    shrink_in_progress_map: RwLock<ahash::HashMap<Slot, Arc<AccountStorageEntry>>>,
 }
 
 impl AccountStorage {
@@ -302,7 +301,7 @@ impl AccountStorage {
 
 /// iterate contents of AccountStorage without exposing internals
 pub struct AccountStorageIter<'a> {
-    iter: dashmap::iter::Iter<'a, Slot, Arc<AccountStorageEntry>>,
+    iter: dashmap::iter::Iter<'a, Slot, Arc<AccountStorageEntry>, ahash::RandomState>,
 }
 
 impl<'a> AccountStorageIter<'a> {

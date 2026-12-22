@@ -519,8 +519,6 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             .get_current_instruction_context()
             .unwrap(),
         ABI::V1,
-        false, // virtual_address_space_adjustments
-        false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input
     )
     .unwrap();
@@ -532,18 +530,23 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     ]
     .into_iter()
     .chain(regions)
-    .collect();
+    .collect::<Vec<_>>();
     let program = matches.value_of("PROGRAM").unwrap();
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let memory_mapping = unsafe {
-        MemoryMapping::new_uninitialized(
-            regions,
-            verified_executable.get_config(),
-            verified_executable.get_sbpf_version(),
-        )
-    };
+    let mut memory_mapping = MemoryMapping::new(
+        regions.len(),
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
+    );
+    // SAFETY: the regions point to memory that outlives the mapping.
+    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(regions)
+    {
+        *slot = region;
+    }
 
     invoke_context
         .memory_contexts

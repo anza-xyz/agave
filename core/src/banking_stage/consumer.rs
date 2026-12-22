@@ -7,11 +7,9 @@ use {
         qos_service::QosService,
         scheduler_messages::MaxAge,
     },
+    crate::transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     solana_measure::measure_us,
-    solana_poh::{
-        poh_recorder::PohRecorderError,
-        transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
-    },
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
         bank::{
             Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
@@ -36,7 +34,7 @@ pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
 
-const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
+pub(crate) const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
@@ -567,7 +565,10 @@ impl Consumer {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+            record_channels::{RecordReceiver, record_channels},
+        },
         agave_reserved_account_keys::ReservedAccountKeys,
         crossbeam_channel::bounded,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
@@ -591,7 +592,6 @@ mod tests {
         },
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_nonce_account::verify_nonce_account,
-        solana_poh::record_channels::{RecordReceiver, record_channels},
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank_forks::BankForks,
@@ -1484,6 +1484,7 @@ mod tests {
             MessageHash::Compute,
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
+            bank.get_transaction_account_lock_limits(),
         )
         .unwrap();
         let batch_transactions_inner = [&sanitized_tx]

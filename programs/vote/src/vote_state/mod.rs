@@ -162,7 +162,7 @@ pub fn update_commission<S: std::hash::BuildHasher>(
     // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
-    vote_state.set_commission(commission);
+    vote_state.set_inflation_rewards_commission_bps(u16::from(commission).saturating_mul(100));
 
     vote_state.set_vote_account_state(vote_account)
 }
@@ -408,8 +408,9 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         if reject_active_vote_account_close {
             return Err(VoteError::ActiveVoteAccountClose.into());
         } else {
-            // Deinitialize upon zero-balance
-            VoteStateHandler::deinitialize_vote_account_state(&mut vote_account)?;
+            // Deinitialize upon zero-balance. As per SIMD-0185, clear the
+            // entire account.
+            vote_account.get_data_mut()?.fill(0);
         }
     } else {
         // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
@@ -455,7 +456,9 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_v4_length(&mut vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -506,7 +509,9 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_v4_length(vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -594,7 +599,7 @@ mod tests {
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
-        std::{assert_matches, collections::VecDeque, num::NonZero},
+        std::{assert_matches, collections::VecDeque},
     };
 
     fn boxed(versions: VoteStateVersionsInline) -> VoteStateVersions {
@@ -696,7 +701,7 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, NonZero::new(100).unwrap());
+        vote_state.epoch_credits_mut().push((0, 100, 0));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -707,7 +712,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(1, NonZero::new(200).unwrap());
+        vote_state.epoch_credits_mut().push((1, 300, 100));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -718,7 +723,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(2, NonZero::new(300).unwrap());
+        vote_state.epoch_credits_mut().push((2, 600, 300));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -737,9 +742,9 @@ mod tests {
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
-            node_pubkey: *vote_state.node_pubkey(),
+            node_pubkey: vote_state.as_ref_v4().node_pubkey,
             authorized_withdrawer: *vote_state.authorized_withdrawer(),
-            commission: vote_state.commission(),
+            commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
             votes: vote_state
                 .latest_vote_slot()
                 .map(Lockout::new)
