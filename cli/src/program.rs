@@ -331,8 +331,7 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .help(
                                     "Delay between checks of whether the write transactions have \
                                      landed. Transactions that have not landed are resent after \
-                                     each check. The default is 1000 ms. Should be at least the \
-                                     duration of a slot.",
+                                     each check. The default is 1000 ms.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
@@ -486,8 +485,7 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .help(
                                     "Delay between checks of whether the write transactions have \
                                      landed. Transactions that have not landed are resent after \
-                                     each check. The default is 1000 ms. Should be at least the \
-                                     duration of a slot.",
+                                     each check. The default is 1000 ms.",
                                 ),
                         )
                         .arg(Arg::with_name("use_rpc").long("use-rpc").help(
