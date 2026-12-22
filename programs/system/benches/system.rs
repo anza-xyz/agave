@@ -1,7 +1,7 @@
 use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
 #[allow(deprecated)]
 use {
-    criterion::{Criterion, criterion_group, criterion_main},
+    criterion::{BenchmarkId, Criterion, criterion_group, criterion_main},
     solana_account::{AccountSharedData, WritableAccount, state_traits::StateMutWincode as _},
     solana_hash::Hash,
     solana_instruction::AccountMeta,
@@ -242,6 +242,29 @@ impl TestSetup {
 
         self.instruction_data =
             wincode::serialize(&SystemInstruction::Transfer { lamports: 1 }).unwrap();
+    }
+
+    fn prep_transfer_with_extra_signers(&mut self, num_extra_signers: usize) {
+        self.prep_transfer();
+        for _ in 0..num_extra_signers {
+            let signer_address = Pubkey::new_unique();
+            self.transaction_accounts.push((
+                signer_address,
+                AccountSharedData::empty(0, &self.owner_address),
+            ));
+            self.instruction_accounts.push(AccountMeta {
+                pubkey: signer_address,
+                is_signer: true,
+                is_writable: false,
+            });
+        }
+    }
+
+    fn prep_transfer_with_duplicate_signers(&mut self, num_duplicates: usize) {
+        self.prep_transfer();
+        let funding_signer = self.instruction_accounts[0].clone();
+        self.instruction_accounts
+            .extend(std::iter::repeat_n(funding_signer, num_duplicates));
     }
 
     fn prep_transfer_with_seed(&mut self) {
@@ -570,6 +593,30 @@ fn bench_transfer(c: &mut Criterion) {
     c.bench_function("transfer", |bencher| bencher.iter(|| test_setup.run()));
 }
 
+fn bench_transfer_with_extra_signers(c: &mut Criterion) {
+    let mut group = c.benchmark_group("transfer_with_extra_signers");
+    for num_extra_signers in [10, 40, 56] {
+        let mut test_setup = TestSetup::new();
+        test_setup.prep_transfer_with_extra_signers(num_extra_signers);
+        group.bench_with_input(
+            BenchmarkId::from_parameter(num_extra_signers),
+            &num_extra_signers,
+            |bencher, _| bencher.iter(|| test_setup.run()),
+        );
+    }
+    group.finish();
+}
+
+fn bench_transfer_with_duplicate_signers(c: &mut Criterion) {
+    let num_duplicates = 253;
+    let mut test_setup = TestSetup::new();
+    test_setup.prep_transfer_with_duplicate_signers(num_duplicates);
+
+    c.bench_function("transfer_with_duplicate_signers", |bencher| {
+        bencher.iter(|| test_setup.run())
+    });
+}
+
 fn bench_transfer_with_seed(c: &mut Criterion) {
     let mut test_setup = TestSetup::new();
     test_setup.prep_transfer_with_seed();
@@ -634,6 +681,8 @@ criterion_group!(
     bench_assign,
     bench_assign_with_seed,
     bench_transfer,
+    bench_transfer_with_extra_signers,
+    bench_transfer_with_duplicate_signers,
     bench_transfer_with_seed,
     bench_initialize_nonce_account,
     bench_authorize_nonce_account,

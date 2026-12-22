@@ -9540,6 +9540,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "qualifier_attr",
  "serde",
+ "smallvec",
  "solana-account",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
