@@ -1748,6 +1748,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
             },
         };
 
+        // The empty sum is the identity. Returning its encoding directly skips the doublings
+        // that the multiscalar multiplication performs regardless of the number of points.
+        const EDWARDS_IDENTITY: PodEdwardsPoint = PodEdwardsPoint([
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ]);
+        const RISTRETTO_IDENTITY: PodRistrettoPoint = PodRistrettoPoint([0; 32]);
+
         if points_len > 512 {
             return Err(Box::new(SyscallError::InvalidLength));
         }
@@ -1787,7 +1795,12 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                     abi,
                 )?;
 
-                if let Some(result_point) = edwards::multiscalar_multiply_edwards(scalars, points) {
+                let result_point = if points.is_empty() {
+                    Some(EDWARDS_IDENTITY)
+                } else {
+                    edwards::multiscalar_multiply_edwards(scalars, points)
+                };
+                if let Some(result_point) = result_point {
                     translate_mut!(
                         invoke_context,
                         abi,
@@ -1827,9 +1840,12 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                     abi,
                 )?;
 
-                if let Some(result_point) =
+                let result_point = if points.is_empty() {
+                    Some(RISTRETTO_IDENTITY)
+                } else {
                     ristretto::multiscalar_multiply_ristretto(scalars, points)
-                {
+                };
+                if let Some(result_point) = result_point {
                     translate_mut!(
                         invoke_context,
                         abi,
@@ -4359,6 +4375,76 @@ mod tests {
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
         );
+    }
+
+    #[test]
+    fn test_syscall_multiscalar_multiplication_empty() {
+        use solana_curve25519::{
+            curve_syscall_traits::{CURVE25519_EDWARDS, CURVE25519_RISTRETTO},
+            edwards::multiscalar_multiply_edwards,
+            ristretto::multiscalar_multiply_ristretto,
+        };
+
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let mut result_point: [u8; 32] = [0xff; 32];
+        let result_point_va = 0x400000000;
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(
+                vec![MemoryRegion::new(
+                    bytes_of_slice_mut(&mut result_point),
+                    result_point_va,
+                )],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let execution_cost = invoke_context.get_execution_cost();
+        let expected_results = [
+            (
+                CURVE25519_EDWARDS,
+                execution_cost.curve25519_edwards_msm_base_cost,
+                multiscalar_multiply_edwards(&[], &[]).unwrap().0,
+            ),
+            (
+                CURVE25519_RISTRETTO,
+                execution_cost.curve25519_ristretto_msm_base_cost,
+                multiscalar_multiply_ristretto(&[], &[]).unwrap().0,
+            ),
+        ];
+        for (curve_id, cost, expected_point) in expected_results {
+            result_point.fill(0xff);
+            invoke_context.mock_set_remaining(cost);
+            let result = SyscallCurveMultiscalarMultiplication::rust(
+                &mut invoke_context,
+                curve_id,
+                0,
+                0,
+                0,
+                result_point_va,
+            );
+            assert_eq!(0, result.unwrap());
+            assert_eq!(expected_point, result_point);
+            assert_eq!(invoke_context.get_remaining(), 0);
+
+            // The result address is still validated.
+            invoke_context.mock_set_remaining(cost);
+            let result = SyscallCurveMultiscalarMultiplication::rust(
+                &mut invoke_context,
+                curve_id,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]
