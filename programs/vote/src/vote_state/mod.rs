@@ -5,7 +5,7 @@ pub mod handler;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::vote_state::handler::VoteStateVersionsInline,
+    crate::state::v4::{VoteStateVersionsInline, deserialize_into_v4},
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -34,16 +34,7 @@ fn get_vote_state_handler_checked(
     let version = u32::from_le_bytes(*version_bytes);
     match version {
         1..=3 => {
-            // New flow after v4 feature gate activation:
-            // 1. Deserialize as `VoteStateVersions`
-            // 2. Check for uninitialized
-            // 3. Convert
-            let versioned = VoteStateVersionsInline::deserialize(data)?;
-            if versioned.is_uninitialized() {
-                return Err(InstructionError::UninitializedAccount);
-            }
-            let vote_state =
-                handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+            let vote_state = deserialize_into_v4(vote_account)?;
             Ok(VoteStateHandler::new_v4(vote_state))
         }
         _ => Err(InstructionError::InvalidAccountData),

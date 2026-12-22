@@ -1,5 +1,6 @@
 #![cfg(feature = "agave-unstable-api")]
 
+mod state;
 pub mod vote_processor;
 pub mod vote_state;
 
