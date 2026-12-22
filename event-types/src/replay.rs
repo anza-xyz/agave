@@ -24,16 +24,15 @@ pub enum SlotEvent {
         parent: Slot,
         bank_id: BankId,
     },
-    /// Execution stopped for this bank; `succeeded` records replay and verification success.
-    ExecutionFinished {
+    /// Replay froze this bank and all applicable verification checks passed.
+    Frozen {
         pid: i32,
         tid: i32,
         timestamp_ns: u64,
         slot: Slot,
         bank_id: BankId,
-        succeeded: bool,
     },
-    /// Replay cleared this bank or rooted a competing fork.
+    /// Replay cleared this bank or rooted a competing fork after execution stopped.
     /// Pruning a rooted bank does not emit this event.
     Discarded {
         pid: i32,
@@ -42,7 +41,7 @@ pub enum SlotEvent {
         slot: Slot,
         bank_id: BankId,
     },
-    /// Replay applied a BankForks root that includes this bank.
+    /// Replay rooted this bank, either directly or as an ancestor of the new root.
     Rooted {
         pid: i32,
         tid: i32,
@@ -53,15 +52,14 @@ pub enum SlotEvent {
 }
 
 impl SlotEvent {
-    pub fn execution_finished(slot: Slot, bank_id: BankId, succeeded: bool) -> Self {
+    pub fn frozen(slot: Slot, bank_id: BankId) -> Self {
         let (tid, pid) = cached_thread_and_process_id();
-        Self::ExecutionFinished {
+        Self::Frozen {
             pid,
             tid,
             timestamp_ns: monotonic_timestamp_ns(),
             slot,
             bank_id,
-            succeeded,
         }
     }
 
