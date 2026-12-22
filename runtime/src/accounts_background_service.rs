@@ -270,7 +270,7 @@ impl SnapshotRequestHandler {
         // Hold the roots that are still in the write cache instead of flushing them. ABS is the
         // only thread that flushes, so every root is either held or in the storages.
         let (snapshot_storages, cached_roots) =
-            snapshot_root_bank.get_snapshot_storages_and_cached_roots();
+            snapshot_root_bank.get_snapshot_storages_and_cached_roots(None);
         let snapshot_package = SnapshotPackage::new(
             snapshot_kind,
             &snapshot_root_bank,

@@ -868,14 +868,17 @@ fn test_fastboot_snapshots_teardown() {
 
             // Flush all but the newest roots, so the snapshot holds both storages and roots still
             // in the write cache
-            let accounts_db = &bank.rc.accounts.accounts_db;
-            accounts_db.flush_accounts_cache(true, Some(slot - 2));
-            let cached_roots = accounts_db.cached_roots_for_snapshot(slot);
+            bank.rc
+                .accounts
+                .accounts_db
+                .flush_accounts_cache(true, Some(slot - 2));
+            let (snapshot_storages, cached_roots) =
+                bank.get_snapshot_storages_and_cached_roots(None);
             assert!(!cached_roots.is_empty());
             let snapshot_package = SnapshotPackage::new(
                 SnapshotKind::Fastboot,
                 &bank,
-                bank.get_snapshot_storages(None),
+                snapshot_storages,
                 cached_roots,
                 bank.status_cache.read().unwrap().root_slot_deltas(),
             );

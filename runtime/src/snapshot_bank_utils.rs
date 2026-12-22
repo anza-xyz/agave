@@ -43,7 +43,6 @@ use {
     log::*,
     rand::{rng, seq::SliceRandom},
     solana_accounts_db::{
-        SnapshotCachedRoots,
         accounts_db::{AccountsDb, AccountsDbConfig, IndexGenerationInfo},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
@@ -762,16 +761,16 @@ pub fn bank_to_full_snapshot_archive(
         .set_latest_full_snapshot_slot(bank.slot());
     bank.squash(); // Bank may not be a root
     bank.rehash(); // Bank may have been manually modified by the caller
-    bank.force_flush_accounts_cache();
     bank.clean_accounts();
 
     let snapshot_archive_kind = SnapshotArchiveKind::Full;
 
+    let (snapshot_storages, cached_roots) = bank.get_snapshot_storages_and_cached_roots(None);
     let snapshot_package = SnapshotPackage::new(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
-        bank.get_snapshot_storages(None),
-        SnapshotCachedRoots::default(),
+        snapshot_storages,
+        cached_roots,
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -829,16 +828,17 @@ pub fn bank_to_incremental_snapshot_archive(
         .set_latest_full_snapshot_slot(full_snapshot_slot);
     bank.squash(); // Bank may not be a root
     bank.rehash(); // Bank may have been manually modified by the caller
-    bank.force_flush_accounts_cache();
     bank.clean_accounts();
 
     let snapshot_archive_kind = SnapshotArchiveKind::Incremental(full_snapshot_slot);
 
+    let (snapshot_storages, cached_roots) =
+        bank.get_snapshot_storages_and_cached_roots(Some(full_snapshot_slot));
     let snapshot_package = SnapshotPackage::new(
         SnapshotKind::Archive(snapshot_archive_kind),
         bank,
-        bank.get_snapshot_storages(Some(full_snapshot_slot)),
-        SnapshotCachedRoots::default(),
+        snapshot_storages,
+        cached_roots,
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
 
@@ -903,7 +903,7 @@ mod tests {
         },
         agave_snapshots::{
             SnapshotVersion, error::VerifySlotDeltasError, paths::get_bank_snapshot_dir,
-            snapshot_archive_info::SnapshotArchiveInfo, streaming_unarchive_snapshot,
+            streaming_unarchive_snapshot,
         },
         agave_votor_messages::consensus_message::BlockId,
         semver::Version,
@@ -1013,62 +1013,6 @@ mod tests {
         )?;
 
         Ok(())
-    }
-
-    /// Like `bank_to_full_snapshot_archive` and `bank_to_incremental_snapshot_archive`, but holds
-    /// the roots still in the write cache instead of flushing them
-    fn bank_to_snapshot_archive_with_cached_roots(
-        snapshot_config: &SnapshotConfig,
-        bank: &Bank,
-        snapshot_archive_kind: SnapshotArchiveKind,
-    ) -> SnapshotArchiveInfo {
-        assert!(bank.is_complete());
-        assert!(bank.block_id().is_some());
-        bank.squash(); // Bank may not be a root
-        bank.rehash(); // Bank may have been manually modified by the caller
-
-        let base_slot = match snapshot_archive_kind {
-            SnapshotArchiveKind::Full => None,
-            SnapshotArchiveKind::Incremental(base_slot) => Some(base_slot),
-        };
-        let cached_roots = bank
-            .rc
-            .accounts
-            .accounts_db
-            .cached_roots_for_snapshot(bank.slot());
-        assert!(!cached_roots.is_empty());
-        let snapshot_package = SnapshotPackage::new(
-            SnapshotKind::Archive(snapshot_archive_kind),
-            bank,
-            bank.get_snapshot_storages(base_slot),
-            cached_roots,
-            bank.status_cache.read().unwrap().root_slot_deltas(),
-        );
-
-        let temp_bank_snapshots_dir =
-            tempfile::tempdir_in(&snapshot_config.bank_snapshots_dir).unwrap();
-        let io_setup = IoSetupState::default();
-        let bank_snapshot_info = snapshot_utils::serialize_snapshot(
-            temp_bank_snapshots_dir.path(),
-            snapshot_config.snapshot_version,
-            snapshot_package.bank_snapshot_package,
-            snapshot_package.snapshot_storages.as_slice(),
-            false,
-            &snapshot_package.startup_hints,
-            &io_setup,
-        )
-        .unwrap();
-        snapshot_utils::archive_snapshot_package(
-            snapshot_archive_kind,
-            snapshot_package.slot,
-            snapshot_package.hash,
-            bank_snapshot_info.snapshot_dir,
-            snapshot_package.snapshot_storages,
-            snapshot_package.cached_roots,
-            snapshot_config,
-            &io_setup,
-        )
-        .unwrap()
     }
 
     /// Test roundtrip of bank to a full snapshot, then back again.  This test creates the simplest
@@ -1523,11 +1467,7 @@ mod tests {
 
         let full_snapshot_slot = slot;
         let full_snapshot_archive_info =
-            FullSnapshotArchiveInfo::new(bank_to_snapshot_archive_with_cached_roots(
-                &snapshot_config,
-                &bank1,
-                SnapshotArchiveKind::Full,
-            ));
+            bank_to_full_snapshot_archive(&snapshot_config, &bank1).unwrap();
 
         let slot = slot + 1;
         let bank2 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank1, leader, slot);
@@ -1547,14 +1487,9 @@ mod tests {
         bank3.fill_bank_with_ticks_for_tests();
         bank3.set_block_id(Some(BlockId::default()));
 
-        let incremental_snapshot_archive_info = IncrementalSnapshotArchiveInfo::new(
-            full_snapshot_slot,
-            bank_to_snapshot_archive_with_cached_roots(
-                &snapshot_config,
-                &bank3,
-                SnapshotArchiveKind::Incremental(full_snapshot_slot),
-            ),
-        );
+        let incremental_snapshot_archive_info =
+            bank_to_incremental_snapshot_archive(&snapshot_config, &bank3, full_snapshot_slot)
+                .unwrap();
         let io_setup = IoSetupState::default();
         let incremental_slots = thread::scope(|scope| {
             let (file_sender, file_receiver) = crossbeam_channel::unbounded();
@@ -1587,11 +1522,7 @@ mod tests {
         );
 
         let latest_full_snapshot_archive_info =
-            FullSnapshotArchiveInfo::new(bank_to_snapshot_archive_with_cached_roots(
-                &snapshot_config,
-                &bank3,
-                SnapshotArchiveKind::Full,
-            ));
+            bank_to_full_snapshot_archive(&snapshot_config, &bank3).unwrap();
 
         for (full_snapshot_archive_info, incremental_snapshot_archive_info) in [
             (
