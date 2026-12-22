@@ -1,17 +1,17 @@
-use {solana_clock::Slot, solana_pubkey::Pubkey, std::sync::Arc};
+use {solana_clock::Slot, solana_vote_keys::VoteAccountAddress, std::sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
 /// Different ways of storing a list of vote account pubkeys.
 pub enum VoteAccountPubkeys {
     /// A shared list of pubkeys.
-    Shared(Arc<Vec<Pubkey>>),
+    Shared(Arc<Vec<VoteAccountAddress>>),
     /// an owned list of pubkeys.
-    Owned(Vec<Pubkey>),
+    Owned(Vec<VoteAccountAddress>),
 }
 
 impl VoteAccountPubkeys {
     /// Returns a reference to the list of pubkeys.
-    pub fn as_slice(&self) -> &[Pubkey] {
+    pub fn as_slice(&self) -> &[VoteAccountAddress] {
         match self {
             Self::Shared(p) => p,
             Self::Owned(p) => p,

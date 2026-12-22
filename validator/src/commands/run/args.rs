@@ -666,20 +666,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Maximum number of bytes written to the program log before truncation"),
     )
     .arg(
-        Arg::with_name("no_delay_leader_block_for_pending_fork")
-            .hidden(hidden_unless_forced())
-            .long("no-delay-leader-block-for-pending-fork")
-            .takes_value(false)
-            .help(
-                "Disable delaying leader block creation while replaying a block which descends \
-                 from the current fork and has a lower slot than our next leader slot. If we \
-                 don't delay here, our new leader block will be on a different fork from the \
-                 block we are replaying and there is a high chance that the cluster will confirm \
-                 that block's fork rather than our leader block's fork because it was created \
-                 before we started creating ours.",
-            ),
-    )
-    .arg(
         Arg::with_name("block_verification_method")
             .long("block-verification-method")
             .value_name("METHOD")
@@ -742,6 +728,25 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .takes_value(true)
             .validator(|s| is_within_range(s, 1..))
             .help("Number of jemalloc arenas shared by replay and banking."),
+    )
+    .arg(
+        Arg::with_name("experimental_parrot_jit")
+            .long("experimental-parrot-jit")
+            .takes_value(false)
+            .conflicts_with("experimental_parrot_interpreter")
+            .help(
+                "Compile programs with the experimental Parrot JIT. Not production ready; avoid \
+                 enabling on staked nodes",
+            ),
+    )
+    .arg(
+        Arg::with_name("experimental_parrot_interpreter")
+            .long("experimental-parrot-interpreter")
+            .takes_value(false)
+            .help(
+                "Execute programs with the experimental Parrot interpreter. Not production ready; \
+                 avoid enabling on staked nodes",
+            ),
     )
     .args(&pub_sub_config::args(/*test_validator:*/ false))
     .args(&json_rpc_config::args())

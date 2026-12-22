@@ -8,7 +8,6 @@
 //! is what keeps this at parity with SolFuzz-Agave.
 
 use {
-    agave_feature_set::virtual_address_space_adjustments,
     agave_transaction_view::transaction_view::UnsanitizedTransactionView,
     ahash::AHashSet,
     bytes::Bytes,
@@ -18,12 +17,7 @@ use {
         TxnResult as ProtoTxnResult,
     },
     solana_account::{Account, AccountSharedData},
-    solana_accounts_db::{
-        accounts::Accounts,
-        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
-        ancestors::Ancestors,
-        blockhash_queue::BlockhashQueue,
-    },
+    solana_accounts_db::{ancestors::Ancestors, blockhash_queue::BlockhashQueue},
     solana_clock::{Clock, DEFAULT_TICKS_PER_SLOT, Epoch, MAX_PROCESSING_AGE},
     solana_epoch_schedule::EpochSchedule,
     solana_fee_calculator::FeeRateGovernor,
@@ -53,7 +47,7 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_transaction::TransactionVerificationMode,
     solana_transaction_error::TransactionError,
-    std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
+    std::collections::HashMap,
 };
 #[cfg(not(test))]
 use {prost::Message, std::ffi::c_int};
@@ -79,8 +73,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
         .as_ref()
         .map(feature_set_from_proto)
         .unwrap();
-    let virtual_address_space_adjustments_active =
-        feature_set.is_active(&virtual_address_space_adjustments::id());
 
     let tx = context.tx.as_ref().unwrap();
     let proto_message = tx.message.as_ref().unwrap();
@@ -100,7 +92,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let epoch = epoch_schedule.get_epoch(slot);
 
     // Populate the accounts DB with the input accounts at the parent slot.
-    let bank_rc = BankRc::new(new_accounts_for_tests_single_threaded());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
     let bank_id = bank_rc.next_bank_id();
     bank_rc.accounts.store_accounts(
         (parent_slot, &accounts[..]),
@@ -168,7 +160,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let mut timings = ExecuteTimings::default();
     let mut metrics = TransactionErrorMetrics::default();
     let result = {
-        let batch = bank.prepare_locked_batch_from_single_tx(&runtime_transaction);
+        let batch = bank.prepare_unlocked_batch_from_single_tx(&runtime_transaction);
         bank.load_and_execute_transactions(
             &batch,
             MAX_PROCESSING_AGE,
@@ -186,7 +178,9 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let sanitized_message = sanitized_transaction.message();
 
     let mut effects = match &result {
-        Ok(txn) => processed_transaction_effects(txn, sanitized_message),
+        Ok(txn) => {
+            processed_transaction_effects(txn, sanitized_message, timings.details.depleted_units.0)
+        }
         Err(err) => return unprocessed_txn_result(err.clone()),
     };
     effects.zero_precompile_custom_error(sanitized_message);
@@ -212,12 +206,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let has_err = effects.status.is_err();
     let mut txn_result = ProtoTxnResult::from(effects);
 
-    direct_mapping_handle_cu_exhaustion(
-        virtual_address_space_adjustments_active,
-        cu_avail,
-        has_err,
-        txn_result.modified_accounts.iter_mut(),
-    );
+    direct_mapping_handle_cu_exhaustion(cu_avail, has_err, txn_result.modified_accounts.iter_mut());
 
     txn_result
 }
@@ -259,23 +248,6 @@ pub(crate) fn fee_rate_governor_from_proto(
     }
 }
 
-fn new_accounts_db_config_for_tests_single_threaded() -> AccountsDbConfig {
-    let single_thread = NonZeroUsize::new(1).unwrap();
-    AccountsDbConfig {
-        num_background_threads: Some(single_thread),
-        read_cache_num_shards: Some(2),
-        skip_initial_hash_calc: true,
-        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-    }
-}
-
-pub(crate) fn new_accounts_for_tests_single_threaded() -> Accounts {
-    Accounts::new(Arc::new(AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        new_accounts_db_config_for_tests_single_threaded(),
-    )))
-}
-
 /// Rejected before processing. Precompile error codes are not conformant, so
 /// the custom code is dropped.
 fn failed_verification_result(err: TransactionError) -> ProtoTxnResult {
@@ -302,6 +274,7 @@ fn rollback_accounts_to_native(rollback_accounts: &RollbackAccounts) -> Vec<(Pub
 fn processed_transaction_effects(
     txn: &ProcessedTransaction,
     sanitized_message: &SanitizedMessage,
+    depleted_units: u64,
 ) -> TxnEffects {
     let (resulting_accounts, rollback_accounts, return_data, compute_unit_limit) = match txn {
         ProcessedTransaction::Executed(executed_tx) => {
@@ -348,6 +321,7 @@ fn processed_transaction_effects(
         rollback_accounts,
         return_data,
         executed_units,
+        depleted_units,
         fee_details: txn.fee_details(),
         loaded_accounts_data_size: u64::from(txn.loaded_accounts_data_size()),
         // The bank records logs, but the fixture does not compare them.
@@ -450,18 +424,12 @@ mod tests {
     /// Every feature except `disable_sbpf_v0_execution`, so the v0
     /// `complex-transfer` program loads. `set_exempt_rent_epoch_max` is among
     /// them, matching the accounts' `u64::MAX` rent epoch.
-    ///
-    /// Filtering happens in fixture-id space, not pubkey space:
-    /// `reenable_sbpf_v0_execution` shares its first eight bytes with
-    /// `disable_sbpf_v0_execution`, so leaving it in would re-add the same id
-    /// and `feature_set_from_proto` would resolve it to either feature.
     fn proto_feature_set() -> ProtoFeatureSet {
-        let disabled = feature_id(&disable_sbpf_v0_execution::id());
         ProtoFeatureSet {
             features: FEATURE_NAMES
                 .keys()
+                .filter(|pubkey| **pubkey != disable_sbpf_v0_execution::id())
                 .map(feature_id)
-                .filter(|id| *id != disabled)
                 .collect(),
         }
     }
@@ -736,6 +704,7 @@ mod tests {
         let effects = super::processed_transaction_effects(
             &processed,
             &sanitized_message_with_program(Pubkey::new_unique()),
+            0,
         );
         // A NoOp reports the full limit as consumed, so nothing is left over.
         assert_eq!(effects.cu_avail, 0);
@@ -751,6 +720,7 @@ mod tests {
         assert_eq!(result.instruction_error_index, 0);
         assert_eq!(result.custom_error, 0);
         assert_eq!(result.executed_units, COMPUTE_UNIT_LIMIT);
+        assert_eq!(result.depleted_units, 0);
         assert_eq!(
             result.loaded_accounts_data_size,
             u64::from(LOADED_ACCOUNTS_BYTES_LIMIT)
@@ -807,8 +777,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_simple_transfer() {
+    fn simple_transfer_context() -> (ProtoTxnContext, Pubkey, Pubkey) {
         let [(program_id, program), (program_data_id, program_data)] =
             deploy_program("simple-transfer");
         let fee_payer = Pubkey::new_unique();
@@ -849,11 +818,41 @@ mod tests {
             slot_hashes_sysvar_account(),
         ];
 
-        let result = execute_txn_proto(&txn_context(accounts, transaction, blockhash_queue));
+        let context = txn_context(accounts, transaction, blockhash_queue);
+        (context, sender, recipient)
+    }
+
+    #[test]
+    fn test_simple_transfer() {
+        let (context, sender, recipient) = simple_transfer_context();
+        let result = execute_txn_proto(&context);
 
         assert_executed_ok(&result);
         assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
         assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+    }
+
+    #[test]
+    fn test_v1_transfer() {
+        const PRIORITY_FEE: u64 = 42;
+
+        let (mut context, sender, recipient) = simple_transfer_context();
+        let message = context.tx.as_mut().unwrap().message.as_mut().unwrap();
+        message.version = protosol::protos::TransactionVersion::V1 as i32;
+        // In v1, omitted compute unit and loaded account data limits default to zero.
+        message.v1_config = Some(protosol::protos::TransactionConfig {
+            priority_fee: Some(PRIORITY_FEE),
+            compute_unit_limit: Some(200_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024 * 1024),
+            heap_size: Some(64 * 1024),
+        });
+
+        let result = execute_txn_proto(&context);
+
+        assert_executed_ok(&result);
+        assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
+        assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+        assert_eq!(result.fee_details.unwrap().prioritization_fee, PRIORITY_FEE);
     }
 
     #[test]

@@ -1,13 +1,17 @@
+#[cfg(feature = "dev-context-only-utils")]
+use solana_vote_interface::state::MAX_EPOCH_CREDITS_HISTORY;
 use {
     crate::{bank::Bank, validated_reward_certificate::ValidatedRewardCert},
     epoch_inflation_account_state::{EpochInflationAccountState, EpochInflationState},
-    log::info,
-    solana_account::{AccountSharedData, ReadableAccount},
+    log::{error, info},
+    solana_account::{AccountSharedData, WritableAccount},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
-    solana_vote::vote_account::VoteAccount,
+    solana_vote::{
+        vote_account::VoteAccount, vote_state_view::VoteStateViewError,
+        vote_state_view_mut::VoteStateViewMut,
+    },
     solana_vote_interface::state::BlockTimestamp,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
     std::{
         collections::{HashMap, HashSet, hash_map::Entry},
         num::NonZero,
@@ -22,35 +26,48 @@ pub(crate) mod epoch_inflation_account_state;
 /// These errors should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
 pub enum CalcVoteRewardUpdateVoteStatesError {
-    #[error("allocating accounts failed with {0}")]
-    AllocateAccounts(#[from] AllocateAccountsError),
     #[error("Processing reward state failed with {0}")]
-    RewardState(#[from] RewardStateError),
+    RewardStateTryNew(#[from] RewardStateTryNewError),
+    #[error("Updating account failed with fatal error {0}")]
+    UpdateAccount(#[from] UpdateFatalError),
 }
 
-/// Different types of error that happen when allocating memory for storing updated accounts.
+/// Different types of errors that can happen when creating a new RewardState
+/// for processing the reward cert.
 ///
-/// These errors should cause the processing of the bank to fail.
-#[derive(Debug, Error)]
-pub enum AllocateAccountsError {
-    #[error("did not find rank map for final_slot={final_slot} in bank_slot={bank_slot}")]
-    FinalCert { bank_slot: Slot, final_slot: Slot },
-    #[error("did not find rank map for reward_slot={reward_slot} in bank_slot={bank_slot}")]
-    RewardCert { bank_slot: Slot, reward_slot: Slot },
-}
-
-/// Different types of error that happen when looking up state to process the reward cert.
-///
-/// These errors should cause the processing of the bank to fail.
+/// All of these error should cause the processing of the bank to fail.
 #[derive(Debug, Error)]
 #[expect(clippy::enum_variant_names)]
-pub enum RewardStateError {
+pub enum RewardStateTryNewError {
     #[error("missing epoch stakes for reward_slot {reward_slot} in bank_slot {bank_slot}")]
     MissingEpochStakes { reward_slot: Slot, bank_slot: Slot },
     #[error("missing EpochInflationAccountState for bank_slot {bank_slot}")]
     MissingEpochInflationAccountState { bank_slot: Slot },
     #[error("missing epoch inflation state for in bank_slot {bank_slot}")]
     MissingEpochInflationState { bank_slot: Slot },
+}
+
+/// Fatal or non fatal errors that can happen when updating accounts.
+#[derive(Debug, Error)]
+enum UpdateError {
+    #[error("updating account failed with fatal error {0}")]
+    Fatal(#[from] UpdateFatalError),
+    #[error("updating account failed with non-fatal error {0}")]
+    NonFatal(#[from] UpdateNonFatalError),
+}
+
+/// Different types of non-fatal errors when updating accounts.
+#[derive(Debug, Error)]
+enum UpdateNonFatalError {
+    #[error("vote state view error {0:?}")]
+    VoteStateView(VoteStateViewError),
+}
+
+/// Fatal errors that can happen when updating vote accounts.
+///
+/// These erros should cause the bank processing to fail.
+#[derive(Debug, Error)]
+pub enum UpdateFatalError {
     #[error("validator {pubkey} missing in bank_slot {bank_slot} for reward slot {reward_slot}")]
     MissingRewardSlotValidator {
         pubkey: Pubkey,
@@ -59,19 +76,11 @@ pub enum RewardStateError {
     },
 }
 
-/// Data needed to operate on `VoteStateHandler`.
 #[derive(Debug)]
 struct VoteState {
-    /// The pubkey of the vote account.
     vote_pubkey: Pubkey,
-    /// Reference to actual `VoteStateHandler`.
-    handler: VoteStateHandler,
-    /// How many lamports were stored in the account.
-    lamports: u64,
-    /// How much space the account takes up.
-    space: usize,
-    /// Who owns the account.
-    owner: Pubkey,
+    /// A copy of the vote account, updated in place via `VoteStateViewMut`.
+    account: AccountSharedData,
 }
 
 impl VoteState {
@@ -79,68 +88,66 @@ impl VoteState {
         vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
         vote_pubkey: Pubkey,
     ) -> Option<Self> {
-        let Some((_, account)) = vote_accounts.get(&vote_pubkey) else {
+        let Some((_, vote_account)) = vote_accounts.get(&vote_pubkey) else {
             info!("did not find vote account for vote_pubkey={vote_pubkey}");
             return None;
         };
-        let versions = match wincode::deserialize(account.account().data()) {
-            Ok(s) => s,
+        let mut account = vote_account.account().clone();
+        match VoteStateViewMut::new_v4(account.data_as_mut_slice()) {
             Err(e) => {
-                info!("wincode::deserialize for vote_pubkey={vote_pubkey} failed with {e}");
+                info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
                 return None;
             }
-        };
-        let handler = match VoteStateHandler::try_new_from_vote_state_versions(versions) {
-            Ok(h) => h,
-            Err(e) => {
-                info!("VoteStateHandler::try_new() for vote_pubkey={vote_pubkey} failed with {e}");
-                return None;
-            }
-        };
+            Ok(mut view) => view.zero_pad().ok()?,
+        }
         Some(Self {
             vote_pubkey,
-            handler,
-            lamports: account.lamports(),
-            space: account.account().data().len(),
-            owner: *account.owner(),
+            account,
         })
     }
 
-    fn serialize(self) -> Option<(Pubkey, AccountSharedData)> {
-        match self.handler.serialize_padded(self.space) {
-            Ok(data) => {
-                let updated_account =
-                    AccountSharedData::new_with_data(self.lamports, data, &self.owner);
-                Some((self.vote_pubkey, updated_account))
-            }
-            Err(e) => {
-                info!(
-                    "serializing account vote_pubkey={} failed with {e}",
-                    self.vote_pubkey
-                );
-                None
-            }
-        }
+    fn as_view_mut(&mut self) -> VoteStateViewMut<'_> {
+        VoteStateViewMut::new_v4(self.account.data_as_mut_slice())
+            .expect("validated in constructor")
+    }
+
+    fn take(self) -> (Pubkey, AccountSharedData) {
+        (self.vote_pubkey, self.account)
     }
 
     /// Updates `votes` and `last_timestamp` in the vote state.
-    fn maybe_update_votes(&mut self, slot: Slot, slot_timestamp_ns: i64) {
+    fn maybe_update_votes(
+        &mut self,
+        slot: Slot,
+        slot_timestamp_ns: i64,
+    ) -> Result<(), VoteStateViewError> {
+        let mut view = self.as_view_mut();
         let latest_voted_slot = slot
-            .max(self.handler.latest_vote_slot().unwrap_or(0))
-            .max(self.handler.root_slot().unwrap_or(0));
-        self.handler.set_latest_vote_slot(latest_voted_slot);
-
+            .max(view.latest_vote_slot()?.unwrap_or(0))
+            .max(view.root_slot()?.unwrap_or(0));
+        view.set_latest_vote_slot(latest_voted_slot)?;
         let timestamp = slot_timestamp_ns / 1_000_000_000;
-        if timestamp > self.handler.last_timestamp().timestamp {
-            self.handler
-                .set_last_timestamp(BlockTimestamp { slot, timestamp });
+        if timestamp > view.last_timestamp()?.timestamp {
+            let timestamp = BlockTimestamp { slot, timestamp };
+            view.set_last_timestamp(timestamp)?;
         }
+        Ok(())
     }
 
     /// If `slot` is bigger than vote_state.root_slot, then updates vote_state.root_slot.
-    fn maybe_update_root(&mut self, slot: Slot) {
-        let latest_root = self.handler.root_slot().unwrap_or(slot).max(slot);
-        self.handler.set_root_slot(Some(latest_root));
+    fn maybe_update_root(&mut self, slot: Slot) -> Result<(), VoteStateViewError> {
+        let mut view = self.as_view_mut();
+        let latest_root = view.root_slot()?.unwrap_or(slot).max(slot);
+        view.set_root_slot(latest_root)
+    }
+
+    fn increment_credits(
+        &mut self,
+        epoch: Epoch,
+        reward: NonZero<u64>,
+    ) -> Result<(), VoteStateViewError> {
+        let view = self.as_view_mut();
+        view.increment_credits(epoch, reward.get())
     }
 }
 
@@ -172,10 +179,10 @@ impl<'a> RewardState<'a> {
         reward_slot: Slot,
         reward_validators: &'a HashSet<Pubkey>,
         block_producer_time_nanos: i64,
-    ) -> Result<Self, RewardStateError> {
+    ) -> Result<Self, RewardStateTryNewError> {
         let bank_slot = bank.slot();
         let epoch_stakes = bank.epoch_stakes_from_slot(reward_slot).ok_or(
-            RewardStateError::MissingEpochStakes {
+            RewardStateTryNewError::MissingEpochStakes {
                 reward_slot,
                 bank_slot,
             },
@@ -191,9 +198,9 @@ impl<'a> RewardState<'a> {
             // that activated Alpenglow should have created the account.
             debug_assert!(epoch_inflation_account_state.is_some());
             epoch_inflation_account_state
-                .ok_or(RewardStateError::MissingEpochInflationAccountState { bank_slot })?
+                .ok_or(RewardStateTryNewError::MissingEpochInflationAccountState { bank_slot })?
                 .get_epoch_state(current_epoch)
-                .ok_or(RewardStateError::MissingEpochInflationState { bank_slot })?
+                .ok_or(RewardStateTryNewError::MissingEpochInflationState { bank_slot })?
         };
         let reward_slot_timestamp_ns =
             calc_slot_timestamp(bank, reward_slot, block_producer_time_nanos);
@@ -217,11 +224,11 @@ impl<'a> RewardState<'a> {
         &self,
         validator: Pubkey,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<u64, RewardStateError> {
+    ) -> Result<u64, UpdateFatalError> {
         let (reward_slot_validator_stake, _) =
             self.accounts
                 .get(&validator)
-                .ok_or(RewardStateError::MissingRewardSlotValidator {
+                .ok_or(UpdateFatalError::MissingRewardSlotValidator {
                     pubkey: validator,
                     reward_slot: self.reward_slot,
                     bank_slot: self.bank_slot,
@@ -235,25 +242,30 @@ impl<'a> RewardState<'a> {
         Ok(validator_reward)
     }
 
-    fn update_votes(&self, vote_state: &mut VoteState) {
+    fn update_votes(&self, vote_state: &mut VoteState) -> Result<(), VoteStateViewError> {
         debug_assert!(self.reward_validators.contains(&vote_state.vote_pubkey));
-        vote_state.maybe_update_votes(self.reward_slot, self.reward_slot_timestamp_ns);
+        vote_state.maybe_update_votes(self.reward_slot, self.reward_slot_timestamp_ns)
     }
 
+    /// Return `Ok(true)` if the account was updated; `Ok(false)` if account was not found;
+    /// else error.
     fn update_account(
         &self,
         vote_state: &mut VoteState,
         accumulating_leader_reward: &mut u64,
-    ) -> Result<bool, RewardStateError> {
+    ) -> Result<bool, UpdateError> {
         if self.reward_validators.contains(&vote_state.vote_pubkey) {
-            self.update_votes(vote_state);
+            // Calculate the reward first so that the leader's share is counted
+            // even if updating the validator's account fails.
             let reward =
                 self.calculate_reward(vote_state.vote_pubkey, accumulating_leader_reward)?;
+            self.update_votes(vote_state)
+                .map_err(|e| UpdateError::NonFatal(UpdateNonFatalError::VoteStateView(e)))?;
             if let Some(reward) = NonZero::new(reward) {
                 vote_state
-                    .handler
-                    .increment_credits(self.current_epoch, reward);
-            };
+                    .increment_credits(self.current_epoch, reward)
+                    .map_err(|e| UpdateError::NonFatal(UpdateNonFatalError::VoteStateView(e)))?;
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -262,11 +274,13 @@ impl<'a> RewardState<'a> {
 
     /// Assumes that `Self::update_account` was already called and pays the additional
     /// `leader_rewards` to the account.
-    fn update_leader(&self, vote_state: &mut VoteState, leader_reward: NonZero<u64>) {
+    fn update_leader(
+        &self,
+        vote_state: &mut VoteState,
+        leader_reward: NonZero<u64>,
+    ) -> Result<(), VoteStateViewError> {
         debug_assert_eq!(vote_state.vote_pubkey, self.leader_vote_pubkey);
-        vote_state
-            .handler
-            .increment_credits(self.current_epoch, leader_reward);
+        vote_state.increment_credits(self.current_epoch, leader_reward)
     }
 }
 
@@ -294,82 +308,71 @@ impl<'a> FinalCertState<'a> {
         }
     }
 
-    /// Updates the `root_slot` and the `votes` fields in the `VoteStateHandler`.
-    #[must_use]
-    fn update_account(&self, vote_state: &mut VoteState) -> bool {
+    /// Return `Ok(true)` if the account was updated; `Ok(false)` if account was not found;
+    /// else error.
+    fn update_account(&self, vote_state: &mut VoteState) -> Result<bool, UpdateError> {
         if self.signers.contains(&vote_state.vote_pubkey) {
-            vote_state.maybe_update_root(self.final_slot);
             // If a validator is included in the finalization cert, it must have voted for it.
             // So even if the reward cert is absent, we can still update votes.
-            vote_state.maybe_update_votes(self.final_slot, self.final_slot_timestamp_ns);
-            true
+            vote_state
+                .maybe_update_votes(self.final_slot, self.final_slot_timestamp_ns)
+                .map_err(|e| UpdateError::NonFatal(UpdateNonFatalError::VoteStateView(e)))?;
+            vote_state
+                .maybe_update_root(self.final_slot)
+                .map_err(|e| UpdateError::NonFatal(UpdateNonFatalError::VoteStateView(e)))?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 }
 
-/// Allocates storage for updated accounts.
-fn allocate_updated_accounts(
-    bank: &Bank,
-    reward_cert: &Option<ValidatedRewardCert>,
-    final_cert_input: &Option<(&HashSet<Pubkey>, Slot)>,
-) -> Result<Option<HashMap<Pubkey, VoteState>>, AllocateAccountsError> {
-    let max_validators = match (&reward_cert, &final_cert_input) {
-        (None, None) => return Ok(None),
-        (Some(cert), None) => {
-            // Adding one in the off chance that the current leader is not in the cert.
-            cert.validators().len() + 1
-        }
-        (None, Some((signers, _))) => signers.len(),
-        (Some(reward_cert), Some((_, slot))) => {
-            // Both finalization cert and reward cert are present.  Instead of computing overlap,
-            // use max validators.
-            let final_cert_slot_max_validators = bank
-                .get_rank_map(*slot)
-                .ok_or(AllocateAccountsError::FinalCert {
-                    bank_slot: bank.slot(),
-                    final_slot: *slot,
-                })?
-                .len();
-            let reward_cert_slot_max_validators = bank
-                .get_rank_map(reward_cert.slot())
-                .ok_or(AllocateAccountsError::RewardCert {
-                    bank_slot: bank.slot(),
-                    reward_slot: reward_cert.slot(),
-                })?
-                .len();
-            final_cert_slot_max_validators.max(reward_cert_slot_max_validators)
-        }
-    };
-    Ok(Some(HashMap::with_capacity(max_validators)))
+/// Return `Ok(true)` if the account was updated; `Ok(false)` if account was not found;
+/// else error.
+fn update_account(
+    reward_state: &Option<RewardState>,
+    final_cert_state: &Option<FinalCertState>,
+    vote_state: &mut VoteState,
+    leader_reward: &mut u64,
+) -> Result<bool, UpdateError> {
+    let mut updated = false;
+
+    if let Some(state) = reward_state {
+        updated |= state.update_account(vote_state, leader_reward)?;
+    }
+    if let Some(state) = final_cert_state {
+        updated |= state.update_account(vote_state)?;
+    }
+
+    Ok(updated)
 }
 
 fn update_accounts(
     reward_state: &Option<RewardState>,
     final_cert_state: &Option<FinalCertState>,
     vote_accounts: &HashMap<Pubkey, (u64, VoteAccount)>,
-    mut updated_accounts: HashMap<Pubkey, VoteState>,
     validators: impl Iterator<Item = Pubkey>,
 ) -> Result<Vec<(Pubkey, AccountSharedData)>, CalcVoteRewardUpdateVoteStatesError> {
+    let mut updated_accounts = HashMap::with_capacity(validators.size_hint().0 + 1);
     let mut leader_reward = 0;
     for validator in validators {
         let Some(mut vote_state) = VoteState::try_new(vote_accounts, validator) else {
             continue;
         };
-        let account_updated = match (reward_state, final_cert_state) {
-            (None, None) => false,
-            (Some(state), None) => state.update_account(&mut vote_state, &mut leader_reward)?,
-            (None, Some(state)) => state.update_account(&mut vote_state),
-            (Some(reward_state), Some(final_state)) => {
-                let reward_updated =
-                    reward_state.update_account(&mut vote_state, &mut leader_reward)?;
-                let final_cert_updated = final_state.update_account(&mut vote_state);
-                reward_updated || final_cert_updated
+        match update_account(
+            reward_state,
+            final_cert_state,
+            &mut vote_state,
+            &mut leader_reward,
+        ) {
+            Ok(true) => {
+                updated_accounts.insert(vote_state.vote_pubkey, vote_state);
             }
-        };
-        if account_updated {
-            updated_accounts.insert(vote_state.vote_pubkey, vote_state);
+            Ok(false) => {}
+            Err(UpdateError::Fatal(err)) => return Err(err.into()),
+            Err(UpdateError::NonFatal(err)) => {
+                info!("updating account for validator {validator} failed with {err}");
+            }
         }
     }
 
@@ -378,15 +381,29 @@ fn update_accounts(
         && let Some(leader_reward) = NonZero::new(leader_reward)
     {
         match updated_accounts.entry(state.leader_vote_pubkey) {
-            Entry::Occupied(e) => {
-                state.update_leader(e.into_mut(), leader_reward);
+            Entry::Occupied(mut entry) => {
+                if let Err(err) = state.update_leader(entry.get_mut(), leader_reward) {
+                    error!(
+                        "Updating vote account for leader {} failed with {err:?}",
+                        state.leader_vote_pubkey
+                    );
+                }
             }
             Entry::Vacant(e) => {
                 if let Some(mut vote_state) =
                     VoteState::try_new(vote_accounts, state.leader_vote_pubkey)
                 {
-                    state.update_leader(&mut vote_state, leader_reward);
-                    e.insert(vote_state);
+                    match state.update_leader(&mut vote_state, leader_reward) {
+                        Ok(()) => {
+                            e.insert(vote_state);
+                        }
+                        Err(e) => {
+                            error!(
+                                "Updating vote account for leader {} failed with {e:?}",
+                                state.leader_vote_pubkey
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -394,7 +411,7 @@ fn update_accounts(
 
     Ok(updated_accounts
         .into_values()
-        .filter_map(|vote_state| vote_state.serialize())
+        .map(VoteState::take)
         .collect())
 }
 
@@ -408,10 +425,6 @@ pub(super) fn calc_vote_rewards_update_vote_states(
     final_cert_input: Option<(&HashSet<Pubkey>, Slot)>,
     block_producer_time_nanos: i64,
 ) -> Result<usize, CalcVoteRewardUpdateVoteStatesError> {
-    let Some(updated_accounts) = allocate_updated_accounts(bank, &reward_cert, &final_cert_input)?
-    else {
-        return Ok(0);
-    };
     let reward_state = match &reward_cert {
         Some(c) => Some(RewardState::try_new(
             bank,
@@ -432,21 +445,18 @@ pub(super) fn calc_vote_rewards_update_vote_states(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             state.reward_validators.iter().cloned(),
         )?,
         (None, Some(state)) => update_accounts(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             state.signers.iter().cloned(),
         )?,
         (Some(r_state), Some(f_state)) => update_accounts(
             &reward_state,
             &final_cert_state,
             &vote_accounts,
-            updated_accounts,
             r_state.reward_validators.union(f_state.signers).cloned(),
         )?,
     };
@@ -489,6 +499,74 @@ fn calc_slot_timestamp(bank: &Bank, slot: Slot, block_producer_time_nanos: i64) 
     )
 }
 
+/// Credits `new_credits` to `epoch` in a vote account's `epoch_credits`.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn increment_credits(
+    epoch_credits: &mut Vec<(Epoch, u64, u64)>,
+    epoch: Epoch,
+    new_credits: NonZero<u64>,
+) {
+    /// A marker for vote accounts' epoch credit to indicate migration from tower to alpenwlow
+    static AG_MIGRATION_EPOCH_CREDIT: (Epoch, u64, u64) = (Epoch::MAX, u64::MAX, u64::MAX);
+
+    let Some(entry) = epoch_credits.last_mut() else {
+        // no entries, insert a new entry and we are done.
+        epoch_credits.push((epoch, new_credits.get(), 0));
+        return;
+    };
+
+    // Latest element is the marker, start a new entry.
+    if *entry == AG_MIGRATION_EPOCH_CREDIT {
+        // If there was a tower entry before, its final credits forms this entry's initial credits.
+        let len = epoch_credits.len();
+        let final_tower_credits = if len >= 2 {
+            assert_ne!(
+                epoch_credits[len.saturating_sub(2)],
+                AG_MIGRATION_EPOCH_CREDIT
+            );
+            epoch_credits[len.saturating_sub(2)].1
+        } else {
+            0
+        };
+        epoch_credits.push((
+            epoch,
+            new_credits.get().saturating_add(final_tower_credits),
+            final_tower_credits,
+        ));
+        while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+            epoch_credits.remove(0);
+        }
+        return;
+    }
+
+    let (entry_epoch, final_credits, initial_credits) = entry;
+
+    // Latest element is the same epoch, simply increment final credits.
+    if *entry_epoch == epoch {
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs but the latest epoch didn't earn any credits, reuse the entry.
+    if final_credits == initial_credits {
+        *entry_epoch = epoch;
+        *final_credits = final_credits.saturating_add(new_credits.get());
+        return;
+    }
+
+    // Different epochs and the latest epoch earned credits, insert a new entry.
+    let entry = (
+        epoch,
+        new_credits.get().saturating_add(*final_credits),
+        *final_credits,
+    );
+    epoch_credits.push(entry);
+
+    while epoch_credits.len() > MAX_EPOCH_CREDITS_HISTORY {
+        epoch_credits.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -526,7 +604,10 @@ mod tests {
         solana_signer::Signer,
         solana_signer_store::encode_base2,
         solana_stake_interface::state::StakeStateV2,
-        solana_vote_interface::state::{VoteStateV4, VoteStateVersions},
+        solana_vote_interface::state::{
+            BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, VoteStateV4, VoteStateVersions,
+        },
+        solana_vote_program::vote_state::handler::VoteStateHandler,
         std::{
             collections::HashMap,
             sync::{Arc, RwLock},
@@ -606,7 +687,11 @@ mod tests {
         let mut handle = VoteStateHandler::default_v4();
         let epoch = 1234;
         let credits = 543432;
-        handle.increment_credits(epoch, NonZero::new(credits).unwrap());
+        increment_credits(
+            handle.epoch_credits_mut(),
+            epoch,
+            NonZero::new(credits).unwrap(),
+        );
         let (got_epoch, got_final_credits, got_initial_credits) =
             *handle.epoch_credits().last().unwrap();
         assert_eq!(got_epoch, epoch);
@@ -1601,5 +1686,54 @@ mod tests {
     #[test]
     fn test_straddled_rewards_fit_flat_epoch_budget() {
         run_straddle_boundary(true);
+    }
+
+    fn credits(epoch_credits: &[(Epoch, u64, u64)]) -> u64 {
+        epoch_credits.last().map_or(0, |entry| entry.1)
+    }
+
+    #[test]
+    fn test_vote_state_epoch_credits() {
+        let mut epoch_credits = vec![];
+        assert_eq!(credits(&epoch_credits), 0);
+
+        let mut expected = vec![];
+        let mut credits_total = 0;
+        let epochs = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for epoch in 0..epochs {
+            for _j in 0..epoch {
+                increment_credits(&mut epoch_credits, epoch, NonZero::new(1).unwrap());
+                credits_total += 1;
+            }
+            expected.push((epoch, credits_total, credits_total - epoch));
+        }
+
+        while expected.len() > MAX_EPOCH_CREDITS_HISTORY {
+            expected.remove(0);
+        }
+
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert_eq!(epoch_credits, expected);
+    }
+
+    #[test]
+    fn test_vote_state_epoch0_no_credits() {
+        let mut epoch_credits = vec![];
+        increment_credits(&mut epoch_credits, 1, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 1);
+
+        increment_credits(&mut epoch_credits, 2, NonZero::new(1).unwrap());
+        assert_eq!(epoch_credits.len(), 2);
+    }
+
+    #[test]
+    fn test_vote_state_increment_credits() {
+        let mut epoch_credits = vec![];
+        let credits_total = (MAX_EPOCH_CREDITS_HISTORY + 2) as u64;
+        for i in 0..credits_total {
+            increment_credits(&mut epoch_credits, i, NonZero::new(1).unwrap());
+        }
+        assert_eq!(credits(&epoch_credits), credits_total);
+        assert!(epoch_credits.len() <= MAX_EPOCH_CREDITS_HISTORY);
     }
 }

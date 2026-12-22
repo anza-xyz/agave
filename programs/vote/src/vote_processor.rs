@@ -1,7 +1,7 @@
 //! Vote program processor
 
 use {
-    crate::vote_state::{self, handler::VoteStateTargetVersion},
+    crate::vote_state,
     log::*,
     solana_instruction_error::InstructionError,
     solana_packet::PACKET_DATA_WINCODE_CONFIG,
@@ -82,9 +82,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         return Err(InstructionError::InvalidAccountOwner);
     }
 
-    // Determine the target vote state version to use for all operations.
-    let target_version = VoteStateTargetVersion::V4;
-
     let signers = instruction_context.get_signers()?;
     let is_init_account_v2_enabled = is_init_account_v2_enabled(invoke_context);
     let consume_pop_compute_units = || {
@@ -104,7 +101,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             }
             let clock =
                 get_sysvar_with_account_check::clock(invoke_context, &instruction_context, 2)?;
-            vote_state::initialize_account(&mut me, target_version, &vote_init, &signers, &clock)
+            vote_state::initialize_account(&mut me, &vote_init, &signers, &clock)
         }
         VoteInstruction::Authorize(voter_pubkey, vote_authorize) => {
             let clock =
@@ -218,7 +215,6 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             vote_state::initialize_account_v2(
                 &instruction_context,
                 /* vote_account_index */ 0,
-                target_version,
                 &vote_init_v2,
                 /* inflation_rewards_collector_index */ 2,
                 /* block_revenue_collector_index */ 3,

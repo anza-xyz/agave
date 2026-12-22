@@ -515,7 +515,7 @@ impl<'a> BufRead for SequentialFileReader<'a> {
 
 impl<'a> FileBufRead<'a> for SequentialFileReader<'a> {
     /// The `SequentialFileReader` must be in direct io mode if passing in direct io files.
-    /// `read_limit` must be less than the file size if using direct io.
+    /// `read_limit` must be less than or equal to the file size if using direct io.
     /// See `add_owned_file_to_prefetch` for more details.
     fn set_file(&mut self, file: &'a File, read_limit: FileSize) -> io::Result<()> {
         // Pop the front file while it's a different file, or while it's the same file
@@ -901,7 +901,8 @@ impl RingOp<BuffersState> for ReadOp {
         } = self;
         let buffers = completion.context_mut();
 
-        let last_read_len = res? as IoSize;
+        // `entry()` rounds direct io reads up past `read_len`, which may cross `read_limit`
+        let last_read_len = (res? as IoSize).min(*read_len);
 
         let total_read_len = *buf_offset + last_read_len;
         let buf = mem::replace(buf, IoBufferChunk::empty());
@@ -955,6 +956,22 @@ mod tests {
         read_capacity: IoSize,
         use_direct_io: bool,
     ) {
+        check_reading_file_with_limit(
+            file_size,
+            file_size,
+            backing_buffer_size,
+            read_capacity,
+            use_direct_io,
+        );
+    }
+
+    fn check_reading_file_with_limit(
+        file_size: FileSize,
+        read_limit: FileSize,
+        backing_buffer_size: usize,
+        read_capacity: IoSize,
+        use_direct_io: bool,
+    ) {
         let pattern: Vec<u8> = (0..251).collect();
 
         // Create a temp file and write the pattern to it repeatedly
@@ -974,12 +991,18 @@ mod tests {
             .read_capacity(read_capacity)
             .build_with_buffer(buf)
             .unwrap();
-        reader.set_path(temp_file.path()).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(reader.open_file_flags)
+            .open(temp_file.path())
+            .unwrap();
+        reader.add_owned_file_to_prefetch(file, read_limit).unwrap();
 
         // Read contents from the reader and verify length
         let all_read_data = read_as_vec(&mut reader);
-        assert_eq!(all_read_data.len() as FileSize, file_size);
-        assert_eq!(reader.get_file_offset(), file_size);
+        let expected_len = file_size.min(read_limit);
+        assert_eq!(all_read_data.len() as FileSize, expected_len);
+        assert_eq!(reader.get_file_offset(), expected_len);
 
         // Verify the contents
         for (i, byte) in all_read_data.iter().enumerate() {
@@ -1069,6 +1092,14 @@ mod tests {
         check_reading_file(4096, 16384, 4096, true);
         check_reading_file(16384, 4096, 4096, true);
         check_reading_file(16384, 16384, 4096, true);
+    }
+
+    #[test]
+    fn test_direct_io_read_limit_below_file_size() {
+        for read_limit in [2_500, 4096, 6_596] {
+            check_reading_file_with_limit(8192, read_limit, 16384, 4096, true);
+            check_reading_file_with_limit(8192, read_limit, 16384, 16384, true);
+        }
     }
 
     #[test]

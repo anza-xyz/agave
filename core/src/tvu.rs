@@ -223,9 +223,8 @@ impl Tvu {
         slot_status_notifier: Option<SlotStatusNotifier>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        vote_history_service_exit_backpressure: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        let migration_status = bank_forks.read().unwrap().migration_status();
-
         let TvuSockets {
             repair: repair_socket,
             fetch: fetch_sockets,
@@ -259,7 +258,7 @@ impl Tvu {
             bounded(MAX_IN_FLIGHT_CONSENSUS_EVENTS);
         let generated_cert_types = Arc::new(GeneratedCertTypes::default());
         let (certificate_sender, certificate_receiver) = bounded(MAX_CERTIFICATES_FROM_BLOCKSTORE);
-        blockstore.set_certificate_sender(certificate_sender, migration_status.clone());
+        blockstore.set_certificate_sender(certificate_sender);
         // Register before WindowService (below) and BroadcastStage (TPU) start inserting shreds.
         let (first_shred_sender, first_shred_receiver) = bounded(MAX_FIRST_SHRED_SIGNALS);
         blockstore.set_first_shred_sender(first_shred_sender);
@@ -455,6 +454,7 @@ impl Tvu {
 
         let votor_config = VotorConfig {
             exit: exit.clone(),
+            vote_history_service_exit_backpressure,
             validator_exit,
             vote_account: *vote_account,
             wait_to_vote_slot,
@@ -698,7 +698,7 @@ pub mod tests {
             bounded(1024);
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
         let (bank_forks_controller, bank_forks_controller_receiver) =
-            BankForksControllerHandle::new();
+            BankForksControllerHandle::new(exit.clone());
         let bank_forks_controller = Arc::new(bank_forks_controller);
         let (reward_vote_aggregates_sender, _reward_vote_aggregates_receiver) = bounded(1024);
 
@@ -768,6 +768,7 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            None,
         )
         .expect("assume success");
         // Blockstore intentionally works without a first-shred consumer, so deleting TVU's

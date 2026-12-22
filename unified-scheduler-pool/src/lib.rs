@@ -7,8 +7,8 @@
 //!
 //! At the highest level, this crate takes [`SanitizedTransaction`]s via its
 //! [`InstalledScheduler::schedule_execution`] and commits any side-effects (i.e. on-chain state
-//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-ledger`'s helper
-//! function called [`execute_batch`].
+//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-runtime`'s helper
+//! function called [`execute_transaction`].
 //!
 //! Refer to [`PooledScheduler`] doc comment for general overview of scheduler state transitions
 //! regarding to pooling and the actual use.
@@ -40,8 +40,7 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender, check_block_cost_limits,
-            execute_batch,
+            TransactionStatusSender, check_block_cost_limits, execute_transaction,
         },
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
@@ -668,23 +667,16 @@ impl TaskHandler for DefaultTaskHandler {
         let transaction = task.transaction();
         let task_id = task.task_id();
 
-        let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
-
-        let transaction_indexes = vec![task_id.try_into().unwrap()];
-        let batch_with_indexes = TransactionBatchWithIndexes {
-            batch,
-            transaction_indexes,
-        };
-
-        let result = execute_batch(
-            &batch_with_indexes,
+        let result = execute_transaction(
+            transaction,
+            task_id.try_into().unwrap(),
             bank,
             handler_context.transaction_status_sender.as_ref(),
             timings,
             handler_context.log_messages_bytes_limit,
             handler_context.prioritization_fee_cache.as_deref(),
         )
-        .map(|tx_costs| tx_costs[0].tracked_cost());
+        .map(|tx_cost| tx_cost.tracked_cost());
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
         result
     }
@@ -1171,7 +1163,7 @@ pub struct PooledScheduler<TH: TaskHandler> {
 #[derive(Debug)]
 pub struct PooledSchedulerInner<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     thread_manager: ThreadManager<S, TH>,
-    usage_queue_loader: UsageQueueLoader,
+    usage_queue_loader: Arc<UsageQueueLoader>,
 }
 
 impl<S, TH> Drop for ThreadManager<S, TH>
@@ -1449,6 +1441,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         context: SchedulingContext,
         mut result_with_timings: ResultWithTimings,
         handler_context: HandlerContext,
+        usage_queue_loader: Arc<UsageQueueLoader>,
     ) {
         let mut current_slot = context.slot();
         let (mut is_finished, mut session_ending) = (false, false);
@@ -1599,9 +1592,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             // unbatched manner of processing.
             //
             // Note that this assumption isn't true as of writing. The current code path
-            // underneath execute_batch() isn't optimized for unified scheduler's load pattern (ie.
-            // batches just with a single transaction) at all. This will be addressed in the
-            // future.
+            // underneath execute_transaction() isn't optimized for unified scheduler's load
+            // pattern (ie. executing transactions one at a time) at all. This will be addressed in
+            // the future.
             //
             // These two key elements of the design philosophy lead to the rather unforgiving
             // implementation burden: Degraded performance would acutely manifest from an even tiny
@@ -1809,7 +1802,19 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // in propagation of thread abortion to the external threads.
                 drop(new_task_receiver);
 
-                // We will now exit this thread finally... Good bye.
+                // Signal the handlers to stop before walking the cache. Any queue still holding
+                // tasks remains cached because those tasks also hold a reference to the queue.
+                drop(finished_blocked_task_receiver);
+                drop(finished_idle_task_receiver);
+                drop(runnable_task_sender);
+                state_machine.discard(
+                    usage_queue_loader
+                        .usage_queue_loader()
+                        .usage_queues
+                        .iter()
+                        .map(|entry| entry.value().clone()),
+                );
+
                 sleepless_testing::at(CheckPoint::SchedulerThreadAborted);
             }
         };
@@ -2159,8 +2164,13 @@ impl<TH: TaskHandler> SpawnableScheduler<TH> for PooledScheduler<TH> {
             .max_usage_queue_count
             .saturating_sub(pool.max_usage_queue_count / 10);
         let usage_queue_loader =
-            handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold);
-        thread_manager.start_threads(context.clone(), result_with_timings, handler_context);
+            Arc::new(handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold));
+        thread_manager.start_threads(
+            context.clone(),
+            result_with_timings,
+            handler_context,
+            usage_queue_loader.clone(),
+        );
         let inner = Self::Inner {
             thread_manager,
             usage_queue_loader,
@@ -3019,8 +3029,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scheduler_aborts_on_commit_cancelled() {
+    fn test_scheduler_releases_blocked_tasks_on_commit_cancelled() {
+        use solana_keypair::Signer;
+
         let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(2),
+            &TestCheckPoint::AfterBufferedTask,
             &CheckPoint::SchedulerThreadAborted,
             &TestCheckPoint::AfterSchedulerThreadAborted,
         ]);
@@ -3035,6 +3049,7 @@ mod tests {
                 _handler_context: &HandlerContext,
             ) -> Result<TrackedCost> {
                 assert_eq!(task.task_id(), 0);
+                sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
                 Err(TransactionError::CommitCancelled)
             }
         }
@@ -3051,16 +3066,30 @@ mod tests {
                 None, None, None, None,
             );
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
-        let cancelled_transaction = ReplayTransaction::from(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let bank = BankWithScheduler::new(bank, Some(Box::new(scheduler)));
-        bank.schedule_transaction_executions([(cancelled_transaction, 0)].into_iter())
-            .unwrap();
-
+        let first_recipient = Keypair::new();
+        let second_recipient = Keypair::new();
+        let task_refs: Vec<_> = [
+            (&mint_keypair, first_recipient.pubkey()),
+            (&first_recipient, second_recipient.pubkey()),
+            (&second_recipient, solana_pubkey::new_rand()),
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|((payer, recipient), task_id)| {
+            let transaction = ReplayTransaction::from(system_transaction::transfer(
+                payer,
+                &recipient,
+                2,
+                genesis_config.hash(),
+            ));
+            let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |pubkey| {
+                scheduler.inner.usage_queue_loader.load(pubkey)
+            });
+            let task_ref = Arc::downgrade(&task);
+            scheduler.inner.thread_manager.send_task(task).unwrap();
+            task_ref
+        })
+        .collect();
         sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
 
         let transaction_after_abort = ReplayTransaction::from(system_transaction::transfer(
@@ -3070,12 +3099,22 @@ mod tests {
             genesis_config.hash(),
         ));
         assert_matches!(
-            bank.schedule_transaction_executions([(transaction_after_abort, 1)].into_iter()),
-            Err(TransactionError::CommitCancelled)
+            scheduler.schedule_execution(transaction_after_abort, 3),
+            Err(SchedulerAborted)
         );
-        assert_matches!(
-            bank.wait_for_completed_scheduler(),
-            Some((Err(TransactionError::CommitCancelled), _))
+
+        let ((result, _timings), uninstalled_scheduler) =
+            Box::new(scheduler).wait_for_termination(false);
+        assert_matches!(result, Err(TransactionError::CommitCancelled));
+        drop(uninstalled_scheduler);
+
+        let retained_task_ids: Vec<_> = task_refs
+            .iter()
+            .filter_map(|task| task.upgrade().map(|task| task.task_id()))
+            .collect();
+        assert!(
+            retained_task_ids.is_empty(),
+            "tasks still alive after scheduler destruction: {retained_task_ids:?}"
         );
     }
 
@@ -3341,7 +3380,6 @@ mod tests {
         let slot = bank.slot();
         let bank_fork = BankForks::new_rw_arc(bank);
         let bank = bank_fork.read().unwrap().get(slot).unwrap();
-        bank.set_fork_graph_in_program_cache(Arc::downgrade(&bank_fork));
         (bank, bank_fork)
     }
 

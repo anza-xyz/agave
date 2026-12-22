@@ -68,7 +68,9 @@ use {
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
     },
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
+    },
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
     solana_signature::Signature,
     solana_signer::Signer,
@@ -190,8 +192,6 @@ pub struct JsonRpcConfig {
     pub full_api: bool,
     pub rpc_scan_and_fix_roots: bool,
     pub max_request_body_size: Option<usize>,
-    /// If set, abort index scans whose accumulated results exceed this many bytes.
-    pub scan_results_limit_bytes: Option<usize>,
     /// Disable the health check, used for tests and TestValidator
     pub disable_health_check: bool,
 }
@@ -212,7 +212,6 @@ impl Default for JsonRpcConfig {
             full_api: Default::default(),
             rpc_scan_and_fix_roots: Default::default(),
             max_request_body_size: Option::default(),
-            scan_results_limit_bytes: Option::default(),
             disable_health_check: Default::default(),
         }
     }
@@ -3887,7 +3886,7 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
                 .get(..2)
                 .is_some_and(|p| p >= V1_BASE64_PREFIX_LOWER_BOUND)
             {
-                (MAX_BASE64_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
+                (MAX_BASE64_SIZE, MAX_V1_TRANSACTION_SIZE)
             } else {
                 (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE)
             };
@@ -3948,6 +3947,7 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
         sanitized_runtime_tx,
         loaded_addresses,
         bank.get_reserved_account_keys(),
+        bank.get_transaction_account_lock_limits(),
     )
     .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
 }
@@ -4061,7 +4061,7 @@ pub mod tests {
         jsonrpc_core::{ErrorCode, MetaIoHandler, Output, Response, Value, futures},
         jsonrpc_core_client::transports::local,
         serde::de::DeserializeOwned,
-        solana_account::{Account, WritableAccount, state_traits::StateMutWincode as _},
+        solana_account::{Account, state_traits::StateMutWincode as _},
         solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
@@ -4104,6 +4104,7 @@ pub mod tests {
         },
         solana_runtime::{
             bank::{BankTestConfig, SlotLeader},
+            block_component_processor::increment_credits,
             commitment::{BlockCommitment, CommitmentSlots},
             genesis_utils::{
                 bootstrap_validator_stake_lamports, create_genesis_config_with_tower_leader,
@@ -4129,8 +4130,8 @@ pub mod tests {
         },
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
-            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
-            handler::{VoteStateHandler, VoteStateVersionsInline},
+            Lockout, MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit,
+            VoteStateVersions,
         },
         spl_token_2022_interface::{
             extension::{
@@ -4142,7 +4143,7 @@ pub mod tests {
         },
         std::{
             borrow::Cow,
-            collections::{HashMap, HashSet},
+            collections::{HashMap, HashSet, VecDeque},
             net::Ipv4Addr,
             num::NonZero,
         },
@@ -5758,8 +5759,12 @@ pub mod tests {
             .set_highest_super_majority_root(260);
 
         let num_partitions = 3;
-        let blockhash = Hash::default(); // the test doesn't fill a real parent blockhash
-        let hasher = EpochRewardsHasher::new(num_partitions, &blockhash);
+        let epoch_boundary_block = rpc
+            .blockstore
+            .get_rooted_block(first_slot_of_epoch, true)
+            .unwrap();
+        let parent_blockhash = Hash::from_str(&epoch_boundary_block.previous_blockhash).unwrap();
+        let hasher = EpochRewardsHasher::new(num_partitions, &parent_blockhash);
         let mut all_partition_rewards = [vec![], vec![], vec![]];
         let stake_only_partition = hasher
             .clone()
@@ -8471,16 +8476,16 @@ pub mod tests {
             bank = rpc.advance_bank_to_confirmed_slot(bank.slot() + 1);
             for vote_pubkey in [leader_vote_keypair.pubkey(), alice_vote_keypair.pubkey()] {
                 let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-                let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
+                let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
                     .expect("deserialize vote state");
-                let mut vote_state = VoteStateHandler::try_new_from_vote_state_versions(
-                    VoteStateVersionsInline::V4(vote_state),
-                )
-                .expect("create vote state handler");
-                vote_state.set_latest_vote_slot(vote_slot);
-                vote_state.increment_credits(bank.epoch(), credits_per_slot);
-                vote_state
-                    .serialize_into(vote_account.data_as_mut_slice())
+                vote_state.votes = VecDeque::from([Lockout::new(vote_slot).into()]);
+                increment_credits(
+                    &mut vote_state.epoch_credits,
+                    bank.epoch(),
+                    credits_per_slot,
+                );
+                vote_account
+                    .set_state(&VoteStateVersions::new_v4(vote_state))
                     .expect("serialize vote state");
                 bank.store_account(&vote_pubkey, &vote_account);
             }
@@ -9298,7 +9303,7 @@ pub mod tests {
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
         // Base64 is sized for the largest supported transaction version (v1).
-        let ff_tx64_input = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let ff_tx64_input = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
     }
@@ -9322,7 +9327,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_too_large_encoded_base64_v1_payload_fails() {
         // +3 because +2 still fits in base64 encoded worst-case
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 3;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 3;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -9332,8 +9337,7 @@ pub mod tests {
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
                 "base64 encoded data too large: {tx64_len} bytes (max: encoded/raw \
-                 {MAX_BASE64_SIZE}/{})",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                 {MAX_BASE64_SIZE}/{MAX_V1_TRANSACTION_SIZE})"
             ))
         );
     }
@@ -9417,7 +9421,7 @@ pub mod tests {
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
         // V1-prefixed payload at the V1 max size. Random bytes will fail
         // wincode deserialization, but should pass the size gates.
-        let mut tx_ser = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let mut tx_ser = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
         let tx64 = BASE64_STANDARD.encode(&tx_ser);
@@ -9438,7 +9442,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_v1_oversize_payload_fails() {
         // V1-prefixed payload one byte over the V1 max.
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 1;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 1;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -9446,8 +9450,7 @@ pub mod tests {
         assert_eq!(
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
-                "decoded data too large: {too_big} bytes (max: {} bytes)",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                "decoded data too large: {too_big} bytes (max: {MAX_V1_TRANSACTION_SIZE} bytes)"
             ))
         );
     }

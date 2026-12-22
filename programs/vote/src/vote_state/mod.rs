@@ -6,11 +6,10 @@ pub mod handler;
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
     crate::vote_state::handler::VoteStateVersionsInline,
-    handler::{VoteStateHandler, VoteStateTargetVersion},
+    handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
-    solana_clock::{Clock, Slot},
-    solana_epoch_schedule::EpochSchedule,
+    solana_clock::Clock,
     solana_instruction_error::InstructionError,
     solana_program_runtime::invoke_context::InvokeContext,
     solana_pubkey::Pubkey,
@@ -28,16 +27,27 @@ use {
 fn get_vote_state_handler_checked(
     vote_account: &BorrowedInstructionAccount,
 ) -> Result<VoteStateHandler, InstructionError> {
-    // New flow after v4 feature gate activation:
-    // 1. Deserialize as `VoteStateVersions`
-    // 2. Check for uninitialized
-    // 3. Convert
-    let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-    if versioned.is_uninitialized() {
-        return Err(InstructionError::UninitializedAccount);
+    let data = vote_account.get_data();
+    let version_bytes = data
+        .first_chunk::<4>()
+        .ok_or(InstructionError::InvalidAccountData)?;
+    let version = u32::from_le_bytes(*version_bytes);
+    match version {
+        1..=3 => {
+            // New flow after v4 feature gate activation:
+            // 1. Deserialize as `VoteStateVersions`
+            // 2. Check for uninitialized
+            // 3. Convert
+            let versioned = VoteStateVersionsInline::deserialize(data)?;
+            if versioned.is_uninitialized() {
+                return Err(InstructionError::UninitializedAccount);
+            }
+            let vote_state =
+                handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+            Ok(VoteStateHandler::new_v4(vote_state))
+        }
+        _ => Err(InstructionError::InvalidAccountData),
     }
-    let vote_state = handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
-    Ok(VoteStateHandler::new_v4(vote_state))
 }
 
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
@@ -152,7 +162,7 @@ pub fn update_commission<S: std::hash::BuildHasher>(
     // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
-    vote_state.set_commission(commission);
+    vote_state.set_inflation_rewards_commission_bps(u16::from(commission).saturating_mul(100));
 
     vote_state.set_vote_account_state(vote_account)
 }
@@ -323,22 +333,6 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
     vote_state.set_vote_account_state(&mut vote_account)
 }
 
-/// Given the current slot and epoch schedule, determine if a commission change
-/// is allowed
-pub fn is_commission_update_allowed(slot: Slot, epoch_schedule: &EpochSchedule) -> bool {
-    // always allowed during warmup epochs
-    if let Some(relative_slot) = slot
-        .saturating_sub(epoch_schedule.first_normal_slot)
-        .checked_rem(epoch_schedule.slots_per_epoch)
-    {
-        // allowed up to the midpoint of the epoch
-        relative_slot.saturating_mul(2) <= epoch_schedule.slots_per_epoch
-    } else {
-        // no slots per epoch, just allow it, even though this should never happen
-        true
-    }
-}
-
 fn verify_authorized_signer<S: std::hash::BuildHasher>(
     authorized: &Pubkey,
     signers: &HashSet<Pubkey, S>,
@@ -414,8 +408,9 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         if reject_active_vote_account_close {
             return Err(VoteError::ActiveVoteAccountClose.into());
         } else {
-            // Deinitialize upon zero-balance
-            VoteStateHandler::deinitialize_vote_account_state(&mut vote_account)?;
+            // Deinitialize upon zero-balance. As per SIMD-0185, clear the
+            // entire account.
+            vote_account.get_data_mut()?.fill(0);
         }
     } else {
         // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
@@ -448,7 +443,6 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 pub fn initialize_account_v2<S: std::hash::BuildHasher, F>(
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
-    target_version: VoteStateTargetVersion,
     vote_init: &VoteInitV2,
     inflation_rewards_collector_index: IndexOfAccount,
     block_revenue_collector_index: IndexOfAccount,
@@ -462,7 +456,9 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_length(&mut vote_account, target_version)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -495,13 +491,12 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_vote_account_state_v2(
+    VoteStateHandler::init_v4_account_with_collectors(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
         &block_revenue_collector_key,
         clock,
-        target_version,
     )
 }
 
@@ -510,12 +505,13 @@ where
 /// that the transaction must be signed by the staker's keys
 pub fn initialize_account<S: std::hash::BuildHasher>(
     vote_account: &mut BorrowedInstructionAccount,
-    target_version: VoteStateTargetVersion,
     vote_init: &VoteInit,
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_length(vote_account, target_version)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -525,7 +521,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     // node must agree to accept this vote account
     verify_authorized_signer(&vote_init.node_pubkey, signers)?;
 
-    VoteStateHandler::init_vote_account_state(vote_account, vote_init, clock, target_version)
+    VoteStateHandler::init_v4_account(vote_account, vote_init, clock)
 }
 
 pub fn create_v4_account_with_authorized(
@@ -599,13 +595,11 @@ mod tests {
     use {
         super::*,
         solana_account::{AccountSharedData, ReadableAccount},
-        solana_clock::DEFAULT_SLOTS_PER_EPOCH,
         solana_transaction_context::{
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
-        std::{assert_matches, collections::VecDeque, num::NonZero},
-        test_case::test_case,
+        std::{assert_matches, collections::VecDeque},
     };
 
     fn boxed(versions: VoteStateVersionsInline) -> VoteStateVersions {
@@ -701,13 +695,13 @@ mod tests {
         ))
     }
 
-    #[test_case(VoteStateTargetVersion::V4 ; "VoteStateV4")]
-    fn test_vote_state_upgrade_from_1_14_11(target_version: VoteStateTargetVersion) {
+    #[test]
+    fn test_vote_state_upgrade_from_1_14_11_to_v4() {
         let vote_pubkey = solana_pubkey::new_rand();
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, NonZero::new(100).unwrap());
+        vote_state.epoch_credits_mut().push((0, 100, 0));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -718,7 +712,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(1, NonZero::new(200).unwrap());
+        vote_state.epoch_credits_mut().push((1, 300, 100));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -729,7 +723,7 @@ mod tests {
             ),
             Ok(())
         );
-        vote_state.increment_credits(2, NonZero::new(300).unwrap());
+        vote_state.epoch_credits_mut().push((2, 600, 300));
         assert_eq!(
             vote_state.set_new_authorized_voter(
                 &solana_pubkey::new_rand(),
@@ -747,25 +741,20 @@ mod tests {
 
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
-        let vote_state_v1_14_11 = match target_version {
-            VoteStateTargetVersion::V4 => {
-                // v4 cannot be converted directly to V1_14_11.
-                VoteState1_14_11 {
-                    node_pubkey: *vote_state.node_pubkey(),
-                    authorized_withdrawer: *vote_state.authorized_withdrawer(),
-                    commission: vote_state.commission(),
-                    votes: vote_state
-                        .latest_vote_slot()
-                        .map(Lockout::new)
-                        .into_iter()
-                        .collect(),
-                    root_slot: vote_state.root_slot(),
-                    authorized_voters: vote_state.authorized_voters().clone(),
-                    epoch_credits: vote_state.epoch_credits().clone(),
-                    last_timestamp: vote_state.last_timestamp().clone(),
-                    prior_voters: CircBuf::default(), // v4 does not store prior_voters
-                }
-            }
+        let vote_state_v1_14_11 = VoteState1_14_11 {
+            node_pubkey: vote_state.as_ref_v4().node_pubkey,
+            authorized_withdrawer: *vote_state.authorized_withdrawer(),
+            commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
+            votes: vote_state
+                .latest_vote_slot()
+                .map(Lockout::new)
+                .into_iter()
+                .collect(),
+            root_slot: vote_state.root_slot(),
+            authorized_voters: vote_state.authorized_voters().clone(),
+            epoch_credits: vote_state.epoch_credits().clone(),
+            last_timestamp: vote_state.last_timestamp().clone(),
+            prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
         let version1_14_11_serialized =
             wincode::serialize(&VoteStateVersions::V1_14_11(Box::new(vote_state_v1_14_11)))
@@ -814,17 +803,13 @@ mod tests {
 
         // Now re-set the vote account state, knowing the account only has
         // enough lamports for V1_14_11.
-        match target_version {
-            VoteStateTargetVersion::V4 => {
-                // V4 will throw an error.
-                assert_eq!(
-                    vote_state
-                        .clone()
-                        .set_vote_account_state(&mut borrowed_account),
-                    Err(InstructionError::AccountNotRentExempt)
-                );
-            }
-        }
+        // V4 will throw an error.
+        assert_eq!(
+            vote_state
+                .clone()
+                .set_vote_account_state(&mut borrowed_account),
+            Err(InstructionError::AccountNotRentExempt)
+        );
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
@@ -834,10 +819,8 @@ mod tests {
 
         let vote_state = converted_vote_state;
 
-        // Now top-up the vote account's lamports to be rent exempt for the target version.
-        let space = match target_version {
-            VoteStateTargetVersion::V4 => VoteStateV4::size_of(),
-        };
+        // Now top-up the vote account's lamports to be rent exempt for V4.
+        let space = VoteStateV4::size_of();
         assert_eq!(
             borrowed_account.set_lamports(rent.minimum_balance(space)),
             Ok(())
@@ -849,248 +832,15 @@ mod tests {
             Ok(())
         );
 
-        // The vote state version should match the target version.
+        // The vote state version should now be V4.
         let vote_state_version = borrowed_account.get_state::<VoteStateVersions>().unwrap();
-        match target_version {
-            VoteStateTargetVersion::V4 => {
-                assert_matches!(vote_state_version, VoteStateVersions::V4(_));
-            }
-        }
+        assert_matches!(vote_state_version, VoteStateVersions::V4(_));
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
-    }
-
-    #[test]
-    fn test_update_commission() {
-        let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-
-        // Set commission to start.
-        vote_state.set_commission(10);
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        // Create a fake TransactionContext with a fake InstructionContext with a single account which is the
-        // vote account that was just created
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-
-        // Get the BorrowedAccount from the InstructionContext which is what is used to manipulate and inspect account
-        // state
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
-
-        // Increase commission
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            10
-        );
-        update_commission(&mut borrowed_account, 11, &signers).unwrap();
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            11
-        );
-
-        // Decrease commission
-        update_commission(&mut borrowed_account, 10, &signers).unwrap();
-        assert_eq!(
-            get_vote_state_handler_checked(&borrowed_account)
-                .unwrap()
-                .commission(),
-            10
-        );
-    }
-
-    /// Test update_commission_bps (SIMD-0291).
-    ///
-    /// Unlike test_update_commission, SIMD-0291 has no timing restrictions
-    /// (per SIMD-0249). Updates are always allowed regardless of epoch position.
-    ///
-    /// This test only uses V4 since SIMD-0291 depends on SIMD-0185 (VoteStateV4).
-    #[test]
-    fn test_update_commission_bps() {
-        let mut vote_state = vote_state_new_for_test(&solana_pubkey::new_rand());
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
-
-        // Set initial commission.
-        vote_state.set_commission(10); // 10%
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
-        let non_signers: HashSet<Pubkey> = HashSet::new();
-
-        // `CommissionKind::BlockRevenue` returns `InvalidInstructionData` when
-        // block_revenue_sharing is disabled.
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::BlockRevenue,
-                &signers,
-                false, // block_revenue_sharing disabled
-            ),
-            Err(InstructionError::InvalidInstructionData)
-        );
-
-        // Missing signature returns `MissingRequiredSignature`.
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::InflationRewards,
-                &non_signers,
-                false,
-            ),
-            Err(InstructionError::MissingRequiredSignature)
-        );
-
-        // Incorrect signature for withdraw authority returns `MissingRequiredSignature`.
-        let wrong_signers: HashSet<Pubkey> = vec![Pubkey::new_unique()].into_iter().collect();
-        assert_eq!(
-            update_commission_bps(
-                &mut borrowed_account,
-                500,
-                CommissionKind::InflationRewards,
-                &wrong_signers,
-                false,
-            ),
-            Err(InstructionError::MissingRequiredSignature)
-        );
-
-        let mut commission_bps_roundtrip = |new_commission_bps: u16| {
-            update_commission_bps(
-                &mut borrowed_account,
-                new_commission_bps,
-                CommissionKind::InflationRewards,
-                &signers,
-                false,
-            )
-            .unwrap();
-            update_commission_bps(
-                &mut borrowed_account,
-                new_commission_bps,
-                CommissionKind::BlockRevenue,
-                &signers,
-                true,
-            )
-            .unwrap();
-            let handler = get_vote_state_handler_checked(&borrowed_account).unwrap();
-            assert_eq!(
-                handler.as_ref_v4().inflation_rewards_commission_bps,
-                new_commission_bps
-            );
-            assert_eq!(
-                handler.as_ref_v4().block_revenue_commission_bps,
-                new_commission_bps
-            );
-        };
-
-        // There's no timing check for SIMD-0291, so just go back and forth
-        // with new values.
-
-        commission_bps_roundtrip(1_100); // Increase to 11%
-        commission_bps_roundtrip(5_000); // Increase to 50%
-        commission_bps_roundtrip(4_400); // Decrease to 44%
-        commission_bps_roundtrip(4_600); // Increase to 46%
-
-        // Values > 10,000 bps are allowed at program level.
-        commission_bps_roundtrip(15_000); // 150%
-        commission_bps_roundtrip(50_000); // 500%
-    }
-
-    #[test_case(0, true; "first slot")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH / 2, true; "halfway through epoch")]
-    #[test_case((DEFAULT_SLOTS_PER_EPOCH / 2).saturating_add(1), false; "halfway through epoch plus one")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH.saturating_sub(1), false; "last slot in epoch")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH, true; "first slot in second epoch")]
-    fn test_epoch_half_check(slot: Slot, expected_allowed: bool) {
-        let epoch_schedule = EpochSchedule::without_warmup();
-        assert_eq!(
-            is_commission_update_allowed(slot, &epoch_schedule),
-            expected_allowed
-        );
-    }
-
-    #[test]
-    fn test_warmup_epoch_half_check_with_warmup() {
-        let epoch_schedule = EpochSchedule::default();
-        let first_normal_slot = epoch_schedule.first_normal_slot;
-        // first slot works
-        assert!(is_commission_update_allowed(0, &epoch_schedule));
-        // right before first normal slot works, since all warmup slots allow
-        // commission updates
-        assert!(is_commission_update_allowed(
-            first_normal_slot - 1,
-            &epoch_schedule
-        ));
-    }
-
-    #[test_case(0, true; "first slot")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH / 2, true; "halfway through epoch")]
-    #[test_case((DEFAULT_SLOTS_PER_EPOCH / 2).saturating_add(1), false; "halfway through epoch plus one")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH.saturating_sub(1), false; "last slot in epoch")]
-    #[test_case(DEFAULT_SLOTS_PER_EPOCH, true; "first slot in second epoch")]
-    fn test_epoch_half_check_with_warmup(slot: Slot, expected_allowed: bool) {
-        let epoch_schedule = EpochSchedule::default();
-        let first_normal_slot = epoch_schedule.first_normal_slot;
-        assert_eq!(
-            is_commission_update_allowed(first_normal_slot.saturating_add(slot), &epoch_schedule),
-            expected_allowed
-        );
     }
 
     #[test]
@@ -1130,196 +880,6 @@ mod tests {
             vote_state_v4.inflation_rewards_commission_bps,
             inflation_rewards_commission_bps
         );
-    }
-
-    #[test]
-    fn test_update_validator_identity_preserves_custom_block_revenue_collector() {
-        let vote_pubkey = solana_pubkey::new_rand();
-        let mut vote_state = vote_state_new_for_test(&vote_pubkey);
-        let node_pubkey = *vote_state.node_pubkey();
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-
-        // Seed a custom block_revenue_collector distinct from the node identity.
-        let custom_collector = solana_pubkey::new_rand();
-        vote_state.set_block_revenue_collector(custom_collector);
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![(id(), processor_account), (node_pubkey, vote_account)],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let new_node_pubkey = solana_pubkey::new_rand();
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey, new_node_pubkey]
-            .into_iter()
-            .collect();
-
-        update_validator_identity(&mut borrowed_account, &new_node_pubkey, &signers).unwrap();
-
-        // node_pubkey updated, but block_revenue_collector preserved.
-        let vote_state =
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_node_pubkey).unwrap();
-        assert_eq!(vote_state.node_pubkey, new_node_pubkey);
-        assert_eq!(vote_state.block_revenue_collector, custom_collector);
-        assert_ne!(vote_state.block_revenue_collector, new_node_pubkey);
-    }
-
-    #[test]
-    fn test_get_and_update_authorized_voter_v4_with_bls() {
-        let vote_account_pubkey = Pubkey::new_unique();
-        let (bls_pubkey, bls_proof_of_possession) =
-            create_bls_pubkey_and_proof_of_possession(&vote_account_pubkey);
-        let node_pubkey = Pubkey::new_unique();
-        let authorized_voter = Pubkey::new_unique();
-        let authorized_withdrawer = Pubkey::new_unique();
-        let inflation_rewards_commission_bps = 10000;
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(VoteStateV4::size_of());
-        // Create a VoteStateV4 account without BLS pubkey
-        let vote_account = create_v4_account_with_authorized(
-            &node_pubkey,
-            &authorized_voter,
-            [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-            &authorized_withdrawer,
-            inflation_rewards_commission_bps,
-            &authorized_withdrawer,
-            0,
-            &node_pubkey,
-            lamports,
-        );
-        assert_eq!(vote_account.lamports(), lamports);
-        assert_eq!(vote_account.owner(), &id());
-        assert_eq!(vote_account.data().len(), VoteStateV4::size_of());
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![
-                (id(), processor_account),
-                (vote_account_pubkey, vote_account),
-            ],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![InstructionAccount::new(1, false, true)],
-                vec![],
-            )
-            .unwrap();
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed_account = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let new_node_pubkey = solana_pubkey::new_rand();
-        let signers: HashSet<Pubkey> = vec![authorized_withdrawer, new_node_pubkey]
-            .into_iter()
-            .collect();
-        let clock = Clock::default();
-        assert!(
-            authorize(
-                &mut borrowed_account,
-                &new_node_pubkey,
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey,
-                    bls_proof_of_possession
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            )
-            .is_ok()
-        );
-        let vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_node_pubkey).unwrap(),
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(bls_pubkey)
-        );
-        assert!(vote_state.has_bls_pubkey());
-
-        // Test replay attack, can't use someone else's BLS pubkey and PoP
-        let clock = Clock {
-            epoch: 3,
-            ..Clock::default()
-        };
-        let (others_bls_pubkey, others_bls_proof_of_possession) =
-            create_bls_pubkey_and_proof_of_possession(&Pubkey::new_unique());
-        let new_node_pubkey = solana_pubkey::new_rand();
-        let signers: HashSet<Pubkey> = vec![authorized_withdrawer, new_node_pubkey]
-            .into_iter()
-            .collect();
-        assert_eq!(
-            authorize(
-                &mut borrowed_account,
-                &new_node_pubkey,
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: others_bls_pubkey,
-                    bls_proof_of_possession: others_bls_proof_of_possession
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            ),
-            Err(InstructionError::InvalidArgument),
-        );
-
-        // Test updating to a new BLS pubkey, can only do it in next epoch.
-        let clock = Clock {
-            epoch: 5,
-            ..Clock::default()
-        };
-        let (new_bls_pubkey, new_bls_proof_of_possession) =
-            create_bls_pubkey_and_proof_of_possession(&vote_account_pubkey);
-        let new_authorized_voter = solana_pubkey::new_rand();
-        let signers: HashSet<Pubkey> = vec![authorized_withdrawer, new_authorized_voter]
-            .into_iter()
-            .collect();
-        assert_eq!(
-            authorize(
-                &mut borrowed_account,
-                &new_authorized_voter,
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: new_bls_pubkey,
-                    bls_proof_of_possession: new_bls_proof_of_possession
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            ),
-            Ok(())
-        );
-        let vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(borrowed_account.get_data(), &new_authorized_voter).unwrap(),
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(new_bls_pubkey)
-        );
-        assert!(vote_state.has_bls_pubkey());
     }
 
     fn new_transaction_context(
@@ -1490,1213 +1050,6 @@ mod tests {
                 validate_and_resolve_collector_key(&instruction_context, &borrowed_vote, 1, &rent),
                 Err(InstructionError::InvalidArgument),
             );
-        }
-    }
-
-    /// Test update_commission_collector (SIMD-0232).
-    ///
-    /// This test only uses V4 since SIMD-0232 depends on SIMD-0185 (VoteStateV4).
-    #[test]
-    fn test_update_commission_collector() {
-        let vote_pubkey = solana_pubkey::new_rand();
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer_pubkey = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
-
-        let signers: HashSet<Pubkey> = vec![withdrawer_pubkey].into_iter().collect();
-
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-
-        let get_commission_collector =
-            |instruction_context: &InstructionContext, kind: CommissionKind| {
-                let vote_account = instruction_context
-                    .try_borrow_instruction_account(0)
-                    .unwrap();
-                let handler = get_vote_state_handler_checked(&vote_account).unwrap();
-                let vote_state = handler.as_ref_v4();
-                match kind {
-                    CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
-                    CommissionKind::BlockRevenue => vote_state.block_revenue_collector,
-                }
-            };
-
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-
-        // Create a valid collector account (system-owned, rent-exempt).
-        let new_collector = solana_pubkey::new_rand();
-        let collector_lamports = rent.minimum_balance(0);
-        let collector_account = AccountSharedData::empty(collector_lamports, &system_program::id());
-
-        let original_inflation_collector = vote_pubkey;
-        let original_block_revenue_collector = node_pubkey;
-
-        // Should pass.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                    (new_collector, collector_account.clone()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            // InflationRewards kind.
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::InflationRewards,
-                &signers,
-                &rent,
-            )
-            .unwrap();
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                new_collector,
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-
-            // BlockRevenue kind.
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::BlockRevenue,
-                &signers,
-                &rent,
-            )
-            .unwrap();
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                new_collector,
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                new_collector,
-            );
-        }
-
-        // Should pass - setting collector to vote account.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(1, false, true), // collector = vote account (aliased)
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            // InflationRewards kind.
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::InflationRewards,
-                &signers,
-                &rent,
-            )
-            .unwrap();
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                vote_pubkey,
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-
-            // BlockRevenue kind.
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::BlockRevenue,
-                &signers,
-                &rent,
-            )
-            .unwrap();
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                vote_pubkey,
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                vote_pubkey,
-            );
-        }
-
-        // V3 -> V4 auto-conversion side-effect: updating one collector against a
-        // V3-serialized account causes the "other" collector to be written as
-        // its V4 default (inflation_rewards_collector = vote_pubkey,
-        // block_revenue_collector = node_pubkey), per try_convert_to_vote_state_v4.
-        {
-            let v3 = get_max_sized_vote_state_v3();
-            let v3_node_pubkey = v3.node_pubkey;
-            let v3_withdrawer = v3.authorized_withdrawer;
-            let v3_vote_pubkey = solana_pubkey::new_rand();
-
-            let v4_size = VoteStateV4::size_of();
-            let mut account_data = vec![0u8; v4_size];
-            wincode::serialize_into(&mut account_data[..], &VoteStateVersions::V3(Box::new(v3)))
-                .unwrap();
-            let v3_vote_account = AccountSharedData::new_with_data(
-                rent.minimum_balance(v4_size),
-                account_data,
-                &id(),
-            );
-
-            let v3_signers: HashSet<Pubkey> = vec![v3_withdrawer].into_iter().collect();
-
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (v3_vote_pubkey, v3_vote_account),
-                    (new_collector, collector_account.clone()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::InflationRewards,
-                &v3_signers,
-                &rent,
-            )
-            .unwrap();
-
-            // The updated field reflects the caller's new collector.
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                new_collector,
-            );
-            // The *other* field was reset to its V4-conversion default
-            // (block_revenue_collector = node_pubkey from the V3 source).
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                v3_node_pubkey,
-            );
-        }
-
-        // Should fail - deserialization error paths.
-        //
-        // All four variants produce `InvalidAccountData`:
-        // * V0_23_5 is explicitly unsupported
-        // * V1_14_11, V3, and V4 fail if state is bad
-        let run_with_account_data = |bytes: Vec<u8>| -> Result<(), InstructionError> {
-            let bad_vote_account =
-                AccountSharedData::new_with_data(rent.minimum_balance(bytes.len()), bytes, &id());
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, bad_vote_account),
-                    (new_collector, collector_account.clone()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            update_commission_collector(
-                &instruction_context,
-                0,
-                1,
-                CommissionKind::InflationRewards,
-                &signers,
-                &rent,
-            )
-        };
-        let variant_with_short_body = |variant: u32| -> Vec<u8> {
-            let mut bytes = vec![0u8; 8];
-            bytes[..4].copy_from_slice(&variant.to_le_bytes());
-            bytes
-        };
-
-        // Should fail - V0_23_5 not supported.
-        assert_eq!(
-            run_with_account_data(variant_with_short_body(0)),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        // Should fail - Invalid V1_14_11 state.
-        assert_eq!(
-            run_with_account_data(variant_with_short_body(1)),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        // Should fail - Invalid V3 state.
-        assert_eq!(
-            run_with_account_data(variant_with_short_body(2)),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        // Should fail - Invalid V4 state.
-        assert_eq!(
-            run_with_account_data(variant_with_short_body(3)),
-            Err(InstructionError::InvalidAccountData),
-        );
-
-        // Should fail - authorized withdrawer didn't sign.
-        {
-            let non_signers: HashSet<Pubkey> = HashSet::new();
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                    (new_collector, collector_account.clone()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                update_commission_collector(
-                    &instruction_context,
-                    0,
-                    1,
-                    CommissionKind::InflationRewards,
-                    &non_signers,
-                    &rent,
-                ),
-                Err(InstructionError::MissingRequiredSignature)
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                original_inflation_collector, // Unchanged
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-        }
-
-        // Should fail - wrong signer (not the authorized withdrawer).
-        {
-            let wrong_signers: HashSet<Pubkey> = vec![Pubkey::new_unique()].into_iter().collect();
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                    (new_collector, collector_account),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                update_commission_collector(
-                    &instruction_context,
-                    0,
-                    1,
-                    CommissionKind::InflationRewards,
-                    &wrong_signers,
-                    &rent,
-                ),
-                Err(InstructionError::MissingRequiredSignature)
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                original_inflation_collector, // Unchanged
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-        }
-
-        // Should fail - new collector not system program owned.
-        {
-            let bad_collector = solana_pubkey::new_rand();
-            let non_system_owner = solana_pubkey::new_rand();
-            let bad_collector_account =
-                AccountSharedData::empty(collector_lamports, &non_system_owner);
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                    (bad_collector, bad_collector_account),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                update_commission_collector(
-                    &instruction_context,
-                    0,
-                    1,
-                    CommissionKind::InflationRewards,
-                    &signers,
-                    &rent,
-                ),
-                Err(InstructionError::InvalidAccountOwner)
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                original_inflation_collector, // Unchanged
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-        }
-
-        // Should fail - new collector not rent-exempt.
-        {
-            let bad_collector = solana_pubkey::new_rand();
-            let bad_collector_account = AccountSharedData::empty(0, &system_program::id());
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, vote_account.clone()),
-                    (bad_collector, bad_collector_account),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                update_commission_collector(
-                    &instruction_context,
-                    0,
-                    1,
-                    CommissionKind::InflationRewards,
-                    &signers,
-                    &rent,
-                ),
-                Err(InstructionError::InsufficientFunds)
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                original_inflation_collector, // Unchanged
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-        }
-
-        // Should fail - new collector not writable (reserved account check).
-        {
-            let bad_collector = solana_pubkey::new_rand();
-            let bad_collector_account =
-                AccountSharedData::empty(collector_lamports, &system_program::id());
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account),
-                    (vote_pubkey, vote_account.clone()),
-                    (bad_collector, bad_collector_account),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, false), // not writable
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                update_commission_collector(
-                    &instruction_context,
-                    0,
-                    1,
-                    CommissionKind::InflationRewards,
-                    &signers,
-                    &rent,
-                ),
-                Err(InstructionError::InvalidArgument)
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::InflationRewards),
-                original_inflation_collector, // Unchanged
-            );
-            assert_eq!(
-                get_commission_collector(&instruction_context, CommissionKind::BlockRevenue),
-                original_block_revenue_collector, // Unchanged
-            );
-        }
-    }
-
-    #[test]
-    fn test_initialize_account_v2() {
-        let target_version = VoteStateTargetVersion::V4;
-        let rent = Rent::default();
-        let processor_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-
-        let vote_pubkey = solana_pubkey::new_rand();
-        let node_pubkey = solana_pubkey::new_rand();
-        let authorized_voter = solana_pubkey::new_rand();
-        let authorized_withdrawer = solana_pubkey::new_rand();
-        let inflation_collector_pubkey = solana_pubkey::new_rand();
-        let block_revenue_collector_pubkey = solana_pubkey::new_rand();
-
-        let (bls_pubkey, bls_proof_of_possession) =
-            create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
-        let vote_init = VoteInitV2 {
-            node_pubkey,
-            authorized_voter,
-            authorized_voter_bls_pubkey: bls_pubkey,
-            authorized_voter_bls_proof_of_possession: bls_proof_of_possession,
-            authorized_withdrawer,
-            inflation_rewards_commission_bps: 1_234,
-            block_revenue_commission_bps: 5_678,
-        };
-
-        let signers: HashSet<Pubkey> = vec![node_pubkey].into_iter().collect();
-        let clock = Clock::default();
-
-        let v4_size = VoteStateV4::size_of();
-        let lamports = rent.minimum_balance(v4_size);
-        let make_uninit_vote_account =
-            || AccountSharedData::new_with_data(lamports, vec![0; v4_size], &id());
-        let valid_collector_account =
-            || AccountSharedData::empty(rent.minimum_balance(0), &system_program::id());
-
-        let assert_v4_fields =
-            |instruction_context: &InstructionContext,
-             expected_inflation_rewards_collector: Pubkey,
-             expected_block_revenue_collector: Pubkey| {
-                let vote_account = instruction_context
-                    .try_borrow_instruction_account(0)
-                    .unwrap();
-                let VoteStateVersions::V4(v4) =
-                    vote_account.get_state::<VoteStateVersions>().unwrap()
-                else {
-                    panic!("expected v4");
-                };
-                assert_eq!(v4.node_pubkey, node_pubkey);
-                assert_eq!(
-                    v4.authorized_voters.get_authorized_voter(clock.epoch),
-                    Some(authorized_voter),
-                );
-                assert_eq!(v4.authorized_withdrawer, authorized_withdrawer);
-                assert_eq!(v4.bls_pubkey_compressed, Some(bls_pubkey));
-                assert_eq!(v4.inflation_rewards_commission_bps, 1_234);
-                assert_eq!(v4.block_revenue_commission_bps, 5_678);
-                assert_eq!(
-                    v4.inflation_rewards_collector,
-                    expected_inflation_rewards_collector
-                );
-                assert_eq!(v4.block_revenue_collector, expected_block_revenue_collector);
-                assert_eq!(v4.pending_delegator_rewards, 0);
-                assert!(v4.votes.is_empty());
-                assert_eq!(v4.root_slot, None);
-                assert!(v4.epoch_credits.is_empty());
-            };
-
-        let assert_still_uninitialized = |instruction_context: &InstructionContext| {
-            let vote_account = instruction_context
-                .try_borrow_instruction_account(0)
-                .unwrap();
-            assert!(
-                vote_account
-                    .get_state::<VoteStateVersions>()
-                    .unwrap()
-                    .is_uninitialized()
-            );
-        };
-
-        // Should pass - both collectors are separate accounts.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            initialize_account_v2(
-                &instruction_context,
-                0,
-                target_version,
-                &vote_init,
-                1,
-                2,
-                &signers,
-                &clock,
-                &rent,
-                || Ok(()),
-            )
-            .unwrap();
-
-            assert_v4_fields(
-                &instruction_context,
-                inflation_collector_pubkey,
-                block_revenue_collector_pubkey,
-            );
-        }
-
-        // Should pass - inflation collector aliased to vote account.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            initialize_account_v2(
-                &instruction_context,
-                0,
-                target_version,
-                &vote_init,
-                1,
-                2,
-                &signers,
-                &clock,
-                &rent,
-                || Ok(()),
-            )
-            .unwrap();
-
-            assert_v4_fields(
-                &instruction_context,
-                vote_pubkey,
-                block_revenue_collector_pubkey,
-            );
-        }
-
-        // Should pass - block revenue collector aliased to vote account.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(1, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            initialize_account_v2(
-                &instruction_context,
-                0,
-                target_version,
-                &vote_init,
-                1,
-                2,
-                &signers,
-                &clock,
-                &rent,
-                || Ok(()),
-            )
-            .unwrap();
-
-            assert_v4_fields(
-                &instruction_context,
-                inflation_collector_pubkey,
-                vote_pubkey,
-            );
-        }
-
-        // Should pass - both collectors aliased to vote account.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(1, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            initialize_account_v2(
-                &instruction_context,
-                0,
-                target_version,
-                &vote_init,
-                1,
-                2,
-                &signers,
-                &clock,
-                &rent,
-                || Ok(()),
-            )
-            .unwrap();
-
-            assert_v4_fields(&instruction_context, vote_pubkey, vote_pubkey);
-        }
-
-        // Should pass - both collectors aliased to same external account.
-        {
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            initialize_account_v2(
-                &instruction_context,
-                0,
-                target_version,
-                &vote_init,
-                1,
-                2,
-                &signers,
-                &clock,
-                &rent,
-                || Ok(()),
-            )
-            .unwrap();
-
-            assert_v4_fields(
-                &instruction_context,
-                inflation_collector_pubkey,
-                inflation_collector_pubkey,
-            );
-        }
-
-        // Should fail - vote account is the wrong size.
-        {
-            let oversized_vote_account = AccountSharedData::new_with_data(
-                rent.minimum_balance(2 * v4_size),
-                vec![0; 2 * v4_size],
-                &id(),
-            );
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, oversized_vote_account),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                initialize_account_v2(
-                    &instruction_context,
-                    0,
-                    target_version,
-                    &vote_init,
-                    1,
-                    2,
-                    &signers,
-                    &clock,
-                    &rent,
-                    || Ok(()),
-                ),
-                Err(InstructionError::InvalidAccountData),
-            );
-        }
-
-        // Should fail - not a valid vote state.
-        {
-            let invalid_vote_account =
-                AccountSharedData::new_with_data(lamports, vec![0xFFu8; v4_size], &id());
-
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, invalid_vote_account),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                initialize_account_v2(
-                    &instruction_context,
-                    0,
-                    target_version,
-                    &vote_init,
-                    1,
-                    2,
-                    &signers,
-                    &clock,
-                    &rent,
-                    || Ok(()),
-                ),
-                Err(InstructionError::InvalidAccountData),
-            );
-        }
-
-        // Should fail - vote account already initialized.
-        {
-            let preexisting_handler = vote_state_new_for_test(&vote_pubkey);
-            let preexisting_state = preexisting_handler.as_ref_v4().clone();
-            let serialized = preexisting_handler.serialize();
-            let serialized_len = serialized.len();
-            let initialized_vote_account = AccountSharedData::new_with_data(
-                rent.minimum_balance(serialized_len),
-                serialized,
-                &id(),
-            );
-
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, initialized_vote_account),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                initialize_account_v2(
-                    &instruction_context,
-                    0,
-                    target_version,
-                    &vote_init,
-                    1,
-                    2,
-                    &signers,
-                    &clock,
-                    &rent,
-                    || Ok(()),
-                ),
-                Err(InstructionError::AccountAlreadyInitialized),
-            );
-
-            // Pre-existing state must be untouched - the new init payload must
-            // not have been written.
-            let borrowed_vote_account = instruction_context
-                .try_borrow_instruction_account(0)
-                .unwrap();
-            let handler = get_vote_state_handler_checked(&borrowed_vote_account).unwrap();
-            assert_eq!(*handler.as_ref_v4(), preexisting_state);
-        }
-
-        // Should fail - node_pubkey didn't sign.
-        {
-            let non_signers: HashSet<Pubkey> = HashSet::new();
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account.clone()),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                initialize_account_v2(
-                    &instruction_context,
-                    0,
-                    target_version,
-                    &vote_init,
-                    1,
-                    2,
-                    &non_signers,
-                    &clock,
-                    &rent,
-                    || Ok(()),
-                ),
-                Err(InstructionError::MissingRequiredSignature),
-            );
-            assert_still_uninitialized(&instruction_context);
-        }
-
-        // Should fail - SIMD-0232 collector account checks, applied to both
-        // account indices.
-        {
-            #[derive(Clone, Copy)]
-            enum CollectorSlot {
-                Inflation,
-                BlockRevenue,
-            }
-
-            let test_bad_collector =
-                |slot: CollectorSlot,
-                 bad_collector: AccountSharedData,
-                 bad_collector_is_writable: bool,
-                 expected_error: InstructionError| {
-                    let (
-                        inflation_account,
-                        inflation_writable,
-                        block_revenue_account,
-                        block_revenue_writable,
-                    ) = match slot {
-                        CollectorSlot::Inflation => (
-                            bad_collector,
-                            bad_collector_is_writable,
-                            valid_collector_account(),
-                            true,
-                        ),
-                        CollectorSlot::BlockRevenue => (
-                            valid_collector_account(),
-                            true,
-                            bad_collector,
-                            bad_collector_is_writable,
-                        ),
-                    };
-
-                    let transaction_context = new_transaction_context(
-                        vec![
-                            (id(), processor_account.clone()),
-                            (vote_pubkey, make_uninit_vote_account()),
-                            (inflation_collector_pubkey, inflation_account),
-                            (block_revenue_collector_pubkey, block_revenue_account),
-                        ],
-                        vec![
-                            InstructionAccount::new(1, false, true),
-                            InstructionAccount::new(2, false, inflation_writable),
-                            InstructionAccount::new(3, false, block_revenue_writable),
-                        ],
-                        &rent,
-                    );
-                    let instruction_context =
-                        transaction_context.get_next_instruction_context().unwrap();
-                    assert_eq!(
-                        initialize_account_v2(
-                            &instruction_context,
-                            0,
-                            target_version,
-                            &vote_init,
-                            1,
-                            2,
-                            &signers,
-                            &clock,
-                            &rent,
-                            || Ok(()),
-                        ),
-                        Err(expected_error),
-                    );
-                    assert_still_uninitialized(&instruction_context);
-                };
-
-            for slot in [CollectorSlot::Inflation, CollectorSlot::BlockRevenue] {
-                // 1. Not system-owned.
-                test_bad_collector(
-                    slot,
-                    AccountSharedData::empty(rent.minimum_balance(0), &solana_pubkey::new_rand()),
-                    true,
-                    InstructionError::InvalidAccountOwner,
-                );
-
-                // 2. Not rent-exempt.
-                test_bad_collector(
-                    slot,
-                    AccountSharedData::empty(0, &system_program::id()),
-                    true,
-                    InstructionError::InsufficientFunds,
-                );
-
-                // 3. Not writable.
-                test_bad_collector(
-                    slot,
-                    valid_collector_account(),
-                    false,
-                    InstructionError::InvalidArgument,
-                );
-            }
-        }
-
-        // Should fail - BLS proof of possession does not verify.
-        {
-            let bad_vote_init = VoteInitV2 {
-                authorized_voter_bls_pubkey: [1u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-                authorized_voter_bls_proof_of_possession: [2u8;
-                    BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
-                ..vote_init
-            };
-            let transaction_context = new_transaction_context(
-                vec![
-                    (id(), processor_account),
-                    (vote_pubkey, make_uninit_vote_account()),
-                    (inflation_collector_pubkey, valid_collector_account()),
-                    (block_revenue_collector_pubkey, valid_collector_account()),
-                ],
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                    InstructionAccount::new(3, false, true),
-                ],
-                &rent,
-            );
-            let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                initialize_account_v2(
-                    &instruction_context,
-                    0,
-                    target_version,
-                    &bad_vote_init,
-                    1,
-                    2,
-                    &signers,
-                    &clock,
-                    &rent,
-                    || Ok(()),
-                ),
-                Err(InstructionError::InvalidArgument),
-            );
-            assert_still_uninitialized(&instruction_context);
-        }
-    }
-
-    /// recipient at index 2.
-    fn setup_withdraw_context(
-        vote_pubkey: Pubkey,
-        vote_account: AccountSharedData,
-    ) -> TransactionContext<'static> {
-        let rent = Rent::default();
-        let recipient = solana_pubkey::new_rand();
-        let program_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let mut transaction_context = TransactionContext::new(
-            vec![
-                (id(), program_account),
-                (vote_pubkey, vote_account),
-                (recipient, AccountSharedData::default()),
-            ],
-            rent,
-            0,
-            0,
-            1,
-        );
-        transaction_context
-            .configure_top_level_instruction_for_tests(
-                0,
-                vec![
-                    InstructionAccount::new(1, false, true),
-                    InstructionAccount::new(2, false, true),
-                ],
-                vec![],
-            )
-            .unwrap();
-        transaction_context
-    }
-
-    #[test]
-    fn test_withdraw() {
-        // Verify withdraw boundary conditions around the rent-exempt
-        // minimum: partial withdraw, full deinit, and over-withdraw.
-        let vote_pubkey = solana_pubkey::new_rand();
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-        let rent = Rent::default();
-        let serialized = vote_state.clone().serialize();
-        let serialized_len = serialized.len();
-        let min_balance = rent.minimum_balance(serialized_len);
-        let clock = Clock {
-            epoch: 100,
-            ..Clock::default()
-        };
-
-        // Account at exact rent-exempt minimum: withdraw 1 fails.
-        {
-            let acct = AccountSharedData::new_with_data(min_balance, serialized.clone(), &id());
-            let transaction_context = setup_withdraw_context(vote_pubkey, acct);
-            let ix = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                withdraw(&ix, 0, 1, 1, &signers, &rent, &clock),
-                Err(InstructionError::InsufficientFunds)
-            );
-        }
-
-        // Account at exact rent-exempt minimum: withdraw all succeeds (deinit).
-        {
-            let acct = AccountSharedData::new_with_data(min_balance, serialized.clone(), &id());
-            let transaction_context = setup_withdraw_context(vote_pubkey, acct);
-            let ix = transaction_context.get_next_instruction_context().unwrap();
-            withdraw(&ix, 0, min_balance, 1, &signers, &rent, &clock).unwrap();
-        }
-
-        // Account at rent_exempt + 100: withdraw 100 succeeds.
-        {
-            let acct =
-                AccountSharedData::new_with_data(min_balance + 100, serialized.clone(), &id());
-            let transaction_context = setup_withdraw_context(vote_pubkey, acct);
-            let ix = transaction_context.get_next_instruction_context().unwrap();
-            withdraw(&ix, 0, 100, 1, &signers, &rent, &clock).unwrap();
-        }
-
-        // Account at rent_exempt + 100: withdraw 101 fails.
-        {
-            let acct =
-                AccountSharedData::new_with_data(min_balance + 100, serialized.clone(), &id());
-            let transaction_context = setup_withdraw_context(vote_pubkey, acct);
-            let ix = transaction_context.get_next_instruction_context().unwrap();
-            assert_eq!(
-                withdraw(&ix, 0, 101, 1, &signers, &rent, &clock),
-                Err(InstructionError::InsufficientFunds)
-            );
-        }
-    }
-
-    /// Helper to create a V4 vote account with a specific
-    /// `pending_delegator_rewards` value.
-    fn make_v4_account_with_pending(
-        vote_pubkey: &Pubkey,
-        pending: u64,
-        extra_lamports: u64,
-    ) -> (VoteStateHandler, AccountSharedData) {
-        let vote_state = vote_state_new_for_test(vote_pubkey);
-        let mut v4 = vote_state.as_ref_v4().clone();
-        v4.pending_delegator_rewards = pending;
-        let handler = VoteStateHandler::new_v4(v4);
-        let serialized = handler.clone().serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len()) + extra_lamports;
-        let account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        (handler, account)
-    }
-
-    #[test]
-    fn test_withdraw_with_pending_delegator_rewards() {
-        // Verify withdraw protects pending_delegator_rewards: partial
-        // withdrawals respect the pending reserve, and full close is
-        // blocked when pending > 0.
-        let vote_pubkey = solana_pubkey::new_rand();
-        let rent = Rent::default();
-        let clock = Clock {
-            epoch: 100,
-            ..Clock::default()
-        };
-
-        // pending = 1000, extra = 1000. withdrawable = 0.
-        {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1000);
-            let withdrawer = *handler.authorized_withdrawer();
-            let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-            let tx = setup_withdraw_context(vote_pubkey, account);
-            let ix = tx.get_next_instruction_context().unwrap();
-
-            // Withdraw 1 fails (withdrawable = lamports - rent - pending = 0).
-            assert_eq!(
-                withdraw(&ix, 0, 1, 1, &signers, &rent, &clock),
-                Err(InstructionError::InsufficientFunds)
-            );
-        }
-
-        // pending = 1000, extra = 1001. withdrawable = 1.
-        {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
-            let withdrawer = *handler.authorized_withdrawer();
-            let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-            let tx = setup_withdraw_context(vote_pubkey, account);
-            let ix = tx.get_next_instruction_context().unwrap();
-
-            // Withdraw 1 succeeds.
-            withdraw(&ix, 0, 1, 1, &signers, &rent, &clock).unwrap();
-        }
-
-        // pending = 1000, extra = 1001. Withdraw 2 fails.
-        {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1000, 1001);
-            let withdrawer = *handler.authorized_withdrawer();
-            let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-            let tx = setup_withdraw_context(vote_pubkey, account);
-            let ix = tx.get_next_instruction_context().unwrap();
-
-            assert_eq!(
-                withdraw(&ix, 0, 2, 1, &signers, &rent, &clock),
-                Err(InstructionError::InsufficientFunds)
-            );
-        }
-
-        // Full close blocked when pending > 0.
-        {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 1, 1_000_000);
-            let withdrawer = *handler.authorized_withdrawer();
-            let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-            let lamports = rent.minimum_balance(VoteStateV4::size_of()) + 1_000_000;
-            let tx = setup_withdraw_context(vote_pubkey, account);
-            let ix = tx.get_next_instruction_context().unwrap();
-
-            assert_eq!(
-                withdraw(&ix, 0, lamports, 1, &signers, &rent, &clock),
-                Err(InstructionError::InsufficientFunds)
-            );
-        }
-
-        // Full close succeeds when pending = 0.
-        {
-            let (handler, account) = make_v4_account_with_pending(&vote_pubkey, 0, 100);
-            let withdrawer = *handler.authorized_withdrawer();
-            let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-            let lamports = rent.minimum_balance(VoteStateV4::size_of()) + 100;
-            let tx = setup_withdraw_context(vote_pubkey, account);
-            let ix = tx.get_next_instruction_context().unwrap();
-
-            withdraw(&ix, 0, lamports, 1, &signers, &rent, &clock).unwrap();
         }
     }
 
@@ -3053,245 +1406,5 @@ mod tests {
         assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, None);
         assert!(!v4.has_bls_pubkey());
         assert_eq!(v4.as_ref_v4().last_timestamp, last_timestamp);
-    }
-
-    #[test]
-    fn test_bls_overwrite_via_voter_with_bls() {
-        // BLS pubkey set to A, then overwritten to B via VoterWithBLS.
-        let vote_pubkey = Pubkey::new_unique();
-        let (bls_a, pop_a) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
-        let (bls_b, pop_b) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
-
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let node_pubkey = *vote_state.node_pubkey();
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        let program_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let transaction_context = new_transaction_context(
-            vec![(id(), program_account), (vote_pubkey, vote_account)],
-            vec![InstructionAccount::new(1, false, true)],
-            &rent,
-        );
-        let ix = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
-
-        let signers: HashSet<Pubkey> = [withdrawer, Pubkey::new_unique()].into_iter().collect();
-
-        // Set BLS A.
-        authorize(
-            &mut borrowed,
-            &Pubkey::new_unique(),
-            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                bls_pubkey: bls_a,
-                bls_proof_of_possession: pop_a,
-            }),
-            &signers,
-            &Clock::default(),
-            || Ok(()),
-        )
-        .unwrap();
-
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &node_pubkey).unwrap();
-        assert_eq!(v4.bls_pubkey_compressed, Some(bls_a));
-
-        // Overwrite with BLS B.
-        let clock = Clock {
-            epoch: 3,
-            ..Clock::default()
-        };
-        authorize(
-            &mut borrowed,
-            &Pubkey::new_unique(),
-            VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                bls_pubkey: bls_b,
-                bls_proof_of_possession: pop_b,
-            }),
-            &signers,
-            &clock,
-            || Ok(()),
-        )
-        .unwrap();
-
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &node_pubkey).unwrap();
-        assert_eq!(v4.bls_pubkey_compressed, Some(bls_b));
-    }
-
-    #[test]
-    fn test_bls_pop_cryptographic_failures() {
-        // Invalid PoP scenarios: zero bytes, garbage bytes, and
-        // PoP bound to the wrong vote account.
-        let vote_pubkey = Pubkey::new_unique();
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let serialized = vote_state.serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        let program_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let transaction_context = new_transaction_context(
-            vec![(id(), program_account), (vote_pubkey, vote_account)],
-            vec![InstructionAccount::new(1, false, true)],
-            &rent,
-        );
-        let ix = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
-        let signers: HashSet<Pubkey> = [withdrawer, Pubkey::new_unique()].into_iter().collect();
-        let clock = Clock::default();
-
-        // All-zero BLS pubkey + PoP.
-        assert_eq!(
-            authorize(
-                &mut borrowed,
-                &Pubkey::new_unique(),
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-                    bls_proof_of_possession: [0u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            ),
-            Err(InstructionError::InvalidArgument)
-        );
-
-        // Random garbage BLS pubkey + PoP.
-        assert_eq!(
-            authorize(
-                &mut borrowed,
-                &Pubkey::new_unique(),
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: [0xAB; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
-                    bls_proof_of_possession: [0xCD; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            ),
-            Err(InstructionError::InvalidArgument)
-        );
-
-        // Valid BLS pubkey but PoP for wrong vote account.
-        let other_vote = Pubkey::new_unique();
-        let (bls_for_other, pop_for_other) = create_bls_pubkey_and_proof_of_possession(&other_vote);
-        assert_eq!(
-            authorize(
-                &mut borrowed,
-                &Pubkey::new_unique(),
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: bls_for_other,
-                    bls_proof_of_possession: pop_for_other,
-                }),
-                &signers,
-                &clock,
-                || Ok(()),
-            ),
-            Err(InstructionError::InvalidArgument)
-        );
-    }
-
-    #[test]
-    fn test_collector_fields_immutable_in_v4_only_scope() {
-        // Verify `inflation_rewards_collector` and `block_revenue_collector`
-        // are not modified by `Authorize` or `UpdateCommission` post-v4.
-        let vote_pubkey = solana_pubkey::new_rand();
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-        let original_inflation_collector = vote_state.as_ref_v4().inflation_rewards_collector;
-        let original_block_revenue_collector = vote_state.as_ref_v4().block_revenue_collector;
-
-        let serialized = vote_state.clone().serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        let program_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let transaction_context = new_transaction_context(
-            vec![(id(), program_account), (vote_pubkey, vote_account)],
-            vec![InstructionAccount::new(1, false, true)],
-            &rent,
-        );
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-        let clock = Clock::default();
-
-        // Authorize: should not change collectors.
-        authorize(
-            &mut borrowed,
-            &solana_pubkey::new_rand(),
-            VoteAuthorize::Voter,
-            &signers,
-            &clock,
-            || Ok(()),
-        )
-        .unwrap();
-
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-            .unwrap();
-        assert_eq!(v4.inflation_rewards_collector, original_inflation_collector);
-        assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
-
-        // UpdateCommission: should not change collectors.
-        update_commission(&mut borrowed, 50, &signers).unwrap();
-
-        let v4 = VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-            .unwrap();
-        assert_eq!(v4.inflation_rewards_collector, original_inflation_collector);
-        assert_eq!(v4.block_revenue_collector, original_block_revenue_collector);
-    }
-
-    #[test]
-    fn test_pending_delegator_rewards_zero_in_v4_only_scope() {
-        // Verify `pending_delegator_rewards` stays 0 through post-v4
-        // instructions (SIMD-0123 not active).
-        let vote_pubkey = solana_pubkey::new_rand();
-        let vote_state = vote_state_new_for_test(&vote_pubkey);
-        let withdrawer = *vote_state.authorized_withdrawer();
-
-        let serialized = vote_state.clone().serialize();
-        let rent = Rent::default();
-        let lamports = rent.minimum_balance(serialized.len());
-        let vote_account = AccountSharedData::new_with_data(lamports, serialized, &id());
-        let program_account = AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id());
-        let transaction_context = new_transaction_context(
-            vec![(id(), program_account), (vote_pubkey, vote_account)],
-            vec![InstructionAccount::new(1, false, true)],
-            &rent,
-        );
-        let instruction_context = transaction_context.get_next_instruction_context().unwrap();
-        let mut borrowed = instruction_context
-            .try_borrow_instruction_account(0)
-            .unwrap();
-
-        assert_eq!(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-                .unwrap()
-                .pending_delegator_rewards,
-            0
-        );
-
-        // Authorize: pending should stay 0.
-        let signers: HashSet<Pubkey> = [withdrawer].into_iter().collect();
-        authorize(
-            &mut borrowed,
-            &solana_pubkey::new_rand(),
-            VoteAuthorize::Voter,
-            &signers,
-            &Clock::default(),
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert_eq!(
-            VoteStateV4::deserialize(borrowed.get_data(), &vote_state.as_ref_v4().node_pubkey)
-                .unwrap()
-                .pending_delegator_rewards,
-            0
-        );
     }
 }

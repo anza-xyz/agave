@@ -28,6 +28,8 @@ solana-sha256-hasher = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+solana-merkle-tree = { path = ".", features = ["agave-unstable-api"] }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 
 [lints]
 workspace = true

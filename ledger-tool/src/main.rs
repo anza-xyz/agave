@@ -69,7 +69,7 @@ use {
             bank_hash_details::{self, SlotDetails, TransactionDetails},
         },
         bank_forks::BankForks,
-        inflation_rewards::points::{InflationPointCalculationEvent, PointValue},
+        inflation_rewards::points::InflationPointCalculationEvent,
         installed_scheduler_pool::BankWithScheduler,
         snapshot_bank_utils,
         snapshot_minimizer::SnapshotMinimizer,
@@ -77,7 +77,9 @@ use {
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_with_meta::writable_accounts,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        transaction_with_meta::writable_accounts,
     },
     solana_shred_version::compute_shred_version,
     solana_stake_interface::{self as stake, state::StakeStateV2},
@@ -477,6 +479,9 @@ fn compute_slot_cost(
                     MessageHash::Compute,
                     SimpleAddressLoader::Disabled,
                     &reserved_account_keys.active,
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &feature_set,
+                    )),
                 )
                 .map_err(|err| {
                     warn!("Failed to compute cost of transaction: {err:?}");
@@ -1581,6 +1586,21 @@ fn main() {
                 .help("Mode to recovery the ledger db write ahead log"),
         )
         .arg(
+            Arg::with_name("experimental_parrot_jit")
+                .long("experimental-parrot-jit")
+                .takes_value(false)
+                .global(true)
+                .conflicts_with("experimental_parrot_interpreter")
+                .help("Compile programs with the experimental Parrot JIT"),
+        )
+        .arg(
+            Arg::with_name("experimental_parrot_interpreter")
+                .long("experimental-parrot-interpreter")
+                .takes_value(false)
+                .global(true)
+                .help("Execute programs with the experimental Parrot interpreter"),
+        )
+        .arg(
             Arg::with_name("force_update_to_open")
                 .long("force-update-to-open")
                 .takes_value(false)
@@ -2253,6 +2273,13 @@ fn main() {
 
     info!("{} {}", crate_name!(), solana_version::version!());
 
+    if matches.is_present("experimental_parrot_jit") {
+        solana_program_runtime::vm::enable_parrot_jit();
+    }
+    if matches.is_present("experimental_parrot_interpreter") {
+        solana_program_runtime::vm::enable_parrot_interpreter();
+    }
+
     let ledger_path = PathBuf::from(value_t_or_exit!(matches, "ledger_path", String));
 
     let enforce_nofile_limit = !matches.is_present("ignore_ulimit_nofile_error");
@@ -2537,14 +2564,17 @@ fn main() {
                         arg_matches,
                         get_access_type(&process_options),
                     );
-                    let LoadAndProcessLedgerOutput { bank_forks, .. } =
-                        load_and_process_ledger_or_exit(
-                            arg_matches,
-                            &genesis_config,
-                            Arc::new(blockstore),
-                            process_options,
-                            None,
-                        );
+                    let LoadAndProcessLedgerOutput {
+                        bank_forks,
+                        accounts_background_service,
+                        ..
+                    } = load_and_process_ledger_or_exit(
+                        arg_matches,
+                        &genesis_config,
+                        Arc::new(blockstore),
+                        process_options,
+                        None,
+                    );
                     let bank = bank_forks.read().unwrap().working_bank();
 
                     let include_sysvars = arg_matches.is_present("include_sysvars");
@@ -2572,6 +2602,8 @@ fn main() {
                     let output_format =
                         OutputFormat::from_matches(arg_matches, "output_format", false);
 
+                    // Ensure ABS has finished before scanning.
+                    accounts_background_service.join().unwrap();
                     let accounts_streamer =
                         AccountsOutputStreamer::new(bank, output_format, config);
                     let (_, scan_time) = measure_time!(
@@ -2734,14 +2766,13 @@ fn main() {
                             stake_rewards: u64,
                             activation_epoch: Epoch,
                             deactivation_epoch: Option<Epoch>,
-                            point_value: Option<PointValue>,
                             old_credits_observed: Option<u64>,
                             new_credits_observed: Option<u64>,
                             skipped_reasons: String,
                         }
                         let stake_calculation_details: DashMap<Pubkey, CalculationDetail> =
                             DashMap::new();
-                        let last_point_value = Arc::new(RwLock::new(None));
+                        let last_total_rewards_for_epoch = Arc::new(RwLock::new(None));
                         let tracer = |event: &RewardCalculationEvent| {
                             // Currently RewardCalculationEvent enum has only Staking variant
                             // because only staking tracing is supported!
@@ -2770,19 +2801,20 @@ fn main() {
                                     all,
                                     voter,
                                     staker,
-                                    point_value,
+                                    total_rewards_for_epoch,
                                 ) => {
                                     detail.base_rewards = *all;
                                     detail.vote_rewards = *voter;
                                     detail.stake_rewards = *staker;
-                                    detail.point_value = Some(point_value.clone());
-                                    // we have duplicate copies of `PointValue`s for possible
-                                    // miscalculation; do some minimum sanity check
-                                    let mut last_point_value = last_point_value.write().unwrap();
-                                    if let Some(last_point_value) = last_point_value.as_ref() {
-                                        assert_eq!(last_point_value, point_value);
+                                    // every stake reports the same epoch total; do some
+                                    // minimum sanity check for possible miscalculation
+                                    let mut last_total_rewards_for_epoch =
+                                        last_total_rewards_for_epoch.write().unwrap();
+                                    if let Some(last) = last_total_rewards_for_epoch.as_ref() {
+                                        assert_eq!(last, total_rewards_for_epoch);
                                     } else {
-                                        *last_point_value = Some(point_value.clone());
+                                        *last_total_rewards_for_epoch =
+                                            Some(*total_rewards_for_epoch);
                                     }
                                 }
                                 InflationPointCalculationEvent::EffectiveStakeAtRewardedEpoch(
@@ -2986,13 +3018,8 @@ fn main() {
                                     }
 
                                     for point_detail in point_details {
-                                        let (cluster_rewards, cluster_points) = last_point_value
-                                            .read()
-                                            .unwrap()
-                                            .clone()
-                                            .map_or((None, None), |pv| {
-                                                (Some(pv.rewards), Some(pv.points))
-                                            });
+                                        let cluster_rewards =
+                                            *last_total_rewards_for_epoch.read().unwrap();
                                         let record = InflationRecord {
                                             cluster_type: format!("{:?}", base_bank.cluster_type()),
                                             rewarded_epoch: base_bank.epoch(),
@@ -3055,7 +3082,11 @@ fn main() {
                                                 detail.map(|d| d.commission_bps),
                                             ),
                                             cluster_rewards: format_or_na(cluster_rewards),
-                                            cluster_points: format_or_na(cluster_points),
+                                            // points are no longer tracked; kept so the
+                                            // CSV columns stay stable
+                                            cluster_points: format_or_na(
+                                                cluster_rewards.map(|_| 0),
+                                            ),
                                             old_capitalization: base_bank.capitalization(),
                                             new_capitalization: warped_bank.capitalization(),
                                         };

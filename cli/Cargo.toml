@@ -55,6 +55,7 @@ solana-account-decoder-client-types = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true, features = ["bytemuck", "wincode"] }
 solana-bls-signatures = { workspace = true }
 solana-borsh = { workspace = true }
+solana-builtins-default-costs = { workspace = true }
 solana-clap-utils = { workspace = true }
 solana-cli-config = { workspace = true }
 solana-cli-output = { workspace = true }
@@ -84,6 +85,7 @@ solana-rent = { workspace = true, features = ["wincode"] }
 solana-rpc-client = { workspace = true, features = ["default"] }
 solana-rpc-client-api = { workspace = true }
 solana-rpc-client-nonce-utils = { workspace = true, features = ["clap"] }
+solana-runtime-transaction = { workspace = true }
 solana-sbpf = { workspace = true, features = ["jit"] }
 solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true }
@@ -99,7 +101,7 @@ solana-transaction = { workspace = true, features = ["wincode"] }
 solana-transaction-error = { workspace = true }
 solana-transaction-status-client-types = { workspace = true }
 solana-version = { workspace = true }
-solana-vote-program = { workspace = true }
+solana-vote-interface = { workspace = true, features = ["wincode"] }
 spl-memo-interface = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -114,7 +116,7 @@ solana-client = { path = "../client", features = ["dev-context-only-utils"] }
 solana-faucet = { path = "../faucet", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-fee-calculator = { workspace = true }
 solana-fee-structure = { workspace = true }
-solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
+solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-nonce = { workspace = true, features = ["wincode"] }
 solana-nonce-account = { workspace = true, features = ["wincode"] }
 solana-presigner = { workspace = true }

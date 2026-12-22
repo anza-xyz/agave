@@ -18,9 +18,9 @@ use {
     },
     solana_genesis_config::GenesisConfig,
     solana_keypair::Keypair,
-    solana_pubkey::Pubkey,
     solana_runtime::bank::{Bank, SlotLeader},
     solana_signer::Signer,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::hint::black_box,
 };
 
@@ -37,7 +37,11 @@ fn get_thread_pool() -> ThreadPool {
 fn generate_test_data(
     shred_version: u16,
     batch_size: usize,
-) -> (VotePayloadToSign, Vec<UnverifiedVotePayload>, Vec<Pubkey>) {
+) -> (
+    VotePayloadToSign,
+    Vec<UnverifiedVotePayload>,
+    Vec<VoteAccountAddress>,
+) {
     // Pre-calculate the payloads to ensure exact distinctness
     let slot = 100;
     let vote = Vote::new_unique_notar(slot);
@@ -55,11 +59,11 @@ fn generate_test_data(
                 UnverifiedVotePayload {
                     vote_message,
                     sender_bls_pubkey: bls_keypair.public,
-                    sender_identity_pubkey: Keypair::new().pubkey(),
+                    sender_identity_pubkey: NodePubkey(Keypair::new().pubkey()),
                     rank: 0,
                     stake: NonZeroStake::new(1234).unwrap(),
                 },
-                Keypair::new().pubkey(),
+                VoteAccountAddress(Keypair::new().pubkey()),
             )
         })
         .unzip();

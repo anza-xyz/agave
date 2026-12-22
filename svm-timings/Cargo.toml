@@ -17,6 +17,7 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
+conformance = []
 
 [dependencies]
 eager = { workspace = true }
@@ -25,6 +26,7 @@ solana-pubkey = { workspace = true }
 
 [dev-dependencies]
 solana-pubkey = { workspace = true, features = ["rand"] }
+solana-svm-timings = { path = ".", features = ["agave-unstable-api"] }
 
 [lints]
 workspace = true

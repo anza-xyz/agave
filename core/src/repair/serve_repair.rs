@@ -237,7 +237,7 @@ impl BlockIdRepairType {
 pub enum BlockIdRepairResponse {
     ParentFecSetCount {
         fec_set_count: u32,
-        parent_info: (Slot, Hash),
+        parent_info: (Slot, BlockId),
         parent_proof: Vec<u8>,
     },
 
@@ -287,7 +287,7 @@ impl RequestResponse for BlockIdRepairType {
 
                 let parent_info_leaf = hashv(&[
                     &parent_slot.to_le_bytes(),
-                    parent_block_id.as_ref(),
+                    parent_block_id.as_bytes(),
                     &fec_set_count.to_le_bytes(),
                 ]);
                 merkle_tree::verify_merkle_proof(
@@ -3141,12 +3141,12 @@ mod tests {
     #[test]
     fn test_verify_fec_set_count_non_malleable() {
         let parent_slot = 99u64;
-        let parent_block_id = Hash::new_unique();
+        let parent_block_id = BlockId::new_unique();
         let fec_set_count: u32 = 2; // even => total leaves = 3, last leaf duplicated
         let fec_set_roots: Vec<Hash> = (0..fec_set_count).map(|_| Hash::new_unique()).collect();
         let real_parent_leaf = hashv(&[
             &parent_slot.to_le_bytes(),
-            parent_block_id.as_ref(),
+            parent_block_id.as_bytes(),
             &fec_set_count.to_le_bytes(),
         ]);
         let mut leaves: Vec<Hash> = fec_set_roots;

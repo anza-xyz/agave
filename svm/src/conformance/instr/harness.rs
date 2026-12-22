@@ -3,7 +3,6 @@
 use {
     super::{context::InstrContext, effects::InstrEffects},
     crate::conformance::{
-        callback::DefaultCallback,
         programs::{fill_program_cache_from_accounts, new_program_cache_with_builtins},
         setup::{
             InvokeContextFields, compute_budget, prepare_invoke_context_fields, program_loader_key,
@@ -14,7 +13,7 @@ use {
     solana_instruction_error::InstructionError,
     solana_program_runtime::invoke_context::InvokeContext,
     solana_pubkey::Pubkey,
-    solana_svm_callback::InvokeContextCallback,
+    solana_svm_callback::{DefaultInvokeContextCallback, InvokeContextCallback},
     solana_svm_timings::ExecuteTimings,
     std::{collections::HashMap, rc::Rc},
 };
@@ -22,7 +21,7 @@ use {
 /// Execute a single instruction against the Solana VM with the default
 /// (no-precompile) callback.
 pub fn execute_instr(input: &InstrContext) -> InstrEffects {
-    execute_instr_with_callback(input, &DefaultCallback)
+    execute_instr_with_callback(input, &DefaultInvokeContextCallback)
 }
 
 /// Execute a single instruction against the Solana VM with a custom callback.
@@ -137,6 +136,8 @@ pub fn execute_instr_with_callback<C: InvokeContextCallback>(
         result: result.err(),
         resulting_accounts,
         cu_avail,
+        #[cfg(feature = "conformance")]
+        depleted_units: timings.details.depleted_units.0,
         return_data,
         logs,
     };

@@ -751,6 +751,25 @@ impl UsageQueueInner {
 }
 
 impl UsageQueueInner {
+    fn clear(&mut self) {
+        match self {
+            Self::Fifo {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+            Self::Priority {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+        }
+    }
+
     fn try_lock(&mut self, new_task: &Task, requested_usage: RequestedUsage) -> LockResult {
         match self {
             Self::Fifo { current_usage, .. } => match current_usage {
@@ -1336,35 +1355,16 @@ impl SchedulingStateMachine {
         alt_invalidation_slot: Slot,
         usage_queue_loader: &mut impl FnMut(Pubkey) -> UsageQueue,
     ) -> Task {
-        // It's crucial for tasks to be validated with
-        // `account_locks::validate_account_locks()` prior to the creation.
-        // That's because it's part of protocol consensus regarding the
-        // rejection of blocks containing malformed transactions
-        // (`AccountLoadedTwice` and `TooManyAccountLocks`). Even more,
-        // `SchedulingStateMachine` can't properly handle transactions with
-        // duplicate addresses (those falling under `AccountLoadedTwice`).
+        // It's crucial for tasks to be validated for account count and
+        // duplicate account keys prior to the creation. That's because it's
+        // part of protocol consensus regarding the rejection of blocks
+        // containing malformed transactions (`AccountLoadedTwice` and
+        // `TooManyAccountLocks`). Even more, `SchedulingStateMachine` can't
+        // properly handle transactions with duplicate addresses (those falling
+        // under `AccountLoadedTwice`).
         //
-        // However, it's okay for now not to call `::validate_account_locks()`
-        // here.
-        //
-        // Currently `replay_stage` is always calling
-        //`::validate_account_locks()` regardless of whether unified-scheduler
-        // is enabled or not at the blockstore
-        // (`Bank::prepare_sanitized_batch()` is called in
-        // `process_entries()`).
-        //
-        // As for `banking_stage` with unified scheduler, it will need to run
-        // `validate_account_locks()` at least once somewhere in the code path.
-        // In the distant future, this function (`create_task()`) should be
-        // adjusted so that both stages do the checks before calling this or do
-        // the checks here, to simplify the two code paths regarding the
-        // essential `validate_account_locks` validation.
-        //
-        // Lastly, `validate_account_locks()` is currently called in
-        // `DefaultTransactionHandler::handle()` via
-        // `Bank::prepare_unlocked_batch_from_single_tx()` as well.
-        // This redundancy is known. It was just left as-is out of abundance
-        // of caution.
+        // `ReplayTransaction` construction runs this validation, so it isn't
+        // repeated here.
         let lock_contexts = transaction
             .account_keys()
             .iter()
@@ -1467,6 +1467,22 @@ impl SchedulingStateMachine {
         count.current().try_into().unwrap()
     }
 
+    /// Discards the state machine after an abort, including tasks that are still scheduled.
+    ///
+    /// The caller must supply all usage queues referenced by those tasks. Clearing the queues
+    /// breaks the strong reference cycles between the queues and the tasks that own them.
+    pub fn discard(mut self, usage_queues: impl IntoIterator<Item = UsageQueue>) {
+        if self.has_no_active_task() {
+            return;
+        }
+
+        for queue in usage_queues {
+            queue
+                .0
+                .with_borrow_mut(&mut self.usage_queue_token, UsageQueueInner::clear);
+        }
+    }
+
     /// Creates a new instance of [`SchedulingStateMachine`] with its `unsafe` fields created as
     /// well, thus carrying over `unsafe`.
     ///
@@ -1514,12 +1530,16 @@ impl SchedulingStateMachine {
 mod tests {
     use {
         super::*,
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         bytes::Bytes,
         solana_instruction::{AccountMeta, Instruction},
         solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0},
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_signature::Signature,
         solana_svm_transaction::{
             svm_message::SVMStaticMessage, svm_transaction::SVMStaticTransaction,
@@ -1637,8 +1657,15 @@ mod tests {
                 readonly: vec![loaded_address],
             },
         };
-        ReplayTransaction::try_new(static_runtime_tx, Some(loaded_addresses), &HashSet::new())
-            .unwrap()
+        ReplayTransaction::try_new(
+            static_runtime_tx,
+            Some(loaded_addresses),
+            &HashSet::new(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
+        )
+        .unwrap()
     }
 
     fn create_address_loader(

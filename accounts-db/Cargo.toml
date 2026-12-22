@@ -32,7 +32,6 @@ dev-context-only-utils = [
     "dep:solana-stake-interface",
     "dep:solana-vote-program",
     "solana-account/wincode",
-    "solana-runtime-transaction/dev-context-only-utils",
     "solana-transaction/dev-context-only-utils",
 ]
 stable-abi = [
@@ -73,12 +72,10 @@ solana-lattice-hash = { workspace = true }
 solana-measure = { workspace = true }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
-solana-nohash-hasher = { workspace = true }
 solana-nonce = { workspace = true }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-rent = { workspace = true, optional = true }
 solana-reward-info = { workspace = true, features = ["serde"] }
-solana-runtime-transaction = { workspace = true }
 solana-signer = { workspace = true, optional = true }
 solana-slot-hashes = { workspace = true }
 solana-stake-interface = { workspace = true, optional = true, features = ["serde", "wincode"] }
@@ -88,7 +85,6 @@ solana-sysvar = { workspace = true }
 solana-time-utils = { workspace = true }
 solana-transaction = { workspace = true }
 solana-transaction-context = { workspace = true }
-solana-transaction-error = { workspace = true }
 solana-vote-program = { workspace = true, optional = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -137,10 +133,6 @@ bench = false
 
 [[bench]]
 name = "bench_serde"
-harness = false
-
-[[bench]]
-name = "bench_lock_accounts"
 harness = false
 
 [lints]

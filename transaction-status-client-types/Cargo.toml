@@ -37,7 +37,14 @@ thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
+solana-transaction-status-client-types = { path = ".", features = ["agave-unstable-api"] }
 test-case = { workspace = true }
+
+[[bench]]
+name = "encode_base58"
+harness = false
+required-features = ["agave-unstable-api"]
 
 [lints]
 workspace = true

@@ -21,6 +21,7 @@ use {
             metrics::LoadProgramMetrics,
         },
         serialization::{SerializationResult, serialize_parameters},
+        vm::parrot_interpreter_enabled,
         with_mock_invoke_context,
     },
     solana_pubkey::Pubkey,
@@ -320,7 +321,11 @@ fn load_program<'a>(
     }
     .unwrap();
     #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
-    verified_executable.jit_compile().unwrap();
+    if solana_program_runtime::vm::parrot_jit_enabled() {
+        verified_executable.parrot_compile().unwrap();
+    } else if !parrot_interpreter_enabled() {
+        verified_executable.jit_compile().unwrap();
+    }
     unsafe {
         std::mem::transmute::<
             Executable<InvokeContext<'static, 'static>>,
@@ -514,8 +519,6 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             .get_current_instruction_context()
             .unwrap(),
         ABI::V1,
-        false, // virtual_address_space_adjustments
-        false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input
     )
     .unwrap();
@@ -527,21 +530,23 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     ]
     .into_iter()
     .chain(regions)
-    .collect();
+    .collect::<Vec<_>>();
     let program = matches.value_of("PROGRAM").unwrap();
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let memory_mapping = unsafe {
-        MemoryMapping::new_uninitialized(
-            regions,
-            verified_executable.get_config(),
-            verified_executable.get_sbpf_version(),
-            invoke_context
-                .transaction_context
-                .access_violation_handler(),
-        )
-    };
+    let mut memory_mapping = MemoryMapping::new(
+        regions.len(),
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
+    );
+    // SAFETY: the regions point to memory that outlives the mapping.
+    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(regions)
+    {
+        *slot = region;
+    }
 
     invoke_context
         .memory_contexts
@@ -564,12 +569,16 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     } else if mode == "debugger" {
         vm.debug_port = Some(matches.value_of("port").unwrap().parse::<u16>().unwrap());
         ExecutionMode::Interpreted
+    } else if parrot_interpreter_enabled() {
+        ExecutionMode::ParrotInterpreted
     } else {
         ExecutionMode::Interpreted
     };
     let mut call_frames = match execution_mode {
         ExecutionMode::Jit => vec![],
-        ExecutionMode::Interpreted | ExecutionMode::PreferJit => {
+        ExecutionMode::Interpreted
+        | ExecutionMode::PreferJit
+        | ExecutionMode::ParrotInterpreted => {
             vec![CallFrame::default(); verified_executable.get_config().max_call_depth]
         }
     };

@@ -19,7 +19,6 @@ use {
     },
     core::time::Duration,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
-    solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
     solana_address_lookup_table_interface::state::estimate_last_valid_slot,
     solana_clock::{Epoch, Slot},
     solana_ed25519_program as ed25519,
@@ -28,8 +27,8 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
-        transaction_with_meta::TransactionWithMeta,
+        runtime_transaction::RuntimeTransaction, transaction_limits::TransactionAccountLockLimits,
+        transaction_meta::TransactionMeta, transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},
     solana_secp256k1_program as secp256k1, solana_secp256r1_program as secp256r1,
@@ -183,17 +182,18 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
         None => load_addresses_for_view(&view, bank)?,
     };
 
-    let Ok(view) = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+    let view = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
         view,
         loaded_addresses,
         bank.get_reserved_account_keys(),
-    ) else {
-        return Err(PacketHandlingError::Sanitization);
-    };
-
-    if validate_account_locks(view.account_keys(), transaction_account_lock_limit).is_err() {
-        return Err(PacketHandlingError::LockValidation);
-    }
+        transaction_account_lock_limits,
+    )
+    .map_err(|err| match err {
+        TransactionError::TooManyAccountLocks | TransactionError::AccountLoadedTwice => {
+            PacketHandlingError::LockValidation
+        }
+        _ => PacketHandlingError::Sanitization,
+    })?;
 
     Ok((view, deactivation_slot))
 }
@@ -742,7 +742,7 @@ mod tests {
             check_work_receiver,
             check_result_sender,
             bank_forks.read().unwrap().sharable_banks(),
-            SharedLeaderState::new(0, None, None),
+            SharedLeaderState::new(None),
             filter_keys,
         );
         let receive_and_buffer = TransactionViewReceiveAndBuffer::new(

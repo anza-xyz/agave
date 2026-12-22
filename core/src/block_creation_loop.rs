@@ -12,6 +12,7 @@ use {
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
+        record_channels::RecordReceiver,
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -25,6 +26,7 @@ use {
     solana_entry::block_component::{BlockFooterV1, UpdateParentV1, VersionedBlockMarker},
     solana_gossip::cluster_info::ClusterInfo,
     solana_hash::Hash,
+    solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_ledger::{
         blockstore::Blockstore,
         entry_notifier_interface::EntryUpdateParentInfo,
@@ -33,10 +35,7 @@ use {
     },
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
-    solana_poh::{
-        poh_recorder::{GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError},
-        record_channels::RecordReceiver,
-    },
+    solana_poh::poh_recorder::{PohRecorder, PohRecorderError},
     solana_pubkey::Pubkey,
     solana_rpc::{rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier},
     solana_runtime::{
@@ -421,7 +420,7 @@ fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext) {
         bank.slot(),
         bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
     );
 
     ctx.poh_recorder
@@ -455,7 +454,7 @@ fn refresh_next_leader_slot(ctx: &LeaderContext) {
         search_after_slot,
         &schedule_bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
     );
 
     ctx.poh_recorder
@@ -904,10 +903,8 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     };
 
-    let max_tick_height = bank.max_tick_height();
-    // Set the tick height for the bank to max_tick_height - 1, so that PohRecorder::flush_cache()
-    // will properly increment the tick_height to max_tick_height.
-    bank.set_tick_height(max_tick_height - 1);
+    // Leave room for PohRecorder's final Alpenglow tick to complete the bank.
+    bank.set_tick_height(bank.max_tick_height() - 1);
 
     let footer = {
         let (reward_cert, skip, notar) = match reward_resp {
@@ -943,7 +940,7 @@ fn record_and_complete_block(
     };
 
     // Write the single tick for this slot
-    w_poh_recorder.tick_alpenglow(max_tick_height, footer)?;
+    w_poh_recorder.tick_alpenglow(footer)?;
     Ok(())
 }
 
@@ -1484,7 +1481,11 @@ fn create_and_insert_leader_bank(
 mod tests {
     use {
         super::*,
-        crate::{banking_channels, block_creation_loop::rewards::msg_types::RewardRequest},
+        crate::{
+            banking_channels,
+            block_creation_loop::rewards::msg_types::RewardRequest,
+            record_channels::{Record, RecordSender, record_channels},
+        },
         agave_banking_stage_ingress_types::BankingPacketReceiver,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -1492,10 +1493,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
         solana_ledger::{blockstore::Blockstore, get_tmp_ledger_path_auto_delete},
-        solana_poh::{
-            poh_recorder::{PohRecorder, Record, WorkingBankMessage},
-            record_channels::{RecordSender, record_channels},
-        },
+        solana_poh::poh_recorder::{PohRecorder, WorkingBankMessage},
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
             installed_scheduler_pool::BankWithScheduler,
@@ -1555,6 +1553,8 @@ mod tests {
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }
+
+        fn notify_finalized(&self, _block: Block) {}
     }
 
     fn test_bank_forks_controller(
@@ -1735,7 +1735,7 @@ mod tests {
                 !timeout.is_zero(),
                 "timed out waiting for UpdateParent marker"
             );
-            let (_bank, (message, _tick_height)) = entry_receiver.recv_timeout(timeout).unwrap();
+            let WorkingBankMessage { message, .. } = entry_receiver.recv_timeout(timeout).unwrap();
             let RecorderMessage::Marker(VersionedBlockMarker::V1(marker)) = message else {
                 continue;
             };
@@ -1853,7 +1853,11 @@ mod tests {
             bank.bank_id()
         );
         assert!(!ctx.record_receiver.is_shutdown());
-        let (announced_bank, (message, _)) = entry_receiver.try_recv().unwrap();
+        let WorkingBankMessage {
+            bank: announced_bank,
+            message,
+            ..
+        } = entry_receiver.try_recv().unwrap();
         assert_eq!(announced_bank.bank_id(), bank.bank_id());
         assert!(matches!(message, RecorderMessage::SlotStart));
     }

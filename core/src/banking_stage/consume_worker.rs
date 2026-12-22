@@ -201,10 +201,13 @@ pub(crate) mod external {
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         arrayvec::ArrayVec,
-        solana_accounts_db::account_locks::TransactionAccountLockLimits,
+        rts_alloc::MAX_ALLOC_SIZE,
         solana_cost_model::cost_model::CostModel,
         solana_runtime::bank::Bank,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::TransactionAccountLockLimits,
+        },
         std::num::NonZeroUsize,
     };
 
@@ -616,8 +619,10 @@ pub(crate) mod external {
 
         /// Returns `true` if a message is valid and can be processed.
         fn validate_message(message: &PackToExecutionWorkerMessage) -> bool {
-            message.batch.num_transactions > 0
-                && usize::from(message.batch.num_transactions) <= MAX_TRANSACTIONS_PER_MESSAGE
+            let num_transactions = usize::from(message.batch.num_transactions);
+            num_transactions > 0
+                && num_transactions <= MAX_TRANSACTIONS_PER_MESSAGE
+                && num_transactions * size_of::<ExecutionResponse>() <= MAX_ALLOC_SIZE
                 && Self::validate_message_flags(message.flags)
         }
 
@@ -729,7 +734,11 @@ pub(crate) mod external {
     mod tests {
         use {
             super::*,
-            crate::banking_stage::{committer::Committer, tests::create_slow_genesis_config},
+            crate::{
+                banking_stage::{committer::Committer, tests::create_slow_genesis_config},
+                record_channels::{RecordReceiver, record_channels},
+                transaction_recorder::TransactionRecorder,
+            },
             agave_scheduler_bindings::{SharableTransactionBatchRegion, processed_codes},
             agave_scheduler_handshake::{
                 AgaveSimulateWorkerSession, ClientLogon, ClientSimulateWorkerSession,
@@ -741,10 +750,6 @@ pub(crate) mod external {
             solana_keypair::Keypair,
             solana_leader_schedule::SlotLeader,
             solana_ledger::genesis_utils::GenesisConfigInfo,
-            solana_poh::{
-                record_channels::{RecordReceiver, record_channels},
-                transaction_recorder::TransactionRecorder,
-            },
             solana_pubkey::Pubkey,
             solana_runtime::bank_forks::BankForks,
             solana_signer::Signer,
@@ -782,12 +787,8 @@ pub(crate) mod external {
 
         impl ExternalTestFrame {
             fn set_active_bank(&mut self) {
-                self.shared_leader_state.store(Arc::new(LeaderState::new(
-                    Some(self.bank.clone()),
-                    self.bank.tick_height(),
-                    None,
-                    None,
-                )));
+                self.shared_leader_state
+                    .store(Arc::new(LeaderState::new(Some(self.bank.clone()), None)));
             }
 
             fn enable_execution(&mut self) {
@@ -946,7 +947,7 @@ pub(crate) mod external {
             let recorder = TransactionRecorder::new(record_sender);
             let committer = Committer::new(None, None);
             let consumer = Consumer::new(committer, recorder, None);
-            let shared_leader_state = SharedLeaderState::new(0, None, None);
+            let shared_leader_state = SharedLeaderState::new(None);
             let exit = Arc::new(AtomicBool::new(false));
 
             let worker = ExternalWorker::new(
@@ -2319,11 +2320,16 @@ impl ConsumeWorkerTransactionErrorMetrics {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::{
-            committer::Committer,
-            scheduler_messages::{MaxAge, TransactionBatchId},
-            tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::{
+                committer::Committer,
+                scheduler_messages::{MaxAge, TransactionBatchId},
+                tests::{create_slow_genesis_config, sanitize_transactions},
+            },
+            record_channels::{RecordReceiver, record_channels},
+            transaction_recorder::TransactionRecorder,
         },
+        agave_feature_set::FeatureSet,
         crossbeam_channel::bounded,
         solana_clock::Slot,
         solana_genesis_config::GenesisConfig,
@@ -2334,13 +2340,12 @@ mod tests {
             AddressLookupTableAccount, SimpleAddressLoader, VersionedMessage,
             v0::{self, LoadedAddresses},
         },
-        solana_poh::{
-            record_channels::{RecordReceiver, record_channels},
-            transaction_recorder::TransactionRecorder,
-        },
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::BankForks},
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_signer::Signer,
         solana_svm_transaction::svm_message::SVMMessage,
         solana_system_interface::instruction as system_instruction,
@@ -2393,7 +2398,7 @@ mod tests {
 
         let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
-        let shared_leader_state = SharedLeaderState::new(0, None, None);
+        let shared_leader_state = SharedLeaderState::new(None);
 
         let (consume_sender, consume_receiver) = bounded(1024);
         let (consumed_sender, consumed_receiver) = bounded(1024);
@@ -2534,12 +2539,7 @@ mod tests {
             consumed_receiver,
             ..
         } = &mut test_frame;
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         let worker_thread = std::thread::spawn(move || worker.run());
 
         let transactions = sanitize_transactions(vec![system_transaction::transfer(
@@ -2593,12 +2593,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2647,12 +2642,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2705,12 +2695,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
 
         let pubkey1 = Pubkey::new_unique();
@@ -2786,12 +2771,7 @@ mod tests {
             ..
         } = &mut test_frame;
         let worker_thread = std::thread::spawn(move || worker.run());
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         record_receiver.restart(bank.bank_id());
         assert!(bank.slot() > 0);
         assert!(bank.epoch() > 0);
@@ -2839,6 +2819,9 @@ mod tests {
                 MessageHash::Compute,
                 loader,
                 &HashSet::default(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap()
         };

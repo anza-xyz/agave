@@ -1,27 +1,19 @@
 //! Invoke-context callbacks shared by the conformance harnesses.
 
-use solana_svm_callback::InvokeContextCallback;
-#[cfg(feature = "conformance")]
 use {
     agave_feature_set::FeatureSet,
     agave_precompiles::{get_precompile, is_precompile},
     solana_precompile_error::PrecompileError,
     solana_pubkey::Pubkey,
+    solana_svm_callback::InvokeContextCallback,
 };
 
-/// Default callback. No precompile support.
-pub struct DefaultCallback;
-
-impl InvokeContextCallback for DefaultCallback {}
-
 /// Conformance callback. Full precompile support across all features.
-#[cfg(feature = "conformance")]
 #[derive(Default)]
 pub struct ConformanceCallback {
     pub epoch_total_stake: u64,
 }
 
-#[cfg(feature = "conformance")]
 impl InvokeContextCallback for ConformanceCallback {
     fn get_epoch_stake(&self) -> u64 {
         self.epoch_total_stake

@@ -419,6 +419,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         &self.storage.storage.stats
     }
 
+    /// Report index stats when due.
+    pub fn report_stats(&self) {
+        self.stats()
+            .report_stats(&self.storage.storage, &self.account_maps);
+    }
+
     /// Number of pubkeys tracked by the index, in-mem and on-disk.
     pub fn num_accounts(&self) -> usize {
         self.stats().total_count()
@@ -812,6 +818,27 @@ mod tests {
     const UPSERT_RECLAIM_TEST_DEFAULT: UpsertReclaim = UpsertReclaim::ReclaimOldSlots;
 
     #[test]
+    fn test_in_memory_index_without_flusher() {
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        assert_eq!(index.storage.storage.threads, 0);
+        let key = Pubkey::new_unique();
+        let mut reclaims = ReclaimsSlotList::new();
+        index.upsert(0, 0, &key, true, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        assert!(index.contains_with(&key, &Ancestors::default()));
+    }
+
+    #[test]
+    fn test_disk_index_starts_configured_flushers() {
+        let config = AccountsIndexConfig {
+            index_limit: INDEX_LIMIT_THRESHOLD_FOR_TESTING,
+            num_flush_threads: NonZeroUsize::new(2),
+            ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
+        };
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
+        assert_eq!(index.storage.storage.threads, 2);
+    }
+
+    #[test]
     fn test_insert_no_ancestors() {
         let key = solana_pubkey::new_rand();
         let index = AccountsIndex::<bool, bool>::default_for_tests();
@@ -840,7 +867,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Accounts may only be stored once per slot:")]
-    fn test_insert_duplicates() {
+    fn test_insert_duplicates_disk_index() {
         let key = solana_pubkey::new_rand();
         let pubkey = &key;
         let slot = 0;
@@ -848,7 +875,9 @@ mod tests {
         ancestors.insert(slot);
 
         let account_info = true;
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        let mut config = ACCOUNTS_INDEX_CONFIG_FOR_TESTING;
+        config.index_limit = INDEX_LIMIT_THRESHOLD_FOR_TESTING;
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
         let account_info2: bool = !account_info;
         let mut items = vec![(*pubkey, account_info), (*pubkey, account_info2)];
         index.set_startup(Startup::Startup);

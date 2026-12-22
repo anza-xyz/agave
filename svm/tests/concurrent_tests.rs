@@ -1,13 +1,9 @@
 #![cfg(feature = "shuttle-test")]
 
 use {
-    crate::mock_bank::{MockForkGraph, create_custom_loader, deploy_program, register_builtins},
+    crate::mock_bank::{create_custom_loader, deploy_program, register_builtins},
     mock_bank::MockBankCallback,
-    shuttle::{
-        Config, Runner,
-        sync::{Arc, RwLock},
-        thread,
-    },
+    shuttle::{Config, Runner, sync::Arc, thread},
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
     solana_instruction::{AccountMeta, Instruction},
     solana_program_runtime::{
@@ -41,8 +37,7 @@ const MAX_ITERATIONS: usize = 10_000;
 
 fn program_cache_execution(threads: usize) {
     let mock_bank = MockBankCallback::default();
-    let fork_graph = Arc::new(RwLock::new(MockForkGraph {}));
-    let batch_processor = TransactionBatchProcessor::new(5, 5, Arc::downgrade(&fork_graph), None);
+    let batch_processor = TransactionBatchProcessor::new(5, 5, None);
     let programs = [
         deploy_program("hello-solana".to_string(), 0, &mock_bank),
         deploy_program("simple-transfer".to_string(), 0, &mock_bank),
@@ -163,11 +158,9 @@ fn test_program_cache_with_exhaustive_scheduler() {
 // correctly.
 fn svm_concurrent() {
     let mock_bank = Arc::new(MockBankCallback::default());
-    let fork_graph = Arc::new(RwLock::new(MockForkGraph {}));
     let batch_processor = Arc::new(TransactionBatchProcessor::new(
         5,
         2,
-        Arc::downgrade(&fork_graph),
         Some(create_custom_loader()),
     ));
 

@@ -33,6 +33,12 @@ pub trait InvokeContextCallback {
     }
 }
 
+#[cfg(feature = "dev-context-only-utils")]
+pub struct DefaultInvokeContextCallback;
+
+#[cfg(feature = "dev-context-only-utils")]
+impl InvokeContextCallback for DefaultInvokeContextCallback {}
+
 /// Account loading for SVM.
 pub trait AccountLoadCallback {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData>;

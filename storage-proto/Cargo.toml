@@ -52,6 +52,7 @@ protobuf-src = { workspace = true }
 [dev-dependencies]
 enum-iterator = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic"] }
+solana-storage-proto = { path = ".", features = ["agave-unstable-api"] }
 test-case = { workspace = true }
 
 [lints]

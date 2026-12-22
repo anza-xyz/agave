@@ -1,11 +1,12 @@
 use {
     common::{
         VoteProgramFeatures, create_test_account_with_authorized, deserialize_vote_state_for_test,
-        process_instruction, process_instruction_with_cu_check,
+        process_instruction_with_conformance_harness,
+        process_instruction_with_conformance_harness_and_cu_check,
     },
-    solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
+    solana_account::{Account, ReadableAccount, state_traits::StateMutWincode as _},
     solana_clock::Clock,
-    solana_instruction::AccountMeta,
+    solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -25,7 +26,7 @@ mod common;
 /// Create a vote account whose stored representation is `VoteStateV3`
 /// (rather than V4). Useful for verifying instructions that require a V4
 /// storage layout reject pre-V4 accounts.
-fn create_test_account_v3() -> (Pubkey, AccountSharedData) {
+fn create_test_account_v3() -> (Pubkey, Account) {
     let rent = Rent::default();
     let vote_pubkey = solana_pubkey::new_rand();
     let node_pubkey = solana_pubkey::new_rand();
@@ -40,7 +41,7 @@ fn create_test_account_v3() -> (Pubkey, AccountSharedData) {
         },
         &Clock::default(),
     );
-    let account = AccountSharedData::new_data_with_space(
+    let account = Account::new_data_with_space(
         balance,
         &VoteStateVersions::V3(Box::new(vote_state)),
         VoteStateV3::size_of(),
@@ -59,8 +60,7 @@ fn test_deposit_delegator_rewards_fails() {
     // Create source account with enough lamports to transfer.
     let source_pubkey = Pubkey::new_unique();
     let source_lamports = 1_000_000;
-    let source_account =
-        AccountSharedData::empty(source_lamports, &solana_sdk_ids::system_program::id());
+    let source_account = Account::empty(source_lamports, &solana_sdk_ids::system_program::id());
 
     let deposit_amount = 100_000;
 
@@ -92,15 +92,14 @@ fn test_deposit_delegator_rewards_fails() {
         (source_pubkey, source_account.clone()),
         (
             solana_sdk_ids::system_program::id(),
-            AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+            Account::empty(0, &solana_sdk_ids::native_loader::id()),
         ),
     ];
 
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::InvalidInstructionData),
     );
 }
@@ -119,8 +118,7 @@ fn test_deposit_delegator_rewards() {
     // Create source account with enough lamports to transfer.
     let source_pubkey = Pubkey::new_unique();
     let source_lamports = 1_000_000;
-    let source_account =
-        AccountSharedData::empty(source_lamports, &solana_sdk_ids::system_program::id());
+    let source_account = Account::empty(source_lamports, &solana_sdk_ids::system_program::id());
 
     let deposit_amount = 100_000;
 
@@ -152,19 +150,18 @@ fn test_deposit_delegator_rewards() {
         (source_pubkey, source_account.clone()),
         (
             solana_sdk_ids::system_program::id(),
-            AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+            Account::empty(0, &solana_sdk_ids::native_loader::id()),
         ),
     ];
 
     // Fail - SIMD-0123: block_revenue_sharing disabled.
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures {
             block_revenue_sharing: false,
             ..Default::default()
         },
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::InvalidInstructionData),
     );
 
@@ -174,11 +171,10 @@ fn test_deposit_delegator_rewards() {
         is_signer: false,
         is_writable: true,
     }];
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, single_account_instruction_accounts),
         transaction_accounts.clone(),
-        single_account_instruction_accounts,
         Err(InstructionError::MissingAccount),
     );
 
@@ -200,25 +196,27 @@ fn test_deposit_delegator_rewards() {
             is_writable: false,
         },
     ];
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, non_signer_instruction_accounts),
         transaction_accounts.clone(),
-        non_signer_instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
 
     // Fail - Vote account fails to deserialize (zeroed/uninitialized data).
     let invalid_vote_account =
-        AccountSharedData::new_with_data(1_000_000, vec![0; VoteStateV4::size_of()], &id());
-    process_instruction(
+        Account::new_with_data(1_000_000, vec![0; VoteStateV4::size_of()], &id());
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
             (vote_pubkey, invalid_vote_account),
             (source_pubkey, source_account.clone()),
+            (
+                solana_sdk_ids::system_program::id(),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
+            ),
         ],
-        instruction_accounts.clone(),
         Err(InstructionError::InvalidAccountData),
     );
 
@@ -235,62 +233,63 @@ fn test_deposit_delegator_rewards() {
             is_writable: true,
         },
     ];
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts_v3),
         vec![
             (vote_pubkey_v3, vote_account_v3),
             (source_pubkey, source_account.clone()),
         ],
-        instruction_accounts_v3,
         Err(InstructionError::InvalidAccountData),
     );
 
     // Fail - non-system-owned source account.
-    let non_system_source_account = AccountSharedData::empty(1_000_000, &Pubkey::new_unique());
-    process_instruction_with_cu_check(
+    let non_system_source_account = Account::empty(1_000_000, &Pubkey::new_unique());
+    process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
             (vote_pubkey, vote_account_v4.clone()),
             (source_pubkey, non_system_source_account),
             (
                 solana_sdk_ids::system_program::id(),
-                AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
             ),
         ],
-        instruction_accounts.clone(),
         Err(InstructionError::ExternalAccountLamportSpend),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
 
     // Fail - source account == destination account.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(
+            id(),
+            &instruction_data,
+            vec![
+                AccountMeta {
+                    pubkey: vote_pubkey,
+                    is_signer: false,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: vote_pubkey, // Duplicated
+                    is_signer: true,
+                    is_writable: true,
+                },
+                AccountMeta {
+                    pubkey: solana_sdk_ids::system_program::id(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+        ),
         vec![
             (vote_pubkey, vote_account_v4.clone()),
             (
                 solana_sdk_ids::system_program::id(),
-                AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
             ),
-        ],
-        vec![
-            AccountMeta {
-                pubkey: vote_pubkey,
-                is_signer: false,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: vote_pubkey, // Duplicated
-                is_signer: true,
-                is_writable: true,
-            },
-            AccountMeta {
-                pubkey: solana_sdk_ids::system_program::id(),
-                is_signer: false,
-                is_writable: false,
-            },
         ],
         Err(InstructionError::InvalidArgument),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
@@ -298,20 +297,18 @@ fn test_deposit_delegator_rewards() {
 
     // Fail - source account has fewer lamports than the deposit.
     let underfunded_source_account =
-        AccountSharedData::empty(deposit_amount - 1, &solana_sdk_ids::system_program::id());
-    process_instruction_with_cu_check(
+        Account::empty(deposit_amount - 1, &solana_sdk_ids::system_program::id());
+    process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
             (vote_pubkey, vote_account_v4.clone()),
             (source_pubkey, underfunded_source_account),
             (
                 solana_sdk_ids::system_program::id(),
-                AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
             ),
-        ],
-        instruction_accounts.clone(),
-        // SystemError::ResultWithNegativeLamports.
+        ], // SystemError::ResultWithNegativeLamports.
         Err(InstructionError::Custom(1)),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
@@ -323,8 +320,7 @@ fn test_deposit_delegator_rewards() {
         let mut vote_state =
             VoteStateV4::deserialize(vote_account_near_max.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = u64::MAX - deposit_amount + 1;
-        vote_account_near_max
-            .set_data_from_slice(&VoteStateHandler::new_v4(vote_state).serialize());
+        vote_account_near_max.data = VoteStateHandler::new_v4(vote_state).serialize();
     }
 
     let instruction_data = wincode::serialize(&VoteInstruction::DepositDelegatorRewards {
@@ -332,28 +328,26 @@ fn test_deposit_delegator_rewards() {
     })
     .unwrap();
 
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
             (vote_pubkey, vote_account_near_max),
             (source_pubkey, source_account.clone()),
             (
                 solana_sdk_ids::system_program::id(),
-                AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
             ),
         ],
-        instruction_accounts.clone(),
         Err(InstructionError::ArithmeticOverflow),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
 
     // Success
-    let resulting_accounts = process_instruction_with_cu_check(
+    let resulting_accounts = process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Ok(()),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
@@ -363,8 +357,8 @@ fn test_deposit_delegator_rewards() {
     // Vote state's `pending_delegator_rewards` should be updated.
     let vote_account_starting_lamports = vote_account_v4.lamports();
     let source_account_starting_lamports = source_lamports;
-    let resulting_vote_account = &resulting_accounts[0];
-    let resulting_source_account = &resulting_accounts[1];
+    let resulting_vote_account = &resulting_accounts[0].1;
+    let resulting_source_account = &resulting_accounts[1].1;
     let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
     assert_eq!(
         resulting_vote_account.lamports(),
@@ -390,24 +384,23 @@ fn test_deposit_delegator_rewards() {
     })
     .unwrap();
 
-    let resulting_accounts = process_instruction_with_cu_check(
+    let resulting_accounts = process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         vec![
             (vote_pubkey, resulting_vote_account.clone()),
             (source_pubkey, resulting_source_account.clone()),
             (
                 solana_sdk_ids::system_program::id(),
-                AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
+                Account::empty(0, &solana_sdk_ids::native_loader::id()),
             ),
         ],
-        instruction_accounts.clone(),
         Ok(()),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
 
-    let resulting_vote_account = &resulting_accounts[0];
-    let resulting_source_account = &resulting_accounts[1];
+    let resulting_vote_account = &resulting_accounts[0].1;
+    let resulting_source_account = &resulting_accounts[1].1;
     let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
     assert_eq!(
         resulting_vote_account.lamports(),
@@ -428,17 +421,16 @@ fn test_deposit_delegator_rewards() {
     let instruction_data =
         wincode::serialize(&VoteInstruction::DepositDelegatorRewards { deposit: 0 }).unwrap();
 
-    let resulting_accounts = process_instruction_with_cu_check(
+    let resulting_accounts = process_instruction_with_conformance_harness_and_cu_check(
         VoteProgramFeatures::all_enabled(),
-        &instruction_data,
+        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
         transaction_accounts,
-        instruction_accounts.clone(),
         Ok(()),
         DEPOSIT_DELEGATOR_REWARDS_COMPUTE_UNITS,
     );
 
-    let resulting_vote_account = &resulting_accounts[0];
-    let resulting_source_account = &resulting_accounts[1];
+    let resulting_vote_account = &resulting_accounts[0].1;
+    let resulting_source_account = &resulting_accounts[1].1;
     let vote_state = deserialize_vote_state_for_test(resulting_vote_account.data(), &vote_pubkey);
     assert_eq!(
         resulting_vote_account.lamports(),

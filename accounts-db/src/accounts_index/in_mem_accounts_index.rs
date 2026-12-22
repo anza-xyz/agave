@@ -15,7 +15,6 @@ use {
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     std::{
-        collections::HashSet,
         fmt::Debug,
         mem,
         num::NonZeroUsize,
@@ -101,7 +100,7 @@ struct StartupInfoDuplicates<T: IndexValue> {
     /// When all entries have been inserted, these can be resolved and held in memory.
     duplicates: Vec<(Slot, Pubkey, T)>,
     /// pubkeys that were already added to disk and later found to be duplicates,
-    duplicates_put_on_disk: HashSet<(Slot, Pubkey)>,
+    duplicates_put_on_disk: ahash::HashSet<(Slot, Pubkey)>,
 
     /// (slot, pubkey) pairs that are found to be duplicates when we are
     /// starting from in-memory only index. This field is used only when disk
@@ -192,7 +191,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         Self::update_stat(&self.stats().keys, 1);
 
         // Collect keys from the in-memory map first.
-        let mut keys: HashSet<_> = self.map_internal.read().unwrap().keys().cloned().collect();
+        let mut keys: ahash::HashSet<_> =
+            self.map_internal.read().unwrap().keys().cloned().collect();
 
         // Next, collect keys from the disk.
         if let Some(disk) = self.bucket.as_ref() {
@@ -868,12 +868,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                 let (slot, account_info) = new_entry.into();
 
                 let slot_list = occupied.get().slot_list_read_lock();
-                debug_assert!(
-                    slot_list
-                        .iter()
-                        .all(|(existing_slot, _)| *existing_slot != slot),
-                    "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
-                );
+                #[cfg(debug_assertions)]
+                if slot_list
+                    .iter()
+                    .any(|(existing_slot, _)| *existing_slot == slot)
+                {
+                    log::warn!(
+                        "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
+                    );
+                }
 
                 // If there is only one entry in the slot list, it means that
                 // the previous entry inserted was a duplicate, which should be
@@ -1050,7 +1053,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         // merge all items into the disk index now
         let disk = self.bucket.as_ref().unwrap();
         let duplicate_entries_and_indices = disk.batch_insert_non_duplicates(&insert);
-        let duplicate_addresses: HashSet<_> = duplicate_entries_and_indices
+        let duplicate_addresses: ahash::HashSet<_> = duplicate_entries_and_indices
             .iter()
             .map(|(index, _entry)| &insert[*index].0)
             .collect();

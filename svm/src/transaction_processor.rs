@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::{field_qualifiers, qualifiers};
 use {
     crate::{
         account_loader::{
@@ -45,7 +47,6 @@ use {
             ebpp::EpochBoundaryPreparation,
             entry::ProgramCacheEntry,
             env::{ProgramRuntimeEnvironment, ProgramRuntimeEnvironments},
-            fork_graph::ForkGraph,
             global::{Percent, ProgramCache, ProgramToLoad},
             metrics::ProgramStatistics,
             owner::ProgramCacheEntryOwner,
@@ -75,11 +76,6 @@ use {
         fmt::{Debug, Formatter},
         rc::Rc,
     },
-};
-#[cfg(feature = "dev-context-only-utils")]
-use {
-    qualifier_attr::{field_qualifiers, qualifiers},
-    std::sync::Weak,
 };
 
 /// A list of log messages emitted during a transaction
@@ -209,7 +205,7 @@ pub fn get_mock_transaction_processing_environment() -> TransactionProcessingEnv
     feature = "dev-context-only-utils",
     field_qualifiers(slot(pub), epoch(pub), sysvar_cache(pub))
 )]
-pub struct TransactionBatchProcessor<FG: ForkGraph> {
+pub struct TransactionBatchProcessor {
     /// Bank slot (i.e. block)
     slot: Slot,
 
@@ -225,7 +221,7 @@ pub struct TransactionBatchProcessor<FG: ForkGraph> {
     pub epoch_boundary_preparation: Arc<RwLock<EpochBoundaryPreparation>>,
 
     /// Programs required for transaction batch processing
-    pub global_program_cache: Arc<RwLock<ProgramCache<FG>>>,
+    pub global_program_cache: Arc<RwLock<ProgramCache>>,
 
     /// ProgramRuntimeEnvironment of the current epoch
     pub program_runtime_environment: ProgramRuntimeEnvironment,
@@ -254,7 +250,7 @@ pub struct TransactionBatchProcessor<FG: ForkGraph> {
     execution_cost: SVMTransactionExecutionCost,
 }
 
-impl<FG: ForkGraph> Debug for TransactionBatchProcessor<FG> {
+impl Debug for TransactionBatchProcessor {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransactionBatchProcessor")
             .field("slot", &self.slot)
@@ -265,7 +261,7 @@ impl<FG: ForkGraph> Debug for TransactionBatchProcessor<FG> {
     }
 }
 
-impl<FG: ForkGraph> Default for TransactionBatchProcessor<FG> {
+impl Default for TransactionBatchProcessor {
     fn default() -> Self {
         Self {
             slot: Slot::default(),
@@ -284,16 +280,15 @@ impl<FG: ForkGraph> Default for TransactionBatchProcessor<FG> {
     }
 }
 
-impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+impl TransactionBatchProcessor {
     /// Create a new, uninitialized `TransactionBatchProcessor`.
     ///
     /// In this context, uninitialized means that the `TransactionBatchProcessor`
     /// has been initialized with an empty program cache. The cache contains no
-    /// programs (including builtins) and has not been configured with a valid
-    /// fork graph.
+    /// programs (including builtins).
     ///
-    /// When using this method, it's advisable to call `set_fork_graph_in_program_cache`
-    /// as well as `add_builtin` to configure the cache before using the processor.
+    /// When using this method, it's advisable to call `add_builtin` to
+    /// configure the cache before using the processor.
     pub fn new_uninitialized(slot: Slot, epoch: Epoch) -> Self {
         let epoch_boundary_preparation =
             Arc::new(RwLock::new(EpochBoundaryPreparation::new(epoch)));
@@ -310,7 +305,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
     /// Create a new `TransactionBatchProcessor`.
     ///
     /// The created processor's program cache is initialized with the provided
-    /// fork graph and loaders. If any loaders are omitted, a default "empty"
+    /// loaders. If any loaders are omitted, a default "empty"
     /// loader (no syscalls) will be used.
     ///
     /// The cache will still not contain any builtin programs. It's advisable to
@@ -319,15 +314,9 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
     pub fn new(
         slot: Slot,
         epoch: Epoch,
-        fork_graph: Weak<RwLock<FG>>,
         program_runtime_environment: Option<ProgramRuntimeEnvironment>,
     ) -> Self {
         let mut processor = Self::new_uninitialized(slot, epoch);
-        processor
-            .global_program_cache
-            .write()
-            .unwrap()
-            .set_fork_graph(fork_graph);
         let empty_loader = || ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
         processor
             .global_program_cache
@@ -1487,7 +1476,7 @@ mod tests {
                 SVMTransactionExecutionAndFeeBudgetLimits, SVMTransactionExecutionBudget,
             },
             invoke_context::BuiltinFunctionRegisterer,
-            program_cache::{entry::ProgramCacheEntryType, fork_graph::BlockRelation},
+            program_cache::entry::ProgramCacheEntryType,
         },
         solana_rent::Rent,
         solana_sbpf::vm,
@@ -1527,14 +1516,6 @@ mod tests {
 
     fn new_unchecked_sanitized_message(message: Message) -> SanitizedMessage {
         SanitizedMessage::Legacy(LegacyMessage::new(message, &HashSet::new()))
-    }
-
-    struct TestForkGraph {}
-
-    impl ForkGraph for TestForkGraph {
-        fn relationship(&self, _a: Slot, _b: Slot) -> BlockRelation {
-            BlockRelation::Unknown
-        }
     }
 
     #[derive(Clone)]
@@ -1626,7 +1607,7 @@ mod tests {
             check_results_len
         ];
 
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
         let callback = MockBankCallback::default();
 
         batch_processor.load_and_execute_sanitized_transactions(
@@ -1727,12 +1708,9 @@ mod tests {
         transaction_context.pop().unwrap();
 
         let inner_instructions =
-            TransactionBatchProcessor::<TestForkGraph>::deconstruct_transaction(
-                transaction_context,
-                true,
-            )
-            .1
-            .unwrap();
+            TransactionBatchProcessor::deconstruct_transaction(transaction_context, true)
+                .1
+                .unwrap();
 
         assert_eq!(
             inner_instructions,
@@ -1792,7 +1770,7 @@ mod tests {
 
         let sanitized_message = new_unchecked_sanitized_message(message);
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         let sanitized_transaction = SanitizedTransaction::new_for_tests(
             sanitized_message,
@@ -1886,7 +1864,7 @@ mod tests {
 
         let sanitized_message = new_unchecked_sanitized_message(message);
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         let sanitized_transaction = SanitizedTransaction::new_for_tests(
             sanitized_message,
@@ -1976,7 +1954,7 @@ mod tests {
             .unwrap()
             .insert(sysvar::rent::id(), rent_account);
 
-        let transaction_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let transaction_processor = TransactionBatchProcessor::default();
         transaction_processor.fill_missing_sysvar_cache_entries(&mock_bank);
 
         let sysvar_cache = transaction_processor.sysvar_cache.read().unwrap();
@@ -2052,7 +2030,7 @@ mod tests {
             .unwrap()
             .insert(sysvar::rent::id(), rent_account);
 
-        let transaction_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let transaction_processor = TransactionBatchProcessor::default();
         // Fill the sysvar cache
         transaction_processor.fill_missing_sysvar_cache_entries(&mock_bank);
 
@@ -2125,9 +2103,7 @@ mod tests {
 
     #[test]
     fn test_add_builtin() {
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(0, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(0, 0, None);
 
         let key = Pubkey::new_unique();
         let register_fn: BuiltinFunctionRegisterer = |p, n| {
@@ -2169,9 +2145,7 @@ mod tests {
 
     #[test]
     fn test_builtin_in_global_cache_but_not_in_fork_is_not_extracted() {
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(0, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(0, 0, None);
 
         let key = Pubkey::new_unique();
         let register_fn: BuiltinFunctionRegisterer = |p, n| {
@@ -2247,9 +2221,7 @@ mod tests {
 
     #[test]
     fn test_builtin_not_in_fork_is_never_searched_for() {
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(0, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(0, 0, None);
 
         let key = Pubkey::new_unique();
         let register_fn: BuiltinFunctionRegisterer = |p, n| {
@@ -2310,22 +2282,7 @@ mod tests {
         const MIGRATION_SLOT: Slot = 10;
         const NEXT_SLOT: Slot = 11;
 
-        struct SingleChainForkGraph;
-        impl ForkGraph for SingleChainForkGraph {
-            fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-                if a == b {
-                    BlockRelation::Equal
-                } else if a < b {
-                    BlockRelation::Ancestor
-                } else {
-                    BlockRelation::Descendant
-                }
-            }
-        }
-
-        let fork_graph = Arc::new(RwLock::new(SingleChainForkGraph));
-        let batch_processor =
-            TransactionBatchProcessor::new(BUILTIN_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BUILTIN_SLOT, 0, None);
 
         let key = Pubkey::new_unique();
         let register_fn: BuiltinFunctionRegisterer = |p, n| {
@@ -2456,9 +2413,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "missing from the global program cache")]
     fn test_builtin_in_fork_but_not_in_global_cache_panics() {
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(0, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(0, 0, None);
 
         // Register a builtin without going through `add_builtin()` and just
         // add it to `builtin_program_ids` directly. This will trip the debug
@@ -2477,22 +2432,7 @@ mod tests {
         const BANK_SLOT: Slot = 200;
         const DEPLOYMENT_SLOT: Slot = 50;
 
-        struct SingleChainForkGraph;
-        impl ForkGraph for SingleChainForkGraph {
-            fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-                if a == b {
-                    BlockRelation::Equal
-                } else if a < b {
-                    BlockRelation::Ancestor
-                } else {
-                    BlockRelation::Descendant
-                }
-            }
-        }
-
-        let fork_graph = Arc::new(RwLock::new(SingleChainForkGraph));
-        let processor =
-            TransactionBatchProcessor::new(BANK_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let processor = TransactionBatchProcessor::new(BANK_SLOT, 0, None);
         processor
             .global_program_cache
             .write()
@@ -2589,17 +2529,16 @@ mod tests {
             fee_details: FeeDetails::new(transaction_fee, priority_fee),
             ..SVMTransactionExecutionAndFeeBudgetLimits::default()
         };
-        let result =
-            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
-                &mut account_loader,
-                &message,
-                CheckedTransactionDetails::new(None, compute_budget_and_limits),
-                &Hash::default(),
-                lamports_per_signature,
-                &rent,
-                false,
-                &mut error_counters,
-            );
+        let result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
+            &mut account_loader,
+            &message,
+            CheckedTransactionDetails::new(None, compute_budget_and_limits),
+            &Hash::default(),
+            lamports_per_signature,
+            &rent,
+            false,
+            &mut error_counters,
+        );
 
         let mut post_validation_fee_payer_account = fee_payer_account.clone();
         post_validation_fee_payer_account.set_lamports(0);
@@ -2650,17 +2589,16 @@ mod tests {
             TransactionValidationResult::Unprocessable(expected_error)
         };
 
-        let actual_result =
-            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
-                &mut account_loader,
-                &message,
-                CheckedTransactionDetails::new(None, fee_and_limits),
-                &Hash::default(),
-                lamports_per_signature,
-                &Rent::default(),
-                false,
-                &mut error_counters,
-            );
+        let actual_result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
+            &mut account_loader,
+            &message,
+            CheckedTransactionDetails::new(None, fee_and_limits),
+            &Hash::default(),
+            lamports_per_signature,
+            &Rent::default(),
+            false,
+            &mut error_counters,
+        );
 
         assert_eq!(error_counters.invalid_account_for_fee.0, 1);
         assert_eq!(actual_result, expected_result);
@@ -2702,17 +2640,16 @@ mod tests {
             TransactionValidationResult::Unprocessable(expected_error)
         };
 
-        let actual_result =
-            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
-                &mut account_loader,
-                &message,
-                CheckedTransactionDetails::new(None, fee_and_limits),
-                &Hash::default(),
-                lamports_per_signature,
-                &Rent::default(),
-                false,
-                &mut error_counters,
-            );
+        let actual_result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
+            &mut account_loader,
+            &message,
+            CheckedTransactionDetails::new(None, fee_and_limits),
+            &Hash::default(),
+            lamports_per_signature,
+            &Rent::default(),
+            false,
+            &mut error_counters,
+        );
 
         assert_eq!(error_counters.insufficient_funds.0, 1);
         assert_eq!(actual_result, expected_result);
@@ -2757,17 +2694,16 @@ mod tests {
             TransactionValidationResult::Unprocessable(expected_error)
         };
 
-        let actual_result =
-            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
-                &mut account_loader,
-                &message,
-                CheckedTransactionDetails::new(None, fee_and_limits),
-                &Hash::default(),
-                lamports_per_signature,
-                &rent,
-                false,
-                &mut error_counters,
-            );
+        let actual_result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
+            &mut account_loader,
+            &message,
+            CheckedTransactionDetails::new(None, fee_and_limits),
+            &Hash::default(),
+            lamports_per_signature,
+            &rent,
+            false,
+            &mut error_counters,
+        );
 
         assert_eq!(actual_result, expected_result);
     }
@@ -2808,17 +2744,16 @@ mod tests {
             TransactionValidationResult::Unprocessable(expected_error)
         };
 
-        let actual_result =
-            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
-                &mut account_loader,
-                &message,
-                CheckedTransactionDetails::new(None, fee_and_limits),
-                &Hash::default(),
-                lamports_per_signature,
-                &Rent::default(),
-                false,
-                &mut error_counters,
-            );
+        let actual_result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
+            &mut account_loader,
+            &message,
+            CheckedTransactionDetails::new(None, fee_and_limits),
+            &Hash::default(),
+            lamports_per_signature,
+            &Rent::default(),
+            false,
+            &mut error_counters,
+        );
 
         assert_eq!(error_counters.invalid_account_for_fee.0, 1);
         assert_eq!(actual_result, expected_result);
@@ -2910,7 +2845,7 @@ mod tests {
         let mut account_loader = (&mock_bank).into();
 
         let mut error_counters = TransactionErrorMetrics::default();
-        let result = TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce(
+        let result = TransactionBatchProcessor::validate_transaction_nonce(
             &mut account_loader,
             &message,
             &nonce_address,
@@ -3004,7 +2939,7 @@ mod tests {
             let tx_details =
                 CheckedTransactionDetails::new(Some(*fee_payer_address), compute_budget_and_limits);
 
-            let result = TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
+            let result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
                 &mut account_loader,
                 &message,
                 tx_details,
@@ -3064,7 +2999,7 @@ mod tests {
             let tx_details =
                 CheckedTransactionDetails::new(Some(*fee_payer_address), compute_budget_and_limits);
 
-            let result = TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
+            let result = TransactionBatchProcessor::validate_transaction_nonce_and_fee_payer(
                 &mut account_loader,
                 &message,
                 tx_details,
@@ -3088,7 +3023,7 @@ mod tests {
 
     #[test]
     fn test_set_program_runtime_environment() {
-        let mut transaction_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let mut transaction_processor = TransactionBatchProcessor::default();
         let current_environment =
             ProgramRuntimeEnvironment::clone(&transaction_processor.program_runtime_environment);
         let new_environment = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
@@ -3161,9 +3096,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 
@@ -3250,9 +3183,7 @@ mod tests {
     fn test_replenish_program_cache_program_account_not_found(loader: ProgramCacheEntryOwner) {
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(0, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(0, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 
@@ -3300,9 +3231,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 
@@ -3405,9 +3334,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
         let programdata_id = Pubkey::new_unique();
@@ -3509,9 +3436,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 
@@ -3597,9 +3522,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 
@@ -3699,9 +3622,7 @@ mod tests {
 
         let mock_bank = MockBankCallback::default();
         let account_loader = (&mock_bank).into();
-        let fork_graph = Arc::new(RwLock::new(TestForkGraph {}));
-        let batch_processor =
-            TransactionBatchProcessor::new(BATCH_SLOT, 0, Arc::downgrade(&fork_graph), None);
+        let batch_processor = TransactionBatchProcessor::new(BATCH_SLOT, 0, None);
         let environment = batch_processor.program_runtime_environment_for_epoch(0);
         let program_id = Pubkey::new_unique();
 

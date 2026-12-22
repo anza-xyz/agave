@@ -123,7 +123,7 @@ mod tests {
             work_receiver,
             result_sender,
             sharable_banks.clone(),
-            SharedLeaderState::new(0, None, None),
+            SharedLeaderState::new(None),
             Arc::default(),
         );
         for _ in 0..8 {
@@ -167,8 +167,8 @@ mod tests {
             forks.insert(working_bank);
             forks.sharable_banks()
         };
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
-        shared_leader_state.store(Arc::new(LeaderState::new(Some(leader_bank), 0, None, None)));
+        let mut shared_leader_state = SharedLeaderState::new(None);
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(leader_bank), None)));
 
         let (work_sender, work_receiver) = bounded(1);
         let (result_sender, result_receiver) = bounded(1);
@@ -188,7 +188,7 @@ mod tests {
             .unwrap();
         assert!(result_receiver.recv().unwrap().is_ok());
 
-        shared_leader_state.store(Arc::new(LeaderState::new(None, 0, None, None)));
+        shared_leader_state.store(Arc::new(LeaderState::new(None, None)));
         work_sender
             .send(transaction_bytes(&sharable_banks, &mint_keypair))
             .unwrap();
@@ -225,6 +225,7 @@ pub(crate) mod external {
             transaction_view::SanitizedTransactionView,
         },
         arrayvec::ArrayVec,
+        rts_alloc::MAX_ALLOC_SIZE,
         solana_account::ReadableAccount,
         solana_clock::Slot,
         solana_cost_model::cost_model::CostModel,
@@ -429,8 +430,14 @@ pub(crate) mod external {
             let preloaded_addresses =
                 if flags & check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES != 0 {
                     response.resolve_flags |= resolve_flags::PERFORMED;
-                    let Ok((addresses, deactivation_slot)) =
-                        root_bank.load_addresses_for_view(&transaction)
+                    let Some((addresses, deactivation_slot)) = root_bank
+                        .load_addresses_for_view(&transaction)
+                        .ok()
+                        .filter(|(addresses, _)| {
+                            let num_addresses = addresses.as_ref().map_or(0, LoadedAddresses::len);
+                            let alloc_size = num_addresses * size_of::<Pubkey>();
+                            alloc_size <= MAX_ALLOC_SIZE
+                        })
                     else {
                         response.resolve_flags |= resolve_flags::FAILED;
                         if flags & check_message_flags::CALCULATE_SCHEDULING_DETAILS != 0 {
@@ -588,8 +595,10 @@ pub(crate) mod external {
         }
 
         fn validate_message(message: &PackToCheckWorkerMessage) -> bool {
-            message.batch.num_transactions > 0
-                && usize::from(message.batch.num_transactions) <= MAX_TRANSACTIONS_PER_MESSAGE
+            let num_transactions = usize::from(message.batch.num_transactions);
+            num_transactions > 0
+                && num_transactions <= MAX_TRANSACTIONS_PER_MESSAGE
+                && num_transactions * size_of::<CheckResponse>() <= MAX_ALLOC_SIZE
                 && Self::validate_message_flags(message.flags)
         }
 
@@ -899,7 +908,7 @@ pub(crate) mod external {
             let (check_worker_to_pack, response_receiver) = shaq::mpmc::pair(16).unwrap();
             let worker_allocator = rts_alloc::Allocator::join_from_existing(&allocator)
                 .expect("join allocator from test allocator");
-            let shared_leader_state = SharedLeaderState::new(0, None, None);
+            let shared_leader_state = SharedLeaderState::new(None);
             let worker = ExternalCheckWorker::new(
                 Arc::new(AtomicBool::new(false)),
                 receiver,

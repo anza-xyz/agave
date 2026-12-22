@@ -27,6 +27,7 @@ solana-svm-transaction = { workspace = true }
 static_assertions = { workspace = true }
 
 [dev-dependencies]
+agave-feature-set = { path = "../feature-set", features = ["agave-unstable-api"] }
 agave-transaction-view = { workspace = true }
 bytes = { workspace = true }
 solana-instruction = { workspace = true }
@@ -35,6 +36,7 @@ solana-pubkey = { workspace = true, features = ["rand"] }
 solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-signature = { workspace = true }
 solana-transaction = { workspace = true, features = ["wincode"] }
+solana-unified-scheduler-logic = { path = ".", features = ["agave-unstable-api"] }
 test-case = { workspace = true }
 wincode = { workspace = true }
 

@@ -22,7 +22,6 @@ name = "solana_poh"
 [features]
 agave-unstable-api = []
 dev-context-only-utils = []
-shuttle-test = ["dep:shuttle"]
 
 [dependencies]
 agave-votor-messages = { workspace = true }
@@ -30,7 +29,6 @@ arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 qualifier_attr = { workspace = true }
-shuttle = { workspace = true, optional = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
 solana-hash = { workspace = true }
@@ -38,7 +36,6 @@ solana-leader-schedule = { workspace = true }
 solana-ledger = { workspace = true }
 solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
-solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
 solana-sha256-hasher = { workspace = true }
 solana-transaction = { workspace = true }
@@ -47,7 +44,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 bencher = { workspace = true }
-rand = { workspace = true }
 solana-entry = { path = "../entry", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-keypair = { workspace = true }
 solana-perf = { path = "../perf", features = ["agave-unstable-api", "dev-context-only-utils"] }

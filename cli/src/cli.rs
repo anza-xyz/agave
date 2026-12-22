@@ -30,7 +30,7 @@ use {
     solana_stake_interface::{instruction::LockupArgs, state::Lockup},
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_error::TransactionError,
-    solana_vote_program::{vote_instruction::CommissionKind, vote_state::VoteAuthorize},
+    solana_vote_interface::{instruction::CommissionKind, state::VoteAuthorize},
     std::{
         collections::HashMap, error, io::stdout, rc::Rc, str::FromStr, sync::Arc, time::Duration,
     },
@@ -91,6 +91,7 @@ pub enum CliCommand {
     GetGenesisHash,
     GetSlot,
     GetBlockHeight,
+    GetBlockhash,
     GetTransactionCount,
     LeaderSchedule {
         epoch: Option<Epoch>,
@@ -650,6 +651,9 @@ pub fn parse_command(
             parse_get_recent_prioritization_fees(matches)
         }
         ("block-height", Some(matches)) => parse_get_block_height(matches),
+        ("blockhash", Some(_matches)) => {
+            Ok(CliCommandInfo::without_signers(CliCommand::GetBlockhash))
+        }
         ("block-production", Some(matches)) => parse_show_block_production(matches),
         ("block-time", Some(matches)) => parse_get_block_time(matches),
         ("catchup", Some(matches)) => parse_catchup(matches, wallet_manager),
@@ -951,6 +955,7 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         CliCommand::GetGenesisHash => process_get_genesis_hash(&rpc_client).await,
         CliCommand::GetSlot => process_get_slot(&rpc_client, config).await,
         CliCommand::GetBlockHeight => process_get_block_height(&rpc_client, config).await,
+        CliCommand::GetBlockhash => process_get_latest_blockhash(&rpc_client, config).await,
         CliCommand::GetTransactionCount => process_get_transaction_count(&rpc_client, config).await,
         CliCommand::Inflation(inflation_subcommand) => {
             process_inflation_subcommand(&rpc_client, config, inflation_subcommand).await
