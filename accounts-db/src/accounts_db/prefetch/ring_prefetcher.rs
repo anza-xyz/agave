@@ -9,7 +9,7 @@
 //! straight into the account's own buffer. That read runs on an iowq thread because copying a
 //! large account would otherwise stall the ring for milliseconds.
 //!
-//! The ring is `agave_fs`'s `RingFileReader`. It runs each read and hands it back when it
+//! The ring is `agave_fs`'s `RandomFileReader`. It runs each read and hands it back when it
 //! completes, and the thread stores its account in the read cache with
 //! `PrefetchesInFlight::finish`.
 
@@ -23,7 +23,7 @@ use {
         accounts_db::ring_account_read::{Completed, ReadOp},
         accounts_file::AccountsFileError,
     },
-    agave_fs::RingFileReader,
+    agave_fs::RandomFileReader,
     log::*,
     shaq::mpmc::Consumer,
     solana_account::AccountSharedData,
@@ -53,8 +53,8 @@ const COMPLETION_WAIT: Duration = Duration::from_micros(10);
 const SUBMIT_BATCH: usize = 8;
 /// Maximum number of pubkeys a pass takes from the queue. Completions are handled every
 /// `SUBMIT_BATCH` reads and at the end of each pass, so this bounds how long they wait behind
-/// pubkeys that push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not reads. Once
-/// `MAX_IN_FLIGHT` reads are in flight, the prefetch of another account is dropped.
+/// pubkeys that push no read. It can exceed `MAX_IN_FLIGHT` because it counts pubkeys and not
+/// reads. Once `MAX_IN_FLIGHT` reads are in flight, the prefetch of another account is dropped.
 const MAX_PUBKEYS_PER_PASS: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 /// How long an idle thread waits for pubkeys before checking whether to exit
 const IDLE_WAIT: Duration = Duration::from_millis(10);
@@ -66,7 +66,7 @@ const PAGE_CACHE_READ_US: u64 = 20;
 type CompletedAccount = (AccountRead, Result<AccountSharedData, AccountsFileError>);
 
 pub struct RingPrefetcher {
-    reader: RingFileReader<ReadOp>,
+    reader: RandomFileReader<ReadOp>,
     completed: VecDeque<CompletedAccount>,
     /// what this pass did so far
     pass_stats: PrefetchAccountsStatsSub,
@@ -80,7 +80,7 @@ pub struct RingPrefetcher {
 
 impl RingPrefetcher {
     pub fn new(db: PrefetchDb, stats: Arc<PrefetchAccountsStats>) -> io::Result<Self> {
-        let reader = RingFileReader::new(MAX_IN_FLIGHT)?;
+        let reader = RandomFileReader::new(MAX_IN_FLIGHT)?;
         Ok(Self {
             reader,
             completed: VecDeque::with_capacity(MAX_IN_FLIGHT as usize),

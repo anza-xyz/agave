@@ -1,4 +1,4 @@
-//! A read of an account on a `RingFileReader`. It reads the account's meta entry, which holds
+//! A read of an account on a `RandomFileReader`. It reads the account's meta entry, which holds
 //! nearly every account in full, and then its data entry if it does not.
 
 use {

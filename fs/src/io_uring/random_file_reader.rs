@@ -31,11 +31,11 @@ type CompletedReads<T> = VecDeque<Completed<T>>;
 struct ReadOp<T>(Option<Read<T>>);
 
 /// Each read is pushed, completes in any order and is then handled in `reap`.
-pub struct RingFileReader<T> {
+pub struct RandomFileReader<T> {
     ring: Ring<CompletedReads<T>, ReadOp<T>>,
 }
 
-impl<T> RingFileReader<T> {
+impl<T> RandomFileReader<T> {
     /// Creates a reader with at most `max_in_flight` reads in flight
     pub fn new(max_in_flight: u32) -> io::Result<Self> {
         if !io_uring_supported() {
@@ -104,7 +104,7 @@ impl<T> RingFileReader<T> {
     }
 }
 
-impl<T> Drop for RingFileReader<T> {
+impl<T> Drop for RandomFileReader<T> {
     fn drop(&mut self) {
         // the kernel writes into the reads' buffer, so let them finish before freeing them
         if let Err(err) = self.drain() {
@@ -179,7 +179,7 @@ mod tests {
     }
 
     /// Takes the reads that completed
-    fn collect_completed(reader: &mut RingFileReader<u64>, completed: &mut CompletedReads<u64>) {
+    fn collect_completed(reader: &mut RandomFileReader<u64>, completed: &mut CompletedReads<u64>) {
         reader
             .reap(|read| {
                 completed.push_back(read);
@@ -190,7 +190,7 @@ mod tests {
 
     /// Waits for a read to complete
     fn wait_for_completed(
-        reader: &mut RingFileReader<u64>,
+        reader: &mut RandomFileReader<u64>,
         completed: &mut CompletedReads<u64>,
     ) -> Completed<u64> {
         loop {
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn test_read() {
         let file = new_test_file();
-        let mut reader = RingFileReader::new(4).unwrap();
+        let mut reader = RandomFileReader::new(4).unwrap();
         let mut completed = VecDeque::new();
         assert!(
             reader
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn test_read_past_end_of_file() {
         let file = new_test_file();
-        let mut reader = RingFileReader::new(4).unwrap();
+        let mut reader = RandomFileReader::new(4).unwrap();
         let mut completed = VecDeque::new();
         // only the first 100 bytes are in the file
         assert!(
@@ -276,7 +276,7 @@ mod tests {
         const READ_LEN: usize = 64;
         let file = new_test_file();
         // room for one read, so the next read takes the slot of the first
-        let mut reader = RingFileReader::new(1).unwrap();
+        let mut reader = RandomFileReader::new(1).unwrap();
         assert!(
             reader
                 .try_push(Read {
@@ -322,7 +322,7 @@ mod tests {
         const NUM_READS: usize = 16;
         const READ_LEN: usize = 64;
         let file = new_test_file();
-        let mut reader = RingFileReader::new(MAX_IN_FLIGHT).unwrap();
+        let mut reader = RandomFileReader::new(MAX_IN_FLIGHT).unwrap();
         let mut completed = VecDeque::new();
         for index in 0..NUM_READS {
             let mut read = Read {
