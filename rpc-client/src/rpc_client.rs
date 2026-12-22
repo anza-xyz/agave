@@ -2322,15 +2322,14 @@ impl RpcClient {
 
     /// Returns a list of finalized blocks between two slots.
     ///
-    /// The range is inclusive, with results including the block for both
-    /// `start_slot` and `end_slot`.
+    /// The slot range is inclusive. Either endpoint can be absent from the
+    /// results if its slot was skipped.
     ///
-    /// If `end_slot` is not provided, then the end slot is for the latest
-    /// finalized block.
+    /// If `end_slot` is `None`, the range extends up to 500,000 slots beyond
+    /// `start_slot`. The end is capped at the latest finalized slot.
     ///
-    /// This method may not return blocks for the full range of slots if some
-    /// slots do not have corresponding blocks. To simply get a specific number
-    /// of sequential blocks, use the [`get_blocks_with_limit`] method.
+    /// To request a number of blocks instead of a range of slots, use
+    /// [`get_blocks_with_limit`].
     ///
     /// This method uses the [`Finalized`] [commitment level][cl].
     ///
@@ -2340,7 +2339,8 @@ impl RpcClient {
     ///
     /// # Errors
     ///
-    /// This method returns an error if the range is greater than 500,000 slots.
+    /// This method returns an error if the effective end slot exceeds
+    /// `start_slot` by more than 500,000.
     ///
     /// # RPC Reference
     ///
@@ -2366,24 +2366,24 @@ impl RpcClient {
 
     /// Returns a list of confirmed blocks between two slots.
     ///
-    /// The range is inclusive, with results including the block for both
-    /// `start_slot` and `end_slot`.
+    /// The slot range is inclusive. Either endpoint can be absent from the
+    /// results if its slot was skipped.
     ///
-    /// If `end_slot` is not provided, then the end slot is for the latest
-    /// block with the given [commitment level][cl].
+    /// If `end_slot` is `None`, the range extends up to 500,000 slots beyond
+    /// `start_slot`. The end is capped at the latest slot at the requested
+    /// [commitment level][cl].
     ///
     /// [cl]: https://solana.com/docs/rpc#configuring-state-commitment
     ///
-    /// This method may not return blocks for the full range of slots if some
-    /// slots do not have corresponding blocks. To simply get a specific number
-    /// of sequential blocks, use the [`get_blocks_with_limit_and_commitment`]
-    /// method.
+    /// To request a number of blocks instead of a range of slots, use
+    /// [`get_blocks_with_limit_and_commitment`].
     ///
     /// [`get_blocks_with_limit_and_commitment`]: RpcClient::get_blocks_with_limit_and_commitment.
     ///
     /// # Errors
     ///
-    /// This method returns an error if the range is greater than 500,000 slots.
+    /// This method returns an error if the effective end slot exceeds
+    /// `start_slot` by more than 500,000.
     ///
     /// This method returns an error if the given commitment level is below
     /// [`Confirmed`].
