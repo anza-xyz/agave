@@ -5,7 +5,10 @@ pub mod handler;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::state::v4::{VoteStateVersionsInline, deserialize_into_v4},
+    crate::{
+        state::v4::{VoteStateVersionsInline, deserialize_into_v4},
+        version::{Version, peek_version},
+    },
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -27,17 +30,12 @@ use {
 fn get_vote_state_handler_checked(
     vote_account: &BorrowedInstructionAccount,
 ) -> Result<VoteStateHandler, InstructionError> {
-    let data = vote_account.get_data();
-    let version_bytes = data
-        .first_chunk::<4>()
-        .ok_or(InstructionError::InvalidAccountData)?;
-    let version = u32::from_le_bytes(*version_bytes);
-    match version {
-        1..=3 => {
+    match peek_version(vote_account.get_data())? {
+        Version::V4OrOlder => {
             let vote_state = deserialize_into_v4(vote_account)?;
             Ok(VoteStateHandler::new_v4(vote_state))
         }
-        _ => Err(InstructionError::InvalidAccountData),
+        Version::V5 => Err(InstructionError::InvalidAccountData),
     }
 }
 
