@@ -43,7 +43,7 @@ use {
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        bank::{Bank, BankId},
+        bank::Bank,
         bank_forks::BankForks,
         block_component_processor::BlockComponentProcessorError,
         installed_scheduler_pool::BankWithScheduler,
@@ -64,7 +64,7 @@ use {
     std::{
         cmp,
         collections::{HashMap, HashSet},
-        fmt, mem,
+        mem,
         num::{NonZeroUsize, Saturating},
         ops::{Index, Range},
         path::PathBuf,
@@ -103,47 +103,6 @@ pub struct SpeculativeJitJob {
     /// Remaining read-only, non-signer account keys. These are best-effort
     /// guesses at CPI program IDs.
     guess_program_candidates: IndexSet<Pubkey, AHashRandomState>,
-}
-
-pub struct UnscheduledSpeculativeJitJob {
-    bank: Option<BankId>,
-    top_level_programs: IndexSet<Pubkey, AHashRandomState>,
-    guess_program_candidates: IndexSet<Pubkey, AHashRandomState>,
-}
-
-impl From<SpeculativeJitJob> for UnscheduledSpeculativeJitJob {
-    fn from(value: SpeculativeJitJob) -> Self {
-        let SpeculativeJitJob {
-            bank,
-            top_level_programs,
-            guess_program_candidates,
-        } = value;
-        let bank = bank.upgrade().map(|bank| bank.bank_id());
-        Self {
-            bank,
-            top_level_programs,
-            guess_program_candidates,
-        }
-    }
-}
-
-impl fmt::Debug for UnscheduledSpeculativeJitJob {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let UnscheduledSpeculativeJitJob {
-            bank,
-            top_level_programs,
-            guess_program_candidates,
-        } = self;
-        let mut dbg = f.debug_struct("SpeculativeJitJob");
-        if let Some(bank) = bank {
-            dbg.field("bank", &bank);
-        } else {
-            dbg.field("bank", &"<dropped>");
-        }
-        dbg.field("top_level_programs", top_level_programs)
-            .field("guess_program_candidates", guess_program_candidates)
-            .finish()
-    }
 }
 
 impl SpeculativeJitJob {
@@ -377,11 +336,6 @@ pub enum BlockstoreProcessorError {
 
     #[error("failed to purge transaction history for slot {0}: {1}")]
     FailedToPurgeTransactionHistory(Slot, #[source] BlockstoreError),
-
-    #[error(
-        "work queue of speculative JIT worker pool is disconnected, could not schedule job: {0:?}"
-    )]
-    SpecJitWorkQueueDisconnected(Box<UnscheduledSpeculativeJitJob>),
 }
 
 impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
@@ -1785,27 +1739,22 @@ fn confirm_slot_entries(
     *num_speculative_jit_cpi_guesses_skipped += cpi_guesses_skipped;
     if !top_level_programs.is_empty() || !guess_program_candidates.is_empty() {
         let bank = Arc::downgrade(bank);
-        if let Err(err) = speculative_jit_worker_pool().try_send(SpeculativeJitJob {
+        match speculative_jit_worker_pool().try_send(SpeculativeJitJob {
             bank,
             top_level_programs,
             guess_program_candidates,
         }) {
-            match err {
-                TrySendError::Full(_) => {
-                    *num_speculative_jit_jobs_dropped += 1;
-                    debug!(
-                        "Failed to schedule a speculative JIT job at slot {slot}, programs are \
-                         not going to be precompiled: {err}"
-                    );
-                }
-                TrySendError::Disconnected(job) => {
-                    return Err(BlockstoreProcessorError::SpecJitWorkQueueDisconnected(
-                        Box::new(job.into()),
-                    ));
-                }
+            Err(err @ TrySendError::Full(_)) => {
+                *num_speculative_jit_jobs_dropped += 1;
+                debug!(
+                    "Failed to schedule a speculative JIT job at slot {slot}, programs are \
+                     not going to be precompiled: {err}"
+                );
             }
-        } else {
-            *num_speculative_jit_jobs_scheduled += 1;
+            result => {
+                result.expect("speculative JIT worker pool disconnected");
+                *num_speculative_jit_jobs_scheduled += 1;
+            }
         }
     }
 
