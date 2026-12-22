@@ -29,6 +29,7 @@ if [[ -n $CI_PULL_REQUEST ]]; then
   # branch name is "unprotected", i.e. contains a colon.
   # ref: https://docs.codecov.com/docs/codecov-tokens
   if [[ $CI_BRANCH =~ ^pull/([0-9]+)/ ]]; then
+    unset CODECOV_TOKEN
     pull_request=${BASH_REMATCH[1]}
     codecov_args+=(--pr "$pull_request" --branch "pr${pull_request}:${CI_BRANCH}")
   else
