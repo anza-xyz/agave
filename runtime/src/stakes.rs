@@ -1677,10 +1677,16 @@ pub(crate) mod tests {
                 0,
                 Epoch::MAX,
             );
-        let accounts = HashMap::from([
+        let accounts = [
             (vote_pubkey, vote_account),
             (stake_pubkey, stake_account.clone()),
-        ]);
+        ];
+        let get_account = |pubkey: &Pubkey| {
+            accounts
+                .iter()
+                .find(|(key, _)| key == pubkey)
+                .map(|(_, account)| account.clone())
+        };
         // A stake still warming up: the rate decides how much of it is
         // effective at epoch 1.
         let mut stake_history = StakeHistory::default();
@@ -1696,26 +1702,60 @@ pub(crate) mod tests {
             ]
             .into_iter()
             .collect();
-            let stakes = Stakes::load_from_accounts(
+            Stakes::load_from_accounts(
                 1,
                 stake_history.clone(),
                 new_rate_activation_epoch,
                 pubkeys_by_owner,
-                |pubkey| accounts.get(pubkey).cloned(),
-            );
-            let in_memory = Stakes::new_from_in_memory_accounts(
-                1,
-                stake_history.clone(),
-                new_rate_activation_epoch,
-                &accounts,
-            );
-            assert_eq!(in_memory, stakes);
-            stakes.vote_accounts().get_delegated_stake(&vote_pubkey)
+                get_account,
+            )
+            .vote_accounts()
+            .get_delegated_stake(&vote_pubkey)
         };
         let old_rate = delegation.stake_v2(1, &stake_history, None);
         let new_rate = delegation.stake_v2(1, &stake_history, Some(0));
         assert_ne!(old_rate, new_rate);
         assert_eq!(load(None), old_rate);
         assert_eq!(load(Some(0)), new_rate);
+    }
+
+    #[test_matrix([None, Some(0)])]
+    fn test_new_from_in_memory_accounts_matches_load_from_accounts(
+        new_rate_activation_epoch: Option<Epoch>,
+    ) {
+        let ((vote_pubkey, vote_account), (stake_pubkey, stake_account)) =
+            create_staked_node_accounts_with_activation_and_deactivation_epochs(
+                100,
+                &Rent::default(),
+                0,
+                Epoch::MAX,
+            );
+        let accounts = HashMap::from([(vote_pubkey, vote_account), (stake_pubkey, stake_account)]);
+        let pubkeys_by_owner = [
+            (stake::program::id(), vec![stake_pubkey]),
+            (solana_vote_program::id(), vec![vote_pubkey]),
+        ]
+        .into_iter()
+        .collect();
+        let mut stake_history = StakeHistory::default();
+        stake_history.add(
+            0,
+            StakeHistoryEntry::with_effective_and_activating(1000, 1000),
+        );
+
+        let stakes = Stakes::load_from_accounts(
+            1,
+            stake_history.clone(),
+            new_rate_activation_epoch,
+            pubkeys_by_owner,
+            |pubkey| accounts.get(pubkey).cloned(),
+        );
+        let in_memory = Stakes::new_from_in_memory_accounts(
+            1,
+            stake_history,
+            new_rate_activation_epoch,
+            &accounts,
+        );
+        assert_eq!(in_memory, stakes);
     }
 }
