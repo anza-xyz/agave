@@ -47,6 +47,10 @@ debug = "line-tables-only"
 inherits = "dev"
 debug = "full"
 
+# Keep in sync with the root [workspace.lints.cargo].
+[lints.cargo]
+unused_dependencies = "deny"
+
 # Keep in sync with the root [workspace.lints.clippy].
 [lints.clippy]
 # Denied lints
