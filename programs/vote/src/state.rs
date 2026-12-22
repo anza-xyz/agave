@@ -48,6 +48,8 @@ pub trait VoteState {
     where
         Self: Sized,
         F: Fn(Pubkey) -> Result<(), InstructionError>;
+    fn pending_delegator_rewards(&self) -> u64;
+    fn last_epoch_with_credits(&self) -> Result<Option<Epoch>, InstructionError>;
 }
 
 impl VoteState for VoteStateV4 {
@@ -145,6 +147,14 @@ impl VoteState for VoteStateV4 {
 
         Ok(())
     }
+
+    fn pending_delegator_rewards(&self) -> u64 {
+        self.pending_delegator_rewards
+    }
+
+    fn last_epoch_with_credits(&self) -> Result<Option<Epoch>, InstructionError> {
+        Ok(self.epoch_credits.last().map(|(epoch, _, _)| *epoch))
+    }
 }
 
 impl VoteState for VoteStateV5 {
@@ -227,5 +237,17 @@ impl VoteState for VoteStateV5 {
             self.bls_pubkey_compressed = *bls_pubkey;
         }
         Ok(())
+    }
+
+    fn pending_delegator_rewards(&self) -> u64 {
+        self.pending_delegator_rewards
+    }
+
+    fn last_epoch_with_credits(&self) -> Result<Option<Epoch>, InstructionError> {
+        Ok(self
+            .accumulated_lamports_ref()?
+            .entries()
+            .last()
+            .map(|entry| entry.epoch))
     }
 }

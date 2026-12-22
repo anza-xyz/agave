@@ -5,13 +5,7 @@ pub mod handler;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::{
-        state::{
-            VoteState,
-            v4::{VoteStateVersionsInline, deserialize_into_v4},
-        },
-        version::{Version, peek_version},
-    },
+    crate::state::{VoteState, v4::VoteStateVersionsInline},
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -29,18 +23,6 @@ use {
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
     std::collections::HashSet,
 };
-
-fn get_vote_state_handler_checked(
-    vote_account: &BorrowedInstructionAccount,
-) -> Result<VoteStateHandler, InstructionError> {
-    match peek_version(vote_account.get_data())? {
-        Version::V4OrOlder => {
-            let vote_state = deserialize_into_v4(vote_account)?;
-            Ok(VoteStateHandler::new_v4(vote_state))
-        }
-        Version::V5 => Err(InstructionError::InvalidAccountData),
-    }
-}
 
 /// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
 /// but will implicitly withdraw authorization from the previously authorized
@@ -253,7 +235,7 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
         let vote_account =
             instruction_context.try_borrow_instruction_account(vote_account_index)?;
 
-        // Can't use `get_vote_state_handler_checked`, since it will convert
+        // Can't use `deserialize_into_v4`, since it will convert
         // the underlying vote state to v4.
         // SIMD-0123 requires an *initialized v4*.
         let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
@@ -310,7 +292,9 @@ where
 }
 
 /// Withdraw funds from the vote account
-pub fn withdraw<S: std::hash::BuildHasher>(
+#[allow(clippy::too_many_arguments)]
+pub fn withdraw<S: std::hash::BuildHasher, T: VoteState>(
+    vote_state: &T,
     instruction_context: &InstructionContext,
     vote_account_index: IndexOfAccount,
     lamports: u64,
@@ -321,47 +305,25 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let vote_state = get_vote_state_handler_checked(&vote_account)?;
-
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
     let remaining_balance = vote_account
         .get_lamports()
         .checked_sub(lamports)
         .ok_or(InstructionError::InsufficientFunds)?;
-
-    // Always zero until SIMD-0123 is activated.
     let pending_delegator_rewards = vote_state.pending_delegator_rewards();
-
     if remaining_balance == 0 {
-        // SIMD-0123: vote account cannot be closed if
-        // pending_delegator_rewards > 0.
         if pending_delegator_rewards > 0 {
             return Err(InstructionError::InsufficientFunds);
         }
-
         let reject_active_vote_account_close = vote_state
-            .epoch_credits()
-            .last()
-            .map(|(last_epoch_with_credits, _, _)| {
-                let current_epoch = clock.epoch;
-                // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
-                // either in the current epoch or the previous epoch. If it's >= 2 then it has been at least
-                // one full epoch since the validator has received credits.
-                current_epoch.saturating_sub(*last_epoch_with_credits) < 2
-            })
+            .last_epoch_with_credits()?
+            .map(|last_epoch_with_credits| clock.epoch.saturating_sub(last_epoch_with_credits) < 2)
             .unwrap_or(false);
-
         if reject_active_vote_account_close {
             return Err(VoteError::ActiveVoteAccountClose.into());
-        } else {
-            // Deinitialize upon zero-balance. As per SIMD-0185, clear the
-            // entire account.
-            vote_account.get_data_mut()?.fill(0);
         }
+        vote_account.get_data_mut()?.fill(0);
     } else {
-        // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
-        // is lamports - pending_delegator_rewards - rent_exempt_minimum.
         let min_rent_exempt_balance = rent_sysvar.minimum_balance(vote_account.get_data().len());
         let min_balance = min_rent_exempt_balance
             .checked_add(pending_delegator_rewards)
@@ -370,7 +332,6 @@ pub fn withdraw<S: std::hash::BuildHasher>(
             return Err(InstructionError::InsufficientFunds);
         }
     }
-
     vote_account.checked_sub_lamports(lamports)?;
     drop(vote_account);
     let mut to_account = instruction_context.try_borrow_instruction_account(to_account_index)?;
@@ -541,6 +502,7 @@ pub fn create_bls_proof_of_possession(
 mod tests {
     use {
         super::*,
+        crate::state::v4::deserialize_into_v4,
         solana_account::{AccountSharedData, ReadableAccount},
         solana_transaction_context::{
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
@@ -687,7 +649,7 @@ mod tests {
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
             node_pubkey: vote_state.as_ref_v4().node_pubkey,
-            authorized_withdrawer: *vote_state.authorized_withdrawer(),
+            authorized_withdrawer: vote_state.as_ref_v4().authorized_withdrawer,
             commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
             votes: vote_state
                 .latest_vote_slot()
@@ -696,7 +658,7 @@ mod tests {
                 .collect(),
             root_slot: vote_state.root_slot(),
             authorized_voters: vote_state.authorized_voters().clone(),
-            epoch_credits: vote_state.epoch_credits().clone(),
+            epoch_credits: vote_state.as_ref_v4().epoch_credits.clone(),
             last_timestamp: vote_state.last_timestamp().clone(),
             prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
@@ -738,7 +700,8 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V1_14_11(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
+        let converted_vote_state =
+            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -756,7 +719,8 @@ mod tests {
         );
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
+        let converted_vote_state =
+            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -781,7 +745,8 @@ mod tests {
         assert_matches!(vote_state_version, VoteStateVersions::V4(_));
 
         // Convert the vote state to current as would occur during vote instructions
-        let converted_vote_state = get_vote_state_handler_checked(&borrowed_account).unwrap();
+        let converted_vote_state =
+            VoteStateHandler::new_v4(deserialize_into_v4(&borrowed_account).unwrap());
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
@@ -1036,9 +1001,9 @@ mod tests {
         // V3 to V4 conversion in a fixed-size account buffer.
         //
         // The conversion and serialization is driven through the handler, ie.
-        // `get_vote_state_handler_checked`/`try_convert_to_vote_state_v4`.
+        // `deserialize_into_v4`/`try_convert_to_vote_state_v4`.
         //
-        // We conduct this test through `get_vote_state_handler_checked` to
+        // We conduct this test through `deserialize_into_v4` to
         // ensure we're testing program code.
         let vote_pubkey = solana_pubkey::new_rand();
         let v3 = get_max_sized_vote_state_v3();
@@ -1071,9 +1036,9 @@ mod tests {
         let ix = transaction_context.get_next_instruction_context().unwrap();
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
-        // `get_vote_state_handler_checked` triggers the full deser -> conversion
+        // `deserialize_into_v4` triggers the full deser -> conversion
         // path; `set_vote_account_state` writes it back.
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         // Inspect raw account data written by the handler.
@@ -1106,7 +1071,7 @@ mod tests {
         // through the handler again to verify the program handles it.
         borrowed.get_data_mut().unwrap()[v4_serialized_len..].fill(0xDE);
 
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1127,7 +1092,7 @@ mod tests {
     fn test_v3_to_v4_trailing_bytes_shrink_and_regrow() {
         // Exercises the full lifecycle of trailing-byte behavior in a
         // fixed-size account buffer, driven through the program handlers
-        // `get_vote_state_handler_checked` and `set_vote_account_state`:
+        // `deserialize_into_v4` and `set_vote_account_state`:
         // * Step 1: Start with a max-size V3 state (all collections full).
         // * Step 2: Convert V3 -> V4 via the handler. V4's serialized form
         //           is smaller, leaving trailing garbage.
@@ -1169,7 +1134,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Step 2: V3 -> V4 conversion via the handler.
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4_after_convert = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1228,7 +1193,7 @@ mod tests {
         );
 
         // Round-trip through the handler with the stale bytes.
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1243,7 +1208,7 @@ mod tests {
         // the handler is not sensitive to arbitrary trailing content.
         borrowed.get_data_mut().unwrap()[v4_empty_serialized_len..].fill(0xCD);
 
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1284,7 +1249,7 @@ mod tests {
             }
 
             // Round-trip through the handler to verify.
-            let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+            let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
             vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
             let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1308,7 +1273,7 @@ mod tests {
 
     #[test]
     fn test_bls_absent_after_v3_to_v4_migration() {
-        // V3 to V4 migration via get_vote_state_handler_checked must
+        // V3 to V4 migration via deserialize_into_v4 must
         // produce bls_pubkey_compressed = None.
         let vote_pubkey = solana_pubkey::new_rand();
         let v3 = VoteStateV3::new(
@@ -1341,7 +1306,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Drive conversion through the handler.
-        let vote_state = get_vote_state_handler_checked(&borrowed).unwrap();
+        let vote_state = VoteStateHandler::new_v4(deserialize_into_v4(&borrowed).unwrap());
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4 = VoteStateHandler::new_v4(

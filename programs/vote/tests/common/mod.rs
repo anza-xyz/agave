@@ -62,6 +62,15 @@ pub enum VoteStateVersion {
     V5,
 }
 
+impl VoteStateVersion {
+    pub fn size(self) -> usize {
+        match self {
+            Self::V4 => VoteStateV4::size_of(),
+            Self::V5 => VOTE_STATE_V5_SIZE,
+        }
+    }
+}
+
 pub fn deserialize_vote_state(account_data: &[u8], vote_pubkey: &Pubkey) -> Box<dyn VoteState> {
     let discriminant = u32::from_le_bytes(*account_data.first_chunk::<4>().unwrap());
     if discriminant == VOTE_STATE_V5_DISCRIMINANT {
@@ -225,11 +234,12 @@ pub fn create_versioned_test_account(version: VoteStateVersion) -> (Pubkey, Acco
         VoteStateVersion::V4 => create_test_account(),
         VoteStateVersion::V5 => {
             let vote_pubkey = solana_pubkey::new_rand();
-            let account = create_versioned_test_account_with_provided_authorized(
+            let mut account = create_versioned_test_account_with_provided_authorized(
                 version,
                 &vote_pubkey,
                 &vote_pubkey,
             );
+            account.lamports = Rent::default().minimum_balance(VOTE_STATE_V5_SIZE);
             (vote_pubkey, account)
         }
     }

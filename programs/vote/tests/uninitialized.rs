@@ -174,7 +174,7 @@ fn test_deinitialized_account_full_lifecycle_v4() {
     let vote_state = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(vote_state.as_ref_v4().node_pubkey, new_node_pubkey);
     assert_eq!(
-        *vote_state.authorized_withdrawer(),
+        vote_state.as_ref_v4().authorized_withdrawer,
         new_vote_init.authorized_withdrawer
     );
     assert_eq!(
@@ -182,7 +182,7 @@ fn test_deinitialized_account_full_lifecycle_v4() {
         1_000
     );
     assert!(vote_state.latest_vote_slot().is_none());
-    assert!(vote_state.epoch_credits().is_empty());
+    assert!(vote_state.as_ref_v4().epoch_credits.is_empty());
 }
 
 #[test]

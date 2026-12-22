@@ -38,23 +38,10 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.authorized_voters,
-        }
-    }
-
-    pub(crate) fn pending_delegator_rewards(&self) -> u64 {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => v4.pending_delegator_rewards,
         }
     }
 
@@ -99,13 +86,6 @@ impl VoteStateHandler {
     pub fn set_root_slot(&mut self, root_slot: Option<Slot>) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.root_slot = root_slot,
-        }
-    }
-
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.epoch_credits,
         }
     }
 

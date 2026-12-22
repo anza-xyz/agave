@@ -6,7 +6,7 @@ use {
         version::{Version, peek_version},
         vote_state::{
             self, authorize, update_commission, update_commission_bps, update_commission_collector,
-            update_validator_identity,
+            update_validator_identity, withdraw,
         },
     },
     log::*,
@@ -265,16 +265,37 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 .sysvar_cache()
                 .get_clock()?;
 
-            drop(me);
-            vote_state::withdraw(
-                &instruction_context,
-                0,
-                lamports,
-                1,
-                &signers,
-                &rent_sysvar,
-                &clock_sysvar,
-            )
+            match peek_version(me.get_data())? {
+                Version::V4OrOlder => {
+                    let v4 = deserialize_into_v4(&me)?;
+                    drop(me);
+                    withdraw(
+                        &v4,
+                        &instruction_context,
+                        0,
+                        lamports,
+                        1,
+                        &signers,
+                        &rent_sysvar,
+                        &clock_sysvar,
+                    )
+                }
+                Version::V5 if is_v5_enabled => {
+                    let v5 = VoteStateV5::from_account_data_unaligned(me.get_data())?;
+                    drop(me);
+                    withdraw(
+                        &v5,
+                        &instruction_context,
+                        0,
+                        lamports,
+                        1,
+                        &signers,
+                        &rent_sysvar,
+                        &clock_sysvar,
+                    )
+                }
+                Version::V5 => Err(InstructionError::InvalidAccountData),
+            }
         }
         VoteInstruction::AuthorizeChecked(vote_authorize) => {
             instruction_context.check_number_of_instruction_accounts(4)?;

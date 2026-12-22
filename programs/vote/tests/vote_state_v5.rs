@@ -24,6 +24,7 @@ mod common;
 #[test_case(|vote, withdrawer| vote_instruction::update_commission_bps(vote, withdrawer, CommissionKind::BlockRevenue, 42); "update_commission_bps_block_revenue")]
 #[test_case(|vote, withdrawer| vote_instruction::update_commission_collector(vote, withdrawer, &Pubkey::new_unique(), CommissionKind::InflationRewards); "update_commission_collector_inflation_rewards")]
 #[test_case(|vote, withdrawer| vote_instruction::update_commission_collector(vote, withdrawer, &Pubkey::new_unique(), CommissionKind::BlockRevenue); "update_commission_collector_block_revenue")]
+#[test_case(|vote, withdrawer| vote_instruction::withdraw(vote, withdrawer, 1, &Pubkey::new_unique()); "withdraw")]
 #[test_case(|vote, withdrawer| vote_instruction::update_validator_identity(vote, withdrawer, &Pubkey::new_unique()); "update_validator_identity")]
 fn test_v5_disabled(build_instruction: fn(&Pubkey, &Pubkey) -> Instruction) {
     // Without the vote state v5 feature, V5 accounts are rejected and left
