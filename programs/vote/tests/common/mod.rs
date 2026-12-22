@@ -223,37 +223,52 @@ pub fn create_test_account_with_provided_authorized(
 pub fn create_versioned_test_account_with_authorized(
     version: VoteStateVersion,
 ) -> (Pubkey, Pubkey, Pubkey, Account) {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let authorized_voter = solana_pubkey::new_rand();
+    let authorized_withdrawer = solana_pubkey::new_rand();
+    let account = create_versioned_test_account_with_provided_authorized(
+        version,
+        &authorized_voter,
+        &authorized_withdrawer,
+    );
+
+    (
+        vote_pubkey,
+        authorized_voter,
+        authorized_withdrawer,
+        account,
+    )
+}
+
+pub fn create_versioned_test_account_with_provided_authorized(
+    version: VoteStateVersion,
+    authorized_voter: &Pubkey,
+    authorized_withdrawer: &Pubkey,
+) -> Account {
     match version {
-        VoteStateVersion::V4 => create_test_account_with_authorized(),
+        VoteStateVersion::V4 => {
+            create_test_account_with_provided_authorized(authorized_voter, authorized_withdrawer)
+        }
         VoteStateVersion::V5 => {
-            let vote_pubkey = solana_pubkey::new_rand();
             let node_pubkey = solana_pubkey::new_rand();
-            let authorized_voter = solana_pubkey::new_rand();
-            let authorized_withdrawer = solana_pubkey::new_rand();
             let vote_state = VoteStateV5::new(
                 &VoteInitV2 {
                     node_pubkey,
-                    authorized_voter,
+                    authorized_voter: *authorized_voter,
                     authorized_voter_bls_pubkey: [0; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
                     authorized_voter_bls_proof_of_possession: [0;
                         BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
-                    authorized_withdrawer,
+                    authorized_withdrawer: *authorized_withdrawer,
                     inflation_rewards_commission_bps: 0,
                     block_revenue_commission_bps: 0,
                 },
-                authorized_withdrawer,
+                *authorized_withdrawer,
                 node_pubkey,
                 &Clock::default(),
             );
             let mut data = vec![0; VOTE_STATE_V5_SIZE];
             vote_state.write_account_data(&mut data).unwrap();
-            let account = Account::new_with_data(100, data, &solana_vote_program::id());
-            (
-                vote_pubkey,
-                authorized_voter,
-                authorized_withdrawer,
-                account,
-            )
+            Account::new_with_data(100, data, &solana_vote_program::id())
         }
     }
 }

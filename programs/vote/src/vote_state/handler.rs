@@ -119,18 +119,6 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn set_inflation_rewards_collector(&mut self, collector: Pubkey) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.inflation_rewards_collector = collector,
-        }
-    }
-
-    pub(crate) fn set_block_revenue_collector(&mut self, collector: Pubkey) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.block_revenue_collector = collector,
-        }
-    }
-
     pub(crate) fn pending_delegator_rewards(&self) -> u64 {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.pending_delegator_rewards,

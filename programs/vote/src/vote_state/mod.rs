@@ -207,38 +207,29 @@ fn validate_and_resolve_collector_key(
 }
 
 /// Update the vote account's commission collector (SIMD-0232).
-pub fn update_commission_collector<S: std::hash::BuildHasher>(
+pub fn update_commission_collector<S: std::hash::BuildHasher, T: VoteState>(
+    vote_state: &mut T,
     instruction_context: &InstructionContext,
-    vote_account_index: IndexOfAccount,
+    vote_account: &BorrowedInstructionAccount,
     new_collector_index: IndexOfAccount,
     kind: CommissionKind,
     signers: &HashSet<Pubkey, S>,
     rent: &Rent,
 ) -> Result<(), InstructionError> {
-    let mut vote_account =
-        instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let mut vote_state = get_vote_state_handler_checked(&vote_account)?;
-
-    // Require authorized withdrawer to sign.
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
-
     let new_collector_key = validate_and_resolve_collector_key(
         instruction_context,
-        &vote_account,
+        vote_account,
         new_collector_index,
         rent,
     )?;
-
     match kind {
         CommissionKind::InflationRewards => {
-            vote_state.set_inflation_rewards_collector(new_collector_key);
+            vote_state.set_inflation_rewards_collector(new_collector_key)
         }
-        CommissionKind::BlockRevenue => {
-            vote_state.set_block_revenue_collector(new_collector_key);
-        }
+        CommissionKind::BlockRevenue => vote_state.set_block_revenue_collector(new_collector_key),
     }
-
-    vote_state.set_vote_account_state(&mut vote_account)
+    Ok(())
 }
 
 /// Deposit delegator rewards into a vote account (SIMD-0123).

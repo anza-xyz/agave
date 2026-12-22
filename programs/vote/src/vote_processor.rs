@@ -4,7 +4,10 @@ use {
     crate::{
         state::v4::{deserialize_into_v4, serialize_v4_checked},
         version::{Version, peek_version},
-        vote_state::{self, update_commission, update_commission_bps, update_validator_identity},
+        vote_state::{
+            self, update_commission, update_commission_bps, update_commission_collector,
+            update_validator_identity,
+        },
     },
     log::*,
     solana_instruction_error::InstructionError,
@@ -295,15 +298,35 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 .sysvar_cache()
                 .get_rent()?;
 
-            drop(me);
-            vote_state::update_commission_collector(
-                &instruction_context,
-                /* vote_account_index */ 0,
-                /* new_collector_index */ 1,
-                kind,
-                &signers,
-                &rent,
-            )
+            match peek_version(me.get_data())? {
+                Version::V4OrOlder => {
+                    let mut v4 = deserialize_into_v4(&me)?;
+                    update_commission_collector(
+                        &mut v4,
+                        &instruction_context,
+                        &me,
+                        /* new_collector_index */ 1,
+                        kind,
+                        &signers,
+                        &rent,
+                    )?;
+                    serialize_v4_checked(&mut me, &v4)
+                }
+                Version::V5 if is_v5_enabled => {
+                    let mut v5 = VoteStateV5::from_account_data_unaligned(me.get_data())?;
+                    update_commission_collector(
+                        &mut v5,
+                        &instruction_context,
+                        &me,
+                        /* new_collector_index */ 1,
+                        kind,
+                        &signers,
+                        &rent,
+                    )?;
+                    v5.write_account_data(me.get_data_mut()?)
+                }
+                Version::V5 => Err(InstructionError::InvalidAccountData),
+            }
         }
         VoteInstruction::DepositDelegatorRewards { .. } => {
             return Err(InstructionError::InvalidInstructionData);

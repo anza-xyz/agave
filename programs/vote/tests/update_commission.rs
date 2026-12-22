@@ -1,8 +1,8 @@
 use {
     common::{
         VoteProgramFeatures, VoteStateVersion, create_sysvar_account,
-        create_test_account_with_authorized, create_test_account_with_provided_authorized,
-        create_versioned_test_account_with_authorized, deserialize_vote_state,
+        create_versioned_test_account_with_authorized,
+        create_versioned_test_account_with_provided_authorized, deserialize_vote_state,
         deserialize_vote_state_for_test, process_instruction_with_conformance_harness,
     },
     solana_account::{Account, ReadableAccount},
@@ -393,10 +393,11 @@ fn test_vote_update_commission_bps_sequential_updates(version: VoteStateVersion)
     commission_bps_roundtrip(50_000); // 500%
 }
 
-#[test]
-fn test_vote_update_commission_collector() {
+#[test_case(VoteStateVersion::V4; "v4")]
+#[test_case(VoteStateVersion::V5; "v5")]
+fn test_vote_update_commission_collector(version: VoteStateVersion) {
     let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
-        create_test_account_with_authorized();
+        create_versioned_test_account_with_authorized(version);
 
     // Create a valid collector account: system-owned and rent-exempt.
     let new_collector_pubkey = Pubkey::new_unique();
@@ -431,15 +432,16 @@ fn test_vote_update_commission_collector() {
         },
     ];
 
-    let features = VoteProgramFeatures::default();
+    let features = VoteProgramFeatures {
+        vote_state_v5: true,
+        ..Default::default()
+    };
 
     let get_commission_collector = |vote_account: &Account, kind: CommissionKind| {
-        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey)
-            .as_ref_v4()
-            .clone();
+        let vote_state = deserialize_vote_state(vote_account.data(), &vote_pubkey);
         match kind {
-            CommissionKind::InflationRewards => vote_state.inflation_rewards_collector,
-            CommissionKind::BlockRevenue => vote_state.block_revenue_collector,
+            CommissionKind::InflationRewards => *vote_state.inflation_rewards_collector(),
+            CommissionKind::BlockRevenue => *vote_state.block_revenue_collector(),
         }
     };
 
@@ -555,7 +557,7 @@ fn test_vote_update_commission_collector() {
 
     // Should pass - all three accounts can alias.
     let aliased_vote_account =
-        create_test_account_with_provided_authorized(&vote_pubkey, &vote_pubkey);
+        create_versioned_test_account_with_provided_authorized(version, &vote_pubkey, &vote_pubkey);
     let aliased_original_inflation_collector =
         get_commission_collector(&aliased_vote_account, CommissionKind::InflationRewards);
     let aliased_original_block_revenue_collector =

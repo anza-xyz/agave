@@ -25,6 +25,8 @@ pub trait VoteState {
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     fn block_revenue_commission_bps(&self) -> u16;
     fn set_block_revenue_commission_bps(&mut self, commission_bps: u16);
+    fn set_inflation_rewards_collector(&mut self, collector: Pubkey);
+    fn set_block_revenue_collector(&mut self, collector: Pubkey);
 }
 
 impl VoteState for VoteStateV4 {
@@ -68,6 +70,14 @@ impl VoteState for VoteStateV4 {
     fn set_block_revenue_commission_bps(&mut self, commission_bps: u16) {
         self.block_revenue_commission_bps = commission_bps;
     }
+
+    fn set_inflation_rewards_collector(&mut self, collector: Pubkey) {
+        self.inflation_rewards_collector = collector;
+    }
+
+    fn set_block_revenue_collector(&mut self, collector: Pubkey) {
+        self.block_revenue_collector = collector;
+    }
 }
 
 impl VoteState for VoteStateV5 {
@@ -110,5 +120,13 @@ impl VoteState for VoteStateV5 {
 
     fn set_block_revenue_commission_bps(&mut self, commission_bps: u16) {
         self.block_revenue_commission_bps = Commission::new(commission_bps);
+    }
+
+    fn set_inflation_rewards_collector(&mut self, collector: Pubkey) {
+        self.inflation_rewards_collector = collector;
+    }
+
+    fn set_block_revenue_collector(&mut self, collector: Pubkey) {
+        self.block_revenue_collector = collector;
     }
 }
