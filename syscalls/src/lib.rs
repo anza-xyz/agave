@@ -585,7 +585,7 @@ fn touch_type_mut<T>(invoke_context: &mut InvokeContext, vm_addr: u64) -> Result
         invoke_context,
         AccessType::Store,
         vm_addr,
-        size_of::<T>() as u64,
+        size_of::<T>() as u32,
     )
     .map_err(|err| err.into())
     .map(|_| ())
@@ -599,15 +599,18 @@ fn touch_slice_mut<T>(
     if element_count == 0 {
         return Ok(());
     }
-    map_with_access_violation_handler(
-        invoke_context,
-        AccessType::Store,
-        vm_addr,
-        element_count.saturating_mul(size_of::<T>() as u64),
-    )
-    .map_err(|err| err.into())
-    .map(|_| ())
-    .into()
+    let total_size = element_count.saturating_mul(size_of::<T>() as u64);
+    let Ok(len) = u32::try_from(total_size) else {
+        // `MemoryMapping::map` cannot express this, and it is never allowed.
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        return Err(memory_mapping
+            .generate_access_violation(AccessType::Store, vm_addr, total_size)
+            .into());
+    };
+    map_with_access_violation_handler(invoke_context, AccessType::Store, vm_addr, len)
+        .map_err(|err| err.into())
+        .map(|_| ())
+        .into()
 }
 
 // No other translated references can be live when calling this.
@@ -2981,6 +2984,7 @@ mod tests {
             ),
         ];
         for (ok, start, length, value) in cases {
+            let length = length as u32;
             if ok {
                 assert_eq!(
                     translate_inner!(&memory_mapping, map, AccessType::Load, start, length)
@@ -2996,6 +3000,48 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[test]
+    fn test_translate_slice_length_over_u32() {
+        const START: u64 = ebpf::MM_HEAP_START;
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let mut data = [0u8; 64];
+        let mapping = unsafe {
+            mock_memory_mapping(
+                vec![MemoryRegion::new(&raw mut data[..], START)],
+                &Config::default(),
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(mapping);
+        // The middle ones have a length within the region if truncated to `u32`.
+        for len in [u32::MAX as u64, 1 << 32, (1 << 32) + 8, isize::MAX as u64] {
+            let mapping = invoke_context.memory_contexts.memory_mapping().unwrap();
+            assert_access_violation!(
+                translate_slice::<u8>(mapping, START, len, ABI::V1),
+                START,
+                len
+            );
+            assert_access_violation!(
+                translate_slice_mut::<u8>(mapping, START, len, ABI::V1),
+                START,
+                len
+            );
+            assert_access_violation!(
+                touch_slice_mut::<u8>(&mut invoke_context, START, len),
+                START,
+                len
+            );
+        }
+        assert_access_violation!(
+            touch_slice_mut::<u64>(&mut invoke_context, START, u64::MAX),
+            START,
+            u64::MAX
+        );
     }
 
     #[test]

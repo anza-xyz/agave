@@ -2057,7 +2057,7 @@ mod access_violation_handler_tests {
         }
 
         /// A store of `len` bytes at offset `offset` of the account, as done by a program.
-        fn store(&mut self, offset: usize, len: u64) -> bool {
+        fn store(&mut self, offset: usize, len: u32) -> bool {
             let result: Result<_, _> = map_with_access_violation_handler(
                 &mut self.vm,
                 AccessType::Store,

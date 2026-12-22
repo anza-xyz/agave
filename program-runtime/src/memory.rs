@@ -35,7 +35,7 @@ macro_rules! translate_type_inner {
             map,
             $crate::solana_sbpf::memory_region::AccessType::Store,
             $vm_addr,
-            size_of::<$T>() as u64
+            size_of::<$T>() as u32
         )?;
         let ptr = host_addr.ptr_mut().cast::<$T>();
         if $abi == $crate::abi::ABI::V1 && !ptr.is_aligned() {
@@ -50,7 +50,7 @@ macro_rules! translate_type_inner {
             map,
             $crate::solana_sbpf::memory_region::AccessType::Load,
             $vm_addr,
-            size_of::<$T>() as u64
+            size_of::<$T>() as u32
         )?;
         let ptr = host_addr.ptr().cast::<$T>();
         if $abi == $crate::abi::ABI::V1 && !ptr.is_aligned() {
@@ -74,13 +74,13 @@ macro_rules! translate_slice_inner {
             let total_size = $len.saturating_mul(size_of::<$T>() as u64);
             if isize::try_from(total_size).is_err() {
                 Err($crate::memory::MemoryTranslationError::InvalidLength.into())
-            } else {
+            } else if let Ok(len) = u32::try_from(total_size) {
                 match $crate::translate_inner!(
                     $memory_mapping,
                     map,
                     $crate::solana_sbpf::memory_region::AccessType::Store,
                     $vm_addr,
-                    total_size
+                    len
                 ) {
                     Err(e) => Err(e),
                     Ok(host_buf)
@@ -94,6 +94,15 @@ macro_rules! translate_slice_inner {
                         $len as usize,
                     )),
                 }
+            } else {
+                // `MemoryMapping::map` cannot express this, and it is never allowed.
+                Err($memory_mapping
+                    .generate_access_violation(
+                        $crate::solana_sbpf::memory_region::AccessType::Store,
+                        $vm_addr,
+                        total_size,
+                    )
+                    .into())
             }
         }
     }};
@@ -107,13 +116,13 @@ macro_rules! translate_slice_inner {
             let total_size = $len.saturating_mul(size_of::<$T>() as u64);
             if isize::try_from(total_size).is_err() {
                 Err($crate::memory::MemoryTranslationError::InvalidLength.into())
-            } else {
+            } else if let Ok(len) = u32::try_from(total_size) {
                 match $crate::translate_inner!(
                     $memory_mapping,
                     map,
                     $crate::solana_sbpf::memory_region::AccessType::Load,
                     $vm_addr,
-                    total_size
+                    len
                 ) {
                     Err(e) => Err(e),
                     Ok(host_buf)
@@ -127,6 +136,15 @@ macro_rules! translate_slice_inner {
                         $len as usize,
                     )),
                 }
+            } else {
+                // `MemoryMapping::map` cannot express this, and it is never allowed.
+                Err($memory_mapping
+                    .generate_access_violation(
+                        $crate::solana_sbpf::memory_region::AccessType::Load,
+                        $vm_addr,
+                        total_size,
+                    )
+                    .into())
             }
         }
     }};
