@@ -19,7 +19,7 @@ use {
                 transaction_state_container::StateContainer,
             },
         },
-        record_channels::{RecordSender, max_entry_bytes_per_slot},
+        record_channels::{EntryByteBudget, RecordSender},
         validator::SchedulerPacing,
     },
     agave_banking_stage_ingress_types::SchedulerPriorityFloor,
@@ -370,11 +370,7 @@ where
             BufferedPacketsDecision::Consume(bank) => {
                 let scheduling_budget = cost_pacer
                     .expect("cost pacer must be set for Consume")
-                    .scheduling_budget(
-                        now,
-                        max_entry_bytes_per_slot(bank),
-                        self.record_sender.remaining_entry_bytes(),
-                    );
+                    .scheduling_budget(now, self.record_sender.entry_byte_budget());
                 let (scheduling_summary, schedule_time_us) = measure_us!(self.scheduler.schedule(
                     &mut self.container,
                     bank.slot(),
@@ -602,11 +598,10 @@ impl CostPacer {
     fn scheduling_budget(
         &self,
         current_time: &Instant,
-        entry_bytes_limit: u64,
-        remaining_entry_bytes: u64,
+        entry_bytes: EntryByteBudget,
     ) -> SchedulingBudget {
         let elapsed = current_time.saturating_duration_since(self.detection_time);
-        let consumed_entry_bytes = entry_bytes_limit.saturating_sub(remaining_entry_bytes);
+        let consumed_entry_bytes = entry_bytes.initial.saturating_sub(entry_bytes.remaining);
         let (block_target, allocation_target, entry_bytes_target) = match self.fill_time {
             Some(fill_time) if elapsed < fill_time => {
                 // Pace the budgets linearly at millisecond granularity.
@@ -619,12 +614,13 @@ impl CostPacer {
                     self.allocation_limit
                         .saturating_div(fill_millis)
                         .saturating_mul(elapsed_millis),
-                    entry_bytes_limit
+                    entry_bytes
+                        .initial
                         .saturating_div(fill_millis)
                         .saturating_mul(elapsed_millis),
                 )
             }
-            _ => (self.block_limit, self.allocation_limit, entry_bytes_limit),
+            _ => (self.block_limit, self.allocation_limit, entry_bytes.initial),
         };
 
         SchedulingBudget {
@@ -693,18 +689,16 @@ mod tests {
             fill_time: Some(Duration::from_millis(100)),
         };
 
-        let entry_bytes_limit = 10_000;
-        let remaining_entry_bytes = 9_000;
+        let entry_bytes = EntryByteBudget {
+            initial: 10_000,
+            remaining: 9_000,
+        };
         assert_eq!(
-            pacer.scheduling_budget(&now, entry_bytes_limit, remaining_entry_bytes),
+            pacer.scheduling_budget(&now, entry_bytes),
             SchedulingBudget::default(),
         );
         assert_eq!(
-            pacer.scheduling_budget(
-                &(now + Duration::from_millis(50)),
-                entry_bytes_limit,
-                remaining_entry_bytes
-            ),
+            pacer.scheduling_budget(&(now + Duration::from_millis(50)), entry_bytes),
             SchedulingBudget {
                 compute_units: 50,
                 allocated_accounts_data_size: 300,
@@ -717,18 +711,11 @@ mod tests {
             entry_bytes: 9_000,
         };
         assert_eq!(
-            pacer.scheduling_budget(
-                &(now + Duration::from_millis(100)),
-                entry_bytes_limit,
-                remaining_entry_bytes
-            ),
+            pacer.scheduling_budget(&(now + Duration::from_millis(100)), entry_bytes),
             full_budget,
         );
         pacer.fill_time = None;
-        assert_eq!(
-            pacer.scheduling_budget(&now, entry_bytes_limit, remaining_entry_bytes),
-            full_budget,
-        );
+        assert_eq!(pacer.scheduling_budget(&now, entry_bytes), full_budget,);
     }
 
     #[test]

@@ -66,7 +66,7 @@ fn fec_sets_per_slot(bank: &Bank) -> u32 {
     data_sets.min(code_sets)
 }
 
-/// Entry capacity used for priority and pacing before batch padding.
+/// Entry capacity used for priority before batch padding.
 pub(crate) fn max_entry_bytes_per_slot(bank: &Bank) -> u64 {
     u64::from(fec_sets_per_slot(bank).saturating_sub(RESERVED_FEC_SETS))
         * solana_ledger::shred::get_data_shred_bytes_per_batch_typical()
@@ -143,9 +143,17 @@ pub struct RecordSender {
     transaction_indexes: Option<Arc<Mutex<usize>>>,
 }
 
+/// Entry capacity at bank restart and the bytes still available for scheduling.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryByteBudget {
+    pub initial: u64,
+    pub remaining: u64,
+}
+
 impl RecordSender {
-    pub(crate) fn remaining_entry_bytes(&self) -> u64 {
-        self.channel_state.load().remaining_entry_bytes()
+    /// Read both pacing values from the same reservation snapshot across bank restarts.
+    pub(crate) fn entry_byte_budget(&self) -> EntryByteBudget {
+        self.channel_state.load().entry_byte_budget()
     }
 
     pub fn try_send(&self, record: Record) -> Result<Option<usize>, RecordSenderError> {
@@ -335,7 +343,7 @@ mod channel_state {
         atomic::{AtomicU64, Ordering},
     };
     use {
-        super::{Record, RecordSenderError, ReservedRecord, Sequence},
+        super::{EntryByteBudget, Record, RecordSenderError, ReservedRecord, Sequence},
         solana_runtime::bank::BankId,
     };
 
@@ -478,8 +486,8 @@ mod channel_state {
     /// Credits return on ordered delivery. FEC sets are spent for the lifetime of the slot.
     ///
     /// ```text
-    /// | 63       | 62..47 | 46                 | 45..31       | 30..20        | 19..10   | 9..0    |
-    /// | shutdown | unused | worker ended batch | FEC fullness | FEC sets left | sequence | credits |
+    /// | 63       | 62..58 | 57..47           | 46                 | 45..31       | 30..20        | 19..10   | 9..0    |
+    /// | shutdown | unused | initial FEC sets | worker ended batch | FEC fullness | FEC sets left | sequence | credits |
     /// ```
     #[derive(Clone, Copy, Debug)]
     pub(super) struct ReservationState(u64);
@@ -494,17 +502,20 @@ mod channel_state {
         const FEC_SETS_MASK: u64 = (1 << 11) - 1;
         const FULLNESS_SHIFT: u32 = Self::FEC_SETS_SHIFT + 11;
         const FULLNESS_MASK: u64 = (1 << 15) - 1;
+        const INITIAL_FEC_SETS_SHIFT: u32 = 47;
         const WORKER_ENDED_BATCH_BIT: u64 = 1 << 46;
 
         fn new(allowed_insertions: u64, sequence: Sequence, fec: FecBudget) -> Self {
             const { assert!(FecBudget::SET_BYTES <= Self::FULLNESS_MASK + 1) };
-            assert!(fec.remaining_sets <= Self::FEC_SETS_MASK);
+            assert!(fec.initial_sets <= Self::FEC_SETS_MASK);
+            debug_assert!(fec.remaining_sets <= fec.initial_sets);
             assert!(allowed_insertions <= Self::MAX_ALLOWED_INSERTIONS);
             Self(
                 allowed_insertions
                     | ((sequence.0 as u64) << Self::SEQUENCE_SHIFT)
                     | (fec.remaining_sets << Self::FEC_SETS_SHIFT)
-                    | (fec.fullness << Self::FULLNESS_SHIFT),
+                    | (fec.fullness << Self::FULLNESS_SHIFT)
+                    | (fec.initial_sets << Self::INITIAL_FEC_SETS_SHIFT),
             )
         }
 
@@ -516,7 +527,7 @@ mod channel_state {
             Sequence(((self.0 >> Self::SEQUENCE_SHIFT) as usize) % Sequence::COUNT)
         }
 
-        pub(super) fn remaining_entry_bytes(self) -> u64 {
+        pub(super) fn entry_byte_budget(self) -> EntryByteBudget {
             let fec = self.fec_budget();
             // The open set has already been charged, but its tail is still usable.
             let tail = if fec.fullness == 0 {
@@ -524,11 +535,15 @@ mod channel_state {
             } else {
                 FecBudget::SET_BYTES - fec.fullness
             };
-            fec.remaining_sets * FecBudget::SET_BYTES + tail
+            EntryByteBudget {
+                initial: fec.initial_sets * FecBudget::SET_BYTES,
+                remaining: fec.remaining_sets * FecBudget::SET_BYTES + tail,
+            }
         }
 
         fn fec_budget(self) -> FecBudget {
             FecBudget {
+                initial_sets: (self.0 >> Self::INITIAL_FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
                 remaining_sets: (self.0 >> Self::FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
                 fullness: (self.0 >> Self::FULLNESS_SHIFT) & Self::FULLNESS_MASK,
             }
@@ -562,6 +577,8 @@ mod channel_state {
     }
 
     struct FecBudget {
+        // Fixed at restart so a replacement bank paces only the sets it inherited.
+        initial_sets: u64,
         remaining_sets: u64,
         // Bytes used in the last charged set, or zero at a batch boundary.
         fullness: u64,
@@ -572,6 +589,7 @@ mod channel_state {
 
         fn new(remaining_sets: u64) -> Self {
             Self {
+                initial_sets: remaining_sets,
                 remaining_sets,
                 fullness: 0,
             }
@@ -599,6 +617,7 @@ mod channel_state {
             Ok(Self {
                 remaining_sets,
                 fullness,
+                ..self
             })
         }
     }
@@ -764,12 +783,14 @@ mod tests {
         let set_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
         let bank_id = BankId::new(1);
         receiver.restart_for_slot(10, bank_id, 6); // Two sets available for entries.
-        assert_eq!(sender.remaining_entry_bytes(), 2 * set_bytes);
+        assert_eq!(sender.entry_byte_budget().remaining, 2 * set_bytes);
         // Reserve the first entry but delay publication. Its prefix spills into the second set.
         let mut first = test_record(bank_id, 1);
         first.entry_bytes = set_bytes;
         let first = sender.channel_state.reserve(first).unwrap();
-        assert_eq!(sender.remaining_entry_bytes(), set_bytes - 8);
+        let budget = sender.entry_byte_budget();
+        assert_eq!(budget.initial, 2 * set_bytes);
+        assert_eq!(budget.remaining, set_bytes - 8);
         assert!(matches!(
             send(bank_id, set_bytes),
             Err(RecordSenderError::FecLimitReached)
@@ -779,7 +800,7 @@ mod tests {
             send(bank_id, 1),
             Err(RecordSenderError::FecLimitReached)
         ));
-        assert_eq!(sender.remaining_entry_bytes(), 0);
+        assert_eq!(sender.entry_byte_budget().remaining, 0);
         let second = receiver.inner().try_recv().unwrap();
         assert!(receiver.receive(second).is_none());
         sender.sender.try_send(first).unwrap();
@@ -792,12 +813,14 @@ mod tests {
         );
         let replacement = BankId::new(2);
         receiver.restart_for_slot(10, replacement, 6);
+        assert_eq!(sender.entry_byte_budget().initial, 0);
         assert!(matches!(
             send(replacement, 1),
             Err(RecordSenderError::FecLimitReached)
         ));
         let next = BankId::new(3);
         receiver.restart_for_slot(11, next, 6);
+        assert_eq!(sender.entry_byte_budget().initial, 2 * set_bytes);
         send(next, 1).unwrap();
         // UpdateParent seals this partial set. Only one fresh set remains after handover.
         receiver.shutdown();
@@ -809,7 +832,13 @@ mod tests {
         );
         let replacement = BankId::new(4);
         receiver.restart_for_slot(11, replacement, 6);
+        let budget = sender.entry_byte_budget();
+        assert_eq!(budget.initial, set_bytes);
+        assert_eq!(budget.remaining, set_bytes);
         send(replacement, set_bytes - 8).unwrap();
+        let budget = sender.entry_byte_budget();
+        assert_eq!(budget.initial, set_bytes);
+        assert_eq!(budget.remaining, 0);
         assert!(receiver.try_recv().unwrap().ends_batch);
         assert!(matches!(
             send(replacement, 1),
