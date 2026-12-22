@@ -2334,7 +2334,7 @@ impl RpcClient {
     /// This method uses the [`Finalized`] [commitment level][cl].
     ///
     /// [`Finalized`]: solana_commitment_config::CommitmentLevel::Finalized
-    /// [`get_blocks_with_limit`]: RpcClient::get_blocks_with_limit.
+    /// [`get_blocks_with_limit`]: RpcClient::get_blocks_with_limit
     /// [cl]: https://solana.com/docs/rpc#configuring-state-commitment
     ///
     /// # Errors
@@ -2378,7 +2378,7 @@ impl RpcClient {
     /// To request a number of blocks instead of a range of slots, use
     /// [`get_blocks_with_limit_and_commitment`].
     ///
-    /// [`get_blocks_with_limit_and_commitment`]: RpcClient::get_blocks_with_limit_and_commitment.
+    /// [`get_blocks_with_limit_and_commitment`]: RpcClient::get_blocks_with_limit_and_commitment
     ///
     /// # Errors
     ///
