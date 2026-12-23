@@ -862,9 +862,7 @@ fn record_and_complete_block(
         // The cluster has selected a later parent, so this bank will never get a
         // footer. Do not record more transactions into it or wait for reward
         // certs that are only needed for block completion.
-        ctx.record_receiver.shutdown();
-        for _ in ctx.record_receiver.drain_after_shutdown() {}
-        abort_working_bank(ctx, bank_slot)
+        abort_failed_working_bank(ctx, bank_slot)
             .map_err(|_| PohRecorderError::ResetBankError(bank_slot, bank_slot))?;
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
@@ -1009,6 +1007,19 @@ fn abort_failed_working_bank(
     slot: Slot,
 ) -> Result<(), BankForksControllerError> {
     ctx.record_receiver.shutdown();
+    // A discarded record may carry the batch boundary for entries already sent
+    // to broadcast. Always flush them, even if admission considers the batch closed.
+    {
+        let recorder = ctx.poh_recorder.read().unwrap();
+        // Parent handover may have already flushed and cleared the bank.
+        // With a bank, a full channel blocks and only a disconnect can fail.
+        if recorder.has_bank()
+            && let Err(err) = recorder.end_batch()
+        {
+            debug_assert!(matches!(err, PohRecorderError::SendError(_)));
+            warn!("Broadcast receiver disconnected while flushing abandoned slot {slot}");
+        }
+    }
     for _ in ctx.record_receiver.drain_after_shutdown() {}
     abort_working_bank(ctx, slot)
 }
@@ -2057,12 +2068,19 @@ mod tests {
             mut ctx,
             root_bank,
             record_sender,
+            entry_receiver,
             ..
         } = fixture;
         *ctx.highest_parent_ready.write().unwrap() = (2, Block::new_unique(0));
 
         create_and_insert_leader_bank(1, root_bank, &mut ctx).unwrap();
         let bank_id = ctx.poh_recorder.read().unwrap().bank().unwrap().bank_id();
+        let record = test_record(bank_id, versioned_transfer(2));
+        ctx.poh_recorder
+            .write()
+            .unwrap()
+            .record(bank_id, record.mixin, record.transactions, false)
+            .unwrap();
         record_sender
             .try_send(test_record(bank_id, versioned_transfer(1)))
             .unwrap();
@@ -2081,6 +2099,17 @@ mod tests {
         );
         assert!(matches!(result, Err(PohRecorderError::WindowMovedOn(1))));
         assert!(start.elapsed() < Duration::from_millis(250));
+        let mut messages = entry_receiver.try_iter().map(|msg| msg.message);
+        assert!(matches!(messages.next(), Some(RecorderMessage::SlotStart)));
+        assert!(matches!(
+            messages.next(),
+            Some(RecorderMessage::Entry {
+                ends_batch: false,
+                ..
+            })
+        ));
+        assert!(matches!(messages.next(), Some(RecorderMessage::EndBatch)));
+        assert!(messages.next().is_none());
         assert!(!ctx.poh_recorder.read().unwrap().has_bank());
         assert!(ctx.bank_forks.read().unwrap().get(1).is_none());
         assert!(ctx.record_receiver.is_shutdown());
