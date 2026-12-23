@@ -69,23 +69,20 @@ where
             let authorized_withdrawer_signer =
                 verify_authorized_signer(vote_state.authorized_withdrawer(), signers).is_ok();
 
-            vote_state.set_new_authorized_voter(
-                authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
-                None,
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
-            )?;
+            let current_epoch = clock.epoch;
+            let target_epoch = clock
+                .leader_schedule_epoch
+                .checked_add(1)
+                .ok_or(InstructionError::InvalidAccountData)?;
+
+            let epoch_authorized_voter =
+                vote_state.get_and_update_authorized_voter(current_epoch)?;
+            // current authorized withdrawer or authorized voter must say "yay"
+            if !authorized_withdrawer_signer {
+                verify_authorized_signer(&epoch_authorized_voter, signers)?;
+            }
+
+            vote_state.set_new_authorized_voter(authorized, target_epoch, None)?;
         }
         VoteAuthorize::Withdrawer => {
             // current authorized withdrawer must say "yay"
@@ -103,22 +100,23 @@ where
                 consume_pop_compute_units,
             )?;
 
+            let current_epoch = clock.epoch;
+            let target_epoch = clock
+                .leader_schedule_epoch
+                .checked_add(1)
+                .ok_or(InstructionError::InvalidAccountData)?;
+
+            let epoch_authorized_voter =
+                vote_state.get_and_update_authorized_voter(current_epoch)?;
+            // current authorized withdrawer or authorized voter must say "yay"
+            if !authorized_withdrawer_signer {
+                verify_authorized_signer(&epoch_authorized_voter, signers)?;
+            }
+
             vote_state.set_new_authorized_voter(
                 authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
+                target_epoch,
                 Some(&args.bls_pubkey),
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
             )?;
         }
     }
@@ -696,36 +694,21 @@ mod tests {
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
         vote_state.epoch_credits_mut().push((0, 100, 0));
+        vote_state.get_and_update_authorized_voter(0).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                0,
-                1,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 1, None),
             Ok(())
         );
         vote_state.epoch_credits_mut().push((1, 300, 100));
+        vote_state.get_and_update_authorized_voter(1).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                1,
-                2,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 2, None),
             Ok(())
         );
         vote_state.epoch_credits_mut().push((2, 600, 300));
+        vote_state.get_and_update_authorized_voter(2).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                2,
-                3,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 3, None),
             Ok(())
         );
 
