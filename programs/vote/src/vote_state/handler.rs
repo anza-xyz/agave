@@ -310,14 +310,13 @@ mod tests {
     use {
         super::*,
         crate::vote_state::v4::try_convert_to_vote_state_v4,
-        solana_clock::Clock,
         solana_epoch_schedule::MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
         solana_pubkey::Pubkey,
         solana_vote_interface::{
             authorized_voters::AuthorizedVoters,
             state::{
-                MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteInit, VoteState1_14_11,
-                VoteStateV3, VoteStateVersions,
+                MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteState1_14_11, VoteStateV3,
+                VoteStateVersions,
             },
         },
         std::collections::VecDeque,
@@ -360,145 +359,6 @@ mod tests {
             authorized_voters,
             bls_pubkey_compressed: Some([255; BLS_PUBLIC_KEY_COMPRESSED_SIZE]),
             ..Default::default()
-        }
-    }
-
-    #[test]
-    fn test_get_and_update_authorized_voter() {
-        let vote_pubkey = Pubkey::new_unique();
-        let original_voter = Pubkey::new_unique();
-        let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::new_with_defaults(
-            &vote_pubkey,
-            &VoteInit {
-                node_pubkey: original_voter,
-                authorized_voter: original_voter,
-                authorized_withdrawer: original_voter,
-                commission: 0,
-            },
-            &Clock::default(),
-        ));
-
-        // Run the same exercise as the v3 test to start.
-
-        assert_eq!(vote_state.authorized_voters().len(), 1);
-        assert_eq!(
-            *vote_state.authorized_voters().first().unwrap().1,
-            original_voter
-        );
-
-        // If no new authorized voter was set, the same authorized voter
-        // is locked into the next epoch
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(1).unwrap(),
-            original_voter
-        );
-
-        // Try to get the authorized voter for epoch 5, implies
-        // the authorized voter for epochs 1-4 were unchanged
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(5).unwrap(),
-            original_voter
-        );
-
-        // Just like with the v3 tests, authorized voters for epochs 0..5 should
-        // be purged, but only because we didn't cache an entry for current - 1.
-        assert_eq!(vote_state.authorized_voters().len(), 1);
-        for i in 0..5 {
-            assert!(
-                vote_state
-                    .authorized_voters()
-                    .get_authorized_voter(i)
-                    .is_none()
-            );
-        }
-
-        // Say we're in epoch 7. Cache entries for both epochs 6 and 7.
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(6).unwrap(),
-            original_voter
-        );
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(7).unwrap(),
-            original_voter
-        );
-
-        // Now we should have length 2.
-        assert_eq!(vote_state.authorized_voters().len(), 2);
-
-        // 0..=5 should still be purged.
-        for i in 0..=5 {
-            assert!(
-                vote_state
-                    .authorized_voters()
-                    .get_authorized_voter(i)
-                    .is_none()
-            );
-        }
-
-        // Set an authorized voter change at epoch 9.
-        let new_authorized_voter = Pubkey::new_unique();
-        vote_state.get_and_update_authorized_voter(7).unwrap();
-        vote_state
-            .set_new_authorized_voter(&new_authorized_voter, 9, None)
-            .unwrap();
-
-        // Try to get the authorized voter for epoch 8, unchanged
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(8).unwrap(),
-            original_voter
-        );
-
-        // Try to get the authorized voter for epoch 9 and onwards, should
-        // be the new authorized voter
-        for i in 9..12 {
-            assert_eq!(
-                vote_state.get_and_update_authorized_voter(i).unwrap(),
-                new_authorized_voter
-            );
-        }
-        assert_eq!(vote_state.authorized_voters().len(), 2);
-
-        // If we skip a few epochs ahead, only the current epoch is retained.
-        assert_eq!(
-            vote_state.get_and_update_authorized_voter(15).unwrap(),
-            new_authorized_voter
-        );
-        assert_eq!(vote_state.authorized_voters().len(), 1);
-
-        // V4 purge boundary: at epoch 11 with voter set at epoch 10,
-        // V4 retains epoch 10 (purge range 0..10) while V3 would not.
-        {
-            let voter_10 = Pubkey::new_unique();
-            let voter_15 = Pubkey::new_unique();
-            let mut v4 = VoteStateV4 {
-                authorized_voters: AuthorizedVoters::new(0, Pubkey::new_unique()),
-                ..Default::default()
-            };
-            v4.authorized_voters.insert(10, voter_10);
-            v4.authorized_voters.insert(15, voter_15);
-            let mut handler = VoteStateHandler::new_v4(v4);
-            let v4_voter = handler.get_and_update_authorized_voter(11).unwrap();
-            assert_eq!(v4_voter, voter_10);
-            // V4 purge range 0..10: epoch 10 retained.
-            assert!(
-                handler
-                    .authorized_voters()
-                    .get_authorized_voter(10)
-                    .is_some()
-            );
-        }
-
-        // Epoch 0: saturating_sub(1) = 0, purge range 0..0 is empty.
-        {
-            let voter = Pubkey::new_unique();
-            let v4 = VoteStateV4 {
-                authorized_voters: AuthorizedVoters::new(0, voter),
-                ..Default::default()
-            };
-            let mut handler = VoteStateHandler::new_v4(v4);
-            let result = handler.get_and_update_authorized_voter(0).unwrap();
-            assert_eq!(result, voter);
-            assert!(!handler.authorized_voters().is_empty());
         }
     }
 
@@ -606,63 +466,6 @@ mod tests {
         let v3_size = VoteStateV3::size_of();
         let v4_size = VoteStateV4::size_of();
         assert_eq!(v3_size, v4_size, "V3 and V4 should have the same size");
-    }
-
-    #[test]
-    fn test_get_and_update_authorized_voter_v4_with_bls() {
-        let vote_pubkey = Pubkey::new_unique();
-        let original_voter = Pubkey::new_unique();
-        let mut vote_state = VoteStateHandler::new_v4(VoteStateV4::new_with_defaults(
-            &vote_pubkey,
-            &VoteInit {
-                node_pubkey: original_voter,
-                authorized_voter: original_voter,
-                authorized_withdrawer: original_voter,
-                commission: 0,
-            },
-            &Clock::default(),
-        ));
-
-        // It has some initial authorized voter but no BLS pubkey.
-        assert_eq!(vote_state.authorized_voters().len(), 1);
-        assert_eq!(
-            *vote_state.authorized_voters().first().unwrap().1,
-            original_voter
-        );
-        assert!(!vote_state.has_bls_pubkey());
-
-        // Update authorized voter with BLS pubkey.
-        let new_voter = Pubkey::new_unique();
-        let bls_pubkey_compressed = [3u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
-        vote_state.get_and_update_authorized_voter(0).unwrap();
-        vote_state
-            .set_new_authorized_voter(&new_voter, 1, Some(&bls_pubkey_compressed))
-            .unwrap();
-        assert_eq!(vote_state.authorized_voters().len(), 2);
-        assert_eq!(*vote_state.authorized_voters().last().unwrap().1, new_voter);
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(bls_pubkey_compressed)
-        );
-        assert!(vote_state.has_bls_pubkey());
-
-        // Now update authorized voter again with another BLS pubkey.
-        let newer_voter = Pubkey::new_unique();
-        let newer_bls_pubkey_compressed = [7u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
-        vote_state.get_and_update_authorized_voter(1).unwrap();
-        vote_state
-            .set_new_authorized_voter(&newer_voter, 2, Some(&newer_bls_pubkey_compressed))
-            .unwrap();
-        assert_eq!(vote_state.authorized_voters().len(), 3);
-        assert_eq!(
-            *vote_state.authorized_voters().last().unwrap().1,
-            newer_voter
-        );
-        assert_eq!(
-            vote_state.as_ref_v4().bls_pubkey_compressed,
-            Some(newer_bls_pubkey_compressed)
-        );
-        assert!(vote_state.has_bls_pubkey());
     }
 
     #[test]

@@ -39,30 +39,49 @@ fn create_default_account() -> Account {
 /// what an account looks like after `InitializeAccount` (the v1
 /// instruction) but before any BLS pubkey has been registered.
 fn create_test_account_no_bls_key() -> (Pubkey, Account) {
-    let rent = Rent::default();
     let vote_pubkey = solana_pubkey::new_rand();
+    let account =
+        create_test_account_no_bls_key_with_authorized(&vote_pubkey, &vote_pubkey, &vote_pubkey);
+    (vote_pubkey, account)
+}
+
+/// Like `create_test_account_no_bls_key`, with the given authorities.
+fn create_test_account_no_bls_key_with_authorized(
+    vote_pubkey: &Pubkey,
+    authorized_voter: &Pubkey,
+    authorized_withdrawer: &Pubkey,
+) -> Account {
+    let rent = Rent::default();
     let node_pubkey = solana_pubkey::new_rand();
     let balance = rent.minimum_balance(VoteStateV4::size_of());
 
     let vote_state = VoteStateV4::new_with_defaults(
-        &vote_pubkey,
+        vote_pubkey,
         &VoteInit {
             node_pubkey,
-            authorized_voter: vote_pubkey,
-            authorized_withdrawer: vote_pubkey,
+            authorized_voter: *authorized_voter,
+            authorized_withdrawer: *authorized_withdrawer,
             commission: 0,
         },
         &Clock::default(),
     );
-    let account = Account::new_data_with_space(
+    Account::new_data_with_space(
         balance,
         &VoteStateVersions::V4(Box::new(vote_state)),
         VoteStateV4::size_of(),
         &id(),
     )
-    .unwrap();
+    .unwrap()
+}
 
-    (vote_pubkey, account)
+/// The authorized voters stored in a vote account, by epoch.
+fn get_authorized_voters(vote_pubkey: &Pubkey, vote_account: &Account) -> Vec<(Epoch, Pubkey)> {
+    deserialize_vote_state_for_test(vote_account.data(), vote_pubkey)
+        .as_ref_v4()
+        .authorized_voters
+        .iter()
+        .map(|(epoch, voter)| (*epoch, *voter))
+        .collect()
 }
 
 /// Authorize `new_voter` from `current_epoch`. `signer` may be the vote
@@ -356,6 +375,199 @@ fn test_authorized_voter_is_locked_within_epoch() {
 }
 
 #[test]
+fn test_authorize_voter_carry_forward_and_purge_v4() {
+    let vote_pubkey = Pubkey::new_unique();
+    let original_voter = Pubkey::new_unique();
+    let new_voter = Pubkey::new_unique();
+    let vote_account = create_test_account_no_bls_key_with_authorized(
+        &vote_pubkey,
+        &original_voter,
+        &Pubkey::new_unique(),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![(0, original_voter)]
+    );
+
+    // Fail - not signed by the epoch's authorized voter.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(Pubkey::new_unique()),
+        original_voter,
+        5,
+        7,
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Success - the original voter carries forward into epoch 5 and is
+    // cached there, and entries before epoch 4 are purged.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(original_voter),
+        original_voter,
+        5,
+        7,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![(5, original_voter), (7, original_voter)]
+    );
+
+    // Success - SIMD-0185: the previous epoch's entry is retained.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(original_voter),
+        original_voter,
+        6,
+        8,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![
+            (5, original_voter),
+            (6, original_voter),
+            (7, original_voter),
+            (8, original_voter),
+        ]
+    );
+
+    // Success - schedule a new voter for epoch 9.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(original_voter),
+        new_voter,
+        7,
+        9,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![
+            (6, original_voter),
+            (7, original_voter),
+            (8, original_voter),
+            (9, new_voter),
+        ]
+    );
+
+    // Fail - the original voter is no longer authorized in epoch 9.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(original_voter),
+        new_voter,
+        9,
+        11,
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Success - the new voter is authorized in epoch 9.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(new_voter),
+        new_voter,
+        9,
+        11,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![(8, original_voter), (9, new_voter), (11, new_voter)]
+    );
+
+    // Success - skipping ahead retains only the current epoch's entry and
+    // the newly scheduled one.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(new_voter),
+        new_voter,
+        15,
+        17,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![(15, new_voter), (17, new_voter)]
+    );
+}
+
+#[test]
+fn test_authorize_voter_purge_boundary_v4() {
+    let vote_pubkey = Pubkey::new_unique();
+    let original_voter = Pubkey::new_unique();
+    let voter_10 = Pubkey::new_unique();
+    let voter_15 = Pubkey::new_unique();
+    let vote_account = create_test_account_no_bls_key_with_authorized(
+        &vote_pubkey,
+        &original_voter,
+        &Pubkey::new_unique(),
+    );
+
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(original_voter),
+        voter_10,
+        0,
+        10,
+        Ok(()),
+    );
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(original_voter),
+        voter_15,
+        0,
+        15,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![(0, original_voter), (10, voter_10), (15, voter_15)]
+    );
+
+    // Fail - the epoch 15 voter is not yet authorized in epoch 11.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(voter_15),
+        original_voter,
+        11,
+        13,
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Success - SIMD-0185: at epoch 11, entries before epoch 10 are purged
+    // and the epoch 10 entry is retained.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(voter_10),
+        original_voter,
+        11,
+        13,
+        Ok(()),
+    );
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &vote_account),
+        vec![
+            (10, voter_10),
+            (11, voter_10),
+            (13, original_voter),
+            (15, voter_15),
+        ]
+    );
+}
+
+#[test]
 fn test_authorize_voter_with_bls() {
     agave_logger::setup();
     let (vote_pubkey, vote_account) = create_test_account();
@@ -631,7 +843,8 @@ fn test_bls_pubkey_rotation() {
     // Start out with no BLS pubkey set.
     // Authorized voter is already set to vote pubkey.
     let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
-    let authorized_voter = vote_pubkey;
+    let new_voter = Pubkey::new_unique();
+    let newer_voter = Pubkey::new_unique();
 
     // Two distinct BLS keypairs for rotation.
     let (bls_1, pop_1) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
@@ -664,7 +877,7 @@ fn test_bls_pubkey_rotation() {
         Instruction::new_with_bytes(
             id(),
             &wincode::serialize(&VoteInstruction::Authorize(
-                authorized_voter,
+                new_voter,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: bls_1,
                     bls_proof_of_possession: pop_1,
@@ -682,6 +895,10 @@ fn test_bls_pubkey_rotation() {
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1));
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &accounts[0].1),
+        vec![(0, vote_pubkey), (1, vote_pubkey), (3, new_voter)]
+    );
 
     // == Same epoch again ==
     // Epoch: 1
@@ -694,7 +911,7 @@ fn test_bls_pubkey_rotation() {
         Instruction::new_with_bytes(
             id(),
             &wincode::serialize(&VoteInstruction::Authorize(
-                authorized_voter,
+                newer_voter,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: bls_2,
                     bls_proof_of_possession: pop_2,
@@ -712,6 +929,10 @@ fn test_bls_pubkey_rotation() {
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &accounts[0].1),
+        vec![(0, vote_pubkey), (1, vote_pubkey), (3, new_voter)]
+    );
 
     // == New epoch ==
     // Epoch: 2
@@ -728,7 +949,7 @@ fn test_bls_pubkey_rotation() {
         Instruction::new_with_bytes(
             id(),
             &wincode::serialize(&VoteInstruction::Authorize(
-                authorized_voter,
+                newer_voter,
                 VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
                     bls_pubkey: bls_2,
                     bls_proof_of_possession: pop_2,
@@ -746,6 +967,15 @@ fn test_bls_pubkey_rotation() {
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_2)); // <-- Now BLS key 2
+    assert_eq!(
+        get_authorized_voters(&vote_pubkey, &accounts[0].1),
+        vec![
+            (1, vote_pubkey),
+            (2, vote_pubkey),
+            (3, new_voter),
+            (4, newer_voter),
+        ]
+    );
 }
 
 #[test]
