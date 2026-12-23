@@ -6,7 +6,7 @@ use {
         process_instruction_with_conformance_harness_and_cu_check,
     },
     solana_account::{Account, ReadableAccount, state_traits::StateMutWincode as _},
-    solana_clock::Clock,
+    solana_clock::{Clock, Epoch},
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
@@ -65,93 +65,294 @@ fn create_test_account_no_bls_key() -> (Pubkey, Account) {
     (vote_pubkey, account)
 }
 
+/// Authorize `new_voter` from `current_epoch`. `signer` may be the vote
+/// account itself, another key (passed as an extra signing account), or no
+/// one. `Authorize` targets `leader_schedule_epoch + 1`, so the clock is set
+/// to reach `target_epoch`.
+fn process_authorize_voter(
+    vote_pubkey: Pubkey,
+    vote_account: Account,
+    signer: Option<Pubkey>,
+    new_voter: Pubkey,
+    current_epoch: Epoch,
+    target_epoch: Epoch,
+    expected_result: Result<(), InstructionError>,
+) -> Account {
+    let clock = Clock {
+        epoch: current_epoch,
+        leader_schedule_epoch: target_epoch.checked_sub(1).unwrap(),
+        ..Clock::default()
+    };
+    let mut instruction_accounts = vec![
+        AccountMeta::new(vote_pubkey, signer == Some(vote_pubkey)),
+        AccountMeta::new_readonly(sysvar::clock::id(), false),
+    ];
+    let mut transaction_accounts = vec![
+        (vote_pubkey, vote_account),
+        (sysvar::clock::id(), create_sysvar_account(&clock)),
+    ];
+    if let Some(signer) = signer.filter(|signer| *signer != vote_pubkey) {
+        instruction_accounts.push(AccountMeta::new_readonly(signer, true));
+        transaction_accounts.push((signer, Account::default()));
+    }
+    let accounts = process_instruction_with_conformance_harness(
+        VoteProgramFeatures::default(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Authorize(new_voter, VoteAuthorize::Voter))
+                .unwrap(),
+            instruction_accounts,
+        ),
+        transaction_accounts,
+        expected_result,
+    );
+    accounts[0].1.clone()
+}
+
 #[test]
 fn test_authorize_voter() {
     let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
-    let authorized_voter_pubkey = solana_pubkey::new_rand();
-    let clock = Clock {
-        epoch: 1,
-        leader_schedule_epoch: 2,
-        ..Clock::default()
-    };
-    let clock_account = create_sysvar_account(&clock);
-    let instruction_data = wincode::serialize(&VoteInstruction::Authorize(
+    let authorized_voter_pubkey = Pubkey::new_unique();
+
+    // Fail - unsigned.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        None,
         authorized_voter_pubkey,
-        VoteAuthorize::Voter,
-    ))
-    .unwrap();
-
-    let mut transaction_accounts = vec![
-        (vote_pubkey, vote_account.clone()),
-        (sysvar::clock::id(), clock_account.clone()),
-        (authorized_voter_pubkey, Account::default()),
-    ];
-    let mut instruction_accounts = vec![
-        AccountMeta {
-            pubkey: vote_pubkey,
-            is_signer: true,
-            is_writable: true,
-        },
-        AccountMeta {
-            pubkey: sysvar::clock::id(),
-            is_signer: false,
-            is_writable: false,
-        },
-    ];
-
-    let features = VoteProgramFeatures::default();
-
-    // should fail, unsigned
-    instruction_accounts[0].is_signer = false;
-    process_instruction_with_conformance_harness(
-        features,
-        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
-        transaction_accounts.clone(),
+        1,
+        3,
         Err(InstructionError::MissingRequiredSignature),
     );
-    instruction_accounts[0].is_signer = true;
 
-    // should pass
-    let accounts = process_instruction_with_conformance_harness(
-        features,
-        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
-        transaction_accounts.clone(),
+    // Success.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        authorized_voter_pubkey,
+        1,
+        3,
         Ok(()),
     );
 
-    // should fail, already set an authorized voter earlier for leader_schedule_epoch == 2
-    transaction_accounts[0] = (vote_pubkey, accounts[0].1.clone());
-    process_instruction_with_conformance_harness(
-        features,
-        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
-        transaction_accounts.clone(),
+    // Fail - voter already set for the target epoch.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(vote_pubkey),
+        authorized_voter_pubkey,
+        1,
+        3,
         Err(VoteError::TooSoonToReauthorize.into()),
     );
 
-    // should pass, verify authorized_voter_pubkey can authorize authorized_voter_pubkey ;)
-    instruction_accounts[0].is_signer = false;
-    instruction_accounts.push(AccountMeta {
-        pubkey: authorized_voter_pubkey,
-        is_signer: true,
-        is_writable: false,
-    });
-    let clock = Clock {
-        // The authorized voter was set when leader_schedule_epoch == 2, so will
-        // take effect when epoch == 3
-        epoch: 3,
-        leader_schedule_epoch: 4,
-        ..Clock::default()
-    };
-    let clock_account = create_sysvar_account(&clock);
-    transaction_accounts[1] = (sysvar::clock::id(), clock_account);
-    process_instruction_with_conformance_harness(
-        features,
-        Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
-        transaction_accounts.clone(),
+    // Success - the new voter takes effect at epoch 3 and can authorize
+    // itself.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(authorized_voter_pubkey),
+        authorized_voter_pubkey,
+        3,
+        5,
         Ok(()),
     );
-    instruction_accounts[0].is_signer = true;
-    instruction_accounts.pop();
+}
+
+#[test]
+fn test_authorize_voter_rotation() {
+    let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
+    let original_voter = vote_pubkey;
+    let epoch_offset = 15;
+
+    let new_voter = Pubkey::new_unique();
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        new_voter,
+        0,
+        epoch_offset,
+        Ok(()),
+    );
+
+    // Fail - voter already set for the target epoch.
+    process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(vote_pubkey),
+        new_voter,
+        0,
+        epoch_offset,
+        Err(VoteError::TooSoonToReauthorize.into()),
+    );
+
+    // Setting the same voter again for a later epoch succeeds.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        new_voter,
+        2,
+        2 + epoch_offset,
+        Ok(()),
+    );
+
+    let new_voter2 = Pubkey::new_unique();
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        new_voter2,
+        3,
+        3 + epoch_offset,
+        Ok(()),
+    );
+
+    let new_voter3 = Pubkey::new_unique();
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        new_voter3,
+        6,
+        6 + epoch_offset,
+        Ok(()),
+    );
+
+    // Rotate back to the original voter.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        original_voter,
+        9,
+        9 + epoch_offset,
+        Ok(()),
+    );
+
+    let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+    let authorized_voters = &vote_state.as_ref_v4().authorized_voters;
+    for epoch in 9..epoch_offset {
+        assert_eq!(
+            authorized_voters.get_authorized_voter(epoch),
+            Some(original_voter)
+        );
+    }
+    for epoch in epoch_offset..3 + epoch_offset {
+        assert_eq!(
+            authorized_voters.get_authorized_voter(epoch),
+            Some(new_voter)
+        );
+    }
+    for epoch in 3 + epoch_offset..6 + epoch_offset {
+        assert_eq!(
+            authorized_voters.get_authorized_voter(epoch),
+            Some(new_voter2)
+        );
+    }
+    for epoch in 6 + epoch_offset..9 + epoch_offset {
+        assert_eq!(
+            authorized_voters.get_authorized_voter(epoch),
+            Some(new_voter3)
+        );
+    }
+    for epoch in 9 + epoch_offset..=10 + epoch_offset {
+        assert_eq!(
+            authorized_voters.get_authorized_voter(epoch),
+            Some(original_voter)
+        );
+    }
+
+    // A voter may be scheduled for an epoch earlier than an existing one.
+    {
+        let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
+        let voter_a = Pubkey::new_unique();
+        let voter_b = Pubkey::new_unique();
+
+        let vote_account = process_authorize_voter(
+            vote_pubkey,
+            vote_account,
+            Some(vote_pubkey),
+            voter_a,
+            0,
+            10,
+            Ok(()),
+        );
+        let vote_account = process_authorize_voter(
+            vote_pubkey,
+            vote_account,
+            Some(vote_pubkey),
+            voter_b,
+            0,
+            5,
+            Ok(()),
+        );
+
+        let vote_state = deserialize_vote_state_for_test(vote_account.data(), &vote_pubkey);
+        let authorized_voters = &vote_state.as_ref_v4().authorized_voters;
+        assert_eq!(authorized_voters.get_authorized_voter(5), Some(voter_b));
+        assert_eq!(authorized_voters.get_authorized_voter(10), Some(voter_a));
+    }
+}
+
+#[test]
+fn test_authorized_voter_is_locked_within_epoch() {
+    let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
+    let original_voter = vote_pubkey;
+    let new_voter = Pubkey::new_unique();
+
+    // Fail - the current epoch's voter is locked, even if none has been
+    // explicitly set for it.
+    let failed_vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account.clone(),
+        Some(vote_pubkey),
+        new_voter,
+        1,
+        1,
+        Err(VoteError::TooSoonToReauthorize.into()),
+    );
+    let vote_state = deserialize_vote_state_for_test(failed_vote_account.data(), &vote_pubkey);
+    assert_eq!(
+        vote_state
+            .as_ref_v4()
+            .authorized_voters
+            .get_authorized_voter(1),
+        Some(original_voter)
+    );
+
+    // Success - a future epoch is not locked.
+    let vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        new_voter,
+        1,
+        2,
+        Ok(()),
+    );
+
+    // Fail - the current epoch's voter is locked, even if it was only
+    // carried forward from an earlier epoch.
+    let failed_vote_account = process_authorize_voter(
+        vote_pubkey,
+        vote_account,
+        Some(vote_pubkey),
+        original_voter,
+        3,
+        3,
+        Err(VoteError::TooSoonToReauthorize.into()),
+    );
+    let vote_state = deserialize_vote_state_for_test(failed_vote_account.data(), &vote_pubkey);
+    assert_eq!(
+        vote_state
+            .as_ref_v4()
+            .authorized_voters
+            .get_authorized_voter(3),
+        Some(new_voter)
+    );
 }
 
 #[test]
