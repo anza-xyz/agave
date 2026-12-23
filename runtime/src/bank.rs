@@ -660,7 +660,7 @@ impl PartialEq for Bank {
             transaction_error_count: _,
             transaction_entries_count: _,
             transactions_per_entry_max: _,
-            entry_bytes_consumed: _,
+            entry_bytes_budget: _,
             tick_height,
             signature_count,
             capitalization,
@@ -867,8 +867,8 @@ pub struct Bank {
     /// The max number of transaction in an entry in this slot
     transactions_per_entry_max: AtomicU64,
 
-    /// The number of entry bytes reserved for recording in this slot.
-    entry_bytes_consumed: EntryBytesBudget,
+    /// Budget for the entry bytes this bank can reserve for recording.
+    entry_bytes_budget: EntryBytesBudget,
 
     /// Bank tick height
     tick_height: AtomicU64,
@@ -1234,7 +1234,7 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+            entry_bytes_budget: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::default(),
             signature_count: AtomicU64::default(),
             capitalization: AtomicU64::default(),
@@ -1488,7 +1488,7 @@ impl Bank {
             transaction_error_count: AtomicU64::new(0),
             transaction_entries_count: AtomicU64::new(0),
             transactions_per_entry_max: AtomicU64::new(0),
-            entry_bytes_consumed: EntryBytesBudget::new(parent.entry_bytes_budget().slot_limit()),
+            entry_bytes_budget: EntryBytesBudget::new(parent.max_entry_bytes_per_slot()),
             // we will .clone_with_epoch() this soon after stake data update; so just .clone() for now
             stakes_cache,
             epoch_stakes,
@@ -1981,6 +1981,14 @@ impl Bank {
         self
     }
 
+    pub fn with_entry_bytes_already_used(mut self, entry_bytes_already_used: u64) -> Self {
+        let bank_limit = self
+            .max_entry_bytes_per_slot()
+            .saturating_sub(entry_bytes_already_used);
+        self.entry_bytes_budget = EntryBytesBudget::new(bank_limit);
+        self
+    }
+
     /// Like `new_from_parent` but additionally:
     /// * Doesn't assume that the parent is anywhere near `slot`, parent could be millions of slots
     ///   in the past
@@ -2223,7 +2231,7 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+            entry_bytes_budget: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::new(fields.tick_height),
             signature_count: AtomicU64::new(fields.signature_count),
             capitalization: AtomicU64::new(fields.capitalization),
@@ -5117,7 +5125,7 @@ impl Bank {
             );
         }
         assert_eq!(
-            self.entry_bytes_budget().slot_limit(),
+            self.entry_bytes_budget().bank_limit(),
             params.max_entry_bytes_per_slot(),
             "snapshot slot-time entry byte budget mismatch"
         );
@@ -5126,7 +5134,7 @@ impl Bank {
     /// Applies slot-time changes for runtime-only fields. This function is
     /// expected to be idempotent.
     fn apply_slot_time_runtime_changes(&mut self) {
-        self.entry_bytes_consumed =
+        self.entry_bytes_budget =
             EntryBytesBudget::new(self.current_slot_params().max_entry_bytes_per_slot());
         self.apply_cost_tracker_limits_for_active_features();
         self.apply_partitioned_epoch_rewards_config_for_active_features();
@@ -5395,11 +5403,11 @@ impl Bank {
     }
 
     pub fn max_entry_bytes_per_slot(&self) -> u64 {
-        self.entry_bytes_budget().slot_limit()
+        self.current_slot_params().max_entry_bytes_per_slot()
     }
 
     pub fn entry_bytes_budget(&self) -> &EntryBytesBudget {
-        &self.entry_bytes_consumed
+        &self.entry_bytes_budget
     }
 
     fn increment_transaction_count(&self, tx_count: u64) {

@@ -424,7 +424,7 @@ impl Consumer {
             bank.entry_bytes_budget()
                 .reserve(entry_bytes)
                 .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::RecordRejected,
+                    EntryBytesReserveError::ExceedsBankLimit => PohRecorderError::RecordRejected,
                 });
         let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
             self.transaction_recorder

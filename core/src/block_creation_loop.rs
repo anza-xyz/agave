@@ -1436,17 +1436,11 @@ fn create_and_insert_leader_bank(
         ctx.rpc_subscriptions.as_deref(),
         &ctx.slot_status_notifier,
     )
-    .mark_leader_bank();
-
+    .mark_leader_bank()
     // A sad leader handover recreates the bank for the same slot, but the entries emitted before
-    // the UpdateParent marker still occupy shreds in that slot. Preserve their reservations before
-    // exposing the replacement bank to BankingStage.
-    tpu_bank
-        .entry_bytes_budget()
-        .reserve(entry_bytes_consumed)
-        .expect(
-            "No feature flag could have been activated in this same slot to cause reserve to fail",
-        );
+    // the UpdateParent marker still occupy shreds in that slot. Leave them out of the replacement
+    // bank's budget before exposing it to BankingStage.
+    .with_entry_bytes_already_used(entry_bytes_consumed);
 
     // Insertion waits synchronously for ReplayStage, which may be waiting to quiesce this parent.
     drop(parent_execution_guard);
@@ -2165,7 +2159,9 @@ mod tests {
         assert_eq!(new_bank.parent_slot(), new_parent_slot);
         assert_eq!(
             new_bank.entry_bytes_budget().consumed(),
-            ENTRY_BYTES_CONSUMED_BEFORE_HANDOVER
+            0,
+            "no entry bytes should have been consumed for the _new_ bank created due to the sad \
+             leader handover"
         );
         assert!(
             new_bank
@@ -2224,6 +2220,14 @@ mod tests {
         assert_eq!(rescheduled.len(), 2);
         assert!(rescheduled.contains(&accumulated_tx));
         assert!(rescheduled.contains(&drained_tx));
+
+        let child_bank =
+            Bank::new_from_parent(new_bank.clone(), SlotLeader::new_unique(), leader_slot + 1);
+        assert_eq!(
+            child_bank.entry_bytes_budget().bank_limit(),
+            child_bank.max_entry_bytes_per_slot(),
+            "bytes used before the handover should not reduce the next slot's budget"
+        );
 
         drop(leader_window_info_sender);
     }
