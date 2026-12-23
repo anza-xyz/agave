@@ -60,6 +60,10 @@ pub struct ReservedRecord {
 // Slot header, optional UpdateParent, footer, and final tick.
 const RESERVED_FEC_SETS: u32 = 4;
 
+// Maximum padding in the last FEC set, in percent, for batches of 1, 2, ... sets.
+// The first set beyond the table forces a flush.
+const MAX_TAIL_PADDING_PCT: &[u64] = &[5, 10, 15];
+
 fn fec_sets_per_slot(bank: &Bank) -> u32 {
     let data_sets = bank.max_data_shreds_per_slot() / DATA_SHREDS_PER_FEC_BLOCK as u32;
     let code_sets = bank.max_code_shreds_per_slot() / CODING_SHREDS_PER_FEC_BLOCK as u32;
@@ -343,7 +347,10 @@ mod channel_state {
         atomic::{AtomicU64, Ordering},
     };
     use {
-        super::{EntryByteBudget, Record, RecordSenderError, ReservedRecord, Sequence},
+        super::{
+            EntryByteBudget, MAX_TAIL_PADDING_PCT, Record, RecordSenderError, ReservedRecord,
+            Sequence,
+        },
         solana_runtime::bank::BankId,
     };
 
@@ -427,7 +434,9 @@ mod channel_state {
                 }
                 let sealed = ReservationState(
                     state.0
-                        & !(ReservationState::FULLNESS_MASK << ReservationState::FULLNESS_SHIFT),
+                        & !(ReservationState::FULLNESS_MASK << ReservationState::FULLNESS_SHIFT)
+                        & !(ReservationState::BATCH_SETS_MASK
+                            << ReservationState::BATCH_SETS_SHIFT),
                 );
                 match self.try_update(state, sealed) {
                     Ok(()) => return Some(state.sequence()),
@@ -486,8 +495,8 @@ mod channel_state {
     /// Credits return on ordered delivery. FEC sets are spent for the lifetime of the slot.
     ///
     /// ```text
-    /// | 63       | 62..58 | 57..47           | 46                 | 45..31       | 30..20        | 19..10   | 9..0    |
-    /// | shutdown | unused | initial FEC sets | worker ended batch | FEC fullness | FEC sets left | sequence | credits |
+    /// | 63       | 62..58     | 57..47           | 46                 | 45..31       | 30..20        | 19..10   | 9..0    |
+    /// | shutdown | batch sets | initial FEC sets | worker ended batch | FEC fullness | FEC sets left | sequence | credits |
     /// ```
     #[derive(Clone, Copy, Debug)]
     pub(super) struct ReservationState(u64);
@@ -502,6 +511,8 @@ mod channel_state {
         const FEC_SETS_MASK: u64 = (1 << 11) - 1;
         const FULLNESS_SHIFT: u32 = Self::FEC_SETS_SHIFT + 11;
         const FULLNESS_MASK: u64 = (1 << 15) - 1;
+        const BATCH_SETS_SHIFT: u32 = 58;
+        const BATCH_SETS_MASK: u64 = (Self::SHUTDOWN_BIT - 1) >> Self::BATCH_SETS_SHIFT;
         const INITIAL_FEC_SETS_SHIFT: u32 = 47;
         const WORKER_ENDED_BATCH_BIT: u64 = 1 << 46;
 
@@ -514,6 +525,7 @@ mod channel_state {
                 allowed_insertions
                     | ((sequence.0 as u64) << Self::SEQUENCE_SHIFT)
                     | (fec.remaining_sets << Self::FEC_SETS_SHIFT)
+                    | (fec.batch_sets << Self::BATCH_SETS_SHIFT)
                     | (fec.fullness << Self::FULLNESS_SHIFT)
                     | (fec.initial_sets << Self::INITIAL_FEC_SETS_SHIFT),
             )
@@ -545,6 +557,7 @@ mod channel_state {
             FecBudget {
                 initial_sets: (self.0 >> Self::INITIAL_FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
                 remaining_sets: (self.0 >> Self::FEC_SETS_SHIFT) & Self::FEC_SETS_MASK,
+                batch_sets: (self.0 >> Self::BATCH_SETS_SHIFT) & Self::BATCH_SETS_MASK,
                 fullness: (self.0 >> Self::FULLNESS_SHIFT) & Self::FULLNESS_MASK,
             }
         }
@@ -580,6 +593,8 @@ mod channel_state {
         // Fixed at restart so a replacement bank paces only the sets it inherited.
         initial_sets: u64,
         remaining_sets: u64,
+        // Sets charged to the open batch, including its partially filled set.
+        batch_sets: u64,
         // Bytes used in the last charged set, or zero at a batch boundary.
         fullness: u64,
     }
@@ -587,10 +602,25 @@ mod channel_state {
     impl FecBudget {
         const SET_BYTES: u64 = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
 
+        // Convert the policy to byte thresholds once at compile time.
+        const MAX_TAIL_PADDING_BYTES: [u64; MAX_TAIL_PADDING_PCT.len()] = {
+            let mut thresholds = [0; MAX_TAIL_PADDING_PCT.len()];
+            assert!(thresholds.len() as u64 <= ReservationState::BATCH_SETS_MASK);
+            let mut i = 0;
+            while i < thresholds.len() {
+                let pct = MAX_TAIL_PADDING_PCT[i];
+                assert!(pct < 100);
+                thresholds[i] = Self::SET_BYTES * pct / 100;
+                i += 1;
+            }
+            thresholds
+        };
+
         fn new(remaining_sets: u64) -> Self {
             Self {
                 initial_sets: remaining_sets,
                 remaining_sets,
+                batch_sets: 0,
                 fullness: 0,
             }
         }
@@ -608,15 +638,15 @@ mod channel_state {
                 .checked_sub(additional_sets)
                 .ok_or(RecordSenderError::FecLimitReached)?;
             let tail = bytes % Self::SET_BYTES;
-            // Close the batch when padding costs less than 5% of a set.
-            let fullness = if Self::SET_BYTES - tail < Self::SET_BYTES / 20 {
-                0
-            } else {
-                tail
-            };
+            let batch_sets = self.batch_sets + additional_sets;
+            let close = tail == 0
+                || Self::MAX_TAIL_PADDING_BYTES
+                    .get(batch_sets as usize - 1)
+                    .is_none_or(|&max_padding| Self::SET_BYTES - tail <= max_padding);
             Ok(Self {
                 remaining_sets,
-                fullness,
+                batch_sets: if close { 0 } else { batch_sets },
+                fullness: if close { 0 } else { tail },
                 ..self
             })
         }
@@ -734,6 +764,48 @@ mod tests {
                 .eq((1..capacity).map(|i| first.record.entry_bytes + i))
         );
         assert!(receiver.is_safe_to_restart());
+    }
+
+    #[test]
+    fn test_progressive_batch_thresholds() {
+        let (sender, mut receiver) = record_channels(false);
+        let bank_id = BankId::FIRST;
+        restart_for_test(&mut receiver, bank_id);
+        let set_bytes = solana_ledger::shred::get_data_shred_bytes_per_batch_typical();
+        let send = |entry_bytes| {
+            let mut record = test_record(bank_id, 1);
+            record.entry_bytes = entry_bytes;
+            sender.try_send(record).unwrap();
+        };
+
+        // A timer flush must reset the count before the next batch.
+        send(256);
+        assert!(!receiver.try_recv().unwrap().ends_batch);
+        assert!(receiver.end_open_batch());
+
+        for (i, &padding_pct) in MAX_TAIL_PADDING_PCT.iter().enumerate() {
+            let sets = i as u64 + 1;
+            let before = sender.entry_byte_budget().remaining;
+            let min_tail = (set_bytes * (100 - padding_pct)).div_ceil(100);
+            let threshold = (sets - 1) * set_bytes + min_tail;
+            // Include the batch length prefix and stop one byte short.
+            send(threshold - 8 - 1);
+            assert!(!receiver.try_recv().unwrap().ends_batch);
+            send(1);
+            assert!(receiver.try_recv().unwrap().ends_batch);
+            assert_eq!(
+                sender.entry_byte_budget().remaining,
+                before - sets * set_bytes
+            );
+        }
+
+        // Keep the padding above every threshold until the first unlisted set.
+        send(256);
+        for _ in MAX_TAIL_PADDING_PCT {
+            assert!(!receiver.try_recv().unwrap().ends_batch);
+            send(set_bytes);
+        }
+        assert!(receiver.try_recv().unwrap().ends_batch);
     }
 
     #[test]
