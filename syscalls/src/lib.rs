@@ -43,6 +43,7 @@ use {
     },
     solana_sha256_hasher::Hasher,
     solana_sha512_hasher as sha512,
+    solana_svm_callback::LeaderInfo,
     solana_svm_feature_set::SVMFeatureSet,
     solana_svm_log_collector::{ic_logger_msg, ic_msg},
     solana_svm_type_overrides::sync::Arc,
@@ -327,6 +328,7 @@ pub fn create_program_runtime_environment(
     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
+    let enable_get_leaders_syscall = feature_set.enable_get_leaders_syscall;
     #[cfg(feature = "dev-context-only-utils")]
     let min_sbpf_version =
         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
@@ -515,6 +517,14 @@ pub fn create_program_runtime_environment(
 
     // Log data
     SyscallLogData::register(&mut result, "sol_log_data")?;
+
+    // Get Leaders
+    register_feature_gated_function!(
+        result,
+        enable_get_leaders_syscall,
+        "sol_get_leaders",
+        SyscallGetLeaders
+    )?;
 
     Ok(ProgramRuntimeEnvironment::from(result))
 }
@@ -2814,6 +2824,68 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetEpochStake {
     }
 }
 
+/// Get the leaders of the current slot.
+pub struct SyscallGetLeaders {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetLeaders {
+    type Error = Error;
+    fn rust(
+        invoke_context: &mut InvokeContext<'_, '_>,
+        result_addr: u64,
+        max_len: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Error> {
+        // SIMD-0558 fixes the number of leaders per slot at one.
+        let leaders = [invoke_context.get_leader_info()];
+        let leader_count = leaders.len() as u64;
+        let write_count = max_len.min(leader_count);
+
+        // As specified by SIMD-0558:
+        //
+        // Compute units:
+        //
+        // ```
+        // sysvar_base + max(
+        //     mem_op_base,
+        //     floor(size_of::<LeaderInfo>() * write_count / cpi_bytes_per_unit),
+        // )
+        // ```
+        let compute_cost = invoke_context.get_execution_cost();
+        let compute_units = compute_cost.sysvar_base_cost.saturating_add(
+            (size_of::<LeaderInfo>() as u64)
+                .saturating_mul(write_count)
+                .checked_div(compute_cost.cpi_bytes_per_unit)
+                .unwrap_or(u64::MAX)
+                .max(compute_cost.mem_op_base_cost),
+        );
+        invoke_context.consume_checked(compute_units)?;
+
+        let abi = invoke_context.abi();
+        if abi == ABI::V0 {
+            return Err(SyscallError::UnalignedPointer.into());
+        }
+
+        // Applies even when nothing will be written.
+        if result_addr >= ebpf::MM_INPUT_START {
+            return Err(SyscallError::InvalidPointer.into());
+        }
+
+        translate_mut!(
+            invoke_context,
+            abi,
+            let result: (&mut [MaybeUninit<LeaderInfo>]) = map(result_addr, write_count)?;
+        );
+        // `result` holds `write_count` entries, so this stops at `max_len`.
+        for (entry, leader) in result.iter_mut().zip(leaders) {
+            entry.write(leader);
+        }
+
+        // Not `write_count`: callers detect truncation from this.
+        Ok(leader_count)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 #[allow(clippy::indexing_slicing)]
@@ -5020,6 +5092,113 @@ mod tests {
 
             assert_eq!(restart_from_buf, src_restart);
             assert!(are_bytes_equal(&restart_from_buf, &clean_restart));
+        }
+    }
+
+    const LEADER_INFO: LeaderInfo = LeaderInfo {
+        identity: Pubkey::new_from_array([1; 32]),
+        vote: Pubkey::new_from_array([2; 32]),
+    };
+    const GET_LEADERS_RESULT_VA: u64 = 0x100000000;
+
+    /// Calls `sol_get_leaders` with room for two entries mapped at
+    /// `GET_LEADERS_RESULT_VA`. Returns the syscall result, the mapped entries
+    /// and the compute units left over.
+    fn call_get_leaders(
+        result_addr: u64,
+        max_len: u64,
+        writable: bool,
+        compute_units: u64,
+    ) -> (Result<u64, Error>, [LeaderInfo; 2], u64) {
+        struct MockCallback {}
+        impl InvokeContextCallback for MockCallback {
+            fn get_leader_info(&self) -> LeaderInfo {
+                LEADER_INFO
+            }
+        }
+
+        let config = Config::default();
+        let sysvar_cache = Arc::<SysvarCache>::default();
+        with_mock_invoke_context!(invoke_context, transaction_context, vec![]);
+        let feature_set = SVMFeatureSet::default();
+        let program_runtime_environments = ProgramRuntimeEnvironments::mock();
+        invoke_context.environment_config = EnvironmentConfig::new(
+            Hash::default(),
+            0,
+            &MockCallback {},
+            &feature_set,
+            &program_runtime_environments,
+            &sysvar_cache,
+        );
+        invoke_context.mock_set_remaining(compute_units);
+
+        let mut entries = [LeaderInfo::default(); 2];
+        let region = if writable {
+            MemoryRegion::new(bytes_of_slice_mut(&mut entries), GET_LEADERS_RESULT_VA)
+        } else {
+            MemoryRegion::new(bytes_of_slice(&entries), GET_LEADERS_RESULT_VA)
+        };
+        let memory_mapping =
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let result = SyscallGetLeaders::rust(&mut invoke_context, result_addr, max_len, 0, 0, 0);
+        let remaining = invoke_context.get_remaining();
+        (result, entries, remaining)
+    }
+
+    // The leader count is returned regardless of `max_len`, and never more than
+    // one entry is written.
+    #[test_case(0, [LeaderInfo::default(), LeaderInfo::default()]; "query length only")]
+    #[test_case(1, [LEADER_INFO, LeaderInfo::default()]; "exact")]
+    #[test_case(2, [LEADER_INFO, LeaderInfo::default()]; "spare room")]
+    #[test_case(u64::MAX, [LEADER_INFO, LeaderInfo::default()]; "max len does not overflow")]
+    fn test_syscall_get_leaders(max_len: u64, expected_entries: [LeaderInfo; 2]) {
+        // The value SIMD-0558 quotes for the default cost table.
+        let (result, entries, remaining) =
+            call_get_leaders(GET_LEADERS_RESULT_VA, max_len, true, 110);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(entries, expected_entries);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn test_syscall_get_leaders_errors() {
+        // Compute units are consumed before the address is looked at.
+        let (result, entries, _) = call_get_leaders(ebpf::MM_INPUT_START, 1, true, 109);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+        assert_eq!(entries, [LeaderInfo::default(); 2]);
+
+        // The input region is rejected even when nothing would be written.
+        for max_len in [0, 1] {
+            let (result, ..) = call_get_leaders(ebpf::MM_INPUT_START, max_len, true, 110);
+            assert_matches!(
+                result,
+                Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::InvalidPointer
+            );
+        }
+
+        // Unmapped, read-only, and running off the end of the region.
+        let last_byte = GET_LEADERS_RESULT_VA + 2 * size_of::<LeaderInfo>() as u64 - 1;
+        for (result_addr, writable) in
+            [(0, true), (GET_LEADERS_RESULT_VA, false), (last_byte, true)]
+        {
+            let (result, entries, _) = call_get_leaders(result_addr, 1, writable, 110);
+            assert_access_violation!(result, result_addr, size_of::<LeaderInfo>() as u64);
+            assert_eq!(entries, [LeaderInfo::default(); 2]);
+
+            // With nothing to write, the same addresses are never accessed, and
+            // only the base cost is charged.
+            let compute_cost = SVMTransactionExecutionCost::default();
+            let base_cost = compute_cost.sysvar_base_cost + compute_cost.mem_op_base_cost;
+            let (result, _, remaining) = call_get_leaders(result_addr, 0, writable, 1_000);
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(1_000 - remaining, base_cost);
         }
     }
 
