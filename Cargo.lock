@@ -11529,6 +11529,7 @@ dependencies = [
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
+ "solana-nullable",
  "solana-packet",
  "solana-program-runtime",
  "solana-pubkey 4.4.0",
