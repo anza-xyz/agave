@@ -19,16 +19,14 @@ use {
                 transaction_state_container::StateContainer,
             },
         },
+        record_channels::{EntryByteBudget, RecordSender},
         validator::SchedulerPacing,
     },
     agave_banking_stage_ingress_types::SchedulerPriorityFloor,
     solana_clock::DEFAULT_MS_PER_SLOT,
     solana_cost_model::cost_tracker::{SharedAllocatedAccountsDataSize, SharedBlockCost},
     solana_measure::measure_us,
-    solana_runtime::{
-        bank::{BankId, entry_bytes_budget::EntryBytesBudget},
-        bank_forks::SharableBanks,
-    },
+    solana_runtime::{bank::BankId, bank_forks::SharableBanks},
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     std::{
         num::{NonZeroU64, Saturating},
@@ -153,6 +151,7 @@ where
     /// Exit signal for the scheduler thread.
     exit: Arc<AtomicBool>,
     config: SchedulerConfig,
+    record_sender: RecordSender,
     /// Decision maker for determining what should be done with transactions.
     decision_maker: DecisionMaker,
     receive_and_buffer: R,
@@ -188,6 +187,7 @@ where
     pub fn new(
         exit: Arc<AtomicBool>,
         config: SchedulerConfig,
+        record_sender: RecordSender,
         decision_maker: DecisionMaker,
         receive_and_buffer: R,
         sharable_banks: SharableBanks,
@@ -201,6 +201,7 @@ where
         Self {
             exit,
             config,
+            record_sender,
             decision_maker,
             receive_and_buffer,
             sharable_banks,
@@ -369,7 +370,7 @@ where
             BufferedPacketsDecision::Consume(bank) => {
                 let scheduling_budget = cost_pacer
                     .expect("cost pacer must be set for Consume")
-                    .scheduling_budget(now, bank.entry_bytes_budget());
+                    .scheduling_budget(now, self.record_sender.entry_byte_budget());
                 let (scheduling_summary, schedule_time_us) = measure_us!(self.scheduler.schedule(
                     &mut self.container,
                     bank.slot(),
@@ -597,10 +598,10 @@ impl CostPacer {
     fn scheduling_budget(
         &self,
         current_time: &Instant,
-        entry_bytes_budget: &EntryBytesBudget,
+        entry_bytes: EntryByteBudget,
     ) -> SchedulingBudget {
         let elapsed = current_time.saturating_duration_since(self.detection_time);
-        let entry_bytes_limit = entry_bytes_budget.slot_limit();
+        let consumed_entry_bytes = entry_bytes.initial.saturating_sub(entry_bytes.remaining);
         let (block_target, allocation_target, entry_bytes_target) = match self.fill_time {
             Some(fill_time) if elapsed < fill_time => {
                 // Pace the budgets linearly at millisecond granularity.
@@ -613,19 +614,20 @@ impl CostPacer {
                     self.allocation_limit
                         .saturating_div(fill_millis)
                         .saturating_mul(elapsed_millis),
-                    entry_bytes_limit
+                    entry_bytes
+                        .initial
                         .saturating_div(fill_millis)
                         .saturating_mul(elapsed_millis),
                 )
             }
-            _ => (self.block_limit, self.allocation_limit, entry_bytes_limit),
+            _ => (self.block_limit, self.allocation_limit, entry_bytes.initial),
         };
 
         SchedulingBudget {
             compute_units: block_target.saturating_sub(self.shared_block_cost.load()),
             allocated_accounts_data_size: allocation_target
                 .saturating_sub(self.shared_allocation.load()),
-            entry_bytes: entry_bytes_target.saturating_sub(entry_bytes_budget.consumed()),
+            entry_bytes: entry_bytes_target.saturating_sub(consumed_entry_bytes),
         }
     }
 }
@@ -687,14 +689,16 @@ mod tests {
             fill_time: Some(Duration::from_millis(100)),
         };
 
-        let entry_bytes_budget = EntryBytesBudget::new(10_000);
-        entry_bytes_budget.reserve(1_000).unwrap();
+        let entry_bytes = EntryByteBudget {
+            initial: 10_000,
+            remaining: 9_000,
+        };
         assert_eq!(
-            pacer.scheduling_budget(&now, &entry_bytes_budget),
+            pacer.scheduling_budget(&now, entry_bytes),
             SchedulingBudget::default(),
         );
         assert_eq!(
-            pacer.scheduling_budget(&(now + Duration::from_millis(50)), &entry_bytes_budget),
+            pacer.scheduling_budget(&(now + Duration::from_millis(50)), entry_bytes),
             SchedulingBudget {
                 compute_units: 50,
                 allocated_accounts_data_size: 300,
@@ -707,14 +711,11 @@ mod tests {
             entry_bytes: 9_000,
         };
         assert_eq!(
-            pacer.scheduling_budget(&(now + Duration::from_millis(100)), &entry_bytes_budget),
+            pacer.scheduling_budget(&(now + Duration::from_millis(100)), entry_bytes),
             full_budget,
         );
         pacer.fill_time = None;
-        assert_eq!(
-            pacer.scheduling_budget(&now, &entry_bytes_budget),
-            full_budget,
-        );
+        assert_eq!(pacer.scheduling_budget(&now, entry_bytes), full_budget,);
     }
 
     #[test]
@@ -816,6 +817,8 @@ mod tests {
         let (consume_work_senders, consume_work_receivers) = create_channels(num_threads);
         let (finished_consume_work_sender, finished_consume_work_receiver) = bounded(1024);
 
+        let (record_sender, mut record_receiver) = crate::record_channels::record_channels(false);
+        record_receiver.restart(&bank);
         let test_frame = TestFrame {
             bank,
             bank_forks: bank_forks.clone(),
@@ -835,6 +838,7 @@ mod tests {
         let scheduler_controller = SchedulerController::new(
             exit,
             SchedulerConfig::default(),
+            record_sender,
             decision_maker,
             receive_and_buffer,
             bank_forks.read().unwrap().sharable_banks(),
