@@ -59,20 +59,12 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn set_new_authorized_voter<F>(
+    pub(crate) fn set_new_authorized_voter(
         &mut self,
         authorized_pubkey: &Pubkey,
-        current_epoch: Epoch,
         target_epoch: Epoch,
         bls_pubkey: Option<&[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]>,
-        verify: F,
-    ) -> Result<(), InstructionError>
-    where
-        F: Fn(Pubkey) -> Result<(), InstructionError>,
-    {
-        let epoch_authorized_voter = self.get_and_update_authorized_voter(current_epoch)?;
-        verify(epoch_authorized_voter)?;
-
+    ) -> Result<(), InstructionError> {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => {
                 // The offset in slots `n` on which the target_epoch
@@ -378,35 +370,41 @@ mod tests {
     ) {
         let new_voter = Pubkey::new_unique();
         // Set a new authorized voter
+        vote_state.get_and_update_authorized_voter(0).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter, 0, epoch_offset, None, |_| Ok(()))
+            .set_new_authorized_voter(&new_voter, epoch_offset, None)
             .unwrap();
 
         // Trying to set authorized voter for same epoch again should fail
+        vote_state.get_and_update_authorized_voter(0).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(&new_voter, 0, epoch_offset, None, |_| Ok(())),
+            vote_state.set_new_authorized_voter(&new_voter, epoch_offset, None),
             Err(VoteError::TooSoonToReauthorize.into())
         );
 
         // Setting the same authorized voter again should succeed
+        vote_state.get_and_update_authorized_voter(2).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter, 2, 2 + epoch_offset, None, |_| Ok(()))
+            .set_new_authorized_voter(&new_voter, 2 + epoch_offset, None)
             .unwrap();
 
         // Set a third and fourth authorized voter
         let new_voter2 = Pubkey::new_unique();
+        vote_state.get_and_update_authorized_voter(3).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter2, 3, 3 + epoch_offset, None, |_| Ok(()))
+            .set_new_authorized_voter(&new_voter2, 3 + epoch_offset, None)
             .unwrap();
 
         let new_voter3 = Pubkey::new_unique();
+        vote_state.get_and_update_authorized_voter(6).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter3, 6, 6 + epoch_offset, None, |_| Ok(()))
+            .set_new_authorized_voter(&new_voter3, 6 + epoch_offset, None)
             .unwrap();
 
         // Check can set back to original voter
+        vote_state.get_and_update_authorized_voter(9).unwrap();
         vote_state
-            .set_new_authorized_voter(&original_voter, 9, 9 + epoch_offset, None, |_| Ok(()))
+            .set_new_authorized_voter(&original_voter, 9 + epoch_offset, None)
             .unwrap();
 
         // Run with these voters for a while, check the ranges of authorized
@@ -474,12 +472,12 @@ mod tests {
                 ..Default::default()
             };
             let mut handler = VoteStateHandler::new_v4(v4);
+            handler.get_and_update_authorized_voter(0).unwrap();
             handler
-                .set_new_authorized_voter(&voter_a, 0, 10, None, |_| Ok(()))
+                .set_new_authorized_voter(&voter_a, 10, None)
                 .unwrap();
-            handler
-                .set_new_authorized_voter(&voter_b, 0, 5, None, |_| Ok(()))
-                .unwrap();
+            handler.get_and_update_authorized_voter(0).unwrap();
+            handler.set_new_authorized_voter(&voter_b, 5, None).unwrap();
         }
     }
 
@@ -491,8 +489,9 @@ mod tests {
         // voter within the same epoch, even if none has been
         // explicitly set before
         let new_voter = Pubkey::new_unique();
+        vote_state.get_and_update_authorized_voter(1).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(&new_voter, 1, 1, None, |_| Ok(())),
+            vote_state.set_new_authorized_voter(&new_voter, 1, None),
             Err(VoteError::TooSoonToReauthorize.into())
         );
         assert_eq!(
@@ -500,15 +499,17 @@ mod tests {
             Some(*original_voter)
         );
         // Set a new authorized voter for a future epoch
+        vote_state.get_and_update_authorized_voter(1).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(&new_voter, 1, 2, None, |_| Ok(())),
+            vote_state.set_new_authorized_voter(&new_voter, 2, None),
             Ok(())
         );
         // Test that it's not possible to set a new authorized
         // voter within the same epoch, even if none has been
         // explicitly set before
+        vote_state.get_and_update_authorized_voter(3).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(original_voter, 3, 3, None, |_| Ok(())),
+            vote_state.set_new_authorized_voter(original_voter, 3, None),
             Err(VoteError::TooSoonToReauthorize.into())
         );
         assert_eq!(
@@ -612,8 +613,9 @@ mod tests {
 
         // Set an authorized voter change at epoch 9.
         let new_authorized_voter = Pubkey::new_unique();
+        vote_state.get_and_update_authorized_voter(7).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_authorized_voter, 7, 9, None, |_| Ok(()))
+            .set_new_authorized_voter(&new_authorized_voter, 9, None)
             .unwrap();
 
         // Try to get the authorized voter for epoch 8, unchanged
@@ -696,13 +698,12 @@ mod tests {
             start_leader_schedule_epoch - MAX_LEADER_SCHEDULE_EPOCH_OFFSET + 1;
 
         for i in start_current_epoch..start_current_epoch + 2 * MAX_LEADER_SCHEDULE_EPOCH_OFFSET {
+            vote_state.get_and_update_authorized_voter(i).unwrap();
             vote_state
                 .set_new_authorized_voter(
                     &Pubkey::new_unique(),
-                    i,
                     i + MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
                     None,
-                    |_| Ok(()),
                 )
                 .unwrap();
 
@@ -809,8 +810,9 @@ mod tests {
         // Update authorized voter with BLS pubkey.
         let new_voter = Pubkey::new_unique();
         let bls_pubkey_compressed = [3u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
+        vote_state.get_and_update_authorized_voter(0).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter, 0, 1, Some(&bls_pubkey_compressed), |_| Ok(()))
+            .set_new_authorized_voter(&new_voter, 1, Some(&bls_pubkey_compressed))
             .unwrap();
         assert_eq!(vote_state.authorized_voters().len(), 2);
         assert_eq!(*vote_state.authorized_voters().last().unwrap().1, new_voter);
@@ -823,14 +825,9 @@ mod tests {
         // Now update authorized voter again with another BLS pubkey.
         let newer_voter = Pubkey::new_unique();
         let newer_bls_pubkey_compressed = [7u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
+        vote_state.get_and_update_authorized_voter(1).unwrap();
         vote_state
-            .set_new_authorized_voter(
-                &newer_voter,
-                1,
-                2,
-                Some(&newer_bls_pubkey_compressed),
-                |_| Ok(()),
-            )
+            .set_new_authorized_voter(&newer_voter, 2, Some(&newer_bls_pubkey_compressed))
             .unwrap();
         assert_eq!(vote_state.authorized_voters().len(), 3);
         assert_eq!(
