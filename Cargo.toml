@@ -551,7 +551,7 @@ tokio = "1.54.2"
 tokio-stream = "0.1.19"
 tokio-tungstenite = "0.28.0"
 tokio-util = "0.7.19"
-tonic = { version = "0.14.10", default-features = false }
+tonic = { version = "0.14.11", default-features = false }
 tonic-prost = "0.14.10"
 tonic-prost-build = { version = "0.14.10", default-features = false, features = ["transport"] }
 tracing = "0.1"
