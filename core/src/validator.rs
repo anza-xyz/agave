@@ -443,7 +443,10 @@ impl ValidatorConfig {
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
             block_user_agent_override: Arc::default(),
             validator_exit: Arc::new(RwLock::new(Exit::default())),
-            validator_exit_backpressure: HashMap::default(),
+            validator_exit_backpressure: HashMap::from([(
+                SnapshotPackagerService::NAME.to_string(),
+                Arc::new(AtomicBool::new(false)),
+            )]),
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             wait_to_vote_slot: None,
             runtime_config: RuntimeConfig::default(),
@@ -1023,7 +1026,8 @@ impl Validator {
         let exit_backpressure = config
             .validator_exit_backpressure
             .get(SnapshotPackagerService::NAME)
-            .cloned();
+            .cloned()
+            .expect("Exit backpressure must exist");
         let enable_gossip_push = true;
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
