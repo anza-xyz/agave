@@ -10,6 +10,8 @@ mod io_uring;
 pub mod metadata;
 
 pub use file_info::FileInfo;
+#[cfg(target_os = "linux")]
+pub use io_uring::random_file_reader::{RandomFileReader, Read};
 #[cfg(unix)]
 pub use std::os::unix::fs::symlink;
 #[cfg(windows)]
