@@ -3,6 +3,7 @@
 
 pub mod handler;
 pub(crate) mod v4;
+pub(crate) mod v5;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
@@ -25,7 +26,7 @@ use {
     v4::{VoteStateVersionsInline, init_v4_account, init_v4_account_with_collectors},
 };
 
-/// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
+// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
 /// but will implicitly withdraw authorization from the previously authorized
 /// key
 pub fn authorize<S: std::hash::BuildHasher, F>(
@@ -356,13 +357,13 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         }
 
         let reject_active_vote_account_close = vote_state
-            .last_epoch_entry()
+            .last_epoch_entry()?
             .map(|(last_epoch_with_credits, _, _)| {
                 let current_epoch = clock.epoch;
                 // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
                 // either in the current epoch or the previous epoch. If it's >= 2 then it has been at least
                 // one full epoch since the validator has received credits.
-                current_epoch.saturating_sub(*last_epoch_with_credits) < 2
+                current_epoch.saturating_sub(last_epoch_with_credits) < 2
             })
             .unwrap_or(false);
 

@@ -887,3 +887,108 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
         );
     }
 }
+
+/// V5 stores a single authorized voter. Once a new voter is authorized for a future epoch, the
+/// previous voter is gone and the new one can't act until its epoch starts, so in between only
+/// the withdrawer can authorize a voter.
+#[test]
+fn test_authorize_voter_with_bls_v5_pending_voter() {
+    use solana_vote_program::vote_state::{
+        VoteInitV2,
+        vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
+    };
+
+    let vote_pubkey = solana_pubkey::new_rand();
+    let withdrawer = solana_pubkey::new_rand();
+    let original_voter = solana_pubkey::new_rand();
+    let new_voter = solana_pubkey::new_rand();
+    let (bls_pubkey, _) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+    let v5 = VoteStateV5::new(
+        &VoteInitV2 {
+            node_pubkey: solana_pubkey::new_rand(),
+            authorized_voter: original_voter,
+            authorized_voter_bls_pubkey: bls_pubkey,
+            authorized_withdrawer: withdrawer,
+            ..VoteInitV2::default()
+        },
+        solana_pubkey::new_rand(),
+        solana_pubkey::new_rand(),
+        &Clock::default(),
+    );
+    let mut data = vec![0; VOTE_STATE_V5_SIZE];
+    v5.write_account_data(&mut data).unwrap();
+    let mut vote_account = Account::new_with_data(
+        Rent::default().minimum_balance(VOTE_STATE_V5_SIZE),
+        data,
+        &id(),
+    );
+
+    // Authorizes `authorized` as voter at `epoch` (target epoch `epoch + 2`), signed by `signer`.
+    let authorize = |vote_account: Account,
+                     epoch: u64,
+                     authorized: Pubkey,
+                     signer: Pubkey,
+                     expected_result: Result<(), InstructionError>| {
+        let (bls_pubkey, bls_proof_of_possession) =
+            create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+        let clock = Clock {
+            epoch,
+            leader_schedule_epoch: epoch + 1,
+            ..Clock::default()
+        };
+        let accounts = process_instruction_with_conformance_harness_and_cu_check(
+            VoteProgramFeatures::default(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::Authorize(
+                    authorized,
+                    VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                        bls_pubkey,
+                        bls_proof_of_possession,
+                    }),
+                ))
+                .unwrap(),
+                vec![
+                    AccountMeta::new(vote_pubkey, false),
+                    AccountMeta::new_readonly(sysvar::clock::id(), false),
+                    AccountMeta::new_readonly(signer, true),
+                ],
+            ),
+            vec![
+                (vote_pubkey, vote_account),
+                (sysvar::clock::id(), create_sysvar_account(&clock)),
+                (signer, Account::default()),
+            ],
+            expected_result,
+            DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+        );
+        accounts[0].1.clone()
+    };
+
+    // Epoch 1: the original voter authorizes `new_voter` for epoch 3.
+    vote_account = authorize(vote_account, 1, new_voter, original_voter, Ok(()));
+
+    // Epochs 1 and 2: neither voter can act, since the original is gone and the new one is
+    // pending, but the withdrawer can still authorize.
+    for epoch in [1, 2] {
+        for signer in [original_voter, new_voter] {
+            authorize(
+                vote_account.clone(),
+                epoch,
+                solana_pubkey::new_rand(),
+                signer,
+                Err(InstructionError::MissingRequiredSignature),
+            );
+        }
+    }
+    authorize(vote_account.clone(), 2, new_voter, withdrawer, Ok(()));
+
+    // Epoch 3: `new_voter` is active.
+    authorize(
+        vote_account,
+        3,
+        solana_pubkey::new_rand(),
+        new_voter,
+        Ok(()),
+    );
+}
