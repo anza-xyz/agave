@@ -122,13 +122,11 @@ impl VoteStateHandler {
                 Ok(())
             }
             TargetVoteState::V5(v5) => {
-                let ret = v5.set_authorized_voter(target_epoch, *authorized_pubkey);
-                if ret.is_ok()
-                    && let Some(bls_pubkey) = bls_pubkey
-                {
+                v5.set_authorized_voter(target_epoch, *authorized_pubkey)?;
+                if let Some(bls_pubkey) = bls_pubkey {
                     v5.bls_pubkey_compressed = *bls_pubkey;
                 }
-                ret
+                Ok(())
             }
         }
     }
@@ -198,20 +196,13 @@ impl VoteStateHandler {
         &mut self,
         amount: u64,
     ) -> Result<(), InstructionError> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.pending_delegator_rewards = v4
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?
-            }
-            TargetVoteState::V5(v5) => {
-                v5.pending_delegator_rewards = v5
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?
-            }
-        }
+        let pending_delegator_rewards = match &mut self.target_state {
+            TargetVoteState::V4(v4) => &mut v4.pending_delegator_rewards,
+            TargetVoteState::V5(v5) => &mut v5.pending_delegator_rewards,
+        };
+        *pending_delegator_rewards = pending_delegator_rewards
+            .checked_add(amount)
+            .ok_or(InstructionError::ArithmeticOverflow)?;
         Ok(())
     }
 
@@ -406,11 +397,13 @@ impl VoteStateHandler {
         let mut data = Vec::with_capacity(len);
         match &self.target_state {
             TargetVoteState::V4(v4) => {
+                assert_eq!(data.len(), VoteStateV4::size_of());
                 let versioned = VoteStateVersionsRef::V4(v4);
                 wincode::serialize_into(&mut data, &versioned)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
             TargetVoteState::V5(v5) => {
+                assert_eq!(data.len(), VOTE_STATE_V5_SIZE);
                 wincode::serialize_into(&mut data, v5)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
