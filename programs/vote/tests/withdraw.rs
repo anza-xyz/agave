@@ -1,8 +1,9 @@
 use {
     common::{
-        VoteProgramFeatures, create_default_clock_account, create_default_rent_account,
-        create_sysvar_account, create_test_account, create_test_account_with_authorized,
-        process_instruction_with_conformance_harness, vote_state_size_of,
+        VoteAccountFixture, VoteProgramFeatures, create_default_clock_account,
+        create_default_rent_account, create_sysvar_account, create_test_account,
+        create_test_account_with_authorized, process_instruction_with_conformance_harness,
+        vote_state_size_of,
     },
     solana_account::{
         Account, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -59,7 +60,12 @@ fn create_test_account_with_epoch_credits(credits_to_append: &[u64]) -> (Pubkey,
         previous_epoch_credits = current_epoch_credits;
     }
 
-    let vote_state = VoteStateHandler::new_v4(v4);
+    let fixture = VoteAccountFixture::new(vote_pubkey);
+    let fixture_instruction_context = fixture.instruction_context();
+    let mut fixture_vote_account = fixture_instruction_context
+        .try_borrow_instruction_account(0)
+        .unwrap();
+    let vote_state = VoteStateHandler::new_v4(v4, &mut fixture_vote_account);
     let account = Account::new_with_data(lamports, vote_state.serialize(), &id());
 
     (vote_pubkey, account)
@@ -138,6 +144,19 @@ fn test_vote_withdraw() {
         Instruction::new_with_bytes(
             id(),
             &wincode::serialize(&VoteInstruction::Withdraw(lamports)).unwrap(),
+            instruction_accounts.clone(),
+        ),
+        transaction_accounts.clone(),
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // should fail, unsigned and insufficient funds: the signer check takes
+    // precedence over the balance check
+    process_instruction_with_conformance_harness(
+        features,
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Withdraw(lamports + 1)).unwrap(),
             instruction_accounts.clone(),
         ),
         transaction_accounts.clone(),
@@ -357,7 +376,13 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+        let fixture = VoteAccountFixture::new(vote_pubkey);
+        let fixture_instruction_context = fixture.instruction_context();
+        let mut fixture_vote_account = fixture_instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap();
+        vote_account.data =
+            VoteStateHandler::new_v4(vote_state, &mut fixture_vote_account).serialize();
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -437,7 +462,13 @@ fn test_withdraw_pending_delegator_rewards() {
     {
         let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
         vote_state.pending_delegator_rewards = 0;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+        let fixture = VoteAccountFixture::new(vote_pubkey);
+        let fixture_instruction_context = fixture.instruction_context();
+        let mut fixture_vote_account = fixture_instruction_context
+            .try_borrow_instruction_account(0)
+            .unwrap();
+        vote_account.data =
+            VoteStateHandler::new_v4(vote_state, &mut fixture_vote_account).serialize();
         vote_account.set_lamports(vote_account_lamports);
     };
 
@@ -486,7 +517,13 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
             let mut vote_state =
                 VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
             vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+            let fixture = VoteAccountFixture::new(vote_pubkey);
+            let fixture_instruction_context = fixture.instruction_context();
+            let mut fixture_vote_account = fixture_instruction_context
+                .try_borrow_instruction_account(0)
+                .unwrap();
+            vote_account.data =
+                VoteStateHandler::new_v4(vote_state, &mut fixture_vote_account).serialize();
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
                 VoteProgramFeatures::default(),

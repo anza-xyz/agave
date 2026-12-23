@@ -1,24 +1,28 @@
 #![allow(dead_code)]
 
 use {
-    solana_account::{Account, state_traits::StateMutWincode as _},
+    solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_clock::Clock,
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_program_runtime::execution_budget::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
-    solana_sdk_ids::sysvar,
+    solana_sdk_ids::{native_loader, sysvar},
     solana_svm::conformance::{
         instr::{context::InstrContext, harness::execute_instr},
         programs::keyed_account_for_builtin_pubkey,
     },
     solana_svm_feature_set::SVMFeatureSet,
     solana_sysvar_id::SysvarId,
+    solana_transaction_context::{
+        instruction::InstructionContext, instruction_accounts::InstructionAccount,
+        transaction::TransactionContext,
+    },
     solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
     solana_vote_program::{
         vote_processor::DEFAULT_COMPUTE_UNITS,
-        vote_state::{self, VoteStateV4, handler::VoteStateHandler},
+        vote_state::{self, VoteStateV4},
     },
 };
 
@@ -45,11 +49,62 @@ pub fn vote_state_size_of() -> usize {
     VoteStateV4::size_of()
 }
 
-pub fn deserialize_vote_state_for_test(
-    account_data: &[u8],
-    vote_pubkey: &Pubkey,
-) -> VoteStateHandler {
-    VoteStateHandler::new_v4(VoteStateV4::deserialize(account_data, vote_pubkey).unwrap())
+pub fn deserialize_vote_state_for_test(account_data: &[u8], vote_pubkey: &Pubkey) -> VoteStateV4 {
+    VoteStateV4::deserialize(account_data, vote_pubkey).unwrap()
+}
+
+/// Owns a `TransactionContext` whose only instruction account is a vote
+/// account, so tests can borrow it to build a `VoteStateHandler`:
+///
+/// ```ignore
+/// let fixture = VoteAccountFixture::new(vote_pubkey);
+/// let instruction_context = fixture.instruction_context();
+/// let mut vote_account = instruction_context.try_borrow_instruction_account(0).unwrap();
+/// let handler = VoteStateHandler::new_v4(vote_state, &mut vote_account);
+/// ```
+pub struct VoteAccountFixture {
+    transaction_context: TransactionContext<'static>,
+}
+
+impl VoteAccountFixture {
+    /// A rent-exempt, zeroed vote account sized for `VoteStateV4`.
+    pub fn new(vote_pubkey: Pubkey) -> Self {
+        let rent = Rent::default();
+        let size = VoteStateV4::size_of();
+        let vote_account = AccountSharedData::new_with_data(
+            rent.minimum_balance(size),
+            vec![0; size],
+            &solana_vote_program::id(),
+        );
+        let program_account = AccountSharedData::empty(0, &native_loader::id());
+        let mut transaction_context = TransactionContext::new(
+            vec![
+                (solana_vote_program::id(), program_account),
+                (vote_pubkey, vote_account),
+            ],
+            rent,
+            0,
+            0,
+            1,
+        );
+        transaction_context
+            .configure_top_level_instruction_for_tests(
+                0,
+                vec![InstructionAccount::new(1, false, true)],
+                vec![],
+            )
+            .unwrap();
+        Self {
+            transaction_context,
+        }
+    }
+
+    /// The vote account is at instruction account index 0.
+    pub fn instruction_context(&self) -> InstructionContext<'_, '_> {
+        self.transaction_context
+            .get_next_instruction_context()
+            .unwrap()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
