@@ -738,7 +738,7 @@ mod tests {
                 .collect(),
             root_slot: vote_state.root_slot(),
             authorized_voters: vote_state.authorized_voters().clone(),
-            epoch_credits: vote_state.epoch_credits().clone(),
+            epoch_credits: vote_state.epoch_credits(),
             last_timestamp: vote_state.last_timestamp().clone(),
             prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };

@@ -4,11 +4,13 @@
 //! operations required by the vote program, so that callers do not depend on
 //! the layout of a specific vote state version.
 
+#[cfg(feature = "dev-context-only-utils")]
+use crate::vote_state::v4::VoteStateVersionsRef;
 #[cfg(test)]
 use solana_vote_interface::authorized_voters::AuthorizedVoters;
 use {
     crate::vote_state::{
-        v4::{VoteStateVersionsInline, VoteStateVersionsRef, serialize_v4_checked},
+        v4::{VoteStateVersionsInline, serialize_v4_checked},
         v5::{is_alpenglow_migration_marker, serialize_v5_checked},
     },
     solana_clock::{Epoch, Slot},
@@ -100,13 +102,11 @@ impl VoteStateHandler {
                 Ok(())
             }
             TargetVoteState::V5(v5) => {
-                let ret = v5.set_authorized_voter(target_epoch, *authorized_pubkey);
-                if ret.is_ok()
-                    && let Some(bls_pubkey) = bls_pubkey
-                {
+                v5.set_authorized_voter(target_epoch, *authorized_pubkey)?;
+                if let Some(bls_pubkey) = bls_pubkey {
                     v5.bls_pubkey_compressed = *bls_pubkey;
                 }
-                ret
+                Ok(())
             }
         }
     }
@@ -186,20 +186,13 @@ impl VoteStateHandler {
         &mut self,
         amount: u64,
     ) -> Result<(), InstructionError> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.pending_delegator_rewards = v4
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?
-            }
-            TargetVoteState::V5(v5) => {
-                v5.pending_delegator_rewards = v5
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?
-            }
-        }
+        let pending_delegator_rewards = match &mut self.target_state {
+            TargetVoteState::V4(v4) => &mut v4.pending_delegator_rewards,
+            TargetVoteState::V5(v5) => &mut v5.pending_delegator_rewards,
+        };
+        *pending_delegator_rewards = pending_delegator_rewards
+            .checked_add(amount)
+            .ok_or(InstructionError::ArithmeticOverflow)?;
         Ok(())
     }
 
@@ -367,15 +360,18 @@ impl VoteStateHandler {
     /// encoding.
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
-    pub fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
+    #[cfg(feature = "dev-context-only-utils")]
+    fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
         let mut data = Vec::with_capacity(len);
         match &self.target_state {
             TargetVoteState::V4(v4) => {
+                assert_eq!(data.len(), VoteStateV4::size_of());
                 let versioned = VoteStateVersionsRef::V4(v4);
                 wincode::serialize_into(&mut data, &versioned)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
             TargetVoteState::V5(v5) => {
+                assert_eq!(data.len(), VOTE_STATE_V5_SIZE);
                 wincode::serialize_into(&mut data, v5)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
