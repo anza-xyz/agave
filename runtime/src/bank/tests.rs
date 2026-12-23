@@ -6306,7 +6306,7 @@ fn assert_slot_time_bank_state(bank: &Bank, params: SlotParams) {
     );
     assert_eq!(bank.vat_to_burn_per_epoch(), params.vat_to_burn_per_epoch());
     assert_eq!(
-        bank.entry_bytes_budget().slot_limit(),
+        bank.entry_bytes_budget().bank_limit(),
         params.max_entry_bytes_per_slot()
     );
     let cost_tracker = bank.read_cost_tracker().unwrap();

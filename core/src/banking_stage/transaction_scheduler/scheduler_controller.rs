@@ -600,7 +600,7 @@ impl CostPacer {
         entry_bytes_budget: &EntryBytesBudget,
     ) -> SchedulingBudget {
         let elapsed = current_time.saturating_duration_since(self.detection_time);
-        let entry_bytes_limit = entry_bytes_budget.slot_limit();
+        let entry_bytes_limit = entry_bytes_budget.bank_limit();
         let (block_target, allocation_target, entry_bytes_target) = match self.fill_time {
             Some(fill_time) if elapsed < fill_time => {
                 // Pace the budgets linearly at millisecond granularity.
