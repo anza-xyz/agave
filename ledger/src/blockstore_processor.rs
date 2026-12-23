@@ -1747,8 +1747,8 @@ fn confirm_slot_entries(
             Err(err @ TrySendError::Full(_)) => {
                 *num_speculative_jit_jobs_dropped += 1;
                 debug!(
-                    "Failed to schedule a speculative JIT job at slot {slot}, programs are \
-                     not going to be precompiled: {err}"
+                    "Failed to schedule a speculative JIT job at slot {slot}, programs are not \
+                     going to be precompiled: {err}"
                 );
             }
             result => {
