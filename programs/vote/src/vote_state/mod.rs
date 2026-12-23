@@ -2,6 +2,7 @@
 //! Receive and processes votes from validators
 
 pub mod handler;
+pub(crate) mod ml_dsa;
 pub(crate) mod v4;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
@@ -351,7 +352,7 @@ where
     // Consume CUs for BLS verification (SIMD-0387).
     consume_pop_compute_units()?;
 
-    let message = generate_pop_message(vote_account_pubkey);
+    let message = generate_bls_pop_message(vote_account_pubkey);
     bls_proof_of_possession_compressed_bytes
         .verify(bls_pubkey_compressed_bytes, Some(&message))
         .map_err(|_| InstructionError::InvalidArgument)
@@ -575,7 +576,7 @@ pub fn create_bls_proof_of_possession(
     [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
 ) {
     let bls_pubkey_bytes = bls_keypair.public.to_bytes_compressed();
-    let message = generate_pop_message(vote_account_pubkey);
+    let message = generate_bls_pop_message(vote_account_pubkey);
 
     let proof_of_possession = bls_keypair.proof_of_possession(Some(&message));
     let proof_of_possession_bytes = proof_of_possession.to_bytes_compressed();

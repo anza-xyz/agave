@@ -85,6 +85,7 @@ pub struct FeatureSnapshot {
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
+    pub enable_ml_dsa_44_key_registration: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -197,6 +198,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
                 &reject_unregistered_static_syscalls::ID,
             ),
             enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
+            enable_ml_dsa_44_key_registration: is_active(&enable_ml_dsa_44_key_registration::ID),
         }
     }
 }
@@ -349,6 +351,7 @@ impl FeatureSet {
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
             enable_get_leaders_syscall: snapshot.enable_get_leaders_syscall,
+            enable_ml_dsa_44_key_registration: snapshot.enable_ml_dsa_44_key_registration,
         }
     }
 
@@ -414,6 +417,7 @@ impl FeatureSet {
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
             enable_get_leaders_syscall,
+            enable_ml_dsa_44_key_registration,
         }
     }
 }
@@ -1680,6 +1684,10 @@ pub mod enable_get_leaders_syscall {
     solana_pubkey::declare_id!("So1GetLeaders111111111111111111111111111111");
 }
 
+pub mod enable_ml_dsa_44_key_registration {
+    solana_pubkey::declare_id!("MLDSA44KeyRegistration111111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2831,6 +2839,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
+        ),
+        (
+            enable_ml_dsa_44_key_registration::id(),
+            "SIMD-0772: Enable ML-DSA-44 key registration and unregistration",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

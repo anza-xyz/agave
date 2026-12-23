@@ -51,7 +51,7 @@ use {
         },
         state::{
             BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteAuthorize,
-            VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs, generate_pop_message,
+            VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs, generate_bls_pop_message,
         },
     },
     std::rc::Rc,
@@ -66,7 +66,7 @@ fn create_bls_proof_of_possession(
     [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
 ) {
     let bls_pubkey_bytes = bls_keypair.public.to_bytes_compressed();
-    let message = generate_pop_message(vote_account_pubkey);
+    let message = generate_bls_pop_message(vote_account_pubkey);
 
     let proof_of_possession = bls_keypair.proof_of_possession(Some(&message));
     let proof_of_possession_bytes = proof_of_possession.to_bytes_compressed();

@@ -13,7 +13,11 @@ use {
     solana_transaction_context::{
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
-    solana_vote_interface::{instruction::VoteInstruction, program::id, state::VoteAuthorize},
+    solana_vote_interface::{
+        instruction::VoteInstruction,
+        program::id,
+        state::{ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SIGNATURE_SIZE, VoteAuthorize},
+    },
     std::collections::HashSet,
 };
 
@@ -70,6 +74,13 @@ pub const DEFAULT_COMPUTE_UNITS: u64 = 2_100;
 /// Cost in compute units for BLS proof-of-possession verification (SIMD-0387).
 pub const BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS: u64 = 34_500;
 
+/// Cost in compute units for ML-DSA-44 proof-of-possession verification (SIMD-0772).
+pub const ML_DSA_44_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS: u64 = 2_500;
+
+const REGISTER_ML_DSA_44_PUBKEY_TAG: [u8; 4] = 21u32.to_le_bytes();
+const REGISTER_ML_DSA_44_PUBKEY_SIZE: usize =
+    REGISTER_ML_DSA_44_PUBKEY_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE + ML_DSA_44_SIGNATURE_SIZE;
+
 declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context| {
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
@@ -89,9 +100,22 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             .consume_checked(BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS)
             .map_err(|_| InstructionError::ComputationalBudgetExceeded)
     };
+    // Only SIMD-0772 registration may consume more than a packet. Both decoders
+    // continue to accept trailing bytes after the instruction.
+    let registration_enabled = invoke_context
+        .get_feature_set()
+        .enable_ml_dsa_44_key_registration;
     let instruction: VoteInstruction =
-        wincode::config::deserialize(data, PACKET_DATA_WINCODE_CONFIG)
-            .map_err(|_| InstructionError::InvalidInstructionData)?;
+        if registration_enabled && data.starts_with(&REGISTER_ML_DSA_44_PUBKEY_TAG) {
+            wincode::config::deserialize(
+                data,
+                PACKET_DATA_WINCODE_CONFIG
+                    .with_deserialization_size_limit::<REGISTER_ML_DSA_44_PUBKEY_SIZE>(),
+            )
+        } else {
+            wincode::config::deserialize(data, PACKET_DATA_WINCODE_CONFIG)
+        }
+        .map_err(|_| InstructionError::InvalidInstructionData)?;
     match instruction {
         VoteInstruction::InitializeAccount(vote_init) => {
             let rent =
@@ -252,8 +276,21 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 &rent,
             )
         }
-        VoteInstruction::DepositDelegatorRewards { .. } => {
-            return Err(InstructionError::InvalidInstructionData);
+        VoteInstruction::RegisterMlDsa44Pubkey(args) if registration_enabled => {
+            instruction_context.check_number_of_instruction_accounts(5)?;
+            drop(me);
+            vote_state::ml_dsa::register(invoke_context, &args)
+        }
+        VoteInstruction::UnregisterMlDsa44Pubkey if registration_enabled => {
+            instruction_context.check_number_of_instruction_accounts(4)?;
+            drop(me);
+            vote_state::ml_dsa::unregister(&instruction_context)
+        }
+        VoteInstruction::RegisterMlDsa44Pubkey(_)
+        | VoteInstruction::UnregisterMlDsa44Pubkey
+        | VoteInstruction::UpdateLocation { .. }
+        | VoteInstruction::DepositDelegatorRewards { .. } => {
+            Err(InstructionError::InvalidInstructionData)
         }
     }
 });

@@ -47,6 +47,7 @@ pub struct SVMFeatureSet {
     pub invoke_signed_v2: bool,
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
+    pub enable_ml_dsa_44_key_registration: bool,
 }
 
 impl SVMFeatureSet {
@@ -98,6 +99,7 @@ impl SVMFeatureSet {
             invoke_signed_v2: true,
             reject_unregistered_static_syscalls: true,
             enable_get_leaders_syscall: true,
+            enable_ml_dsa_44_key_registration: true,
         }
     }
 }
