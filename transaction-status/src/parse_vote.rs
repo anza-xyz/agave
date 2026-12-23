@@ -186,7 +186,35 @@ pub fn parse_vote(
                 }),
             })
         }
-        VoteInstruction::RemovedVote
+        VoteInstruction::RegisterMlDsa44Pubkey(args) => {
+            check_num_vote_accounts(&instruction.accounts, 5)?;
+            Ok(ParsedInstructionEnum {
+                instruction_type: "registerMlDsa44Pubkey".to_string(),
+                info: json!({
+                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
+                    "registrationAccount": account_keys[instruction.accounts[1] as usize].to_string(),
+                    "withdrawAuthority": account_keys[instruction.accounts[2] as usize].to_string(),
+                    "payer": account_keys[instruction.accounts[3] as usize].to_string(),
+                    "systemProgram": account_keys[instruction.accounts[4] as usize].to_string(),
+                    "publicKey": BASE64_STANDARD.encode(args.public_key),
+                    "proofOfPossession": BASE64_STANDARD.encode(args.proof_of_possession),
+                }),
+            })
+        }
+        VoteInstruction::UnregisterMlDsa44Pubkey => {
+            check_num_vote_accounts(&instruction.accounts, 4)?;
+            Ok(ParsedInstructionEnum {
+                instruction_type: "unregisterMlDsa44Pubkey".to_string(),
+                info: json!({
+                    "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
+                    "registrationAccount": account_keys[instruction.accounts[1] as usize].to_string(),
+                    "withdrawAuthority": account_keys[instruction.accounts[2] as usize].to_string(),
+                    "recipient": account_keys[instruction.accounts[3] as usize].to_string(),
+                }),
+            })
+        }
+        VoteInstruction::UpdateLocation { .. }
+        | VoteInstruction::RemovedVote
         | VoteInstruction::RemovedVoteSwitch
         | VoteInstruction::RemovedUpdateVoteState
         | VoteInstruction::RemovedUpdateVoteStateSwitch
@@ -211,9 +239,63 @@ mod test {
         solana_sdk_ids::sysvar,
         solana_vote_interface::{
             instruction::{self as vote_instruction, CommissionKind},
-            state::{VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4},
+            state::{RegisterMlDsa44PubkeyArgs, VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4},
         },
     };
+
+    #[test]
+    fn test_parse_ml_dsa_44_pubkey_instructions() {
+        let vote = Pubkey::new_unique();
+        let withdrawer = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let (registration, _) = vote_instruction::derive_ml_dsa_44_pubkey_address(&vote);
+        let args = RegisterMlDsa44PubkeyArgs {
+            public_key: [1; 1312],
+            proof_of_possession: [2; 2420],
+        };
+        let instructions = [
+            vote_instruction::register_ml_dsa_44_pubkey(
+                &vote,
+                &withdrawer,
+                &withdrawer,
+                args.clone(),
+            ),
+            vote_instruction::unregister_ml_dsa_44_pubkey(&vote, &withdrawer, &recipient),
+        ];
+        let mut message = Message::new(&instructions, None);
+        let keys = AccountKeys::new(&message.account_keys, None);
+        assert_eq!(
+            parse_vote(&message.instructions[0], &keys).unwrap(),
+            ParsedInstructionEnum {
+                instruction_type: "registerMlDsa44Pubkey".to_string(),
+                info: json!({
+                    "voteAccount": vote.to_string(),
+                    "registrationAccount": registration.to_string(),
+                    "withdrawAuthority": withdrawer.to_string(),
+                    "payer": withdrawer.to_string(),
+                    "systemProgram": solana_sdk_ids::system_program::id().to_string(),
+                    "publicKey": BASE64_STANDARD.encode(args.public_key),
+                    "proofOfPossession": BASE64_STANDARD.encode(args.proof_of_possession),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_vote(&message.instructions[1], &keys).unwrap(),
+            ParsedInstructionEnum {
+                instruction_type: "unregisterMlDsa44Pubkey".to_string(),
+                info: json!({
+                    "voteAccount": vote.to_string(),
+                    "registrationAccount": registration.to_string(),
+                    "withdrawAuthority": withdrawer.to_string(),
+                    "recipient": recipient.to_string(),
+                }),
+            }
+        );
+        for instruction in &mut message.instructions {
+            instruction.accounts.pop();
+            assert!(parse_vote(instruction, &keys).is_err());
+        }
+    }
 
     #[test]
     fn test_parse_vote_initialize_ix() {
