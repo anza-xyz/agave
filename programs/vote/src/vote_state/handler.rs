@@ -4,8 +4,13 @@
 //! operations required by the vote program, so that callers do not depend on
 //! the layout of a specific vote state version.
 
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
 #[cfg(any(test, feature = "dev-context-only-utils"))]
-use {crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot};
+use {
+    crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot,
+    solana_vote_interface::state::vote_state_v5::VOTE_STATE_V5_SIZE,
+};
 use {
     crate::vote_state::{
         v4::{VoteStateVersionsInline, deserialize_and_maybe_upgrade_to_v4, serialize_v4_checked},
@@ -23,8 +28,6 @@ use {
         },
     },
 };
-#[cfg(feature = "dev-context-only-utils")]
-use {qualifier_attr::qualifiers, solana_vote_interface::state::vote_state_v5::VOTE_STATE_V5_SIZE};
 #[cfg(test)]
 use {
     solana_nullable::MaybeNull,
@@ -58,7 +61,7 @@ impl VoteStateHandler {
     ///
     /// Versions older than 4 are upgraded to 4, rest are used as is.
     pub(crate) fn try_new_maybe_upgrade_v4(
-        vote_account: &BorrowedInstructionAccount,
+        vote_account: &mut BorrowedInstructionAccount,
     ) -> Result<Self, InstructionError> {
         let data = vote_account.get_data();
         let version_bytes = data
@@ -71,7 +74,7 @@ impl VoteStateHandler {
                 Ok(Self::new_v4(vote_state))
             }
             VOTE_STATE_V5_DISCRIMINANT => {
-                let vote_state = deserialize_v5(vote_account)?;
+                let vote_state = deserialize_v5(vote_account.get_data_mut()?)?;
                 Ok(Self::new_v5(vote_state))
             }
             _ => Err(InstructionError::InvalidAccountData),
@@ -150,6 +153,9 @@ impl VoteStateHandler {
             }
             TargetVoteState::V5(v5) => {
                 let authorized_voter = v5.authorized_voter();
+                if authorized_voter.epoch > current_epoch {
+                    return Err(InstructionError::InvalidAccountData);
+                }
                 Ok(authorized_voter.pubkey)
             }
         }
@@ -227,7 +233,7 @@ impl VoteStateHandler {
     ) -> Result<(), InstructionError> {
         match &self.target_state {
             TargetVoteState::V4(v4) => serialize_v4_checked(vote_account, v4),
-            TargetVoteState::V5(v5) => serialize_v5_checked(vote_account, v5),
+            TargetVoteState::V5(v5) => serialize_v5_checked(vote_account.get_data_mut()?, v5),
         }
     }
 
