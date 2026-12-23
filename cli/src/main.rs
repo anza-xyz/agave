@@ -232,6 +232,11 @@ pub fn parse_args<'a>(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn error::Error>> {
+    // Tungstenite needs a default provider for wss://. Workspace builds enable
+    // both ring and AWS-LC (for Votor), so rustls cannot pick one implicitly.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     agave_logger::setup_with_default("off");
     let matches = get_clap_app(
         crate_name!(),
