@@ -196,7 +196,11 @@ impl SigVerifyWorkerPool {
             }
         }
 
-        let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(&mut batch));
+        let remove_transaction_v0 = working_bank.feature_set.snapshot().remove_transaction_v0;
+        let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(
+            &mut batch,
+            remove_transaction_v0
+        ));
         let num_valid_packets = sigverify::count_valid_packets(std::iter::once(&batch));
         state
             .stats
