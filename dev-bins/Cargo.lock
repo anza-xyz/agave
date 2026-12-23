@@ -209,6 +209,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agave-event-types"
+version = "5.1.0-alpha.0"
+dependencies = [
+ "agave-event-system",
+ "solana-clock",
+]
+
+[[package]]
 name = "agave-feature-set"
 version = "5.1.0-alpha.0"
 dependencies = [
@@ -6368,6 +6376,7 @@ dependencies = [
  "agave-bls-cert-verify",
  "agave-bls-sigverify",
  "agave-event-system",
+ "agave-event-types",
  "agave-feature-set",
  "agave-fs",
  "agave-jemalloc",
