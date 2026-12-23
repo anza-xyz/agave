@@ -116,7 +116,7 @@ impl<D: AsRef<[u8]>> EntryView<D> {
             start_hash,
             self.num_hashes,
             self.transactions.len(),
-            signatures,
+            signature_bytes(signatures),
         );
         verify_entry_hash(self.hash, ref_hash)
     }
@@ -321,15 +321,16 @@ pub fn hash_signatures(signatures: impl IntoIterator<Item = impl AsRef<[u8]>>) -
 }
 
 // Each Merkle leaf contains only the raw signature bytes, in transaction and signer order.
-fn signature_bytes(transactions: &[VersionedTransaction]) -> impl Iterator<Item = &[u8]> {
-    transactions
-        .iter()
-        .flat_map(|tx| tx.signatures.iter())
-        .map(Signature::as_ref)
+fn signature_bytes<'a>(
+    signatures: impl Iterator<Item = &'a Signature>,
+) -> impl Iterator<Item = &'a [u8]> {
+    signatures.map(Signature::as_ref)
 }
 
 pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
-    hash_signatures(signature_bytes(transactions))
+    hash_signatures(signature_bytes(
+        transactions.iter().flat_map(|tx| &tx.signatures),
+    ))
 }
 
 fn next_hash_with_signatures(
@@ -363,7 +364,7 @@ pub fn next_hash(
         start_hash,
         num_hashes,
         transactions.len(),
-        signature_bytes(transactions),
+        signature_bytes(transactions.iter().flat_map(|tx| &tx.signatures)),
     )
 }
 
