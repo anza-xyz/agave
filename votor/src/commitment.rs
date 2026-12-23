@@ -1,6 +1,6 @@
 use {
     crate::common::nonblocking_send, crossbeam_channel::Sender, solana_clock::Slot,
-    solana_pubkey::Pubkey, solana_runtime::bank::BankId,
+    solana_runtime::bank::BankId, solana_vote_keys::NodePubkey,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct CommitmentAggregationData {
 }
 
 pub fn update_commitment_cache(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     commitment_type: CommitmentType,
     slot: Slot,
     bank_id: BankId,
@@ -37,7 +37,7 @@ pub fn update_commitment_cache(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crossbeam_channel::bounded};
+    use {super::*, crossbeam_channel::bounded, solana_pubkey::Pubkey};
 
     #[test]
     fn test_update_commitment_cache() {
@@ -45,7 +45,7 @@ mod tests {
         let slot = 3;
         let bank_id = BankId::new(42);
         let commitment_type = CommitmentType::Notarize;
-        let my_pubkey = Pubkey::new_unique();
+        let my_pubkey = NodePubkey(Pubkey::new_unique());
         update_commitment_cache(
             &my_pubkey,
             commitment_type,

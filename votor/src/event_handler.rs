@@ -30,7 +30,6 @@ use {
     solana_clock::Slot,
     solana_ledger::blockstore::FirstShredReceiver,
     solana_measure::measure::Measure,
-    solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, BankId, bank_hash_details},
         leader_schedule_utils::{
@@ -98,7 +97,7 @@ fn first_shred_event(slot: Slot) -> Option<VotorEvent> {
 }
 
 struct LocalContext {
-    pub(crate) my_pubkey: Pubkey,
+    pub(crate) my_pubkey: NodePubkey,
     pub(crate) pending_blocks: PendingBlocks,
     pub(crate) finalized_blocks: BTreeSet<Block>,
     pub(crate) received_shred: BTreeSet<Slot>,
@@ -142,7 +141,7 @@ impl EventHandler {
             // notifies other services when the event loop finishes.
             let _set_on_drop = SetOnDrop(event_loop_finished);
             let mut local_context = LocalContext {
-                my_pubkey: ctx.cluster_info.keypair().pubkey(),
+                my_pubkey: NodePubkey(ctx.cluster_info.keypair().pubkey()),
                 pending_blocks: PendingBlocks::default(),
                 finalized_blocks: BTreeSet::default(),
                 received_shred: BTreeSet::default(),
@@ -261,7 +260,7 @@ impl EventHandler {
 
         // We need to ensure that we've replayed the parent bank.
         if parent_block.slot > vctx.sharable_banks.root().slot() {
-            request_switch(&ctx.latest_switch_request, *my_pubkey, parent_block);
+            request_switch(&ctx.latest_switch_request, my_pubkey, parent_block);
         }
 
         vctx.vote_history.add_parent_ready(slot, parent_block);
@@ -714,11 +713,11 @@ impl EventHandler {
         local_context: &mut LocalContext,
     ) -> Result<(), VoteHistoryError> {
         let new_identity = ctx.cluster_info.keypair();
-        let new_pubkey = new_identity.pubkey();
+        let new_pubkey = NodePubkey(new_identity.pubkey());
         // This covers both:
         // - startup set-identity so that vote_history is outdated but my_pubkey == new_pubkey
         // - set-identity during normal operation, vote_history == my_pubkey != new_pubkey
-        if local_context.my_pubkey != new_pubkey || vctx.vote_history.node_pubkey != new_pubkey {
+        if local_context.my_pubkey != new_pubkey || vctx.vote_history.node_pubkey != new_pubkey.0 {
             let my_old_pubkey = vctx.vote_history.node_pubkey;
             // Flush vote history writes before attempting to restore it.  This
             // is the only thread that can trigger updates to vote history so
@@ -727,10 +726,12 @@ impl EventHandler {
                 error!("{e}");
                 return Err(e.err);
             }
-            local_context.my_pubkey = new_pubkey;
-            vctx.vote_history =
-                VoteHistory::restore(ctx.vote_history_storage.as_ref(), &local_context.my_pubkey)
-                    .unwrap_or_else(|_| VoteHistory::new(new_pubkey, 0));
+            local_context.my_pubkey = new_pubkey.clone();
+            vctx.vote_history = VoteHistory::restore(
+                ctx.vote_history_storage.as_ref(),
+                &local_context.my_pubkey.0,
+            )
+            .unwrap_or_else(|_| VoteHistory::new(new_pubkey.0, 0));
             vctx.identity_keypair = new_identity;
             warn!(
                 "set-identity: from {my_old_pubkey} to {}",
@@ -764,7 +765,7 @@ impl EventHandler {
     }
 
     fn send_vote_history_to_consensus_pool(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         vctx: &mut VotingContext,
     ) -> Result<(), VoteError> {
         let root = vctx
@@ -810,7 +811,7 @@ impl EventHandler {
     /// The boolean in the Result indicates whether we actually voted notarize.
     /// An error returned will cause the voting process to be aborted.
     fn try_notar(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         Block { slot, block_id }: Block,
         parent_block: Block,
         bank_id: BankId,
@@ -867,7 +868,7 @@ impl EventHandler {
     /// Checks the pending blocks that have completed replay to see if they
     /// are eligble to be voted on now
     fn check_pending_blocks(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         pending_blocks: &mut PendingBlocks,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -901,7 +902,7 @@ impl EventHandler {
     /// The boolean in the Result indicates whether we actually voted finalize.
     /// An error returned will cause the voting process to be aborted.
     fn try_final(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         block: Block,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -932,7 +933,7 @@ impl EventHandler {
     }
 
     fn try_skip_window(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         slot: Slot,
         pending_blocks: &mut PendingBlocks,
         voting_context: &mut VotingContext,
@@ -963,7 +964,7 @@ impl EventHandler {
 
     /// Refresh all votes cast for slots > highest_finalized_slot
     fn refresh_votes(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         highest_finalized_slot: Slot,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -999,7 +1000,7 @@ impl EventHandler {
     /// Additionally check if any of the finalized blocks is frozen with a bank hash mismatch.
     /// If so panic as it is unrecoverable.
     fn check_rootable_blocks_and_bank_hash_mismatches(
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         ctx: &SharedContext,
         vctx: &mut VotingContext,
         rctx: &RootContext,
@@ -1071,7 +1072,7 @@ impl EventHandler {
 /// Sends a repair event to the block ID repair service.
 fn request_repair(
     sender: &RepairEventSender,
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     block: Block,
 ) -> Result<(), EventLoopError> {
     let event = RepairEvent::FetchBlock { block };
@@ -1080,7 +1081,7 @@ fn request_repair(
 }
 
 /// Updates the latest switch-bank request for replay to consume.
-fn request_switch(latest: &LatestSwitchRequest, my_pubkey: Pubkey, block: Block) {
+fn request_switch(latest: &LatestSwitchRequest, my_pubkey: &NodePubkey, block: Block) {
     let event = SwitchBankEvent::Switch { block };
     if let Some(prev) = latest.try_advance(event) {
         trace!("{my_pubkey}: Overwriting previous switch request {prev:?} with ({block:?})");
@@ -1175,7 +1176,7 @@ mod tests {
     }
 
     struct DirectBankForksController {
-        my_pubkey: Pubkey,
+        my_pubkey: NodePubkey,
         bank_forks: Arc<RwLock<BankForks>>,
         blockstore: Arc<Blockstore>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -1287,7 +1288,7 @@ mod tests {
         ));
         let notified_finalized = Arc::new(Mutex::new(Vec::new()));
         let bank_forks_controller = Arc::new(DirectBankForksController {
-            my_pubkey: my_node_keypair.pubkey(),
+            my_pubkey: NodePubkey(my_node_keypair.pubkey()),
             bank_forks: bank_forks.clone(),
             blockstore: blockstore.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
@@ -1336,7 +1337,7 @@ mod tests {
         };
 
         let local_context = LocalContext {
-            my_pubkey: my_node_keypair.pubkey(),
+            my_pubkey: NodePubkey(my_node_keypair.pubkey()),
             pending_blocks: BTreeMap::new(),
             finalized_blocks: BTreeSet::new(),
             received_shred: BTreeSet::new(),
@@ -2626,7 +2627,10 @@ mod tests {
 
         // Switch away. The old identity's pending history must be written out first.
         test_context.crate_vote_history_storage_and_switch_identity(&new_identity);
-        assert_eq!(test_context.local_context.my_pubkey, new_identity.pubkey());
+        assert_eq!(
+            test_context.local_context.my_pubkey.0,
+            new_identity.pubkey()
+        );
         assert!(
             test_context
                 .vote_history_storage
@@ -2640,7 +2644,10 @@ mod tests {
             .cluster_info
             .set_keypair(Arc::new(old_identity.insecure_clone()));
         test_context.send_set_identity_event();
-        assert_eq!(test_context.local_context.my_pubkey, old_identity.pubkey());
+        assert_eq!(
+            test_context.local_context.my_pubkey.0,
+            old_identity.pubkey()
+        );
         assert!(test_context.voting_context.vote_history.voted(slot));
     }
 
