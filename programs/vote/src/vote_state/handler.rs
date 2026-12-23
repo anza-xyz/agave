@@ -250,14 +250,21 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
+    pub(crate) fn last_epoch_entry(&self) -> Option<&(Epoch, u64, u64)> {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => v4.epoch_credits.iter().last(),
+        }
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.epoch_credits,
         }
     }
 
-    pub fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
+    #[cfg(test)]
+    pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => &mut v4.epoch_credits,
         }
