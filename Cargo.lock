@@ -493,7 +493,7 @@ dependencies = [
  "crossbeam-channel",
  "fd-lock",
  "indicatif",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jsonrpc-core",
  "jsonrpc-core-client",
  "jsonrpc-derive",
@@ -576,7 +576,7 @@ dependencies = [
  "bytes",
  "crossbeam-channel",
  "derive_more 2.1.1",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "parking_lot 0.13.0",
  "rand 0.9.4",
@@ -4022,6 +4022,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7088,7 +7097,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "hashbrown 0.17.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "modular-bitfield",
  "num_cpus",
@@ -7888,7 +7897,7 @@ dependencies = [
  "crossbeam-channel",
  "dashmap",
  "futures 0.3.34",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lazy-lru",
  "libc",
  "log",
@@ -8452,7 +8461,7 @@ dependencies = [
  "base64 0.23.1",
  "bs58",
  "clap 2.33.3",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -8599,7 +8608,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "indexmap 2.15.0",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lazy-lru",
  "log",
  "num-traits",
@@ -8897,7 +8906,7 @@ name = "solana-leader-schedule"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-random",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "solana-clock",
@@ -8931,7 +8940,7 @@ dependencies = [
  "dashmap",
  "eager",
  "futures 0.3.34",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lazy-lru",
  "log",
  "lru 0.19.2",
@@ -9068,7 +9077,7 @@ dependencies = [
  "agave-votor-transport",
  "arc-swap",
  "crossbeam-channel",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "rand 0.9.4",
  "rayon",
@@ -9201,7 +9210,7 @@ dependencies = [
  "anza-quinn",
  "bytes",
  "dashmap",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "nix 0.32.0",
  "rand 0.9.4",
@@ -9540,7 +9549,7 @@ name = "solana-program-runtime"
 version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "k256",
  "log",
  "openssl",
@@ -9747,7 +9756,7 @@ dependencies = [
  "bs58",
  "crossbeam-channel",
  "dashmap",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jsonrpc-core",
  "jsonrpc-core-client",
  "jsonrpc-derive",
@@ -10028,7 +10037,7 @@ dependencies = [
  "crossbeam-utils",
  "dashmap",
  "imbl",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "k256",
  "libc",
  "log",
@@ -10294,7 +10303,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "agave-logger",
  "crossbeam-channel",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "solana-account",
  "solana-fee-calculator",
@@ -10650,7 +10659,7 @@ dependencies = [
  "crossbeam-channel",
  "futures 0.3.34",
  "indexmap 2.15.0",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "log",
  "nix 0.32.0",
@@ -11140,7 +11149,7 @@ dependencies = [
  "crossbeam-channel",
  "futures 0.3.34",
  "futures-util",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "lru 0.19.2",
  "rustls",
@@ -11316,7 +11325,7 @@ dependencies = [
  "bs58",
  "bytes",
  "crossbeam-channel",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lazy-lru",
  "log",
  "lru 0.19.2",
