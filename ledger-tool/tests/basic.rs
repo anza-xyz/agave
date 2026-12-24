@@ -4,6 +4,7 @@ use {
         genesis_utils::create_genesis_config, get_tmp_ledger_path_auto_delete,
     },
     std::{
+        collections::BTreeSet,
         path::Path,
         process::{Command, Output},
     },
@@ -86,4 +87,29 @@ fn ledger_tool_copy_test() {
         assert!(dst_slot_output.status.success());
         assert!(!src_slot_output.stdout.is_empty());
     }
+}
+
+#[test]
+fn blockstore_analyze_storage_reports_all_columns() {
+    let genesis_config = create_genesis_config(100).genesis_config;
+    let (ledger_path, _blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+    insert_test_shreds(ledger_path.path(), 5);
+
+    let output = run_ledger_tool(&[
+        "-l",
+        ledger_path.path().to_str().unwrap(),
+        "blockstore",
+        "analyze-storage",
+    ]);
+    assert!(output.status.success());
+
+    let reported: BTreeSet<String> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<serde_json::Value>()
+        .map(|stats| stats.unwrap()["column"].as_str().unwrap().to_string())
+        .collect();
+    let expected: BTreeSet<String> = Blockstore::column_names()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(reported, expected);
 }
