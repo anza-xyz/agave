@@ -23,6 +23,9 @@ check-cfg = [
     'cfg(feature, values("stable-abi", "no-entrypoint"))',
 ]
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 # Clippy lint configuration that can not be applied in clippy.toml
 [workspace.lints.clippy]
 # Denied lints

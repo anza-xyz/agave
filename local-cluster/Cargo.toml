@@ -61,7 +61,6 @@ solana-perf = { workspace = true }
 solana-poh-config = { workspace = true }
 solana-program-binaries = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-pubsub-client = { workspace = true }
 solana-rent = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
@@ -91,6 +90,7 @@ solana-core = { path = "../core", features = ["agave-unstable-api", "dev-context
 solana-download-utils = { path = "../download-utils", features = ["agave-unstable-api"] }
 solana-ledger = { path = "../ledger", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-local-cluster = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-pubsub-client = { path = "../pubsub-client" }
 solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 
 [lints]

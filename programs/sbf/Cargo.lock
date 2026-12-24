@@ -7329,21 +7329,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-offchain-message"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff9e8aaf662404414332cb98c1aaf1d946994a3a0275a2d3c7ee63b23ec7fda9"
-dependencies = [
- "num_enum",
- "solana-hash",
- "solana-packet",
- "solana-sanitize",
- "solana-sha256-hasher",
- "solana-signature",
- "solana-signer",
-]
-
-[[package]]
 name = "solana-packet"
 version = "4.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7643,7 +7628,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "semver",
  "solana-derivation-path",
- "solana-offchain-message",
  "solana-pubkey 4.4.0",
  "solana-signature",
  "solana-signer",

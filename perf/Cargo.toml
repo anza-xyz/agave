@@ -99,10 +99,13 @@ harness = false
 level = "warn"
 check-cfg = ['cfg(build_target_feature_avx)', 'cfg(build_target_feature_avx2)']
 
-# Duplicated from the root [workspace.lints.clippy]. This crate defines its own
+# Duplicated from the root [workspace.lints]. This crate defines its own
 # [lints.rust.unexpected_cfgs] above, and cargo does not support combining
 # `lints.workspace = true` with crate-specific lints in the same manifest
 # (see https://github.com/rust-lang/cargo/issues/13157). Keep in sync with the workspace.
+[lints.cargo]
+unused_dependencies = "deny"
+
 [lints.clippy]
 # Denied lints
 arithmetic_side_effects = "deny"

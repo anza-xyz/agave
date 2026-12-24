@@ -175,6 +175,9 @@ check-cfg = [
     'cfg(target_arch, values("sbf"))',
 ]
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 # Clippy lint configuration that can not be applied in clippy.toml
 [workspace.lints.clippy]
 # Denied lints

@@ -16,6 +16,9 @@ exclude_features=(
 	# [agave-xdp-ebpf]
 	#     it needs aya-ebpf which is only available when target_arch = "bpf"
 	ebpf
+	# [solana-remote-wallet]
+	# Linux requires exactly one backend. Each linux-* feature tests hidapi with one.
+	hidapi
 )
 
 export RUSTFLAGS="-D warnings"
