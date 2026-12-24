@@ -179,7 +179,7 @@ impl Amount {
     pub fn to_raw_amount(&self, decimals: u8) -> Self {
         match self {
             Amount::Decimal(amount) => {
-                Amount::Raw((amount * 10_usize.pow(decimals as u32) as f64).round() as u64)
+                Amount::Raw((amount * 10_f64.powi(decimals as i32)).round() as u64)
             }
             Amount::Raw(amount) => Amount::Raw(*amount),
             Amount::All => Amount::All,
@@ -575,6 +575,7 @@ mod tests {
             (0.29, 2, 29),
             (1.15, 2, 115),
             (0.000003, 6, 3),
+            (0.0000000001, 20, 10_000_000_000),
             (11223344.0, 0, 11223344),
         ];
 
