@@ -12,10 +12,8 @@ use {
         message_builder::MessageBuilder,
     },
     agave_feature_set::{FEATURE_NAMES, FeatureSet},
-    bip39::{Language, Mnemonic},
     clap::{App, AppSettings, Arg, ArgMatches, SubCommand},
     log::*,
-    rand::RngCore,
     solana_account::state_traits::StateMutWincode as _,
     solana_account_decoder_client_types::{UiAccount, UiAccountEncoding, UiDataSliceConfig},
     solana_clap_utils::{
@@ -44,7 +42,7 @@ use {
     solana_hash::Hash,
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
-    solana_keypair::{Keypair, keypair_from_seed, read_keypair_file},
+    solana_keypair::{Keypair, read_keypair_file},
     solana_loader_v3_interface::{
         get_program_data_address,
         instruction::{self as loader_v3_instruction, MINIMUM_EXTEND_PROGRAM_BYTES},
@@ -1384,12 +1382,13 @@ async fn process_program_deploy(
     let fee_payer_signer = config.signers[fee_payer_signer_index];
     let upgrade_authority_signer = config.signers[upgrade_authority_signer_index];
 
-    let (buffer_words, buffer_mnemonic, buffer_keypair) = create_ephemeral_keypair()?;
+    let buffer_keypair;
     let (buffer_provided, buffer_signer, buffer_pubkey) = if let Some(i) = buffer_signer_index {
         (true, Some(config.signers[i]), config.signers[i].pubkey())
     } else if let Some(pubkey) = buffer_pubkey {
         (true, None, pubkey)
     } else {
+        buffer_keypair = Keypair::new();
         (
             false,
             Some(&buffer_keypair as &dyn Signer),
@@ -1539,9 +1538,8 @@ async fn process_program_deploy(
         return Err("Initial deployments require a keypair be provided for the program id".into());
     }
     if !buffer_provided {
-        // always report ephemeral mnemonic, so that users always have a way to resume in case of
-        // process crash
-        report_ephemeral_mnemonic(buffer_words, buffer_mnemonic, &buffer_pubkey);
+        // Report the address before uploading so it survives an interrupted deploy.
+        eprintln!("{}", buffer_recovery_message(&buffer_pubkey));
     }
     let result = if do_initial_deploy {
         do_process_program_deploy(
@@ -1792,12 +1790,13 @@ async fn process_write_buffer(
     let program_len = program_data.len();
 
     // Create ephemeral keypair to use for Buffer account, if not provided
-    let (words, mnemonic, buffer_keypair) = create_ephemeral_keypair()?;
+    let buffer_keypair;
     let (buffer_signer, buffer_pubkey) = if let Some(i) = buffer_signer_index {
         (Some(config.signers[i]), config.signers[i].pubkey())
     } else if let Some(pubkey) = buffer_pubkey {
         (None, pubkey)
     } else {
+        buffer_keypair = Keypair::new();
         (
             Some(&buffer_keypair as &dyn Signer),
             buffer_keypair.pubkey(),
@@ -1843,7 +1842,7 @@ async fn process_write_buffer(
     )
     .await;
     if result.is_err() && buffer_signer_index.is_none() && buffer_signer.is_some() {
-        report_ephemeral_mnemonic(words, mnemonic, &buffer_pubkey);
+        eprintln!("{}", buffer_recovery_message(&buffer_pubkey));
     }
     result
 }
@@ -3490,28 +3489,13 @@ async fn send_deploy_messages(
     Ok(None)
 }
 
-fn create_ephemeral_keypair()
--> Result<(usize, bip39::Mnemonic, Keypair), Box<dyn std::error::Error>> {
-    const WORDS: usize = 12;
-    let mut entropy = [0u8; WORDS / 3 * 4];
-    rand::rng().fill_bytes(&mut entropy);
-    let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)?;
-    let seed = mnemonic.to_seed("");
-    let new_keypair = keypair_from_seed(&seed)?;
-
-    Ok((WORDS, mnemonic, new_keypair))
-}
-
-fn report_ephemeral_mnemonic(words: usize, mnemonic: bip39::Mnemonic, ephemeral_pubkey: &Pubkey) {
-    let phrase = mnemonic.to_string();
-    let divider = String::from_utf8(vec![b'='; phrase.len()]).unwrap();
-    eprintln!("{divider}\nRecover the intermediate account's ephemeral keypair file with");
-    eprintln!("`solana-keygen recover` and the following {words}-word seed phrase:");
-    eprintln!("{divider}\n{phrase}\n{divider}");
-    eprintln!("To resume a deploy, pass the recovered keypair as the");
-    eprintln!("[BUFFER_SIGNER] to `solana program deploy` or `solana program write-buffer'.");
-    eprintln!("Or to recover the account's lamports, use:");
-    eprintln!("{divider}\nsolana program close {ephemeral_pubkey}\n{divider}");
+fn buffer_recovery_message(buffer: &Pubkey) -> String {
+    format!(
+        "Buffer: {buffer}\nIf the upload stops after buffer creation, retry the same command with \
+         the original program file, the same authority and --buffer {buffer}.\nIf the buffer was \
+         not created, retry without --buffer.\nTo recover the buffer's lamports instead, run: \
+         solana program close {buffer}"
+    )
 }
 
 async fn fetch_feature_set(
@@ -5004,5 +4988,18 @@ mod tests {
         // Success - SBPFv0 deployment enabled.
         feature_set.deactivate(&feature_id);
         verify_elf(&elf, feature_set).unwrap();
+    }
+
+    #[test]
+    fn test_buffer_recovery_message() {
+        let buffer = Pubkey::new_unique();
+        let message = buffer_recovery_message(&buffer);
+        assert!(message.starts_with(&format!("Buffer: {buffer}")));
+        assert!(message.contains(&format!("--buffer {buffer}")));
+        assert!(message.contains("same authority"));
+        assert!(message.contains("retry without --buffer"));
+        assert!(message.contains(&format!("solana program close {buffer}")));
+        assert!(!message.contains("seed phrase"));
+        assert!(!message.contains("keygen recover"));
     }
 }
