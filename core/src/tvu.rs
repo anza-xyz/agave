@@ -95,6 +95,9 @@ const MAX_BLS_MESSAGES_TO_SEND: usize = 1000;
 /// Bounds certificates recovered from blockstore and awaiting BLS verification.
 const MAX_CERTIFICATES_FROM_BLOCKSTORE: usize = 1_024;
 
+/// Maximum number of verified shred batches waiting for window service insertion.
+const MAX_VERIFIED_SHRED_BATCHES: usize = 128;
+
 pub struct Tvu {
     fetch_stage: ShredFetchStage,
     shred_sigverify: JoinHandle<()>,
@@ -358,7 +361,7 @@ impl Tvu {
             exit.clone(),
         );
 
-        let (verified_sender, verified_receiver) = unbounded();
+        let (verified_sender, verified_receiver) = bounded(MAX_VERIFIED_SHRED_BATCHES);
 
         let (retransmit_sender, retransmit_stage) = RetransmitStage::new(
             bank_forks.clone(),
