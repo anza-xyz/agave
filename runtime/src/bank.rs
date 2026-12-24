@@ -5582,6 +5582,13 @@ impl Bank {
     ///
     /// If a base slot is provided, return only the storages that are *higher* than this slot.
     pub fn get_snapshot_storages(&self, base_slot: Option<Slot>) -> Vec<Arc<AccountStorageEntry>> {
+        let max_cleaned_root = self.rc.accounts.accounts_db.max_cleaned_root();
+        assert!(
+            max_cleaned_root >= self.slot(),
+            "snapshot slot {} must be cleaned before getting snapshot storages (max_cleaned_root: \
+             {max_cleaned_root})",
+            self.slot(),
+        );
         // if a base slot is provided, request storages starting at the slot *after*
         let start_slot = base_slot.map_or(0, |slot| slot.saturating_add(1));
         // we want to *include* the storage at our slot
@@ -6035,23 +6042,12 @@ impl Bank {
         debug!("Added precompiled program {program_id:?}");
     }
 
-    // Call AccountsDb::clean_accounts()
-    //
-    // This fn is meant to be called by the snapshot handler in Accounts Background Service.  If
-    // calling from elsewhere, ensure the same invariants hold/expectations are met.
+    /// Call AccountsDb::clean_accounts()
+    ///
+    /// This fn is meant to be called by the snapshot handler in Accounts Background Service.  If
+    /// calling from elsewhere, ensure the same invariants hold/expectations are met.
     pub(crate) fn clean_accounts(&self) {
-        // Don't clean the slot we're snapshotting because it may have zero-lamport
-        // accounts that were included in the bank delta hash when the bank was frozen,
-        // and if we clean them here, any newly created snapshot's hash for this bank
-        // may not match the frozen hash.
-        //
-        // So when we're snapshotting, the highest slot to clean is lowered by one.
-        let highest_slot_to_clean = self.slot().saturating_sub(1);
-
-        self.rc
-            .accounts
-            .accounts_db
-            .clean_accounts(highest_slot_to_clean);
+        self.rc.accounts.accounts_db.clean_accounts(self.slot());
     }
 
     pub fn print_accounts_stats(&self) {
