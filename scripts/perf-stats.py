@@ -56,14 +56,12 @@ for stage in stages_data.keys():
                                                        stages_data[stage]['last_count'],
                                                        mean, average, eightieth))
     num = 5
-    idx = -1
     if data_len >= num:
         print("    top {}: ".format(num), end='')
-        for x in range(0, num):
-            print("{:,.2f}  ".format(stages_data[stage]['data'][idx]), end='')
-            idx -= 1
-            if stages_data[stage]['data'][idx] < average:
+        for speed in reversed(stages_data[stage]['data'][-num:]):
+            if speed < average:
                 break
+            print("{:,.2f}  ".format(speed), end='')
         print("")
     print("    max_ts: {} min_ts: {}".format(stages_data[stage]['max_speed_ts'], stages_data[stage]['min_speed_ts']))
     print("\n")
