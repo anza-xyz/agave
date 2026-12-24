@@ -104,9 +104,6 @@ struct ReplenishProgramCacheResult {
     /// Whether a program in the global cache was missed and therefore had to
     /// be loaded.
     loaded_missing: bool,
-    /// Whether a loaded program could not be assigned a slot in the global
-    /// cache while limiting program loads, meaning the batch must be aborted.
-    hit_max_limit: bool,
 }
 
 /// Configuration of the recording capabilities for transaction execution
@@ -137,9 +134,6 @@ pub struct TransactionProcessingConfig<'a> {
     pub account_overrides: Option<&'a AccountOverrides>,
     /// The maximum number of bytes that log messages can consume.
     pub log_messages_bytes_limit: Option<usize>,
-    /// Whether to limit the number of programs loaded for the transaction
-    /// batch.
-    pub limit_to_load_programs: bool,
     /// Recording capabilities for transaction execution.
     pub recording_config: ExecutionRecordingConfig,
     /// Should failing transactions within the batch be dropped (no fee charged
@@ -593,7 +587,6 @@ impl TransactionBatchProcessor {
                                 .get_env_for_execution(),
                             &mut program_cache_for_tx_batch,
                             &mut execute_timings,
-                            config.limit_to_load_programs,
                             true, // increment_usage_counter
                         )
                     );
@@ -601,19 +594,6 @@ impl TransactionBatchProcessor {
                         ExecuteTimingType::ProgramCacheUs,
                         program_cache_us,
                     );
-
-                    if replenish_result.hit_max_limit {
-                        return LoadAndExecuteSanitizedTransactionsOutput {
-                            error_metrics,
-                            execute_timings,
-                            processing_results: (0..sanitized_txs.len())
-                                .map(|_| Err(TransactionError::ProgramCacheHitMaxLimit))
-                                .collect(),
-                            // If we abort the batch and balance recording is enabled, no balances should be
-                            // collected. If this is a leader thread, no batch will be committed.
-                            balance_collector: None,
-                        };
-                    }
                     loaded_missing |= replenish_result.loaded_missing;
 
                     let executed_tx = self.execute_loaded_transaction(
@@ -949,7 +929,6 @@ impl TransactionBatchProcessor {
         program_runtime_environment_for_execution: &ProgramRuntimeEnvironment,
         program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
         execute_timings: &mut ExecuteTimings,
-        limit_to_load_programs: bool,
         increment_usage_counter: bool,
     ) -> ReplenishProgramCacheResult {
         let mut result = ReplenishProgramCacheResult::default();
@@ -995,20 +974,12 @@ impl TransactionBatchProcessor {
                 result.loaded_missing = true;
                 let mut global_program_cache = self.global_program_cache.write().unwrap();
                 // Submit our last completed loading task.
-                if global_program_cache.finish_cooperative_loading_task(
+                global_program_cache.finish_cooperative_loading_task(
                     program_runtime_environment_for_execution,
                     self.slot,
                     key,
                     program,
-                ) && limit_to_load_programs
-                {
-                    // This branch is taken when there is an error in assigning a program to a
-                    // cache slot. It is not possible to mock this error for SVM unit
-                    // tests purposes.
-                    *program_cache_for_tx_batch = ProgramCacheForTxBatch::new(self.slot);
-                    result.hit_max_limit = true;
-                    return result;
-                }
+                );
             } else if missing_programs.is_empty() {
                 break;
             } else {
@@ -2468,8 +2439,7 @@ mod tests {
             &processor.program_runtime_environment_for_epoch(0),
             &mut program_cache_for_tx_batch,
             &mut ExecuteTimings::default(),
-            false,
-            true,
+            true, // increment_usage_counter
         );
         processor.prepare_one_program_for_upcoming_feature_set(
             &account_loader,
@@ -3166,8 +3136,7 @@ mod tests {
             &environment,
             &mut program_cache_for_tx_batch,
             &mut ExecuteTimings::default(),
-            true,
-            true,
+            true, // increment_usage_counter
         );
         let entry = program_cache_for_tx_batch.find(&program_id).unwrap();
         assert!(matches!(entry.program, ProgramCacheEntryType::Loaded(_)));
@@ -3211,8 +3180,7 @@ mod tests {
                 &environment,
                 &mut program_cache_for_tx_batch,
                 &mut ExecuteTimings::default(),
-                true,
-                true,
+                true, // increment_usage_counter
             );
         });
         assert_eq!(
@@ -3268,8 +3236,7 @@ mod tests {
                 &environment,
                 &mut program_cache_for_tx_batch,
                 &mut ExecuteTimings::default(),
-                true,
-                true,
+                true, // increment_usage_counter
             );
         });
 
@@ -3419,8 +3386,7 @@ mod tests {
                 &environment,
                 &mut program_cache_for_tx_batch,
                 &mut ExecuteTimings::default(),
-                true,
-                true,
+                true, // increment_usage_counter
             );
         });
         assert_eq!(
@@ -3484,8 +3450,7 @@ mod tests {
                 &environment,
                 &mut program_cache_for_tx_batch,
                 &mut ExecuteTimings::default(),
-                true,
-                true,
+                true, // increment_usage_counter
             );
         });
         assert_eq!(
@@ -3564,8 +3529,7 @@ mod tests {
             &environment,
             &mut program_cache_for_tx_batch,
             &mut ExecuteTimings::default(),
-            true,
-            true,
+            true, // increment_usage_counter
         );
 
         // Either way the batch is handed a tombstone.
@@ -3644,8 +3608,7 @@ mod tests {
             &environment,
             &mut program_cache_for_tx_batch,
             &mut ExecuteTimings::default(),
-            true,
-            true,
+            true, // increment_usage_counter
         );
 
         // Unlike a closed program, a program which fails verification is
