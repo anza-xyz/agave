@@ -22,7 +22,7 @@ use {
         blockstore_processor::{set_alpenglow_ticks, verify_ticks},
         shred::{
             Shred,
-            filter::{ShredFilterContext, ShredRecoveryContext, new_dummy_retransmit_sender},
+            filter::{ShredRecoveryContext, new_dummy_retransmit_sender},
             wire,
         },
     },
@@ -119,13 +119,13 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
     let mut feature_set = FeatureSet::default();
     feature_set.activate(&agave_feature_set::alpenglow::id(), 0);
     feature_set.activate(&agave_feature_set::alpenglow_fast_leader_handover::id(), 0);
-    // Shred features take effect one epoch after activation (slot 32).
-    feature_set.activate(&agave_feature_set::stricter_shred_validation::id(), 0);
-    feature_set.activate(&agave_feature_set::enforce_correct_proof_size::id(), 0);
     let bank = build_root_bank(root_slot, feature_set);
     set_alpenglow_ticks(&bank);
 
-    let mut filter = ShredFilterContext::new(bank.clone(), shred_version);
+    let mut recovery = ShredRecoveryContext::new(bank.clone(), shred_version);
+    let filter = &mut recovery.shred_filter_ctx;
+    filter.enforce_correct_proof_size_from = Some(0);
+    filter.stricter_shred_validation_from = Some(0);
     let mut parsed: Vec<Shred> = Vec::with_capacity(ctx.shreds.len());
     for entry in &ctx.shreds {
         let parsed_shred = Shred::new_from_serialized_shred(entry.clone()).ok();
@@ -160,7 +160,6 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
         }
     };
     let retransmit_sender = new_dummy_retransmit_sender();
-    let mut recovery = ShredRecoveryContext::new(bank.clone(), shred_version);
     let mut metrics = BlockstoreInsertionMetrics::default();
     // Purging leaves the in-memory root and shred-parent cache intact.
     blockstore.max_root.store(root_slot, Ordering::Relaxed);
