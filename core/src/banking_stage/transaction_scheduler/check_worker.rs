@@ -256,6 +256,11 @@ pub(crate) mod external {
         thiserror::Error,
     };
 
+    const _: () = assert!(
+        MAX_TRANSACTIONS_PER_MESSAGE * size_of::<CheckResponse>() <= MAX_ALLOC_SIZE,
+        "check responses for a full batch must fit one allocation"
+    );
+
     type Tx = RuntimeTransaction<ResolvedTransactionView<TransactionPtr>>;
     type TxView = SanitizedTransactionView<TransactionPtr>;
 
