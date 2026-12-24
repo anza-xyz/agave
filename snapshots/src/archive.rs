@@ -46,8 +46,6 @@ const STORAGE_FILE_OPEN_CHUNK_SIZE: usize = 25
         + INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.1);
 
 /// Archives a snapshot into `archive_path`
-///
-/// Capture the storages after flushing and cleaning through `snapshot_slot`.
 pub fn archive_snapshot(
     snapshot_archive_kind: SnapshotArchiveKind,
     snapshot_slot: Slot,
@@ -210,9 +208,9 @@ pub fn archive_snapshot(
                     .map_err(|err| {
                         E::AccountStorageReaderError(err, storage.path().to_path_buf())
                     })?;
-                    // Every account in a storage may be excluded as obsolete as of the
-                    // snapshot slot (e.g. a `flush-without-clean` followed by a later `clean`)
-                    // or as an omitted tombstone in a full snapshot.
+                    // It is possible that every account in a storage is a tombstone or marked obsolete as of
+                    // the snapshot slot. This can happen if there was a `flush-without-clean`,
+                    // and then a later `clean` marked every account obsolete.
                     // Such a storage has no accounts to archive, and a zero-byte append vec is
                     // invalid, causing issues at startup. In that case, skip the storage.
                     if reader.len_for_archive() == 0 {

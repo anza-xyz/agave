@@ -901,6 +901,7 @@ mod tests {
         },
         agave_votor_messages::consensus_message::BlockId,
         semver::Version,
+        solana_account::{Account, AccountSharedData},
         solana_accounts_db::{
             accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsFileId},
             accounts_file::AccountsFileProvider,
@@ -913,6 +914,7 @@ mod tests {
         solana_transaction::sanitized::SanitizedTransaction,
         std::{
             fs,
+            ops::ControlFlow,
             path::Path,
             slice,
             sync::{Arc, atomic::Ordering},
@@ -1917,23 +1919,14 @@ mod tests {
     // pubkeys, so a successful round trip alone wouldn't catch this regression.
     #[test_case(AccountsFileProvider::AppendVec)]
     #[test_case(AccountsFileProvider::Split)]
-    fn test_full_snapshot_archive_has_unique_pubkeys(accounts_file_provider: AccountsFileProvider) {
-        use {
-            solana_account::{Account, AccountSharedData},
-            std::ops::ControlFlow,
-        };
-
-        let reopened = Pubkey::new_unique();
-        let closed = Pubkey::new_unique();
-        let closed_twice = Pubkey::new_unique();
-        let updated = Pubkey::new_unique();
-        let anchor = Pubkey::new_unique();
+    fn test_full_snapshot_archive_has_no_duplicates(accounts_file_provider: AccountsFileProvider) {
+        let [reopened, closed, closed_with_later_write, updated, anchor] =
+            std::array::from_fn(|_| Pubkey::new_unique());
         let mut genesis_config = GenesisConfig::default();
-        for key in [reopened, closed, closed_twice, updated] {
-            genesis_config
-                .accounts
-                .insert(key, Account::empty(4, &Pubkey::default()));
-        }
+        genesis_config.accounts.extend(
+            [reopened, closed, closed_with_later_write, updated]
+                .map(|key| (key, Account::empty(4, &Pubkey::default()))),
+        );
         let accounts_db_config = AccountsDbConfig {
             accounts_file_provider,
             ..ACCOUNTS_DB_CONFIG_FOR_TESTING
@@ -1951,13 +1944,10 @@ mod tests {
         let bank_dir = TempDir::new().unwrap();
         let archive_dir = TempDir::new().unwrap();
         let config = snapshot_config_for_tests(&bank_dir, &archive_dir, &archive_dir);
+        let db = Arc::clone(&base.rc.accounts.accounts_db);
         base.fill_bank_with_ticks_for_tests();
-        base.set_block_id(Some(BlockId::default()));
         base.force_flush_accounts_cache();
-        base.rc
-            .accounts
-            .accounts_db
-            .set_latest_full_snapshot_slot(base.slot());
+        db.set_latest_full_snapshot_slot(base.slot());
 
         let next_bank = |parent: Arc<Bank>, balances: &[(Pubkey, u64)]| {
             let slot = parent.slot() + 1;
@@ -1972,140 +1962,90 @@ mod tests {
             bank.set_block_id(Some(BlockId::default()));
             bank
         };
-        // The anchor keeps the first storage and its tombstones alive.
-        let bank1 = next_bank(
-            base,
-            &[
-                (reopened, 0),
-                (closed, 0),
-                (closed_twice, 0),
-                (updated, 12),
-                (anchor, 4),
-            ],
-        );
+
+        // `anchor` keeps slot 1's storage and its `reopened` tombstone alive.
+        let bank1 = next_bank(base, &[(reopened, 0), (anchor, 4)]);
         bank1.squash();
         bank1.force_flush_accounts_cache();
+
         let bank2 = next_bank(
             bank1,
-            &[(reopened, 3), (closed, 2), (closed_twice, 2), (updated, 5)],
+            &[
+                (reopened, 5),
+                (closed, 0),
+                (closed_with_later_write, 0),
+                (updated, 7),
+            ],
         );
         bank2.squash();
-        bank2.force_flush_accounts_cache();
-        let bank3 = next_bank(
-            bank2,
-            &[(reopened, 5), (closed, 0), (closed_twice, 0), (updated, 7)],
-        );
-        bank3.squash();
 
         // Simulate cache pressure flushing both the snapshot slot and a later
-        // root without cleaning. The later write keeps `closed` indexed at
-        // slot 3, while `closed_twice` can become a tombstone there.
-        let bank4 = next_bank(Arc::clone(&bank3), &[(reopened, 2), (closed, 3)]);
-        bank4.freeze();
-        let db = &bank3.rc.accounts.accounts_db;
-        db.add_root(bank4.bank_id());
+        // root without cleaning. The later write keeps `closed_with_later_write`
+        // indexed at slot 2, while `closed` becomes a tombstone there.
+        let bank3 = next_bank(Arc::clone(&bank2), &[(closed_with_later_write, 3)]);
+        bank3.freeze();
+        db.add_root(bank3.bank_id());
         db.flush_rooted_accounts_cache_without_clean();
 
-        let expected_lt_hash = bank3.calculate_accounts_lt_hash_for_tests();
-        let full = bank_to_full_snapshot_archive(&config, &bank3).unwrap();
+        let expected_lt_hash = bank2.calculate_accounts_lt_hash_for_tests();
+        let full = bank_to_full_snapshot_archive(&config, &bank2).unwrap();
 
-        // Simulate background cleaning past the snapshot slot after storages
-        // are captured and before SnapshotPackagerService archives them.
-        let concurrent_archive_dir = TempDir::new().unwrap();
-        let concurrent_config =
-            snapshot_config_for_tests(&bank_dir, &concurrent_archive_dir, &concurrent_archive_dir);
-        let concurrent_bank_dir =
-            tempfile::tempdir_in(&concurrent_config.bank_snapshots_dir).unwrap();
-        let snapshot_package = SnapshotPackage::new(
-            SnapshotKind::Archive(SnapshotArchiveKind::Full),
-            &bank3,
-            bank3.get_snapshot_storages(None),
-            bank3.status_cache.read().unwrap().root_slot_deltas(),
-        );
-        let io_setup = IoSetupState::default();
-        let bank_snapshot_info = snapshot_utils::serialize_snapshot(
-            concurrent_bank_dir.path(),
-            concurrent_config.snapshot_version,
-            snapshot_package.bank_snapshot_package,
-            snapshot_package.snapshot_storages.as_slice(),
-            false,
-            &snapshot_package.startup_hints,
-            &io_setup,
+        let (_dir, path) = create_tmp_accounts_dir_for_tests();
+        let (unpacked, _guard) = verify_and_unarchive_snapshots(
+            &bank_dir,
+            &full,
+            None,
+            &[path],
+            &IoSetupState::default(),
         )
         .unwrap();
-        db.clean_accounts(bank4.slot());
-        let concurrent_full = FullSnapshotArchiveInfo::new(
-            snapshot_utils::archive_snapshot_package(
-                SnapshotArchiveKind::Full,
-                snapshot_package.slot,
-                snapshot_package.hash,
-                bank_snapshot_info.snapshot_dir,
-                snapshot_package.snapshot_storages,
-                &concurrent_config,
-                &io_setup,
-            )
-            .unwrap(),
-        );
-
-        for (archive, archive_config) in [(&full, &config), (&concurrent_full, &concurrent_config)]
-        {
-            let (_dir, path) = create_tmp_accounts_dir_for_tests();
-            let (unpacked, _guard) = verify_and_unarchive_snapshots(
-                &bank_dir,
-                archive,
-                None,
-                &[path],
-                &IoSetupState::default(),
-            )
-            .unwrap();
-            let mut accounts = HashMap::new();
-            for (slot, storage) in unpacked.full_storage {
-                storage
-                    .accounts
-                    .scan_accounts_without_data(|_, account| {
-                        let old = accounts.insert(*account.pubkey, (slot, account.lamports));
-                        assert_eq!(
-                            old, None,
-                            "duplicate pubkey {} in slot {slot}",
-                            account.pubkey
-                        );
-                        ControlFlow::Continue(())
-                    })
-                    .unwrap();
-            }
-            assert_eq!(accounts[&anchor], (1, 4));
-            assert_eq!(accounts[&reopened], (3, 5));
-            assert_eq!(accounts[&updated], (3, 7));
-            // The indexed deletion is the only version of this key in the archive.
-            assert_eq!(accounts[&closed], (3, 0));
-            assert!(!accounts.contains_key(&closed_twice));
-
-            let (_dir, path) = create_tmp_accounts_dir_for_tests();
-            let restored = bank_from_snapshot_archives(
-                &[path],
-                archive,
-                None,
-                archive_config,
-                &genesis_config,
-                &RuntimeConfig::default(),
-                None,
-                Some(leader),
-                None,
-                false,
-                accounts_db_config.clone(),
-                None,
-                Arc::default(),
-            )
-            .unwrap();
-            assert_eq!(restored.hash(), bank3.hash());
-            assert_eq!(restored.capitalization(), bank3.capitalization());
-            assert_eq!(
-                restored.calculate_accounts_lt_hash_for_tests(),
-                expected_lt_hash
-            );
-            assert!(restored.get_account(&closed).is_none());
-            assert!(restored.get_account(&closed_twice).is_none());
+        let mut accounts = HashMap::new();
+        for (slot, storage) in unpacked.full_storage {
+            storage
+                .accounts
+                .scan_accounts_without_data(|_, account| {
+                    assert!(
+                        accounts
+                            .insert(*account.pubkey, (slot, account.lamports))
+                            .is_none(),
+                        "duplicate pubkey {} in slot {slot}",
+                        account.pubkey,
+                    );
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
         }
+        assert_eq!(accounts[&anchor], (1, 4));
+        assert_eq!(accounts[&reopened], (2, 5));
+        assert_eq!(accounts[&updated], (2, 7));
+        assert_eq!(accounts[&closed_with_later_write], (2, 0));
+        assert!(!accounts.contains_key(&closed));
+
+        let (_dir, path) = create_tmp_accounts_dir_for_tests();
+        let restored = bank_from_snapshot_archives(
+            &[path],
+            &full,
+            None,
+            &config,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            Some(leader),
+            None,
+            false,
+            accounts_db_config,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.hash(), bank2.hash());
+        assert_eq!(restored.capitalization(), bank2.capitalization());
+        assert_eq!(
+            restored.calculate_accounts_lt_hash_for_tests(),
+            expected_lt_hash,
+        );
+        assert!(restored.get_account(&closed).is_none());
+        assert!(restored.get_account(&closed_with_later_write).is_none());
     }
 
     /// Regression test for https://github.com/anza-xyz/agave/issues/16905.
@@ -2169,16 +2109,17 @@ mod tests {
         bank2.fill_bank_with_ticks_for_tests();
         bank2.set_block_id(Some(BlockId::default()));
         bank2.squash();
+        bank2.force_flush_accounts_cache();
+        bank2.clean_accounts();
 
-        // Flush without reclaiming, since that would remove slot 1's storage.
-        bank2
-            .rc
-            .accounts
-            .accounts_db
-            .flush_accounts_cache_slot_for_tests(bank2_slot);
+        // Mark every account in `storage1` obsolete as of slot 2, and inject it into the
+        // snapshot storages so archiving sees an entirely obsolete storage.
         storage1.mark_all_accounts_obsolete_for_tests(bank2_slot);
+        assert_eq!(
+            storage1.get_obsolete_bytes(Some(bank2_slot)) as u64,
+            storage1.num_stored_bytes(),
+        );
 
-        // Take the snapshot. Previously, it would contain a zero-byte append vec.
         let bank_snapshots_dir = TempDir::new().unwrap();
         let snapshot_archives_dir = TempDir::new().unwrap();
         let snapshot_config = snapshot_config_for_tests(
@@ -2186,7 +2127,41 @@ mod tests {
             &snapshot_archives_dir,
             &snapshot_archives_dir,
         );
-        let snapshot = bank_to_full_snapshot_archive(&snapshot_config, &bank2).unwrap();
+
+        let mut snapshot_storages = bank2.get_snapshot_storages(None);
+        assert!(snapshot_storages.iter().all(|s| s.slot() != bank1_slot));
+        snapshot_storages.push(storage1);
+
+        let snapshot_archive_kind = SnapshotArchiveKind::Full;
+        let snapshot_package = SnapshotPackage::new(
+            SnapshotKind::Archive(snapshot_archive_kind),
+            &bank2,
+            snapshot_storages,
+            bank2.status_cache.read().unwrap().root_slot_deltas(),
+        );
+        let io_setup = IoSetupState::default();
+        let bank_snapshot_info = snapshot_utils::serialize_snapshot(
+            &snapshot_config.bank_snapshots_dir,
+            snapshot_config.snapshot_version,
+            snapshot_package.bank_snapshot_package,
+            snapshot_package.snapshot_storages.as_slice(),
+            false,
+            &snapshot_package.startup_hints,
+            &io_setup,
+        )
+        .unwrap();
+        let snapshot = FullSnapshotArchiveInfo::new(
+            snapshot_utils::archive_snapshot_package(
+                snapshot_archive_kind,
+                snapshot_package.slot,
+                snapshot_package.hash,
+                bank_snapshot_info.snapshot_dir,
+                snapshot_package.snapshot_storages,
+                &snapshot_config,
+                &io_setup,
+            )
+            .unwrap(),
+        );
 
         // Load the snapshot. Previously, this would fail.
         let accounts_dir = TempDir::new().unwrap();
@@ -2207,6 +2182,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*bank2, roundtrip_bank);
+        assert!(
+            roundtrip_bank
+                .rc
+                .accounts
+                .accounts_db
+                .storage
+                .get_slot_storage_entry(bank1_slot)
+                .is_none()
+        );
     }
 
     #[test]

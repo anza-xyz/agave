@@ -861,6 +861,7 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
             bank.squash();
 
             bank.force_flush_accounts_cache();
+            bank.rc.accounts.accounts_db.clean_accounts(bank.slot());
             let snapshot_package = SnapshotPackage::new(
                 SnapshotKind::Fastboot,
                 &bank,

@@ -5572,6 +5572,13 @@ impl Bank {
     ///
     /// If a base slot is provided, return only the storages that are *higher* than this slot.
     pub fn get_snapshot_storages(&self, base_slot: Option<Slot>) -> Vec<Arc<AccountStorageEntry>> {
+        let max_cleaned_root = self.rc.accounts.accounts_db.max_cleaned_root();
+        assert!(
+            max_cleaned_root >= self.slot(),
+            "snapshot slot {} must be cleaned before getting snapshot storages (max_cleaned_root: \
+             {max_cleaned_root})",
+            self.slot(),
+        );
         // if a base slot is provided, request storages starting at the slot *after*
         let start_slot = base_slot.map_or(0, |slot| slot.saturating_add(1));
         // we want to *include* the storage at our slot
@@ -6021,10 +6028,10 @@ impl Bank {
         debug!("Added precompiled program {program_id:?}");
     }
 
-    /// Clean through the snapshot root after flushing its write cache. Cache
-    /// pressure may have flushed the root earlier without reclaiming older
-    /// versions. Archiving relies on having at most one indexed version of
-    /// each pubkey at or below this slot.
+    /// Call AccountsDb::clean_accounts()
+    ///
+    /// This fn is meant to be called by the snapshot handler in Accounts Background Service.  If
+    /// calling from elsewhere, ensure the same invariants hold/expectations are met.
     pub(crate) fn clean_accounts(&self) {
         self.rc.accounts.accounts_db.clean_accounts(self.slot());
     }

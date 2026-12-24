@@ -541,7 +541,7 @@ impl AccountsBackgroundService {
                                 .snapshot_request_handler
                                 .peek_next_snapshot_request_slot(max_flush_slot);
 
-                            // Stop before any pending snapshot root so flush-with-clean keeps its
+                            // Stop before any pending snapshot request so flush-with-clean keeps its
                             // accounts intact and full snapshots advance
                             // `latest_full_snapshot_slot` before cleaning.
                             let max_clean_slot_inclusive = cmp::min(
