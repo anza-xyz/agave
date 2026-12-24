@@ -679,12 +679,15 @@ pub(crate) mod external {
                     response.age_nonce_check_flags |= age_nonce_check_flags::VALIDATED_NONCE;
                 }
                 Err(TransactionError::BlockhashNotFound) => {
-                    response.age_nonce_check_flags |=
-                        if transaction.get_durable_nonce(true).is_some() {
-                            age_nonce_check_flags::INVALID_NONCE
-                        } else {
-                            age_nonce_check_flags::TOO_OLD
-                        };
+                    let remove_durable_nonces =
+                        working_bank.feature_set.snapshot().remove_durable_nonces;
+                    response.age_nonce_check_flags |= if !remove_durable_nonces
+                        && transaction.get_durable_nonce(true).is_some()
+                    {
+                        age_nonce_check_flags::INVALID_NONCE
+                    } else {
+                        age_nonce_check_flags::TOO_OLD
+                    };
                 }
                 Err(TransactionError::UnsupportedVersion) => {
                     response.age_nonce_check_flags |= age_nonce_check_flags::UNSUPPORTED_VERSION;

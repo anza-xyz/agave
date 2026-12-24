@@ -38,16 +38,20 @@ impl Bank {
         let hash_queue = self.blockhash_queue.read().unwrap();
         let next_durable_nonce = hash_queue.next_durable_nonce();
         let strict_nonce_checks = true;
+        let remove_durable_nonces = self.feature_set.snapshot().remove_durable_nonces;
 
         if self.check_blockhash_age(tx, max_age, &hash_queue) {
             return Ok(None);
         }
 
-        if let Some(nonce_address) =
-            self.check_nonce_semantics(tx, &next_durable_nonce, strict_nonce_checks)
-            && self
-                .check_nonce_account(tx, nonce_address, strict_nonce_checks)
-                .is_some()
+        if let Some(nonce_address) = self.check_nonce_semantics(
+            tx,
+            &next_durable_nonce,
+            strict_nonce_checks,
+            remove_durable_nonces,
+        ) && self
+            .check_nonce_account(tx, nonce_address, strict_nonce_checks)
+            .is_some()
         {
             return Ok(Some(nonce_address));
         }
@@ -131,6 +135,7 @@ impl Bank {
         let check_results: Vec<TransactionCheckResult> = {
             let hash_queue = self.blockhash_queue.read().unwrap();
             let next_durable_nonce = hash_queue.next_durable_nonce();
+            let remove_durable_nonces = self.feature_set.snapshot().remove_durable_nonces;
 
             txs.iter()
                 .zip(lock_results)
@@ -150,11 +155,14 @@ impl Bank {
                         ));
                     }
 
-                    if let Some(nonce_address) =
-                        self.check_nonce_semantics(tx, &next_durable_nonce, strict_nonce_checks)
-                        && self
-                            .check_nonce_account(tx, nonce_address, strict_nonce_checks)
-                            .is_some()
+                    if let Some(nonce_address) = self.check_nonce_semantics(
+                        tx,
+                        &next_durable_nonce,
+                        strict_nonce_checks,
+                        remove_durable_nonces,
+                    ) && self
+                        .check_nonce_account(tx, nonce_address, strict_nonce_checks)
+                        .is_some()
                     {
                         return Ok(CheckedTransactionDetails::new(
                             Some(nonce_address),
@@ -243,7 +251,12 @@ impl Bank {
         tx: &impl SVMStaticMessage,
         next_durable_nonce: &DurableNonce,
         disallow_nonce_as_program_id: bool,
+        remove_durable_nonces: bool,
     ) -> Option<Pubkey> {
+        if remove_durable_nonces {
+            return None;
+        }
+
         let nonce_is_advanceable = tx.recent_blockhash() != next_durable_nonce.as_hash();
         if !nonce_is_advanceable {
             return None;
