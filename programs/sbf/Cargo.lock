@@ -6553,7 +6553,6 @@ dependencies = [
  "log",
  "num_cpus",
  "rayon",
- "smallvec",
  "solana-address 2.10.0",
  "solana-bls-signatures",
  "solana-clock",

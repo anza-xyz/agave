@@ -109,36 +109,33 @@ impl MerkleTree {
         }
     }
 
-    pub fn new<T: AsRef<[u8]>>(items: &[T]) -> Self {
-        let cap = MerkleTree::calculate_vec_capacity(items.len());
-        let mut mt = MerkleTree {
-            leaf_count: items.len(),
-            nodes: Vec::with_capacity(cap),
-        };
-
+    pub fn new(items: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Self {
+        let items = items.into_iter();
+        let mut nodes = Vec::with_capacity(Self::calculate_vec_capacity(items.size_hint().0));
         for item in items {
             let item = item.as_ref();
-            let hash = hash_leaf!(item);
-            mt.nodes.push(hash);
+            nodes.push(hash_leaf!(item));
         }
 
-        let mut level_len = MerkleTree::next_level_len(items.len());
-        let mut level_start = items.len();
-        let mut prev_level_len = items.len();
+        let leaf_count = nodes.len();
+        nodes.reserve(Self::calculate_vec_capacity(leaf_count) - leaf_count);
+        let mut level_len = MerkleTree::next_level_len(leaf_count);
+        let mut level_start = leaf_count;
+        let mut prev_level_len = leaf_count;
         let mut prev_level_start = 0;
         while level_len > 0 {
             for i in 0..level_len {
                 let prev_level_idx = 2 * i;
-                let lsib = &mt.nodes[prev_level_start + prev_level_idx];
+                let lsib = &nodes[prev_level_start + prev_level_idx];
                 let rsib = if prev_level_idx + 1 < prev_level_len {
-                    &mt.nodes[prev_level_start + prev_level_idx + 1]
+                    &nodes[prev_level_start + prev_level_idx + 1]
                 } else {
                     // Duplicate last entry if the level length is odd
-                    &mt.nodes[prev_level_start + prev_level_idx]
+                    &nodes[prev_level_start + prev_level_idx]
                 };
 
                 let hash = hash_intermediate!(lsib, rsib);
-                mt.nodes.push(hash);
+                nodes.push(hash);
             }
             prev_level_start = level_start;
             prev_level_len = level_len;
@@ -146,7 +143,7 @@ impl MerkleTree {
             level_len = MerkleTree::next_level_len(level_len);
         }
 
-        mt
+        Self { leaf_count, nodes }
     }
 
     pub fn get_root(&self) -> Option<&Hash> {
@@ -203,14 +200,14 @@ mod tests {
 
     #[test]
     fn test_tree_from_empty() {
-        let mt = MerkleTree::new::<[u8; 0]>(&[]);
+        let mt = MerkleTree::new(std::iter::empty::<&[u8]>());
         assert_eq!(mt.get_root(), None);
     }
 
     #[test]
     fn test_tree_from_one() {
         let input = b"test";
-        let mt = MerkleTree::new(&[input]);
+        let mt = MerkleTree::new([input]);
         let expected = hash_leaf!(input);
         assert_eq!(mt.get_root(), Some(&expected));
     }
