@@ -2311,7 +2311,7 @@ impl Bank {
         assert_eq!(bank.epoch_schedule, genesis_config.epoch_schedule);
 
         bank.refresh_slot_params_from_snapshot(genesis_config);
-        bank.initialize_after_snapshot_restore(|| rewards_calculation_thread_pool);
+        bank.initialize_after_snapshot_restore(rewards_calculation_thread_pool);
 
         datapoint_info!(
             "bank-new-from-fields",
@@ -6127,11 +6127,7 @@ impl Bank {
 
     /// Compute and apply all activated features, initialize the transaction
     /// processor, and recalculate partitioned rewards if needed
-    fn initialize_after_snapshot_restore<F, TP>(&mut self, rewards_thread_pool_builder: F)
-    where
-        F: FnOnce() -> TP,
-        TP: std::borrow::Borrow<ThreadPool>,
-    {
+    fn initialize_after_snapshot_restore(&mut self, thread_pool: &ThreadPool) {
         self.transaction_processor =
             TransactionBatchProcessor::new_uninitialized(self.slot, self.epoch);
         if let Some(compute_budget) = &self.compute_budget {
@@ -6147,7 +6143,7 @@ impl Bank {
             );
         }
 
-        self.recalculate_partitioned_rewards_if_active(rewards_thread_pool_builder);
+        self.recalculate_partitioned_rewards_if_active(Some(thread_pool));
 
         self.transaction_processor
             .fill_missing_sysvar_cache_entries(self);
@@ -6958,12 +6954,7 @@ impl Bank {
 
         // If booting mid-distribution, recalculate reward partitions from the
         // EpochRewards sysvar (mirrors initialize_after_snapshot_restore).
-        bank.recalculate_partitioned_rewards_if_active(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .expect("single-threaded rayon pool")
-        });
+        bank.recalculate_partitioned_rewards_if_active(None);
 
         bank.prepare_for_block_execution(
             parent_epoch,
