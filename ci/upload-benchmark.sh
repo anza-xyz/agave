@@ -75,6 +75,7 @@ if [ -z "$DRY_RUN" ]; then
   done
 fi
 
+upload_status=0
 while IFS= read -r line; do
 
   if [[ $line =~ ^test\ (.*)\ \.\.\.\ bench:\ *([0-9,\.]+)\ ns\/iter\ \(\+\/-\ *([0-9,\.]+)\) ]]; then
@@ -89,8 +90,11 @@ while IFS= read -r line; do
     echo "datapoint: $datapoint"
 
     if [[ -z "$DRY_RUN" ]]; then
-      curl -s -X POST "${INFLUX_HOST}/write?db=${INFLUX_DB}" -u "${INFLUX_USER}:${INFLUX_PASSWORD}" --data-binary "$datapoint"
+      # Keep uploading the remaining datapoints even if InfluxDB rejects one.
+      curl -fsS -X POST "${INFLUX_HOST}/write?db=${INFLUX_DB}" -u "${INFLUX_USER}:${INFLUX_PASSWORD}" --data-binary "$datapoint" || upload_status=$?
     fi
   fi
 
 done <"$filepath"
+
+exit "$upload_status"
