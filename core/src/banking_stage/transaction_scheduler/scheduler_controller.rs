@@ -762,7 +762,6 @@ mod tests {
     // such that our tests can be more easily set up and run.
     struct TestFrame<Tx> {
         bank: Arc<Bank>,
-        #[allow(dead_code)]
         bank_forks: Arc<RwLock<BankForks>>,
         mint_keypair: Keypair,
         banking_packet_sender: Sender<BankingPacketBatch>,
@@ -932,12 +931,7 @@ mod tests {
         test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
 
         if remove_durable_nonces {
-            assert!(
-                scheduler_controller
-                    .container
-                    .get_nonce_transaction_priority_id(&nonce_pubkey)
-                    .is_none()
-            );
+            assert!(scheduler_controller.container.is_empty());
             return;
         }
 
@@ -989,12 +983,7 @@ mod tests {
         test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
 
         if remove_durable_nonces {
-            assert!(
-                scheduler_controller
-                    .container
-                    .get_nonce_transaction_priority_id(&nonce_pubkey)
-                    .is_none()
-            );
+            assert!(scheduler_controller.container.is_empty());
             return;
         }
 

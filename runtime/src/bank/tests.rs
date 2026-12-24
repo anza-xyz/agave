@@ -1560,16 +1560,6 @@ fn test_load_and_execute_commit_transactions_fees_only() {
         &bank.last_blockhash(),
     ));
 
-    let mut loaded_accounts_data_size = 0;
-    for key in &transaction.message.account_keys {
-        if let Some(n) = bank
-            .get_account_shared_data(key)
-            .map(|account| account.data().len())
-        {
-            loaded_accounts_data_size += (n + TRANSACTION_ACCOUNT_BASE_SIZE) as u32
-        }
-    }
-
     let batch = bank.prepare_batch_for_tests(vec![transaction]);
     let commit_results = bank
         .load_execute_and_commit_transactions(
@@ -1591,7 +1581,7 @@ fn test_load_and_execute_commit_transactions_fees_only() {
             fee_details: FeeDetails::new(5000, 0),
             loaded_account_stats: TransactionLoadedAccountsStats {
                 loaded_accounts_count: 1,
-                loaded_accounts_data_size,
+                loaded_accounts_data_size: TRANSACTION_ACCOUNT_BASE_SIZE as u32,
             },
             fee_payer_post_balance: Some(fee_payer_initial_balance - 5000),
         })]
@@ -3983,8 +3973,7 @@ fn test_nonce_fee_calculator_updates(remove_durable_nonces: bool) {
             .remove(&feature_set::remove_durable_nonces::id())
             .unwrap();
     }
-    let bank = Bank::new_for_tests(&genesis_config);
-    let (mut bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
     // Deliberately use bank 0 to initialize nonce account, so that nonce account fee_calculator indicates 0 fees
     let (custodian_keypair, nonce_keypair) =
