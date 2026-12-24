@@ -843,16 +843,32 @@ mod tests {
         assert_eq!(bank.get_balance(&pubkey), 1);
     }
 
-    #[test]
-    fn test_bank_nonce_update_blockhash_queried_before_transaction_record() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_bank_nonce_update_blockhash_queried_before_transaction_record(
+        remove_durable_nonces: bool,
+    ) {
         let TestFrame {
             mint_keypair,
             bank,
-            bank_forks: _bank_forks,
-            record_receiver: _record_receiver,
+            bank_forks,
+            mut record_receiver,
             consumer,
         } = setup_test(None);
         let pubkey = Pubkey::new_unique();
+
+        let mut new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        if !remove_durable_nonces {
+            new_bank.deactivate_feature(&agave_feature_set::remove_durable_nonces::id());
+        }
+        let bank = bank_forks
+            .write()
+            .unwrap()
+            .insert(new_bank)
+            .clone_without_scheduler();
+
+        record_receiver.shutdown();
+        record_receiver.restart(bank.bank_id());
 
         // setup nonce account with a durable nonce different from the current
         // bank so that it can be advanced in this bank
@@ -890,6 +906,11 @@ mod tests {
             commit_transactions_result,
             ..
         } = process_transactions_batch_output.execute_and_commit_transactions_output;
+
+        if remove_durable_nonces {
+            assert_eq!(transaction_counts.processed_count, 0);
+            return;
+        }
 
         assert_eq!(
             transaction_counts,
