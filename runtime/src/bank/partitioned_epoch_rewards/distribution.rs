@@ -1254,7 +1254,7 @@ mod tests {
             &mut data,
         )
         .unwrap();
-        let vote_state = VoteStateViewMut::new_v4(&mut data).unwrap();
+        let mut vote_state = VoteStateViewMut::try_new(&mut data).unwrap();
         // This delegation is the vote account's entire stake, so its reward is
         // the vote account's reward credits. Keep one credit when inflation is
         // disabled to also exercise advancing credits without paying rewards.

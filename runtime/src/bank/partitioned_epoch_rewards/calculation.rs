@@ -223,11 +223,11 @@ fn sweep_vote_account(
     total_block_reward_lamports: &AtomicU64,
 ) -> Option<bool> {
     let account_data = account.data_as_mut_slice();
-    // `VoteStateViewMut::new_v4` returns an error if the account data bytes do
+    // `VoteStateViewMut::try_new` returns an error if the account data bytes do
     // not represent a `VoteStateV4`. In the current implementation of the
     // function, no other error matters.
-    let mut vote_state = VoteStateViewMut::new_v4(account_data).ok()?;
-    let pending_delegator_rewards = vote_state.reset_pending_delegator_rewards();
+    let mut vote_state = VoteStateViewMut::try_new(account_data).ok()?;
+    let pending_delegator_rewards = vote_state.reset_pending_delegator_rewards().ok()?;
     // If validator has no stake, delegator rewards go back to the validator, no
     // distribution needed.
     // If the validator's stake is not known, it likely did not pay VAT, so that
