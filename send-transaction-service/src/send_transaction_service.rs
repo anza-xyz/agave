@@ -539,6 +539,13 @@ mod test {
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_runtime::bank::SlotLeader,
         solana_signer::Signer,
+        solana_streamer::{
+            nonblocking::{
+                swqos::SwQosConfig,
+                testing_utilities::{SpawnTestServerResult, setup_quic_server},
+            },
+            quic::QuicStreamerConfig,
+        },
         solana_system_interface::program as system_program,
         solana_system_transaction as system_transaction,
         std::ops::Sub,
@@ -1233,5 +1240,75 @@ mod test {
             }
         );
         client.shutdown().await.unwrap();
+    }
+
+    fn spawn_tpu() -> SpawnTestServerResult {
+        setup_quic_server(
+            None,
+            QuicStreamerConfig::default_for_tests(),
+            SwQosConfig::default(),
+        )
+    }
+
+    async fn received_packets(tpu: &SpawnTestServerResult, wait: Duration) -> usize {
+        let deadline = Instant::now() + wait;
+        let mut received = 0;
+        while received == 0 && Instant::now() < deadline {
+            while let Ok(batch) = tpu.receiver.try_recv() {
+                received += batch.len();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        received
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tpu_peer_receives_transactions_when_leader_forwarding_is_off() {
+        let tpu_peer = spawn_tpu();
+        let leader = spawn_tpu();
+        let (tpu_sender, client) = create_client_for_tests(
+            Handle::current(),
+            leader.server_address,
+            Some(vec![tpu_peer.server_address]),
+            0,
+        );
+
+        tpu_sender
+            .send_transactions_in_batch(vec![vec![1; 64]], &SendTransactionServiceStats::default());
+
+        assert_eq!(received_packets(&tpu_peer, Duration::from_secs(3)).await, 1);
+        assert_eq!(
+            received_packets(&leader, Duration::from_millis(500)).await,
+            0
+        );
+        client.shutdown().await.unwrap();
+        for tpu in [tpu_peer, leader] {
+            tpu.cancel.cancel();
+            tpu.join_handle.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tpu_peers_do_not_take_the_place_of_leaders() {
+        let tpu_peers = [spawn_tpu(), spawn_tpu()];
+        let leader = spawn_tpu();
+        let (tpu_sender, client) = create_client_for_tests(
+            Handle::current(),
+            leader.server_address,
+            Some(tpu_peers.iter().map(|peer| peer.server_address).collect()),
+            1,
+        );
+
+        tpu_sender
+            .send_transactions_in_batch(vec![vec![1; 64]], &SendTransactionServiceStats::default());
+
+        for tpu in tpu_peers.iter().chain([&leader]) {
+            assert_eq!(received_packets(tpu, Duration::from_secs(3)).await, 1);
+        }
+        client.shutdown().await.unwrap();
+        for tpu in tpu_peers.into_iter().chain([leader]) {
+            tpu.cancel.cancel();
+            tpu.join_handle.await.unwrap();
+        }
     }
 }
