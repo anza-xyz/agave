@@ -614,3 +614,116 @@ fn test_vote_withdraw_legacy_vote_state(
     assert_eq!(accounts[0].1.lamports(), 0);
     assert_eq!(accounts[0].1.data(), vec![0; space]);
 }
+
+/// Byte offsets of the accumulated-lamports history in the V5 layout
+/// (asserted in `solana-vote-interface`).
+const V5_ACCUMULATED_LAMPORTS_LEN_OFFSET: usize = 276;
+const V5_ACCUMULATED_LAMPORTS_OFFSET: usize = 280;
+const MIGRATION_MARKER: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
+
+/// Builds a V5 vote account whose withdrawer is `withdrawer` and whose raw accumulated-lamports
+/// history is `len` followed by `entries` (written as-is, so it may be invalid).
+#[allow(clippy::arithmetic_side_effects)]
+fn create_v5_account_with_accumulated_lamports(
+    withdrawer: Pubkey,
+    len: u32,
+    entries: &[(u64, u64, u64)],
+) -> Account {
+    use solana_vote_program::vote_state::{
+        VoteInitV2,
+        vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
+    };
+
+    let vote_init = VoteInitV2 {
+        node_pubkey: solana_pubkey::new_rand(),
+        authorized_voter: solana_pubkey::new_rand(),
+        authorized_withdrawer: withdrawer,
+        ..VoteInitV2::default()
+    };
+    let v5 = VoteStateV5::new(
+        &vote_init,
+        solana_pubkey::new_rand(),
+        solana_pubkey::new_rand(),
+        &Clock::default(),
+    );
+    let mut data = vec![0; VOTE_STATE_V5_SIZE];
+    v5.write_account_data(&mut data).unwrap();
+    data[V5_ACCUMULATED_LAMPORTS_LEN_OFFSET..V5_ACCUMULATED_LAMPORTS_LEN_OFFSET + 4]
+        .copy_from_slice(&len.to_le_bytes());
+    for (i, (epoch, lamports, prev_lamports)) in entries.iter().enumerate() {
+        let offset = V5_ACCUMULATED_LAMPORTS_OFFSET + i * 24;
+        data[offset..offset + 8].copy_from_slice(&epoch.to_le_bytes());
+        data[offset + 8..offset + 16].copy_from_slice(&lamports.to_le_bytes());
+        data[offset + 16..offset + 24].copy_from_slice(&prev_lamports.to_le_bytes());
+    }
+
+    let lamports = Rent::default().minimum_balance(VOTE_STATE_V5_SIZE);
+    Account::new_with_data(lamports, data, &id())
+}
+
+// Full withdraw of a V5 account, at epoch 10, by history:
+// - only a migration marker: no rewards history, so it can close
+#[test_case(1, &[MIGRATION_MARKER], Ok(()); "marker_only")]
+// - marker after an old entry: the marker is skipped and the old entry decides
+#[test_case(2, &[(5, 10, 0), MIGRATION_MARKER], Ok(()); "marker_after_inactive_entry")]
+#[test_case(
+    2, &[(9, 10, 0), MIGRATION_MARKER],
+    Err(VoteError::ActiveVoteAccountClose.into());
+    "marker_after_active_entry"
+)]
+#[test_case(
+    3, &[(5, 10, 0), MIGRATION_MARKER, (10, 20, 10)],
+    Err(VoteError::ActiveVoteAccountClose.into());
+    "active_entry_after_marker"
+)]
+// - corrupt history must not be read as "never earned rewards"
+#[test_case(
+    6, &[(10, 10, 0)],
+    Err(InstructionError::InvalidAccountData);
+    "len_exceeds_max"
+)]
+#[test_case(
+    0, &[(10, 10, 0)],
+    Err(InstructionError::InvalidAccountData);
+    "nonzero_entry_past_len"
+)]
+fn test_vote_withdraw_close_v5(
+    len: u32,
+    entries: &[(u64, u64, u64)],
+    expected_result: Result<(), InstructionError>,
+) {
+    let vote_pubkey = solana_pubkey::new_rand();
+    let withdrawer_pubkey = solana_pubkey::new_rand();
+    let recipient_pubkey = solana_pubkey::new_rand();
+    let vote_account = create_v5_account_with_accumulated_lamports(withdrawer_pubkey, len, entries);
+    let lamports = vote_account.lamports();
+    let clock = Clock {
+        epoch: 10,
+        ..Clock::default()
+    };
+
+    let accounts = process_instruction_with_conformance_harness(
+        VoteProgramFeatures::all_enabled(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::Withdraw(lamports)).unwrap(),
+            vec![
+                AccountMeta::new(vote_pubkey, false),
+                AccountMeta::new(recipient_pubkey, false),
+                AccountMeta::new_readonly(withdrawer_pubkey, true),
+            ],
+        ),
+        vec![
+            (vote_pubkey, vote_account),
+            (recipient_pubkey, Account::default()),
+            (withdrawer_pubkey, Account::default()),
+            (sysvar::clock::id(), create_sysvar_account(&clock)),
+            (sysvar::rent::id(), create_default_rent_account()),
+        ],
+        expected_result.clone(),
+    );
+    if expected_result.is_ok() {
+        assert_eq!(accounts[0].1.lamports(), 0);
+        assert!(accounts[0].1.data().iter().all(|byte| *byte == 0));
+    }
+}

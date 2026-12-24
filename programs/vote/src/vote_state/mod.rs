@@ -3,6 +3,7 @@
 
 pub mod handler;
 pub(crate) mod v4;
+pub(crate) mod v5;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
@@ -20,12 +21,16 @@ use {
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
     },
-    solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
+    solana_vote_interface::{
+        error::VoteError, instruction::CommissionKind, program::id,
+        state::vote_state_v5::VOTE_STATE_V5_DISCRIMINANT,
+    },
     std::collections::HashSet,
     v4::{
         VoteStateVersionsInline, deserialize_into_v4, init_v4_account,
         init_v4_account_with_collectors,
     },
+    v5::deserialize_v5,
 };
 
 fn get_vote_state_handler_checked(
@@ -40,6 +45,10 @@ fn get_vote_state_handler_checked(
         1..=3 => {
             let vote_state = deserialize_into_v4(vote_account)?;
             Ok(VoteStateHandler::new_v4(vote_state))
+        }
+        VOTE_STATE_V5_DISCRIMINANT => {
+            let vote_state = deserialize_v5(vote_account)?;
+            Ok(VoteStateHandler::new_v5(vote_state))
         }
         _ => Err(InstructionError::InvalidAccountData),
     }
@@ -387,13 +396,13 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         }
 
         let reject_active_vote_account_close = vote_state
-            .last_epoch_entry()
+            .last_epoch_entry()?
             .map(|(last_epoch_with_credits, _, _)| {
                 let current_epoch = clock.epoch;
                 // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
                 // either in the current epoch or the previous epoch. If it's >= 2 then it has been at least
                 // one full epoch since the validator has received credits.
-                current_epoch.saturating_sub(*last_epoch_with_credits) < 2
+                current_epoch.saturating_sub(last_epoch_with_credits) < 2
             })
             .unwrap_or(false);
 
@@ -729,7 +738,7 @@ mod tests {
                 .collect(),
             root_slot: vote_state.root_slot(),
             authorized_voters: vote_state.authorized_voters().clone(),
-            epoch_credits: vote_state.epoch_credits().clone(),
+            epoch_credits: vote_state.epoch_credits(),
             last_timestamp: vote_state.last_timestamp().clone(),
             prior_voters: CircBuf::default(), // v4 does not store prior_voters
         };
