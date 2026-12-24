@@ -9788,9 +9788,9 @@ dependencies = [
 
 [[package]]
 name = "solana-vote-interface"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbd148d0494a5145e6a09ddff9ad3d496b227d2b26dbc0f41b567876dc078bb3"
+checksum = "288a41b668334052c61f49137894061063196e37d0b7a2c19d7dec8d219324fa"
 dependencies = [
  "cfg_eval",
  "num-derive 0.4.2",
