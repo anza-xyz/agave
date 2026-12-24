@@ -917,12 +917,16 @@ async fn test_nonced_stake_delegation_and_deactivation(compute_unit_price: Optio
 
     let mint_keypair = Keypair::new();
     let faucet_addr = run_local_faucet_with_unique_port_for_tests(mint_keypair.insecure_clone());
-    let test_validator = TestValidator::async_start_with_config(
-        &mint_keypair,
-        Some(faucet_addr),
-        SocketAddrSpace::Unspecified,
-    )
-    .await;
+    let test_validator = TestValidatorGenesis::default_for_tests()
+        .rent(Rent {
+            lamports_per_byte: 1,
+            ..Rent::default()
+        })
+        .faucet_addr(Some(faucet_addr))
+        .deactivate_features(&[agave_feature_set::remove_durable_nonces::id()])
+        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+        .await
+        .expect("validator start failed");
 
     let rpc_client =
         RpcClient::new_with_commitment(test_validator.rpc_url(), CommitmentConfig::processed());
@@ -1054,12 +1058,16 @@ async fn test_stake_authorize(compute_unit_price: Option<u64>) {
 
     let mint_keypair = Keypair::new();
     let faucet_addr = run_local_faucet_with_unique_port_for_tests(mint_keypair.insecure_clone());
-    let test_validator = TestValidator::async_start_with_config(
-        &mint_keypair,
-        Some(faucet_addr),
-        SocketAddrSpace::Unspecified,
-    )
-    .await;
+    let test_validator = TestValidatorGenesis::default_for_tests()
+        .rent(Rent {
+            lamports_per_byte: 1,
+            ..Rent::default()
+        })
+        .faucet_addr(Some(faucet_addr))
+        .deactivate_features(&[agave_feature_set::remove_durable_nonces::id()])
+        .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+        .await
+        .expect("validator start failed");
 
     let rpc_client =
         RpcClient::new_with_commitment(test_validator.rpc_url(), CommitmentConfig::processed());
