@@ -17,7 +17,7 @@ use {
         },
         resource_limits::{ResourceLimitError, adjust_nofile_limit},
         sample_performance_service::SamplePerformanceService,
-        snapshot_packager_service::SnapshotPackagerService,
+        snapshot_packager_service::{SnapshotGossipManager, SnapshotPackagerService},
         stats_reporter_service::StatsReporterService,
         system_monitor_service::{
             SystemMonitorService, SystemMonitorStatsReportConfig, XdpNetworkConfigReport,
@@ -1028,15 +1028,15 @@ impl Validator {
             .get(SnapshotPackagerService::NAME)
             .cloned()
             .expect("Exit backpressure must exist");
-        let enable_gossip_push = true;
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
-            starting_snapshot_hashes,
             exit.clone(),
             exit_backpressure,
-            cluster_info.clone(),
+            Some(SnapshotGossipManager::new(
+                cluster_info.clone(),
+                starting_snapshot_hashes,
+            )),
             snapshot_controller.clone(),
-            enable_gossip_push,
             config.snapshot_packager_niceness_adj,
         );
         let snapshot_request_handler = SnapshotRequestHandler {
