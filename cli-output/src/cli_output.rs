@@ -979,6 +979,9 @@ impl CliStakeVec {
 impl QuietDisplay for CliStakeVec {}
 impl VerboseDisplay for CliStakeVec {
     fn write_str(&self, w: &mut dyn std::fmt::Write) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return write!(w, "{self}");
+        }
         for state in &self.0 {
             writeln!(w)?;
             VerboseDisplay::write_str(state, w)?;
@@ -989,6 +992,9 @@ impl VerboseDisplay for CliStakeVec {
 
 impl fmt::Display for CliStakeVec {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("No stake accounts found");
+        }
         for state in &self.0 {
             writeln!(f)?;
             write!(f, "{state}")?;
@@ -3592,6 +3598,21 @@ mod tests {
                 bad_sig: vec![bad.pubkey().to_string()],
             }
         );
+    }
+
+    #[test]
+    fn test_empty_stakes_output() {
+        let stakes = CliStakeVec::new(vec![]);
+        for format in [OutputFormat::Json, OutputFormat::JsonCompact] {
+            assert_eq!(format.formatted_string(&stakes), "[]");
+        }
+        for format in [
+            OutputFormat::Display,
+            OutputFormat::DisplayQuiet,
+            OutputFormat::DisplayVerbose,
+        ] {
+            assert_eq!(format.formatted_string(&stakes), "No stake accounts found");
+        }
     }
 
     #[test]

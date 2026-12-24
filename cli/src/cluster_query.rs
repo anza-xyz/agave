@@ -1726,13 +1726,9 @@ pub async fn process_show_stakes(
             }
         }
     }
-    if stake_accounts.is_empty() {
-        Ok("No stake accounts found".into())
-    } else {
-        Ok(config
-            .output_format
-            .formatted_string(&CliStakeVec::new(stake_accounts)))
-    }
+    Ok(config
+        .output_format
+        .formatted_string(&CliStakeVec::new(stake_accounts)))
 }
 
 pub async fn process_show_validators(
