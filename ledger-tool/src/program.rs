@@ -28,7 +28,7 @@ use {
     solana_runtime::bank::Bank,
     solana_sbpf::{
         assembler::assemble,
-        ebpf::{MM_HEAP_START, MM_INPUT_START, MM_RODATA_START, MM_STACK_START},
+        ebpf::{MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_RODATA_START, MM_STACK_START},
         elf::Executable,
         memory_region::{MemoryMapping, MemoryRegion},
         static_analysis::Analysis,
@@ -523,8 +523,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     )
     .unwrap();
 
+    // `create_vm!` fills in these regions by position, so they have to match the ones in
+    // `configure_program_regions()`.
     let regions = [
         MemoryRegion::new_empty(MM_RODATA_START),
+        MemoryRegion::new_empty(MM_BYTECODE_START),
         MemoryRegion::new_empty(MM_STACK_START),
         MemoryRegion::new_empty(MM_HEAP_START),
     ]
