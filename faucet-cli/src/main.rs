@@ -4,7 +4,7 @@ use solana_faucet::{
     socketaddr,
 };
 use {
-    clap::{App, Arg, crate_description, crate_name, values_t},
+    clap::{App, Arg, ArgMatches, Error, crate_description, crate_name, values_t},
     log::*,
     solana_clap_utils::input_parsers::{lamports_of_sol, value_of},
     solana_keypair::read_keypair_file,
@@ -15,6 +15,19 @@ use {
         thread,
     },
 };
+
+// Reject invalid caps instead of starting the faucet without a limit.
+fn cap_of(matches: &ArgMatches<'_>, name: &str) -> Result<Option<u64>, Error> {
+    let Some(value) = matches.value_of(name) else {
+        return Ok(None);
+    };
+    lamports_of_sol(matches, name).map(Some).ok_or_else(|| {
+        Error::value_validation_auto(format!(
+            "Invalid SOL amount for --{}: {value}",
+            name.replace('_', "-")
+        ))
+    })
+}
 
 #[tokio::main]
 async fn main() {
@@ -70,12 +83,12 @@ async fn main() {
         )
         .get_matches();
 
+    let time_slice = value_of(&matches, "slice");
+    let per_time_cap = cap_of(&matches, "per_time_cap").unwrap_or_else(|err| err.exit());
+    let per_request_cap = cap_of(&matches, "per_request_cap").unwrap_or_else(|err| err.exit());
+
     let faucet_keypair = read_keypair_file(matches.value_of("keypair").unwrap())
         .expect("failed to read client keypair");
-
-    let time_slice = value_of(&matches, "slice");
-    let per_time_cap = lamports_of_sol(&matches, "per_time_cap");
-    let per_request_cap = lamports_of_sol(&matches, "per_request_cap");
 
     let allowed_ips: HashSet<_> = values_t!(matches.values_of("allowed_ip"), IpAddr)
         .unwrap_or_default()
@@ -111,4 +124,26 @@ async fn main() {
 
     #[allow(deprecated)]
     run_faucet(faucet, faucet_addr, None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cap(args: &[&str]) -> Result<Option<u64>, Error> {
+        let matches = App::new("test")
+            .arg(Arg::with_name("cap").long("cap").takes_value(true))
+            .get_matches_from([&["test"], args].concat());
+        cap_of(&matches, "cap")
+    }
+
+    #[test]
+    fn test_cap_of() {
+        assert_eq!(parse_cap(&[]).unwrap(), None);
+        assert_eq!(parse_cap(&["--cap", "0"]).unwrap(), Some(0));
+        assert_eq!(parse_cap(&["--cap", "1.5"]).unwrap(), Some(1_500_000_000));
+        for value in ["1e3", "1,000", "ten", "."] {
+            assert!(parse_cap(&["--cap", value]).is_err(), "{value}");
+        }
+    }
 }
