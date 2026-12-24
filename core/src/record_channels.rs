@@ -161,6 +161,12 @@ impl RecordReceiver {
         }
     }
 
+    /// Re-enable sends for the same bank after shutdown and drain, preserving transaction indexes.
+    pub fn resume(&mut self, bank_id: BankId) {
+        assert!(self.is_shutdown());
+        self.channel_state.restart(bank_id, self.capacity);
+    }
+
     /// Drain all records that have been enqueued or reserved.
     pub fn drain(&self) -> impl Iterator<Item = Record> + '_ {
         core::iter::from_fn(|| self.try_recv().ok())
@@ -463,6 +469,14 @@ mod tests {
         ));
 
         assert!(*sender.transaction_indexes.as_ref().unwrap().lock().unwrap() == 4);
+
+        receiver.shutdown();
+        assert_eq!(receiver.drain_after_shutdown().count(), 2);
+        receiver.resume(BankId::new(1));
+        assert!(matches!(
+            sender.try_send(test_record(BankId::new(1), 1)),
+            Ok(Some(4))
+        ));
     }
 }
 
