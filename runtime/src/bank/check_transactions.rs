@@ -380,10 +380,12 @@ mod tests {
             versioned::VersionedTransaction,
         },
         std::collections::HashSet,
+        test_case::test_case,
     };
 
-    #[test]
-    fn test_check_nonce_transaction_validity_ok() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_ok(remove_durable_nonces: bool) {
         const STALE_LAMPORTS_PER_SIGNATURE: u64 = 42;
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
@@ -412,9 +414,19 @@ mod tests {
             .unwrap();
         bank.store_account(&nonce_pubkey, &nonce_account);
 
-        let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
-            .unwrap();
+        let nonce_address = bank.check_nonce_semantics(
+            &message,
+            &bank.next_durable_nonce(),
+            false,
+            remove_durable_nonces,
+        );
+
+        if remove_durable_nonces {
+            assert!(nonce_address.is_none());
+            return;
+        }
+
+        let nonce_address = nonce_address.unwrap();
         assert_eq!(nonce_address, nonce_pubkey);
 
         let nonce_data = bank
@@ -426,8 +438,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_not_nonce_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_not_nonce_fail(remove_durable_nonces: bool) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -443,13 +456,19 @@ mod tests {
             &nonce_hash,
         ));
         assert!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
-                .is_none()
+            bank.check_nonce_semantics(
+                &message,
+                &bank.next_durable_nonce(),
+                false,
+                remove_durable_nonces
+            )
+            .is_none()
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_strict_nonce_checks_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_strict_nonce_checks_fail(remove_durable_nonces: bool) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -475,17 +494,28 @@ mod tests {
         );
         bank.store_account(&nonce_pubkey, &resized_nonce_account);
 
-        let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce(), true)
-            .unwrap();
+        let nonce_address = bank.check_nonce_semantics(
+            &message,
+            &bank.next_durable_nonce(),
+            true,
+            remove_durable_nonces,
+        );
+
+        if remove_durable_nonces {
+            assert!(nonce_address.is_none());
+            return;
+        }
+
+        let nonce_address = nonce_address.unwrap();
         assert!(
             bank.check_nonce_account(&message, nonce_address, true)
                 .is_none()
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_missing_ix_pubkey_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_missing_ix_pubkey_fail(remove_durable_nonces: bool) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -505,14 +535,18 @@ mod tests {
             bank.check_nonce_semantics(
                 &new_sanitized_message(message),
                 &bank.next_durable_nonce(),
-                false
+                false,
+                remove_durable_nonces,
             )
             .is_none()
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_nonce_acc_does_not_exist_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_nonce_acc_does_not_exist_fail(
+        remove_durable_nonces: bool,
+    ) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -529,9 +563,19 @@ mod tests {
             Some(&custodian_pubkey),
             &nonce_hash,
         ));
-        let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
-            .unwrap();
+        let nonce_address = bank.check_nonce_semantics(
+            &message,
+            &bank.next_durable_nonce(),
+            false,
+            remove_durable_nonces,
+        );
+
+        if remove_durable_nonces {
+            assert!(nonce_address.is_none());
+            return;
+        }
+
+        let nonce_address = nonce_address.unwrap();
         assert_eq!(nonce_address, missing_pubkey);
         assert!(
             bank.check_nonce_account(&message, nonce_address, false)
@@ -539,8 +583,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_bad_tx_hash_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_bad_tx_hash_fail(remove_durable_nonces: bool) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -554,17 +599,28 @@ mod tests {
             Some(&custodian_pubkey),
             &Hash::default(),
         ));
-        let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
-            .unwrap();
+        let nonce_address = bank.check_nonce_semantics(
+            &message,
+            &bank.next_durable_nonce(),
+            false,
+            remove_durable_nonces,
+        );
+
+        if remove_durable_nonces {
+            assert!(nonce_address.is_none());
+            return;
+        }
+
+        let nonce_address = nonce_address.unwrap();
         assert!(
             bank.check_nonce_account(&message, nonce_address, false)
                 .is_none()
         );
     }
 
-    #[test]
-    fn test_check_nonce_readonly_fail() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_readonly_fail(remove_durable_nonces: bool) {
         let (bank, _mint_keypair, custodian_keypair, nonce_keypair, _) =
             setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
         let custodian_pubkey = custodian_keypair.pubkey();
@@ -589,13 +645,19 @@ mod tests {
         ));
 
         assert!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
-                .is_none()
+            bank.check_nonce_semantics(
+                &message,
+                &bank.next_durable_nonce(),
+                false,
+                remove_durable_nonces
+            )
+            .is_none()
         );
     }
 
-    #[test]
-    fn test_check_nonce_transaction_validity_nonce_is_alt() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_check_nonce_transaction_validity_nonce_is_alt(remove_durable_nonces: bool) {
         let nonce_authority = Pubkey::new_unique();
         let (bank, _mint_keypair, _custodian_keypair, nonce_keypair, _) = setup_nonce_with_bank(
             10_000_000,
@@ -647,7 +709,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false),
+            bank.check_nonce_semantics(
+                &message,
+                &bank.next_durable_nonce(),
+                false,
+                remove_durable_nonces
+            ),
             None,
         );
     }
