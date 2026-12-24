@@ -9549,6 +9549,7 @@ name = "solana-program-runtime"
 version = "5.1.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
+ "criterion",
  "itertools 0.15.0",
  "k256",
  "log",
