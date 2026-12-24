@@ -11,7 +11,7 @@ use {
         invoke_context::{BpfAllocator, InvokeContext},
         memory_context::MemoryContext,
         program_cache::tx_batch::ProgramCacheForTxBatch,
-        serialization::SerializationResult,
+        serialization::{PROGRAM_REGIONS, SerializationResult},
         solana_sbpf::{
             aligned_memory::AlignedMemory,
             ebpf::{
@@ -21,7 +21,7 @@ use {
             error::{EbpfError, ProgramResult, StableResult},
             memory_region::{MemoryMapping, MemoryRegion},
             program::{BuiltinProgram, SBPFVersion},
-            vm::{Config, ContextObject, EbpfVm},
+            vm::{ContextObject, EbpfVm},
         },
     },
     solana_pubkey::Pubkey,
@@ -128,20 +128,25 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
 
     let SerializationResult {
         parameter_bytes: _parameter_bytes, // <-- Keep bound
-        regions,
+        mut memory_mapping,
         accounts_metadata,
         ..
-    } = push_and_serialize_parameters(&mut invoke_context, &sanitized_message, &feature_set)
-        .expect("failed to serialize parameters");
+    } = push_and_serialize_parameters(
+        &mut invoke_context,
+        &sanitized_message,
+        &feature_set,
+        &config,
+        sbpf_version,
+    )
+    .expect("failed to serialize parameters");
 
     let [rodata, mut stack, mut heap] = allocate_memory(&vm_context, &syscall_invocation);
-    let memory_mapping = unsafe {
-        create_memory_mapping(
+    unsafe {
+        configure_program_regions(
+            &mut memory_mapping,
             &rodata,
             &mut stack,
             &mut heap,
-            regions,
-            &config,
             sbpf_version,
         )
     };
@@ -257,34 +262,46 @@ fn copy_memory_prefix(dst: &mut [u8], src: &[u8]) {
     dst[..size].copy_from_slice(&src[..size]);
 }
 
-// SAFETY: The backing memory for rodata/stack/heap should live at least as
-// long as this function's returned `MemoryMapping`.
-unsafe fn create_memory_mapping(
+/// Fills in the program regions that precede the input regions in `memory_mapping`.
+///
+/// # Safety
+///
+/// The backing memory for `rodata`, `stack` and `heap` must live at least as long as
+/// `memory_mapping`.
+unsafe fn configure_program_regions(
+    memory_mapping: &mut MemoryMapping,
     rodata: &AlignedMemory<HOST_ALIGN>,
     stack: &mut AlignedMemory<HOST_ALIGN>,
     heap: &mut AlignedMemory<HOST_ALIGN>,
-    input_memory_regions: Vec<MemoryRegion>,
-    config: &Config,
     sbpf_version: SBPFVersion,
-) -> MemoryMapping {
+) {
+    let rodata = rodata.as_slice() as *const [u8];
     // V3 maps rodata at vaddr 0, earlier versions at 0x100000000.
-    let rodata_start = if sbpf_version.enable_lower_rodata_vaddr() {
-        MM_RODATA_START
+    let [rodata_region, bytecode_region] = if sbpf_version.enable_lower_rodata_vaddr() {
+        [
+            MemoryRegion::new(rodata, MM_RODATA_START),
+            MemoryRegion::new_empty(MM_BYTECODE_START),
+        ]
     } else {
-        MM_BYTECODE_START
+        [
+            MemoryRegion::new_empty(MM_RODATA_START),
+            MemoryRegion::new(rodata, MM_BYTECODE_START),
+        ]
     };
-    let regions = [
-        MemoryRegion::new(rodata.as_slice() as *const [u8], rodata_start),
+    let program_regions: [_; PROGRAM_REGIONS] = [
+        rodata_region,
+        bytecode_region,
         MemoryRegion::new(stack.as_slice_mut() as *mut [u8], MM_STACK_START),
         MemoryRegion::new(heap.as_slice_mut() as *mut [u8], MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(input_memory_regions)
-    .collect();
-    unsafe {
-        MemoryMapping::from_regions(regions, config, sbpf_version)
-            .expect("failed to create memory mapping")
+    ];
+    // SAFETY: contract delegated to the caller.
+    let regions = unsafe { memory_mapping.get_regions_mut() };
+    for (slot, region) in regions.iter_mut().zip(program_regions) {
+        *slot = region;
     }
+    memory_mapping
+        .initialize()
+        .expect("failed to create memory mapping");
 }
 
 fn extract_input_data_regions(

@@ -1952,7 +1952,7 @@ mod access_violation_handler_tests {
 
     struct MockVm {
         transaction_context: TransactionContext<'static>,
-        mapping: Option<MemoryMapping>,
+        mapping: Option<Box<MemoryMapping>>,
     }
 
     impl ContextObject for MockVm {
@@ -2032,13 +2032,15 @@ mod access_violation_handler_tests {
             let next_region =
                 MemoryRegion::new(&raw mut next[..], VADDR + (len + REALLOC_PADDING) as u64);
 
-            let config = Config {
-                aligned_memory_mapping: false,
-                ..Config::default()
-            };
+            let config = Config::default();
             let mapping = unsafe {
                 MemoryMapping::from_regions(
-                    vec![MemoryRegion::new_empty(0), region, next_region],
+                    // The regions before the input have to be there.
+                    (0..MM_INPUT_START)
+                        .step_by(config.aligned_region_size)
+                        .map(MemoryRegion::new_empty)
+                        .chain([region, next_region])
+                        .collect(),
                     &config,
                     SBPFVersion::V3,
                 )
@@ -2055,7 +2057,7 @@ mod access_violation_handler_tests {
         }
 
         /// A store of `len` bytes at offset `offset` of the account, as done by a program.
-        fn store(&mut self, offset: usize, len: u64) -> bool {
+        fn store(&mut self, offset: usize, len: u32) -> bool {
             let result: Result<_, _> = map_with_access_violation_handler(
                 &mut self.vm,
                 AccessType::Store,

@@ -28,9 +28,8 @@ use {
     solana_runtime::bank::Bank,
     solana_sbpf::{
         assembler::assemble,
-        ebpf::{MM_HEAP_START, MM_INPUT_START, MM_RODATA_START, MM_STACK_START},
+        ebpf::MM_INPUT_START,
         elf::Executable,
-        memory_region::{MemoryMapping, MemoryRegion},
         static_analysis::Analysis,
         verifier::RequisiteVerifier,
         vm::{CallFrame, ExecutionMode},
@@ -348,15 +347,17 @@ fn process_static_action(action: Action, matches: &ArgMatches<'_>) {
     let mut analysis = LazyAnalysis::new(&verified_executable);
     match action {
         Action::Cfg => {
-            let mut file = File::create("cfg.dot").unwrap();
+            let mut output = String::new();
             analysis
                 .analyze()
-                .visualize_graphically(&mut file, None)
+                .visualize_graphically(&mut output, None)
                 .unwrap();
+            std::fs::write("cfg.dot", output).unwrap();
         }
         Action::Dis => {
-            let stdout = std::io::stdout();
-            analysis.analyze().disassemble(&mut stdout.lock()).unwrap();
+            let mut output = String::new();
+            analysis.analyze().disassemble(&mut output).unwrap();
+            print!("{output}");
         }
     };
 }
@@ -507,9 +508,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         )
         .unwrap();
     invoke_context.push().unwrap();
+    let program = matches.value_of("PROGRAM").unwrap();
+    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
+
     let SerializationResult {
         parameter_bytes: _parameter_bytes,
-        regions,
+        memory_mapping,
         accounts_metadata: account_lengths,
         instruction_data_offset,
         ..
@@ -520,34 +524,12 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             .unwrap(),
         ABI::V1,
         false, // direct_account_pointers_in_program_input
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
     )
     .unwrap();
 
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(regions)
-    .collect::<Vec<_>>();
-    let program = matches.value_of("PROGRAM").unwrap();
-    let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
-
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let mut memory_mapping = MemoryMapping::new(
-        regions.len(),
-        verified_executable.get_config(),
-        verified_executable.get_sbpf_version(),
-    );
-    // SAFETY: the regions point to memory that outlives the mapping.
-    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
-        .iter_mut()
-        .zip(regions)
-    {
-        *slot = region;
-    }
-
     invoke_context
         .memory_contexts
         .set_memory_context_abi_v1(MemoryContext::new(
@@ -594,6 +576,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                                  executable,
                                  register_trace| {
                 let mut analysis = LazyAnalysis::new(executable);
+                let mut trace = String::new();
+                analysis
+                    .analyze()
+                    .disassemble_register_trace(&mut trace, register_trace)
+                    .unwrap();
                 if trace_option == "stdout" {
                     writeln!(
                         &mut std::io::stdout(),
@@ -602,10 +589,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                         instruction_context.get_program_key(),
                     )
                     .unwrap();
-                    analysis
-                        .analyze()
-                        .disassemble_register_trace(&mut std::io::stdout(), register_trace)
-                        .unwrap();
+                    print!("{trace}");
                 } else {
                     let filename = format!(
                         "{}.{}",
@@ -620,10 +604,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                         instruction_context.get_program_key(),
                     )
                     .unwrap();
-                    analysis
-                        .analyze()
-                        .disassemble_register_trace(&mut fd, register_trace)
-                        .unwrap();
+                    fd.write_all(trace.as_bytes()).unwrap();
                 }
             });
     }
