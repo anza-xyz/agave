@@ -164,6 +164,9 @@ mod stable {
         }
     }
 
+    // On 64-bit hosts the SDK type has the guest layout, so keep both in sync. On 32-bit hosts
+    // (e.g. wasm32) the SDK type is smaller, which is why it cannot be used to read guest memory.
+    #[cfg(target_pointer_width = "64")]
     const _FOR_NOW_THESE_ARE_THE_SAME_BUT_IF_ACCOUNT_INFO_CHANGES_SDK_HAS_TO_FIX_IT: () = const {
         use {
             solana_account_info::AccountInfo as SdkAccountInfo,
