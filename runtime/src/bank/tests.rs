@@ -3646,10 +3646,14 @@ fn test_get_fee_for_message_view() {
     assert_eq!(bank.get_fee_for_message_view(&view), None);
 }
 
-#[test]
-fn test_nonce_must_be_advanceable() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_must_be_advanceable(remove_durable_nonces: bool) {
     let mut bank = create_simple_test_bank(100_000_000);
     bank.feature_set = Arc::new(FeatureSet::all_enabled());
+    if !remove_durable_nonces {
+        bank.deactivate_feature(&feature_set::remove_durable_nonces::id());
+    }
     let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
     let nonce_keypair = Keypair::new();
     let nonce_authority = nonce_keypair.pubkey();
@@ -3822,11 +3826,26 @@ fn test_nonce_transaction(remove_durable_nonces: bool) {
     );
 }
 
-#[test]
-fn test_nonce_authority() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_authority(remove_durable_nonces: bool) {
     agave_logger::setup();
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            250_000,
+            None,
+        )
+        .unwrap();
     let alice_keypair = Keypair::new();
     let alice_pubkey = alice_keypair.pubkey();
     let custodian_pubkey = custodian_keypair.pubkey();
@@ -4030,10 +4049,25 @@ fn test_nonce_fee_calculator_updates(remove_durable_nonces: bool) {
     assert_ne!(stored_fee_calculator, fee_calculator);
 }
 
-#[test]
-fn test_check_ro_durable_nonce_fails() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_check_ro_durable_nonce_fails(remove_durable_nonces: bool) {
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            250_000,
+            None,
+        )
+        .unwrap();
     let custodian_pubkey = custodian_keypair.pubkey();
     let nonce_pubkey = nonce_keypair.pubkey();
 
