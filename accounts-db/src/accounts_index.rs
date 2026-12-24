@@ -236,6 +236,20 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.storage.storage.should_write_through()
     }
 
+    /// Returns true if `pubkey`'s newest version in the in-mem index is not zero lamport. Never
+    /// reads the disk index, so an entry only on disk reads as false.
+    pub(crate) fn is_alive_in_mem(&self, pubkey: &Pubkey) -> bool {
+        self.get_bin(pubkey).get_only_in_mem(pubkey, false, |entry| {
+            entry.is_some_and(|entry| {
+                entry
+                    .slot_list_read_lock()
+                    .iter()
+                    .max_by_key(|(slot, _info)| *slot)
+                    .is_some_and(|(_slot, info)| !info.is_zero_lamport())
+            })
+        })
+    }
+
     /// Gets the index's entry for `pubkey` and applies `callback` to it
     ///
     /// If `callback`'s boolean return value is true, add this entry to the in-mem cache.
@@ -852,6 +866,25 @@ mod tests {
         let mut num = 0;
         index.scan_accounts(&ancestors, 0, |_pubkey, _index| num += 1, || false);
         assert_eq!(num, 1);
+    }
+
+    #[test]
+    fn test_is_alive_in_mem() {
+        use crate::account_info::{AccountInfo, StorageLocation};
+        let index = AccountsIndex::<AccountInfo, AccountInfo>::default_for_tests();
+        let mut gc = ReclaimsSlotList::new();
+        let alive = AccountInfo::new(StorageLocation::AccountsFile(0, 0), false);
+        let zero = AccountInfo::new(StorageLocation::AccountsFile(1, 0), true);
+        let alive_key = solana_pubkey::new_rand();
+        let closed_key = solana_pubkey::new_rand();
+        index.upsert(0, 0, &alive_key, alive, &mut gc, UpsertReclaim::IgnoreReclaims);
+        index.upsert(0, 0, &closed_key, alive, &mut gc, UpsertReclaim::IgnoreReclaims);
+        // The newest version is zero lamport, which clean may purge
+        index.upsert(1, 1, &closed_key, zero, &mut gc, UpsertReclaim::IgnoreReclaims);
+
+        assert!(index.is_alive_in_mem(&alive_key));
+        assert!(!index.is_alive_in_mem(&closed_key));
+        assert!(!index.is_alive_in_mem(&solana_pubkey::new_rand()));
     }
 
     type AccountInfoTest = f64;

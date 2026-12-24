@@ -37,7 +37,7 @@ use {
         },
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{ACCOUNT_STORAGE_MAX_BUFFER_SIZE, storage_file_buf_reader},
-        accounts_cache::{AccountsCache, SlotCache},
+        accounts_cache::{AccountsCache, SlotCache, SnapshotCachedRoots},
         accounts_db::stats::{
             AccountsStats, CleanAccountsStats, FlushStats, LoadAccountsStats,
             ObsoleteAccountsStats, PurgeStats, ShrinkAncientStats, ShrinkStats, ShrinkStatsSub,
@@ -749,6 +749,11 @@ pub struct AccountsDb {
     /// Note, this is None if we're told to *not* take snapshots
     latest_full_snapshot_slot: SeqLock<Option<Slot>>,
 
+    /// Pubkeys the latest full snapshot holds from write cache roots instead of storages. A
+    /// flush must write a zero-lamport version of one of these, even with no index entry: the
+    /// full snapshot may hold the account alive, so incremental snapshots need the tombstone.
+    full_snapshot_cached_pubkeys: RwLock<ahash::HashSet<Pubkey>>,
+
     /// The full snapshot slot we last swept for zero-lamport-single-ref shrink
     /// eligibility.
     last_swept_full_snapshot_slot: AtomicU64,
@@ -884,6 +889,7 @@ impl AccountsDb {
             accounts_file_provider: accounts_db_config.accounts_file_provider,
             use_direct_io: accounts_db_config.use_direct_io,
             latest_full_snapshot_slot: SeqLock::new(None),
+            full_snapshot_cached_pubkeys: RwLock::default(),
             last_swept_full_snapshot_slot: AtomicU64::new(0),
             max_cleaned_root: AtomicU64::new(0),
             best_ancient_slots_to_shrink: RwLock::default(),
@@ -2584,6 +2590,39 @@ impl AccountsDb {
         )
     }
 
+    /// Returns the unflushed roots up to and including `max_root`, deduped, for a snapshot to hold
+    /// instead of flushing them. Each gets a new storage id for its file in the snapshot, and
+    /// roots left with no accounts are skipped.
+    ///
+    /// Must be called from the only thread that flushes, so these roots are not flushed while
+    /// the snapshot collects its storages.
+    pub fn cached_roots_for_snapshot(&self, max_root: Slot) -> SnapshotCachedRoots {
+        let mut newer_pubkeys = ahash::HashSet::default();
+        let roots = self
+            .accounts_cache
+            .roots_to_flush(Some(max_root))
+            .into_iter()
+            .rev()
+            .filter_map(|(_slot, bank_id)| {
+                let slot_cache = self.accounts_cache.bank_cache(bank_id)?;
+                let deduped = self
+                    .accounts_cache
+                    .new_deduped(&slot_cache, &mut newer_pubkeys);
+                (!deduped.is_empty()).then(|| (self.next_id(), deduped))
+            })
+            .collect();
+        // A full snapshot sets the latest full snapshot slot to its slot before capturing
+        if self.latest_full_snapshot_slot() == Some(max_root) {
+            // An account whose newest index entry is alive keeps that entry until a flush stores
+            // a newer version, so flush never skips it; only keep the rest. A zero-lamport entry
+            // can be purged by clean first. An entry only on disk reads as not alive, which just
+            // keeps an unneeded pubkey.
+            newer_pubkeys.retain(|pubkey| !self.accounts_index.is_alive_in_mem(pubkey));
+            *self.full_snapshot_cached_pubkeys.write().unwrap() = newer_pubkeys;
+        }
+        SnapshotCachedRoots::new(roots)
+    }
+
     pub fn enable_bank_drop_callback(&self) {
         self.is_bank_drop_callback_enabled
             .store(true, Ordering::Release);
@@ -2882,11 +2921,16 @@ impl AccountsDb {
 
     /// true if write cache is too big and there are unflushed roots available to flush.
     /// If there are no unflushed roots, we cannot reduce cache size because unrooted
-    /// slots are not flushed.
+    /// slots are not flushed. Slot caches held by snapshots are not counted, as flushing
+    /// cannot free them.
     fn should_aggressively_flush_cache(&self) -> bool {
+        let flushable_size = self
+            .accounts_cache
+            .size()
+            .saturating_sub(self.accounts_cache.snapshot_footprint());
         self.write_cache_limit_bytes
             .unwrap_or(WRITE_CACHE_LIMIT_BYTES_DEFAULT)
-            < self.accounts_cache.size()
+            < flushable_size
             && self.accounts_cache.num_unflushed_roots() > 0
     }
 
@@ -3081,13 +3125,11 @@ impl AccountsDb {
         for (&root, &bank_id) in flushed_roots.iter().rev() {
             let mut flush_keys = ahash::HashSet::default();
             if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
-                for entry in slot_cache.iter() {
-                    let pubkey = *entry.key();
-                    // If not seen in a newer root, this is the newest version, so flush it.
-                    if written_accounts.insert(pubkey) {
-                        flush_keys.insert(pubkey);
-                    }
-                }
+                flush_keys.extend(
+                    slot_cache
+                        .iter_newest(&mut written_accounts)
+                        .map(|entry| *entry.key()),
+                );
             }
             pubkeys_to_store.insert(root, PubkeysToStore::Only(flush_keys));
         }
@@ -3104,6 +3146,7 @@ impl AccountsDb {
         let slot = slot_cache.slot();
         let mut flush_stats = FlushStats::default();
         let iter_items: Vec<_> = slot_cache.iter().collect();
+        let full_snapshot_cached_pubkeys = self.full_snapshot_cached_pubkeys.read().unwrap();
 
         // Use ReclaimOldSlots to reclaim old slots if marking obsolete accounts and cleaning.
         // Cleaning is enabled if pubkeys_to_store is PubkeysToStore::Only
@@ -3127,12 +3170,13 @@ impl AccountsDb {
                 // `true` keeps a disk-loaded entry in-mem for the index upsert below
                 if should_store
                     && account.is_zero_lamport()
+                    && !full_snapshot_cached_pubkeys.contains(key)
                     && !self
                         .accounts_index
                         .get_and_then(key, |entry| (true, entry.is_some()))
                 {
-                    // A zero-lamport account with no index entry has no older rooted version
-                    // in storage to shadow, so it can just be skipped
+                    // A zero-lamport account with no index entry, and not held by the full
+                    // snapshot, has no older rooted version to shadow, so it can just be skipped
                     flush_stats.num_zero_lamport_accounts_skipped += 1;
                     should_store = false;
                 }
@@ -3166,6 +3210,17 @@ impl AccountsDb {
                 ));
             flush_stats.accumulate_store_accounts_for_flush(store_accounts_for_flush_stats);
             flush_stats.store_accounts_total_us += Saturating(store_accounts_for_flush_us);
+
+            // A stored account now has an index entry or a tombstone, so the full snapshot no
+            // longer needs it kept
+            if !full_snapshot_cached_pubkeys.is_empty() {
+                drop(full_snapshot_cached_pubkeys);
+                let mut full_snapshot_cached_pubkeys =
+                    self.full_snapshot_cached_pubkeys.write().unwrap();
+                for (key, _) in &accounts {
+                    full_snapshot_cached_pubkeys.remove(*key);
+                }
+            }
         }
 
         // Remove this slot from the cache, which will to AccountsDb's new readers should look like an

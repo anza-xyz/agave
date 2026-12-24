@@ -3094,6 +3094,47 @@ fn test_flush_purged_zero_lamport_account() {
     assert!(accounts.accounts_index.contains(&pubkey_live));
 }
 
+/// An account the full snapshot holds from the write cache must get a tombstone when a later
+/// flush dedupes its held version away: the full snapshot has it alive, so incremental
+/// snapshots need the tombstone even though the account never had an index entry.
+#[test]
+fn test_flush_full_snapshot_cached_account_keeps_tombstone() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let pubkey = Pubkey::new_unique();
+    let live_account = AccountSharedData::empty(1, &Pubkey::default());
+    let zero_account = AccountSharedData::empty(0, &Pubkey::default());
+
+    // Already flushed at slot 0, so it has an index entry and needs no tracking
+    let indexed_pubkey = Pubkey::new_unique();
+    db.store_for_tests((0, [(&indexed_pubkey, &live_account)].as_slice()));
+    db.add_root_for_tests(0);
+    db.flush_accounts_cache(true, Some(0));
+
+    // Created at slot 1, which the full snapshot at slot 1 holds from the write cache
+    db.store_for_tests((
+        1,
+        [(&pubkey, &live_account), (&indexed_pubkey, &live_account)].as_slice(),
+    ));
+    db.add_root_for_tests(1);
+    db.set_latest_full_snapshot_slot(1);
+    let _cached_roots = db.cached_roots_for_snapshot(1);
+    {
+        let full_snapshot_cached_pubkeys = db.full_snapshot_cached_pubkeys.read().unwrap();
+        assert!(full_snapshot_cached_pubkeys.contains(&pubkey));
+        assert!(!full_snapshot_cached_pubkeys.contains(&indexed_pubkey));
+    }
+
+    // Closed at slot 2, then both roots are flushed in one batch with clean
+    db.store_for_tests((2, [(&pubkey, &zero_account)].as_slice()));
+    db.add_root_for_tests(2);
+    db.flush_accounts_cache(true, Some(2));
+
+    let storage = db.storage.get_slot_storage_entry(2).unwrap();
+    assert_eq!(storage.num_tombstones(), 1);
+    // The tombstone is written, so the full snapshot no longer needs the pubkey kept
+    assert!(db.full_snapshot_cached_pubkeys.read().unwrap().is_empty());
+}
+
 /// When clean converts a zero-lamport single-ref account to a tombstone, the pubkey's
 /// index entry is purged.
 #[test]
@@ -3788,6 +3829,68 @@ fn test_select_pubkeys_to_store() {
     assert_eq!(plans[&15], shared_only);
     assert_eq!(plans[&10], deduped);
     assert_eq!(plans[&5], deduped);
+}
+
+/// `cached_roots_for_snapshot` holds the roots up to `max_root`, deduped to the accounts a flush
+/// with clean would store, newest root first, skipping roots left empty. The held roots are
+/// unaffected by a later flush.
+#[test]
+fn test_cached_roots_for_snapshot() {
+    let db = AccountsDb::new_for_tests_with_config(Vec::new(), DEFAULT_ACCOUNTS_DB_CONFIG);
+    let account = AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default());
+    let shared = Pubkey::new_unique();
+    let only_in_2 = Pubkey::new_unique();
+    let only_in_4 = Pubkey::new_unique();
+
+    // `shared` is written in roots 1, 2 and 3, so only its version in 3 is kept, and root 1
+    // is left with no accounts. Root 4 is above the snapshot's max root.
+    for slot in [1, 2, 3] {
+        db.store_for_tests((slot, &[(&shared, &account)][..]));
+    }
+    db.store_for_tests((2, &[(&only_in_2, &account)][..]));
+    db.store_for_tests((4, &[(&only_in_4, &account)][..]));
+    for slot in [1, 2, 3, 4] {
+        db.add_root_for_tests(slot);
+    }
+
+    let cached_roots = db.cached_roots_for_snapshot(3);
+    // Holding the roots leaves the write cache untouched, and flushing it leaves the held roots
+    // untouched
+    for slot in [1, 2, 3, 4] {
+        assert!(db.accounts_cache.contains(BankId::new(slot)));
+    }
+    db.flush_accounts_cache(true, Some(4));
+    assert_eq!(db.accounts_cache.num_slots(), 0);
+
+    let ids: Vec<_> = cached_roots.iter().map(|reader| reader.id()).collect();
+    for reader in cached_roots.iter() {
+        let mut archived = Vec::new();
+        let len_for_archive = reader.len_for_archive();
+        reader.write_to(&mut archived).unwrap();
+        assert_eq!(archived.len(), len_for_archive);
+    }
+    let pubkeys_by_slot: Vec<_> = cached_roots
+        .iter()
+        .map(|reader| {
+            let storage = AccountStorageEntry::new_from_slot_cache(
+                &db.paths[0],
+                &reader,
+                db.accounts_file_provider,
+            )
+            .unwrap();
+            let mut pubkeys = Vec::new();
+            storage
+                .accounts
+                .scan_pubkeys(|pubkey| pubkeys.push(*pubkey))
+                .unwrap();
+            (storage.slot(), pubkeys)
+        })
+        .collect();
+    assert_eq!(
+        pubkeys_by_slot,
+        vec![(3, vec![shared]), (2, vec![only_in_2])],
+    );
+    assert_ne!(ids[0], ids[1]);
 }
 
 #[test]
