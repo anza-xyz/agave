@@ -541,9 +541,27 @@ impl Stakes<StakeAccount> {
         delegated_stakes
     }
 
-    /// Removes inactive delegations, used when restoring from snapshot. As in
-    /// `upsert_stake_delegation`, during the rewards period we keep stakes that
-    /// were active last epoch in case they are owed rewards.
+    /// During reward distribution, keep delegations that were active last
+    /// epoch in case they are still owed rewards.
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    pub(crate) fn can_remove_stake_delegation(
+        &self,
+        delegation: &Delegation,
+        new_rate_activation_epoch: Option<Epoch>,
+        in_epoch_rewards_period: bool,
+    ) -> bool {
+        let is_inert = |epoch| {
+            is_delegation_inert(
+                delegation,
+                epoch,
+                &self.stake_history,
+                new_rate_activation_epoch,
+            )
+        };
+        is_inert(self.epoch) && (!in_epoch_rewards_period || is_inert(self.epoch.saturating_sub(1)))
+    }
+
+    /// Removes inactive delegations when restoring from a snapshot.
     fn remove_inert_stake_delegations(
         &mut self,
         new_rate_activation_epoch: Option<Epoch>,
@@ -552,27 +570,12 @@ impl Stakes<StakeAccount> {
         let inert_stake_delegations: Vec<Pubkey> = self
             .stake_delegations
             .iter()
-            .filter(|(_stake_pubkey, stake_account)| {
-                let delegation = stake_account.delegation();
-
-                // Inactive this epoch.
-                let is_inactive_now = is_delegation_inert(
-                    delegation,
-                    self.epoch,
-                    &self.stake_history,
+            .filter(|(_, stake_account)| {
+                self.can_remove_stake_delegation(
+                    stake_account.delegation(),
                     new_rate_activation_epoch,
-                );
-
-                // Either we are out of rewards (and prior epoch doesn't
-                // matter), or it was also inactive last epoch.
-                is_inactive_now
-                    && (!in_epoch_rewards_period
-                        || is_delegation_inert(
-                            delegation,
-                            self.epoch.saturating_sub(1),
-                            &self.stake_history,
-                            new_rate_activation_epoch,
-                        ))
+                    in_epoch_rewards_period,
+                )
             })
             .map(|(stake_pubkey, _stake_account)| *stake_pubkey)
             .collect();
