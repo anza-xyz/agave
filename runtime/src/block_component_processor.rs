@@ -310,27 +310,54 @@ impl BlockComponentProcessor {
         allow_initial_update_parent: bool,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
     ) -> Result<(), BlockComponentProcessorError> {
-        let slot = bank.slot();
-        let VersionedBlockMarker::V1(marker) = marker;
-
         let fast_leader_handover_active =
             bank.feature_set.snapshot().alpenglow_fast_leader_handover;
+        let Some(footer) = self.on_marker_stage(
+            bank.slot(),
+            bank.parent_slot(),
+            marker,
+            fast_leader_handover_active,
+            allow_initial_update_parent,
+        )?
+        else {
+            return Ok(());
+        };
+        self.on_footer(
+            bank,
+            parent_bank,
+            shred_version,
+            footer,
+            finalization_cert_sender,
+        )
+    }
 
+    #[cfg_attr(feature = "dev-context-only-utils", qualifier_attr::qualifiers(pub))]
+    fn on_marker_stage(
+        &mut self,
+        slot: Slot,
+        parent_slot: Slot,
+        marker: VersionedBlockMarker,
+        fast_leader_handover_active: bool,
+        allow_initial_update_parent: bool,
+    ) -> Result<Option<VersionedBlockFooter>, BlockComponentProcessorError> {
+        let VersionedBlockMarker::V1(marker) = marker;
         match marker {
             BlockMarkerV1::BlockHeader(header) => {
-                self.on_header(header.inner(), bank.parent_slot())
+                self.on_header(header.inner(), parent_slot)?;
+                Ok(None)
             }
-            BlockMarkerV1::BlockFooter(footer) => self.on_footer(
-                bank,
-                parent_bank,
-                shred_version,
-                footer.into_inner(),
-                finalization_cert_sender,
-            ),
-
+            BlockMarkerV1::BlockFooter(footer) => {
+                self.stage.on_footer()?;
+                Ok(Some(footer.into_inner()))
+            }
             BlockMarkerV1::UpdateParent(update_parent) => {
                 if fast_leader_handover_active {
-                    self.on_update_parent(slot, update_parent.inner(), allow_initial_update_parent)
+                    self.on_update_parent(
+                        slot,
+                        update_parent.inner(),
+                        allow_initial_update_parent,
+                    )?;
+                    Ok(None)
                 } else {
                     Err(BlockComponentProcessorError::SpuriousUpdateParent)
                 }
@@ -346,8 +373,6 @@ impl BlockComponentProcessor {
         footer: VersionedBlockFooter,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
     ) -> Result<(), BlockComponentProcessorError> {
-        self.stage.on_footer()?;
-
         let VersionedBlockFooter::V1(footer) = footer;
 
         Self::enforce_nanosecond_clock_bounds(bank, &parent_bank, &footer)?;
@@ -652,6 +677,7 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
+        processor.stage.on_footer().unwrap();
         processor
             .on_footer(&bank, parent, shred_version, footer, None)
             .unwrap();
@@ -720,6 +746,7 @@ mod tests {
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
+        processor.stage.on_footer().unwrap();
         processor
             .on_footer(&bank, parent, shred_version, footer, None)
             .unwrap();
@@ -777,6 +804,7 @@ mod tests {
             notar_reward_cert: None,
         });
         let bank = BankWithScheduler::new_without_scheduler(bank);
+        processor.stage.on_footer().unwrap();
         let result = processor.on_footer(&bank, parent, shred_version, footer, None);
         if should_pass {
             result.unwrap();
@@ -814,6 +842,7 @@ mod tests {
             notar_reward_cert: None,
         });
         let bank = BankWithScheduler::new_without_scheduler(bank);
+        processor.stage.on_footer().unwrap();
         assert!(matches!(
             processor
                 .on_footer(&bank, parent, shred_version, footer, None)
@@ -841,6 +870,7 @@ mod tests {
             notar_reward_cert: None,
         });
         let bank = BankWithScheduler::new_without_scheduler(bank);
+        processor.stage.on_footer().unwrap();
         assert!(matches!(
             processor
                 .on_footer(&bank, parent, shred_version, footer, None)

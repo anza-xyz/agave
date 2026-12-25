@@ -1,9 +1,8 @@
 //! Shred parse conformance harness.
 //!
-//! Drives Agave's Blockstore pipeline (pre-filter -> parse -> FEC/recovery ->
-//! deshred -> tick verify) and emits `ShredParseEffects` to diff against
-//! Firedancer. Signature and PoH checks are not run; the fuzzer re-proofs each
-//! FEC set, so Merkle roots derive normally from the shred bytes.
+//! Only whole blocks (every FEC set from 0 through `LAST_IN_SLOT`) with
+//! whole ancestry to the root get a verdict: rejected if the slot is dead
+//! or fails replay's stateless checks, accepted otherwise.
 
 use {
     agave_feature_set::FeatureSet,
@@ -14,36 +13,41 @@ use {
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_accounts_db::ancestors::Ancestors,
     solana_clock::{DEFAULT_HASHES_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Slot},
+    solana_entry::block_component::{ParsedBlockComponent, VersionedBlockFooter},
     solana_epoch_schedule::EpochSchedule,
+    solana_hash::Hash,
     solana_ledger::{
-        blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType},
-        blockstore_meta::BlockLocation,
+        blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType, parse_parent_marker},
+        blockstore_meta::{BlockLocation, SlotMeta},
         blockstore_processor::{set_alpenglow_ticks, verify_ticks},
         shred::{
             Shred,
-            filter::{ShredFilterContext, ShredRecoveryContext, new_dummy_retransmit_sender},
+            filter::{ShredRecoveryContext, new_dummy_retransmit_sender},
             wire,
         },
     },
     solana_message::AccountKeys,
     solana_rent::Rent,
     solana_runtime::{
-        bank::{Bank, BankFieldsToDeserialize, BankRc},
+        bank::{Bank, BankFieldsToDeserialize, BankRc, MAX_ALPENGLOW_VOTE_ACCOUNTS},
+        block_component_processor::BlockComponentProcessor,
         epoch_stakes::VersionedEpochStakes,
+        leader_schedule_utils::leader_slot_index,
     },
     solana_runtime_transaction::{
         runtime_transaction::RuntimeTransaction,
         transaction_limits::{validate_account_count, validate_unique_account_keys},
     },
     solana_sdk_ids::sysvar,
+    solana_signer_store::{Decoded, decode},
     solana_svm::conformance::fd_hash::fd_hash_or_zero,
     solana_transaction::sanitized::MessageHash,
     std::{
         cell::{Cell, RefCell},
-        collections::{BTreeMap, HashMap},
+        collections::HashMap,
         ffi::c_int,
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
     },
 };
 
@@ -112,35 +116,30 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
         fec_set_results: Vec::new(),
     };
 
-    // Bank at the root slot: drives the filter/recovery slot bounds, verify_ticks
-    // tick params, and the dup feature gate.
-    // FD: resolver + sched config (shred_version, advance_slot_old(root_slot)).
     let mut feature_set = FeatureSet::default();
     feature_set.activate(&agave_feature_set::alpenglow::id(), 0);
+    feature_set.activate(&agave_feature_set::alpenglow_fast_leader_handover::id(), 0);
     let bank = build_root_bank(root_slot, feature_set);
     set_alpenglow_ticks(&bank);
 
-    // Step 1: parse each shred; record whether it's a chained Merkle shred.
-    // FD: fd_shred_parse + fd_shred_is_chained. should_discard_shred only gates accumulation.
-    let mut filter = ShredFilterContext::new(bank.clone(), shred_version);
+    let mut recovery = ShredRecoveryContext::new(bank.clone(), shred_version);
+    let filter = &mut recovery.shred_filter_ctx;
+    filter.enforce_correct_proof_size_from = Some(0);
+    filter.stricter_shred_validation_from = Some(0);
     let mut parsed: Vec<Shred> = Vec::with_capacity(ctx.shreds.len());
     for entry in &ctx.shreds {
-        let payload = entry.as_slice();
         let parsed_shred = Shred::new_from_serialized_shred(entry.clone()).ok();
         let parses_as_chained = parsed_shred
             .as_ref()
             .is_some_and(|shred| shred.chained_merkle_root().is_ok());
         effects.shred_results.push(parses_as_chained);
-        if !filter.should_discard_shred(payload)
+        if !filter.should_discard_shred(entry)
             && let Some(shred) = parsed_shred
         {
             parsed.push(shred);
         }
     }
 
-    // FEC accumulate / recover / dedup in an ephemeral blockstore.
-    // FD: fd_fec_resolver_add_shred.
-    // Reuse the thread-local blockstore (emptied between inputs), reopening it fresh every BLOCKSTORE_REOPEN_EVERY inputs.
     let inputs_seen = SHRED_BLOCKSTORE_INPUT_COUNT.with(|count| {
         let current = count.get();
         count.set(current.wrapping_add(1));
@@ -155,38 +154,41 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             (blockstore, ledger)
         }
         stale => {
-            // Dropping closes the old DB and deletes its directory, which must finish before reopening the same path.
+            // Close the old database before reopening the same path.
             drop(stale);
             open_ledger()
         }
     };
     let retransmit_sender = new_dummy_retransmit_sender();
-    let mut recovery = ShredRecoveryContext::new(bank.clone(), shred_version);
     let mut metrics = BlockstoreInsertionMetrics::default();
-    let mut slots: Vec<Slot> = parsed.iter().map(Shred::slot).collect();
-    slots.sort_unstable();
-    slots.dedup();
+    // Purging leaves the in-memory root and shred-parent cache intact.
+    blockstore.max_root.store(root_slot, Ordering::Relaxed);
+    blockstore
+        .update_parent_shred_parent_cache
+        .lock()
+        .unwrap()
+        .clear();
+    let saw_max_slot = parsed.iter().any(|shred| shred.slot() == u64::MAX);
     {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
-        let shreds_iter = parsed.into_iter().map(|shred| {
-            (
-                shred,
-                /*is_repaired:*/ false,
-                BlockLocation::Original,
-                None,
-            )
-        });
-        if let Ok((_, tasks)) = blockstore.insert_shreds_with_recovered(
-            shreds_iter,
-            &mut [],
-            &retransmit_sender,
-            recovery.stricter_shred_validation_from(),
-            &mut pinnable_slice,
-            &mut write_batch,
-            &mut metrics,
-        ) {
-            // Complete recovery before reading blockstore below.
+        for shred in parsed {
+            let Ok((_, tasks)) = blockstore.insert_shreds_with_recovered(
+                [(
+                    shred,
+                    /*is_repaired:*/ false,
+                    BlockLocation::Original,
+                    None,
+                )],
+                &mut [],
+                &retransmit_sender,
+                recovery.stricter_shred_validation_from(),
+                &mut pinnable_slice,
+                &mut write_batch,
+                &mut metrics,
+            ) else {
+                continue;
+            };
             let mut recovered_batches: Vec<_> = tasks
                 .into_iter()
                 .filter_map(|task| blockstore.recover_shreds_from_task(task, &mut recovery))
@@ -205,161 +207,219 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
         }
     }
 
-    // Replay only reaches a slot whose parent chain is connected to the root
-    // through full slots; the other slots are held unverified.  FEC sets are
-    // completed and reported for every slot regardless.
-    let mut linkable: std::collections::HashSet<Slot> =
-        std::collections::HashSet::from([root_slot]);
-    let mut delivered: std::collections::HashSet<Slot> = std::collections::HashSet::new();
-    for &slot in &slots {
-        let Some(meta) = blockstore.meta(slot).ok().flatten() else {
-            continue;
-        };
-        let Some(parent) = meta.parent_slot else {
-            continue;
-        };
-        if !linkable.contains(&parent) {
-            continue;
-        }
-        delivered.insert(slot);
-        if meta.is_full() {
-            linkable.insert(slot);
-        }
-    }
+    // Whole slots, with the parent their shreds name.
+    let mut whole: Vec<(Slot, Slot, SlotMeta)> = Vec::new();
+    // Infer the root block id from the first reported marker naming it.
+    let mut root_id: Option<Hash> = None;
 
-    // Deshred + tick verify per slot (PoH intentionally not run).
-    // FD: fd_sched_fec_ingest (PoH verify bypassed).
-    for &slot in slots.iter().filter(|slot| delivered.contains(slot)) {
-        let Ok((entries, _num_shreds, is_full)) =
-            blockstore.get_slot_entry_views_with_shred_info(slot, 0, false)
-        else {
-            effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
-            continue;
-        };
-        if entries.is_empty() {
+    for (slot, meta) in blockstore
+        .slot_meta_iterator(0)
+        .expect("blockstore slot meta iterator")
+    {
+        let consumed = usize::try_from(meta.consumed).unwrap_or(usize::MAX);
+        if consumed < DATA_SHREDS_PER_FEC_BLOCK {
             continue;
         }
-        // Mirror FD's fd_sched_parse_txn: reject non-sanitizable, duplicate-account, or over-MTU txns.
-        // The MTU depends on the transaction version, as in `Bank::verify_transaction`.
-        for tx in entries.iter().flat_map(|entry| &entry.transactions) {
-            let bad_locks = bank
-                .get_transaction_account_lock_limits()
-                .for_version(tx.version().into())
-                .and_then(|limit| {
-                    let account_keys = AccountKeys::new(tx.static_account_keys(), None);
-                    validate_account_count(account_keys.clone(), limit)?;
-                    validate_unique_account_keys(account_keys)
-                })
-                .is_err();
-            let invalid_tx = match (*tx).clone().sanitize() {
-                Ok(view) => RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
-                    view,
-                    MessageHash::Compute,
-                )
-                .is_err(),
-                Err(_) => true,
-            };
-            if invalid_tx || bad_locks {
-                effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
-            }
-        }
-        let mut tick_hash_count = 0u64;
-        if verify_ticks(
-            &bank,
-            bank.tick_height(),
-            &entries,
-            is_full,
-            &mut tick_hash_count,
-        )
-        .is_err()
-        {
-            effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
-        }
-    }
-
-    // Emit one result per completed FEC set.
-    // FD: capture_completed_fec + reasm pop -> fec_set_results.
-    for &slot in &slots {
         let data_shreds = blockstore
             .get_data_shreds_for_slot(slot, 0)
-            .unwrap_or_default();
-        let mut by_fec: BTreeMap<u32, Vec<Shred>> = BTreeMap::new();
-        for shred in data_shreds {
-            by_fec.entry(shred.fec_set_index()).or_default().push(shred);
-        }
+            .expect("blockstore data shreds");
+        let prefix = &data_shreds[..consumed.min(data_shreds.len())];
 
-        // Mirror FD reasm: deliver the contiguous chain-validated prefix from index 0, rejecting at the first set that doesn't chain to its predecessor.
-        // Without a complete index-0 set nothing links to the parent: the sets stay orphaned and yield no result.
-        let has_complete_set0 = by_fec
-            .get(&0)
-            .is_some_and(|group| group.len() == DATA_SHREDS_PER_FEC_BLOCK);
-        if !has_complete_set0 {
-            continue;
-        }
-
-        let mut expected_index = 0u32;
-        let mut prev_merkle_root: Option<Vec<u8>> = None;
-        for (fec_set_index, mut group) in by_fec {
-            if group.len() != DATA_SHREDS_PER_FEC_BLOCK || fec_set_index != expected_index {
-                break;
-            }
-            group.sort_unstable_by_key(Shred::index);
+        let mut ends_batch = false;
+        for group in prefix.as_chunks::<DATA_SHREDS_PER_FEC_BLOCK>().0 {
             let first = &group[0];
+            let fec_set_index = first.fec_set_index();
             let parent = first.parent().unwrap_or(slot);
-            // FD: fd_shred_merkle_root(base_data), derived from the proof bytes.
             let (Ok(merkle_root), Ok(chained_merkle_root)) =
                 (first.merkle_root(), first.chained_merkle_root())
             else {
-                effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
                 break;
             };
-            let merkle_root = merkle_root.to_bytes().to_vec();
-            let chained_merkle_root = chained_merkle_root.to_bytes().to_vec();
-            if let Some(previous) = &prev_merkle_root
-                && chained_merkle_root != *previous
-            {
-                effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
-                break;
-            }
-            // Concatenate each data shred's data region (matches FD; not deshred,
-            // which requires the set to end on a DATA_COMPLETE boundary).
+            // Concatenate raw shred data; sets need not end on DATA_COMPLETE.
             let mut payload = Vec::new();
-            for shred in &group {
+            for shred in group {
                 if let Ok(data) = wire::get_data(shred.payload()) {
                     payload.extend_from_slice(data);
                 }
             }
 
-            prev_merkle_root = Some(merkle_root.clone());
-            expected_index = expected_index.saturating_add(DATA_SHREDS_PER_FEC_BLOCK as u32);
-
             effects.fec_set_results.push(FecSetParseResult {
                 completed: true,
-                merkle_root,
-                chained_merkle_root,
+                merkle_root: merkle_root.to_bytes().to_vec(),
+                chained_merkle_root: chained_merkle_root.to_bytes().to_vec(),
                 payload_hash: fd_hash_or_zero(&payload),
                 slot,
                 fec_set_index,
                 parent_offset: slot.saturating_sub(parent) as u32,
                 shred_version: ctx.shred_version,
                 num_data_shreds: group.len() as u32,
-                // FD reconstructs + reports 32 coding; mirror that fixed count.
                 num_coding_shreds: CODING_SHREDS_PER_FEC_BLOCK as u32,
             });
+
+            // An UpdateParent counts only when the set before it ends a batch.
+            if fec_set_index == 0 || ends_batch {
+                root_id = root_id.or_else(|| root_block_id(first, parent, root_slot));
+            }
+            ends_batch = group.last().is_some_and(Shred::data_complete);
+            if group.last().is_some_and(Shred::last_in_slot) {
+                whole.push((slot, parent, meta));
+                break;
+            }
         }
     }
 
-    // `purge_slots` uses an exclusive RocksDB range end and cannot clear slot
-    // `u64::MAX`, so do not cache a blockstore that has seen that slot.
-    if slots.last().copied() == Some(u64::MAX) {
+    let mut chained: Vec<Slot> = vec![root_slot];
+    let mut replayed: Vec<Slot> = Vec::new();
+    for (slot, shred_parent, meta) in whole {
+        let Some(parent) = meta.parent_slot else {
+            continue;
+        };
+        // The shred parent or the UpdateParent parent may link it.
+        if !chained.contains(&shred_parent) && !chained.contains(&parent) {
+            continue;
+        }
+        chained.push(slot);
+        if blockstore.is_dead(slot) {
+            effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
+            continue;
+        }
+        // A block that names no parent block is never started.
+        let expected_parent_id = meta.parent_block_id.to_hash();
+        if expected_parent_id == Hash::default() && !meta.has_update_parent() {
+            continue;
+        }
+        let parent_id = if parent == root_slot {
+            root_id
+        } else if replayed.contains(&parent) {
+            blockstore
+                .get_block_id(parent)
+                .expect("blockstore block id")
+        } else {
+            None
+        };
+        if parent != 0 && parent_id != Some(expected_parent_id) {
+            continue;
+        }
+        if replay_slot(&blockstore, &bank, slot, parent, &meta).is_ok() {
+            replayed.push(slot);
+        } else {
+            effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
+        }
+    }
+
+    // purge_slots excludes u64::MAX, so do not cache that database.
+    if saw_max_slot {
         drop(blockstore);
         drop(ledger);
     } else {
-        // Return the blockstore to the thread-local for reuse on the next input.
         SHRED_BLOCKSTORE.with(|cache| *cache.borrow_mut() = Some((blockstore, ledger)));
     }
 
     effects
+}
+
+fn root_block_id(shred: &Shred, shred_parent: Slot, root_slot: Slot) -> Option<Hash> {
+    let is_header = shred.index() == 0;
+    let parent_block = parse_parent_marker(shred.data().ok()?, is_header)?;
+    let matches_root = if is_header {
+        shred_parent == root_slot
+    } else {
+        parent_block.slot == root_slot
+    };
+    matches_root.then(|| parent_block.block_id.to_hash())
+}
+
+// Clock, stake, and signature checks are not run; check Base2 bitmaps.
+fn signer_bitmaps_decode(footer: &VersionedBlockFooter) -> bool {
+    let VersionedBlockFooter::V1(footer) = footer;
+    let final_cert = footer.block_final_cert.as_ref();
+    [
+        final_cert.map(|cert| cert.final_aggregate.bitmap()),
+        final_cert.and_then(|cert| cert.notar_aggregate.as_ref().map(|votes| votes.bitmap())),
+        footer
+            .skip_reward_cert
+            .as_ref()
+            .map(|cert| cert.to_bitmap()),
+        footer.notar_reward_cert.as_ref().map(|cert| cert.bitmap()),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|bitmap| {
+        matches!(
+            decode(bitmap, MAX_ALPENGLOW_VOTE_ACCOUNTS),
+            Ok(Decoded::Base2(_))
+        )
+    })
+}
+
+// Replay checks that need no bank state.
+fn replay_slot(
+    blockstore: &Blockstore,
+    bank: &Bank,
+    slot: Slot,
+    parent_slot: Slot,
+    meta: &SlotMeta,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let start = u64::from(meta.replay_fec_set_index);
+    let (components, _, slot_full) =
+        blockstore.get_slot_component_views_with_shred_info(slot, start, false)?;
+    let fast_leader_handover = bank.feature_set.snapshot().alpenglow_fast_leader_handover;
+    let replay_starts_at_update_parent =
+        fast_leader_handover && leader_slot_index(slot) == 0 && meta.has_update_parent();
+    let lock_limits = bank.get_transaction_account_lock_limits();
+    let mut processor = BlockComponentProcessor::default();
+    let last_entry_batch_index = components
+        .iter()
+        .rposition(|component| matches!(component, ParsedBlockComponent::EntryBatch(_)));
+    let last_index = components.len().checked_sub(1);
+    let mut tick_hash_count = 0u64;
+
+    for (ix, component) in components.into_iter().enumerate() {
+        let is_final = slot_full && Some(ix) == last_index;
+        match component {
+            ParsedBlockComponent::EntryBatch(entries) => {
+                processor.on_entry_batch(&entries, is_final)?;
+                for tx in entries.iter().flat_map(|entry| &entry.transactions) {
+                    let limit = lock_limits.for_version(tx.version().into())?;
+                    let account_keys = AccountKeys::new(tx.static_account_keys(), None);
+                    validate_account_count(account_keys.clone(), limit)?;
+                    validate_unique_account_keys(account_keys)?;
+                    let view = (*tx)
+                        .clone()
+                        .sanitize()
+                        .map_err(|_| "invalid transaction")?;
+                    RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+                        view,
+                        MessageHash::Compute,
+                    )?;
+                }
+                let slot_full = slot_full && Some(ix) == last_entry_batch_index;
+                verify_ticks(
+                    bank,
+                    bank.tick_height(),
+                    &entries,
+                    slot_full,
+                    &mut tick_hash_count,
+                )?;
+            }
+            ParsedBlockComponent::BlockMarker(marker) => {
+                if let Some(footer) = processor.on_marker_stage(
+                    slot,
+                    parent_slot,
+                    marker,
+                    fast_leader_handover,
+                    replay_starts_at_update_parent,
+                )? && !signer_bitmaps_decode(&footer)
+                {
+                    return Err("invalid signer bitmap".into());
+                }
+            }
+        }
+        if is_final {
+            processor.on_final()?;
+        }
+    }
+    Ok(())
 }
 
 /// Minimal bank at `root_slot` with the caller-provided `feature_set`: supplies
