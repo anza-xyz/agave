@@ -465,7 +465,8 @@ struct DeserializableBankSnapshot {
 }
 
 impl DeserializableBankSnapshot {
-    /// Folds the extra fields into the bank fields; errors if `unused_epoch_stakes` is non-empty.
+    /// Folds the extra fields into the bank fields; errors if `unused_epoch_stakes` is non-empty,
+    /// or if the snapshot ended before its `accounts_lt_hash`.
     fn into_fields(self) -> wincode::ReadResult<BankFieldsToDeserialize> {
         let Self {
             bank,
@@ -492,9 +493,12 @@ impl DeserializableBankSnapshot {
             .fee_rate_governor
             .clone_with_lamports_per_signature(lamports_per_signature);
         bank_fields.versioned_epoch_stakes = versioned_epoch_stakes;
-        bank_fields.accounts_lt_hash = accounts_lt_hash
-            .expect("snapshot must have accounts_lt_hash")
-            .into();
+        let Some(accounts_lt_hash) = accounts_lt_hash else {
+            return Err(wincode::ReadError::InvalidValue(
+                "Expected deserialized bank to have an accounts_lt_hash field",
+            ));
+        };
+        bank_fields.accounts_lt_hash = accounts_lt_hash.into();
         bank_fields.block_id = block_id;
 
         Ok(bank_fields)
