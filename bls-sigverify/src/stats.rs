@@ -30,7 +30,7 @@ pub(super) struct SigVerifierStats {
     pub(super) num_malformed_pkts: Saturating<u64>,
     /// Number of votes discarded due to an invalid rank.
     pub(super) discard_vote_invalid_rank: Saturating<u64>,
-    /// Number of votes discarded due to no epoch stakes.
+    /// Votes discarded because the root bank has no rank map for their slot.
     pub(super) discard_vote_no_epoch_stakes: Saturating<u64>,
     /// Number of outdated votes received.
     pub(super) num_old_votes_received: Saturating<u64>,

@@ -27,6 +27,7 @@ use {
             create_bls_pubkey_and_proof_of_possession,
         },
     },
+    test_case::test_case,
 };
 
 mod common;
@@ -65,8 +66,9 @@ fn create_test_account_no_bls_key() -> (Pubkey, Account) {
     (vote_pubkey, account)
 }
 
-#[test]
-fn test_authorize_voter() {
+#[test_case(false)]
+#[test_case(true)]
+fn test_authorize_voter(bls_key_rotation: bool) {
     let (vote_pubkey, vote_account) = create_test_account_no_bls_key();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
@@ -99,7 +101,10 @@ fn test_authorize_voter() {
         },
     ];
 
-    let features = VoteProgramFeatures::default();
+    let features = VoteProgramFeatures {
+        bls_key_rotation,
+        ..Default::default()
+    };
 
     // should fail, unsigned
     instruction_accounts[0].is_signer = false;
@@ -341,8 +346,9 @@ fn test_authorize_voter_with_bls() {
     instruction_accounts.pop();
 }
 
-#[test]
-fn test_authorize_voter_with_bls_bad_proof_of_possession() {
+#[test_case(false)]
+#[test_case(true)]
+fn test_authorize_voter_with_bls_bad_proof_of_possession(bls_key_rotation: bool) {
     let (vote_pubkey, vote_account) = create_test_account();
     let authorized_voter_pubkey = solana_pubkey::new_rand();
     let clock = Clock {
@@ -380,7 +386,10 @@ fn test_authorize_voter_with_bls_bad_proof_of_possession() {
         ))
         .unwrap();
         process_instruction_with_conformance_harness_and_cu_check(
-            VoteProgramFeatures::default(),
+            VoteProgramFeatures {
+                bls_key_rotation,
+                ..Default::default()
+            },
             Instruction::new_with_bytes(id(), &instruction_data, instruction_accounts.clone()),
             transaction_accounts.clone(),
             Err(InstructionError::InvalidArgument),
@@ -414,18 +423,13 @@ fn test_authorize_voter_with_bls_bad_proof_of_possession() {
     fail_with_bls_args(other_bls_pubkey, other_bls_proof_of_possession);
 }
 
-// Tests (and essentially documents) BLS pubkey rotation characteristics
-// by testing the end-to-end behavior of `Authorize::VoterWithBls` in the
-// program.
-//
-// All rotations reuse the existing authorized voter to simulate an
-// operator's desire to only change their BLS pubkey.
-//
-// TL;DR: Since authorized voter rotations are capped at once per epoch,
-// so too are BLS pubkey rotations.
-#[test]
-fn test_bls_pubkey_rotation() {
-    let features = VoteProgramFeatures::default();
+#[test_case(false)]
+#[test_case(true)]
+fn test_bls_pubkey_rotation(bls_key_rotation: bool) {
+    let features = VoteProgramFeatures {
+        bls_key_rotation,
+        ..Default::default()
+    };
 
     // Start out with no BLS pubkey set.
     // Authorized voter is already set to vote pubkey.
@@ -482,35 +486,67 @@ fn test_bls_pubkey_rotation() {
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
     assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1));
 
-    // == Same epoch again ==
-    // Epoch: 1
-    // Leader Schedule Epoch: 2
-    //   Rotation fails with `TooSoonToReauthorize`
-    //   BLS pubkey is NOT set
-    //   34,500 CUs still charged
+    // The second rotation in epoch 1 replaces the pending voter for epoch 3
+    // only after feature activation. Both paths pay for proof verification.
+    let replacement_voter = Pubkey::new_unique();
+    let rotation = wincode::serialize(&VoteInstruction::Authorize(
+        replacement_voter,
+        VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+            bls_pubkey: bls_2,
+            bls_proof_of_possession: pop_2,
+        }),
+    ))
+    .unwrap();
     let accounts = process_instruction_with_conformance_harness_and_cu_check(
         features,
-        Instruction::new_with_bytes(
-            id(),
-            &wincode::serialize(&VoteInstruction::Authorize(
-                authorized_voter,
-                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
-                    bls_pubkey: bls_2,
-                    bls_proof_of_possession: pop_2,
-                }),
-            ))
-            .unwrap(),
-            ix_accounts.clone(),
-        ),
+        Instruction::new_with_bytes(id(), &rotation, ix_accounts.clone()),
         vec![
             (vote_pubkey, accounts[0].1.clone()),
-            (sysvar::clock::id(), clock_epoch_1),
+            (sysvar::clock::id(), clock_epoch_1.clone()),
         ],
-        Err(VoteError::TooSoonToReauthorize.into()),
+        if bls_key_rotation {
+            Ok(())
+        } else {
+            Err(VoteError::TooSoonToReauthorize.into())
+        },
         DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
     );
     let v4 = deserialize_vote_state_for_test(accounts[0].1.data(), &vote_pubkey);
-    assert_eq!(v4.as_ref_v4().bls_pubkey_compressed, Some(bls_1)); // <-- Still BLS key 1
+    let v4 = v4.as_ref_v4();
+    let (expected_bls, expected_voter) = if bls_key_rotation {
+        (bls_2, replacement_voter)
+    } else {
+        (bls_1, authorized_voter)
+    };
+    assert_eq!(v4.bls_pubkey_compressed, Some(expected_bls));
+    assert_eq!(
+        v4.authorized_voters.get_authorized_voter(1),
+        Some(authorized_voter)
+    );
+    assert_eq!(
+        v4.authorized_voters.get_authorized_voter(2),
+        Some(authorized_voter)
+    );
+    assert_eq!(
+        v4.authorized_voters.get_authorized_voter(3),
+        Some(expected_voter)
+    );
+
+    // The pending voter cannot authorize another rotation before epoch 3.
+    let mut pending_signed = ix_accounts.clone();
+    pending_signed[0].is_signer = false;
+    pending_signed.push(AccountMeta::new_readonly(replacement_voter, true));
+    process_instruction_with_conformance_harness_and_cu_check(
+        features,
+        Instruction::new_with_bytes(id(), &rotation, pending_signed),
+        vec![
+            (vote_pubkey, accounts[0].1.clone()),
+            (sysvar::clock::id(), clock_epoch_1),
+            (replacement_voter, Account::default()),
+        ],
+        Err(InstructionError::MissingRequiredSignature),
+        DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+    );
 
     // == New epoch ==
     // Epoch: 2

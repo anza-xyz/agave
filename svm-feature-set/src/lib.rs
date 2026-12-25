@@ -47,6 +47,7 @@ pub struct SVMFeatureSet {
     pub invoke_signed_v2: bool,
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
+    pub bls_key_rotation: bool,
 }
 
 impl SVMFeatureSet {
@@ -98,6 +99,7 @@ impl SVMFeatureSet {
             invoke_signed_v2: true,
             reject_unregistered_static_syscalls: true,
             enable_get_leaders_syscall: true,
+            bls_key_rotation: true,
         }
     }
 }

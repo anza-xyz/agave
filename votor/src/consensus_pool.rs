@@ -38,22 +38,12 @@ mod vote_pool;
 /// Different failure cases from calling `add_vote()`.
 #[derive(Debug, Error, PartialEq)]
 pub(crate) enum AddVoteError {
-    #[error("In root_slot:{root_slot} could not find epoch stakes for slot:{slot}")]
-    EpochStakesNotFound { root_slot: Slot, slot: Slot },
+    #[error("In root_slot:{root_slot} could not find rank map for slot:{slot}")]
+    RankMapNotFound { root_slot: Slot, slot: Slot },
     #[error("Received old msg with slot:{slot} in root_slot:{root_slot}")]
     OldMessage { slot: Slot, root_slot: Slot },
     #[error("Adding vote to vote_pool failed with {0}")]
     VotePoolAddVote(VotePoolError),
-}
-
-fn get_rank_map(bank: &Bank, slot: Slot) -> Result<&BLSPubkeyToRankMap, AddVoteError> {
-    match bank.epoch_stakes_from_slot(slot) {
-        Some(stakes) => Ok(stakes.bls_pubkey_to_rank_map()),
-        None => Err(AddVoteError::EpochStakesNotFound {
-            root_slot: bank.slot(),
-            slot,
-        }),
-    }
 }
 
 /// Container to store received votes and certificates.
@@ -293,7 +283,6 @@ impl ConsensusPool {
     ) -> Result<Option<Arc<Certificate>>, AddVoteError> {
         let vote = msg.vote();
         let vote_slot = vote.slot();
-        let rank_map = get_rank_map(root_bank, vote_slot)?;
         let is_my_own_vote = matches!(msg, PoolVote::Own { .. });
 
         self.stats.incoming_votes = self.stats.incoming_votes.saturating_add(1);
@@ -304,6 +293,12 @@ impl ConsensusPool {
                 root_slot: root_bank.slot(),
             });
         }
+        let rank_map = root_bank
+            .get_rank_map(vote_slot)
+            .ok_or(AddVoteError::RankMapNotFound {
+                root_slot: root_bank.slot(),
+                slot: vote_slot,
+            })?;
         let (entry_stake, new_cert) = self.update_vote_pool(rank_map, &msg)?;
         let fallback_vote_counters = self
             .slot_stake_counters_map
@@ -351,6 +346,12 @@ impl ConsensusPool {
             }
             if self.completed_certificates.contains_key(cert_type) {
                 self.stats.exist_certs = self.stats.exist_certs.saturating_add(1);
+                continue;
+            }
+            // A certificate verified during replay can arrive before the root
+            // has the map needed to extract its signers.
+            if root_bank.get_rank_map(cert_type.slot()).is_none() {
+                self.stats.out_of_range_certs = self.stats.out_of_range_certs.saturating_add(1);
                 continue;
             }
             self.stats.incr_ingested_cert(cert_type);
@@ -596,10 +597,7 @@ mod tests {
     };
 
     pub fn new_test_vote_aggregate(bank: &Bank, msg: VoteMessage) -> VoteAggregate {
-        let rank_map = bank
-            .epoch_stakes_from_slot(msg.vote.slot())
-            .unwrap()
-            .bls_pubkey_to_rank_map();
+        let rank_map = bank.get_rank_map(msg.vote.slot()).unwrap();
         let max_validators = rank_map.len();
         VoteAggregate::new_from_verified_vote(max_validators, msg)
     }
@@ -727,13 +725,10 @@ mod tests {
             )
             .unwrap();
             let bank = self.bank_forks.read().unwrap().root_bank();
-            let rank = *bank
-                .epoch_stakes_from_slot(vote.slot())
-                .unwrap()
-                .bls_pubkey_to_rank_map()
+            let rank_map = bank.get_rank_map(vote.slot()).unwrap();
+            let rank = *rank_map
                 .get_rank_for_vote_pubkey(&self.validators[rank].vote_keypair.pubkey())
                 .unwrap();
-            let rank_map = bank.get_rank_map(vote.slot()).unwrap();
             let stake = rank_map
                 .get_pubkey_stake_entry(rank as usize)
                 .unwrap()
@@ -785,13 +780,10 @@ mod tests {
             BLS_KEYPAIR_DERIVE_SEED,
         )
         .unwrap();
-        let rank = *bank
-            .epoch_stakes_from_slot(vote.slot())
-            .unwrap()
-            .bls_pubkey_to_rank_map()
+        let rank_map = bank.get_rank_map(vote.slot()).unwrap();
+        let rank = *rank_map
             .get_rank_for_vote_pubkey(&keypairs[validator_index].vote_keypair.pubkey())
             .unwrap();
-        let rank_map = bank.get_rank_map(vote.slot()).unwrap();
         let stake = rank_map
             .get_pubkey_stake_entry(rank as usize)
             .unwrap()
@@ -1196,6 +1188,22 @@ mod tests {
             CertificateType::FinalizeFast(block),
             Vote::new_notarization_vote(block),
         );
+    }
+
+    #[test]
+    fn test_skip_finalization_without_root_rank_map() {
+        let mut ctx = TestContext::new();
+        let cert = Certificate {
+            cert_type: CertificateType::FinalizeFast(Block::new_unique(1_000_000_000)),
+            signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+            bitmap: dummy_bitmap(),
+        };
+        let (finalized, forwarded, events) =
+            ctx.add_batch(SigVerifiedBatch::Certificates(vec![cert]));
+        assert!(finalized.is_none());
+        assert!(forwarded.is_empty());
+        assert!(events.is_empty());
+        assert!(ctx.pool.completed_certificates.is_empty());
     }
 
     #[test]

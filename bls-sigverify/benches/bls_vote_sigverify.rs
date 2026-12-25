@@ -136,9 +136,8 @@ fn bench_verify_individual_votes(c: &mut Criterion) {
             b.iter_batched(
                 || {
                     let rank_map = bank
-                        .epoch_stakes_from_slot(unverified_votes[0].vote_message.vote.slot())
-                        .unwrap()
-                        .bls_pubkey_to_rank_map();
+                        .get_rank_map(unverified_votes[0].vote_message.vote.slot())
+                        .unwrap();
                     let serialized_vote = wincode::serialize(&vote_payload_to_sign).unwrap();
                     let hashed_msg = HashedMessage::new(&serialized_vote);
                     (

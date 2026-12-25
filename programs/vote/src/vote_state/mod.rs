@@ -6,7 +6,7 @@ pub(crate) mod v4;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    handler::VoteStateHandler,
+    handler::{BlsKeyUpdate, VoteStateHandler},
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
     solana_clock::Clock,
@@ -45,15 +45,16 @@ fn get_vote_state_handler_checked(
     }
 }
 
-/// Authorize the given pubkey to withdraw or sign votes. This may be called multiple times,
-/// but will implicitly withdraw authorization from the previously authorized
-/// key
+/// Authorize the given pubkey to withdraw or sign votes. With BLS key rotation
+/// enabled, the latest successful `VoterWithBLS` updates the BLS key immediately
+/// and replaces the voter scheduled for the same future epoch.
 pub fn authorize<S: std::hash::BuildHasher, F>(
     vote_account: &mut BorrowedInstructionAccount,
     authorized: &Pubkey,
     vote_authorize: VoteAuthorize,
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
+    bls_key_rotation: bool,
     consume_pop_compute_units: F,
 ) -> Result<(), InstructionError>
 where
@@ -116,7 +117,10 @@ where
             vote_state.set_new_authorized_voter(
                 authorized,
                 target_epoch,
-                Some(&args.bls_pubkey),
+                Some(BlsKeyUpdate {
+                    pubkey: args.bls_pubkey,
+                    allow_replacement: bls_key_rotation && target_epoch > current_epoch,
+                }),
             )?;
         }
     }

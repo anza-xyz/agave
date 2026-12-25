@@ -377,7 +377,7 @@ pub struct RpcIdentity {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcVatActiveSetRankMap {
-    /// Epoch in which this rank map is effective.
+    /// Epoch containing the requested slot. BLS keys may change within this epoch.
     pub epoch: Epoch,
     /// Total stake in the full rank map, in lamports, regardless of the identity filter.
     pub total_stake: NonZero<u64>,

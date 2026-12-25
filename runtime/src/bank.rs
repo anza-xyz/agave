@@ -56,8 +56,7 @@ use {
             vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
         },
         epoch_stakes::{
-            BLSPubkeyToRankMap, DeserializableVersionedEpochStakes, NodeVoteAccounts,
-            VersionedEpochStakes,
+            DeserializableVersionedEpochStakes, NodeVoteAccounts, VersionedEpochStakes,
         },
         inflation_rewards::points::InflationPointCalculationEvent,
         installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
@@ -248,6 +247,7 @@ use {
 mod accounts_lt_hash;
 mod address_lookup_table;
 pub mod bank_hash_details;
+pub(crate) mod bls_key_schedule;
 pub mod builtins;
 mod check_transactions;
 pub mod entry_bytes_budget;
@@ -682,6 +682,7 @@ impl PartialEq for Bank {
             inflation,
             stakes_cache,
             epoch_stakes,
+            bls_key_schedule: _, // derived from the runtime account
             is_delta,
             accounts_lt_hash,
             is_alpenglow,
@@ -932,6 +933,9 @@ pub struct Bank {
     /// staked nodes on epoch boundaries, saved off when a bank.slot() is at
     ///   a leader schedule calculation boundary
     epoch_stakes: HashMap<Epoch, VersionedEpochStakes>,
+
+    /// Fork-local BLS key history, shared until the next mini-epoch.
+    bls_key_schedule: Arc<bls_key_schedule::BlsKeySchedule>,
 
     /// A boolean reflecting whether any entries were recorded into the PoH
     /// stream for the slot == self.slot
@@ -1256,6 +1260,7 @@ impl Bank {
             inflation: Arc::<RwLock<Inflation>>::default(),
             stakes_cache: StakesCache::default(),
             epoch_stakes: HashMap::<Epoch, VersionedEpochStakes>::default(),
+            bls_key_schedule: Arc::default(),
             is_delta: AtomicBool::default(),
             rewards: RwLock::<Vec<(Pubkey, RewardInfo)>>::default(),
             cluster_type: Option::<ClusterType>::default(),
@@ -1491,6 +1496,7 @@ impl Bank {
             entry_bytes_budget: EntryBytesBudget::new(parent.max_entry_bytes_per_slot()),
             // we will .clone_with_epoch() this soon after stake data update; so just .clone() for now
             stakes_cache,
+            bls_key_schedule: Arc::clone(&parent.bls_key_schedule),
             epoch_stakes,
             parent_hash: parent.hash(),
             parent_slot: parent.slot(),
@@ -2060,6 +2066,8 @@ impl Bank {
             }
         });
 
+        self.update_bls_key_schedule(parent_slot);
+
         let (_, distribute_rewards_time_us) =
             measure_us!(self.distribute_partitioned_epoch_rewards());
 
@@ -2257,6 +2265,7 @@ impl Bank {
             epoch_schedule: fields.epoch_schedule,
             inflation: Arc::new(RwLock::new(fields.inflation)),
             stakes_cache: StakesCache::new(stakes),
+            bls_key_schedule: Arc::default(),
             epoch_stakes,
             is_delta: AtomicBool::new(fields.is_delta),
             rewards: RwLock::new(vec![]),
@@ -2541,12 +2550,6 @@ impl Bank {
     pub fn epoch_stakes_from_slot(&self, slot: Slot) -> Option<&VersionedEpochStakes> {
         let epoch = self.epoch_schedule().get_epoch(slot);
         self.epoch_stakes(epoch)
-    }
-
-    /// Returns a reference to [`BLSPubkeyToRankMap`] for the given `slot`.
-    pub fn get_rank_map(&self, slot: Slot) -> Option<&Arc<BLSPubkeyToRankMap>> {
-        self.epoch_stakes_from_slot(slot)
-            .map(|stake| stake.bls_pubkey_to_rank_map())
     }
 
     fn update_sysvar_account<F>(&self, pubkey: &Pubkey, updater: F)
@@ -5897,10 +5900,9 @@ impl Bank {
         thread_pool: Option<&ThreadPool>,
     ) -> std::result::Result<Certificate, CertVerifyError> {
         let slot = cert.cert_type.slot();
-        let epoch_stakes = self
-            .epoch_stakes_from_slot(slot)
+        let key_to_rank_map = self
+            .get_rank_map(slot)
             .ok_or(CertVerifyError::MissingRankMap)?;
-        let key_to_rank_map = epoch_stakes.bls_pubkey_to_rank_map();
         let total_stake = key_to_rank_map.total_stake();
 
         let cert = cert_verify::verify_certificate(
@@ -6140,6 +6142,7 @@ impl Bank {
         }
 
         self.compute_and_apply_features_after_snapshot_restore();
+        self.restore_bls_key_schedule(self.slot());
         if self.feature_set.snapshot().remove_inactive_stakes {
             self.stakes_cache.remove_inert_stake_delegations(
                 self.new_warmup_cooldown_rate_epoch(),
@@ -6949,6 +6952,7 @@ impl Bank {
         }
 
         bank.apply_activated_features();
+        bank.restore_bls_key_schedule(bank.parent_slot);
         if bank.feature_set.snapshot().remove_inactive_stakes {
             bank.stakes_cache.remove_inert_stake_delegations(
                 bank.new_warmup_cooldown_rate_epoch(),

@@ -54,6 +54,7 @@ pub fn deserialize_vote_state_for_test(
 
 #[derive(Clone, Copy, Default)]
 pub struct VoteProgramFeatures {
+    pub bls_key_rotation: bool,
     pub block_revenue_sharing: bool,
     pub vote_account_initialize_v2: bool,
 }
@@ -61,6 +62,7 @@ pub struct VoteProgramFeatures {
 impl VoteProgramFeatures {
     pub fn all_enabled() -> Self {
         Self {
+            bls_key_rotation: true,
             block_revenue_sharing: true,
             vote_account_initialize_v2: true,
         }
@@ -92,6 +94,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
     expected_cus: u64,
 ) -> Vec<(Pubkey, Account)> {
     let VoteProgramFeatures {
+        bls_key_rotation,
         block_revenue_sharing,
         vote_account_initialize_v2,
     } = features;
@@ -100,6 +103,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
     let cu_avail = DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT as u64;
     let context = InstrContext {
         feature_set: SVMFeatureSet {
+            bls_key_rotation,
             block_revenue_sharing,
             vote_account_initialize_v2,
             ..SVMFeatureSet::all_enabled()

@@ -3,9 +3,10 @@
 
 use {
     crate::{
-        bank::Bank,
+        bank::{Bank, bls_key_schedule::BLS_KEY_SCHEDULE_ACCOUNT},
         block_component_processor::vote_reward::epoch_inflation_account_state::VOTE_REWARD_ACCOUNT_ADDR,
-        reward_epoch_delegated_stakes::REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT, static_ids,
+        reward_epoch_delegated_stakes::REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT,
+        static_ids,
     },
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_votor_messages::migration::GENESIS_CERTIFICATE_ACCOUNT,
@@ -136,6 +137,7 @@ impl<'a> SnapshotMinimizer<'a> {
         });
         self.minimized_account_set
             .insert(*GENESIS_CERTIFICATE_ACCOUNT);
+        self.minimized_account_set.insert(*BLS_KEY_SCHEDULE_ACCOUNT);
         self.minimized_account_set.insert(*VOTE_REWARD_ACCOUNT_ADDR);
         self.minimized_account_set
             .insert(*REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT);

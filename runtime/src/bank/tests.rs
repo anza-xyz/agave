@@ -5592,7 +5592,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "DTqga26g4GFCQ29xEEQkaPLh1iKNCi7V7dzQuXUvepQa",
+        "8Cv8wekKHoj1o8CQGYXqP5wvHiNKWEJUmKcnNe1mMuAx",
     );
 }
 
@@ -6844,6 +6844,116 @@ fn test_simd_0607_activation_and_double_disinflation_anchor() {
     assert_eq!(bank.integer_inflation_rate(), expected);
 }
 
+fn roundtrip_full_snapshot(
+    bank: &Bank,
+    genesis_config: &GenesisConfig,
+) -> (Bank, tempfile::TempDir) {
+    let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
+    let full_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+    let incremental_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
+    let snapshot_config = SnapshotConfig {
+        bank_snapshots_dir: bank_snapshots_dir.path().to_path_buf(),
+        full_snapshot_archives_dir: full_snapshot_archives_dir.path().to_path_buf(),
+        incremental_snapshot_archives_dir: incremental_snapshot_archives_dir.path().to_path_buf(),
+        use_direct_io: false,
+        use_registered_io_uring_buffers: false,
+        ..SnapshotConfig::default()
+    };
+    let archive = bank_to_full_snapshot_archive(&snapshot_config, bank).unwrap();
+    let (accounts_tempdir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+    let restored = bank_from_snapshot_archives(
+        &[accounts_dir],
+        &archive,
+        None,
+        &snapshot_config,
+        genesis_config,
+        &RuntimeConfig::default(),
+        None,
+        Some(*bank.leader()),
+        None,
+        false,
+        ACCOUNTS_DB_CONFIG_FOR_TESTING,
+        None,
+        Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(bank.hash(), restored.hash());
+    (restored, accounts_tempdir)
+}
+
+#[test]
+fn test_bls_key_rotation_snapshot_roundtrip() {
+    let validator = ValidatorVoteKeypairs::new_rand();
+    let initial_key = validator.bls_keypair.public.to_bytes_compressed();
+    let GenesisConfigInfo {
+        mut genesis_config,
+        mint_keypair,
+        voting_keypair,
+        ..
+    } = create_genesis_config_with_vote_accounts(
+        LAMPORTS_PER_SOL,
+        &[validator],
+        vec![LAMPORTS_PER_SOL],
+    );
+    genesis_config.epoch_schedule = EpochSchedule::without_warmup();
+    let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    let vote_address = voting_keypair.pubkey();
+    let rotate = |bank: &Bank| {
+        let (bls_pubkey, bls_proof_of_possession) =
+            create_bls_pubkey_and_proof_of_possession(&vote_address);
+        let tx = Transaction::new_signed_with_payer(
+            &[vote_instruction::authorize(
+                &vote_address,
+                &vote_address,
+                &Pubkey::new_unique(),
+                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                    bls_pubkey,
+                    bls_proof_of_possession,
+                }),
+            )],
+            Some(&mint_keypair.pubkey()),
+            &[&mint_keypair, &voting_keypair],
+            bank.last_blockhash(),
+        );
+        bank.process_transaction(&tx).unwrap();
+        bls_pubkey
+    };
+    let key_at = |bank: &Bank, slot| {
+        let map = bank.get_rank_map(slot).unwrap();
+        let entry = map.get_pubkey_stake_entry(0).unwrap();
+        assert_eq!(entry.vote_account_pubkey, vote_address);
+        entry.bls_pubkey.to_bytes_compressed()
+    };
+
+    // The cutoff slot itself is skipped. The first bank after it stages the first
+    // rotation, then processes a second rotation before taking the snapshot.
+    let staged_key = rotate(&bank);
+    let leader = *bank.leader();
+    let bank = Bank::new_from_parent_with_bank_forks(&bank_forks, bank, leader, 72_001);
+    let live_key = rotate(&bank);
+    bank.set_tick_height(bank.max_tick_height() - 1);
+    bank.register_default_tick_for_test();
+    bank.set_block_id(Some(BlockId::default()));
+    let (restored, _accounts_tempdir) = roundtrip_full_snapshot(&bank, &genesis_config);
+    for bank in [bank.as_ref(), &restored] {
+        assert_eq!(key_at(bank, 143_999), initial_key);
+        assert_eq!(key_at(bank, 144_000), staged_key);
+        assert_eq!(
+            bank.get_vote_account(&vote_address)
+                .unwrap()
+                .vote_state_view()
+                .bls_pubkey_compressed(),
+            Some(live_key),
+        );
+    }
+
+    let (restored, restored_forks) = restored.wrap_with_bank_forks_for_tests();
+    let next = Bank::new_from_parent_with_bank_forks(&restored_forks, restored, leader, 144_000);
+    assert_eq!(key_at(&next, 143_999), initial_key);
+    assert_eq!(key_at(&next, 144_000), staged_key);
+    assert_eq!(key_at(&next, 216_000), live_key);
+}
+
 #[test]
 fn test_simd_0607_snapshot_replay_bank_hash() {
     let (mut genesis_config, _) = create_genesis_config(1_000_000_000);
@@ -6856,38 +6966,7 @@ fn test_simd_0607_snapshot_replay_bank_hash() {
         bank.register_default_tick_for_test();
     }
     bank.set_block_id(Some(BlockId::from(Hash::from([7u8; 32]))));
-    let leader = *bank.leader();
-
-    let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
-    let full_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
-    let incremental_snapshot_archives_dir = tempfile::TempDir::new().unwrap();
-    let snapshot_config = SnapshotConfig {
-        bank_snapshots_dir: bank_snapshots_dir.path().to_path_buf(),
-        full_snapshot_archives_dir: full_snapshot_archives_dir.path().to_path_buf(),
-        incremental_snapshot_archives_dir: incremental_snapshot_archives_dir.path().to_path_buf(),
-        use_direct_io: false,
-        use_registered_io_uring_buffers: false,
-        ..SnapshotConfig::default()
-    };
-    let archive = bank_to_full_snapshot_archive(&snapshot_config, &bank).unwrap();
-    let (_accounts_tempdir, accounts_dir) = create_tmp_accounts_dir_for_tests();
-    let restored = bank_from_snapshot_archives(
-        &[accounts_dir],
-        &archive,
-        None,
-        &snapshot_config,
-        &genesis_config,
-        &RuntimeConfig::default(),
-        None,
-        Some(leader),
-        None,
-        false,
-        ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        None,
-        Arc::default(),
-    )
-    .unwrap();
-    assert_eq!(bank.hash(), restored.hash());
+    let (restored, _accounts_tempdir) = roundtrip_full_snapshot(&bank, &genesis_config);
     assert_eq!(
         bank.integer_inflation_rate(),
         restored.integer_inflation_rate()
