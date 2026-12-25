@@ -681,9 +681,10 @@ pub(crate) mod external {
                 Err(TransactionError::BlockhashNotFound) => {
                     let remove_durable_nonces =
                         working_bank.feature_set.snapshot().remove_durable_nonces;
-                    response.age_nonce_check_flags |= if !remove_durable_nonces
-                        && transaction.get_durable_nonce(true).is_some()
-                    {
+                    let nonces_enabled_and_has_nonce =
+                        !remove_durable_nonces && transaction.get_durable_nonce(true).is_some();
+
+                    response.age_nonce_check_flags |= if nonces_enabled_and_has_nonce {
                         age_nonce_check_flags::INVALID_NONCE
                     } else {
                         age_nonce_check_flags::TOO_OLD
