@@ -98,6 +98,29 @@ impl InfluxDbMetricsWriter {
     }
 }
 
+/// Appends a tag, escaping the characters that line protocol reserves in tag names and values.
+fn push_tag(line: &mut String, name: &str, value: &str) {
+    fn push_escaped(line: &mut String, s: &str) {
+        let mut start = 0;
+        for (i, special) in s.match_indices([',', '=', ' ', '\n']) {
+            line.push_str(&s[start..i]);
+            line.push_str(match special {
+                "," => "\\,",
+                "=" => "\\=",
+                " " => "\\ ",
+                // Tags can't hold a newline, so write a literal `\n`.
+                _ => "\\n",
+            });
+            start = i + special.len();
+        }
+        line.push_str(&s[start..]);
+    }
+    line.push(',');
+    push_escaped(line, name);
+    line.push('=');
+    push_escaped(line, value);
+}
+
 pub fn serialize_points(points: &Vec<DataPoint>, host_id: &str) -> String {
     const TIMESTAMP_LEN: usize = 20;
     const HOST_ID_LEN: usize = 8; // "host_id=".len()
@@ -116,9 +139,10 @@ pub fn serialize_points(points: &Vec<DataPoint>, host_id: &str) -> String {
     }
     let mut line = String::with_capacity(len);
     for point in points {
-        let _ = write!(line, "{},host_id={}", point.name, host_id);
-        for (name, value) in point.tags.iter() {
-            let _ = write!(line, ",{name}={value}");
+        line.push_str(point.name);
+        push_tag(&mut line, "host_id", host_id);
+        for (name, value) in &point.tags {
+            push_tag(&mut line, name, value);
         }
 
         let mut fields = point.fields.iter();
@@ -586,6 +610,18 @@ pub mod test_mocks {
 #[cfg(test)]
 mod test {
     use {super::*, test_mocks::MockMetricsWriter};
+
+    #[test]
+    fn test_serialize_points_escapes_tags() {
+        let mut point = DataPoint::new("name");
+        point.add_tag("a b", "1,2=3 4\n5");
+        point.add_field_i64("i", 1);
+        let line = serialize_points(&vec![point], "h,1");
+        assert!(
+            line.starts_with(r"name,host_id=h\,1,a\ b=1\,2\=3\ 4\n5 i=1i "),
+            "{line}"
+        );
+    }
 
     #[test]
     fn test_submit() {
