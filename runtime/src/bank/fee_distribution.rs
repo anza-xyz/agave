@@ -8,6 +8,7 @@ use {
     agave_reserved_account_keys::ReservedAccountKeys,
     log::debug,
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
+    solana_accounts_db::accounts_db::AccountLoadResult,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_reward_info::RewardType,
@@ -27,25 +28,12 @@ pub(super) enum DepositFeeError {
     InvalidRentPayingAccount,
     #[error("lamport overflow")]
     LamportOverflow,
-    #[error("invalid fee account owner")]
-    InvalidAccountOwner,
     #[error("collector is a reserved account")]
     ReservedCollector,
     #[error("invalid vote account")]
     InvalidVoteAccount,
-}
-
-/// Helper enum used to distinguish external collector types allowed by
-/// SIMD-0232.
-///
-/// The term "external" is used to exclude the vote account itself, which is a
-/// valid collector.
-pub(super) enum ExternalCollectorType {
-    /// A rent-exempt, non-incinerator, non-reserved account owned by the system
-    /// program
-    SystemAccount,
-    /// Specifically, the incinerator account, denoted by `incinerator::id()`
-    Incinerator,
+    #[error("invalid collector account")]
+    InvalidCollectorAccount,
 }
 
 #[derive(Default)]
@@ -243,23 +231,17 @@ impl Bank {
 
     // Deposits fees into a specified account and if successful, returns the new balance of that account
     fn deposit_fees(&self, collector_id: &Pubkey, fees: u64) -> Result<u64, DepositFeeError> {
-        let mut account = self
-            .get_account_do_not_populate_read_cache(collector_id)
-            .unwrap_or_else(default_system_account);
+        let mut account = self.load_collector_checked(
+            collector_id,
+            fees,
+            &self.reserved_account_keys,
+            &self.rent_collector().rent,
+            collector_id == &self.leader.vote_address,
+        )?;
 
-        let pre_lamports = account.lamports();
         account
             .checked_add_lamports(fees)
-            .map_err(|_| DepositFeeError::LamportOverflow)?;
-        if collector_id != &self.leader.vote_address {
-            Bank::collector_type_checked(
-                collector_id,
-                pre_lamports,
-                &account,
-                &self.reserved_account_keys,
-                &self.rent_collector().rent,
-            )?;
-        }
+            .expect("Updated account lamports were checked during load");
 
         self.store_account(collector_id, &account);
         Ok(account.lamports())
@@ -297,38 +279,75 @@ impl Bank {
         Ok(account.lamports())
     }
 
-    /// Checks if a collector account adheres to the rules outlined in SIMD-0232:
-    /// * system program owned account
-    /// * rent-exempt after depositing inflation rewards commission
-    /// * not a reserved account
-    ///
-    /// Returns the kind of collector
-    pub(super) fn collector_type_checked(
+    /// Helper to load a collector account if it passes certain checks
+    pub(super) fn load_collector_checked(
+        &self,
         collector_id: &Pubkey,
-        pre_lamports: u64,
-        account: &AccountSharedData,
+        deposit_amount: u64,
         reserved_account_keys: &ReservedAccountKeys,
         rent: &Rent,
-    ) -> Result<ExternalCollectorType, DepositFeeError> {
-        if !system_program::check_id(account.owner()) {
-            return Err(DepositFeeError::InvalidAccountOwner);
+        collector_is_vote_account: bool,
+    ) -> Result<AccountSharedData, DepositFeeError> {
+        /// Helper enum used to distinguish collector types allowed by SIMD-0232.
+        #[derive(PartialEq)]
+        enum CollectorType {
+            /// A rent-exempt, non-incinerator, non-reserved account owned by the system
+            /// program
+            SystemAccount,
+            /// Specifically, the incinerator account, denoted by `incinerator::id()`
+            Incinerator,
+            /// The vote account
+            VoteAccount,
         }
+
+        let expected_collector_type = if collector_is_vote_account {
+            CollectorType::VoteAccount
+        } else if collector_id == &incinerator::id() {
+            CollectorType::Incinerator
+        } else {
+            CollectorType::SystemAccount
+        };
 
         if reserved_account_keys.is_reserved(collector_id) {
             return Err(DepositFeeError::ReservedCollector);
         }
 
-        // Don't perform rent check on the incinerator, so that the deposit
-        // always works. The incinerator is run at the end of a block
-        if *collector_id == incinerator::id() {
-            Ok(ExternalCollectorType::Incinerator)
-        } else {
-            if !rent.is_exempt(account.lamports(), account.data().len()) && pre_lamports == 0 {
-                Err(DepositFeeError::InvalidRentPayingAccount)
-            } else {
-                Ok(ExternalCollectorType::SystemAccount)
+        let account_load_result = self.get_account_if(collector_id, |pre_lamports, owner, _| {
+            if pre_lamports.checked_add(deposit_amount).is_none() {
+                return false;
+            };
+
+            match expected_collector_type {
+                // No validation performed: in cases where the vote account receives
+                // rewards, the account is checked elsewhere. The incinerator
+                // requires no other checks.
+                CollectorType::VoteAccount | CollectorType::Incinerator => true,
+                // Checks if a collector account adheres to the rules outlined
+                // in SIMD-0232, by being a system program owned account
+                CollectorType::SystemAccount => &system_program::id() == owner,
             }
+        });
+
+        let account = match account_load_result {
+            AccountLoadResult::FilteredOut => Err(DepositFeeError::InvalidCollectorAccount),
+            AccountLoadResult::NotFound => Ok(default_system_account()),
+            AccountLoadResult::Loaded { account, slot: _ } => Ok(account),
+        }?;
+
+        // Last rule of SIMD-0232: check if a system account collector adheres
+        // to SIMD-0392, by being rent-exempt with the deposit, or by having
+        // non-zero lamports previously.
+        // The Incinerator doesn't need to meet rent-exemption, and is emptied
+        // at the end of blocks
+        if system_program::check_id(account.owner())
+            && expected_collector_type != CollectorType::Incinerator
+            && !(rent.is_exempt(deposit_amount + account.lamports(), account.data().len())
+                || account.lamports() != 0)
+        {
+            return Err(DepositFeeError::InvalidRentPayingAccount);
         }
+
+        Ok(account)
     }
 }
 
@@ -356,7 +375,7 @@ pub mod tests {
 
     #[test]
     fn test_deposit_or_burn_fee() {
-        #[derive(PartialEq)]
+        #[derive(Debug, PartialEq)]
         enum Scenario {
             Normal,
             InvalidOwner,
@@ -590,7 +609,7 @@ pub mod tests {
 
         assert_eq!(
             bank.deposit_fees(&pubkey, deposit_amount),
-            Err(DepositFeeError::LamportOverflow),
+            Err(DepositFeeError::InvalidCollectorAccount),
             "Expected an error due to lamport overflow"
         );
     }
@@ -620,8 +639,8 @@ pub mod tests {
 
         for id in bank.get_reserved_account_keys() {
             assert!(matches!(
-                bank.deposit_fees(id, deposit_amount),
-                Err(DepositFeeError::ReservedCollector) | Err(DepositFeeError::InvalidAccountOwner),
+                bank.deposit_fees(id, deposit_amount).unwrap_err(),
+                DepositFeeError::ReservedCollector | DepositFeeError::InvalidCollectorAccount,
             ));
         }
     }
