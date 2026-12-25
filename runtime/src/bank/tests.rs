@@ -1547,43 +1547,18 @@ fn test_load_and_execute_commit_transactions_fees_only() {
         &AccountSharedData::empty(fee_payer_initial_balance, &system_program::id()),
     );
 
-    // Use nonce to show that loaded account stats also included loaded
-    // nonce account size
-    let nonce_size = nonce::state::State::size();
-    let nonce_balance = genesis_config.rent.minimum_balance(nonce_size);
-    let nonce_pubkey = Pubkey::new_unique();
-    let nonce_authority = fee_payer;
-    let nonce_initial_hash = DurableNonce::from_blockhash(&Hash::new_unique());
-    let nonce_data = nonce::state::Data::new(nonce_authority, nonce_initial_hash, 5000);
-    let nonce_account = AccountSharedData::new_data(
-        nonce_balance,
-        &nonce::versions::Versions::new(nonce::state::State::Initialized(nonce_data.clone())),
-        &system_program::id(),
-    )
-    .unwrap();
-    bank.store_account(&nonce_pubkey, &nonce_account);
-
     // Invoke missing program to trigger load error in order to commit a
     // fees-only transaction
     let missing_program_id = Pubkey::new_unique();
     let transaction = Transaction::new_unsigned(Message::new_with_blockhash(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &fee_payer),
-            Instruction::new_with_wincode(missing_program_id, &0, vec![]),
-        ],
+        &[Instruction::new_with_wincode(
+            missing_program_id,
+            &0,
+            vec![],
+        )],
         Some(&fee_payer),
-        &nonce_data.blockhash(),
+        &bank.last_blockhash(),
     ));
-
-    let mut loaded_accounts_data_size = 0;
-    for key in &transaction.message.account_keys {
-        if let Some(n) = bank
-            .get_account_shared_data(key)
-            .map(|account| account.data().len())
-        {
-            loaded_accounts_data_size += (n + TRANSACTION_ACCOUNT_BASE_SIZE) as u32
-        }
-    }
 
     let batch = bank.prepare_batch_for_tests(vec![transaction]);
     let commit_results = bank
@@ -1605,8 +1580,8 @@ fn test_load_and_execute_commit_transactions_fees_only() {
             executed_units: 0,
             fee_details: FeeDetails::new(5000, 0),
             loaded_account_stats: TransactionLoadedAccountsStats {
-                loaded_accounts_count: 2,
-                loaded_accounts_data_size,
+                loaded_accounts_count: 1,
+                loaded_accounts_data_size: TRANSACTION_ACCOUNT_BASE_SIZE as u32,
             },
             fee_payer_post_balance: Some(fee_payer_initial_balance - 5000),
         })]
@@ -3661,10 +3636,14 @@ fn test_get_fee_for_message_view() {
     assert_eq!(bank.get_fee_for_message_view(&view), None);
 }
 
-#[test]
-fn test_nonce_must_be_advanceable() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_must_be_advanceable(remove_durable_nonces: bool) {
     let mut bank = create_simple_test_bank(100_000_000);
     bank.feature_set = Arc::new(FeatureSet::all_enabled());
+    if !remove_durable_nonces {
+        bank.deactivate_feature(&feature_set::remove_durable_nonces::id());
+    }
     let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
     let nonce_keypair = Keypair::new();
     let nonce_authority = nonce_keypair.pubkey();
@@ -3689,10 +3668,25 @@ fn test_nonce_must_be_advanceable() {
     );
 }
 
-#[test]
-fn test_nonce_transaction() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_transaction(remove_durable_nonces: bool) {
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            250_000,
+            None,
+        )
+        .unwrap();
     let alice_keypair = Keypair::new();
     let alice_pubkey = alice_keypair.pubkey();
     let custodian_pubkey = custodian_keypair.pubkey();
@@ -3733,7 +3727,14 @@ fn test_nonce_transaction() {
         &[&custodian_keypair, &nonce_keypair],
         nonce_hash,
     );
-    assert_eq!(bank.process_transaction(&nonce_tx), Ok(()));
+    let result = bank.process_transaction(&nonce_tx);
+
+    if remove_durable_nonces {
+        assert_eq!(result, Err(TransactionError::BlockhashNotFound));
+        return;
+    }
+
+    assert_eq!(result, Ok(()));
 
     /* Check balances */
     let mut recent_message = nonce_tx.message;
@@ -3815,137 +3816,26 @@ fn test_nonce_transaction() {
     );
 }
 
-#[test]
-fn test_nonce_transaction_with_tx_wide_caps() {
-    let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
-    let alice_keypair = Keypair::new();
-    let alice_pubkey = alice_keypair.pubkey();
-    let custodian_pubkey = custodian_keypair.pubkey();
-    let nonce_pubkey = nonce_keypair.pubkey();
-
-    assert_eq!(bank.get_balance(&custodian_pubkey), 4_750_000);
-    assert_eq!(bank.get_balance(&nonce_pubkey), 250_000);
-
-    /* Grab the hash stored in the nonce account */
-    let nonce_hash = get_nonce_blockhash(&bank, &nonce_pubkey).unwrap();
-
-    /* Kick nonce hash off the blockhash_queue */
-    for _ in 0..MAX_RECENT_BLOCKHASHES + 1 {
-        goto_end_of_slot(bank.clone());
-        bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
-    }
-
-    /* Expect a non-Nonce transfer to fail */
-    assert_eq!(
-        bank.process_transaction(&system_transaction::transfer(
-            &custodian_keypair,
-            &alice_pubkey,
-            100_000,
-            nonce_hash
-        ),),
-        Err(TransactionError::BlockhashNotFound),
-    );
-    /* Check fee not charged */
-    assert_eq!(bank.get_balance(&custodian_pubkey), 4_750_000);
-
-    /* Nonce transfer */
-    let nonce_tx = Transaction::new_signed_with_payer(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
-            system_instruction::transfer(&custodian_pubkey, &alice_pubkey, 100_000),
-        ],
-        Some(&custodian_pubkey),
-        &[&custodian_keypair, &nonce_keypair],
-        nonce_hash,
-    );
-    assert_eq!(bank.process_transaction(&nonce_tx), Ok(()));
-
-    /* Check balances */
-    let mut recent_message = nonce_tx.message;
-    recent_message.recent_blockhash = bank.last_blockhash();
-    let mut expected_balance = 4_650_000
-        - bank
-            .get_fee_for_message(&new_sanitized_message(recent_message))
-            .unwrap();
-    assert_eq!(bank.get_balance(&custodian_pubkey), expected_balance);
-    assert_eq!(bank.get_balance(&nonce_pubkey), 250_000);
-    assert_eq!(bank.get_balance(&alice_pubkey), 100_000);
-
-    /* Confirm stored nonce has advanced */
-    let new_nonce = get_nonce_blockhash(&bank, &nonce_pubkey).unwrap();
-    assert_ne!(nonce_hash, new_nonce);
-
-    /* Nonce reuse fails */
-    let nonce_tx = Transaction::new_signed_with_payer(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
-            system_instruction::transfer(&custodian_pubkey, &alice_pubkey, 100_000),
-        ],
-        Some(&custodian_pubkey),
-        &[&custodian_keypair, &nonce_keypair],
-        nonce_hash,
-    );
-    assert_eq!(
-        bank.process_transaction(&nonce_tx),
-        Err(TransactionError::BlockhashNotFound)
-    );
-    /* Check fee not charged and nonce not advanced */
-    assert_eq!(bank.get_balance(&custodian_pubkey), expected_balance);
-    assert_eq!(
-        new_nonce,
-        get_nonce_blockhash(&bank, &nonce_pubkey).unwrap()
-    );
-
-    let nonce_hash = new_nonce;
-
-    /* Kick nonce hash off the blockhash_queue */
-    for _ in 0..MAX_RECENT_BLOCKHASHES + 1 {
-        goto_end_of_slot(bank.clone());
-        bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
-    }
-
-    let nonce_tx = Transaction::new_signed_with_payer(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
-            system_instruction::transfer(&custodian_pubkey, &alice_pubkey, 100_000_000),
-        ],
-        Some(&custodian_pubkey),
-        &[&custodian_keypair, &nonce_keypair],
-        nonce_hash,
-    );
-    assert_eq!(
-        bank.process_transaction(&nonce_tx),
-        Err(TransactionError::InstructionError(
-            1,
-            solana_system_interface::error::SystemError::ResultWithNegativeLamports.into(),
-        ))
-    );
-    /* Check fee charged and nonce has advanced */
-    let mut recent_message = nonce_tx.message.clone();
-    recent_message.recent_blockhash = bank.last_blockhash();
-    expected_balance -= bank
-        .get_fee_for_message(&new_sanitized_message(recent_message))
-        .unwrap();
-    assert_eq!(bank.get_balance(&custodian_pubkey), expected_balance);
-    assert_ne!(
-        nonce_hash,
-        get_nonce_blockhash(&bank, &nonce_pubkey).unwrap()
-    );
-    /* Confirm replaying a TX that failed with InstructionError::* now
-     * fails with TransactionError::BlockhashNotFound
-     */
-    assert_eq!(
-        bank.process_transaction(&nonce_tx),
-        Err(TransactionError::BlockhashNotFound),
-    );
-}
-
-#[test]
-fn test_nonce_authority() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_authority(remove_durable_nonces: bool) {
     agave_logger::setup();
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            250_000,
+            None,
+        )
+        .unwrap();
     let alice_keypair = Keypair::new();
     let alice_pubkey = alice_keypair.pubkey();
     let custodian_pubkey = custodian_keypair.pubkey();
@@ -3994,12 +3884,27 @@ fn test_nonce_authority() {
     );
 }
 
-#[test]
-fn test_nonce_payer() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_payer(remove_durable_nonces: bool) {
     agave_logger::setup();
     let nonce_starting_balance = 250_000;
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, nonce_starting_balance, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            nonce_starting_balance,
+            None,
+        )
+        .unwrap();
     let alice_keypair = Keypair::new();
     let alice_pubkey = alice_keypair.pubkey();
     let custodian_pubkey = custodian_keypair.pubkey();
@@ -4027,66 +3932,15 @@ fn test_nonce_payer() {
         nonce_hash,
     );
     debug!("{nonce_tx:?}");
-    assert_eq!(
-        bank.process_transaction(&nonce_tx),
-        Err(TransactionError::InstructionError(
-            1,
-            solana_system_interface::error::SystemError::ResultWithNegativeLamports.into(),
-        ))
-    );
-    /* Check fee charged and nonce has advanced */
-    let mut recent_message = nonce_tx.message;
-    recent_message.recent_blockhash = bank.last_blockhash();
-    assert_eq!(
-        bank.get_balance(&nonce_pubkey),
-        nonce_starting_balance
-            - bank
-                .get_fee_for_message(&new_sanitized_message(recent_message))
-                .unwrap()
-    );
-    assert_ne!(
-        nonce_hash,
-        get_nonce_blockhash(&bank, &nonce_pubkey).unwrap()
-    );
-}
+    let result = bank.process_transaction(&nonce_tx);
 
-#[test]
-fn test_nonce_payer_tx_wide_cap() {
-    agave_logger::setup();
-    let nonce_starting_balance =
-        250_000 + FeeStructure::default().compute_fee_bins.last().unwrap().fee;
-    let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, nonce_starting_balance, None).unwrap();
-    let alice_keypair = Keypair::new();
-    let alice_pubkey = alice_keypair.pubkey();
-    let custodian_pubkey = custodian_keypair.pubkey();
-    let nonce_pubkey = nonce_keypair.pubkey();
-
-    debug!("alice: {alice_pubkey}");
-    debug!("custodian: {custodian_pubkey}");
-    debug!("nonce: {nonce_pubkey}");
-    debug!("nonce account: {:?}", bank.get_account(&nonce_pubkey));
-    debug!("cust: {:?}", bank.get_account(&custodian_pubkey));
-    let nonce_hash = get_nonce_blockhash(&bank, &nonce_pubkey).unwrap();
-
-    for _ in 0..MAX_RECENT_BLOCKHASHES + 1 {
-        goto_end_of_slot(bank.clone());
-        bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    if remove_durable_nonces {
+        assert_eq!(result, Err(TransactionError::BlockhashNotFound));
+        return;
     }
 
-    let nonce_tx = Transaction::new_signed_with_payer(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
-            system_instruction::transfer(&custodian_pubkey, &alice_pubkey, 100_000_000),
-        ],
-        Some(&nonce_pubkey),
-        &[&custodian_keypair, &nonce_keypair],
-        nonce_hash,
-    );
-    debug!("{nonce_tx:?}");
-
     assert_eq!(
-        bank.process_transaction(&nonce_tx),
+        result,
         Err(TransactionError::InstructionError(
             1,
             solana_system_interface::error::SystemError::ResultWithNegativeLamports.into(),
@@ -4108,13 +3962,18 @@ fn test_nonce_payer_tx_wide_cap() {
     );
 }
 
-#[test]
-fn test_nonce_fee_calculator_updates() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_nonce_fee_calculator_updates(remove_durable_nonces: bool) {
     let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000);
     genesis_config.rent.lamports_per_byte = 0;
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    bank.feature_set = Arc::new(FeatureSet::all_enabled());
-    let (mut bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    if !remove_durable_nonces {
+        genesis_config
+            .accounts
+            .remove(&feature_set::remove_durable_nonces::id())
+            .unwrap();
+    }
+    let (mut bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
     // Deliberately use bank 0 to initialize nonce account, so that nonce account fee_calculator indicates 0 fees
     let (custodian_keypair, nonce_keypair) =
@@ -4152,71 +4011,14 @@ fn test_nonce_fee_calculator_updates() {
         &[&custodian_keypair, &nonce_keypair],
         stored_nonce_hash,
     );
-    bank.process_transaction(&nonce_tx).unwrap();
+    let result = bank.process_transaction(&nonce_tx);
 
-    // Grab the new hash and fee_calculator; both should be updated
-    let (nonce_hash, fee_calculator) = bank
-        .get_account(&nonce_pubkey)
-        .and_then(|acc| {
-            let nonce_versions = StateMut::<nonce::versions::Versions>::state(&acc);
-            match nonce_versions.ok()?.state() {
-                nonce::state::State::Initialized(data) => {
-                    Some((data.blockhash(), data.fee_calculator))
-                }
-                _ => None,
-            }
-        })
-        .unwrap();
-
-    assert_ne!(stored_nonce_hash, nonce_hash);
-    assert_ne!(stored_fee_calculator, fee_calculator);
-}
-
-#[test]
-fn test_nonce_fee_calculator_updates_tx_wide_cap() {
-    let (mut genesis_config, mint_keypair) = create_genesis_config(1_000_000);
-    genesis_config.rent.lamports_per_byte = 0;
-    let mut bank = Bank::new_for_tests(&genesis_config);
-    bank.feature_set = Arc::new(FeatureSet::all_enabled());
-    let (mut bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-
-    // Deliberately use bank 0 to initialize nonce account, so that nonce account fee_calculator indicates 0 fees
-    let (custodian_keypair, nonce_keypair) =
-        nonce_setup(&bank, &mint_keypair, 500_000, 100_000, None).unwrap();
-    let custodian_pubkey = custodian_keypair.pubkey();
-    let nonce_pubkey = nonce_keypair.pubkey();
-
-    // Grab the hash and fee_calculator stored in the nonce account
-    let (stored_nonce_hash, stored_fee_calculator) = bank
-        .get_account(&nonce_pubkey)
-        .and_then(|acc| {
-            let nonce_versions = StateMut::<nonce::versions::Versions>::state(&acc);
-            match nonce_versions.ok()?.state() {
-                nonce::state::State::Initialized(data) => {
-                    Some((data.blockhash(), data.fee_calculator))
-                }
-                _ => None,
-            }
-        })
-        .unwrap();
-
-    // Kick nonce hash off the blockhash_queue
-    for _ in 0..MAX_RECENT_BLOCKHASHES + 1 {
-        goto_end_of_slot(bank.clone());
-        bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    if remove_durable_nonces {
+        assert_eq!(result, Err(TransactionError::BlockhashNotFound));
+        return;
     }
 
-    // Nonce transfer
-    let nonce_tx = Transaction::new_signed_with_payer(
-        &[
-            system_instruction::advance_nonce_account(&nonce_pubkey, &nonce_pubkey),
-            system_instruction::transfer(&custodian_pubkey, &solana_pubkey::new_rand(), 100_000),
-        ],
-        Some(&custodian_pubkey),
-        &[&custodian_keypair, &nonce_keypair],
-        stored_nonce_hash,
-    );
-    bank.process_transaction(&nonce_tx).unwrap();
+    result.unwrap();
 
     // Grab the new hash and fee_calculator; both should be updated
     let (nonce_hash, fee_calculator) = bank
@@ -4236,10 +4038,25 @@ fn test_nonce_fee_calculator_updates_tx_wide_cap() {
     assert_ne!(stored_fee_calculator, fee_calculator);
 }
 
-#[test]
-fn test_check_ro_durable_nonce_fails() {
+#[test_case(false; "legacy")]
+#[test_case(true; "SIMD-0723")]
+fn test_check_ro_durable_nonce_fails(remove_durable_nonces: bool) {
     let (mut bank, _mint_keypair, custodian_keypair, nonce_keypair, bank_forks) =
-        setup_nonce_with_bank(10_000_000, |_| {}, 5_000_000, 250_000, None).unwrap();
+        setup_nonce_with_bank(
+            10_000_000,
+            |genesis_config| {
+                if !remove_durable_nonces {
+                    genesis_config
+                        .accounts
+                        .remove(&feature_set::remove_durable_nonces::id())
+                        .unwrap();
+                }
+            },
+            5_000_000,
+            250_000,
+            None,
+        )
+        .unwrap();
     let custodian_pubkey = custodian_keypair.pubkey();
     let nonce_pubkey = nonce_keypair.pubkey();
 
@@ -5592,7 +5409,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "DTqga26g4GFCQ29xEEQkaPLh1iKNCi7V7dzQuXUvepQa",
+        "D6UFSP6sNtXePRyooyCEU5V1v4JwF1njPkGWQNXDHSTD",
     );
 }
 

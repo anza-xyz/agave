@@ -655,6 +655,7 @@ mod tests {
         solana_fee_calculator::FeeRateGovernor,
         solana_hash::Hash,
         solana_keypair::Keypair,
+        solana_leader_schedule::SlotLeader,
         solana_ledger::genesis_utils::GenesisConfigInfo,
         solana_message::Message,
         solana_nonce::{self as nonce, state::DurableNonce},
@@ -673,6 +674,7 @@ mod tests {
             num::NonZeroUsize,
             sync::{Arc, RwLock},
         },
+        test_case::test_case,
     };
 
     #[test]
@@ -760,7 +762,6 @@ mod tests {
     // such that our tests can be more easily set up and run.
     struct TestFrame<Tx> {
         bank: Arc<Bank>,
-        #[allow(dead_code)]
         bank_forks: Arc<RwLock<BankForks>>,
         mint_keypair: Keypair,
         banking_packet_sender: Sender<BankingPacketBatch>,
@@ -900,22 +901,39 @@ mod tests {
     }
 
     // `clear_container()` removes nonce map entries with nonce transactions
-    #[test]
-    fn test_clear_container_clears_nonce_entry() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_clear_container_clears_nonce_entry(remove_durable_nonces: bool) {
         let (mut test_frame, mut scheduler_controller) =
             create_test_frame(1, test_create_transaction_view_receive_and_buffer);
         let TestFrame {
             bank,
+            bank_forks,
             mint_keypair,
             banking_packet_sender,
             ..
         } = &mut test_frame;
+
+        let mut new_bank = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), 2);
+        if !remove_durable_nonces {
+            new_bank.deactivate_feature(&agave_feature_set::remove_durable_nonces::id());
+        }
+        let bank = &bank_forks
+            .write()
+            .unwrap()
+            .insert(new_bank)
+            .clone_without_scheduler();
 
         let (transaction, nonce_pubkey) = create_nonce_account_and_transaction(bank, mint_keypair);
         banking_packet_sender
             .send(to_banking_packet_batch(&[transaction]))
             .unwrap();
         test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
+
+        if remove_durable_nonces {
+            assert!(scheduler_controller.container.is_empty());
+            return;
+        }
 
         assert!(
             scheduler_controller
@@ -935,22 +953,39 @@ mod tests {
     }
 
     // `incremental_recheck()` removes nonce map entries with nonce transactions
-    #[test]
-    fn test_incremental_recheck_clears_nonce_entry() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_incremental_recheck_clears_nonce_entry(remove_durable_nonces: bool) {
         let (mut test_frame, mut scheduler_controller) =
             create_test_frame(1, test_create_transaction_view_receive_and_buffer);
         let TestFrame {
             bank,
+            bank_forks,
             mint_keypair,
             banking_packet_sender,
             ..
         } = &mut test_frame;
+
+        let mut new_bank = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), 2);
+        if !remove_durable_nonces {
+            new_bank.deactivate_feature(&agave_feature_set::remove_durable_nonces::id());
+        }
+        let bank = &bank_forks
+            .write()
+            .unwrap()
+            .insert(new_bank)
+            .clone_without_scheduler();
 
         let (transaction, nonce_pubkey) = create_nonce_account_and_transaction(bank, mint_keypair);
         banking_packet_sender
             .send(to_banking_packet_batch(std::slice::from_ref(&transaction)))
             .unwrap();
         test_receive_all(&mut scheduler_controller, &BufferedPacketsDecision::Hold);
+
+        if remove_durable_nonces {
+            assert!(scheduler_controller.container.is_empty());
+            return;
+        }
 
         assert!(
             scheduler_controller

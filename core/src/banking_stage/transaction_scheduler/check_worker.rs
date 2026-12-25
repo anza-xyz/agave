@@ -679,12 +679,16 @@ pub(crate) mod external {
                     response.age_nonce_check_flags |= age_nonce_check_flags::VALIDATED_NONCE;
                 }
                 Err(TransactionError::BlockhashNotFound) => {
-                    response.age_nonce_check_flags |=
-                        if transaction.get_durable_nonce(true).is_some() {
-                            age_nonce_check_flags::INVALID_NONCE
-                        } else {
-                            age_nonce_check_flags::TOO_OLD
-                        };
+                    let remove_durable_nonces =
+                        working_bank.feature_set.snapshot().remove_durable_nonces;
+                    let nonces_enabled_and_has_nonce =
+                        !remove_durable_nonces && transaction.get_durable_nonce(true).is_some();
+
+                    response.age_nonce_check_flags |= if nonces_enabled_and_has_nonce {
+                        age_nonce_check_flags::INVALID_NONCE
+                    } else {
+                        age_nonce_check_flags::TOO_OLD
+                    };
                 }
                 Err(TransactionError::UnsupportedVersion) => {
                     response.age_nonce_check_flags |= age_nonce_check_flags::UNSUPPORTED_VERSION;
@@ -1088,10 +1092,22 @@ pub(crate) mod external {
                 ),
                 frame.bank.confirmed_last_blockhash(),
             );
+            let nonce_transaction = Transaction::new(
+                &[&payer],
+                Message::new(
+                    &[solana_system_interface::instruction::advance_nonce_account(
+                        &Pubkey::new_unique(),
+                        &payer.pubkey(),
+                    )],
+                    Some(&payer.pubkey()),
+                ),
+                Hash::new_unique(),
+            );
             let batch = frame.allocate_batch(&[
                 vec![0], // Malformed transaction.
                 wincode::serialize(&translation_failure).unwrap(),
                 test_serialized_transaction(Hash::new_unique()), // Unknown blockhash.
+                wincode::serialize(&nonce_transaction).unwrap(), // Unknown nonce.
             ]);
             let mut flags = check_message_flags::STATUS_CACHE_CHECKS
                 | check_message_flags::AGE_NONCE_CHECKS
@@ -1108,7 +1124,7 @@ pub(crate) mod external {
             let response = frame.recv_response();
             let responses = frame.check_responses(&response.responses);
             frame.free_batch(batch);
-            let [malformed, untranslated, expired] = responses.as_slice() else {
+            let [malformed, untranslated, expired, expired_nonce] = responses.as_slice() else {
                 panic!("expected one response per input transaction");
             };
 
@@ -1171,6 +1187,12 @@ pub(crate) mod external {
             );
             assert_eq!(
                 expired.age_nonce_check_flags,
+                age_nonce_check_flags::REQUESTED
+                    | age_nonce_check_flags::PERFORMED
+                    | age_nonce_check_flags::TOO_OLD
+            );
+            assert_eq!(
+                expired_nonce.age_nonce_check_flags,
                 age_nonce_check_flags::REQUESTED
                     | age_nonce_check_flags::PERFORMED
                     | age_nonce_check_flags::TOO_OLD

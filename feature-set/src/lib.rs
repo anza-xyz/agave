@@ -86,6 +86,7 @@ pub struct FeatureSnapshot {
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
     pub remove_transaction_v0: bool,
+    pub remove_durable_nonces: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -199,6 +200,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             ),
             enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
             remove_transaction_v0: is_active(&remove_transaction_v0::ID),
+            remove_durable_nonces: is_active(&remove_durable_nonces::ID),
         }
     }
 }
@@ -1686,6 +1688,10 @@ pub mod remove_transaction_v0 {
     solana_pubkey::declare_id!("DevRmVZero1111111111111111111111111111111111");
 }
 
+pub mod remove_durable_nonces {
+    solana_pubkey::declare_id!("DevRmNonce1111111111111111111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2841,6 +2847,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             remove_transaction_v0::id(),
             "SIMD-0741: Remove Transaction V0",
+        ),
+        (
+            remove_durable_nonces::id(),
+            "SIMD-0723: Remove Durable Nonces",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
