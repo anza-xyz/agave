@@ -36,10 +36,7 @@ mod tests {
     };
 
     pub(crate) fn new_vote_aggregate(bank: &Bank, msg: VoteMessage) -> VoteAggregate {
-        let rank_map = bank
-            .epoch_stakes_from_slot(msg.vote.slot())
-            .unwrap()
-            .bls_pubkey_to_rank_map();
+        let rank_map = bank.get_rank_map(msg.vote.slot()).unwrap();
         let max_validators = rank_map.len();
         VoteAggregate::new_from_verified_vote(max_validators, msg)
     }

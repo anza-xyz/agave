@@ -64,7 +64,7 @@ use {
         bank::{Bank, MAX_LEADER_SCHEDULE_STAKES, TransactionSimulationResult},
         bank_forks::BankForks,
         commitment::{BlockCommitmentArray, BlockCommitmentCache},
-        epoch_stakes::{BLSPubkeyStakeEntry, VersionedEpochStakes},
+        epoch_stakes::{BLSPubkeyStakeEntry, BLSPubkeyToRankMap},
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
     },
@@ -139,8 +139,7 @@ fn new_response<T>(bank: &Bank, value: T) -> RpcResponse<T> {
     }
 }
 
-fn rank_map_response(epoch: Epoch, stakes: &VersionedEpochStakes) -> Arc<RpcVatActiveSetRankMap> {
-    let rank_map = stakes.bls_pubkey_to_rank_map();
+fn rank_map_response(epoch: Epoch, rank_map: &BLSPubkeyToRankMap) -> Arc<RpcVatActiveSetRankMap> {
     let validators = rank_map
         .iter()
         .map(|(rank, entry)| {
@@ -912,24 +911,29 @@ impl JsonRpcRequestProcessor {
             commitment: Some(CommitmentConfig::finalized()),
             min_context_slot: config.min_context_slot,
         })?;
-        let epoch = bank.epoch_schedule().get_epoch(slot);
-        if bank.epoch_stakes_from_slot(slot).is_none() {
+        let Some(key) = bank.rank_map_cache_key(slot) else {
             return Ok(new_response(&bank, None));
-        }
-        let cell = self.rank_map_cache.get_or_insert(epoch);
+        };
+        let cell = self.rank_map_cache.get_or_insert(key);
         let cached = cell
             .get_or_try_init(|| async {
                 let bank = Arc::clone(&bank);
                 self.runtime
                     .spawn_blocking(move || {
-                        bank.epoch_stakes_from_slot(slot)
-                            .map(|stakes| rank_map_response(epoch, stakes))
-                            .ok_or_else(Error::internal_error)
+                        bank.get_rank_map(slot)
+                            .map(|map| rank_map_response(key.0, map))
                     })
                     .await
-                    .map_err(|_| Error::internal_error())?
+                    .map_err(|_| Some(Error::internal_error()))?
+                    .ok_or(None)
             })
-            .await?;
+            .await;
+        let cached = match cached {
+            Ok(map) => map,
+            // Even with epoch stakes, there may be no eligible BLS voters.
+            Err(None) => return Ok(new_response(&bank, None)),
+            Err(Some(err)) => return Err(err),
+        };
         let value = match identity {
             None => Arc::clone(cached),
             Some(identity) => Arc::new(RpcVatActiveSetRankMap {
@@ -5241,6 +5245,23 @@ pub mod tests {
     }
 
     #[test]
+    fn test_rpc_rank_map_without_eligible_voters() {
+        let rpc = RpcHandler::start();
+        let mut bank = Bank::new_from_parent(rpc.working_bank(), SlotLeader::default(), 1);
+        bank.set_epoch_stakes_for_test(0, rank_map_test_stakes(&[]));
+        root_rank_map_bank(&rpc, bank);
+        let response = rpc
+            .meta
+            .runtime
+            .block_on(
+                rpc.meta
+                    .get_vat_active_set_rank_map(1, RpcVatActiveSetRankMapConfig::default()),
+            )
+            .unwrap();
+        assert!(response.value.is_none());
+    }
+
+    #[test]
     fn test_rpc_rank_map_cache_and_filter() {
         let mut rpc = RpcHandler::start();
         let stakes = rank_map_test_stakes(&[100, 300, 200]);
@@ -5250,7 +5271,7 @@ pub mod tests {
         let epoch_stakes = bank.epoch_stakes_from_slot(0).unwrap();
         let accounts: Arc<solana_vote::vote_account::VoteAccountsHashMap> =
             Arc::from(epoch_stakes.stakes().vote_accounts());
-        let runtime_map = Arc::clone(epoch_stakes.bls_pubkey_to_rank_map());
+        let runtime_map = Arc::clone(bank.get_rank_map(0).unwrap());
         let account_refs = Arc::strong_count(&accounts);
         let map_refs = Arc::strong_count(&runtime_map);
         let config = RpcVatActiveSetRankMapConfig {
@@ -5293,7 +5314,7 @@ pub mod tests {
         assert_eq!(rooted.context.slot, 1);
         assert!(Arc::ptr_eq(&first, &rooted.value.unwrap()));
 
-        // Slots in the same epoch reuse the map while context advances with the finalized bank.
+        // Slots in the same window reuse the map while the finalized bank advances.
         root_rank_map_bank(&rpc, Bank::new_from_parent(bank, SlotLeader::default(), 3));
         let second = rpc
             .meta

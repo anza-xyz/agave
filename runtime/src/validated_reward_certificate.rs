@@ -89,10 +89,7 @@ impl ValidatedRewardCert {
         let Some(reward_slot) = extract_slot(bank, skip, notar)? else {
             return Ok(None);
         };
-        let rank_map = bank
-            .epoch_stakes_from_slot(reward_slot)
-            .ok_or(Error::NoRankMap)?
-            .bls_pubkey_to_rank_map();
+        let rank_map = bank.get_rank_map(reward_slot).ok_or(Error::NoRankMap)?;
         let max_validators = rank_map.len();
         let mut validators = HashSet::with_capacity(max_validators);
 
@@ -265,10 +262,7 @@ mod tests {
             Bank::new_for_tests(&genesis.genesis_config).wrap_with_bank_forks_for_tests();
         let bank = Bank::new_from_parent(bank, SlotLeader::default(), bank_slot);
 
-        let rank_map = bank
-            .epoch_stakes_from_slot(reward_slot)
-            .unwrap()
-            .bls_pubkey_to_rank_map();
+        let rank_map = bank.get_rank_map(reward_slot).unwrap();
         let signing_keys = (0..num_validators)
             .map(|index| {
                 let pubkey_affine = rank_map.get_pubkey_stake_entry(index).unwrap().bls_pubkey;

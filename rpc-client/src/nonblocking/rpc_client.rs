@@ -2141,11 +2141,13 @@ impl RpcClient {
         self.send(RpcRequest::GetAgGenesisCert, Value::Null).await
     }
 
-    /// Returns the Validator Admission Ticket (VAT) active-set rank map for the epoch
-    /// containing `slot`, with an optional identity filter.
+    /// Returns the Validator Admission Ticket (VAT) active-set rank map for
+    /// `slot`, with an optional identity filter. Use the slot signed by the
+    /// vote or certificate because BLS keys can change within an epoch.
     ///
     /// Always queries finalized state, regardless of the client's default commitment.
-    /// Returns `None` if the epoch is unavailable.
+    /// Returns `None` if the finalized bank no longer retains the map or has
+    /// yet to schedule the keys for that slot.
     ///
     /// The filter preserves the validator's rank and the full map's total stake.
     /// An unknown identity returns an empty validator list when the map is available.

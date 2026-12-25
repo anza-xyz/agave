@@ -151,6 +151,10 @@ fn verify_cert_group(
                     failures,
                 };
             }
+            // The local root may not have scheduled this slot's keys yet. All
+            // candidates in the group use the same map, so skip them without
+            // penalizing their senders.
+            Err(BlsCertVerifyError::MissingRankMap) => break,
             Err(err) => failures.push((err, cert_payload.sender_identity_pubkey)),
         }
     }

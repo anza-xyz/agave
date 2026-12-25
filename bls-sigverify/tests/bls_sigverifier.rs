@@ -60,10 +60,7 @@ use {
 };
 
 fn new_vote_aggregate(bank: &Bank, mut msg: VoteMessage) -> VoteAggregate {
-    let rank_map = bank
-        .epoch_stakes_from_slot(msg.vote.slot())
-        .unwrap()
-        .bls_pubkey_to_rank_map();
+    let rank_map = bank.get_rank_map(msg.vote.slot()).unwrap();
     msg.stake = rank_map
         .get_pubkey_stake_entry(msg.rank as usize)
         .unwrap()

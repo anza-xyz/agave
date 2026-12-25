@@ -48,10 +48,8 @@ pub enum GenerateVoteTxResult {
     WaitForStartupVerification,
     // Wait to vote slot is not reached
     WaitToVoteSlot(Slot),
-    // no rank found, this can happen if the validator
-    // is not staked in the current epoch, but it may
-    // still be staked in future or past epochs, so this
-    // is considered a transient error
+    // The root has no rank map for the signed slot, or the
+    // validator has no rank in that map.
     NoRankFound,
 
     // The following are misconfiguration errors
@@ -173,9 +171,9 @@ pub fn generate_vote_tx(
         return GenerateVoteTxResult::WaitToVoteSlot(slot);
     }
 
-    let rank_map = bank
-        .get_rank_map(vote.slot())
-        .unwrap_or_else(|| panic!("could not find rank map for slot {}", vote.slot()));
+    let Some(rank_map) = bank.get_rank_map(vote.slot()) else {
+        return GenerateVoteTxResult::NoRankFound;
+    };
 
     let Some(&my_rank) = rank_map.get_rank_for_vote_pubkey(&vote_account_pubkey) else {
         return GenerateVoteTxResult::NoRankFound;
@@ -661,8 +659,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "could not find rank map for slot 1000000000")]
-    fn test_panic_on_future_slot() {
+    fn test_skip_vote_for_unscheduled_slot() {
         agave_logger::setup();
         let (own_vote_sender, _own_vote_receiver) = EvictingSender::new_bounded(1024);
         // Create 10 node validatorvotekeypairs vec
@@ -673,9 +670,18 @@ mod tests {
         let (mut voting_context, _reward_votes_receiver) =
             setup_voting_context_and_bank_forks(own_vote_sender, &validator_keypairs, my_index);
 
-        // If we try to vote for a slot in the future, we should panic
+        // A root without keys for this slot cannot sign or refresh the vote.
         let vote = Vote::new_unique_notar(1_000_000_000);
-        let _ = insert_vote_and_create_bls_message(vote, &mut voting_context);
+        assert!(
+            insert_vote_and_create_bls_message(vote, &mut voting_context)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            generate_refresh_vote_message(vote, &mut voting_context)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

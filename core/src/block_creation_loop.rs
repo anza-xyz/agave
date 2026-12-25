@@ -920,8 +920,13 @@ fn record_and_complete_block(
             None => (None, None, None),
         };
         let guard = ctx.highest_finalized.read().unwrap();
-        let footer = produce_block_footer(&bank, block_user_agent, skip, notar, guard.as_ref());
-        let final_cert_input = guard.as_ref().map(|c| c.vote_rewards_input());
+        // Replay must still have the signing window for a certificate we
+        // include. Apply precisely the same selection to the leader's rewards.
+        let final_cert = guard
+            .as_ref()
+            .filter(|cert| bank.get_rank_map(cert.block().slot).is_some());
+        let footer = produce_block_footer(&bank, block_user_agent, skip, notar, final_cert);
+        let final_cert_input = final_cert.map(|c| c.vote_rewards_input());
 
         // BankingStage may still be executing batches that were already recorded.
         // Footer processing mutates vote accounts directly, so wait for execution to complete first.

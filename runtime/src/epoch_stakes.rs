@@ -69,6 +69,10 @@ pub(crate) fn bls_pubkey_compressed_bytes_to_bls_pubkey(
 
 impl BLSPubkeyToRankMap {
     pub fn new(epoch_vote_accounts_hash_map: &VoteAccountsHashMap) -> Self {
+        Self::try_new(epoch_vote_accounts_hash_map).expect("total stakes should not be 0")
+    }
+
+    fn try_new(epoch_vote_accounts_hash_map: &VoteAccountsHashMap) -> Option<Self> {
         let mut candidates = Vec::with_capacity(epoch_vote_accounts_hash_map.len());
         let mut bls_pubkey_counts = HashMap::new();
         let mut node_pubkey_counts = HashMap::new();
@@ -108,7 +112,7 @@ impl BLSPubkeyToRankMap {
             .fold(StakeType(0), |stake, (entry, _)| {
                 stake.add(StakeType::from(entry.stake))
             });
-        let total_stake = NonZeroStake::new(total_stake.0).expect("total stakes should not be 0");
+        let total_stake = NonZeroStake::new(total_stake.0)?;
         keys_stake_entry_with_compressed.sort_by(
             |(a_entry, a_pubkey_compressed), (b_entry, b_pubkey_compressed)| {
                 b_entry
@@ -130,12 +134,24 @@ impl BLSPubkeyToRankMap {
             node_pubkey_to_rank.insert(entry.node_pubkey, rank);
             sorted_pubkeys.push(entry);
         }
-        Self {
+        Some(Self {
             vote_pubkey_to_rank: vote_pubkey_to_rank_map,
             sorted_pubkeys,
             total_stake,
             node_pubkey_to_rank,
+        })
+    }
+
+    /// Keys in the runtime-owned schedule are stored in this epoch's frozen rank order.
+    pub(crate) fn with_bls_keys(&self, keys: &[[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]]) -> Self {
+        assert_eq!(self.len(), keys.len());
+        let mut rotated = self.clone();
+        for (entry, &key) in rotated.sorted_pubkeys.iter_mut().zip(keys) {
+            entry.bls_pubkey = bls_pubkey_compressed_bytes_to_bls_pubkey(key)
+                .expect("scheduled key must come from a validated vote account")
+                .1;
         }
+        rotated
     }
 
     pub fn is_empty(&self) -> bool {
@@ -339,17 +355,23 @@ impl VersionedEpochStakes {
         }
     }
 
+    /// The epoch's initial map. Use Bank::get_rank_map for consensus lookups.
     pub fn bls_pubkey_to_rank_map(&self) -> &Arc<BLSPubkeyToRankMap> {
-        match self {
-            Self::Current {
-                bls_pubkey_to_rank_map,
-                ..
-            } => bls_pubkey_to_rank_map.get_or_init(|| {
-                Arc::new(BLSPubkeyToRankMap::new(
-                    self.stakes().vote_accounts().as_ref(),
-                ))
-            }),
+        self.try_bls_pubkey_to_rank_map()
+            .expect("total stakes should not be 0")
+    }
+
+    // Scheduling must also work on networks without any eligible validators.
+    pub(crate) fn try_bls_pubkey_to_rank_map(&self) -> Option<&Arc<BLSPubkeyToRankMap>> {
+        let Self::Current {
+            bls_pubkey_to_rank_map,
+            ..
+        } = self;
+        if let Some(map) = bls_pubkey_to_rank_map.get() {
+            return Some(map);
         }
+        let map = BLSPubkeyToRankMap::try_new(self.stakes().vote_accounts().as_ref())?;
+        Some(bls_pubkey_to_rank_map.get_or_init(|| Arc::new(map)))
     }
 
     /// Returns the stake in Lamports for the given vote_account.

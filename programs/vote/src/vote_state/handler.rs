@@ -38,6 +38,11 @@ pub struct VoteStateHandler {
     target_state: TargetVoteState,
 }
 
+pub(super) struct BlsKeyUpdate {
+    pub(super) pubkey: [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+    pub(super) allow_replacement: bool,
+}
+
 impl VoteStateHandler {
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
@@ -59,28 +64,29 @@ impl VoteStateHandler {
         }
     }
 
-    pub(crate) fn set_new_authorized_voter(
+    pub(super) fn set_new_authorized_voter(
         &mut self,
         authorized_pubkey: &Pubkey,
         target_epoch: Epoch,
-        bls_pubkey: Option<&[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]>,
+        bls_update: Option<BlsKeyUpdate>,
     ) -> Result<(), InstructionError> {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => {
-                // The offset in slots `n` on which the target_epoch
-                // (default value `DEFAULT_LEADER_SCHEDULE_SLOT_OFFSET`) is
-                // calculated is the number of slots available from the
-                // first slot `S` of an epoch in which to set a new voter for
-                // the epoch at `S` + `n`
-                if v4.authorized_voters.contains(target_epoch) {
+                // A BLS rotation can replace the pending voter for the same
+                // target epoch. The current epoch's voter retains authority.
+                if v4.authorized_voters.contains(target_epoch)
+                    && !bls_update
+                        .as_ref()
+                        .is_some_and(|update| update.allow_replacement)
+                {
                     return Err(VoteError::TooSoonToReauthorize.into());
                 }
 
                 v4.authorized_voters
                     .insert(target_epoch, *authorized_pubkey);
 
-                if bls_pubkey.is_some() {
-                    v4.bls_pubkey_compressed = bls_pubkey.copied();
+                if let Some(update) = bls_update {
+                    v4.bls_pubkey_compressed = Some(update.pubkey);
                 }
 
                 Ok(())
@@ -812,7 +818,14 @@ mod tests {
         let bls_pubkey_compressed = [3u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
         vote_state.get_and_update_authorized_voter(0).unwrap();
         vote_state
-            .set_new_authorized_voter(&new_voter, 1, Some(&bls_pubkey_compressed))
+            .set_new_authorized_voter(
+                &new_voter,
+                1,
+                Some(BlsKeyUpdate {
+                    pubkey: bls_pubkey_compressed,
+                    allow_replacement: false,
+                }),
+            )
             .unwrap();
         assert_eq!(vote_state.authorized_voters().len(), 2);
         assert_eq!(*vote_state.authorized_voters().last().unwrap().1, new_voter);
@@ -827,7 +840,14 @@ mod tests {
         let newer_bls_pubkey_compressed = [7u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE];
         vote_state.get_and_update_authorized_voter(1).unwrap();
         vote_state
-            .set_new_authorized_voter(&newer_voter, 2, Some(&newer_bls_pubkey_compressed))
+            .set_new_authorized_voter(
+                &newer_voter,
+                2,
+                Some(BlsKeyUpdate {
+                    pubkey: newer_bls_pubkey_compressed,
+                    allow_replacement: false,
+                }),
+            )
             .unwrap();
         assert_eq!(vote_state.authorized_voters().len(), 3);
         assert_eq!(

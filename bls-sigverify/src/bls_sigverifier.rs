@@ -8,7 +8,6 @@ use {
         generated_cert_types::GeneratedCertTypes,
         metric_types::ConsensusMetricsEventSender,
         pubkeys::VerifiedVotorSlotsMessage,
-        rank_map_cache::RankMapCache,
         rewards::{RewardInput, rewards_wants_vote},
         sig_verified_messages::SigVerifiedBatch,
         stats::SigVerifierStats,
@@ -153,7 +152,6 @@ struct SigVerifier {
     thread_pool: ThreadPool,
     generated_cert_types: Arc<GeneratedCertTypes>,
     vote_pool: VotePool,
-    rank_map_cache: RankMapCache,
 }
 
 impl SigVerifier {
@@ -185,7 +183,6 @@ impl SigVerifier {
             leader_schedule,
             thread_pool,
             generated_cert_types,
-            rank_map_cache: RankMapCache::default(),
         }
     }
 
@@ -285,13 +282,11 @@ impl SigVerifier {
 
     fn maybe_prune_caches(&mut self, root_bank: &Bank) {
         let root_slot = root_bank.slot();
-        let root_epoch = root_bank.epoch();
         if self.last_checked_root_slot < root_slot {
             self.last_checked_root_slot = root_slot;
             self.verified_certs.retain(|cert| cert.slot() >= root_slot);
             self.vote_pool.prune(root_slot);
         }
-        self.rank_map_cache.purge(root_epoch);
     }
 
     fn add_certificate_to_group(
@@ -457,20 +452,18 @@ impl SigVerifier {
             VotePayloadToSign::new_from_vote(unverified_vote.vote, unverified_vote.shred_version);
         match votes.entry(vote_payload_to_sign) {
             Entry::Vacant(e) => {
-                let vote_slot = unverified_vote.vote.slot();
-                let vote_epoch = root_bank.epoch_schedule().get_epoch(vote_slot);
-                let Some(rank_map) = self.rank_map_cache.get_rank_map(root_bank, vote_epoch) else {
+                let Some(rank_map) = root_bank.get_rank_map(vote_slot) else {
                     self.stats.discard_vote_no_epoch_stakes += 1;
                     self.stats.num_keep_vote_failed += 1;
                     return;
                 };
-                match self.keep_vote(&rank_map, unverified_vote, sender_identity_pubkey) {
+                match self.keep_vote(rank_map, unverified_vote, sender_identity_pubkey) {
                     Some((payload, sender_vote_account_pubkey)) => {
                         let batch = Batch::new(
                             vote_payload_to_sign,
                             payload,
                             sender_vote_account_pubkey,
-                            rank_map,
+                            Arc::clone(rank_map),
                         );
                         e.insert(batch);
                     }

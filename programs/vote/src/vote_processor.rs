@@ -52,6 +52,7 @@ where
         authorization_type,
         &expected_authority_keys,
         &clock,
+        invoke_context.get_feature_set().bls_key_rotation,
         consume_pop_compute_units,
     )
 }
@@ -112,6 +113,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 vote_authorize,
                 &signers,
                 &clock,
+                invoke_context.get_feature_set().bls_key_rotation,
                 consume_pop_compute_units,
             )
         }
@@ -197,6 +199,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
                 vote_authorize,
                 &signers,
                 &clock,
+                invoke_context.get_feature_set().bls_key_rotation,
                 consume_pop_compute_units,
             )
         }

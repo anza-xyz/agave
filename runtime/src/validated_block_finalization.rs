@@ -34,9 +34,9 @@ pub enum BlockFinalizationCertError {
     #[error("Certificate verification for {0:?} failed")]
     CertificateVerificationFailed(CertificateType),
 
-    /// Missing epoch stakes for slot
-    #[error("Missing epoch stakes for {0:?}")]
-    MissingEpochStakes(CertificateType),
+    /// Missing rank map for the signed slot
+    #[error("Missing rank map for {0:?}")]
+    MissingRankMap(CertificateType),
 
     /// Base 3 finalization certificate
     #[error("Finalization certificate was base 3 for {0:?}")]
@@ -78,7 +78,7 @@ impl ValidatedBlockFinalizationCert {
     /// Creates a validated block finalization certificate from a footer's final certificate.
     ///
     /// This method performs both BLS signature conversion and stake threshold verification
-    /// against the provided bank's epoch stakes.
+    /// against the provided bank's rank map for the signed slot.
     ///
     /// # Errors
     /// Returns an error if:
@@ -385,10 +385,9 @@ impl ValidatedBlockFinalizationCert {
         cert_type: CertificateType,
         bitmap: &[u8],
     ) -> Result<HashSet<Pubkey>, BlockFinalizationCertError> {
-        let Some(epoch_stakes) = bank.epoch_stakes_from_slot(cert_type.slot()) else {
-            return Err(BlockFinalizationCertError::MissingEpochStakes(cert_type));
-        };
-        let rank_map = epoch_stakes.bls_pubkey_to_rank_map();
+        let rank_map = bank
+            .get_rank_map(cert_type.slot())
+            .ok_or(BlockFinalizationCertError::MissingRankMap(cert_type))?;
         let decoded = decode(bitmap, rank_map.len());
         let ranks = match decoded {
             Ok(Decoded::Base2(ranks)) => ranks,
@@ -473,10 +472,7 @@ mod tests {
     }
 
     fn vote_pubkeys_for_ranks(bank: &Bank, ranks: &[usize]) -> HashSet<Pubkey> {
-        let rank_map = bank
-            .epoch_stakes_from_slot(bank.slot())
-            .unwrap()
-            .bls_pubkey_to_rank_map();
+        let rank_map = bank.get_rank_map(bank.slot()).unwrap();
         ranks
             .iter()
             .map(|rank| {
@@ -486,6 +482,90 @@ mod tests {
                     .vote_account_pubkey
             })
             .collect()
+    }
+
+    #[test]
+    fn test_finalization_uses_bls_key_for_signed_slot() {
+        use {
+            solana_epoch_schedule::EpochSchedule,
+            solana_native_token::LAMPORTS_PER_SOL,
+            solana_signer::Signer,
+            solana_transaction::Transaction,
+            solana_vote_program::{
+                vote_instruction,
+                vote_state::{VoteAuthorize, VoterWithBLSArgs, create_bls_proof_of_possession},
+            },
+        };
+
+        let old = [ValidatorVoteKeypairs::new_rand()];
+        let new = [ValidatorVoteKeypairs::new_rand()];
+        let mut genesis = create_genesis_config_with_vote_accounts(
+            LAMPORTS_PER_SOL,
+            &old,
+            vec![LAMPORTS_PER_SOL],
+        );
+        genesis.genesis_config.epoch_schedule = EpochSchedule::without_warmup();
+        let (bank, forks) = Bank::new_with_bank_forks_for_tests(&genesis.genesis_config);
+        let vote_address = old[0].vote_keypair.pubkey();
+        let (bls_pubkey, bls_proof_of_possession) =
+            create_bls_proof_of_possession(&vote_address, &new[0].bls_keypair);
+        let tx = Transaction::new_signed_with_payer(
+            &[vote_instruction::authorize(
+                &vote_address,
+                &vote_address,
+                &new[0].vote_keypair.pubkey(),
+                VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                    bls_pubkey,
+                    bls_proof_of_possession,
+                }),
+            )],
+            Some(&genesis.mint_keypair.pubkey()),
+            &[&genesis.mint_keypair, &old[0].vote_keypair],
+            bank.last_blockhash(),
+        );
+        bank.process_transaction(&tx).unwrap();
+
+        let leader = *bank.leader();
+        let cutoff = Bank::new_from_parent_with_bank_forks(&forks, bank, leader, 72_000);
+        let root = Bank::new_from_parent_with_bank_forks(&forks, cutoff, leader, 143_998);
+        root.freeze();
+        forks.write().unwrap().set_root(root.slot(), None, None);
+        let replay = Bank::new_from_parent_with_bank_forks(&forks, root.clone(), leader, 144_001);
+
+        // Both the root looking ahead and the replay bank looking back must
+        // agree on exactly which key signs each slot.
+        let shred_version = 42;
+        for (slot, active, inactive) in [(143_999, &old, &new), (144_000, &new, &old)] {
+            let block = Block::new_unique(slot);
+            let verify = |bank: &Bank, keys: &[ValidatorVoteKeypairs]| {
+                let signature = build_cert_signature(
+                    Vote::new_notarization_vote(block),
+                    shred_version,
+                    &[0],
+                    keys,
+                );
+                ValidatedBlockFinalizationCert::try_from_footer(
+                    BlockFinalizationCert {
+                        slot,
+                        block_id: block.block_id,
+                        final_aggregate: VotesAggregate::from_cert_signature(signature),
+                        notar_aggregate: None,
+                    },
+                    bank,
+                    shred_version,
+                )
+            };
+            for bank in [&root, &replay] {
+                let (signers, _, _) = verify(bank, active).unwrap().into_parts();
+                assert_eq!(signers, HashSet::from([vote_address]));
+                assert_eq!(
+                    verify(bank, inactive).unwrap_err(),
+                    BlockFinalizationCertError::CertificateVerificationFailed(
+                        CertificateType::FinalizeFast(block)
+                    )
+                );
+            }
+        }
     }
 
     #[test]

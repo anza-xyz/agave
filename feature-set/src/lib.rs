@@ -86,6 +86,7 @@ pub struct FeatureSnapshot {
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
     pub remove_transaction_v0: bool,
+    pub bls_key_rotation: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -199,6 +200,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             ),
             enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
             remove_transaction_v0: is_active(&remove_transaction_v0::ID),
+            bls_key_rotation: is_active(&bls_key_rotation::ID),
         }
     }
 }
@@ -351,6 +353,7 @@ impl FeatureSet {
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
             enable_get_leaders_syscall: snapshot.enable_get_leaders_syscall,
+            bls_key_rotation: snapshot.bls_key_rotation,
         }
     }
 
@@ -416,6 +419,7 @@ impl FeatureSet {
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
             enable_get_leaders_syscall,
+            bls_key_rotation,
         }
     }
 }
@@ -1686,6 +1690,10 @@ pub mod remove_transaction_v0 {
     solana_pubkey::declare_id!("DevRmVZero1111111111111111111111111111111111");
 }
 
+pub mod bls_key_rotation {
+    solana_pubkey::declare_id!("DevBLSKeyRotation111111111111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2842,6 +2850,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             remove_transaction_v0::id(),
             "SIMD-0741: Remove Transaction V0",
         ),
+        (
+            bls_key_rotation::id(),
+            "Rotate BLS voting keys independently of epoch stakes",
+        ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/
     ]
@@ -2882,6 +2894,24 @@ pub static FULL_INFLATION_FEATURE_PAIRS: LazyLock<AHashSet<FullInflationFeatureP
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_bls_key_rotation_feature() {
+        let mut feature_set = FeatureSet::default();
+        assert!(!feature_set.snapshot().bls_key_rotation);
+        assert!(!feature_set.runtime_features().bls_key_rotation);
+        assert!(FeatureSet::all_enabled().snapshot().bls_key_rotation);
+        assert!(SVMFeatureSet::all_enabled().bls_key_rotation);
+
+        feature_set.activate(&bls_key_rotation::ID, 42);
+        assert!(feature_set.snapshot().bls_key_rotation);
+        assert!(feature_set.runtime_features().bls_key_rotation);
+        #[cfg(feature = "dev-context-only-utils")]
+        assert_eq!(
+            FeatureSet::from_runtime_features(&feature_set.runtime_features()).snapshot(),
+            feature_set.snapshot(),
+        );
+    }
 
     #[test]
     fn test_full_inflation_features_enabled() {
