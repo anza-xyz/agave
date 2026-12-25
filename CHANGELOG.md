@@ -24,6 +24,9 @@ Release channels have their own copy of this changelog:
 * `getBlock` and `getTransaction` accept `instructionDataEncoding: "base64"` to
   return raw instruction data as `[data, "base64"]` in `json` and `jsonParsed`
   responses. The default remains a base58 string.
+* `logsSubscribe` no longer notifies subscribers of logs produced by
+  `simulateTransaction` and by `sendTransaction` preflight. Simulation logs are
+  only returned in the `simulateTransaction` response.
 
 ### Validator
 
