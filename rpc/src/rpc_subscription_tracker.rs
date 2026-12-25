@@ -173,6 +173,8 @@ pub struct SignatureSubscriptionParams {
 pub struct SubscriptionControl(Arc<SubscriptionControlInner>);
 pub struct WeakSubscriptionTokenRef(Weak<SubscriptionTokenInner>, SubscriptionId);
 
+type InitialSlot = dyn Fn(&SubscriptionParams) -> Option<LastNotifiedSlot> + Send + Sync;
+
 struct SubscriptionControlInner {
     subscriptions: DashMap<SubscriptionParams, WeakSubscriptionTokenRef>,
     next_id: AtomicU64,
@@ -181,8 +183,10 @@ struct SubscriptionControlInner {
     // duplicate subscribers to the same params separately so the configured
     // cap is enforced per subscriber, not per deduplicated upstream stream.
     subscriber_count: AtomicUsize,
+    delta_subscriptions: AtomicUsize,
     sender: crossbeam_channel::Sender<TimestampedNotificationEntry>,
     broadcast_sender: broadcast::Sender<RpcNotification>,
+    initial_slot: Box<InitialSlot>,
     counter: TokenCounter,
 }
 
@@ -192,13 +196,24 @@ impl SubscriptionControl {
         sender: crossbeam_channel::Sender<TimestampedNotificationEntry>,
         broadcast_sender: broadcast::Sender<RpcNotification>,
     ) -> Self {
+        Self::new_with_initial_slot(max_active_subscriptions, sender, broadcast_sender, |_| None)
+    }
+
+    pub(crate) fn new_with_initial_slot(
+        max_active_subscriptions: usize,
+        sender: crossbeam_channel::Sender<TimestampedNotificationEntry>,
+        broadcast_sender: broadcast::Sender<RpcNotification>,
+        initial_slot: impl Fn(&SubscriptionParams) -> Option<LastNotifiedSlot> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(SubscriptionControlInner {
             subscriptions: DashMap::new(),
             next_id: AtomicU64::new(0),
             max_active_subscriptions,
             subscriber_count: AtomicUsize::new(0),
+            delta_subscriptions: AtomicUsize::new(0),
             sender,
             broadcast_sender,
+            initial_slot: Box::new(initial_slot),
             counter: TokenCounter::new("rpc_pubsub_total_subscriptions"),
         }))
     }
@@ -253,10 +268,16 @@ impl SubscriptionControl {
                 let id = SubscriptionId::from(self.0.next_id.fetch_add(1, Ordering::AcqRel));
                 let inner = create_inner(id, entry.key().clone());
                 let weak_ref = WeakSubscriptionTokenRef(Arc::downgrade(&inner), id);
-                let _ = self
-                    .0
-                    .sender
-                    .send(NotificationEntry::Subscribed(inner.params.clone(), id).into());
+                if matches!(
+                    inner.params,
+                    SubscriptionParams::Program(_) | SubscriptionParams::Logs(_)
+                ) {
+                    self.0.delta_subscriptions.fetch_add(1, Ordering::Relaxed);
+                }
+                let initial_slot = (self.0.initial_slot)(&inner.params);
+                let _ = self.0.sender.send(
+                    NotificationEntry::Subscribed(inner.params.clone(), id, initial_slot).into(),
+                );
                 entry.insert(weak_ref);
                 datapoint_info!(
                     "rpc-subscription",
@@ -273,6 +294,10 @@ impl SubscriptionControl {
 
     pub fn subscriber_total(&self) -> usize {
         self.0.subscriber_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_delta_subscriptions(&self) -> bool {
+        self.0.delta_subscriptions.load(Ordering::Relaxed) != 0
     }
 
     pub fn total(&self) -> usize {
@@ -575,6 +600,9 @@ impl Drop for SubscriptionTokenInner {
             // Check the strong refs count to ensure no other thread recreated this subscription (not token)
             // while we were acquiring the lock.
             DashEntry::Occupied(entry) if entry.get().0.strong_count() == 0 => {
+                if matches!(self.params, SubscriptionParams::Program(_) | SubscriptionParams::Logs(_)) {
+                    self.control.delta_subscriptions.fetch_sub(1, Ordering::Relaxed);
+                }
                 let _ = self
                     .control
                     .sender
@@ -662,9 +690,12 @@ mod tests {
         }
 
         fn assert_subscribed(&self, expected_params: &SubscriptionParams, expected_id: u64) {
-            if let NotificationEntry::Subscribed(params, id) = self.receiver.recv().unwrap().entry {
+            if let NotificationEntry::Subscribed(params, id, initial_slot) =
+                self.receiver.recv().unwrap().entry
+            {
                 assert_eq!(&params, expected_params);
                 assert_eq!(id, SubscriptionId::from(expected_id));
+                assert_eq!(initial_slot, None);
             } else {
                 panic!("unexpected notification");
             }
