@@ -19,7 +19,8 @@ pub struct AccountsDbConfig {
     pub bank_hash_details_dir: PathBuf,
     pub shrink_ratio: AccountShrinkThreshold,
     /// The low and high watermark sizes for the read cache, in bytes.
-    /// If None, defaults will be used.
+    /// `None` uses the defaults. A high watermark of zero disables the cache.
+    /// `usize::MAX` allows caching without background eviction.
     pub read_cache_limit_bytes: Option<(usize, usize)>,
     /// The number of elements that will be randomly sampled at eviction time,
     /// the oldest of which will get evicted.

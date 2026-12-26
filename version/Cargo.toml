@@ -27,7 +27,7 @@ stable-abi = ["dep:solana-frozen-abi", "dep:solana-frozen-abi-macro"]
 agave-feature-set = { workspace = true }
 rand = { workspace = true }
 semver = { workspace = true }
-solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi-wincode"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-sanitize = { workspace = true }
 solana-wincode-varint = { workspace = true }

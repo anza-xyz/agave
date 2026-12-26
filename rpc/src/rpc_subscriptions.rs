@@ -39,7 +39,8 @@ use {
     solana_signature::Signature,
     solana_time_utils::timestamp,
     solana_transaction_status::{
-        BlockEncodingOptions, ConfirmedBlock, EncodeError, VersionedConfirmedBlock,
+        BlockEncodingOptions, ConfirmedBlock, EncodeError, TransactionBinaryEncoding,
+        VersionedConfirmedBlock,
     },
     std::{
         cell::RefCell,
@@ -402,6 +403,7 @@ fn filter_block_result_txs(
         .encode_with_options(
             params.encoding,
             BlockEncodingOptions {
+                instruction_data_encoding: TransactionBinaryEncoding::Base58,
                 transaction_details: params.transaction_details,
                 show_rewards: params.show_rewards,
                 max_supported_transaction_version: params.max_supported_transaction_version,
@@ -2309,6 +2311,7 @@ pub(crate) mod tests {
             .encode_with_options(
                 params.encoding,
                 BlockEncodingOptions {
+                    instruction_data_encoding: TransactionBinaryEncoding::Base58,
                     transaction_details: params.transaction_details,
                     show_rewards: false,
                     max_supported_transaction_version: None,
@@ -2439,6 +2442,7 @@ pub(crate) mod tests {
             .encode_with_options(
                 params.encoding,
                 BlockEncodingOptions {
+                    instruction_data_encoding: TransactionBinaryEncoding::Base58,
                     transaction_details: params.transaction_details,
                     show_rewards: false,
                     max_supported_transaction_version: None,
@@ -2564,6 +2568,7 @@ pub(crate) mod tests {
             .encode_with_options(
                 params.encoding,
                 BlockEncodingOptions {
+                    instruction_data_encoding: TransactionBinaryEncoding::Base58,
                     transaction_details: params.transaction_details,
                     show_rewards: false,
                     max_supported_transaction_version: None,

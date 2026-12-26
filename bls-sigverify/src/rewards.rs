@@ -5,7 +5,7 @@ use {
     },
     solana_clock::Slot,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
-    solana_pubkey::Pubkey,
+    solana_vote_keys::NodePubkey,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -17,7 +17,7 @@ pub enum RewardInput {
 #[must_use]
 /// Returns true if the given `msg` is needed for rewards.
 pub fn rewards_wants_vote(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     leader_schedule: &LeaderScheduleCache,
     root_slot: Slot,
     vote: &Vote,
@@ -29,7 +29,7 @@ pub fn rewards_wants_vote(
 #[must_use]
 /// Returns true if a reward vote at the `vote_slot` is needed by this node for rewards.
 pub fn vote_is_relevant_for_rewards(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     leader_schedule: &LeaderScheduleCache,
     root_slot: Slot,
     vote_slot: Slot,
@@ -42,5 +42,5 @@ pub fn vote_is_relevant_for_rewards(
     else {
         return false;
     };
-    &leader.id == my_pubkey
+    leader.id == my_pubkey.0
 }

@@ -2,6 +2,7 @@ use {
     super::RuntimeTransaction,
     crate::{
         instruction_meta::InstructionMeta,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_keys},
         transaction_meta::{
             CachedTransactionMeta, TransactionMeta, VersionedTransactionConfiguration,
         },
@@ -99,6 +100,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
         statically_loaded_runtime_tx: RuntimeTransaction<SanitizedTransactionView<D>>,
         loaded_addresses: Option<LoadedAddresses>,
         reserved_account_keys: &HashSet<Pubkey>,
+        account_lock_limits: TransactionAccountLockLimits,
     ) -> Result<Self> {
         let RuntimeTransaction { transaction, meta } = statically_loaded_runtime_tx;
         // transaction-view does not distinguish between different types of errors here.
@@ -108,7 +110,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
         let transaction =
             ResolvedTransactionView::try_new(transaction, loaded_addresses, reserved_account_keys)
                 .map_err(|_| TransactionError::SanitizeFailure)?;
-        crate::transaction_limits::validate_unique_account_keys(transaction.account_keys())?;
+        validate_account_keys(&transaction, account_lock_limits)?;
         Ok(Self { transaction, meta })
     }
 }
@@ -216,6 +218,11 @@ where
             static_runtime_tx,
             None,
             &HashSet::new(),
+            TransactionAccountLockLimits::new(
+                crate::transaction_limits::AccountLockLimitSource::Features(
+                    &agave_feature_set::FeatureSet::all_enabled(),
+                ),
+            ),
         )
         .expect("failed to create RuntimeTransaction from Transaction")
     }
@@ -285,6 +292,8 @@ impl<D: AsRef<[u8]>> TransactionWithMeta for RuntimeTransaction<ResolvedTransact
 mod tests {
     use {
         super::*,
+        crate::transaction_limits::AccountLockLimitSource,
+        agave_feature_set::FeatureSet,
         agave_reserved_account_keys::ReservedAccountKeys,
         solana_hash::Hash,
         solana_keypair::Keypair,
@@ -324,6 +333,9 @@ mod tests {
                 static_runtime_transaction,
                 None,
                 &ReservedAccountKeys::empty_key_set(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -348,6 +360,9 @@ mod tests {
                 runtime_transaction,
                 loaded_addresses,
                 reserved_account_keys,
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -413,6 +428,9 @@ mod tests {
                 runtime_transaction,
                 loaded_addresses,
                 reserved_account_keys,
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -500,6 +518,9 @@ mod tests {
             runtime_transaction,
             None,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         )
         .unwrap();
 

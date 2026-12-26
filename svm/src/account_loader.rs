@@ -695,6 +695,7 @@ mod tests {
         },
         solana_pubkey::Pubkey,
         solana_rent::Rent,
+        solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
         solana_sdk_ids::{
             bpf_loader, bpf_loader_upgradeable, native_loader, system_program, sysvar,
         },
@@ -2198,7 +2199,7 @@ mod tests {
         );
         message.validate().unwrap();
         assert!(
-            1 + message.size() + Signature::default().as_ref().len() <= v1::MAX_TRANSACTION_SIZE
+            1 + message.size() + Signature::default().as_ref().len() <= MAX_V1_TRANSACTION_SIZE
         );
 
         let sanitized_message =

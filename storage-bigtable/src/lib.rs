@@ -21,8 +21,7 @@ use {
         ConfirmedBlock, ConfirmedTransactionStatusWithSignature,
         ConfirmedTransactionWithStatusMeta, EntrySummary, Reward, TransactionByAddrInfo,
         TransactionConfirmationStatus, TransactionStatus, TransactionStatusMeta,
-        TransactionWithStatusMeta, VersionedConfirmedBlock,
-        VersionedConfirmedBlockWithSplitComponents, VersionedTransactionWithStatusMeta,
+        TransactionWithStatusMeta, VersionedConfirmedBlock, VersionedTransactionWithStatusMeta,
         extract_and_fmt_memos,
     },
     std::{
@@ -578,6 +577,13 @@ impl LedgerStorageStats {
             );
         }
     }
+}
+
+/// A confirmed block and the entry data and markers needed to verify it.
+pub struct VersionedConfirmedBlockWithSplitComponents {
+    pub block: VersionedConfirmedBlock,
+    pub entries: Vec<EntrySummary>,
+    pub markers: Vec<VersionedBlockMarker>,
 }
 
 #[derive(Clone)]

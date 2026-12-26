@@ -128,7 +128,7 @@ use {
     },
     solana_cluster_type::ClusterType,
     solana_compute_budget::compute_budget::ComputeBudget,
-    solana_cost_model::cost_tracker::CostTracker,
+    solana_cost_model::cost_tracker::{CostTracker, CostTrackerLimits},
     solana_epoch_info::EpochInfo,
     solana_epoch_schedule::EpochSchedule,
     solana_feature_gate_interface as feature,
@@ -161,7 +161,10 @@ use {
     solana_rent::Rent,
     solana_runtime_transaction::{
         runtime_transaction::RuntimeTransaction,
-        transaction_limits::{TransactionAccountLockLimits, validate_account_locks},
+        transaction_limits::{
+            AccountLockLimitSource, MAX_V1_TRANSACTION_SIZE, TransactionAccountLockLimits,
+            validate_account_count,
+        },
         transaction_meta::TransactionConfiguration,
         transaction_with_meta::TransactionWithMeta,
     },
@@ -191,7 +194,7 @@ use {
         },
     },
     solana_svm_callback::{
-        AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
+        AccountLoadCallback, InvokeContextCallback, LeaderInfo, TransactionProcessingCallback,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
@@ -219,7 +222,7 @@ use {
         sync::{
             Arc, LazyLock, LockResult, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
             atomic::{
-                AtomicBool, AtomicI64, AtomicU64,
+                AtomicBool, AtomicI64, AtomicU8, AtomicU64,
                 Ordering::{AcqRel, Acquire, Relaxed, Release},
             },
         },
@@ -657,7 +660,7 @@ impl PartialEq for Bank {
             transaction_error_count: _,
             transaction_entries_count: _,
             transactions_per_entry_max: _,
-            entry_bytes_consumed: _,
+            entry_bytes_budget: _,
             tick_height,
             signature_count,
             capitalization,
@@ -693,6 +696,7 @@ impl PartialEq for Bank {
             drop_callback: _,
             freeze_started: _,
             should_replay_from_blockstore: _,
+            slot_cost_limits: _,
             cost_tracker: _,
             accounts_data_size_initial: _,
             accounts_data_size_delta_on_chain: _,
@@ -864,8 +868,8 @@ pub struct Bank {
     /// The max number of transaction in an entry in this slot
     transactions_per_entry_max: AtomicU64,
 
-    /// The number of entry bytes reserved for recording in this slot.
-    entry_bytes_consumed: EntryBytesBudget,
+    /// Budget for the entry bytes this bank can reserve for recording.
+    entry_bytes_budget: EntryBytesBudget,
 
     /// Bank tick height
     tick_height: AtomicU64,
@@ -963,6 +967,7 @@ pub struct Bank {
     /// executes them instead.
     should_replay_from_blockstore: bool,
 
+    slot_cost_limits: CostTrackerLimits,
     cost_tracker: RwLock<CostTracker>,
 
     /// The initial accounts data size at the start of this Bank, before processing any transactions/etc
@@ -1033,7 +1038,13 @@ pub struct Bank {
 #[derive(Default)]
 struct TransactionExecutionGate {
     lock: RwLock<()>,
-    quiesce_requested: AtomicBool,
+    /// Reasons execution is closed. Bits are only set, never cleared.
+    state: AtomicU8,
+}
+
+impl TransactionExecutionGate {
+    const QUIESCE_REQUESTED: u8 = 1 << 0;
+    const REPLAY_CANCEL_REQUESTED: u8 = 1 << 1;
 }
 
 /// Proof that transaction execution has been admitted for a specific [`Bank`].
@@ -1228,7 +1239,7 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+            entry_bytes_budget: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::default(),
             signature_count: AtomicU64::default(),
             capitalization: AtomicU64::default(),
@@ -1262,6 +1273,7 @@ impl Bank {
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::default(),
             should_replay_from_blockstore: true,
+            slot_cost_limits: CostTrackerLimits::default(),
             cost_tracker: RwLock::<CostTracker>::default(),
             accounts_data_size_initial: 0,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -1483,7 +1495,7 @@ impl Bank {
             transaction_error_count: AtomicU64::new(0),
             transaction_entries_count: AtomicU64::new(0),
             transactions_per_entry_max: AtomicU64::new(0),
-            entry_bytes_consumed: EntryBytesBudget::new(parent.entry_bytes_budget().slot_limit()),
+            entry_bytes_budget: EntryBytesBudget::new(parent.max_entry_bytes_per_slot()),
             // we will .clone_with_epoch() this soon after stake data update; so just .clone() for now
             stakes_cache,
             epoch_stakes,
@@ -1513,6 +1525,7 @@ impl Bank {
                     .map(|drop_callback| drop_callback.clone_box()),
             )),
             freeze_started: AtomicBool::new(false),
+            slot_cost_limits: parent.slot_cost_limits,
             cost_tracker: RwLock::new(parent.read_cost_tracker().unwrap().new_from_parent_limits()),
             accounts_data_size_initial,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -1976,6 +1989,14 @@ impl Bank {
         self
     }
 
+    pub fn with_entry_bytes_already_used(mut self, entry_bytes_already_used: u64) -> Self {
+        let bank_limit = self
+            .max_entry_bytes_per_slot()
+            .saturating_sub(entry_bytes_already_used);
+        self.entry_bytes_budget = EntryBytesBudget::new(bank_limit);
+        self
+    }
+
     /// Like `new_from_parent` but additionally:
     /// * Doesn't assume that the parent is anywhere near `slot`, parent could be millions of slots
     ///   in the past
@@ -2218,7 +2239,7 @@ impl Bank {
             transaction_error_count: AtomicU64::default(),
             transaction_entries_count: AtomicU64::default(),
             transactions_per_entry_max: AtomicU64::default(),
-            entry_bytes_consumed: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
+            entry_bytes_budget: EntryBytesBudget::new(DEFAULT_MAX_ENTRY_BYTES_PER_SLOT),
             tick_height: AtomicU64::new(fields.tick_height),
             signature_count: AtomicU64::new(fields.signature_count),
             capitalization: AtomicU64::new(fields.capitalization),
@@ -2257,6 +2278,7 @@ impl Bank {
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::new(fields.hash != Hash::default()),
             should_replay_from_blockstore: true,
+            slot_cost_limits: CostTrackerLimits::default(),
             cost_tracker: RwLock::new(CostTracker::default()),
             accounts_data_size_initial,
             accounts_data_size_delta_on_chain: AtomicI64::new(0),
@@ -2403,17 +2425,14 @@ impl Bank {
         self.hash.read().unwrap()
     }
 
-    /// Acquires permission to execute transactions unless this Bank is being quiesced.
+    /// Acquires permission to execute transactions unless this Bank is being quiesced or its
+    /// replay was cancelled.
     pub fn try_enter_transaction_execution(&self) -> Option<TxExecutionGuard<'_>> {
         // If quiesce has been requested, don't allow new transaction execution to start.
         // We do this before grabbing the lock to prevent some starvation scenario where
         // bank can't be retired because scheduler keeps scheduling and we hold the read
         // lock forever.
-        if self
-            .transaction_execution_gate
-            .quiesce_requested
-            .load(Acquire)
-        {
+        if self.is_transaction_execution_closed() {
             return None;
         }
         let lock_guard = self.transaction_execution_gate.lock.read().unwrap();
@@ -2421,11 +2440,7 @@ impl Bank {
         // We check the quiesce requested flag again after acquiring the lock to ensure
         // that we don't allow new transaction execution to start if quiesce was requested
         // while we were waiting for the lock.
-        if self
-            .transaction_execution_gate
-            .quiesce_requested
-            .load(Acquire)
-        {
+        if self.is_transaction_execution_closed() {
             None
         } else {
             Some(TxExecutionGuard {
@@ -2443,12 +2458,44 @@ impl Bank {
         drop(self.hash.write().unwrap());
     }
 
+    fn is_transaction_execution_closed(&self) -> bool {
+        self.transaction_execution_gate.state.load(Acquire) != 0
+    }
+
+    /// Permanently rejects subsequent transaction execution, without waiting for admitted
+    /// execution to finish.
+    ///
+    /// Used by replay when finality excludes this bank. A rejected batch returns
+    /// `CommitCancelled`, aborting the scheduler. Already admitted execution finishes normally.
+    ///
+    /// Must only be called by replay, on a bank it replays from blockstore and has not started
+    /// freezing: replay never freezes such a bank afterwards, so execution never needs to reopen.
+    pub fn request_replay_cancel(&self) {
+        debug_assert!(!self.freeze_started());
+        self.transaction_execution_gate
+            .state
+            .fetch_or(TransactionExecutionGate::REPLAY_CANCEL_REQUESTED, Release);
+    }
+
+    pub fn is_replay_cancel_requested(&self) -> bool {
+        self.transaction_execution_gate.state.load(Acquire)
+            & TransactionExecutionGate::REPLAY_CANCEL_REQUESTED
+            != 0
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn is_quiesce_requested(&self) -> bool {
+        self.transaction_execution_gate.state.load(Acquire)
+            & TransactionExecutionGate::QUIESCE_REQUESTED
+            != 0
+    }
+
     /// Rejects new transaction execution and waits for admitted execution and commits to finish.
     pub fn quiesce_transaction_execution(&self) {
         // Signal no new work should be started
         self.transaction_execution_gate
-            .quiesce_requested
-            .store(true, Release);
+            .state
+            .fetch_or(TransactionExecutionGate::QUIESCE_REQUESTED, Release);
         // Quiesce execute and load
         drop(self.transaction_execution_gate.lock.write().unwrap());
         // Quiesce record and commit
@@ -3839,7 +3886,11 @@ impl Bank {
 
     /// Get the account lock limits for each transaction format in this block.
     pub fn get_transaction_account_lock_limits(&self) -> TransactionAccountLockLimits {
-        TransactionAccountLockLimits::new(self.transaction_account_lock_limit, &self.feature_set)
+        let source = match self.transaction_account_lock_limit {
+            Some(limit) => AccountLockLimitSource::Override(limit),
+            None => AccountLockLimitSource::Features(&self.feature_set),
+        };
+        TransactionAccountLockLimits::new(source)
     }
 
     /// Get the max number of log message bytes kept per transaction; `None`
@@ -3862,14 +3913,12 @@ impl Bank {
                     MessageHash::Compute,
                     self,
                     self.get_reserved_account_keys(),
+                    self.get_transaction_account_lock_limits(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
+            .check_batch_message_hashes(&sanitized_txs, sanitized_txs.iter().map(|_| Ok(())))
             .collect();
         Ok(TransactionBatch::new(
             lock_results,
@@ -3878,14 +3927,12 @@ impl Bank {
         ))
     }
 
-    /// Validates account locks without taking them, failing transactions that duplicate a prior
-    /// message hash in the batch.
-    fn validate_account_locks_with_results<'a>(
+    /// Fails transactions that duplicate a prior message hash in the batch.
+    fn check_batch_message_hashes<'a>(
         &self,
         txs: &'a [impl TransactionWithMeta],
         tx_results: impl Iterator<Item = Result<()>> + 'a,
     ) -> impl Iterator<Item = Result<()>> + 'a {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
         let mut batch_message_hashes = AHashSet::with_capacity(txs.len());
         txs.iter().zip(tx_results).map(move |(tx, tx_result)| {
             tx_result?;
@@ -3893,13 +3940,12 @@ impl Bank {
             if !batch_message_hashes.insert(tx.message_hash()) {
                 return Err(TransactionError::AlreadyProcessed);
             }
-            let limit = tx_account_lock_limits.for_version(tx.version())?;
-            validate_account_locks(tx.account_keys(), limit)
+            Ok(())
         })
     }
 
     /// Prepare an unlocked transaction batch, keeping errors from `transaction_results`. Account
-    /// locks are validated but not taken, so the caller must ensure no conflicting batch executes
+    /// locks are not taken, so the caller must ensure no conflicting batch executes
     /// concurrently.
     pub fn prepare_unlocked_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
         &'a self,
@@ -3907,7 +3953,7 @@ impl Bank {
         transaction_results: impl Iterator<Item = Result<()>>,
     ) -> TransactionBatch<'a, 'b, Tx> {
         TransactionBatch::new(
-            self.validate_account_locks_with_results(transactions, transaction_results)
+            self.check_batch_message_hashes(transactions, transaction_results)
                 .collect(),
             self,
             OwnedOrBorrowed::Borrowed(transactions),
@@ -3919,12 +3965,8 @@ impl Bank {
         &'a self,
         transaction: &'a Tx,
     ) -> TransactionBatch<'a, 'a, Tx> {
-        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
-        let limit = tx_account_lock_limits.for_version(transaction.version());
-        let lock_result =
-            limit.and_then(|limit| validate_account_locks(transaction.account_keys(), limit));
         TransactionBatch::new(
-            vec![lock_result],
+            vec![Ok(())],
             self,
             OwnedOrBorrowed::Borrowed(slice::from_ref(transaction)),
         )
@@ -3936,12 +3978,20 @@ impl Bank {
         sanitized_epoch: Epoch,
         alt_invalidation_slot: Slot,
     ) -> Result<()> {
+        self.check_v0_disabled(transaction)?;
+
         // If the transaction was sanitized before this bank's epoch,
         // additional checks are necessary.
         if self.epoch() != sanitized_epoch {
             // Reserved key set may have changed, so we must verify that
             // no writable keys are reserved.
             self.check_reserved_keys(transaction)?;
+
+            // Account count limits may have changed.
+            let limit = self
+                .get_transaction_account_lock_limits()
+                .for_version(transaction.version())?;
+            validate_account_count(transaction.account_keys(), limit)?;
 
             for instr in transaction.instructions_iter() {
                 if instr.accounts.len() > solana_transaction_context::MAX_ACCOUNTS_PER_INSTRUCTION {
@@ -5030,11 +5080,15 @@ impl Bank {
         self.rc.accounts.clone()
     }
 
+    /// Returns the cost limits configured for this slot and its active features.
+    pub fn slot_cost_limits(&self) -> &CostTrackerLimits {
+        &self.slot_cost_limits
+    }
+
     /// Recomputes cost tracker limits from active feature state.
     fn apply_cost_tracker_limits_for_active_features(&mut self) {
-        let params = self.current_slot_params();
-        let cost_limits = params.cost_limits(&self.feature_set);
-
+        let cost_limits = self.current_slot_params().cost_limits(&self.feature_set);
+        self.slot_cost_limits = cost_limits;
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
     }
@@ -5086,7 +5140,7 @@ impl Bank {
             );
         }
         assert_eq!(
-            self.entry_bytes_budget().slot_limit(),
+            self.entry_bytes_budget().bank_limit(),
             params.max_entry_bytes_per_slot(),
             "snapshot slot-time entry byte budget mismatch"
         );
@@ -5095,7 +5149,7 @@ impl Bank {
     /// Applies slot-time changes for runtime-only fields. This function is
     /// expected to be idempotent.
     fn apply_slot_time_runtime_changes(&mut self) {
-        self.entry_bytes_consumed =
+        self.entry_bytes_budget =
             EntryBytesBudget::new(self.current_slot_params().max_entry_bytes_per_slot());
         self.apply_cost_tracker_limits_for_active_features();
         self.apply_partitioned_epoch_rewards_config_for_active_features();
@@ -5364,11 +5418,11 @@ impl Bank {
     }
 
     pub fn max_entry_bytes_per_slot(&self) -> u64 {
-        self.entry_bytes_budget().slot_limit()
+        self.current_slot_params().max_entry_bytes_per_slot()
     }
 
     pub fn entry_bytes_budget(&self) -> &EntryBytesBudget {
-        &self.entry_bytes_consumed
+        &self.entry_bytes_budget
     }
 
     fn increment_transaction_count(&self, tx_count: u64) {
@@ -5579,8 +5633,12 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
+        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
+        if remove_transaction_v0 && matches!(tx.version(), TransactionVersion::V0) {
+            return Err(TransactionError::UnsupportedVersion);
+        }
         let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
+            TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
             _ => PACKET_DATA_SIZE,
         };
 
@@ -5613,6 +5671,7 @@ impl Bank {
                 sanitized_tx,
                 loaded_addresses,
                 self.get_reserved_account_keys(),
+                self.get_transaction_account_lock_limits(),
             )
         }
     }
@@ -6730,6 +6789,13 @@ impl InvokeContextCallback for Bank {
             Err(PrecompileError::InvalidPublicKey)
         }
     }
+
+    fn get_leader_info(&self) -> LeaderInfo {
+        LeaderInfo {
+            identity: self.leader.id,
+            vote: self.leader.vote_address,
+        }
+    }
 }
 
 impl AccountLoadCallback for Bank {
@@ -7047,10 +7113,7 @@ impl Bank {
             .map(RuntimeTransaction::from_transaction_for_tests)
             .collect::<Vec<_>>();
         let lock_results = self
-            .validate_account_locks_with_results(
-                &sanitized_txs,
-                sanitized_txs.iter().map(|_| Ok(())),
-            )
+            .check_batch_message_hashes(&sanitized_txs, sanitized_txs.iter().map(|_| Ok(())))
             .collect();
         TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Owned(sanitized_txs))
     }

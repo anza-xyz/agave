@@ -77,13 +77,15 @@ use {
         transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
     },
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_with_meta::writable_accounts,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        transaction_with_meta::writable_accounts,
     },
     solana_shred_version::compute_shred_version,
     solana_stake_interface::{self as stake, state::StakeStateV2},
     solana_system_interface::program as system_program,
     solana_transaction::sanitized::MessageHash,
-    solana_transaction_status::parse_ui_instruction,
+    solana_transaction_status::{TransactionBinaryEncoding, parse_ui_instruction},
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_vote::vote_state_view::VoteStateView,
     solana_vote_program::{
@@ -477,6 +479,9 @@ fn compute_slot_cost(
                     MessageHash::Compute,
                     SimpleAddressLoader::Disabled,
                     &reserved_account_keys.active,
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &feature_set,
+                    )),
                 )
                 .map_err(|err| {
                     warn!("Failed to compute cost of transaction: {err:?}");
@@ -758,6 +763,7 @@ fn record_transactions(
                                 ix,
                                 &message.account_keys(),
                                 Some(TRANSACTION_LEVEL_STACK_HEIGHT as u32),
+                                TransactionBinaryEncoding::Base58,
                             )
                         })
                         .collect();

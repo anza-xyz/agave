@@ -266,10 +266,8 @@ pub(crate) fn calculate_stake_points_and_credits(
 #[cfg(test)]
 mod tests {
     use {
-        super::*,
-        solana_native_token::LAMPORTS_PER_SOL,
-        solana_vote_program::vote_state::{VoteStateV4, handler::VoteStateHandler},
-        std::cell::Cell,
+        super::*, solana_native_token::LAMPORTS_PER_SOL,
+        solana_vote_program::vote_state::VoteStateV4, std::cell::Cell,
     };
 
     impl<'a> From<&'a VoteStateV4> for DelegatedVoteState<'a> {
@@ -284,13 +282,17 @@ mod tests {
     fn new_stake(
         stake: u64,
         voter_pubkey: &Pubkey,
-        vote_state: &VoteStateV4,
+        vote_state: &VoteStateView,
         activation_epoch: Epoch,
     ) -> Stake {
         Stake {
             delegation: Delegation::new(voter_pubkey, stake, activation_epoch),
-            credits_observed: vote_state.credits(),
+            credits_observed: vote_state.accumulated_lamports(),
         }
+    }
+
+    fn new_vote_state_v4() -> VoteStateView {
+        VoteStateView::from(VoteStateV4::default())
     }
 
     #[test]
@@ -298,11 +300,12 @@ mod tests {
         let stake_lamports = 10_000_000 * LAMPORTS_PER_SOL;
         let total_stake = stake_lamports * 2;
         let credits = 1235;
+        let vote_state_view = new_vote_state_v4();
 
         let stake = new_stake(
             stake_lamports,
             &Pubkey::default(),
-            VoteStateHandler::new_v4(VoteStateV4::default()).as_ref_v4(),
+            &vote_state_view,
             u64::MAX,
         );
 

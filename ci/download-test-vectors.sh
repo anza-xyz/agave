@@ -1,63 +1,41 @@
 #!/usr/bin/env bash
 #
-# Usage: ci/download-test-vectors.sh [--commit <sha>] [<set>...]
+# Usage: ci/download-test-vectors.sh [--commit <sha>]
 #
-# Downloads Firedancer test-vectors fixture sets into fd-vectors/<set>, or
-# every set in the release if none are given.
+# Checks out the Firedancer test-vectors repo at the pinned commit, or <sha>,
+# into fd-vectors/test-vectors. Fixture sets are under its stable/<set>.
 
 set -euo pipefail
 
-TEST_VECTORS_COMMIT=7ba7dd3d283bc3852718f5b6ef475e746d57da43
-TEST_VECTORS_SHA256SUMS=29adaf3892c26c6d7bd8a360e99793fcd2fdb55802c34f7daa0ddbe1089bf5ff
+TEST_VECTORS_COMMIT=6255a657ab11f9ccdebd12888b14583be3621605
 
 usage() {
-  echo "usage: $0 [--commit <sha>] [<set>...]" >&2
+  echo "usage: $0 [--commit <sha>]" >&2
   exit 1
 }
 
 commit=$TEST_VECTORS_COMMIT
-case ${1:-} in
---commit)
-  [[ $# -ge 2 ]] || usage
+case $# in
+0) ;;
+2)
+  [[ $1 == --commit ]] || usage
   commit=$2
-  shift 2
   ;;
--*) usage ;;
+*) usage ;;
 esac
+# A full commit id is required to fetch it by id, and it pins the content.
+if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+  echo "error: not a full commit id: $commit" >&2
+  exit 1
+fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-dest=$root/fd-vectors
-url="https://github.com/firedancer-io/test-vectors/releases/download/${commit::8}"
+dest=$root/fd-vectors/test-vectors
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-cd "$tmp"
-
-curl -fsSL --retry 3 -O "$url/SHA256SUMS"
-if [[ $commit == "$TEST_VECTORS_COMMIT" ]]; then
-  echo "$TEST_VECTORS_SHA256SUMS  SHA256SUMS" | sha256sum --check
-else
-  echo "note: $commit is not pinned; fixtures are checked against its own SHA256SUMS only" >&2
+if [[ $(git -C "$dest" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) != "$commit" ]]; then
+  rm -rf "$dest"
+  git init -q "$dest"
+  git -C "$dest" fetch -q --depth 1 https://github.com/firedancer-io/test-vectors.git "$commit"
 fi
-
-if [[ $# -eq 0 ]]; then
-  mapfile -t sets < <(awk '$2 ~ /\.tar\.gz$/ { print substr($2, 1, length($2) - 7) }' SHA256SUMS)
-else
-  sets=("$@")
-fi
-for set in "${sets[@]}"; do
-  if ! awk -v f="$set.tar.gz" '$2 == f { found = 1 } END { exit !found }' SHA256SUMS; then
-    echo "error: unknown fixture set: $set" >&2
-    exit 1
-  fi
-done
-
-mkdir -p "$dest"
-for set in "${sets[@]}"; do
-  archive=$set.tar.gz
-  curl -fsSL --retry 3 -O "$url/$archive"
-  awk -v f="$archive" '$2 == f' SHA256SUMS | sha256sum --check
-  rm -rf "${dest:?}/$set"
-  tar -xzf "$archive" -C "$dest"
-  rm "$archive"
-done
+git -C "$dest" -c advice.detachedHead=false checkout -q --force --detach "$commit"
+git -C "$dest" clean -q -fdx

@@ -4,7 +4,7 @@ use {
         transaction_state_container::StateContainer,
     },
     crate::banking_stage::{
-        consumer::ENTRY_OVERHEAD_BYTES,
+        consumer::{ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD},
         scheduler_messages::{
             ConsumeWork, FinishedConsumeWork, MaxAge, TransactionBatchId, TransactionId,
         },
@@ -15,6 +15,7 @@ use {
     crossbeam_channel::{Receiver, Sender, TryRecvError},
     itertools::izip,
     solana_clock::Slot,
+    solana_cost_model::transaction_cost::TrackedCost,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
 };
 
@@ -26,6 +27,7 @@ pub struct Batches<Tx> {
     max_ages: Vec<Vec<MaxAge>>,
     recycled_batches: Vec<(Vec<TransactionId>, Vec<Tx>, Vec<MaxAge>)>,
     total_cus: Vec<u64>,
+    allocated_accounts_data_size: Vec<u64>,
     entry_bytes: Vec<u64>,
     target_num_transactions_per_batch: usize,
 }
@@ -47,6 +49,7 @@ impl<Tx> Batches<Tx> {
             max_ages: make_vecs(num_threads, target_num_transactions_per_batch),
             recycled_batches: Vec::with_capacity(num_threads),
             total_cus: vec![0; num_threads],
+            allocated_accounts_data_size: vec![0; num_threads],
             entry_bytes: vec![ENTRY_OVERHEAD_BYTES; num_threads],
             target_num_transactions_per_batch,
         }
@@ -58,6 +61,10 @@ impl<Tx> Batches<Tx> {
             && self.transactions.iter().all(|txs| txs.is_empty())
             && self.max_ages.iter().all(|max_ages| max_ages.is_empty())
             && self.total_cus.iter().all(|&cus| cus == 0)
+            && self
+                .allocated_accounts_data_size
+                .iter()
+                .all(|&bytes| bytes == 0)
             && self
                 .entry_bytes
                 .iter()
@@ -82,20 +89,22 @@ impl<Tx> Batches<Tx> {
         transaction_id: TransactionId,
         transaction: Tx,
         max_age: MaxAge,
-        cus: u64,
+        cost: TrackedCost,
         transaction_bytes: u64,
     ) {
         self.ids[thread_id].push(transaction_id);
         self.transactions[thread_id].push(transaction);
         self.max_ages[thread_id].push(max_age);
-        self.total_cus[thread_id] += cus;
+        self.total_cus[thread_id] += cost.cost;
+        self.allocated_accounts_data_size[thread_id] = self.allocated_accounts_data_size[thread_id]
+            .saturating_add(cost.allocated_accounts_data_size);
         self.entry_bytes[thread_id] += transaction_bytes;
     }
 
     pub fn take_batch(
         &mut self,
         thread_id: ThreadId,
-    ) -> (Vec<TransactionId>, Vec<Tx>, Vec<MaxAge>, u64) {
+    ) -> (Vec<TransactionId>, Vec<Tx>, Vec<MaxAge>, TrackedCost) {
         let (replacement_ids, replacement_transactions, replacement_max_ages) =
             self.recycled_batches.pop().unwrap_or_else(|| {
                 (
@@ -110,7 +119,12 @@ impl<Tx> Batches<Tx> {
             core::mem::replace(&mut self.ids[thread_id], replacement_ids),
             core::mem::replace(&mut self.transactions[thread_id], replacement_transactions),
             core::mem::replace(&mut self.max_ages[thread_id], replacement_max_ages),
-            core::mem::replace(&mut self.total_cus[thread_id], 0),
+            TrackedCost {
+                cost: core::mem::take(&mut self.total_cus[thread_id]),
+                allocated_accounts_data_size: core::mem::take(
+                    &mut self.allocated_accounts_data_size[thread_id],
+                ),
+            },
         )
     }
 }
@@ -120,7 +134,6 @@ pub struct TransactionSchedulingInfo<Tx> {
     pub thread_id: ThreadId,
     pub transaction: Tx,
     pub max_age: MaxAge,
-    pub cost: u64,
 }
 
 /// Error type for reasons a transaction could not be scheduled.
@@ -202,11 +215,14 @@ impl<Tx> SchedulingCommon<Tx> {
             return Ok(0);
         }
 
-        let (ids, transactions, max_ages, total_cus) = self.batches.take_batch(thread_index);
+        let entry_bytes = self.batches.entry_bytes()[thread_index]
+            .saturating_sub(ENTRY_OVERHEAD_BYTES)
+            .saturating_add(SERIALIZED_ENTRIES_OVERHEAD);
+        let (ids, transactions, max_ages, cost) = self.batches.take_batch(thread_index);
 
-        let batch_id = self
-            .in_flight_tracker
-            .track_batch(ids.len(), total_cus, thread_index);
+        let batch_id =
+            self.in_flight_tracker
+                .track_batch(ids.len(), cost, entry_bytes, thread_index);
 
         let num_scheduled = ids.len();
         let work = ConsumeWork {
@@ -390,7 +406,10 @@ mod tests {
             tx_id.id,
             transaction,
             max_age,
-            DUMMY_COST,
+            TrackedCost {
+                cost: DUMMY_COST,
+                ..TrackedCost::default()
+            },
             transaction_bytes,
         );
     }

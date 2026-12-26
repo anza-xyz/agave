@@ -12,6 +12,7 @@ use {
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
+        record_channels::RecordReceiver,
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -34,10 +35,7 @@ use {
     },
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
-    solana_poh::{
-        poh_recorder::{PohRecorder, PohRecorderError},
-        record_channels::RecordReceiver,
-    },
+    solana_poh::poh_recorder::{PohRecorder, PohRecorderError},
     solana_pubkey::Pubkey,
     solana_rpc::{rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier},
     solana_runtime::{
@@ -905,9 +903,8 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     };
 
-    let max_tick_height = bank.max_tick_height();
     // Leave room for PohRecorder's final Alpenglow tick to complete the bank.
-    bank.set_tick_height(max_tick_height - 1);
+    bank.set_tick_height(bank.max_tick_height() - 1);
 
     let footer = {
         let (reward_cert, skip, notar) = match reward_resp {
@@ -943,7 +940,7 @@ fn record_and_complete_block(
     };
 
     // Write the single tick for this slot
-    w_poh_recorder.tick_alpenglow(max_tick_height, footer)?;
+    w_poh_recorder.tick_alpenglow(footer)?;
     Ok(())
 }
 
@@ -1439,17 +1436,11 @@ fn create_and_insert_leader_bank(
         ctx.rpc_subscriptions.as_deref(),
         &ctx.slot_status_notifier,
     )
-    .mark_leader_bank();
-
+    .mark_leader_bank()
     // A sad leader handover recreates the bank for the same slot, but the entries emitted before
-    // the UpdateParent marker still occupy shreds in that slot. Preserve their reservations before
-    // exposing the replacement bank to BankingStage.
-    tpu_bank
-        .entry_bytes_budget()
-        .reserve(entry_bytes_consumed)
-        .expect(
-            "No feature flag could have been activated in this same slot to cause reserve to fail",
-        );
+    // the UpdateParent marker still occupy shreds in that slot. Leave them out of the replacement
+    // bank's budget before exposing it to BankingStage.
+    .with_entry_bytes_already_used(entry_bytes_consumed);
 
     // Insertion waits synchronously for ReplayStage, which may be waiting to quiesce this parent.
     drop(parent_execution_guard);
@@ -1484,7 +1475,11 @@ fn create_and_insert_leader_bank(
 mod tests {
     use {
         super::*,
-        crate::{banking_channels, block_creation_loop::rewards::msg_types::RewardRequest},
+        crate::{
+            banking_channels,
+            block_creation_loop::rewards::msg_types::RewardRequest,
+            record_channels::{Record, RecordSender, record_channels},
+        },
         agave_banking_stage_ingress_types::BankingPacketReceiver,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -1492,10 +1487,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
         solana_ledger::{blockstore::Blockstore, get_tmp_ledger_path_auto_delete},
-        solana_poh::{
-            poh_recorder::{PohRecorder, Record, WorkingBankMessage},
-            record_channels::{RecordSender, record_channels},
-        },
+        solana_poh::poh_recorder::{PohRecorder, WorkingBankMessage},
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
             installed_scheduler_pool::BankWithScheduler,
@@ -1555,6 +1547,8 @@ mod tests {
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }
+
+        fn notify_finalized(&self, _block: Block) {}
     }
 
     fn test_bank_forks_controller(
@@ -1735,7 +1729,7 @@ mod tests {
                 !timeout.is_zero(),
                 "timed out waiting for UpdateParent marker"
             );
-            let (_bank, (message, _tick_height)) = entry_receiver.recv_timeout(timeout).unwrap();
+            let WorkingBankMessage { message, .. } = entry_receiver.recv_timeout(timeout).unwrap();
             let RecorderMessage::Marker(VersionedBlockMarker::V1(marker)) = message else {
                 continue;
             };
@@ -1853,7 +1847,11 @@ mod tests {
             bank.bank_id()
         );
         assert!(!ctx.record_receiver.is_shutdown());
-        let (announced_bank, (message, _)) = entry_receiver.try_recv().unwrap();
+        let WorkingBankMessage {
+            bank: announced_bank,
+            message,
+            ..
+        } = entry_receiver.try_recv().unwrap();
         assert_eq!(announced_bank.bank_id(), bank.bank_id());
         assert!(matches!(message, RecorderMessage::SlotStart));
     }
@@ -2161,7 +2159,9 @@ mod tests {
         assert_eq!(new_bank.parent_slot(), new_parent_slot);
         assert_eq!(
             new_bank.entry_bytes_budget().consumed(),
-            ENTRY_BYTES_CONSUMED_BEFORE_HANDOVER
+            0,
+            "no entry bytes should have been consumed for the _new_ bank created due to the sad \
+             leader handover"
         );
         assert!(
             new_bank
@@ -2220,6 +2220,14 @@ mod tests {
         assert_eq!(rescheduled.len(), 2);
         assert!(rescheduled.contains(&accumulated_tx));
         assert!(rescheduled.contains(&drained_tx));
+
+        let child_bank =
+            Bank::new_from_parent(new_bank.clone(), SlotLeader::new_unique(), leader_slot + 1);
+        assert_eq!(
+            child_bank.entry_bytes_budget().bank_limit(),
+            child_bank.max_entry_bytes_per_slot(),
+            "bytes used before the handover should not reduce the next slot's budget"
+        );
 
         drop(leader_window_info_sender);
     }

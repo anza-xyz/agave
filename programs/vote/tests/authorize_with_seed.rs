@@ -1,11 +1,11 @@
 use {
     common::{
-        VoteProgramFeatures, create_sysvar_account, process_instruction,
-        process_instruction_with_cu_check,
+        VoteProgramFeatures, create_sysvar_account, process_instruction_with_conformance_harness,
+        process_instruction_with_conformance_harness_and_cu_check,
     },
-    solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
+    solana_account::{Account, state_traits::StateMutWincode as _},
     solana_clock::Clock,
-    solana_instruction::AccountMeta,
+    solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_sdk_ids::sysvar,
@@ -26,7 +26,7 @@ use {
 mod common;
 
 struct VoteAccountTestFixtureWithAuthorities {
-    vote_account: AccountSharedData,
+    vote_account: Account,
     vote_pubkey: Pubkey,
     voter_base_key: Pubkey,
     voter_owner: Pubkey,
@@ -63,7 +63,7 @@ fn create_test_account_with_authorized_from_seed() -> VoteAccountTestFixtureWith
         },
         &Clock::default(),
     );
-    let vote_account = AccountSharedData::new_data_with_space(
+    let vote_account = Account::new_data_with_space(
         100,
         &VoteStateVersions::V4(Box::new(vote_state)),
         VoteStateV4::size_of(),
@@ -86,7 +86,7 @@ fn create_test_account_with_authorized_from_seed() -> VoteAccountTestFixtureWith
 fn perform_authorize_with_seed_test(
     authorization_type: VoteAuthorize,
     vote_pubkey: Pubkey,
-    vote_account: AccountSharedData,
+    vote_account: Account,
     current_authority_base_key: Pubkey,
     current_authority_seed: String,
     current_authority_owner: Pubkey,
@@ -101,7 +101,7 @@ fn perform_authorize_with_seed_test(
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
-        (current_authority_base_key, AccountSharedData::default()),
+        (current_authority_base_key, Account::default()),
     ];
     let mut instruction_accounts = vec![
         AccountMeta {
@@ -130,74 +130,86 @@ fn perform_authorize_with_seed_test(
 
     // Can't change authority unless base key signs.
     instruction_accounts[2].is_signer = false;
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
-            VoteAuthorizeWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: current_authority_seed.clone(),
-                new_authority: new_authority_pubkey,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
+                VoteAuthorizeWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: current_authority_seed.clone(),
+                    new_authority: new_authority_pubkey,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
     instruction_accounts[2].is_signer = true;
 
     // Can't change authority if seed doesn't match.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
-            VoteAuthorizeWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: String::from("WRONG_SEED"),
-                new_authority: new_authority_pubkey,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
+                VoteAuthorizeWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: String::from("WRONG_SEED"),
+                    new_authority: new_authority_pubkey,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
 
     // Can't change authority if owner doesn't match.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
-            VoteAuthorizeWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: Pubkey::new_unique(), // Wrong owner.
-                current_authority_derived_key_seed: current_authority_seed.clone(),
-                new_authority: new_authority_pubkey,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
+                VoteAuthorizeWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: Pubkey::new_unique(), // Wrong owner.
+                    current_authority_derived_key_seed: current_authority_seed.clone(),
+                    new_authority: new_authority_pubkey,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
 
     // Can change authority when base key signs for related derived key.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
-            VoteAuthorizeWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: current_authority_seed,
-                new_authority: new_authority_pubkey,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
+                VoteAuthorizeWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: current_authority_seed,
+                    new_authority: new_authority_pubkey,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Ok(()),
         expected_cus,
     );
@@ -206,7 +218,7 @@ fn perform_authorize_with_seed_test(
 fn perform_authorize_checked_with_seed_test(
     authorization_type: VoteAuthorize,
     vote_pubkey: Pubkey,
-    vote_account: AccountSharedData,
+    vote_account: Account,
     current_authority_base_key: Pubkey,
     current_authority_seed: String,
     current_authority_owner: Pubkey,
@@ -221,8 +233,8 @@ fn perform_authorize_checked_with_seed_test(
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
-        (current_authority_base_key, AccountSharedData::default()),
-        (new_authority_pubkey, AccountSharedData::default()),
+        (current_authority_base_key, Account::default()),
+        (new_authority_pubkey, Account::default()),
     ];
     let mut instruction_accounts = vec![
         AccountMeta {
@@ -256,18 +268,21 @@ fn perform_authorize_checked_with_seed_test(
 
     // Can't change authority unless base key signs.
     instruction_accounts[2].is_signer = false;
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: current_authority_seed.clone(),
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: current_authority_seed.clone(),
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
@@ -276,69 +291,81 @@ fn perform_authorize_checked_with_seed_test(
     // Can't change authority unless new authority signs.
     // This check happens before authorize(), so no BLS CUs are consumed.
     instruction_accounts[3].is_signer = false;
-    process_instruction(
+    process_instruction_with_conformance_harness(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: current_authority_seed.clone(),
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: current_authority_seed.clone(),
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
     );
     instruction_accounts[3].is_signer = true;
 
     // Can't change authority if seed doesn't match.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: String::from("WRONG_SEED"),
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: String::from("WRONG_SEED"),
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
 
     // Can't change authority if owner doesn't match.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: Pubkey::new_unique(), // Wrong owner.
-                current_authority_derived_key_seed: current_authority_seed.clone(),
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: Pubkey::new_unique(), // Wrong owner.
+                    current_authority_derived_key_seed: current_authority_seed.clone(),
+                },
+            ))
+            .unwrap(),
+            instruction_accounts.clone(),
+        ),
         transaction_accounts.clone(),
-        instruction_accounts.clone(),
         Err(InstructionError::MissingRequiredSignature),
         expected_cus,
     );
 
     // Can change authority when base key signs for related derived key and new authority signs.
-    process_instruction_with_cu_check(
+    process_instruction_with_conformance_harness_and_cu_check(
         features,
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type,
-                current_authority_derived_key_owner: current_authority_owner,
-                current_authority_derived_key_seed: current_authority_seed,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type,
+                    current_authority_derived_key_owner: current_authority_owner,
+                    current_authority_derived_key_seed: current_authority_seed,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Ok(()),
         expected_cus,
     );
@@ -420,7 +447,7 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
-        (voter_base_key, AccountSharedData::default()),
+        (voter_base_key, Account::default()),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -440,21 +467,24 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer() {
         },
     ];
     // Despite having Voter authority, you may not change the Withdrawer authority.
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures {
             ..Default::default()
         },
-        &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
-            VoteAuthorizeWithSeedArgs {
-                authorization_type: VoteAuthorize::Withdrawer,
-                current_authority_derived_key_owner: voter_owner,
-                current_authority_derived_key_seed: voter_seed,
-                new_authority: new_withdrawer_pubkey,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeWithSeed(
+                VoteAuthorizeWithSeedArgs {
+                    authorization_type: VoteAuthorize::Withdrawer,
+                    current_authority_derived_key_owner: voter_owner,
+                    current_authority_derived_key_seed: voter_seed,
+                    new_authority: new_withdrawer_pubkey,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
 }
@@ -557,8 +587,8 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
     let transaction_accounts = vec![
         (vote_pubkey, vote_account),
         (sysvar::clock::id(), clock_account),
-        (voter_base_key, AccountSharedData::default()),
-        (new_withdrawer_pubkey, AccountSharedData::default()),
+        (voter_base_key, Account::default()),
+        (new_withdrawer_pubkey, Account::default()),
     ];
     let instruction_accounts = vec![
         AccountMeta {
@@ -583,20 +613,23 @@ fn test_voter_base_key_can_not_authorize_new_withdrawer_checked() {
         },
     ];
     // Despite having Voter authority, you may not change the Withdrawer authority.
-    process_instruction(
+    process_instruction_with_conformance_harness(
         VoteProgramFeatures {
             ..Default::default()
         },
-        &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
-            VoteAuthorizeCheckedWithSeedArgs {
-                authorization_type: VoteAuthorize::Withdrawer,
-                current_authority_derived_key_owner: voter_owner,
-                current_authority_derived_key_seed: voter_seed,
-            },
-        ))
-        .unwrap(),
+        Instruction::new_with_bytes(
+            id(),
+            &wincode::serialize(&VoteInstruction::AuthorizeCheckedWithSeed(
+                VoteAuthorizeCheckedWithSeedArgs {
+                    authorization_type: VoteAuthorize::Withdrawer,
+                    current_authority_derived_key_owner: voter_owner,
+                    current_authority_derived_key_seed: voter_seed,
+                },
+            ))
+            .unwrap(),
+            instruction_accounts,
+        ),
         transaction_accounts,
-        instruction_accounts,
         Err(InstructionError::MissingRequiredSignature),
     );
 }

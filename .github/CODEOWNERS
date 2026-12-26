@@ -26,7 +26,6 @@
 /runtime-transaction/ @anza-xyz/tx-metadata
 /streamer/ @anza-xyz/networking
 /svm-callback/ @anza-xyz/svm
-/svm-conformance/ @anza-xyz/svm
 /svm-feature-set/ @anza-xyz/svm
 /svm-log-collector/ @anza-xyz/svm
 /svm-measure/ @anza-xyz/svm

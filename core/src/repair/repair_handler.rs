@@ -122,7 +122,7 @@ pub trait RepairHandler {
 
         let response = BlockIdRepairResponse::ParentFecSetCount {
             fec_set_count: double_merkle_meta.fec_set_count(),
-            parent_info: (parent_slot, parent_block_id.to_hash()),
+            parent_info: (parent_slot, parent_block_id),
             parent_proof,
         };
         create_response_packet_batch(&response, from_addr, nonce)
@@ -205,6 +205,7 @@ impl RepairHandlerType {
 mod tests {
     use {
         super::*,
+        agave_votor_messages::consensus_message::BlockId,
         rand::Rng,
         solana_entry::entry::create_ticks,
         solana_hash::Hash,
@@ -417,7 +418,7 @@ mod tests {
                 assert_eq!(p_slot, parent_slot, "Parent slot should match");
                 assert_eq!(
                     p_block_id,
-                    Hash::default(),
+                    BlockId::default(),
                     "Parent block ID should be default"
                 );
 

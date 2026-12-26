@@ -9,18 +9,19 @@ use {
     },
     solana_program_runtime::{
         invoke_context::InvokeContext, memory_context::SerializedAccountMetadata,
-        program_cache::tx_batch::ProgramCacheForTxBatch, solana_sbpf::memory_region::MemoryRegion,
+        program_cache::tx_batch::ProgramCacheForTxBatch, serialization::SerializationResult,
+        solana_sbpf::memory_region::MemoryRegion,
     },
     solana_svm::conformance::{
-        callback::DefaultCallback,
         fd_hash::fd_hash,
         instr::context::InstrContext,
-        serialization::{SerializedParameters, push_and_serialize_parameters},
+        serialization::push_and_serialize_parameters,
         setup::{
             InvokeContextFields, compute_budget, prepare_invoke_context_fields, program_loader_key,
             program_runtime_environments, sysvar_cache_from_accounts,
         },
     },
+    solana_svm_callback::DefaultInvokeContextCallback,
     std::ffi::c_int,
 };
 
@@ -50,7 +51,7 @@ pub fn execute_vm_serialize(input: ProtoInstrContext) -> ProtoVmSerializationEff
         execution_cost,
     } = prepare_invoke_context_fields(
         &instr_context,
-        &DefaultCallback,
+        &DefaultInvokeContextCallback,
         &loader_key,
         &sysvar_cache,
         &compute_budget,
@@ -67,17 +68,15 @@ pub fn execute_vm_serialize(input: ProtoInstrContext) -> ProtoVmSerializationEff
     );
 
     match push_and_serialize_parameters(&mut invoke_context, &sanitized_message, &feature_set) {
-        Ok(SerializedParameters {
-            aligned_memory,
-            input_memory_regions,
-            account_metadata,
+        Ok(SerializationResult {
+            parameter_bytes,
+            regions,
+            accounts_metadata,
+            ..
         }) => {
-            let serialized_memory_hash = fd_hash(0, aligned_memory.as_slice());
-            let vm_input_memory_regions = input_memory_regions
-                .iter()
-                .map(memory_region_to_proto)
-                .collect();
-            let serialized_account_metadata = account_metadata
+            let serialized_memory_hash = fd_hash(0, parameter_bytes.as_slice());
+            let vm_input_memory_regions = regions.iter().map(memory_region_to_proto).collect();
+            let serialized_account_metadata = accounts_metadata
                 .iter()
                 .map(serialized_acct_meta_to_proto)
                 .collect();

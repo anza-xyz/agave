@@ -43,6 +43,7 @@ use {
     },
     solana_sha256_hasher::Hasher,
     solana_sha512_hasher as sha512,
+    solana_svm_callback::LeaderInfo,
     solana_svm_feature_set::SVMFeatureSet,
     solana_svm_log_collector::{ic_logger_msg, ic_msg},
     solana_svm_type_overrides::sync::Arc,
@@ -327,6 +328,7 @@ pub fn create_program_runtime_environment(
     let get_sysvar_syscall_enabled = feature_set.get_sysvar_syscall_enabled;
     let enable_get_epoch_stake_syscall = feature_set.enable_get_epoch_stake_syscall;
     let invoke_signed_v2 = feature_set.invoke_signed_v2;
+    let enable_get_leaders_syscall = feature_set.enable_get_leaders_syscall;
     #[cfg(feature = "dev-context-only-utils")]
     let min_sbpf_version =
         if !feature_set.disable_sbpf_v0_execution || feature_set.reenable_sbpf_v0_execution {
@@ -348,7 +350,7 @@ pub fn create_program_runtime_environment(
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
-        aligned_memory_mapping: !feature_set.virtual_address_space_adjustments,
+        aligned_memory_mapping: false,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,
         // Warning, do not use `Config::default()` so that configuration here is explicit.
@@ -515,6 +517,14 @@ pub fn create_program_runtime_environment(
 
     // Log data
     SyscallLogData::register(&mut result, "sol_log_data")?;
+
+    // Get Leaders
+    register_feature_gated_function!(
+        result,
+        enable_get_leaders_syscall,
+        "sol_get_leaders",
+        SyscallGetLeaders
+    )?;
 
     Ok(ProgramRuntimeEnvironment::from(result))
 }
@@ -2814,6 +2824,68 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetEpochStake {
     }
 }
 
+/// Get the leaders of the current slot.
+pub struct SyscallGetLeaders {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetLeaders {
+    type Error = Error;
+    fn rust(
+        invoke_context: &mut InvokeContext<'_, '_>,
+        result_addr: u64,
+        max_len: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Error> {
+        // SIMD-0558 fixes the number of leaders per slot at one.
+        let leaders = [invoke_context.get_leader_info()];
+        let leader_count = leaders.len() as u64;
+        let write_count = max_len.min(leader_count);
+
+        // As specified by SIMD-0558:
+        //
+        // Compute units:
+        //
+        // ```
+        // sysvar_base + max(
+        //     mem_op_base,
+        //     floor(size_of::<LeaderInfo>() * write_count / cpi_bytes_per_unit),
+        // )
+        // ```
+        let compute_cost = invoke_context.get_execution_cost();
+        let compute_units = compute_cost.sysvar_base_cost.saturating_add(
+            (size_of::<LeaderInfo>() as u64)
+                .saturating_mul(write_count)
+                .checked_div(compute_cost.cpi_bytes_per_unit)
+                .unwrap_or(u64::MAX)
+                .max(compute_cost.mem_op_base_cost),
+        );
+        invoke_context.consume_checked(compute_units)?;
+
+        let abi = invoke_context.abi();
+        if abi == ABI::V0 {
+            return Err(SyscallError::UnalignedPointer.into());
+        }
+
+        // Applies even when nothing will be written.
+        if result_addr >= ebpf::MM_INPUT_START {
+            return Err(SyscallError::InvalidPointer.into());
+        }
+
+        translate_mut!(
+            invoke_context,
+            abi,
+            let result: (&mut [MaybeUninit<LeaderInfo>]) = map(result_addr, write_count)?;
+        );
+        // `result` holds `write_count` entries, so this stops at `max_len`.
+        for (entry, leader) in result.iter_mut().zip(leaders) {
+            entry.write(leader);
+        }
+
+        // Not `write_count`: callers detect truncation from this.
+        Ok(leader_count)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 #[allow(clippy::indexing_slicing)]
@@ -2857,6 +2929,7 @@ mod tests {
         solana_stake_history::{
             SIZE as STAKE_HISTORY_ACCOUNT_SIZE, StakeHistory, StakeHistoryEntry,
         },
+        solana_svm_callback::InvokeContextCallback,
         solana_sysvar_id::SysvarId,
         solana_transaction_context::instruction_accounts::InstructionAccount,
         std::{
@@ -2952,7 +3025,7 @@ mod tests {
         let addr = data.as_ptr().addr();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const data[..], START)],
                 &config,
                 SBPFVersion::V3,
@@ -3006,7 +3079,7 @@ mod tests {
         // Pubkey
         let pubkey = solana_pubkey::new_rand();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(bytes_of(&pubkey), 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -3025,8 +3098,9 @@ mod tests {
         );
         let instruction = StableInstruction::from(instruction);
         let memory_region = MemoryRegion::new(bytes_of(&instruction), 0x100000000);
-        let memory_mapping =
-            unsafe { MemoryMapping::new(vec![memory_region], &config, SBPFVersion::V3).unwrap() };
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(vec![memory_region], &config, SBPFVersion::V3).unwrap()
+        };
         let translated_instruction =
             translate_type::<StableInstruction>(&memory_mapping, 0x100000000, ABI::V1).unwrap();
         assert_eq!(instruction, *translated_instruction);
@@ -3035,7 +3109,7 @@ mod tests {
             let instruction_byte =
                 core::ptr::slice_from_raw_parts::<u8>((&raw const instruction).cast(), 1);
             let memory_region = MemoryRegion::new(instruction_byte, 0x100000000);
-            MemoryMapping::new(vec![memory_region], &config, SBPFVersion::V3).unwrap()
+            MemoryMapping::from_regions(vec![memory_region], &config, SBPFVersion::V3).unwrap()
         };
         assert!(translate_type::<Instruction>(&memory_mapping, 0x100000000, ABI::V1).is_err());
     }
@@ -3049,7 +3123,7 @@ mod tests {
         let data: Vec<u8> = vec![];
         assert_eq!(std::ptr::dangling::<u8>(), data.as_ptr());
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const good_data, 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -3064,7 +3138,7 @@ mod tests {
         // u8
         let mut data = vec![1u8, 2, 3, 4, 5];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const data[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -3090,7 +3164,7 @@ mod tests {
         // u64
         let mut data = vec![1u64, 2, 3, 4, 5];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(bytes_of_slice(&data), 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -3108,7 +3182,7 @@ mod tests {
         // Pubkeys
         let mut data = vec![solana_pubkey::new_rand(); 5];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(
                     core::ptr::slice_from_raw_parts(
                         data.as_ptr() as *const u8,
@@ -3134,7 +3208,7 @@ mod tests {
         let string = "Gaggablaghblagh!";
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(
                     &raw const *string.as_bytes(),
                     0x100000000,
@@ -3166,7 +3240,7 @@ mod tests {
         prepare_mockup!(invoke_context, program_id, bpf_loader::id());
         let config = Config::default();
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -3182,7 +3256,7 @@ mod tests {
         let string = "Gaggablaghblagh!";
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(
                     &raw const *string.as_bytes(),
                     0x100000000,
@@ -3228,7 +3302,7 @@ mod tests {
         let string = "Gaggablaghblagh!";
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(
                     &raw const *string.as_bytes(),
                     0x100000000,
@@ -3301,7 +3375,7 @@ mod tests {
         invoke_context.mock_set_remaining(cost);
         let config = Config::default();
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -3326,7 +3400,7 @@ mod tests {
         let pubkey = Pubkey::from_str("MoqiU1vryuCGQSxFKA1SZ316JdLEFFhoAu6cKUNk7dN").unwrap();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(bytes_of(&pubkey), 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -3381,7 +3455,8 @@ mod tests {
             let mut $heap =
                 AlignedMemory::<{ HOST_ALIGN }>::zero_filled(MAX_HEAP_FRAME_BYTES as usize);
             let regions = vec![MemoryRegion::new(&mut $heap, ebpf::MM_HEAP_START)];
-            let mapping = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            let mapping =
+                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
             $invoke_context
                 .memory_contexts
                 .set_memory_context_abi_v1(MemoryContext::new(
@@ -3426,7 +3501,8 @@ mod tests {
         };
         let mut heap = AlignedMemory::<{ HOST_ALIGN }>::zero_filled(MAX_HEAP_FRAME_BYTES as usize);
         let regions = vec![MemoryRegion::new(&mut heap, ebpf::MM_HEAP_START)];
-        let mapping = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+        let mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .set_memory_context_abi_v1(MemoryContext::new(
@@ -3549,7 +3625,7 @@ mod tests {
         let ro_va = 0x100000000;
         let rw_va = 0x200000000;
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&bytes_to_hash), ro_va),
                     MemoryRegion::new(bytes_of_slice_mut(&mut hash_result), rw_va),
@@ -3646,7 +3722,7 @@ mod tests {
         let result_va = 0x300000000;
         let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const hash, hash_va),
                     MemoryRegion::new(&raw const signature, signature_va),
@@ -3721,7 +3797,7 @@ mod tests {
         let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
         let mut alt_recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(message_hash.as_ref()), hash_va),
                     MemoryRegion::new(&raw const signature_bytes, signature_va),
@@ -3841,7 +3917,7 @@ mod tests {
         let result_va = 0x300000000;
         let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const hash, hash_va),
                     MemoryRegion::new(bytes_of_slice(signatures.as_flattened()), signatures_va),
@@ -3919,7 +3995,7 @@ mod tests {
         let invalid_bytes_va = 0x200000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const valid_bytes, valid_bytes_va),
                     MemoryRegion::new(&raw const invalid_bytes, invalid_bytes_va),
@@ -3994,7 +4070,7 @@ mod tests {
         let invalid_bytes_va = 0x200000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const valid_bytes, valid_bytes_va),
                     MemoryRegion::new(&raw const invalid_bytes, invalid_bytes_va),
@@ -4080,7 +4156,7 @@ mod tests {
         let result_point_va = 0x500000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&left_point), left_point_va),
                     MemoryRegion::new(bytes_of_slice(&right_point), right_point_va),
@@ -4233,7 +4309,7 @@ mod tests {
         let result_point_va = 0x500000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&left_point), left_point_va),
                     MemoryRegion::new(bytes_of_slice(&right_point), right_point_va),
@@ -4402,7 +4478,7 @@ mod tests {
         let result_point_va = 0x400000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&scalars), scalars_va),
                     MemoryRegion::new(bytes_of_slice(&edwards_points), edwards_points_va),
@@ -4498,7 +4574,7 @@ mod tests {
         let result_point_va = 0x400000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&scalars), scalars_va),
                     MemoryRegion::new(bytes_of_slice(&edwards_points), edwards_points_va),
@@ -4690,7 +4766,7 @@ mod tests {
             let clock_id = Clock::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(bytes_of_mut(&mut got_clock_obj), got_clock_obj_va),
                         MemoryRegion::new(&raw mut got_clock_buf[..], got_clock_buf_va),
@@ -4745,7 +4821,7 @@ mod tests {
             let epochschedule_id = EpochSchedule::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(
                             bytes_of_mut(&mut got_epochschedule_obj),
@@ -4817,7 +4893,7 @@ mod tests {
             let got_fees_va = 0x100000000;
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![MemoryRegion::new(bytes_of_mut(&mut got_fees), got_fees_va)],
                     &config,
                     SBPFVersion::V3,
@@ -4850,7 +4926,7 @@ mod tests {
             let rent_id = Rent::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(bytes_of_mut(&mut got_rent_obj), got_rent_obj_va),
                         MemoryRegion::new(&raw mut got_rent_buf[..], got_rent_buf_va),
@@ -4905,7 +4981,7 @@ mod tests {
             let rewards_id = EpochRewards::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(bytes_of_mut(&mut got_rewards_obj), got_rewards_obj_va),
                         MemoryRegion::new(&raw mut got_rewards_buf[..], got_rewards_buf_va),
@@ -4971,7 +5047,7 @@ mod tests {
             let restart_id = LastRestartSlot::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(bytes_of_mut(&mut got_restart_obj), got_restart_obj_va),
                         MemoryRegion::new(&raw mut got_restart_buf[..], got_restart_buf_va),
@@ -5019,6 +5095,113 @@ mod tests {
         }
     }
 
+    const LEADER_INFO: LeaderInfo = LeaderInfo {
+        identity: Pubkey::new_from_array([1; 32]),
+        vote: Pubkey::new_from_array([2; 32]),
+    };
+    const GET_LEADERS_RESULT_VA: u64 = 0x100000000;
+
+    /// Calls `sol_get_leaders` with room for two entries mapped at
+    /// `GET_LEADERS_RESULT_VA`. Returns the syscall result, the mapped entries
+    /// and the compute units left over.
+    fn call_get_leaders(
+        result_addr: u64,
+        max_len: u64,
+        writable: bool,
+        compute_units: u64,
+    ) -> (Result<u64, Error>, [LeaderInfo; 2], u64) {
+        struct MockCallback {}
+        impl InvokeContextCallback for MockCallback {
+            fn get_leader_info(&self) -> LeaderInfo {
+                LEADER_INFO
+            }
+        }
+
+        let config = Config::default();
+        let sysvar_cache = Arc::<SysvarCache>::default();
+        with_mock_invoke_context!(invoke_context, transaction_context, vec![]);
+        let feature_set = SVMFeatureSet::default();
+        let program_runtime_environments = ProgramRuntimeEnvironments::mock();
+        invoke_context.environment_config = EnvironmentConfig::new(
+            Hash::default(),
+            0,
+            &MockCallback {},
+            &feature_set,
+            &program_runtime_environments,
+            &sysvar_cache,
+        );
+        invoke_context.mock_set_remaining(compute_units);
+
+        let mut entries = [LeaderInfo::default(); 2];
+        let region = if writable {
+            MemoryRegion::new(bytes_of_slice_mut(&mut entries), GET_LEADERS_RESULT_VA)
+        } else {
+            MemoryRegion::new(bytes_of_slice(&entries), GET_LEADERS_RESULT_VA)
+        };
+        let memory_mapping =
+            unsafe { MemoryMapping::from_regions(vec![region], &config, SBPFVersion::V3).unwrap() };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let result = SyscallGetLeaders::rust(&mut invoke_context, result_addr, max_len, 0, 0, 0);
+        let remaining = invoke_context.get_remaining();
+        (result, entries, remaining)
+    }
+
+    // The leader count is returned regardless of `max_len`, and never more than
+    // one entry is written.
+    #[test_case(0, [LeaderInfo::default(), LeaderInfo::default()]; "query length only")]
+    #[test_case(1, [LEADER_INFO, LeaderInfo::default()]; "exact")]
+    #[test_case(2, [LEADER_INFO, LeaderInfo::default()]; "spare room")]
+    #[test_case(u64::MAX, [LEADER_INFO, LeaderInfo::default()]; "max len does not overflow")]
+    fn test_syscall_get_leaders(max_len: u64, expected_entries: [LeaderInfo; 2]) {
+        // The value SIMD-0558 quotes for the default cost table.
+        let (result, entries, remaining) =
+            call_get_leaders(GET_LEADERS_RESULT_VA, max_len, true, 110);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(entries, expected_entries);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn test_syscall_get_leaders_errors() {
+        // Compute units are consumed before the address is looked at.
+        let (result, entries, _) = call_get_leaders(ebpf::MM_INPUT_START, 1, true, 109);
+        assert_matches!(
+            result,
+            Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+        assert_eq!(entries, [LeaderInfo::default(); 2]);
+
+        // The input region is rejected even when nothing would be written.
+        for max_len in [0, 1] {
+            let (result, ..) = call_get_leaders(ebpf::MM_INPUT_START, max_len, true, 110);
+            assert_matches!(
+                result,
+                Result::Err(error) if error.downcast_ref::<SyscallError>().unwrap() == &SyscallError::InvalidPointer
+            );
+        }
+
+        // Unmapped, read-only, and running off the end of the region.
+        let last_byte = GET_LEADERS_RESULT_VA + 2 * size_of::<LeaderInfo>() as u64 - 1;
+        for (result_addr, writable) in
+            [(0, true), (GET_LEADERS_RESULT_VA, false), (last_byte, true)]
+        {
+            let (result, entries, _) = call_get_leaders(result_addr, 1, writable, 110);
+            assert_access_violation!(result, result_addr, size_of::<LeaderInfo>() as u64);
+            assert_eq!(entries, [LeaderInfo::default(); 2]);
+
+            // With nothing to write, the same addresses are never accessed, and
+            // only the base cost is charged.
+            let compute_cost = SVMTransactionExecutionCost::default();
+            let base_cost = compute_cost.sysvar_base_cost + compute_cost.mem_op_base_cost;
+            let (result, _, remaining) = call_get_leaders(result_addr, 0, writable, 1_000);
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(1_000 - remaining, base_cost);
+        }
+    }
+
     #[test_case(false; "partial")]
     #[test_case(true; "full")]
     fn test_syscall_get_stake_history(filled: bool) {
@@ -5058,7 +5241,7 @@ mod tests {
             let history_id = StakeHistory::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw mut got_history_buf[..], got_history_buf_va),
                         MemoryRegion::new(&raw const history_id, history_id_va),
@@ -5122,7 +5305,7 @@ mod tests {
             let hashes_id = SlotHashes::id().to_bytes();
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw mut got_hashes_buf[..], got_hashes_buf_va),
                         MemoryRegion::new(&raw const hashes_id, hashes_id_va),
@@ -5180,7 +5363,7 @@ mod tests {
             // start without the clock sysvar because we expect to hit specific errors before loading it
             with_mock_invoke_context!(invoke_context, transaction_context, vec![]);
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw const clock_id, clock_id_va),
                         MemoryRegion::new(&raw mut got_clock_buf_rw[..], got_clock_buf_rw_va),
@@ -5286,7 +5469,7 @@ mod tests {
                 create_account_shared_data_for_test(&src_clock, solana_clock::SIZE),
             )];
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw const clock_id, clock_id_va),
                         MemoryRegion::new(&raw mut got_clock_buf_rw[..], got_clock_buf_rw_va),
@@ -5376,7 +5559,7 @@ mod tests {
         }
         regions.push(MemoryRegion::new(bytes_of_slice(&mock_slices), SEEDS_VA));
         let memory_mapping =
-            unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -5436,7 +5619,7 @@ mod tests {
 
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const data, SRC_VA),
                     MemoryRegion::new(&raw mut data_buffer[..], DST_VA),
@@ -5557,7 +5740,7 @@ mod tests {
         let mut memory = [0u8; END_OFFSET];
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut memory, VM_BASE_ADDRESS)],
                 &config,
                 SBPFVersion::V3,
@@ -5725,7 +5908,7 @@ mod tests {
         let mut memory = [0u8; END_OFFSET];
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut memory, VM_BASE_ADDRESS)],
                 &config,
                 SBPFVersion::V3,
@@ -6461,7 +6644,7 @@ mod tests {
         };
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of(&params), VADDR_PARAMS),
                     MemoryRegion::new(bytes_of_slice(&base), VADDR_BASE),
@@ -6515,7 +6698,7 @@ mod tests {
         };
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of(&params), VADDR_PARAMS),
                     MemoryRegion::new(bytes_of_slice(&base), VADDR_BASE),
@@ -6570,7 +6753,7 @@ mod tests {
         };
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of(&params), VADDR_PARAMS),
                     MemoryRegion::new(bytes_of_slice_mut(&mut base), VADDR_BASE),
@@ -6618,7 +6801,7 @@ mod tests {
         };
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of(&params), VADDR_PARAMS),
                     MemoryRegion::new(bytes_of_slice(&data), VADDR_DATA),
@@ -6681,7 +6864,7 @@ mod tests {
         let null_pointer_var = std::ptr::null::<Pubkey>() as u64;
 
         let memory_mapping =
-            unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3).unwrap() };
+            unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3).unwrap() };
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
@@ -6745,7 +6928,7 @@ mod tests {
             let memory = [2; 31];
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         // Invalid read-only memory region.
                         MemoryRegion::new(&raw const memory, vote_address_var),
@@ -6773,7 +6956,7 @@ mod tests {
             let vote_address_var = 0x100000000;
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![MemoryRegion::new(
                         bytes_of(&TARGET_VOTE_ADDRESS),
                         vote_address_var,
@@ -6803,7 +6986,7 @@ mod tests {
             let not_a_vote_address = Pubkey::new_unique(); // Not a vote account.
 
             let memory_mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![MemoryRegion::new(
                         bytes_of(&not_a_vote_address),
                         vote_address_var,
@@ -6862,7 +7045,7 @@ mod tests {
         let mut result_mem = vec![0; 4];
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mem[..], 0x100000000),
                     MemoryRegion::new(&raw const mem[..], 0x200000000),
@@ -6895,7 +7078,7 @@ mod tests {
         let mut mem = (0..24).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem[..12], 0x100000000),
                     MemoryRegion::new(&raw mut mem[12..], 0x200000000),
@@ -6923,7 +7106,7 @@ mod tests {
         let mut mem = (0..12).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut mem[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -6948,7 +7131,7 @@ mod tests {
         let mut mem = (0..12).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut mem[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -6975,7 +7158,7 @@ mod tests {
         let mut mem = (0..12).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut mem[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -7001,7 +7184,7 @@ mod tests {
         let mut mem = (0..12).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut mem[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -7022,7 +7205,7 @@ mod tests {
         let mem = (0..12).collect::<Vec<u8>>();
         let config = Config::default();
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const mem[..], 0x100000000)],
                 &config,
                 SBPFVersion::V3,
@@ -7111,7 +7294,7 @@ mod tests {
         let mut result_le_buf = [0u8; 96];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const p1_bytes_be, p1_be_va),
                     MemoryRegion::new(&raw const p2_bytes_be, p2_be_va),
@@ -7225,7 +7408,7 @@ mod tests {
         let mut result_le_buf = [0u8; 96];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const sub_p1_be, p1_be_va),
                     MemoryRegion::new(&raw const sub_p2_be, p2_be_va),
@@ -7334,7 +7517,7 @@ mod tests {
         let mut result_le_buf = [0u8; 96];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mul_scalar_be, scalar_be_va),
                     MemoryRegion::new(&raw const mul_point_be, point_be_va),
@@ -7480,7 +7663,7 @@ mod tests {
         let mut result_le_buf = [0u8; 192];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const p1_bytes_be, p1_be_va),
                     MemoryRegion::new(&raw const p2_bytes_be, p2_be_va),
@@ -7626,7 +7809,7 @@ mod tests {
         let mut result_le_buf = [0u8; 192];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const sub_p1_be, p1_be_va),
                     MemoryRegion::new(&raw const sub_p2_be, p2_be_va),
@@ -7756,7 +7939,7 @@ mod tests {
         let mut result_le_buf = [0u8; 192];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mul_scalar_be, scalar_be_va),
                     MemoryRegion::new(&raw const mul_point_be, point_be_va),
@@ -7872,7 +8055,7 @@ mod tests {
         let mut result_buf = [0u8; 576]; // GT size
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const g1_bytes, g1_va),
                     MemoryRegion::new(&raw const g2_bytes, g2_va),
@@ -7971,7 +8154,7 @@ mod tests {
         let mut result_buf = [0u8; 576]; // GT size
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const g1_bytes, g1_va),
                     MemoryRegion::new(&raw const g2_bytes, g2_va),
@@ -8044,7 +8227,7 @@ mod tests {
         let mut result_le_buf = [0u8; 96];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const compressed_be, input_be_va),
                     MemoryRegion::new(&raw mut result_be_buf, result_be_va),
@@ -8148,7 +8331,7 @@ mod tests {
         let mut result_le_buf = [0u8; 192];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const compressed_be, input_be_va),
                     MemoryRegion::new(&raw mut result_be_buf, result_be_va),
@@ -8221,7 +8404,7 @@ mod tests {
         let point_le_va = 0x200000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const point_bytes_be, point_be_va),
                     MemoryRegion::new(&raw const point_bytes_le, point_le_va),
@@ -8302,7 +8485,7 @@ mod tests {
         let point_le_va = 0x200000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const point_bytes_be, point_be_va),
                     MemoryRegion::new(&raw const point_bytes_le, point_le_va),
@@ -8388,7 +8571,7 @@ mod tests {
         let invalid_le_va = 0x400000000;
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const point_bytes_be, point_be_va),
                     MemoryRegion::new(&raw const point_bytes_le, point_le_va),
@@ -8502,7 +8685,7 @@ mod tests {
         let mut result_le_buf = [0u8; 64];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const compressed_be, input_be_va),
                     MemoryRegion::new(&raw mut result_be_buf, result_be_va),
@@ -8622,7 +8805,7 @@ mod tests {
         let mut result_le_buf = [0u8; 64];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const p1_bytes_be, p1_be_va),
                     MemoryRegion::new(&raw const p2_bytes_be, p2_be_va),
@@ -8742,7 +8925,7 @@ mod tests {
         let mut result_le_buf = [0u8; 64];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const p1_bytes_be, p1_be_va),
                     MemoryRegion::new(&raw const p2_bytes_be, p2_be_va),
@@ -8868,7 +9051,7 @@ mod tests {
         let mut result_le_buf = [0u8; 64];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mul_scalar_be, scalar_be_va),
                     MemoryRegion::new(&raw const mul_point_be, point_be_va),
@@ -9040,7 +9223,7 @@ mod tests {
         let mut result_le_buf = [0u8; 64];
 
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&scalars_be), scalars_be_va),
                     MemoryRegion::new(bytes_of_slice(&points_be), points_be_va),
@@ -9251,7 +9434,7 @@ mod tests {
         let ro_va = 0x100000000;
         let rw_va = 0x200000000;
         let memory_mapping = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(bytes_of_slice(&bytes_to_hash), ro_va),
                     MemoryRegion::new(bytes_of_slice_mut(&mut hash_result), rw_va),

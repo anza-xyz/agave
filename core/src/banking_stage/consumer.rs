@@ -7,11 +7,9 @@ use {
         qos_service::QosService,
         scheduler_messages::MaxAge,
     },
+    crate::transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     solana_measure::measure_us,
-    solana_poh::{
-        poh_recorder::PohRecorderError,
-        transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
-    },
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
         bank::{
             Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
@@ -36,7 +34,7 @@ pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
 
-const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
+pub(crate) const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
@@ -420,7 +418,7 @@ impl Consumer {
             bank.entry_bytes_budget()
                 .reserve(entry_bytes)
                 .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::RecordRejected,
+                    EntryBytesReserveError::ExceedsBankLimit => PohRecorderError::RecordRejected,
                 });
         let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
             self.transaction_recorder
@@ -561,7 +559,10 @@ impl Consumer {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+            record_channels::{RecordReceiver, record_channels},
+        },
         agave_reserved_account_keys::ReservedAccountKeys,
         crossbeam_channel::bounded,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
@@ -585,7 +586,6 @@ mod tests {
         },
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_nonce_account::verify_nonce_account,
-        solana_poh::record_channels::{RecordReceiver, record_channels},
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank_forks::BankForks,
@@ -1426,8 +1426,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_write_persist_loaded_addresses() {
+    #[test_case(false; "allow_tx_v0")]
+    #[test_case(true; "remove_tx_v0")]
+    fn test_write_persist_loaded_addresses(remove_transaction_v0: bool) {
         let (transaction_status_sender, transaction_status_receiver) = bounded(1024);
         let tss = Some(TransactionStatusSender {
             sender: transaction_status_sender,
@@ -1446,7 +1447,10 @@ mod tests {
         let address_table_state = generate_new_address_lookup_table(None, 2);
         store_address_lookup_table(&bank, address_table_key, address_table_state);
 
-        let new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        let mut new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        if !remove_transaction_v0 {
+            new_bank.deactivate_feature(&agave_feature_set::remove_transaction_v0::id());
+        }
         let bank = bank_forks
             .write()
             .unwrap()
@@ -1478,6 +1482,7 @@ mod tests {
             MessageHash::Compute,
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
+            bank.get_transaction_account_lock_limits(),
         )
         .unwrap();
         let batch_transactions_inner = [&sanitized_tx]
@@ -1487,8 +1492,22 @@ mod tests {
 
         bank.transfer(1, &mint_keypair, &keypair.pubkey()).unwrap();
 
-        let _ = consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
+        let output =
+            consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
         drop(consumer); // drop/disconnect transaction_status_sender
+
+        if remove_transaction_v0 {
+            assert_matches!(
+                output
+                    .execute_and_commit_transactions_output
+                    .commit_transactions_result
+                    .as_deref(),
+                Ok([CommitTransactionDetails::NotCommitted(
+                    TransactionError::UnsupportedVersion
+                )])
+            );
+            return;
+        }
 
         let status_messages = transaction_status_receiver.into_iter().collect::<Vec<_>>();
         assert_eq!(status_messages.len(), 1);

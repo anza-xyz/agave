@@ -44,7 +44,8 @@ use {
     solana_signature::Signature,
     solana_storage_bigtable::CredentialType,
     solana_transaction_status::{
-        ConfirmedBlock, EntrySummary, UiTransactionEncoding, VersionedConfirmedBlock,
+        ConfirmedBlock, EntrySummary, TransactionBinaryEncoding, UiTransactionEncoding,
+        VersionedConfirmedBlock,
     },
     std::{
         cmp::min,
@@ -677,7 +678,12 @@ async fn confirm(
                 let decoded_tx = confirmed_tx.get_transaction();
                 let encoded_tx_with_meta = confirmed_tx
                     .tx_with_meta
-                    .encode(UiTransactionEncoding::Json, Some(0), true)
+                    .encode(
+                        UiTransactionEncoding::Json,
+                        TransactionBinaryEncoding::Base58,
+                        Some(0),
+                        true,
+                    )
                     .map_err(|_| "Failed to encode transaction in block".to_string())?;
                 transaction = Some(CliTransaction {
                     transaction: encoded_tx_with_meta.transaction,

@@ -32,6 +32,9 @@ use {
 
 pub(crate) mod vote_reward;
 
+#[cfg(feature = "dev-context-only-utils")]
+pub use vote_reward::increment_credits;
+
 #[derive(Debug, Error)]
 pub enum BankFooterError {
     #[error("calc vote rewards updating vote states failed with \"{0}\"")]

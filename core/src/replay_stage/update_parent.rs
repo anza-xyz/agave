@@ -7,8 +7,10 @@ use {
             DeadSlotLogLevel, DeadSlotNotifications, mark_hard_dead_slot,
             mark_hard_dead_slot_notifications,
         },
+        events::SlotEvent,
     },
     crate::consensus::progress_map::{DeadSlotReason, ProgressMap},
+    agave_event_system::publisher::Publisher,
     agave_votor_messages::consensus_message::BlockId,
     solana_clock::Slot,
     solana_entry::block_component::VersionedUpdateParent,
@@ -50,6 +52,33 @@ fn update_parent_replay_offset(slot: Slot, slot_meta: &SlotMeta, root: Slot) -> 
     }
     let parent_slot = slot_meta.parent_slot?;
     (root <= parent_slot && parent_slot < slot).then_some(u64::from(slot_meta.replay_fec_set_index))
+}
+
+/// Whether `bank` was created on the parent that the UpdateParent recorded in
+/// `slot_meta` switches to, i.e. it was already restarted from the UpdateParent.
+fn is_restarted_from_update_parent(bank: &Bank, slot_meta: &SlotMeta) -> bool {
+    let parent_slot = bank.parent_slot();
+
+    slot_meta.has_update_parent()
+        && slot_meta.parent_slot == Some(parent_slot)
+        // Genesis doesn't have a block id.
+        && (parent_slot == 0 || bank.parent_block_id() == Some(slot_meta.parent_block_id))
+}
+
+/// Whether replay still has to restart `bank` from the UpdateParent recorded in
+/// blockstore: the UpdateParent is usable and `bank` was not yet recreated on
+/// its parent.
+pub(super) fn awaits_update_parent_restart(
+    blockstore: &Blockstore,
+    bank: &Bank,
+    root: Slot,
+) -> bool {
+    let slot = bank.slot();
+    let Some(slot_meta) = blockstore.meta(slot).expect("Blockstore should not fail") else {
+        return false;
+    };
+    update_parent_replay_offset(slot, &slot_meta, root).is_some()
+        && !is_restarted_from_update_parent(bank, &slot_meta)
 }
 
 /// Decide whether a newly discovered child bank should replay from the
@@ -119,6 +148,7 @@ fn try_restart_slot_from_update_parent(
     source: TransactionHistoryPurgeSource,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     if blockstore.is_dead(slot) {
         return Ok(false);
@@ -139,6 +169,9 @@ fn try_restart_slot_from_update_parent(
     if bank.is_none() && !progress.contains_key(&slot) {
         return Ok(false);
     }
+    // A bank whose replay was cancelled is cleared too: its cancellation was decided from its
+    // parent before the UpdateParent, so the bank recreated on the new parent is decided again.
+    // Clearing waits for its in-flight execution, which is rare enough to accept.
     if bank.as_ref().is_some_and(|bank| {
         !bank.should_replay_from_blockstore()
             || !bank.feature_set.snapshot().alpenglow_fast_leader_handover
@@ -169,8 +202,16 @@ fn try_restart_slot_from_update_parent(
             if failed_index == replay_fec_set_index
     );
 
+    // Replay normally restarts a bank that is at the boundary when it reaches the UpdateParent
+    // marker, but a cancelled bank is never replayed again. So unless it is the bank already
+    // recreated on the new parent, it is restarted here.
+    let cancelled_before_restart = bank.as_ref().is_some_and(|bank| {
+        bank.is_replay_cancel_requested() && !is_restarted_from_update_parent(bank, &slot_meta)
+    });
     if current_num_shreds > replay_fec_set_index
-        || (current_num_shreds == replay_fec_set_index && !failed_at_replay_fec_set_index)
+        || (current_num_shreds == replay_fec_set_index
+            && !failed_at_replay_fec_set_index
+            && !cancelled_before_restart)
     {
         return Ok(false);
     }
@@ -194,6 +235,7 @@ fn try_restart_slot_from_update_parent(
                 TransactionHistoryPurgeInput::ReplayStage,
             )
         }),
+        slot_event_publisher,
     )?;
     if let Some(cleared_bank_id) = cleared_bank_id {
         let update_parent = UpdateParentInfo::from_slot_meta(slot, &slot_meta)
@@ -228,6 +270,7 @@ pub(super) fn process_soft_dead_slots(
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     let soft_dead_slots = progress
         .iter()
@@ -269,6 +312,7 @@ pub(super) fn process_soft_dead_slots(
                 TransactionHistoryPurgeSource::SoftDeadSlot,
                 entry_notification_sender,
                 transaction_status_sender,
+                slot_event_publisher,
             )?;
             continue;
         }
@@ -316,6 +360,7 @@ pub(super) fn handle_update_parent_interrupts(
     update_parent_receiver: &UpdateParentReceiver,
     entry_notification_sender: Option<&EntryNotifierSender>,
     transaction_status_sender: Option<&TransactionStatusSender>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<(), ReplayStageError> {
     while let Ok(signal) = update_parent_receiver.try_recv() {
         try_restart_slot_from_update_parent(
@@ -328,6 +373,7 @@ pub(super) fn handle_update_parent_interrupts(
             TransactionHistoryPurgeSource::UpdateParentSignal,
             entry_notification_sender,
             transaction_status_sender,
+            slot_event_publisher,
         )?;
     }
     Ok(())
@@ -344,6 +390,7 @@ pub(super) fn handle_abandoned_bank(
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
     async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+    slot_event_publisher: &mut Publisher<SlotEvent>,
 ) -> Result<bool, ReplayStageError> {
     bank.clear_accounts_lt_hash_async_progress_is_at_end();
     // Handle UpdateParent marker during fast leader handover. The leader
@@ -414,6 +461,7 @@ pub(super) fn handle_abandoned_bank(
                     TransactionHistoryPurgeInput::ReplayStage,
                 )
             }),
+        slot_event_publisher,
     )?;
 
     notify_entry_update_parent(

@@ -3,7 +3,7 @@ use {
     agave_votor::{
         event::VotorEvent, vote_history::VoteHistory, vote_history_storage::VoteHistoryStorage,
     },
-    crossbeam_channel::Sender,
+    crossbeam_channel::{Sender, bounded},
     jsonrpc_core::{BoxFuture, ErrorCode, MetaIoHandler, Metadata, Result},
     jsonrpc_core_client::{RpcError, transports::ipc},
     jsonrpc_derive::rpc,
@@ -1062,17 +1062,43 @@ impl AdminRpcImpl {
             post_init
                 .cluster_info
                 .set_keypair(Arc::new(identity_keypair));
+            let (sender, receiver) = bounded(1);
             post_init
                 .votor_event_sender
-                .send(VotorEvent::SetIdentity)
+                .send(VotorEvent::SetIdentity(sender))
                 .map_err(|err| jsonrpc_core::error::Error {
                     code: ErrorCode::InternalError,
                     message: format!("Failed to send SetIdentity event: {err}").to_string(),
                     data: None,
                 })?;
-
-            warn!("Identity set to {new_identity}");
-            Ok(())
+            match receiver.recv() {
+                Ok(Ok(())) => {
+                    warn!("Identity set to {new_identity}");
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    error!("Setting identity to {new_identity} failed with {err}.");
+                    Err(jsonrpc_core::error::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!("Votor failed to set identity to {new_identity}: {err}"),
+                        data: None,
+                    })
+                }
+                Err(_) => {
+                    error!(
+                        "Did not receive ack of setting identity to {new_identity}. It probably \
+                         failed."
+                    );
+                    Err(jsonrpc_core::error::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "Votor did not acknowledge setting identity to {new_identity}. It \
+                             probably failed."
+                        ),
+                        data: None,
+                    })
+                }
+            }
         })
     }
 }
@@ -1372,6 +1398,23 @@ mod tests {
         assert_eq!(*block_user_agent_override.read().unwrap(), None);
     }
 
+    /// Plays the Votor event loop's part in `set_identity`: answers the first event,
+    /// which must be `SetIdentity`, with `result`.
+    fn spawn_set_identity_responder(
+        votor_event_receiver: crossbeam_channel::Receiver<VotorEvent>,
+        result: std::result::Result<(), String>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let event = votor_event_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Failed to receive SetIdentity event");
+            let VotorEvent::SetIdentity(ack_sender) = event else {
+                panic!("Expected a SetIdentity event");
+            };
+            ack_sender.send(result).unwrap();
+        })
+    }
+
     // This test checks that the rpc call to `set_identity` works a expected with
     // Bank but without validator.
     #[test]
@@ -1380,6 +1423,7 @@ mod tests {
         let rpc = RpcHandler::start_with_config(TestConfig {
             votor_event_sender: Some(votor_event_sender),
         });
+        let responder = spawn_set_identity_responder(votor_event_receiver, Ok(()));
 
         let RpcHandler { io, meta, .. } = rpc;
 
@@ -1416,10 +1460,73 @@ mod tests {
             actual_validator_id,
             expected_validator_id.pubkey().to_string()
         );
-        let event = votor_event_receiver
-            .recv()
-            .expect("Failed to receive SetIdentity event");
-        assert_matches!(event, VotorEvent::SetIdentity);
+        responder.join().unwrap();
+    }
+
+    // Checks that `set_identity` returns an error when Votor fails to switch identity.
+    #[test]
+    fn test_set_identity_returns_error_when_votor_fails() {
+        let (votor_event_sender, votor_event_receiver) = bounded(1024);
+        let rpc = RpcHandler::start_with_config(TestConfig {
+            votor_event_sender: Some(votor_event_sender),
+        });
+        let responder = spawn_set_identity_responder(
+            votor_event_receiver,
+            Err("vote history flush failed".to_string()),
+        );
+
+        let RpcHandler { io, meta, .. } = rpc;
+        let validator_id_bytes = format!("{:?}", Keypair::new().to_bytes());
+        let set_id_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
+        );
+        let response = io.handle_request_sync(&set_id_request, meta);
+        let parsed_response: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+        responder.join().unwrap();
+
+        assert!(parsed_response.get("result").is_none());
+        assert_eq!(
+            parsed_response["error"]["code"],
+            Value::from(ErrorCode::InternalError.code())
+        );
+        let message = parsed_response["error"]["message"]
+            .as_str()
+            .expect("Expected an error message");
+        assert!(message.contains("vote history flush failed"), "{message}");
+    }
+
+    // Checks that `set_identity` returns an error when Votor drops the ack channel
+    // without answering.
+    #[test]
+    fn test_set_identity_returns_error_without_votor_ack() {
+        let (votor_event_sender, votor_event_receiver) = bounded(1024);
+        let rpc = RpcHandler::start_with_config(TestConfig {
+            votor_event_sender: Some(votor_event_sender),
+        });
+        let responder = thread::spawn(move || {
+            let event = votor_event_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Failed to receive SetIdentity event");
+            assert_matches!(event, VotorEvent::SetIdentity(_));
+            // Dropping the event drops the ack sender unanswered.
+        });
+
+        let RpcHandler { io, meta, .. } = rpc;
+        let validator_id_bytes = format!("{:?}", Keypair::new().to_bytes());
+        let set_id_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
+        );
+        let response = io.handle_request_sync(&set_id_request, meta);
+        let parsed_response: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+        responder.join().unwrap();
+
+        assert!(parsed_response.get("result").is_none());
+        assert_eq!(
+            parsed_response["error"]["code"],
+            Value::from(ErrorCode::InternalError.code())
+        );
     }
 
     #[test]

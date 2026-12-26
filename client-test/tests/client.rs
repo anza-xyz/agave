@@ -35,7 +35,8 @@ use {
     solana_test_validator::TestValidator,
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::{
-        BlockEncodingOptions, ConfirmedBlock, TransactionDetails, UiTransactionEncoding,
+        BlockEncodingOptions, ConfirmedBlock, TransactionBinaryEncoding, TransactionDetails,
+        UiTransactionEncoding,
     },
     std::{
         collections::HashSet,
@@ -303,6 +304,7 @@ fn test_block_subscription() {
                 .encode_with_options(
                     UiTransactionEncoding::Json,
                     BlockEncodingOptions {
+                        instruction_data_encoding: TransactionBinaryEncoding::Base58,
                         transaction_details: TransactionDetails::Signatures,
                         show_rewards: false,
                         max_supported_transaction_version: None,

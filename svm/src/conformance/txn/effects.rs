@@ -25,6 +25,8 @@ pub struct TxnEffects {
     pub rollback_accounts: Vec<(Pubkey, Account)>,
     pub return_data: Vec<u8>,
     pub executed_units: u64,
+    #[cfg(feature = "conformance")]
+    pub depleted_units: u64,
     pub fee_details: FeeDetails,
     pub loaded_accounts_data_size: u64,
     pub logs: Vec<String>,
@@ -40,6 +42,8 @@ impl TxnEffects {
             rollback_accounts: vec![],
             return_data: vec![],
             executed_units: 0,
+            #[cfg(feature = "conformance")]
+            depleted_units: 0,
             fee_details: FeeDetails::new(0, 0),
             loaded_accounts_data_size: 0,
             logs: vec![],
@@ -141,6 +145,7 @@ impl From<TxnEffects> for ProtoTxnResult {
             custom_error,
             return_data_hash: fd_hash_or_zero(&value.return_data),
             executed_units: value.executed_units,
+            depleted_units: value.depleted_units,
             fee_details,
             loaded_accounts_data_size: value.loaded_accounts_data_size,
             modified_accounts,

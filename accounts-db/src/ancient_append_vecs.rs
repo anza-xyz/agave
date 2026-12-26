@@ -19,7 +19,7 @@ use {
     solana_clock::Slot,
     solana_measure::measure_us,
     std::{
-        collections::{HashMap, VecDeque},
+        collections::VecDeque,
         num::{NonZeroU64, Saturating},
         sync::{Arc, atomic::Ordering},
     },
@@ -253,7 +253,7 @@ impl AncientSlotInfos {
 #[derive(Debug, Default)]
 struct WriteAncientAccounts<'a> {
     /// 'ShrinkInProgress' instances created by starting a shrink operation
-    shrinks_in_progress: HashMap<Slot, ShrinkInProgress<'a>>,
+    shrinks_in_progress: ahash::HashMap<Slot, ShrinkInProgress<'a>>,
 
     metrics: SquashStatsSub,
 }

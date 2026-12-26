@@ -732,6 +732,7 @@ mod tests {
     use {
         super::*,
         crate::block_component::{BlockComponent, ParsedBlockComponent},
+        agave_feature_set::FeatureSet,
         agave_reserved_account_keys::ReservedAccountKeys,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         bytes::Bytes,
@@ -745,7 +746,10 @@ mod tests {
         },
         solana_perf::test_tx::test_tx,
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::{ReplayTransaction, RuntimeTransaction},
+        solana_runtime_transaction::{
+            runtime_transaction::{ReplayTransaction, RuntimeTransaction},
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_sha256_hasher::hash,
         solana_signature::Signature,
         solana_signer::Signer,
@@ -852,6 +856,9 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled(),
+                    )),
                 )
             }
         };
@@ -886,6 +893,9 @@ mod tests {
                     statically_loaded,
                     None,
                     &ReservedAccountKeys::empty_key_set(),
+                    TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                        &FeatureSet::all_enabled(),
+                    )),
                 )
             };
         let txs =

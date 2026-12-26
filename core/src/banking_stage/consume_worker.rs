@@ -201,6 +201,7 @@ pub(crate) mod external {
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         arrayvec::ArrayVec,
+        rts_alloc::MAX_ALLOC_SIZE,
         solana_cost_model::cost_model::CostModel,
         solana_runtime::bank::Bank,
         solana_runtime_transaction::{
@@ -603,23 +604,30 @@ pub(crate) mod external {
             bank: &Bank,
             transaction_account_lock_limits: TransactionAccountLockLimits,
         ) -> Result<(Tx, MaxAge), PacketHandlingError> {
-            translate_to_runtime_view(transaction_ptr, bank, transaction_account_lock_limits).map(
-                |(view, deactivation_slot)| {
-                    (
-                        view,
-                        MaxAge {
-                            sanitized_epoch: bank.epoch(),
-                            alt_invalidation_slot: deactivation_slot,
-                        },
-                    )
-                },
+            let remove_transaction_v0 = bank.feature_set.snapshot().remove_transaction_v0;
+            translate_to_runtime_view(
+                transaction_ptr,
+                bank,
+                transaction_account_lock_limits,
+                remove_transaction_v0,
             )
+            .map(|(view, deactivation_slot)| {
+                (
+                    view,
+                    MaxAge {
+                        sanitized_epoch: bank.epoch(),
+                        alt_invalidation_slot: deactivation_slot,
+                    },
+                )
+            })
         }
 
         /// Returns `true` if a message is valid and can be processed.
         fn validate_message(message: &PackToExecutionWorkerMessage) -> bool {
-            message.batch.num_transactions > 0
-                && usize::from(message.batch.num_transactions) <= MAX_TRANSACTIONS_PER_MESSAGE
+            let num_transactions = usize::from(message.batch.num_transactions);
+            num_transactions > 0
+                && num_transactions <= MAX_TRANSACTIONS_PER_MESSAGE
+                && num_transactions * size_of::<ExecutionResponse>() <= MAX_ALLOC_SIZE
                 && Self::validate_message_flags(message.flags)
         }
 
@@ -677,6 +685,9 @@ pub(crate) mod external {
                 PacketHandlingError::ALTResolution => {
                     not_included_reasons::ADDRESS_LOOKUP_TABLE_NOT_FOUND
                 }
+                PacketHandlingError::UnsupportedVersion => {
+                    not_included_reasons::UNSUPPORTED_VERSION
+                }
                 _ => not_included_reasons::SANITIZE_FAILURE,
             }
         }
@@ -731,7 +742,11 @@ pub(crate) mod external {
     mod tests {
         use {
             super::*,
-            crate::banking_stage::{committer::Committer, tests::create_slow_genesis_config},
+            crate::{
+                banking_stage::{committer::Committer, tests::create_slow_genesis_config},
+                record_channels::{RecordReceiver, record_channels},
+                transaction_recorder::TransactionRecorder,
+            },
             agave_scheduler_bindings::{SharableTransactionBatchRegion, processed_codes},
             agave_scheduler_handshake::{
                 AgaveSimulateWorkerSession, ClientLogon, ClientSimulateWorkerSession,
@@ -743,15 +758,12 @@ pub(crate) mod external {
             solana_keypair::Keypair,
             solana_leader_schedule::SlotLeader,
             solana_ledger::genesis_utils::GenesisConfigInfo,
-            solana_poh::{
-                record_channels::{RecordReceiver, record_channels},
-                transaction_recorder::TransactionRecorder,
-            },
+            solana_message::{VersionedMessage, v0},
             solana_pubkey::Pubkey,
             solana_runtime::bank_forks::BankForks,
             solana_signer::Signer,
             solana_system_transaction::transfer,
-            solana_transaction::TransactionError,
+            solana_transaction::{TransactionError, versioned::VersionedTransaction},
             std::{
                 assert_matches,
                 sync::{RwLock, atomic::AtomicBool},
@@ -1032,6 +1044,7 @@ pub(crate) mod external {
                         &simple_tx[..],
                         &bank,
                         bank.get_transaction_account_lock_limits(),
+                        true,
                     )
                     .ok()
                     .unwrap()
@@ -1138,6 +1151,7 @@ pub(crate) mod external {
                 &simple_tx[..],
                 &bank,
                 bank.get_transaction_account_lock_limits(),
+                true,
             )
             .ok()
             .unwrap()
@@ -1235,6 +1249,12 @@ pub(crate) mod external {
                     &PacketHandlingError::ALTResolution
                 ),
                 not_included_reasons::ADDRESS_LOOKUP_TABLE_NOT_FOUND
+            );
+            assert_eq!(
+                ExternalWorker::reason_from_packet_handling_error(
+                    &PacketHandlingError::UnsupportedVersion
+                ),
+                not_included_reasons::UNSUPPORTED_VERSION
             );
         }
 
@@ -1486,6 +1506,62 @@ pub(crate) mod external {
             assert_eq!(test_frame.bank.get_balance(&recipient), 0);
 
             test_frame.free_batch(batch);
+        }
+
+        #[test_case(false; "allow_tx_v0")]
+        #[test_case(true; "remove_tx_v0")]
+        fn test_run_execute_tx_v0(remove_transaction_v0: bool) {
+            let mut test_frame = if remove_transaction_v0 {
+                setup_external_test_frame()
+            } else {
+                setup_external_test_frame_disable_features(&[
+                    agave_feature_set::remove_transaction_v0::id(),
+                ])
+            };
+            test_frame.enable_execution();
+
+            let payer = test_frame.mint_keypair.pubkey();
+            let recipient = Pubkey::new_unique();
+            let message = v0::Message::try_compile(
+                &payer,
+                &[solana_system_interface::instruction::transfer(
+                    &payer, &recipient, 1,
+                )],
+                &[],
+                test_frame.bank.confirmed_last_blockhash(),
+            )
+            .unwrap();
+            let transaction = VersionedTransaction::try_new(
+                VersionedMessage::V0(message),
+                &[&test_frame.mint_keypair],
+            )
+            .unwrap();
+            let batch = test_frame.allocate_batch(&[wincode::serialize(&transaction).unwrap()]);
+
+            test_frame.send_message(PackToExecutionWorkerMessage {
+                flags: 0,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(response.processed_code, processed_codes::PROCESSED);
+            let responses = test_frame.execution_responses(&response.responses);
+            assert_eq!(responses.len(), 1);
+            test_frame.free_batch(batch);
+
+            if remove_transaction_v0 {
+                assert_eq!(
+                    responses[0].not_included_reason,
+                    not_included_reasons::UNSUPPORTED_VERSION
+                );
+                assert_eq!(test_frame.bank.get_balance(&recipient), 0);
+                return;
+            }
+
+            assert_eq!(responses[0].not_included_reason, not_included_reasons::NONE);
+            assert_eq!(responses[0].execution_status, execution_statuses::SUCCESS);
+            assert_eq!(test_frame.bank.get_balance(&recipient), 1);
         }
 
         #[test]
@@ -2315,11 +2391,16 @@ impl ConsumeWorkerTransactionErrorMetrics {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::{
-            committer::Committer,
-            scheduler_messages::{MaxAge, TransactionBatchId},
-            tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::{
+                committer::Committer,
+                scheduler_messages::{MaxAge, TransactionBatchId},
+                tests::{create_slow_genesis_config, sanitize_transactions},
+            },
+            record_channels::{RecordReceiver, record_channels},
+            transaction_recorder::TransactionRecorder,
         },
+        agave_feature_set::FeatureSet,
         crossbeam_channel::bounded,
         solana_clock::Slot,
         solana_genesis_config::GenesisConfig,
@@ -2330,13 +2411,12 @@ mod tests {
             AddressLookupTableAccount, SimpleAddressLoader, VersionedMessage,
             v0::{self, LoadedAddresses},
         },
-        solana_poh::{
-            record_channels::{RecordReceiver, record_channels},
-            transaction_recorder::TransactionRecorder,
-        },
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::BankForks},
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_signer::Signer,
         solana_svm_transaction::svm_message::SVMMessage,
         solana_system_interface::instruction as system_instruction,
@@ -2350,6 +2430,7 @@ mod tests {
             collections::HashSet,
             sync::{RwLock, atomic::AtomicBool},
         },
+        test_case::test_case,
     };
 
     // Helper struct to create tests that hold channels, files, etc.
@@ -2370,11 +2451,23 @@ mod tests {
         TestFrame,
         ConsumeWorker<RuntimeTransaction<SanitizedTransaction>>,
     ) {
+        setup_test_frame_disable_features(&[])
+    }
+
+    fn setup_test_frame_disable_features(
+        feature_ids: &[Pubkey],
+    ) -> (
+        TestFrame,
+        ConsumeWorker<RuntimeTransaction<SanitizedTransaction>>,
+    ) {
         let GenesisConfigInfo {
-            genesis_config,
+            mut genesis_config,
             mint_keypair,
             ..
         } = create_slow_genesis_config(10_000);
+        for feature_id in feature_ids {
+            genesis_config.accounts.remove(feature_id);
+        }
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         // Warp to next epoch for MaxAge tests.
         let bank = Bank::new_from_parent(
@@ -2748,9 +2841,14 @@ mod tests {
         let _ = worker_thread.join().unwrap();
     }
 
-    #[test]
-    fn test_worker_ttl() {
-        let (mut test_frame, worker) = setup_test_frame();
+    #[test_case(false; "allow_tx_v0")]
+    #[test_case(true; "remove_tx_v0")]
+    fn test_worker_ttl(remove_transaction_v0: bool) {
+        let (mut test_frame, worker) = if remove_transaction_v0 {
+            setup_test_frame()
+        } else {
+            setup_test_frame_disable_features(&[agave_feature_set::remove_transaction_v0::id()])
+        };
         let TestFrame {
             mint_keypair,
             genesis_config,
@@ -2810,6 +2908,9 @@ mod tests {
                 MessageHash::Compute,
                 loader,
                 &HashSet::default(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap()
         };
@@ -2872,6 +2973,15 @@ mod tests {
 
         let consumed = consumed_receiver.recv().unwrap();
         assert_eq!(consumed.retryable_indexes, Vec::new());
+
+        if remove_transaction_v0 {
+            // no v0 transactions are committed. 6 for initial funding
+            assert_eq!(bank.transaction_count(), 6 + 3);
+            drop(test_frame);
+            let _ = worker_thread.join().unwrap();
+            return;
+        }
+
         // all but one succeed. 6 for initial funding
         assert_eq!(bank.transaction_count(), 6 + 5);
 

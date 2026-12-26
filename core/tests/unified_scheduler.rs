@@ -107,6 +107,7 @@ fn test_scheduler_waited_by_drop_bank_service() {
         Some(root),
         &drop_bank_sender1,
         |_| {},
+        |_| {},
     );
 
     // Receive pruned banks from the root change above

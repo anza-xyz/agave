@@ -2,10 +2,10 @@
 //! Receive and processes votes from validators
 
 pub mod handler;
+pub(crate) mod v4;
 
 pub use solana_vote_interface::state::{vote_state_versions::*, *};
 use {
-    crate::vote_state::handler::VoteStateVersionsInline,
     handler::VoteStateHandler,
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
@@ -22,6 +22,10 @@ use {
     },
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
     std::collections::HashSet,
+    v4::{
+        VoteStateVersionsInline, deserialize_into_v4, init_v4_account,
+        init_v4_account_with_collectors,
+    },
 };
 
 fn get_vote_state_handler_checked(
@@ -34,16 +38,7 @@ fn get_vote_state_handler_checked(
     let version = u32::from_le_bytes(*version_bytes);
     match version {
         1..=3 => {
-            // New flow after v4 feature gate activation:
-            // 1. Deserialize as `VoteStateVersions`
-            // 2. Check for uninitialized
-            // 3. Convert
-            let versioned = VoteStateVersionsInline::deserialize(data)?;
-            if versioned.is_uninitialized() {
-                return Err(InstructionError::UninitializedAccount);
-            }
-            let vote_state =
-                handler::try_convert_to_vote_state_v4(versioned, vote_account.get_key())?;
+            let vote_state = deserialize_into_v4(vote_account)?;
             Ok(VoteStateHandler::new_v4(vote_state))
         }
         _ => Err(InstructionError::InvalidAccountData),
@@ -74,23 +69,20 @@ where
             let authorized_withdrawer_signer =
                 verify_authorized_signer(vote_state.authorized_withdrawer(), signers).is_ok();
 
-            vote_state.set_new_authorized_voter(
-                authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
-                None,
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
-            )?;
+            let current_epoch = clock.epoch;
+            let target_epoch = clock
+                .leader_schedule_epoch
+                .checked_add(1)
+                .ok_or(InstructionError::InvalidAccountData)?;
+
+            let epoch_authorized_voter =
+                vote_state.get_and_update_authorized_voter(current_epoch)?;
+            // current authorized withdrawer or authorized voter must say "yay"
+            if !authorized_withdrawer_signer {
+                verify_authorized_signer(&epoch_authorized_voter, signers)?;
+            }
+
+            vote_state.set_new_authorized_voter(authorized, target_epoch, None)?;
         }
         VoteAuthorize::Withdrawer => {
             // current authorized withdrawer must say "yay"
@@ -108,22 +100,23 @@ where
                 consume_pop_compute_units,
             )?;
 
+            let current_epoch = clock.epoch;
+            let target_epoch = clock
+                .leader_schedule_epoch
+                .checked_add(1)
+                .ok_or(InstructionError::InvalidAccountData)?;
+
+            let epoch_authorized_voter =
+                vote_state.get_and_update_authorized_voter(current_epoch)?;
+            // current authorized withdrawer or authorized voter must say "yay"
+            if !authorized_withdrawer_signer {
+                verify_authorized_signer(&epoch_authorized_voter, signers)?;
+            }
+
             vote_state.set_new_authorized_voter(
                 authorized,
-                clock.epoch,
-                clock
-                    .leader_schedule_epoch
-                    .checked_add(1)
-                    .ok_or(InstructionError::InvalidAccountData)?,
+                target_epoch,
                 Some(&args.bls_pubkey),
-                |epoch_authorized_voter| {
-                    // current authorized withdrawer or authorized voter must say "yay"
-                    if authorized_withdrawer_signer {
-                        Ok(())
-                    } else {
-                        verify_authorized_signer(&epoch_authorized_voter, signers)
-                    }
-                },
             )?;
         }
     }
@@ -162,7 +155,7 @@ pub fn update_commission<S: std::hash::BuildHasher>(
     // current authorized withdrawer must say "yay"
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
-    vote_state.set_commission(commission);
+    vote_state.set_inflation_rewards_commission_bps(u16::from(commission).saturating_mul(100));
 
     vote_state.set_vote_account_state(vote_account)
 }
@@ -394,8 +387,7 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         }
 
         let reject_active_vote_account_close = vote_state
-            .epoch_credits()
-            .last()
+            .last_epoch_entry()
             .map(|(last_epoch_with_credits, _, _)| {
                 let current_epoch = clock.epoch;
                 // if current_epoch - last_epoch_with_credits < 2 then the validator has received credits
@@ -408,8 +400,9 @@ pub fn withdraw<S: std::hash::BuildHasher>(
         if reject_active_vote_account_close {
             return Err(VoteError::ActiveVoteAccountClose.into());
         } else {
-            // Deinitialize upon zero-balance
-            VoteStateHandler::deinitialize_vote_account_state(&mut vote_account)?;
+            // Deinitialize upon zero-balance. As per SIMD-0185, clear the
+            // entire account.
+            vote_account.get_data_mut()?.fill(0);
         }
     } else {
         // SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
@@ -455,7 +448,9 @@ where
 {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    VoteStateHandler::check_vote_account_v4_length(&mut vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -488,7 +483,7 @@ where
         consume_pop_compute_units,
     )?;
 
-    VoteStateHandler::init_v4_account_with_collectors(
+    init_v4_account_with_collectors(
         &mut vote_account,
         vote_init,
         &inflation_rewards_collector_key,
@@ -506,7 +501,9 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     signers: &HashSet<Pubkey, S>,
     clock: &Clock,
 ) -> Result<(), InstructionError> {
-    VoteStateHandler::check_vote_account_v4_length(vote_account)?;
+    if vote_account.get_data().len() != VoteStateV4::size_of() {
+        return Err(InstructionError::InvalidAccountData);
+    }
     let versioned = vote_account.get_state::<VoteStateVersionsInline>()?;
 
     if !versioned.is_uninitialized() {
@@ -516,7 +513,7 @@ pub fn initialize_account<S: std::hash::BuildHasher>(
     // node must agree to accept this vote account
     verify_authorized_signer(&vote_init.node_pubkey, signers)?;
 
-    VoteStateHandler::init_v4_account(vote_account, vote_init, clock)
+    init_v4_account(vote_account, vote_init, clock)
 }
 
 pub fn create_v4_account_with_authorized(
@@ -594,7 +591,7 @@ mod tests {
             instruction_accounts::InstructionAccount, transaction::TransactionContext,
         },
         solana_vote_interface::authorized_voters::AuthorizedVoters,
-        std::{assert_matches, collections::VecDeque, num::NonZero},
+        std::{assert_matches, collections::VecDeque},
     };
 
     fn boxed(versions: VoteStateVersionsInline) -> VoteStateVersions {
@@ -696,37 +693,22 @@ mod tests {
         let mut vote_state = vote_state_new_for_test(&vote_pubkey);
 
         // Simulate prior epochs completed with credits and each setting a new authorized voter
-        vote_state.increment_credits(0, NonZero::new(100).unwrap());
+        vote_state.epoch_credits_mut().push((0, 100, 0));
+        vote_state.get_and_update_authorized_voter(0).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                0,
-                1,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 1, None),
             Ok(())
         );
-        vote_state.increment_credits(1, NonZero::new(200).unwrap());
+        vote_state.epoch_credits_mut().push((1, 300, 100));
+        vote_state.get_and_update_authorized_voter(1).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                1,
-                2,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 2, None),
             Ok(())
         );
-        vote_state.increment_credits(2, NonZero::new(300).unwrap());
+        vote_state.epoch_credits_mut().push((2, 600, 300));
+        vote_state.get_and_update_authorized_voter(2).unwrap();
         assert_eq!(
-            vote_state.set_new_authorized_voter(
-                &solana_pubkey::new_rand(),
-                2,
-                3,
-                None,
-                |_pubkey| Ok(())
-            ),
+            vote_state.set_new_authorized_voter(&solana_pubkey::new_rand(), 3, None),
             Ok(())
         );
 
@@ -737,9 +719,9 @@ mod tests {
         // Create an initial vote account that is sized for the 1_14_11 version of vote state, and has only the
         // required lamports for rent exempt minimum at that size
         let vote_state_v1_14_11 = VoteState1_14_11 {
-            node_pubkey: *vote_state.node_pubkey(),
+            node_pubkey: vote_state.as_ref_v4().node_pubkey,
             authorized_withdrawer: *vote_state.authorized_withdrawer(),
-            commission: vote_state.commission(),
+            commission: (vote_state.as_ref_v4().inflation_rewards_commission_bps / 100) as u8,
             votes: vote_state
                 .latest_vote_slot()
                 .map(Lockout::new)

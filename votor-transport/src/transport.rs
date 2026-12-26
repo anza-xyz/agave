@@ -3,13 +3,18 @@ use {
     crate::{ALPENGLOW_ALPN, HANDSHAKE_DRAIN_RATE, MAX_INCOMING_DELAY},
     quinn::{
         ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
+        congestion::{Controller, ControllerFactory},
         crypto::rustls::{QuicClientConfig, QuicServerConfig},
     },
     solana_keypair::Keypair,
     solana_tls_utils::{
         new_dummy_x509_certificate, tls_client_config_builder, tls_server_config_builder,
     },
-    std::{sync::Arc, time::Duration},
+    std::{
+        any::Any,
+        sync::Arc,
+        time::{Duration, Instant},
+    },
 };
 /// Close connections after this much time without feedback from peer.
 /// This should be more than reasonable max time between PING (or data)
@@ -22,6 +27,39 @@ pub(crate) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 /// MTU used for all datagrams. Path-MTU discovery is disabled, so the initial
 /// and minimum MTU are the same; 1280 is the QUIC-spec floor.
 const DATAGRAM_MTU: u16 = 1280;
+
+/// Bytes allowed in flight towards any single peer.
+const FIXED_CONGESTION_WINDOW: u64 = 1024 * 1024;
+
+/// Votor traffic is rate-limited and latency-critical: backing off on
+/// loss would only delay consensus messages without meaningfully relieving congestion
+/// so the window is pinned instead of adapting.
+#[derive(Clone)]
+struct FixedWindowCongestionController;
+
+impl Controller for FixedWindowCongestionController {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        FIXED_CONGESTION_WINDOW
+    }
+    fn initial_window(&self) -> u64 {
+        FIXED_CONGESTION_WINDOW
+    }
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for FixedWindowCongestionController {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn Controller> {
+        Box::new(FixedWindowCongestionController)
+    }
+}
+
 /// Max number of connection attempts quinn buffers *per endpoint* before it starts
 /// dropping Initials outright.
 #[allow(clippy::arithmetic_side_effects)]
@@ -49,6 +87,7 @@ pub(crate) fn new_transport_config(max_datagrams_per_second_per_peer: usize) -> 
         .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
         .enable_segmentation_offload(false)
         .max_idle_timeout(Some(max_idle))
+        .congestion_controller_factory(Arc::new(FixedWindowCongestionController))
         // Datagrams only - disable streams entirely.
         .max_concurrent_bidi_streams(VarInt::from(0u8))
         .max_concurrent_uni_streams(VarInt::from(0u8));

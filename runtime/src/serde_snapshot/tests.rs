@@ -107,7 +107,7 @@ mod serde_snapshot_tests {
         new_accounts_db: &mut AccountsDb,
     ) -> Result<(), AccountsFileError> {
         let storage_entries = accounts_db.get_storages(RangeFull).0;
-        let storage: AccountStorageMap = AccountStorageMap::with_capacity(storage_entries.len());
+        let storage = AccountStorageMap::default();
         let mut next_append_vec_id = 0;
         const MAX_BUFFER_SIZE: usize = 2 * 1024 * 1024;
         let storage_files = open_storage_files(storage_entries.iter().map(|s| s.as_ref()), false)

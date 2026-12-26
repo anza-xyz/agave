@@ -63,7 +63,7 @@ jobs:
           # merge-base locks so bump-dependency sees the pre-bump state to preserve.
           merge_base=$(gh api "repos/$REPO/compare/$BASE_SHA...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
           git fetch --depth=1 origin "$merge_base"
-          git ls-files -z '*Cargo.lock' | xargs -0 git checkout "$merge_base" --
+          git ls-files -z '*Cargo.lock' | xargs -0 git restore --source="$merge_base" --worktree --
 
           cargo anza-xtask bump-dependency --package "$CRATE_NAME" --from "$OLD_VERSION" --to "$NEW_VERSION"
 

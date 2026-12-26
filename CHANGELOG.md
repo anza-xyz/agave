@@ -9,11 +9,35 @@ and follows a [Backwards Compatibility Policy](https://docs.anza.xyz/backwards-c
 
 Release channels have their own copy of this changelog:
 
-* [edge - v5.0](#500-unreleased)
-* [beta - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
-* [stable - v4.4](https://github.com/anza-xyz/agave/blob/v4.4/CHANGELOG.md)
+* [edge - v5.1](#510-unreleased)
+* [beta - v5.0](https://github.com/anza-xyz/agave/blob/v5.0/CHANGELOG.md)
+* [stable - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
 
-## 5.0.0-Unreleased
+## 5.1.0-Unreleased
+
+### RPC
+
+#### Breaking
+
+#### Changes
+
+* `getBlock` and `getTransaction` accept `instructionDataEncoding: "base64"` to
+  return raw instruction data as `[data, "base64"]` in `json` and `jsonParsed`
+  responses. The default remains a base58 string.
+
+### Validator
+
+#### Breaking
+
+#### Changes
+
+### CLI
+
+#### Breaking
+
+#### Changes
+
+## 5.0.0
 
 ### RPC
 
@@ -37,6 +61,11 @@ Release channels have their own copy of this changelog:
   * `CompactUpdateVoteStateSwitch`
   * `TowerSync`
   * `TowerSyncSwitch`
+* `sendTransaction` and `simulateTransaction` reject transactions that reference more accounts than
+  the account lock limit or reference an account twice with an invalid params error (`-32602`), also
+  when `skipPreflight` is set. Previously `simulateTransaction` returned `TooManyAccountLocks` or
+  `AccountLoadedTwice` in `result.err`, and `sendTransaction` failed preflight (`-32002`) or
+  forwarded the transaction to the leader.
 
 #### Changes
 
@@ -45,6 +74,9 @@ Release channels have their own copy of this changelog:
   [SIMD-0567](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md).
 * `simulateTransaction` now honors `--log-messages-bytes-limit`. Previously, simulation logs were
   always truncated at the default 10 KB.
+* The Rust RPC client accepts both legacy base58 strings and tagged base64
+  pairs in compiled and partially decoded instruction `data`. The field type
+  is now `UiInstructionData`. Use `decode()` to get the instruction bytes.
 
 ### Validator
 
@@ -85,6 +117,9 @@ Release channels have their own copy of this changelog:
 * Changed the default account storage file format to SplitFile.
 * Banking stage no longer takes bank account locks when executing transactions as leader.
   External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
+* `--xdp-zero-copy` now fails at startup with an actionable error when the interface is a bond or
+  its driver does not support AF_XDP zero copy (Linux 6.3+). The `xdp-network-config` metric
+  reports the zero copy mode the kernel actually bound.
 
 ### CLI
 
@@ -104,6 +139,9 @@ Release channels have their own copy of this changelog:
   could be deployed.
 * `solana program close` now returns an error when the account address isn't valid, instead of
   closing every buffer account that matches the authority
+* `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
+  the delay between consecutive write transactions. The default stays at 5 ms; `0` disables
+  throttling.
 
 ### solana-client
 

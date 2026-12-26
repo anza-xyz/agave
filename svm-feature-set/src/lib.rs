@@ -2,10 +2,7 @@
 #[derive(Clone, Copy, Default)]
 pub struct SVMFeatureSet {
     pub move_precompile_verification_to_svm: bool,
-    pub virtual_address_space_adjustments: bool,
-    pub account_data_direct_mapping: bool,
     pub enable_bpf_loader_set_authority_checked_ix: bool,
-    pub deplete_cu_meter_on_vm_failure: bool,
     pub blake3_syscall_enabled: bool,
     pub disable_fees_sysvar: bool,
     #[cfg(feature = "dev-context-only-utils")]
@@ -49,16 +46,14 @@ pub struct SVMFeatureSet {
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub enable_get_leaders_syscall: bool,
 }
 
 impl SVMFeatureSet {
     pub fn all_enabled() -> Self {
         Self {
             move_precompile_verification_to_svm: true,
-            virtual_address_space_adjustments: true,
-            account_data_direct_mapping: true,
             enable_bpf_loader_set_authority_checked_ix: true,
-            deplete_cu_meter_on_vm_failure: true,
             blake3_syscall_enabled: true,
             disable_fees_sysvar: true,
             #[cfg(feature = "dev-context-only-utils")]
@@ -102,6 +97,7 @@ impl SVMFeatureSet {
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
             reject_unregistered_static_syscalls: true,
+            enable_get_leaders_syscall: true,
         }
     }
 }

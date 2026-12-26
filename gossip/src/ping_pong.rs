@@ -331,6 +331,7 @@ impl<const N: usize> PingCache<N> {
     }
 
     /// Only for tests and simulations.
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn mock_pong(&mut self, node: Pubkey, socket: SocketAddr, now: Instant) {
         self.pongs.put((node, socket), now);
     }

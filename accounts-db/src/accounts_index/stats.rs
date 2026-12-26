@@ -142,11 +142,6 @@ impl Stats {
         0 // avoid crazy numbers
     }
 
-    pub fn remaining_until_next_interval(&self) -> u64 {
-        self.last_time
-            .remaining_until_next_interval(STATS_INTERVAL_MS)
-    }
-
     /// return min, max, sum, median of data
     fn get_stats(mut data: Vec<usize>) -> (usize, usize, usize, usize) {
         if data.is_empty() {

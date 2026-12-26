@@ -24,6 +24,7 @@ use {
         pubkeys::VerifiedVotorSlotsMessage,
         rewards::RewardInput,
     },
+    agave_event_system::EventSystem,
     agave_jemalloc::jemalloc::Arena,
     agave_votor::{
         event::{LatestSwitchRequest, LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
@@ -223,6 +224,8 @@ impl Tvu {
         slot_status_notifier: Option<SlotStatusNotifier>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        vote_history_service_exit_backpressure: Option<Arc<AtomicBool>>,
+        event_system: &EventSystem,
     ) -> Result<Self, String> {
         let TvuSockets {
             repair: repair_socket,
@@ -453,6 +456,7 @@ impl Tvu {
 
         let votor_config = VotorConfig {
             exit: exit.clone(),
+            vote_history_service_exit_backpressure,
             validator_exit,
             vote_account: *vote_account,
             wait_to_vote_slot,
@@ -540,7 +544,12 @@ impl Tvu {
 
         let drop_bank_service = DropBankService::new(drop_bank_receiver);
 
-        let replay_stage = ReplayStage::new(replay_stage_config, replay_senders, replay_receivers)?;
+        let replay_stage = ReplayStage::new(
+            replay_stage_config,
+            replay_senders,
+            replay_receivers,
+            event_system,
+        )?;
 
         let blockstore_cleanup_service = BlockstoreCleanupService::new(
             blockstore.clone(),
@@ -697,7 +706,7 @@ pub mod tests {
             bounded(1024);
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
         let (bank_forks_controller, bank_forks_controller_receiver) =
-            BankForksControllerHandle::new();
+            BankForksControllerHandle::new(exit.clone());
         let bank_forks_controller = Arc::new(bank_forks_controller);
         let (reward_vote_aggregates_sender, _reward_vote_aggregates_receiver) = bounded(1024);
 
@@ -767,6 +776,8 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            None,
+            &EventSystem::stub(),
         )
         .expect("assume success");
         // Blockstore intentionally works without a first-shred consumer, so deleting TVU's

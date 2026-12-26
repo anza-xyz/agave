@@ -27,6 +27,7 @@ solana-svm-transaction = { workspace = true }
 static_assertions = { workspace = true }
 
 [dev-dependencies]
+agave-feature-set = { path = "../feature-set", features = ["agave-unstable-api"] }
 agave-transaction-view = { workspace = true }
 bytes = { workspace = true }
 solana-instruction = { workspace = true }

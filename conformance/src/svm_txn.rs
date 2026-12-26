@@ -1,7 +1,6 @@
-//! Transaction conformance harness.
+//! SVM transaction conformance harness.
 
 use {
-    agave_feature_set::virtual_address_space_adjustments,
     prost::Message,
     protosol::protos::{TxnContext as ProtoTxnContext, TxnResult as ProtoTxnResult},
     solana_svm::conformance::{
@@ -55,14 +54,7 @@ pub fn execute_txn_proto(input: ProtoTxnContext) -> ProtoTxnResult {
     let has_err = effects.status.is_err();
     let mut result: ProtoTxnResult = effects.into();
 
-    direct_mapping_handle_cu_exhaustion(
-        context
-            .feature_set
-            .is_active(&virtual_address_space_adjustments::id()),
-        cu_avail,
-        has_err,
-        result.modified_accounts.iter_mut(),
-    );
+    direct_mapping_handle_cu_exhaustion(cu_avail, has_err, result.modified_accounts.iter_mut());
 
     result
 }

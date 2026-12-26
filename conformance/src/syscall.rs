@@ -11,6 +11,7 @@ use {
         invoke_context::{BpfAllocator, InvokeContext},
         memory_context::MemoryContext,
         program_cache::tx_batch::ProgramCacheForTxBatch,
+        serialization::SerializationResult,
         solana_sbpf::{
             aligned_memory::AlignedMemory,
             ebpf::{
@@ -30,7 +31,7 @@ use {
         fd_hash::fd_hash_or_zero,
         instr::context::InstrContext,
         programs::{fill_program_cache_from_accounts, new_program_cache_with_builtins},
-        serialization::{SerializedParameters, push_and_serialize_parameters},
+        serialization::push_and_serialize_parameters,
         setup::{
             InvokeContextFields, compute_budget, prepare_invoke_context_fields, program_loader_key,
             program_runtime_environments, sysvar_cache_from_accounts,
@@ -125,10 +126,11 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         execution_cost,
     );
 
-    let SerializedParameters {
-        aligned_memory: _input_memory, // <-- Keep bound
-        input_memory_regions,
-        account_metadata,
+    let SerializationResult {
+        parameter_bytes: _parameter_bytes, // <-- Keep bound
+        regions,
+        accounts_metadata,
+        ..
     } = push_and_serialize_parameters(&mut invoke_context, &sanitized_message, &feature_set)
         .expect("failed to serialize parameters");
 
@@ -138,14 +140,14 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
             &rodata,
             &mut stack,
             &mut heap,
-            input_memory_regions,
+            regions,
             &config,
             sbpf_version,
         )
     };
     let memory_context = MemoryContext::new(
         BpfAllocator::new(vm_context.heap_max),
-        account_metadata,
+        accounts_metadata,
         memory_mapping,
     );
     invoke_context
@@ -198,6 +200,7 @@ pub fn execute_vm_syscall(input: ProtoSyscallContext) -> ProtoSyscallEffects {
         error_kind,
         r0,
         cu_avail,
+        depleted_units: invoke_context.timings.depleted_units.0,
         heap_hash: fd_hash_or_zero(heap.as_slice()),
         stack_hash: fd_hash_or_zero(stack.as_slice()),
         input_data_regions,
@@ -279,7 +282,8 @@ unsafe fn create_memory_mapping(
     .chain(input_memory_regions)
     .collect();
     unsafe {
-        MemoryMapping::new(regions, config, sbpf_version).expect("failed to create memory mapping")
+        MemoryMapping::from_regions(regions, config, sbpf_version)
+            .expect("failed to create memory mapping")
     }
 }
 
