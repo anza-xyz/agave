@@ -249,13 +249,11 @@ impl OutboundLoop {
     fn reconcile(&mut self) {
         debug!("OutboundLoop: running reconcile");
         let peer_list = self.peer_list_receiver.borrow().clone();
-        // With pushing off every peer we hold counts as departed.
-        let push_enabled = peer_list.push_enabled;
 
         // 1. Close connections for departed peers.
         let mut closed_not_in_peer_list = 0u64;
         self.peer_state.retain(|peer, state| {
-            if push_enabled && peer_list.peers.contains_key(peer) {
+            if peer_list.allows_push_to(peer) {
                 return true;
             }
             match state {
@@ -265,9 +263,8 @@ impl OutboundLoop {
                     closed_not_in_peer_list = closed_not_in_peer_list.saturating_add(1);
                     false
                 }
-                // A Connecting entry resolves within HANDSHAKE_TIMEOUT through
-                // `handle_handshake_outcome` into an Established (at which point we can wipe it)
-                // or just gets removed there.
+                // Keep one attempt per peer. `handle_handshake_outcome` rechecks
+                // the peer list before installing the connection.
                 PeerState::Connecting => true,
             }
         });
@@ -275,7 +272,7 @@ impl OutboundLoop {
             .connection_closed_not_in_peer_list
             .fetch_add(closed_not_in_peer_list, Ordering::Relaxed);
 
-        if !push_enabled {
+        if !peer_list.push_enabled {
             return;
         }
 
@@ -399,6 +396,15 @@ impl OutboundLoop {
         // leaves `Connecting` entries in place, and identity rotation resets the JoinSet.
         match outcome {
             Ok((peer, connection)) => {
+                // The peer may have left or pushing may have been disabled mid-handshake.
+                if !self.peer_list_receiver.borrow().allows_push_to(&peer) {
+                    self.peer_state.remove(&peer);
+                    close_codes::NOT_ADMITTED.close(&connection);
+                    self.stats
+                        .connection_closed_not_in_peer_list
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 let target_address = connection.remote_address();
                 let reverse_datagram_reader = connection.clone();
                 let previous = self.peer_state.insert(
@@ -522,6 +528,73 @@ mod tests {
             outbound.local_pubkey, new_pubkey,
             "identity change must adopt the new pubkey",
         );
+    }
+
+    #[tokio::test]
+    async fn test_handshake_finishes_after_peer_list_change() {
+        use crate::transport::new_server_config;
+
+        let keypair = Keypair::new();
+        let peer = keypair.pubkey();
+        let server = Endpoint::server(
+            new_server_config(&keypair, 50, 1),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, unique_port_range_for_tests(1).start)),
+        )
+        .unwrap();
+        let peers = HashMap::from([(peer, Some(server.local_addr().unwrap()))]);
+        let initial = Arc::new(PeerList {
+            peers: peers.clone(),
+            push_enabled: true,
+        });
+        for updated in [
+            PeerList {
+                peers,
+                push_enabled: false,
+            },
+            PeerList {
+                peers: HashMap::new(),
+                push_enabled: true,
+            },
+        ] {
+            let mut outbound = test_outbound_loop(&Keypair::new());
+            let (sender, receiver) = watch::channel(initial.clone());
+            outbound.peer_list_receiver = receiver;
+            outbound.reconcile();
+
+            // Hold the incoming connection until the client has reconciled the update.
+            let incoming = timeout(HANDSHAKE_TIMEOUT, server.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            sender.send_replace(Arc::new(updated));
+            outbound.reconcile();
+            let connection = incoming.await.unwrap();
+            let outcome = outbound
+                .in_flight_handshakes
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(outcome.is_ok());
+            outbound.handle_handshake_outcome(outcome);
+
+            assert!(!outbound.peer_state.contains_key(&peer));
+            assert!(outbound.reverse_datagram_readers.is_empty());
+            assert_eq!(
+                outbound
+                    .stats
+                    .connection_closed_not_in_peer_list
+                    .load(Ordering::Relaxed),
+                1,
+            );
+            let reason = timeout(HANDSHAKE_TIMEOUT, connection.closed())
+                .await
+                .unwrap();
+            let quinn::ConnectionError::ApplicationClosed(close) = reason else {
+                panic!("unexpected close reason: {reason:?}");
+            };
+            assert_eq!(close.error_code, close_codes::NOT_ADMITTED.code);
+        }
     }
 
     #[tokio::test]
