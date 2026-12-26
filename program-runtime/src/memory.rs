@@ -219,7 +219,8 @@ mod tests {
             ..Config::default()
         };
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
-        let mapping = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+        let mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;
 
         let results = [
@@ -244,7 +245,8 @@ mod tests {
             ..Config::default()
         };
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
-        let mapping = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+        let mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;
 
         assert!(translate_type::<u64>(&mapping, unaligned, ABI::V1).is_err());

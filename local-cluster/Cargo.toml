@@ -23,6 +23,7 @@ dev-context-only-utils = [
     "agave-votor-messages/dev-context-only-utils",
     "solana-tpu-client-next/dev-context-only-utils",
     "agave-votor-transport/dev-context-only-utils",
+    "solana-gossip/dev-context-only-utils",
 ]
 
 [dependencies]
@@ -83,6 +84,7 @@ tokio-util = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 agave-shred-wire-format = { path = "../shred/wire-format", features = ["agave-unstable-api"] }
 serial_test = { workspace = true }
 solana-core = { path = "../core", features = ["agave-unstable-api", "dev-context-only-utils"] }

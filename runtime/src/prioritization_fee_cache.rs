@@ -5,7 +5,6 @@ use {
     },
     crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded},
     log::*,
-    solana_accounts_db::account_locks::validate_account_locks,
     solana_clock::Slot,
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
@@ -207,9 +206,8 @@ impl PrioritizationFeeCache {
         }
     }
 
-    /// Update with a list of transactions' compute budget details and account locks. Only
-    /// transactions with both valid compute budget details and account locks are used to update
-    /// the fee cache asynchronously.
+    /// Update with a list of transactions' compute budget details. Only transactions with valid
+    /// compute budget details are used to update the fee cache asynchronously.
     pub fn update<'a, Tx: TransactionWithMeta + 'a>(
         &self,
         bank: &Bank,
@@ -219,14 +217,7 @@ impl PrioritizationFeeCache {
             for sanitized_transaction in txs {
                 let transaction_configuration =
                     sanitized_transaction.transaction_configuration(&bank.feature_set);
-                let limits = bank.get_transaction_account_lock_limits();
-                let Ok(limit) = limits.for_version(sanitized_transaction.version()) else {
-                    continue;
-                };
-                let lock_result =
-                    validate_account_locks(sanitized_transaction.account_keys(), limit);
-
-                if transaction_configuration.is_err() || lock_result.is_err() {
+                if transaction_configuration.is_err() {
                     continue;
                 }
                 let transaction_configuration = transaction_configuration.unwrap();

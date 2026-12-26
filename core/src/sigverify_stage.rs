@@ -134,39 +134,39 @@ impl SigVerifyStage {
     /// Joining or dropping the stage blocks until all senders of `packet_receiver` are dropped.
     pub fn new(
         packet_receiver: Receiver<PacketBatch>,
-        non_vote_sender: BankingPacketSender,
-        forward_stage_sender: Sender<(BankingPacketBatch, bool)>,
+        transaction_sender: BankingPacketSender,
+        forward_stage_sender: Sender<BankingPacketBatch>,
         num_workers: NonZeroUsize,
-        forward_non_votes: bool,
+        should_forward: bool,
         sharable_banks: SharableBanks,
         scheduler_priority_floor: Option<Arc<SchedulerPriorityFloor>>,
     ) -> Self {
-        let non_vote_stats = SigVerifierStats::default();
+        let transaction_stats = SigVerifierStats::default();
         let exit = Arc::new(AtomicBool::new(false));
         let mut rng = rand::rng();
-        let non_vote_deduper = Arc::new(Deduper::<2, [u8]>::new(&mut rng, DEDUPER_NUM_BITS));
+        let transaction_deduper = Arc::new(Deduper::<2, [u8]>::new(&mut rng, DEDUPER_NUM_BITS));
         let worker_pool = SigVerifyWorkerPool::new(
             num_workers,
             packet_receiver,
             forward_stage_sender,
-            forward_non_votes,
+            should_forward,
             sharable_banks,
             SigVerifyWorkerState::new(
-                non_vote_sender,
-                non_vote_deduper.clone(),
+                transaction_sender,
+                transaction_deduper.clone(),
                 SigVerifyWorkerStats {
-                    total_batches: non_vote_stats.total_batches.clone(),
-                    total_packets: non_vote_stats.total_packets.clone(),
-                    total_dedup: non_vote_stats.total_dedup.clone(),
-                    total_dedup_time_us: non_vote_stats.total_dedup_time_us.clone(),
-                    total_valid_packets: non_vote_stats.total_valid_packets.clone(),
-                    total_verify_time_us: non_vote_stats.total_verify_time_us.clone(),
-                    max_pre_send_len: non_vote_stats.max_pre_send_len.clone(),
-                    eviction_drops: non_vote_stats.eviction_drops.clone(),
-                    total_dropped_below_priority_floor: non_vote_stats
+                    total_batches: transaction_stats.total_batches.clone(),
+                    total_packets: transaction_stats.total_packets.clone(),
+                    total_dedup: transaction_stats.total_dedup.clone(),
+                    total_dedup_time_us: transaction_stats.total_dedup_time_us.clone(),
+                    total_valid_packets: transaction_stats.total_valid_packets.clone(),
+                    total_verify_time_us: transaction_stats.total_verify_time_us.clone(),
+                    max_pre_send_len: transaction_stats.max_pre_send_len.clone(),
+                    eviction_drops: transaction_stats.eviction_drops.clone(),
+                    total_dropped_below_priority_floor: transaction_stats
                         .total_dropped_below_priority_floor
                         .clone(),
-                    total_priority_floor_time_us: non_vote_stats
+                    total_priority_floor_time_us: transaction_stats
                         .total_priority_floor_time_us
                         .clone(),
                 },
@@ -176,12 +176,11 @@ impl SigVerifyStage {
         let servicer_thread_hdl = Self::servicer(
             exit.clone(),
             ServicerState {
-                deduper: non_vote_deduper,
+                deduper: transaction_deduper,
                 metrics_name: "tpu-verifier",
-                stats: non_vote_stats,
+                stats: transaction_stats,
             },
         );
-
         Self {
             exit,
             servicer_thread_hdl: Some(servicer_thread_hdl),
@@ -243,7 +242,7 @@ mod tests {
         crossbeam_channel::bounded,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_message::{VersionedMessage, v1},
+        solana_message::{VersionedMessage, v0, v1},
         solana_perf::{
             packet::{BytesPacket, BytesPacketBatch, to_packet_batches},
             test_tx::test_tx,
@@ -253,7 +252,19 @@ mod tests {
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::versioned::VersionedTransaction,
+        test_case::test_case,
     };
+
+    fn test_tx_v0() -> VersionedTransaction {
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let instruction = system_instruction::transfer(&payer.pubkey(), &recipient, 1);
+        let message =
+            v0::Message::try_compile(&payer.pubkey(), &[instruction], &[], Hash::new_unique())
+                .unwrap();
+
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap()
+    }
 
     fn test_tx_v1() -> VersionedTransaction {
         let payer = Keypair::new();
@@ -354,10 +365,16 @@ mod tests {
         stage.join().unwrap();
     }
 
-    #[test]
-    fn test_sigverify_stage_tx_v1() {
+    #[test_case(test_tx().into(), true; "tx_legacy")]
+    #[test_case(test_tx_v0(), false; "tx_v0_enabled")]
+    #[test_case(test_tx_v0(), true; "tx_v0_disabled")]
+    #[test_case(test_tx_v1(), true; "tx_v1")]
+    fn test_sigverify_stage_tx_version(tx: VersionedTransaction, remove_transaction_v0: bool) {
         let genesis_config = create_genesis_config(1).genesis_config;
-        let bank = Bank::new_for_tests(&genesis_config);
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        if !remove_transaction_v0 {
+            bank.deactivate_feature(&agave_feature_set::remove_transaction_v0::id());
+        }
         let (_bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let (packet_s, packet_r) = agave_wake_channel::bounded(1024);
@@ -373,22 +390,21 @@ mod tests {
             None,
         );
 
-        let tx_v1_bytes = wincode::serialize(&test_tx_v1()).unwrap();
+        let tx_bytes = wincode::serialize(&tx).unwrap();
         let mut bytes_batch = BytesPacketBatch::with_capacity(1);
-        bytes_batch.push(BytesPacket::from_bytes(None, tx_v1_bytes.clone()));
+        bytes_batch.push(BytesPacket::from_bytes(None, tx_bytes.clone()));
         packet_s.send(PacketBatch::from(bytes_batch)).unwrap();
         let sentinel_batch = to_packet_batches(&[test_tx()], 1).pop().unwrap();
         let sentinel_bytes = sentinel_batch.first().unwrap().data(..).unwrap().to_vec();
         packet_s.send(sentinel_batch).unwrap();
 
-        let verified_batch = verified_r.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert_eq!(verified_batch.len(), 1);
-        assert!(!verified_batch.first().unwrap().meta().discard());
-        assert_eq!(
-            verified_batch.first().unwrap().data(..).unwrap(),
-            tx_v1_bytes
-        );
-        // Receiving the sentinel proves that the preceding v1 packet was processed.
+        if !remove_transaction_v0 || !matches!(tx.message, VersionedMessage::V0(_)) {
+            let verified_batch = verified_r.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(verified_batch.len(), 1);
+            assert!(!verified_batch.first().unwrap().meta().discard());
+            assert_eq!(verified_batch.first().unwrap().data(..).unwrap(), tx_bytes);
+        }
+        // Receiving the sentinel proves that the preceding packet was processed.
         let verified_batch = verified_r.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(verified_batch.len(), 1);
         assert!(!verified_batch.first().unwrap().meta().discard());

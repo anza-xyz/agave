@@ -22,5 +22,8 @@ agave-unstable-api = []
 agave-wake-channel = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+agave-worker-pool = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

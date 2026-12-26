@@ -61,6 +61,7 @@ spl-memo-interface = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+solana-cli-output = { path = ".", features = ["agave-unstable-api"] }
 solana-keypair = { workspace = true }
 solana-seed-derivable = { workspace = true }
 solana-signer = { workspace = true }

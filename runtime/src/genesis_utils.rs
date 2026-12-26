@@ -5,7 +5,9 @@ use solana_stake_interface::config::Config as StakeConfig;
 use {
     crate::{
         bank::DEFAULT_VAT_TO_BURN_PER_EPOCH,
-        block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
+        block_component_processor::vote_reward::epoch_inflation_account_state::{
+            EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
+        },
         stake_utils,
     },
     agave_feature_set::{FEATURE_NAMES, FeatureSet},
@@ -381,6 +383,15 @@ pub fn activate_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
     configure_alpenglow_at_genesis(genesis_config);
 }
 
+/// Builds the epoch-zero inflation account for test fixtures that start after genesis.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn genesis_vote_reward_account(slots_per_epoch: u64, rent: &Rent) -> (Pubkey, Account) {
+    (
+        *VOTE_REWARD_ACCOUNT_ADDR,
+        EpochInflationAccountState::genesis_account(slots_per_epoch, rent),
+    )
+}
+
 fn configure_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
     // PoH is in low power mode
     genesis_config.poh_config.hashes_per_tick = None;
@@ -409,6 +420,7 @@ fn configure_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
 
 pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
     do_activate_all_features::<false>(genesis_config);
+    add_genesis_vote_reward_account(genesis_config);
 }
 
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
@@ -567,6 +579,7 @@ pub fn create_genesis_config_with_leader_ex_no_features(
 
     add_genesis_stake_config_account(&mut genesis_config);
     add_genesis_epoch_rewards_account(&mut genesis_config);
+    add_genesis_vote_reward_account(&mut genesis_config);
 
     genesis_config
 }
@@ -688,6 +701,19 @@ pub fn add_genesis_epoch_rewards_account(genesis_config: &mut GenesisConfig) -> 
     genesis_config.add_account(epoch_rewards::id(), account);
 
     lamports
+}
+
+/// Adds the epoch-zero reward budget needed at the first epoch boundary.
+pub fn add_genesis_vote_reward_account(genesis_config: &mut GenesisConfig) {
+    genesis_config
+        .accounts
+        .entry(*VOTE_REWARD_ACCOUNT_ADDR)
+        .or_insert_with(|| {
+            EpochInflationAccountState::genesis_account(
+                genesis_config.epoch_schedule.slots_per_epoch,
+                &genesis_config.rent,
+            )
+        });
 }
 
 // genesis investor accounts
@@ -812,6 +838,11 @@ mod tests {
             create_genesis_config_with_tower_leader(1_000_000, &Pubkey::new_unique(), 1)
                 .genesis_config;
         assert_tower_genesis(&leader_genesis);
+        assert!(
+            leader_genesis
+                .accounts
+                .contains_key(&VOTE_REWARD_ACCOUNT_ADDR)
+        );
 
         let mut activated_genesis = GenesisConfig::default();
         activate_all_features_tower(&mut activated_genesis);

@@ -3,6 +3,7 @@ use {
     clap::{Arg, ArgMatches, value_t},
     solana_clap_utils::{hidden_unless_forced, input_validators::is_parsable},
     solana_core::validator::ValidatorTpuConfig,
+    solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
     solana_streamer::{
         nonblocking::swqos::SwQosConfig,
         quic::{QuicStreamerConfig, SwQosQuicStreamerConfig},
@@ -40,8 +41,8 @@ pub(crate) fn new_config(
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_receive_threads,
-            stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-            max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+            stream_receive_window_size: MAX_V1_TRANSACTION_SIZE as u32,
+            max_stream_data_bytes: MAX_V1_TRANSACTION_SIZE as u32,
             ..Default::default()
         },
         qos_config: SwQosConfig {
@@ -57,8 +58,8 @@ pub(crate) fn new_config(
         quic_streamer_config: QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: tpu_max_connections_per_ipaddr_per_minute,
             num_threads: num_threads.tpu_transaction_forward_receive_threads,
-            stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-            max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+            stream_receive_window_size: MAX_V1_TRANSACTION_SIZE as u32,
+            max_stream_data_bytes: MAX_V1_TRANSACTION_SIZE as u32,
             ..Default::default()
         },
         qos_config: SwQosConfig {

@@ -33,8 +33,6 @@ use {
 };
 
 pub trait TransactionMeta {
-    /// Cached implicit readonly locks for the currently loaded account keys.
-    fn implicit_read_locks(&self) -> &[Pubkey];
     fn message_hash(&self) -> &Hash;
     fn signature_details(&self) -> &TransactionSignatureDetails;
     fn transaction_configuration(

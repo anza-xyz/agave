@@ -27,5 +27,8 @@ allocator-api2 = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 
+[dev-dependencies]
+agave-memory = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

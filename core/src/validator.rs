@@ -11,6 +11,7 @@ use {
         block_creation_loop::{BlockCreationLoop, BlockCreationLoopConfig, ReplayHighestFrozen},
         completed_data_sets_service::CompletedDataSetsService,
         forwarding_stage::ForwardingClientConfig,
+        record_channels::record_channels,
         repair::{
             self, repair_handler::RepairHandlerType, serve_repair_service::ServeRepairService,
         },
@@ -23,6 +24,7 @@ use {
             verify_net_stats_access,
         },
         tpu::{Tpu, TpuSockets},
+        transaction_recorder::TransactionRecorder,
         tvu::{AlpenglowInitializationState, Tvu, TvuConfig, TvuSockets},
     },
     agave_event_system::{EventSystem, stream_policy::StreamPolicy},
@@ -34,6 +36,7 @@ use {
     agave_votor::{
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::{VoteHistory, VoteHistoryError},
+        vote_history_service::VoteHistoryService,
         vote_history_storage::{NullVoteHistoryStorage, VoteHistoryStorage},
     },
     agave_xdp::transmitter::{Transmitter, TransmitterBuilder, XdpSender},
@@ -41,7 +44,6 @@ use {
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, bounded, unbounded},
     serde::{Deserialize, Serialize},
-    solana_account::{ReadableAccount, WINCODE_CONFIG},
     solana_accounts_db::{
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
@@ -78,8 +80,8 @@ use {
         ancestor_iterator::AncestorIterator,
         bank_forks_utils,
         blockstore::{
-            Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL,
-            MAX_REPLAY_WAKE_UP_SIGNALS, MAX_UPDATE_PARENT_SIGNALS, PurgeType, UpdateParentReceiver,
+            Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL, MAX_UPDATE_PARENT_SIGNALS,
+            PurgeType, SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY, UpdateParentReceiver,
         },
         blockstore_metric_report_service::BlockstoreMetricReportService,
         blockstore_options::{
@@ -98,10 +100,7 @@ use {
         PinnedXdpSender, SocketAddrSpace,
         quic_socket::{into_quic_socket, into_quic_sockets},
     },
-    solana_poh::{
-        poh_recorder::PohRecorder, record_channels::record_channels,
-        transaction_recorder::TransactionRecorder,
-    },
+    solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
     solana_rpc::{
         max_slots::MaxSlots,
@@ -134,6 +133,7 @@ use {
         snapshot_utils,
         transaction_execution::TransactionStatusSender,
     },
+    solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
     solana_send_transaction_service::send_transaction_service::Config as SendTransactionServiceConfig,
     solana_shred_version::compute_shred_version,
     solana_signer::Signer,
@@ -147,7 +147,7 @@ use {
     solana_turbine::broadcast_stage::ShredReceivers,
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
-    solana_vote_program::vote_state::handler::VoteStateHandler,
+    solana_vote::vote_state_view::VoteStateView,
     std::{
         borrow::Cow,
         cmp,
@@ -395,7 +395,6 @@ pub struct ValidatorConfig {
     pub replay_transactions_threads: NonZeroUsize,
     pub tvu_shred_sigverify_threads: NonZeroUsize,
     pub tvu_bls_sigverify_threads: NonZeroUsize,
-    pub delay_leader_block_for_pending_fork: bool,
     pub repair_handler_type: RepairHandlerType,
     // Thread niceness adjustment for snapshot packager service
     pub snapshot_packager_niceness_adj: i8,
@@ -450,7 +449,10 @@ impl ValidatorConfig {
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
             block_user_agent_override: Arc::default(),
             validator_exit: Arc::new(RwLock::new(Exit::default())),
-            validator_exit_backpressure: HashMap::default(),
+            validator_exit_backpressure: HashMap::from([(
+                SnapshotPackagerService::NAME.to_string(),
+                Arc::new(AtomicBool::new(false)),
+            )]),
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             wait_to_vote_slot: None,
             runtime_config: RuntimeConfig::default(),
@@ -473,7 +475,6 @@ impl ValidatorConfig {
             replay_transactions_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_shred_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_bls_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
-            delay_leader_block_for_pending_fork: true,
             repair_handler_type: RepairHandlerType::default(),
             snapshot_packager_niceness_adj: 0,
         }
@@ -625,8 +626,8 @@ impl ValidatorTpuConfig {
         let tpu_quic_server_config = SwQosQuicStreamerConfig {
             quic_streamer_config: QuicStreamerConfig {
                 max_connections_per_ipaddr_per_min: 32,
-                stream_receive_window_size: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
-                max_stream_data_bytes: solana_message::v1::MAX_TRANSACTION_SIZE as u32,
+                stream_receive_window_size: MAX_V1_TRANSACTION_SIZE as u32,
+                max_stream_data_bytes: MAX_V1_TRANSACTION_SIZE as u32,
                 ..Default::default()
             },
             qos_config: SwQosConfig::default(),
@@ -919,7 +920,6 @@ impl Validator {
             bank_forks,
             blockstore,
             original_blockstore_root,
-            ledger_signal_receiver,
             update_parent_receiver,
             leader_schedule_cache,
             starting_snapshot_hashes,
@@ -949,6 +949,10 @@ impl Validator {
                 .then(|| dependency_tracker.clone()),
         )
         .map_err(ValidatorError::Other)?;
+
+        let (replay_wakeup_sender, replay_wakeup_receiver) =
+            bounded(SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY);
+        blockstore.set_shred_progress_signal(replay_wakeup_sender.clone());
 
         let event_system = initialize_event_system(&blockstore)?;
         let (root_slot, hard_forks) = {
@@ -1028,7 +1032,8 @@ impl Validator {
         let exit_backpressure = config
             .validator_exit_backpressure
             .get(SnapshotPackagerService::NAME)
-            .cloned();
+            .cloned()
+            .expect("Exit backpressure must exist");
         let enable_gossip_push = true;
         let snapshot_packager_service = SnapshotPackagerService::new(
             pending_snapshot_packages.clone(),
@@ -1076,11 +1081,9 @@ impl Validator {
                 bank.clone(),
                 None,
                 bank.ticks_per_slot(),
-                config.delay_leader_block_for_pending_fork,
                 blockstore.clone(),
-                blockstore.get_new_shred_signal(0),
+                Some(replay_wakeup_sender),
                 &leader_schedule_cache,
-                &genesis_config.poh_config,
                 exit.clone(),
             )
         };
@@ -1088,7 +1091,7 @@ impl Validator {
         let transaction_recorder = TransactionRecorder::new(record_sender);
         let poh_recorder = Arc::new(RwLock::new(poh_recorder));
         let (bank_forks_controller, bank_forks_controller_receiver) =
-            BankForksControllerHandle::new();
+            BankForksControllerHandle::new(exit.clone());
         let bank_forks_controller = Arc::new(bank_forks_controller);
 
         let banking_channels = Channels::new();
@@ -1164,8 +1167,10 @@ impl Validator {
 
         let mut block_commitment_cache = BlockCommitmentCache::default();
         let bank_forks_guard = bank_forks.read().unwrap();
+        let working_bank = bank_forks_guard.working_bank();
         block_commitment_cache.initialize_slots(
-            bank_forks_guard.working_bank().slot(),
+            working_bank.slot(),
+            working_bank.bank_id(),
             bank_forks_guard.root(),
         );
         drop(bank_forks_guard);
@@ -1555,12 +1560,6 @@ impl Validator {
         let (block_creation_loop, reward_aggregates_sender) =
             BlockCreationLoop::new(block_creation_loop_config);
 
-        assert_eq!(
-            blockstore.get_new_shred_signals_len(),
-            1,
-            "New shred signal for the TVU should be the same as the clear bank signal."
-        );
-
         let (verified_vote_sender, verified_vote_receiver) = EvictingSender::new_bounded(4096);
 
         let serve_repair_service = ServeRepairService::new(
@@ -1601,7 +1600,7 @@ impl Validator {
                 block_id_repair: node.sockets.block_id_repair,
             },
             blockstore.clone(),
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             rpc_subscriptions.clone(),
             poh_recorder.read().unwrap().shared_leader_state(),
@@ -1656,6 +1655,11 @@ impl Validator {
                 highest_finalized,
             },
             reward_aggregates_sender,
+            config
+                .validator_exit_backpressure
+                .get(VoteHistoryService::NAME)
+                .cloned(),
+            &event_system,
         )
         .map_err(ValidatorError::Other)?;
 
@@ -1840,7 +1844,7 @@ impl Validator {
     pub fn exit(&mut self) {
         self.validator_exit.write().unwrap().exit();
 
-        // drop all signals in blockstore
+        // drop the completed-slots and update-parent senders in blockstore
         self.blockstore.drop_signal();
     }
 
@@ -1972,7 +1976,7 @@ impl Validator {
 /// Should we require that a vote history file is present
 pub fn should_require_vote_history_file(
     bank: &Bank,
-    vote_account: &Pubkey,
+    vote_account_pubkey: &Pubkey,
     identity: &Pubkey,
 ) -> bool {
     let Some(genesis_certificate) = bank.get_alpenglow_genesis_certificate() else {
@@ -1980,33 +1984,28 @@ pub fn should_require_vote_history_file(
         return false;
     };
 
-    let Some(Ok(vote_state)) = bank
-        .get_account(vote_account)
-        .map(|acct| wincode::config::deserialize(acct.data(), WINCODE_CONFIG))
-    else {
+    let Some(vote_account) = bank.get_account(vote_account_pubkey) else {
         // Must have a vote account
         return false;
     };
-
-    let Ok(vote_state_handler) = VoteStateHandler::try_new_from_vote_state_versions(vote_state)
-    else {
+    let Ok(vote_state_view) = VoteStateView::try_new(vote_account.data_clone()) else {
         return false;
     };
 
-    if vote_state_handler.node_pubkey() != identity {
+    if vote_state_view.node_pubkey() != identity {
         // We are starting up or set-identity with a dummy keypair
         // We don't need to require the vote history file
         return false;
     }
 
-    let Some(last_voted_slot) = vote_state_handler.latest_vote_slot() else {
+    let Some(lockout) = vote_state_view.last_lockout() else {
         // New vote account
         return false;
     };
     let genesis_slot = genesis_certificate.block.slot;
 
     // We've voted past the alpenglow genesis
-    last_voted_slot > genesis_slot
+    lockout.slot() > genesis_slot
 }
 
 fn restore_vote_history(
@@ -2222,7 +2221,6 @@ fn load_blockstore(
         Arc<RwLock<BankForks>>,
         Arc<Blockstore>,
         Slot,
-        Receiver<bool>,
         UpdateParentReceiver,
         LeaderScheduleCache,
         Option<StartingSnapshotHashes>,
@@ -2336,8 +2334,6 @@ fn load_blockstore(
         AccountsBackgroundService::setup_bank_drop_callback(bank_forks.clone());
 
     let blockstore_root_scan = BlockstoreRootScan::new(config, blockstore.clone(), exit);
-    let (ledger_signal_sender, ledger_signal_receiver) = bounded(MAX_REPLAY_WAKE_UP_SIGNALS);
-    blockstore.add_new_shred_signal(ledger_signal_sender);
     let (update_parent_sender, update_parent_receiver) = bounded(MAX_UPDATE_PARENT_SIGNALS);
     blockstore.add_update_parent_signal(update_parent_sender);
 
@@ -2345,7 +2341,6 @@ fn load_blockstore(
         bank_forks,
         blockstore,
         original_blockstore_root,
-        ledger_signal_receiver,
         update_parent_receiver,
         leader_schedule_cache,
         starting_snapshot_hashes,
@@ -2595,9 +2590,6 @@ fn maybe_warp_slot(
         root_bank.squash();
         root_bank.force_flush_accounts_cache();
 
-        // Do not call `Bank::warp_from_parent` while holding `bank_forks.write()`: child bank
-        // construction runs `ProgramCache::extract`, which takes `fork_graph.read()` on this same
-        // `RwLock<BankForks>` (deadlock with an exclusive lock).
         let warp_bank = Bank::warp_from_parent(root_bank, SlotLeader::default(), warp_slot);
 
         let mut bank_forks = bank_forks.write().unwrap();

@@ -14,6 +14,14 @@ use {
 #[unsafe(no_mangle)]
 pub extern "C" fn entrypoint(_input: *mut u8) -> u64 {
     unsafe {
+        // Large allocation must fail
+        let layout = Layout::from_size_align(u32::MAX as usize, mem::align_of::<u8>()).unwrap();
+        let ptr = alloc::alloc::alloc(layout);
+        core::hint::black_box(ptr);
+        assert!(ptr.is_null(), "large allocation must fail");
+    }
+
+    unsafe {
         // Test modest allocation and de-allocation
 
         let layout = Layout::from_size_align(100, mem::align_of::<u8>()).unwrap();
@@ -22,6 +30,7 @@ pub extern "C" fn entrypoint(_input: *mut u8) -> u64 {
             msg!("Error: Alloc of 100 bytes failed");
             alloc::alloc::handle_alloc_error(layout);
         }
+        core::hint::black_box(ptr);
         alloc::alloc::dealloc(ptr, layout);
     }
 
@@ -71,6 +80,32 @@ pub extern "C" fn entrypoint(_input: *mut u8) -> u64 {
         }
         sol_log_64(0x4, 0, 0, 0, v.len() as u64);
         assert_eq!(v.len(), ITERS);
+    }
+
+    // Alloc to exhaustion - test that we can allocate multiple blocks
+    // In the SBF runtime, this would eventually exhaust memory
+    unsafe {
+        // Test large allocations
+        for _ in 0..28 {
+            let layout = Layout::from_size_align(1024, mem::align_of::<u8>()).unwrap();
+            let ptr = alloc::alloc::alloc(layout);
+            assert!(!ptr.is_null(), "large alloc failed");
+            core::hint::black_box(ptr);
+        }
+
+        // Test small allocations (1 byte each)
+        for _ in 0..1072 {
+            let layout = Layout::from_size_align(1, mem::align_of::<u8>()).unwrap();
+            let ptr = alloc::alloc::alloc(layout);
+            assert!(!ptr.is_null(), "small alloc failed");
+            core::hint::black_box(ptr);
+        }
+
+        // The final byte must fail
+        let layout = Layout::from_size_align(1, mem::align_of::<u8>()).unwrap();
+        let ptr = alloc::alloc::alloc(layout);
+        assert!(ptr.is_null(), "allocation should have failed");
+        core::hint::black_box(ptr);
     }
 
     SUCCESS

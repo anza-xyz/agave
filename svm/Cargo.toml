@@ -34,7 +34,9 @@ conformance = [
     "dep:xxhash-rust",
     "dev-context-only-utils",
     "solana-instruction-error/wincode",
+    "solana-program-runtime/conformance",
     "solana-pubkey/default",
+    "solana-svm-timings/conformance",
     "solana-transaction-error/wincode",
 ]
 dev-context-only-utils = [
@@ -51,6 +53,8 @@ dev-context-only-utils = [
     "dep:solana-syscalls",
     "dep:solana-system-program",
     "solana-program-runtime/dev-context-only-utils",
+    "solana-svm-callback/dev-context-only-utils",
+    "solana-syscalls/dev-context-only-utils",
 ]
 dummy-for-ci-check = ["conformance", "metrics"]
 metrics = [
@@ -125,8 +129,7 @@ wincode = { workspace = true }
 xxhash-rust = { workspace = true, optional = true, features = ["xxh64"] }
 
 [dev-dependencies]
-env_logger = { workspace = true }
-libsecp256k1 = { workspace = true }
+env_logger = { workspace = true, features = ["auto-color"] }
 rand = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bpf-loader-program = { path = "../programs/bpf_loader", default-features = false, features = ["agave-unstable-api"] }
@@ -143,6 +146,7 @@ solana-program-binaries = { path = "../program-binaries", features = ["agave-uns
 solana-program-runtime = { path = "../program-runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-rent = { workspace = true }
+solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api"] }
 solana-sbpf = { workspace = true, features = ["jit"] }
 solana-signature = { workspace = true, features = ["rand"] }
 solana-signer = { workspace = true }

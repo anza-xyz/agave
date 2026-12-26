@@ -59,6 +59,7 @@ uriparse = { workspace = true }
 [dev-dependencies]
 serial_test = { workspace = true }
 solana-pubkey = { workspace = true, features = ["rand"] }
+solana-remote-wallet = { path = ".", default-features = false, features = ["agave-unstable-api"] }
 
 [lints]
 workspace = true

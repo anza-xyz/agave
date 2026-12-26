@@ -11,6 +11,7 @@ use {
     agave_feature_set,
     agave_votor_messages::{consensus_message::BlockId, migration::MigrationStatus},
     arc_swap::ArcSwap,
+    crossbeam_channel::{Receiver, Sender, bounded},
     log::*,
     solana_clock::Slot,
     solana_hash::Hash,
@@ -81,6 +82,13 @@ pub struct BankForks {
     sharable_banks: SharableBanks,
     scheduler_pool: Option<InstalledSchedulerPoolArc>,
 
+    /// Notified whenever a scheduler session from the installed pool may have ended. See
+    /// [`InstalledSchedulerPool::register_session_completion_notifier`].
+    ///
+    /// [`InstalledSchedulerPool::register_session_completion_notifier`]: crate::installed_scheduler_pool::InstalledSchedulerPool::register_session_completion_notifier
+    session_completion_sender: Sender<()>,
+    session_completion_receiver: Receiver<()>,
+
     /// The status tracker for the Alpenglow migration. Initialized via either
     /// the genesis or snapshot bank and then updated via block replay.
     migration_status: Arc<MigrationStatus>,
@@ -123,8 +131,9 @@ impl BankForks {
             descendants.entry(parent).or_default().insert(root_slot);
         }
         let migration_status = Arc::new(Self::initialize_migration_status(&root_bank));
+        let (session_completion_sender, session_completion_receiver) = bounded(1);
 
-        let bank_forks = Arc::new(RwLock::new(Self {
+        Arc::new(RwLock::new(Self {
             root: root_slot,
             working_slot: root_slot,
             sharable_banks: SharableBanks {
@@ -136,11 +145,10 @@ impl BankForks {
             banks,
             descendants,
             scheduler_pool: None,
+            session_completion_sender,
+            session_completion_receiver,
             migration_status,
-        }));
-
-        root_bank.set_fork_graph_in_program_cache(Arc::downgrade(&bank_forks));
-        bank_forks
+        }))
     }
 
     /// Based on the current feature flag activation and genesis certificate account in the root bank,
@@ -238,12 +246,12 @@ impl BankForks {
             .map(|(&k, b)| (k, b.clone_without_scheduler()))
     }
 
-    pub fn active_bank_slots(&self) -> Vec<Slot> {
+    /// Slots of banks that are neither frozen nor cancelled.
+    pub fn active_bank_slots(&self) -> impl Iterator<Item = Slot> + '_ {
         self.banks
             .iter()
-            .filter(|(_, v)| !v.is_frozen())
-            .map(|(k, _v)| *k)
-            .collect()
+            .filter(|(_, bank)| !bank.is_frozen() && !bank.is_replay_cancel_requested())
+            .map(|(slot, _)| *slot)
     }
 
     pub fn get_with_scheduler(&self, bank_slot: Slot) -> Option<BankWithScheduler> {
@@ -288,10 +296,21 @@ impl BankForks {
 
     pub fn install_scheduler_pool(&mut self, pool: InstalledSchedulerPoolArc) {
         info!("Installed new scheduler_pool into bank_forks: {pool:?}");
+        pool.register_session_completion_notifier(self.session_completion_sender.clone());
         assert!(
             self.scheduler_pool.replace(pool).is_none(),
             "Reinstalling scheduler pool isn't supported"
         );
+    }
+
+    /// Returns a receiver which is woken whenever a bank's scheduler session may have ended, i.e.
+    /// a previously pending [`BankWithScheduler::poll_scheduler_session_ending`] may now be ready.
+    ///
+    /// Notifications are coalesced and not associated with any particular bank. All clones share
+    /// one queue, so there should be a single consumer (replay); otherwise notifications may be
+    /// stolen.
+    pub fn session_completion_receiver(&self) -> Receiver<()> {
+        self.session_completion_receiver.clone()
     }
 
     pub fn insert(&mut self, bank: Bank) -> BankWithScheduler {
@@ -860,6 +879,14 @@ mod tests {
 
         fn pause_for_recent_blockhash(&mut self) {}
 
+        fn request_session_ending(&self) {
+            unimplemented!()
+        }
+
+        fn is_session_ended(&self) -> bool {
+            unimplemented!()
+        }
+
         fn unpause_after_taken(&self) {}
     }
 
@@ -870,22 +897,8 @@ mod tests {
         fn return_to_pool(self: Box<Self>) {}
     }
 
-    // This test verifies that BankForks::new_rw_arc() doesn't create a reference cycle.
-    //
-    // Before PR #1893, there was a cycle:
-    //   Arc<RwLock<BankForks>> → Bank → ProgramCache → Arc<RwLock<BankForks>>
-    //
-    // This happened because new_rw_arc() called:
-    //   root_bank.set_fork_graph_in_program_cache(bank_forks.clone())
-    //
-    // The fix changed it to use a Weak reference:
-    //   root_bank.set_fork_graph_in_program_cache(Arc::downgrade(&bank_forks))
-    //
-    // Breaking the cycle:
-    //   Arc<RwLock<BankForks>> → Bank → ProgramCache → Weak<RwLock<BankForks>>
-    //
-    // Without the fix: strong_count == 2 (the clone creates an extra strong ref)
-    // With the fix: strong_count == 1 (only the returned Arc holds a strong ref)
+    // This test verifies that BankForks::new_rw_arc() doesn't create a reference cycle, i.e. the
+    // returned Arc holds the only strong reference.
     #[test]
     fn test_bank_forks_new_rw_arc_memory_leak() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
@@ -1255,7 +1268,14 @@ mod tests {
         let bank0 = bank_forks.read().unwrap()[0].clone();
         let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
         bank_forks.write().unwrap().insert(child_bank);
-        assert_eq!(bank_forks.read().unwrap().active_bank_slots(), vec![1]);
+        assert_eq!(
+            bank_forks
+                .read()
+                .unwrap()
+                .active_bank_slots()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]

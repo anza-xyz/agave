@@ -22,5 +22,8 @@ agave-unstable-api = []
 solana-fee-structure = { workspace = true }
 solana-svm-transaction = { workspace = true }
 
+[dev-dependencies]
+solana-fee = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

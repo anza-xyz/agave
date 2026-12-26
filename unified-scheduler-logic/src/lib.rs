@@ -751,6 +751,25 @@ impl UsageQueueInner {
 }
 
 impl UsageQueueInner {
+    fn clear(&mut self) {
+        match self {
+            Self::Fifo {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+            Self::Priority {
+                current_usage,
+                blocked_usages_from_tasks,
+            } => {
+                *current_usage = None;
+                blocked_usages_from_tasks.clear();
+            }
+        }
+    }
+
     fn try_lock(&mut self, new_task: &Task, requested_usage: RequestedUsage) -> LockResult {
         match self {
             Self::Fifo { current_usage, .. } => match current_usage {
@@ -1336,36 +1355,17 @@ impl SchedulingStateMachine {
         alt_invalidation_slot: Slot,
         usage_queue_loader: &mut impl FnMut(Pubkey) -> UsageQueue,
     ) -> Task {
-        // It's crucial for tasks to be validated with
-        // `account_locks::validate_account_locks()` prior to the creation.
-        // That's because it's part of protocol consensus regarding the
-        // rejection of blocks containing malformed transactions
-        // (`AccountLoadedTwice` and `TooManyAccountLocks`). Even more,
-        // `SchedulingStateMachine` can't properly handle transactions with
-        // duplicate addresses (those falling under `AccountLoadedTwice`).
+        // It's crucial for tasks to be validated for account count and
+        // duplicate account keys prior to the creation. That's because it's
+        // part of protocol consensus regarding the rejection of blocks
+        // containing malformed transactions (`AccountLoadedTwice` and
+        // `TooManyAccountLocks`). Even more, `SchedulingStateMachine` can't
+        // properly handle transactions with duplicate addresses (those falling
+        // under `AccountLoadedTwice`).
         //
-        // However, it's okay for now not to call `::validate_account_locks()`
-        // here.
-        //
-        // Currently `replay_stage` is always calling
-        //`::validate_account_locks()` regardless of whether unified-scheduler
-        // is enabled or not at the blockstore
-        // (`Bank::prepare_sanitized_batch()` is called in
-        // `process_entries()`).
-        //
-        // As for `banking_stage` with unified scheduler, it will need to run
-        // `validate_account_locks()` at least once somewhere in the code path.
-        // In the distant future, this function (`create_task()`) should be
-        // adjusted so that both stages do the checks before calling this or do
-        // the checks here, to simplify the two code paths regarding the
-        // essential `validate_account_locks` validation.
-        //
-        // Lastly, `validate_account_locks()` is currently called in
-        // `DefaultTransactionHandler::handle()` via
-        // `Bank::prepare_unlocked_batch_from_single_tx()` as well.
-        // This redundancy is known. It was just left as-is out of abundance
-        // of caution.
-        let mut lock_contexts: Vec<_> = transaction
+        // `ReplayTransaction` construction runs this validation, so it isn't
+        // repeated here.
+        let lock_contexts = transaction
             .account_keys()
             .iter()
             .enumerate()
@@ -1380,9 +1380,6 @@ impl SchedulingStateMachine {
                 )
             })
             .collect();
-        lock_contexts.extend(transaction.implicit_read_locks().iter().map(|address| {
-            LockContext::new(usage_queue_loader(*address), RequestedUsage::Readonly)
-        }));
 
         Task::new(TaskInner {
             transaction,
@@ -1470,6 +1467,22 @@ impl SchedulingStateMachine {
         count.current().try_into().unwrap()
     }
 
+    /// Discards the state machine after an abort, including tasks that are still scheduled.
+    ///
+    /// The caller must supply all usage queues referenced by those tasks. Clearing the queues
+    /// breaks the strong reference cycles between the queues and the tasks that own them.
+    pub fn discard(mut self, usage_queues: impl IntoIterator<Item = UsageQueue>) {
+        if self.has_no_active_task() {
+            return;
+        }
+
+        for queue in usage_queues {
+            queue
+                .0
+                .with_borrow_mut(&mut self.usage_queue_token, UsageQueueInner::clear);
+        }
+    }
+
     /// Creates a new instance of [`SchedulingStateMachine`] with its `unsafe` fields created as
     /// well, thus carrying over `unsafe`.
     ///
@@ -1517,12 +1530,16 @@ impl SchedulingStateMachine {
 mod tests {
     use {
         super::*,
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         bytes::Bytes,
         solana_instruction::{AccountMeta, Instruction},
         solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0},
         solana_pubkey::Pubkey,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+        },
         solana_signature::Signature,
         solana_svm_transaction::{
             svm_message::SVMStaticMessage, svm_transaction::SVMStaticTransaction,
@@ -1640,112 +1657,15 @@ mod tests {
                 readonly: vec![loaded_address],
             },
         };
-        let mut tx =
-            ReplayTransaction::try_new(static_runtime_tx, Some(loaded_addresses), &HashSet::new())
-                .unwrap();
-        tx.load_implicit_read_locks();
-        tx
-    }
-
-    #[test_matrix([None, Some(false), Some(true)])]
-    fn test_implicit_read_locks_and_explicit_overlaps(explicit_writable_programdata: Option<bool>) {
-        let capability = Capability::FifoQueueing;
-        let program = Pubkey::new_unique();
-        let programdata = solana_loader_v3_interface::get_program_data_address(&program);
-        let payer = Pubkey::new_unique();
-        let keys = match explicit_writable_programdata {
-            None => vec![payer, program],
-            Some(_) => vec![payer, programdata, program],
-        };
-        let transaction = ReplayTransaction::from(Transaction::new_unsigned(Message {
-            header: solana_message::MessageHeader {
-                num_required_signatures: 1,
-                num_readonly_unsigned_accounts: if explicit_writable_programdata == Some(false) {
-                    2
-                } else {
-                    1
-                },
-                ..solana_message::MessageHeader::default()
-            },
-            account_keys: keys,
-            ..Message::default()
-        }));
-        let loader = &mut create_address_loader(None, &capability);
-        let first = SchedulingStateMachine::create_task(transaction, 1, loader);
-        let reader = SchedulingStateMachine::create_task(
-            transaction_with_readonly_address(program),
-            2,
-            loader,
-        );
-        let writer = SchedulingStateMachine::create_task(
-            transaction_with_writable_address(programdata),
-            3,
-            loader,
-        );
-        let mut state = unsafe {
-            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
-        };
-
-        // A duplicate request must neither block on itself nor panic in priority mode.
-        assert!(state.schedule_task(first.clone()).is_some());
-        let reader_blocked = explicit_writable_programdata == Some(true);
-        assert_eq!(
-            state.schedule_task(reader.clone()).is_none(),
-            reader_blocked
-        );
-        assert!(state.schedule_task(writer.clone()).is_none());
-        state.deschedule_task(&first);
-        if reader_blocked {
-            assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 2);
-        }
-        // The remaining reader still protects ProgramData after the first task completes.
-        assert!(state.schedule_next_unblocked_task().is_none());
-        state.deschedule_task(&reader);
-        assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 3);
-        state.deschedule_task(&writer);
-        assert!(state.has_no_active_task());
-
-        // All acquisitions were released; no leaked read or write lock remains.
-        let next = SchedulingStateMachine::create_task(
-            transaction_with_writable_address(programdata),
-            4,
-            loader,
-        );
-        assert!(state.schedule_task(next.clone()).is_some());
-        state.deschedule_task(&next);
-        assert!(state.has_no_active_task());
-    }
-
-    #[test]
-    fn test_programdata_writer_waits_for_implicit_reader() {
-        let capability = Capability::FifoQueueing;
-        let program = Pubkey::new_unique();
-        let programdata = solana_loader_v3_interface::get_program_data_address(&program);
-        let transaction = transaction_with_readonly_address(program);
-        assert!(
-            !transaction
-                .account_keys()
-                .iter()
-                .any(|key| *key == programdata)
-        );
-        let loader = &mut create_address_loader(None, &capability);
-        let reader = SchedulingStateMachine::create_task(transaction, 1, loader);
-        let writer = SchedulingStateMachine::create_task(
-            transaction_with_writable_address(programdata),
-            2,
-            loader,
-        );
-        let mut state = unsafe {
-            SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling_for_test()
-        };
-        // Distinct payers and no explicit ProgramData in the reader: the implicit lock
-        // is the only reason these transactions cannot run concurrently.
-        assert!(state.schedule_task(reader.clone()).is_some());
-        assert!(state.schedule_task(writer.clone()).is_none());
-        state.deschedule_task(&reader);
-        assert_eq!(state.schedule_next_unblocked_task().unwrap().task_id(), 2);
-        state.deschedule_task(&writer);
-        assert!(state.has_no_active_task());
+        ReplayTransaction::try_new(
+            static_runtime_tx,
+            Some(loaded_addresses),
+            &HashSet::new(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
+        )
+        .unwrap()
     }
 
     fn create_address_loader(

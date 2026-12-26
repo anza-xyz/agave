@@ -19,19 +19,19 @@ use {
         iter::{IntoParallelIterator, ParallelIterator},
     },
     solana_measure::measure::Measure,
-    solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
+    solana_vote_keys::NodePubkey,
     std::collections::{HashMap, HashSet},
 };
 
 pub(super) struct CertPayload {
     pub(super) cert: UnverifiedCertificate,
-    pub(super) sender_identity_pubkey: Pubkey,
+    pub(super) sender_identity_pubkey: NodePubkey,
 }
 
 struct CertVerifyOutcome {
     verified_cert: Option<Certificate>,
-    failures: Vec<(BlsCertVerifyError, Pubkey)>,
+    failures: Vec<(BlsCertVerifyError, NodePubkey)>,
 }
 
 /// Verifies certificates and sends the verified certificates to the consensus pool.
@@ -42,7 +42,7 @@ struct CertVerifyOutcome {
 /// [`verified_certs_set`] and grouped certs with the same [`CertificateType`]. Each group is
 /// verified until the first valid candidate is found.
 pub(super) fn verify_and_send_certificates(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     verified_certs_set: &mut HashSet<CertificateType>,
     cert_groups: HashMap<CertificateType, Vec<CertPayload>>,
     root_bank: &Bank,
@@ -119,7 +119,7 @@ fn verify_cert_groups(
 
         for (err, sender_identity_pubkey) in outcome.failures {
             stats.banning_validator += 1;
-            ban_sender.ban(sender_identity_pubkey, BAN_TIMEOUT);
+            ban_sender.ban(sender_identity_pubkey.0, BAN_TIMEOUT);
             info!("bls_cert_sigverify: banned sender={sender_identity_pubkey} due to error {err}");
             stats.certificate_verification_failed += 1;
         }

@@ -20,7 +20,7 @@ agave-unstable-api = []
 
 [dependencies]
 agave-feature-set = { workspace = true }
-libsecp256k1 = { workspace = true, features = ["hmac"] }
+k256 = { workspace = true }
 openssl = { workspace = true }
 solana-ed25519 = { workspace = true }
 solana-ed25519-program = { workspace = true }
@@ -34,7 +34,7 @@ solana-secp256r1-program = { workspace = true, features = ["openssl-vendored"] }
 wincode = { workspace = true }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 agave-precompiles = { path = ".", features = ["agave-unstable-api"] }
 bytemuck = { workspace = true }
 criterion = { workspace = true }

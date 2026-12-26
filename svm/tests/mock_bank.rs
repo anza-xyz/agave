@@ -14,11 +14,7 @@ use {
     solana_program_runtime::{
         execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
         invoke_context::InvokeContext,
-        program_cache::{
-            entry::ProgramCacheEntry,
-            env::ProgramRuntimeEnvironment,
-            fork_graph::{BlockRelation, ForkGraph},
-        },
+        program_cache::{entry::ProgramCacheEntry, env::ProgramRuntimeEnvironment},
         solana_sbpf::{
             program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
             vm::Config,
@@ -42,7 +38,6 @@ use {
     },
     solana_sysvar_id::SysvarId,
     std::{
-        cmp::Ordering,
         collections::HashMap,
         env,
         fs::{self, File},
@@ -53,18 +48,6 @@ use {
 pub const EXECUTION_SLOT: u64 = 5; // The execution slot must be greater than the deployment slot
 pub const EXECUTION_EPOCH: u64 = 2; // The execution epoch must be greater than the deployment epoch
 pub const WALLCLOCK_TIME: i64 = 1704067200; // Arbitrarily Jan 1, 2024
-
-pub struct MockForkGraph {}
-
-impl ForkGraph for MockForkGraph {
-    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-        match a.cmp(&b) {
-            Ordering::Less => BlockRelation::Ancestor,
-            Ordering::Equal => BlockRelation::Equal,
-            Ordering::Greater => BlockRelation::Descendant,
-        }
-    }
-}
 
 #[derive(Default, Clone)]
 pub struct MockBankCallback {
@@ -102,7 +85,7 @@ impl MockBankCallback {
 
     pub fn add_builtin(
         &self,
-        batch_processor: &TransactionBatchProcessor<MockForkGraph>,
+        batch_processor: &TransactionBatchProcessor,
         program_id: Pubkey,
         name: &str,
         builtin: ProgramCacheEntry,
@@ -261,7 +244,7 @@ pub fn deploy_program_with_upgrade_authority(
 
 pub fn register_builtins(
     mock_bank: &MockBankCallback,
-    batch_processor: &TransactionBatchProcessor<MockForkGraph>,
+    batch_processor: &TransactionBatchProcessor,
 ) {
     // We must register LoaderV3 as a loadable account, otherwise programs won't execute.
     let loader_v3_name = "solana_bpf_loader_upgradeable_program";
@@ -316,14 +299,12 @@ pub fn create_custom_loader() -> ProgramRuntimeEnvironment {
     let vm_config = Config {
         max_call_depth: compute_budget.max_call_depth,
         stack_frame_size: compute_budget.stack_frame_size,
-        enable_stack_frame_gaps: true,
         instruction_meter_checkpoint_distance: 10000,
         enable_symbol_and_section_labels: false,
         reject_broken_elfs: true,
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
-        optimize_rodata: false,
         aligned_memory_mapping: false,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,

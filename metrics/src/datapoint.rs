@@ -66,8 +66,10 @@ impl DataPoint {
     }
 
     pub fn add_field_str(&mut self, name: &'static str, value: &str) -> &mut Self {
-        self.fields
-            .push((name, format!("\"{}\"", value.replace('\"', "\\\""))));
+        self.fields.push((
+            name,
+            format!("\"{}\"", value.replace('\\', "\\\\").replace('\"', "\\\"")),
+        ));
         self
     }
 
@@ -249,6 +251,13 @@ mod test {
         );
         assert_eq!(point.fields[2], ("f64", "12.34".to_string()));
         assert_eq!(point.fields[3], ("bool", "true".to_string()));
+    }
+
+    #[test]
+    fn test_add_field_str_escapes_backslash_before_quote() {
+        let mut point = super::DataPoint::new("name");
+        point.add_field_str("err", r#"a\"b\"#);
+        assert_eq!(point.fields[0].1, r#""a\\\"b\\""#);
     }
 
     #[test]

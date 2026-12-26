@@ -10,7 +10,6 @@ use {
     agave_feature_set as feature_set,
     agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     agave_worker_pool::WorkerPool,
-    itertools::Itertools,
     solana_clock::Slot,
     solana_epoch_schedule::EpochSchedule,
     solana_perf::packet::BytesPacket,
@@ -24,6 +23,14 @@ use {
         time::{Duration, Instant},
     },
 };
+
+/// Shreds further ahead of root than this are dropped.
+///
+/// A node lagging further behind the cluster than this cannot catch up via repair and has to
+/// restart from a fresh snapshot. Also used as the cert admission bound in bls-sigverify so
+/// that blocks with admitted certs can always be repaired.
+/// At time of writing, this is 100 minutes.
+pub const MAX_SHRED_SLOT_DISTANCE_FROM_ROOT: Slot = 30_000;
 
 /// Per-slot shred index limits used by bank-aware shred filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,6 +197,11 @@ pub struct ShredFilterContext {
 }
 
 impl ShredFilterContext {
+    /// First slot that requires SIMD-0504 validation, if the root bank has activated the feature.
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
+        self.stricter_shred_validation_from
+    }
+
     pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         Self::new_with_turbine_mode(root_bank, shred_version, None)
     }
@@ -200,7 +212,7 @@ impl ShredFilterContext {
         turbine_mode: Option<TurbineMode>,
     ) -> Self {
         let root = root_bank.slot();
-        let max_slot = max_shred_slot(root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+        let max_slot = max_shred_slot(root);
         let cached_turbine_mode = turbine_mode
             .as_ref()
             .map(TurbineMode::get)
@@ -237,8 +249,7 @@ impl ShredFilterContext {
         if self.last_updated.elapsed().as_nanos() > root_bank.ns_per_slot {
             self.last_updated = Instant::now();
             self.root = root_bank.slot();
-            self.max_slot =
-                max_shred_slot(self.root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+            self.max_slot = max_shred_slot(self.root);
             debug_assert!(self.root < self.max_slot);
 
             self.enforce_correct_proof_size_from = feature_first_effective_slot(
@@ -500,15 +511,8 @@ fn first_effective_shred_slot(feature_slot: Slot, epoch_schedule: &EpochSchedule
 }
 
 /// The maximum shred slot we allow for ingest given a current `root` slot.
-fn max_shred_slot(root: Slot, slots_per_epoch: Slot) -> Slot {
-    // When running with very short epochs (e.g. for testing), we want to avoid
-    // filtering out shreds that we actually need. This value was chosen empirically
-    // because it's large enough to protect against observed short epoch problems
-    // while being small enough to keep the overhead small on deduper, blockstore,
-    // etc.
-    const MAX_SHRED_DISTANCE_MINIMUM: Slot = 500;
-    // Allow shreds up to half an epoch into the future to support catching up to the tip of the cluster.
-    root.saturating_add(MAX_SHRED_DISTANCE_MINIMUM.max(slots_per_epoch / 2))
+fn max_shred_slot(root: Slot) -> Slot {
+    root.saturating_add(MAX_SHRED_SLOT_DISTANCE_FROM_ROOT)
 }
 
 /// Returns true if `index` and `fec_set_index` are valid under the assumption that
@@ -537,8 +541,6 @@ fn check_last_data_shred_index(index: u32) -> bool {
 
 /// Holds the context to perform filtering on shred recovery
 pub struct ShredRecoveryContext {
-    /// Sender to retransmit the recovered shreds
-    retransmit_sender: RetransmitSender,
     /// Used for filtering recovered shreds
     shred_filter_ctx: ShredFilterContext,
     /// Scratch space for the parity check of erasure batches, reused across
@@ -566,23 +568,35 @@ pub fn new_dummy_retransmit_sender() -> RetransmitSender {
     Arc::new(WorkerPool::spawn(config, |_| |_| {}).unwrap())
 }
 
+/// Creates a retransmit pool that forwards jobs to a bounded test receiver.
+/// Drop the sender before inspecting all jobs so the worker has finished forwarding them.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn new_test_retransmit_sender() -> (RetransmitSender, crossbeam_channel::Receiver<ShredBatch>) {
+    use {agave_worker_pool::WorkerPoolConfig, std::num::NonZeroUsize};
+
+    let (sender, receiver) = crossbeam_channel::bounded(1024);
+    let mut config = WorkerPoolConfig::new("solTestRetrans", NonZeroUsize::MIN);
+    config.job_queue_capacity = NonZeroUsize::new(1024).unwrap();
+    let pool = WorkerPool::spawn(config, move |_| {
+        let sender = sender.clone();
+        move |shreds| sender.try_send(shreds).unwrap()
+    })
+    .unwrap();
+    (Arc::new(pool), receiver)
+}
+
 impl ShredRecoveryContext {
-    pub fn new(
-        retransmit_sender: RetransmitSender,
-        root_bank: Arc<Bank>,
-        shred_version: u16,
-    ) -> Self {
+    pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         let shred_filter_ctx = ShredFilterContext::new(root_bank, shred_version);
         Self {
-            retransmit_sender,
             shred_filter_ctx,
             parity_buffer: Vec::new(),
         }
     }
 
     /// Periodically (no more than once per slot) update the context used for filtering
-    /// recovered shreds. This is not latency sensitive as feature flags and slot filtering windows
-    /// have an epoch order tolerance
+    /// recovered shreds. This is not latency sensitive as feature flags have an epoch order
+    /// tolerance and the slot filtering window spans [`MAX_SHRED_SLOT_DISTANCE_FROM_ROOT`] slots.
     pub fn maybe_update(&mut self, root_bank: Arc<Bank>) {
         self.shred_filter_ctx.maybe_update(root_bank);
     }
@@ -596,8 +610,15 @@ impl ShredRecoveryContext {
 
     /// Returns the first slot for which SIMD-0504 `stricter_shred_validation`
     /// is effective.
-    pub(crate) fn stricter_shred_validation_from(&self) -> Option<Slot> {
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
         self.shred_filter_ctx.stricter_shred_validation_from
+    }
+
+    /// Apply the activation known by an insertion task to this worker's filters.
+    /// The worker can receive the task before it refreshes its own root bank.
+    pub(crate) fn require_stricter_shred_validation(&mut self, slot: Slot) {
+        let first_slot = &mut self.shred_filter_ctx.stricter_shred_validation_from;
+        *first_slot = Some(first_slot.unwrap_or(slot).min(slot));
     }
 
     /// Submit stats at most every two seconds
@@ -697,16 +718,6 @@ impl ShredRecoveryContext {
             }
         }
         invalid_shreds_found
-    }
-
-    /// Send recovered shreds for retransmit
-    pub fn try_retransmit_shreds(&self, recovered_shreds: Vec<Payload>) {
-        for shreds in &recovered_shreds
-            .into_iter()
-            .chunks(RETRANSMIT_SHRED_BATCH_SIZE)
-        {
-            let _ = self.retransmit_sender.try_send(shreds.collect());
-        }
     }
 
     /// Apply filtering rules to recovered shreds.
@@ -979,10 +990,7 @@ mod tests {
         // Feed recovery only coding shreds. Without the custom limit below, this
         // is enough parity to recover the missing data shreds.
         let max_code_shreds_per_slot = coding_shreds[0].index();
-        let dummy_retransmit_sender = new_dummy_retransmit_sender();
-        let mut shred_recovery_context =
-            ShredRecoveryContext::new(dummy_retransmit_sender, new_test_bank(0), shred_version);
-
+        let mut shred_recovery_context = ShredRecoveryContext::new(new_test_bank(0), shred_version);
         shred_recovery_context
             .shred_filter_ctx
             .set_shred_limits_for_tests(ShredLimits::new(
@@ -1027,7 +1035,6 @@ mod tests {
                     .get_last_slot_in_epoch(root_epoch)
                 + 1
         );
-        let stub_retransmit_sender = new_dummy_retransmit_sender();
 
         let mut rebuild_mixed_signatures = |slot: Slot| {
             let data_size = 1200 * 5;
@@ -1050,11 +1057,8 @@ mod tests {
             subset[DATA_SHREDS_PER_FEC_BLOCK - 1]
                 .set_signature(Keypair::new().sign_message(merkle_root.as_ref()));
 
-            let mut shred_recovery_context = ShredRecoveryContext::new(
-                stub_retransmit_sender.clone(),
-                root_bank.clone(),
-                shred_version,
-            );
+            let mut shred_recovery_context =
+                ShredRecoveryContext::new(root_bank.clone(), shred_version);
             (
                 shred_recovery_context.is_stricter_shred_validation_active(slot),
                 shred_recovery_context.rebuild_erasure_batch(subset),

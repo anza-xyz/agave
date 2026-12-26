@@ -18,6 +18,7 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 default = ["metrics"]
 agave-unstable-api = []
+dev-context-only-utils = ["solana-svm-feature-set/dev-context-only-utils"]
 metrics = ["solana-program-runtime/metrics"]
 shuttle-test = [
     "solana-program-runtime/shuttle-test",
@@ -27,7 +28,7 @@ shuttle-test = [
 svm-internal = []
 
 [dependencies]
-libsecp256k1 = { workspace = true }
+k256 = { workspace = true }
 num-traits = { workspace = true }
 solana-account = { workspace = true }
 solana-account-info = { workspace = true }
@@ -56,6 +57,7 @@ solana-sha256-hasher = { workspace = true }
 solana-sha512-hasher = { workspace = true, features = ["sha2"] }
 solana-stable-layout = { workspace = true }
 solana-stake-history = { workspace = true, features = ["sysvar", "wincode"] }
+solana-svm-callback = { workspace = true }
 solana-svm-feature-set = { workspace = true }
 solana-svm-log-collector = { workspace = true }
 solana-svm-type-overrides = { workspace = true }
@@ -73,7 +75,7 @@ solana-program = { workspace = true }
 solana-program-runtime = { path = "../program-runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-slot-hashes = { workspace = true, features = ["sysvar", "wincode"] }
-solana-svm-callback = { path = "../svm-callback", features = ["agave-unstable-api"] }
+solana-syscalls = { path = ".", features = ["agave-unstable-api"] }
 solana-sysvar = { workspace = true, features = ["wincode"] }
 solana-transaction-context = { path = "../transaction-context", features = ["agave-unstable-api", "dev-context-only-utils"] }
 test-case = { workspace = true }

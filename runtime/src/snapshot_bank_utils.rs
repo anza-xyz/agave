@@ -16,9 +16,7 @@ use {
         bank::{Bank, BankSlotDelta},
         epoch_stakes::VersionedEpochStakes,
         runtime_config::RuntimeConfig,
-        serde_snapshot::{
-            self, SnapshotAccountsDbFields, SnapshotBankFields, reconstruct_bank_from_fields,
-        },
+        serde_snapshot::{self, SnapshotBankFields, reconstruct_bank_from_fields},
         snapshot_package::SnapshotPackage,
         snapshot_utils::{
             self, BankSnapshotInfo, UnarchivedSnapshots, snapshot_storage_rebuilder::StorageToOpen,
@@ -132,8 +130,9 @@ fn bank_fields_from_snapshots(
 
     deserialize_snapshot_data_files(&snapshot_root_paths, |snapshot_streams| {
         Ok(match snapshot_version {
-            SnapshotVersion::V1_2_0 => fields_from_streams(snapshot_streams)
-                .map(|(bank_fields, _accountsdb_fields)| bank_fields.collapse_into()),
+            SnapshotVersion::V1_2_0 => {
+                fields_from_streams(snapshot_streams).map(|bank_fields| bank_fields.collapse_into())
+            }
         }?)
     })
 }
@@ -178,7 +177,6 @@ pub fn bank_from_snapshot_archives(
             full_storage: mut storage,
             incremental_storage,
             bank_fields,
-            accounts_db_fields,
             full_unpacked_snapshots_dir_and_version,
             incremental_unpacked_snapshots_dir_and_version,
             full_measure_untar,
@@ -209,7 +207,6 @@ pub fn bank_from_snapshot_archives(
     accounts_db.initialize_storages(storage, next_append_vec_id.into_inner());
     let (bank, info) = reconstruct_bank_from_fields(
         bank_fields,
-        accounts_db_fields,
         genesis_config,
         runtime_config,
         accounts_db,
@@ -400,14 +397,12 @@ pub fn bank_from_snapshot_dir(
         "read snapshot dir"
     );
     info!("{measure_read_dir}, ok: {}", snapshot_dir.is_ok());
-    let (storages_to_open, bank_fields, accounts_db_fields) = snapshot_dir?;
+    let (storages_to_open, bank_fields) = snapshot_dir?;
 
     let snapshot_bank_fields = SnapshotBankFields::new(bank_fields, None);
-    let snapshot_accounts_db_fields = SnapshotAccountsDbFields::new(accounts_db_fields, None);
     let ((bank, info), measure_rebuild_bank) = measure_time!(
         reconstruct_bank_from_fields(
             snapshot_bank_fields,
-            snapshot_accounts_db_fields,
             genesis_config,
             runtime_config,
             accounts_db,
@@ -1918,6 +1913,107 @@ mod tests {
         );
     }
 
+    /// Regression test for https://github.com/anza-xyz/agave/issues/16905.
+    ///
+    /// A snapshot package contains a list of storages to archive. After it is created,
+    /// and before snapshot archiving completes, `clean` can run and could mark every account
+    /// in a storage as obsolete (this could happen if there was a flush-without-clean).
+    /// That storage would have no accounts to snapshot, creating a zero-byte append vec.
+    /// Loading such a snapshot archive would previously fail.
+    #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
+    fn test_snapshot_with_storage_entirely_obsolete(accounts_file_provider: AccountsFileProvider) {
+        let genesis_config = GenesisConfig::default();
+        let accounts_db_config = AccountsDbConfig {
+            accounts_file_provider,
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+        let (bank0, bank_forks) = Bank::new_with_paths_for_tests(
+            &genesis_config,
+            Some(BankTestConfig {
+                accounts_db_config: accounts_db_config.clone(),
+            }),
+            vec![],
+            None,
+        )
+        .wrap_with_bank_forks_for_tests();
+        let bank0_slot = bank0.slot();
+        let leader = *bank0.leader();
+        bank0.fill_bank_with_ticks_for_tests();
+
+        let bank1 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank0,
+            leader,
+            bank0_slot + 1,
+        );
+        let bank1_slot = bank1.slot();
+        bank1.fill_bank_with_ticks_for_tests();
+        bank1.squash();
+        bank1.force_flush_accounts_cache();
+
+        // Rewrite every account from slot 1 in slot 2, so they are all obsolete as of slot 2.
+        let bank2 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank1,
+            leader,
+            bank1_slot + 1,
+        );
+        let bank2_slot = bank2.slot();
+        let storage1 = bank2
+            .rc
+            .accounts
+            .accounts_db
+            .storage
+            .get_slot_storage_entry(bank1_slot)
+            .unwrap();
+        storage1
+            .accounts
+            .scan_pubkeys(|pubkey| bank2.store_account(pubkey, &bank2.get_account(pubkey).unwrap()))
+            .unwrap();
+        bank2.fill_bank_with_ticks_for_tests();
+        bank2.set_block_id(Some(BlockId::default()));
+        bank2.squash();
+
+        // Flush without reclaiming, since that would remove slot 1's storage.
+        bank2
+            .rc
+            .accounts
+            .accounts_db
+            .flush_accounts_cache_slot_for_tests(bank2_slot);
+        storage1.mark_all_accounts_obsolete_for_tests(bank2_slot);
+
+        // Take the snapshot. Previously, it would contain a zero-byte append vec.
+        let bank_snapshots_dir = TempDir::new().unwrap();
+        let snapshot_archives_dir = TempDir::new().unwrap();
+        let snapshot_config = snapshot_config_for_tests(
+            &bank_snapshots_dir,
+            &snapshot_archives_dir,
+            &snapshot_archives_dir,
+        );
+        let snapshot = bank_to_full_snapshot_archive(&snapshot_config, &bank2).unwrap();
+
+        // Load the snapshot. Previously, this would fail.
+        let accounts_dir = TempDir::new().unwrap();
+        let roundtrip_bank = bank_from_snapshot_archives(
+            &[accounts_dir.path().to_path_buf()],
+            &snapshot,
+            None,
+            &snapshot_config,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            Some(leader), // genesis doesn't have a staked node
+            None,
+            false,
+            accounts_db_config,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(*bank2, roundtrip_bank);
+    }
+
     #[test]
     fn test_bank_fields_from_snapshot() {
         let key1 = Keypair::new();
@@ -1960,6 +2056,7 @@ mod tests {
         let bank_fields = bank_fields_from_snapshot_archives(&snapshot_config).unwrap();
         assert_eq!(bank_fields.slot, bank2.slot());
         assert_eq!(bank_fields.parent_slot, bank2.parent_slot());
+        assert_eq!(bank_fields.bank_hash_stats, bank2.get_bank_hash_stats());
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub enum VotorEvent {
     Standstill(Slot),
 
     /// The identity keypair has changed due to an operator calling set-identity
-    SetIdentity,
+    SetIdentity(Sender<Result<(), String>>),
 }
 
 impl VotorEvent {
@@ -125,7 +125,7 @@ impl VotorEvent {
             } => s <= &root,
             VotorEvent::Standstill(s) => s < &root,
             VotorEvent::ProduceWindow(info) => info.start_slot <= root,
-            VotorEvent::SetIdentity => false,
+            VotorEvent::SetIdentity(_) => false,
         }
     }
 }

@@ -2,7 +2,7 @@
 //! By default, signatures are verified in parallel using all available CPU
 //! cores.
 use {
-    crate::packet::{BytesPacket, PacketBatch, PacketFlags},
+    crate::packet::{BytesPacket, PacketBatch},
     agave_transaction_view::{
         transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
     },
@@ -15,7 +15,7 @@ pub const VERIFY_PACKET_CHUNK_SIZE: usize = 128;
 /// Returns true if the signature on the packet verifies.
 /// Caller must do packet.set_discard(true) if this returns false.
 #[must_use]
-fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool) -> bool {
+fn verify_packet(packet: &mut BytesPacket, remove_transaction_v0: bool) -> bool {
     // If this packet was already marked as discard, drop it
     if packet.meta().discard() {
         return false;
@@ -25,24 +25,15 @@ fn verify_packet(packet: &mut BytesPacket, reject_non_vote: bool) -> bool {
         return false;
     };
 
-    let (is_simple_vote_tx, verified) = {
-        let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
-            return false;
-        };
-
-        let is_simple_vote_tx = is_simple_vote_transaction_view(&view);
-        if reject_non_vote && !is_simple_vote_tx {
-            (is_simple_vote_tx, false)
-        } else {
-            (is_simple_vote_tx, verify_transaction_view_signatures(&view))
-        }
+    let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
+        return false;
     };
 
-    if is_simple_vote_tx {
-        packet.meta_mut().flags |= PacketFlags::SIMPLE_VOTE_TX;
+    if remove_transaction_v0 && matches!(view.version(), TransactionVersion::V0) {
+        return false;
     }
 
-    verified
+    verify_transaction_view_signatures(&view)
 }
 
 /// Returns true if every signature on the sanitized transaction verifies
@@ -68,57 +59,25 @@ pub fn count_valid_packets<'a>(batches: impl IntoIterator<Item = &'a PacketBatch
         .sum()
 }
 
-fn is_simple_vote_transaction_view<D: AsRef<[u8]>>(view: &SanitizedTransactionView<D>) -> bool {
-    // vote could have 1 or 2 sigs; zero sig has already been excluded by sanitization.
-    if view.num_signatures() > 2 {
-        return false;
-    }
-
-    // simple vote should only be legacy message
-    if !matches!(view.version(), TransactionVersion::Legacy) {
-        return false;
-    }
-
-    // skip if has more than 1 instruction
-    if view.num_instructions() != 1 {
-        return false;
-    }
-
-    let mut instructions = view.instructions_iter();
-    let Some(instruction) = instructions.next() else {
-        return false;
-    };
-    if instructions.next().is_some() {
-        return false;
-    }
-
-    let program_id_index = usize::from(instruction.program_id_index);
-    let Some(program_id) = view.static_account_keys().get(program_id_index) else {
-        return false;
-    };
-
-    *program_id == solana_sdk_ids::vote::id()
-}
-
 pub fn ed25519_verify(
     thread_pool: &rayon::ThreadPool,
     batches: &mut [PacketBatch],
-    reject_non_vote: bool,
     packet_count: usize,
+    remove_transaction_v0: bool,
 ) {
     debug!("CPU ECDSA for {packet_count}");
     thread_pool.install(|| {
         batches.par_iter_mut().flatten().for_each(|packet| {
-            if !packet.meta().discard() && !verify_packet(packet, reject_non_vote) {
+            if !packet.meta().discard() && !verify_packet(packet, remove_transaction_v0) {
                 packet.meta_mut().set_discard(true);
             }
         });
     });
 }
 
-pub fn ed25519_verify_serial(batch: &mut PacketBatch, reject_non_vote: bool) {
+pub fn ed25519_verify_serial(batch: &mut PacketBatch, remove_transaction_v0: bool) {
     for packet in batch.iter_mut() {
-        if !packet.meta().discard() && !verify_packet(packet, reject_non_vote) {
+        if !packet.meta().discard() && !verify_packet(packet, remove_transaction_v0) {
             packet.meta_mut().set_discard(true);
         }
     }
@@ -152,16 +111,13 @@ mod tests {
         crate::{
             packet::{BytesPacket, BytesPacketBatch},
             sigverify::{self},
-            test_tx::{new_test_vote_tx, test_multisig_tx, test_tx},
+            test_tx::{test_multisig_tx, test_tx},
         },
         agave_transaction_view::result::TransactionViewError,
         bytes::Bytes,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_message::{
-            AccountMeta, Instruction, MESSAGE_VERSION_PREFIX, Message, MessageHeader,
-            VersionedMessage, compiled_instruction::CompiledInstruction,
-        },
+        solana_message::{MESSAGE_VERSION_PREFIX, Message, MessageHeader, VersionedMessage},
         solana_pubkey::Pubkey,
         solana_signature::Signature,
         solana_signer::Signer,
@@ -169,23 +125,6 @@ mod tests {
         solana_transaction::{Transaction, versioned::VersionedTransaction},
         std::assert_matches,
     };
-
-    fn new_test_vote_tx_v0() -> VersionedTransaction {
-        let payer = Keypair::new();
-        let instruction = Instruction {
-            program_id: solana_vote_program::id(),
-            accounts: vec![AccountMeta::new(payer.pubkey(), true)],
-            data: vec![1, 2, 3],
-        };
-        let message = solana_message::v0::Message::try_compile(
-            &payer.pubkey(),
-            &[instruction],
-            &[],
-            Hash::new_unique(),
-        )
-        .unwrap();
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap()
-    }
 
     fn test_tx_v1() -> VersionedTransaction {
         let payer = Keypair::new();
@@ -224,7 +163,7 @@ mod tests {
         let actual_num_sigs = 5;
 
         let mut packet = packet_from_num_sigs(required_num_sigs, actual_num_sigs);
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -237,7 +176,7 @@ mod tests {
         data.truncate(2);
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -251,7 +190,7 @@ mod tests {
         tx.message.header.num_required_signatures = NUM_SIG as u8;
         let mut packet = BytesPacket::from_data(tx).unwrap();
 
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(&mut packet, true));
 
         packet.meta_mut().set_discard(false);
         let mut batches = generate_packet_batches(&packet, 1, 1);
@@ -282,7 +221,7 @@ mod tests {
 
         let mut packet = BytesPacket::from_data(tx).unwrap();
 
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(&mut packet, true));
 
         packet.meta_mut().set_discard(false);
         let mut batches = generate_packet_batches(&packet, 1, 1);
@@ -299,7 +238,7 @@ mod tests {
         data[0] = 0x7f;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -314,7 +253,7 @@ mod tests {
         data[3] = 0xff;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -328,7 +267,7 @@ mod tests {
         data[PUBKEY_OFFSET] = 0x7f;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -346,7 +285,7 @@ mod tests {
         let mut tx = Transaction::new_unsigned(message);
         tx.signatures = vec![Signature::default()];
         let mut packet = BytesPacket::from_data(tx).unwrap();
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     #[test]
@@ -360,7 +299,7 @@ mod tests {
         data[MESSAGE_OFFSET] = MESSAGE_VERSION_PREFIX + 2;
 
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!sigverify::verify_packet(&mut packet, false));
+        assert!(!sigverify::verify_packet(&mut packet, true));
     }
 
     fn generate_bytes_packet_batches(
@@ -432,7 +371,7 @@ mod tests {
     fn ed25519_verify(batches: &mut [PacketBatch]) {
         let threadpool = threadpool_for_tests();
         let packet_count = sigverify::count_packets_in_batches(batches);
-        sigverify::ed25519_verify(&threadpool, batches, false, packet_count);
+        sigverify::ed25519_verify(&threadpool, batches, packet_count, true);
     }
 
     #[test]
@@ -535,78 +474,32 @@ mod tests {
     }
 
     #[test]
-    fn test_is_simple_vote_transaction() {
-        agave_logger::setup();
-
-        // transfer tx is not
-        {
-            let mut tx = test_tx();
-            tx.message.instructions[0].data = vec![1, 2, 3];
-            let packet = BytesPacket::from_data(tx).unwrap();
-            let view =
-                SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
-            assert!(!is_simple_vote_transaction_view(&view));
-        }
-
-        // single legacy vote tx is
-        {
-            let tx = new_test_vote_tx();
-            let packet = BytesPacket::from_data(tx).unwrap();
-            let view =
-                SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
-            assert!(is_simple_vote_transaction_view(&view));
-        }
-
-        // single versioned vote tx is not
-        {
-            let tx = new_test_vote_tx_v0();
-            let packet = BytesPacket::from_data(tx).unwrap();
-
-            let view =
-                SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
-            assert!(!is_simple_vote_transaction_view(&view));
-            assert!(!packet.meta().is_simple_vote_tx());
-        }
-
-        // multiple mixed tx is not
-        {
-            let key = Keypair::new();
-            let key1 = Pubkey::new_unique();
-            let key2 = Pubkey::new_unique();
-            let tx = Transaction::new_with_compiled_instructions(
-                &[&key],
-                &[key1, key2],
-                Hash::default(),
-                vec![solana_vote_program::id(), Pubkey::new_unique()],
-                vec![
-                    CompiledInstruction::new(3, &(), vec![0, 1]),
-                    CompiledInstruction::new(4, &(), vec![0, 2]),
-                ],
-            );
-            let packet = BytesPacket::from_data(tx).unwrap();
-            let view =
-                SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
-            assert!(!is_simple_vote_transaction_view(&view));
-        }
-
-        // single legacy vote tx with extra (invalid) signature is not
-        {
-            let mut tx = new_test_vote_tx();
-            tx.signatures.push(Signature::default());
-            tx.message.header.num_required_signatures = 3;
-            let packet = BytesPacket::from_data(tx).unwrap();
-            let view =
-                SanitizedTransactionView::try_new_sanitized(packet.data(..).unwrap()).unwrap();
-            assert!(!is_simple_vote_transaction_view(&view));
-        }
-    }
-
-    #[test]
     fn test_verify_packet_tx_v1() {
         let tx = test_tx_v1();
         let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
 
-        assert!(verify_packet(&mut packet, false));
+        assert!(verify_packet(&mut packet, true));
+    }
+
+    #[test_case::test_case(false; "tx_v0_enabled")]
+    #[test_case::test_case(true; "tx_v0_disabled")]
+    fn test_verify_packet_tx_v0_feature_gate(remove_transaction_v0: bool) {
+        let payer = Keypair::new();
+        let instruction = system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        let message = solana_message::v0::Message::try_compile(
+            &payer.pubkey(),
+            &[instruction],
+            &[],
+            Hash::default(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
+
+        assert_eq!(
+            verify_packet(&mut packet, remove_transaction_v0),
+            !remove_transaction_v0
+        );
     }
 
     #[test]
@@ -625,6 +518,6 @@ mod tests {
             Err(TransactionViewError::SanitizeError)
         );
         let mut packet = BytesPacket::from_bytes(None, Bytes::from(data));
-        assert!(!verify_packet(&mut packet, false));
+        assert!(!verify_packet(&mut packet, true));
     }
 }

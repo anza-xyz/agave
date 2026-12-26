@@ -10,7 +10,7 @@ use {
     },
 };
 
-pub const DEFAULT_MAX_ENTRY_BYTES_PER_SLOT: u64 = 20 * 1024 * 1024; // 20 MiB
+pub const DEFAULT_MAX_ENTRY_BYTES_PER_SLOT: u64 = 10 * 1024 * 1024; // 10 MiB
 
 /// Runtime parameters tied to a slot-time regime.
 ///
@@ -126,7 +126,7 @@ pub(crate) const LEGACY_SLOT_PARAMS: SlotParams = SlotParams {
     cost_tracker_limits: CostTrackerLimits::new(40_000_000, 100_000_000, 100_000_000),
     max_data_shreds_per_slot: 32_768,
     max_code_shreds_per_slot: 32_768,
-    max_entry_bytes_per_slot: 20 * 1024 * 1024,
+    max_entry_bytes_per_slot: DEFAULT_MAX_ENTRY_BYTES_PER_SLOT,
     partitioned_epoch_rewards_stake_account_stores_per_block: 4096,
     vat_to_burn_per_epoch: 1_600_000_000,
 };
@@ -138,7 +138,7 @@ pub(crate) const SLOT_PARAMS_350MS: SlotParams = SlotParams {
     cost_tracker_limits: CostTrackerLimits::new(35_000_000, 87_500_000, 87_500_000),
     max_data_shreds_per_slot: 28_672,
     max_code_shreds_per_slot: 28_672,
-    max_entry_bytes_per_slot: 18_350_080,
+    max_entry_bytes_per_slot: 9_175_040,
     partitioned_epoch_rewards_stake_account_stores_per_block: 3_584,
     vat_to_burn_per_epoch: 1_400_000_000,
 };
@@ -150,7 +150,7 @@ pub(crate) const SLOT_PARAMS_300MS: SlotParams = SlotParams {
     cost_tracker_limits: CostTrackerLimits::new(30_000_000, 75_000_000, 75_000_000),
     max_data_shreds_per_slot: 24_576,
     max_code_shreds_per_slot: 24_576,
-    max_entry_bytes_per_slot: 15_728_640,
+    max_entry_bytes_per_slot: 7_864_320,
     partitioned_epoch_rewards_stake_account_stores_per_block: 3_072,
     vat_to_burn_per_epoch: 1_200_000_000,
 };
@@ -162,7 +162,7 @@ pub(crate) const SLOT_PARAMS_250MS: SlotParams = SlotParams {
     cost_tracker_limits: CostTrackerLimits::new(25_000_000, 62_500_000, 62_500_000),
     max_data_shreds_per_slot: 20_480,
     max_code_shreds_per_slot: 20_480,
-    max_entry_bytes_per_slot: 13_107_200,
+    max_entry_bytes_per_slot: 6_553_600,
     partitioned_epoch_rewards_stake_account_stores_per_block: 2_560,
     vat_to_burn_per_epoch: 1_000_000_000,
 };
@@ -174,7 +174,7 @@ pub(crate) const SLOT_PARAMS_200MS: SlotParams = SlotParams {
     cost_tracker_limits: CostTrackerLimits::new(20_000_000, 50_000_000, 50_000_000),
     max_data_shreds_per_slot: 16_384,
     max_code_shreds_per_slot: 16_384,
-    max_entry_bytes_per_slot: 10_485_760,
+    max_entry_bytes_per_slot: 5_242_880,
     partitioned_epoch_rewards_stake_account_stores_per_block: 2_048,
     vat_to_burn_per_epoch: 800_000_000,
 };

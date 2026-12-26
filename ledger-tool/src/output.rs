@@ -35,8 +35,9 @@ use {
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_status::{
         BlockEncodingOptions, ConfirmedBlock, Encodable, EncodedConfirmedBlock,
-        EncodedTransactionWithStatusMeta, EntrySummary, Rewards, TransactionDetails,
-        UiTransactionEncoding, VersionedConfirmedBlock, VersionedTransactionWithStatusMeta,
+        EncodedTransactionWithStatusMeta, EntrySummary, Rewards, TransactionBinaryEncoding,
+        TransactionDetails, UiTransactionEncoding, VersionedConfirmedBlock,
+        VersionedTransactionWithStatusMeta,
     },
     std::{
         cell::RefCell,
@@ -193,11 +194,6 @@ fn writeln_block_marker(
             "{prefix}Block Marker - UpdateParent: new_parent_slot: {}, new_parent_block_id: {}",
             update_parent.new_parent_slot, update_parent.new_parent_block_id,
         ),
-        CliPopulatedBlockMarker::GenesisCertificate(certificate) => writeln!(
-            f,
-            "{prefix}Block Marker - GenesisCertificate: slot: {}, block_id: {}",
-            certificate.slot, certificate.block_id,
-        ),
     }
 }
 
@@ -266,7 +262,6 @@ pub enum CliPopulatedBlockMarker {
     BlockFooter(CliPopulatedFooter),
     BlockHeader(CliPopulatedHeader),
     UpdateParent(CliPopulatedUpdateParent),
-    GenesisCertificate(CliPopulatedGenesisCertificate),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,13 +321,6 @@ pub struct CliPopulatedHeader {
 pub struct CliPopulatedUpdateParent {
     new_parent_slot: Slot,
     new_parent_block_id: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliPopulatedGenesisCertificate {
-    slot: Slot,
-    block_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -583,15 +571,6 @@ fn cli_populated_block_marker_from(
                 },
             ))
         }
-        BlockMarkerV1::GenesisCertificate(certificate) => {
-            let certificate = certificate.into_inner();
-            Ok(CliPopulatedBlockMarker::GenesisCertificate(
-                CliPopulatedGenesisCertificate {
-                    slot: certificate.slot,
-                    block_id: certificate.block_id.to_string(),
-                },
-            ))
-        }
     }
 }
 
@@ -768,6 +747,7 @@ pub(crate) fn encode_confirmed_block(
     let encoded_block = confirmed_block.encode_with_options(
         UiTransactionEncoding::Base64,
         BlockEncodingOptions {
+            instruction_data_encoding: TransactionBinaryEncoding::Base58,
             transaction_details: TransactionDetails::Full,
             show_rewards: true,
             max_supported_transaction_version: Some(1),
@@ -783,7 +763,10 @@ fn encode_versioned_transactions(block: BlockWithoutMetadata) -> EncodedConfirme
         .transactions
         .into_iter()
         .map(|transaction| EncodedTransactionWithStatusMeta {
-            transaction: transaction.encode(UiTransactionEncoding::Base64),
+            transaction: transaction.encode(
+                UiTransactionEncoding::Base64,
+                TransactionBinaryEncoding::Base58,
+            ),
             meta: None,
             version: None,
         })

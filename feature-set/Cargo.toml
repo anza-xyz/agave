@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = []
+dev-context-only-utils = ["solana-svm-feature-set/dev-context-only-utils"]
 
 [dependencies]
 ahash = { workspace = true }
@@ -26,6 +26,9 @@ solana-hash = { workspace = true }
 solana-pubkey = { workspace = true, default-features = false }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-svm-feature-set = { workspace = true }
+
+[dev-dependencies]
+agave-feature-set = { path = ".", features = ["agave-unstable-api"] }
 
 [lints]
 workspace = true

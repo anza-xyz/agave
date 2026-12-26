@@ -42,7 +42,7 @@ impl SnapshotPackagerService {
         pending_snapshot_packages: Arc<Mutex<PendingSnapshotPackages>>,
         starting_snapshot_hashes: Option<StartingSnapshotHashes>,
         exit: Arc<AtomicBool>,
-        exit_backpressure: Option<Arc<AtomicBool>>,
+        exit_backpressure: Arc<AtomicBool>,
         cluster_info: Arc<ClusterInfo>,
         snapshot_controller: Arc<SnapshotController>,
         enable_gossip_push: bool,
@@ -51,9 +51,7 @@ impl SnapshotPackagerService {
         let t_snapshot_packager = Builder::new()
             .name("solSnapshotPkgr".to_string())
             .spawn(move || {
-                if let Some(exit_backpressure) = &exit_backpressure {
-                    exit_backpressure.store(true, Ordering::Relaxed);
-                }
+                exit_backpressure.store(true, Ordering::Relaxed);
                 info!("{} has started", Self::NAME);
                 let snapshot_config = snapshot_controller.snapshot_config();
                 renice_this_thread(niceness_adj).unwrap();
@@ -88,36 +86,34 @@ impl SnapshotPackagerService {
 
                     snapshot_controller.set_latest_bank_snapshot_slot(snapshot_slot);
 
-                    if exit_backpressure.is_some() {
-                        // With exit backpressure, we will delay flushing snapshot storages
-                        // until we receive a graceful exit request.
-                        // Save the snapshot storages here, so we can flush later (as needed).
-                        // For fastboot snapshot packages, the bank snapshot is saved and
-                        // the rest of the snapshotting process is skipped
-                        if snapshot_kind == SnapshotKind::Fastboot {
-                            teardown_state = Some(TeardownState {
-                                snapshot_slot: snapshot_package.slot,
-                                snapshot_storages: snapshot_package.snapshot_storages.clone(),
-                                startup_hints: snapshot_package.startup_hints.clone(),
-                                bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
-                            });
+                    // With exit backpressure, we will delay flushing snapshot storages
+                    // until we receive a graceful exit request.
+                    // Save the snapshot storages here, so we can flush later (as needed).
+                    // For fastboot snapshot packages, the bank snapshot is saved and
+                    // the rest of the snapshotting process is skipped
+                    if snapshot_kind == SnapshotKind::Fastboot {
+                        teardown_state = Some(TeardownState {
+                            snapshot_slot: snapshot_package.slot,
+                            snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            startup_hints: snapshot_package.startup_hints.clone(),
+                            bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
+                        });
 
-                            let handling_time = measure_handling.end_as_us();
-                            datapoint_info!(
-                                "snapshot_packager_service",
-                                ("enqueued_time_us", enqueued_time.as_micros(), i64),
-                                ("handling_time_us", handling_time, i64),
-                            );
+                        let handling_time = measure_handling.end_as_us();
+                        datapoint_info!(
+                            "snapshot_packager_service",
+                            ("enqueued_time_us", enqueued_time.as_micros(), i64),
+                            ("handling_time_us", handling_time, i64),
+                        );
 
-                            continue;
-                        } else {
-                            teardown_state = Some(TeardownState {
-                                snapshot_slot: snapshot_package.slot,
-                                snapshot_storages: snapshot_package.snapshot_storages.clone(),
-                                startup_hints: snapshot_package.startup_hints.clone(),
-                                bank_snapshot_package: None,
-                            });
-                        }
+                        continue;
+                    } else {
+                        teardown_state = Some(TeardownState {
+                            snapshot_slot: snapshot_package.slot,
+                            snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            startup_hints: snapshot_package.startup_hints.clone(),
+                            bank_snapshot_package: None,
+                        });
                     }
 
                     let archive_time = Instant::now();
@@ -134,7 +130,7 @@ impl SnapshotPackagerService {
                         snapshot_config.snapshot_version,
                         snapshot_package.bank_snapshot_package,
                         snapshot_package.snapshot_storages.as_slice(),
-                        exit_backpressure.is_none(),
+                        false,
                         &snapshot_package.startup_hints,
                         &io_setup,
                     );
@@ -213,9 +209,7 @@ impl SnapshotPackagerService {
                     );
                 }
                 info!("{} has stopped", Self::NAME);
-                if let Some(exit_backpressure) = &exit_backpressure {
-                    exit_backpressure.store(false, Ordering::Relaxed);
-                }
+                exit_backpressure.store(false, Ordering::Relaxed);
             })
             .unwrap();
 

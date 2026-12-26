@@ -3,6 +3,7 @@ use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     super::vote_history::*,
     log::trace,
+    solana_clock::Slot,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     solana_signer::Signer,
@@ -44,6 +45,12 @@ pub enum SavedVoteHistoryVersions {
 }
 
 impl SavedVoteHistoryVersions {
+    pub(crate) fn root(&self) -> Slot {
+        match self {
+            Self::Current(history) => history.root,
+        }
+    }
+
     fn try_into_vote_history(&self, node_pubkey: &Pubkey) -> Result<VoteHistory> {
         // This method assumes that `self` was just deserialized
         assert_eq!(self.pubkey(), Pubkey::default());
@@ -99,6 +106,9 @@ pub struct SavedVoteHistory {
     data: Vec<u8>,
     #[wincode(skip)]
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
+    root: Slot,
+    #[wincode(skip)]
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
     node_pubkey: Pubkey,
 }
 
@@ -116,6 +126,7 @@ impl SavedVoteHistory {
         let signature = keypair.sign_message(&data);
         Ok(Self {
             signature,
+            root: vote_history.root(),
             data,
             node_pubkey,
         })
@@ -377,6 +388,7 @@ mod test {
         let saved_vote_history = SavedVoteHistory {
             signature: keypair.sign_message(&data),
             data,
+            root: 123,
             node_pubkey: pubkey,
         };
         storage

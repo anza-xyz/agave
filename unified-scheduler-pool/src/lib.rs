@@ -7,8 +7,8 @@
 //!
 //! At the highest level, this crate takes [`SanitizedTransaction`]s via its
 //! [`InstalledScheduler::schedule_execution`] and commits any side-effects (i.e. on-chain state
-//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-ledger`'s helper
-//! function called [`execute_batch`].
+//! changes) into the associated [`Bank`](solana_runtime::bank::Bank) via `solana-runtime`'s helper
+//! function called [`execute_transaction`].
 //!
 //! Refer to [`PooledScheduler`] doc comment for general overview of scheduler state transitions
 //! regarding to pooling and the actual use.
@@ -40,8 +40,7 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender, check_block_cost_limits,
-            execute_batch,
+            TransactionStatusSender, check_block_cost_limits, execute_transaction,
         },
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
@@ -58,7 +57,7 @@ use {
         mem,
         sync::{
             Arc, Mutex, OnceLock, Weak,
-            atomic::{AtomicU64, Ordering::Relaxed},
+            atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         },
         thread::{self, JoinHandle, sleep},
         time::{Duration, Instant},
@@ -134,7 +133,26 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     max_usage_queue_count: usize,
     scheduler_pool_sender: Sender<Weak<Self>>,
     cleaner_thread: JoinHandle<()>,
+    session_completion_notifier: SessionCompletionNotifier,
     _phantom: PhantomData<TH>,
+}
+
+/// Notifies an optionally registered listener whenever a session result is produced. See
+/// [`InstalledSchedulerPool::register_session_completion_notifier`].
+///
+/// This is shared with the scheduler threads instead of being accessed through the pool, to avoid
+/// the threads keeping the pool alive.
+#[derive(Debug, Default, Clone)]
+struct SessionCompletionNotifier(Arc<OnceLock<Sender<()>>>);
+
+impl SessionCompletionNotifier {
+    fn notify(&self) {
+        if let Some(notifier) = self.0.get() {
+            // A full channel already has a pending notification, which is enough to wake up the
+            // listener; the listener is expected to check all of its pending banks then.
+            let _ = notifier.try_send(());
+        }
+    }
 }
 
 #[derive(derive_more::Debug, Clone)]
@@ -392,6 +410,11 @@ where
                     // `wait_for_termination()`-ed.
                     for (timeout_listener, _registered_at) in expired_listeners {
                         timeout_listener.trigger(scheduler_pool.clone());
+                        // The listener may have held the bank's scheduler lock while the session
+                        // ended, causing concurrent polls of the session ending to be pending in
+                        // spite of the completion notification. Wake them up to poll again, now
+                        // that the lock is released.
+                        scheduler_pool.session_completion_notifier.notify();
                     }
                     count
                 };
@@ -431,6 +454,7 @@ where
             max_usage_queue_count,
             scheduler_pool_sender: scheduler_pool_sender.clone(),
             cleaner_thread,
+            session_completion_notifier: SessionCompletionNotifier::default(),
             _phantom: PhantomData,
         });
 
@@ -571,6 +595,13 @@ where
             .push((timeout_listener, Instant::now()));
     }
 
+    fn register_session_completion_notifier(&self, notifier: Sender<()>) {
+        self.session_completion_notifier
+            .0
+            .set(notifier)
+            .expect("session completion notifier is registered only once");
+    }
+
     fn uninstalled_from_bank_forks(self: Arc<Self>) {
         info!("SchedulerPool::uninstalled_from_bank_forks(): started...");
 
@@ -636,23 +667,16 @@ impl TaskHandler for DefaultTaskHandler {
         let transaction = task.transaction();
         let task_id = task.task_id();
 
-        let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
-
-        let transaction_indexes = vec![task_id.try_into().unwrap()];
-        let batch_with_indexes = TransactionBatchWithIndexes {
-            batch,
-            transaction_indexes,
-        };
-
-        let result = execute_batch(
-            &batch_with_indexes,
+        let result = execute_transaction(
+            transaction,
+            task_id.try_into().unwrap(),
             bank,
             handler_context.transaction_status_sender.as_ref(),
             timings,
             handler_context.log_messages_bytes_limit,
             handler_context.prioritization_fee_cache.as_deref(),
         )
-        .map(|tx_costs| tx_costs[0].tracked_cost());
+        .map(|tx_cost| tx_cost.tracked_cost());
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
         result
     }
@@ -1139,7 +1163,7 @@ pub struct PooledScheduler<TH: TaskHandler> {
 #[derive(Debug)]
 pub struct PooledSchedulerInner<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     thread_manager: ThreadManager<S, TH>,
-    usage_queue_loader: UsageQueueLoader,
+    usage_queue_loader: Arc<UsageQueueLoader>,
 }
 
 impl<S, TH> Drop for ThreadManager<S, TH>
@@ -1224,6 +1248,9 @@ struct ThreadManager<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     session_result_sender: WakeSender<ResultWithTimings>,
     session_result_receiver: agave_wake_channel::Receiver<ResultWithTimings>,
     session_result_with_timings: Option<ResultWithTimings>,
+    // Whether `CloseSubchannel` was sent for the current session, whose result has yet to be
+    // received. Atomic so that ending the session can be requested through a shared reference.
+    is_session_ending_requested: AtomicBool,
     scheduler_thread: Option<JoinHandle<()>>,
     handler_threads: Vec<JoinHandle<()>>,
 }
@@ -1281,6 +1308,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             session_result_sender,
             session_result_receiver,
             session_result_with_timings: None,
+            is_session_ending_requested: AtomicBool::new(false),
             scheduler_thread: None,
             handler_threads: vec![],
         }
@@ -1401,6 +1429,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 .replace(result_with_timings)
                 .is_none()
         );
+        self.is_session_ending_requested.store(false, Relaxed);
     }
 
     // This method must take same set of session-related arguments as start_session() to avoid
@@ -1412,6 +1441,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         context: SchedulingContext,
         mut result_with_timings: ResultWithTimings,
         handler_context: HandlerContext,
+        usage_queue_loader: Arc<UsageQueueLoader>,
     ) {
         let mut current_slot = context.slot();
         let (mut is_finished, mut session_ending) = (false, false);
@@ -1529,6 +1559,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             let handler_context = handler_context.clone_for_scheduler_thread();
             let handler_timings = handler_timings.clone();
             let session_result_sender = self.session_result_sender.clone();
+            let session_completion_notifier = self.pool.session_completion_notifier.clone();
             // Taking new_task_receiver here is important to ensure there's a single receiver. In
             // this way, the replay stage will get .send() failures reliably, after this scheduler
             // thread died along with the single receiver.
@@ -1561,9 +1592,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             // unbatched manner of processing.
             //
             // Note that this assumption isn't true as of writing. The current code path
-            // underneath execute_batch() isn't optimized for unified scheduler's load pattern (ie.
-            // batches just with a single transaction) at all. This will be addressed in the
-            // future.
+            // underneath execute_transaction() isn't optimized for unified scheduler's load
+            // pattern (ie. executing transactions one at a time) at all. This will be addressed in
+            // the future.
             //
             // These two key elements of the design philosophy lead to the rather unforgiving
             // implementation burden: Degraded performance would acutely manifest from an even tiny
@@ -1673,6 +1704,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     session_result_sender
                         .send(result_with_timings)
                         .expect("always outlived receiver");
+                    session_completion_notifier.notify();
 
                     state_machine.reinitialize();
                     assert!(mem::replace(&mut session_ending, false));
@@ -1763,13 +1795,26 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 session_result_sender
                     .send(result_with_timings)
                     .expect("always outlived receiver");
+                session_completion_notifier.notify();
 
                 // Next, drop `new_task_receiver`. After that, the paired singleton
                 // `new_task_sender` will start to error when called by external threads, resulting
                 // in propagation of thread abortion to the external threads.
                 drop(new_task_receiver);
 
-                // We will now exit this thread finally... Good bye.
+                // Signal the handlers to stop before walking the cache. Any queue still holding
+                // tasks remains cached because those tasks also hold a reference to the queue.
+                drop(finished_blocked_task_receiver);
+                drop(finished_idle_task_receiver);
+                drop(runnable_task_sender);
+                state_machine.discard(
+                    usage_queue_loader
+                        .usage_queue_loader()
+                        .usage_queues
+                        .iter()
+                        .map(|entry| entry.value().clone()),
+                );
+
                 sleepless_testing::at(CheckPoint::SchedulerThreadAborted);
             }
         };
@@ -1963,10 +2008,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             thread::current(),
         );
 
-        let mut abort_detected = self
-            .new_task_sender
-            .send(NewTaskPayload::CloseSubchannel)
-            .is_err();
+        let abort_detected = self.request_session_ending();
 
         if nonblocking {
             // Bail out session ending bookkeeping under this special case codepath for block
@@ -1989,12 +2031,38 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         // Even if abort is detected, it's guaranteed that the scheduler thread puts the last
         // message into the session_result_sender before terminating.
         let result_with_timings = self.session_result_receiver.recv().unwrap();
-        abort_detected = result_with_timings.0.is_err();
+        self.put_received_session_result_with_timings(result_with_timings);
+        debug!("end_session(): ended session at {:?}...", thread::current());
+    }
+
+    /// Returns whether the session has ended, without blocking nor receiving its result.
+    fn is_session_ended(&self) -> bool {
+        // The scheduler thread always sends the session result once the session has ended, even
+        // when aborting.
+        self.are_threads_joined()
+            || self.session_result_with_timings.is_some()
+            || !self.session_result_receiver.is_empty()
+    }
+
+    /// Sends `CloseSubchannel` unless it was already sent for the current session.
+    ///
+    /// Returns whether the scheduler thread is detected to be aborted.
+    #[must_use]
+    fn request_session_ending(&self) -> bool {
+        if self.is_session_ending_requested.swap(true, Relaxed) {
+            return false;
+        }
+        self.new_task_sender
+            .send(NewTaskPayload::CloseSubchannel)
+            .is_err()
+    }
+
+    fn put_received_session_result_with_timings(&mut self, result_with_timings: ResultWithTimings) {
+        let abort_detected = result_with_timings.0.is_err();
         self.put_session_result_with_timings(result_with_timings);
         if abort_detected {
             self.ensure_join_threads_after_abort(false);
         }
-        debug!("end_session(): ended session at {:?}...", thread::current());
     }
 
     fn unpause_started_session(&self) {
@@ -2096,8 +2164,13 @@ impl<TH: TaskHandler> SpawnableScheduler<TH> for PooledScheduler<TH> {
             .max_usage_queue_count
             .saturating_sub(pool.max_usage_queue_count / 10);
         let usage_queue_loader =
-            handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold);
-        thread_manager.start_threads(context.clone(), result_with_timings, handler_context);
+            Arc::new(handler_context.usage_queue_loader_for_newly_spawned(eviction_threshold));
+        thread_manager.start_threads(
+            context.clone(),
+            result_with_timings,
+            handler_context,
+            usage_queue_loader.clone(),
+        );
         let inner = Self::Inner {
             thread_manager,
             usage_queue_loader,
@@ -2142,6 +2215,20 @@ impl<TH: TaskHandler> InstalledScheduler for PooledScheduler<TH> {
 
     fn pause_for_recent_blockhash(&mut self) {
         self.inner.thread_manager.do_end_session(false);
+    }
+
+    fn request_session_ending(&self) {
+        let thread_manager = &self.inner.thread_manager;
+        if thread_manager.is_session_ended() {
+            return;
+        }
+        // An aborted scheduler thread still sends the session result before terminating, which is
+        // then received when waiting for termination, so there's nothing more to do here.
+        let _abort_detected = thread_manager.request_session_ending();
+    }
+
+    fn is_session_ended(&self) -> bool {
+        self.inner.thread_manager.is_session_ended()
     }
 
     fn unpause_after_taken(&self) {
@@ -2645,7 +2732,6 @@ mod tests {
 
         let _progress = sleepless_testing::setup(&[
             &TestCheckPoint::BeforeTimeoutListenerTriggered,
-            &CheckPoint::TimeoutListenerTriggered(0),
             &CheckPoint::TimeoutListenerTriggered(1),
             &TestCheckPoint::AfterTimeoutListenerTriggered,
             &CheckPoint::IdleSchedulerCleaned(1),
@@ -2681,6 +2767,52 @@ mod tests {
         sleepless_testing::at(&TestCheckPoint::AfterIdleSchedulerCleaned);
         assert_eq!(pool_raw.scheduler_inners.lock().unwrap().len(), 0);
         assert_eq!(pool_raw.trashed_scheduler_inners.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_scheduler_session_completion_notification_after_timeout() {
+        agave_logger::setup();
+
+        let _progress = sleepless_testing::setup(&[
+            &TestCheckPoint::BeforeTimeoutListenerTriggered,
+            &CheckPoint::TimeoutListenerTriggered(1),
+            &TestCheckPoint::AfterTimeoutListenerTriggered,
+        ]);
+
+        let pool_raw = DefaultSchedulerPool::do_new_for_verification(
+            None,
+            None,
+            None,
+            None,
+            SHORTENED_POOL_CLEANER_INTERVAL,
+            DEFAULT_MAX_POOLING_DURATION,
+            DEFAULT_MAX_USAGE_QUEUE_COUNT,
+            SHORTENED_TIMEOUT_DURATION,
+        );
+        let pool = pool_raw.clone();
+        // Unbounded, unlike in production, in order to count the notifications
+        let (notifier, notification_receiver) = crossbeam_channel::unbounded();
+        pool.register_session_completion_notifier(notifier);
+
+        let bank = Arc::new(Bank::default_for_tests());
+        let context = SchedulingContext::new(bank.clone());
+        let scheduler = pool.take_scheduler(context).unwrap();
+        let bank = BankWithScheduler::new(bank, Some(scheduler));
+        pool.register_timeout_listener(bank.create_timeout_listener());
+        sleepless_testing::at(TestCheckPoint::BeforeTimeoutListenerTriggered);
+
+        sleepless_testing::at(TestCheckPoint::AfterTimeoutListenerTriggered);
+        // We expect 2 notifications: one notification from the scheduler thread when the session
+        // ended while the timeout listener held the scheduler lock, and one from the cleaner after
+        // the lock was released. The scheduler thread notifies after sending the session result, so
+        // its notification may arrive after the cleaner's checkpoint.
+        for _ in 0..2 {
+            notification_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("notification should be sent");
+        }
+        assert!(bank.poll_scheduler_session_ending().is_ready());
+        assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
     }
 
     #[test]
@@ -2897,8 +3029,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scheduler_aborts_on_commit_cancelled() {
+    fn test_scheduler_releases_blocked_tasks_on_commit_cancelled() {
+        use solana_keypair::Signer;
+
         let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(2),
+            &TestCheckPoint::AfterBufferedTask,
             &CheckPoint::SchedulerThreadAborted,
             &TestCheckPoint::AfterSchedulerThreadAborted,
         ]);
@@ -2913,6 +3049,7 @@ mod tests {
                 _handler_context: &HandlerContext,
             ) -> Result<TrackedCost> {
                 assert_eq!(task.task_id(), 0);
+                sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
                 Err(TransactionError::CommitCancelled)
             }
         }
@@ -2929,16 +3066,30 @@ mod tests {
                 None, None, None, None,
             );
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
-        let cancelled_transaction = ReplayTransaction::from(system_transaction::transfer(
-            &mint_keypair,
-            &solana_pubkey::new_rand(),
-            2,
-            genesis_config.hash(),
-        ));
-        let bank = BankWithScheduler::new(bank, Some(Box::new(scheduler)));
-        bank.schedule_transaction_executions([(cancelled_transaction, 0)].into_iter())
-            .unwrap();
-
+        let first_recipient = Keypair::new();
+        let second_recipient = Keypair::new();
+        let task_refs: Vec<_> = [
+            (&mint_keypair, first_recipient.pubkey()),
+            (&first_recipient, second_recipient.pubkey()),
+            (&second_recipient, solana_pubkey::new_rand()),
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|((payer, recipient), task_id)| {
+            let transaction = ReplayTransaction::from(system_transaction::transfer(
+                payer,
+                &recipient,
+                2,
+                genesis_config.hash(),
+            ));
+            let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |pubkey| {
+                scheduler.inner.usage_queue_loader.load(pubkey)
+            });
+            let task_ref = Arc::downgrade(&task);
+            scheduler.inner.thread_manager.send_task(task).unwrap();
+            task_ref
+        })
+        .collect();
         sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
 
         let transaction_after_abort = ReplayTransaction::from(system_transaction::transfer(
@@ -2948,12 +3099,22 @@ mod tests {
             genesis_config.hash(),
         ));
         assert_matches!(
-            bank.schedule_transaction_executions([(transaction_after_abort, 1)].into_iter()),
-            Err(TransactionError::CommitCancelled)
+            scheduler.schedule_execution(transaction_after_abort, 3),
+            Err(SchedulerAborted)
         );
-        assert_matches!(
-            bank.wait_for_completed_scheduler(),
-            Some((Err(TransactionError::CommitCancelled), _))
+
+        let ((result, _timings), uninstalled_scheduler) =
+            Box::new(scheduler).wait_for_termination(false);
+        assert_matches!(result, Err(TransactionError::CommitCancelled));
+        drop(uninstalled_scheduler);
+
+        let retained_task_ids: Vec<_> = task_refs
+            .iter()
+            .filter_map(|task| task.upgrade().map(|task| task.task_id()))
+            .collect();
+        assert!(
+            retained_task_ids.is_empty(),
+            "tasks still alive after scheduler destruction: {retained_task_ids:?}"
         );
     }
 
@@ -3219,7 +3380,6 @@ mod tests {
         let slot = bank.slot();
         let bank_fork = BankForks::new_rw_arc(bank);
         let bank = bank_fork.read().unwrap().get(slot).unwrap();
-        bank.set_fork_graph_in_program_cache(Arc::downgrade(&bank_fork));
         (bank, bank_fork)
     }
 
@@ -3249,6 +3409,62 @@ mod tests {
         let bank = BankWithScheduler::new(bank, Some(scheduler));
         assert_matches!(bank.wait_for_completed_scheduler(), Some((Ok(()), _)));
         assert_eq!(bank.transaction_count(), 1);
+    }
+
+    #[test_case(true; "success")]
+    #[test_case(false; "failure")]
+    fn test_scheduler_session_ending_with_completion_notification(is_tx_valid: bool) {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let tx = {
+            let recent_blockhash = if is_tx_valid {
+                genesis_config.hash()
+            } else {
+                Hash::new_unique()
+            };
+            ReplayTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &solana_pubkey::new_rand(),
+                2,
+                recent_blockhash,
+            ))
+        };
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None);
+        let (notifier, notification_receiver) = crossbeam_channel::bounded(1);
+        pool.register_session_completion_notifier(notifier);
+
+        let scheduler = pool
+            .take_scheduler(SchedulingContext::new(bank.clone()))
+            .unwrap();
+        scheduler.schedule_execution(tx, 0).unwrap();
+        let bank = BankWithScheduler::new(bank, Some(scheduler));
+
+        // Each pending poll is followed by a notification once the session ends
+        while bank.poll_scheduler_session_ending().is_pending() {
+            notification_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        // Polling again after the session ended is fine
+        assert!(bank.poll_scheduler_session_ending().is_ready());
+
+        let (result, _timings) = bank.wait_for_completed_scheduler().unwrap();
+        if is_tx_valid {
+            assert_matches!(result, Ok(()));
+            assert_eq!(bank.transaction_count(), 1);
+        } else {
+            assert_matches!(result, Err(TransactionError::BlockhashNotFound));
+            assert_eq!(bank.transaction_count(), 0);
+        }
+        // There's no installed scheduler anymore
+        assert!(bank.poll_scheduler_session_ending().is_ready());
     }
 
     fn do_test_scheduler_cost_limits(
@@ -3884,6 +4100,14 @@ mod tests {
                 return;
             }
             self.do_wait();
+        }
+
+        fn request_session_ending(&self) {
+            unimplemented!();
+        }
+
+        fn is_session_ended(&self) -> bool {
+            unimplemented!();
         }
     }
 

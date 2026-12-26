@@ -3,9 +3,9 @@
 
 use {
     crate::mock_bank::{
-        EXECUTION_EPOCH, EXECUTION_SLOT, MockBankCallback, MockForkGraph, WALLCLOCK_TIME,
-        create_custom_loader, deploy_program_with_upgrade_authority, load_program, program_address,
-        program_data_size, register_builtins,
+        EXECUTION_EPOCH, EXECUTION_SLOT, MockBankCallback, WALLCLOCK_TIME, create_custom_loader,
+        deploy_program_with_upgrade_authority, load_program, program_address, program_data_size,
+        register_builtins,
     },
     solana_account::{
         AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
@@ -54,7 +54,7 @@ use {
         instruction::SVMInstruction,
         svm_message::{SVMMessage, SVMStaticMessage},
     },
-    solana_svm_type_overrides::sync::{Arc, RwLock},
+    solana_svm_type_overrides::sync::Arc,
     solana_system_interface::{instruction as system_instruction, program as system_program},
     solana_system_transaction as system_transaction,
     solana_sysvar::rent::Rent,
@@ -117,8 +117,7 @@ pub type AccountsMap = HashMap<Pubkey, AccountSharedData>;
 // the environment is made available for tests that check it after processing
 pub struct SvmTestEnvironment<'a> {
     pub mock_bank: MockBankCallback,
-    pub fork_graph: Arc<RwLock<MockForkGraph>>,
-    pub batch_processor: TransactionBatchProcessor<MockForkGraph>,
+    pub batch_processor: TransactionBatchProcessor,
     pub processing_config: TransactionProcessingConfig<'a>,
     pub processing_environment: TransactionProcessingEnvironment,
     pub test_entry: SvmTestEntry,
@@ -140,11 +139,9 @@ impl SvmTestEnvironment<'_> {
                 .insert(*pubkey, account.clone());
         }
 
-        let fork_graph = Arc::new(RwLock::new(MockForkGraph {}));
         let batch_processor = TransactionBatchProcessor::new(
             EXECUTION_SLOT,
             EXECUTION_EPOCH,
-            Arc::downgrade(&fork_graph),
             Some(create_custom_loader()),
         );
 
@@ -181,7 +178,6 @@ impl SvmTestEnvironment<'_> {
 
         Self {
             mock_bank,
-            fork_graph,
             batch_processor,
             processing_config,
             processing_environment,

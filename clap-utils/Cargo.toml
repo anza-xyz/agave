@@ -48,6 +48,7 @@ uriparse = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+solana-clap-utils = { path = ".", features = ["agave-unstable-api"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-system-interface = { workspace = true, features = ["wincode"] }
 tempfile = { workspace = true }

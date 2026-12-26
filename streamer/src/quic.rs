@@ -44,7 +44,7 @@ pub const DEFAULT_MAX_QUIC_CONNECTIONS_PER_STAKED_PEER: usize = 16;
 
 pub const DEFAULT_MAX_STAKED_CONNECTIONS: usize = 2000;
 
-pub const DEFAULT_MAX_UNSTAKED_CONNECTIONS: usize = 3000;
+pub const DEFAULT_MAX_UNSTAKED_CONNECTIONS: usize = 4000;
 
 /// Limit to 500K PPS
 pub const DEFAULT_MAX_STREAMS_PER_MS: u64 = 500;
@@ -721,16 +721,6 @@ mod test {
     #[test]
     fn test_quic_server_exit() {
         let (t, _receiver, _server_address, cancel) = setup_swqos_quic_server();
-        cancel.cancel();
-        t.join().unwrap();
-    }
-
-    #[test]
-    fn test_quic_timeout() {
-        agave_logger::setup();
-        let (t, receiver, server_address, cancel) = setup_swqos_quic_server();
-        let runtime = rt_for_test();
-        runtime.block_on(check_timeout(receiver, server_address));
         cancel.cancel();
         t.join().unwrap();
     }

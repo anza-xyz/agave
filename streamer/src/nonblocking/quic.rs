@@ -1148,37 +1148,13 @@ pub mod test {
         crossbeam_channel::{Receiver, bounded},
         quinn::{ApplicationClose, ConnectionError, EndpointConfig, TokioRuntime},
         solana_keypair::Keypair,
-        solana_message::v1::MAX_TRANSACTION_SIZE,
         solana_net_utils::sockets::bind_to_localhost_unique,
         solana_packet::PACKET_DATA_SIZE,
+        solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
         solana_signer::Signer,
         std::{assert_matches, collections::HashMap},
         tokio::time::sleep,
     };
-
-    pub async fn check_timeout(receiver: Receiver<PacketBatch>, server_address: SocketAddr) {
-        let conn1 = make_client_endpoint(&server_address, None).await;
-        let total = 30;
-        for i in 0..total {
-            let mut s1 = conn1.open_uni().await.unwrap();
-            s1.write_all(&[0u8]).await.unwrap();
-            s1.finish().unwrap();
-            info!("done {i}");
-            sleep(Duration::from_millis(1000)).await;
-        }
-        let mut received = 0;
-        loop {
-            if let Ok(_x) = receiver.try_recv() {
-                received += 1;
-                info!("got {received}");
-            } else {
-                sleep(Duration::from_millis(500)).await;
-            }
-            if received >= total {
-                break;
-            }
-        }
-    }
 
     pub async fn check_block_multiple_connections(server_address: SocketAddr) {
         let conn1 = make_client_endpoint(&server_address, None).await;
@@ -1313,26 +1289,6 @@ pub mod test {
         // test that it is stopped by cancel, not due to receiver
         // dropped.
         drop(receiver);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_quic_timeout() {
-        agave_logger::setup();
-        let SpawnTestServerResult {
-            join_handle,
-            receiver,
-            server_address,
-            stats: _,
-            cancel,
-        } = setup_quic_server(
-            None,
-            QuicStreamerConfig::default_for_tests(),
-            SwQosConfig::default(),
-        );
-
-        check_timeout(receiver, server_address).await;
-        cancel.cancel();
-        join_handle.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2126,7 +2082,7 @@ pub mod test {
             &sender,
             &stats,
             ConnectionPeerType::Unstaked,
-            MAX_TRANSACTION_SIZE as u32,
+            MAX_V1_TRANSACTION_SIZE as u32,
         )
         .unwrap();
         assert!(matches!(state, StreamState::Receiving));
@@ -2144,7 +2100,7 @@ pub mod test {
             &sender,
             &stats,
             ConnectionPeerType::Unstaked,
-            MAX_TRANSACTION_SIZE as u32,
+            MAX_V1_TRANSACTION_SIZE as u32,
         )
         .unwrap();
         assert!(matches!(state, StreamState::Finished));
@@ -2192,7 +2148,7 @@ pub mod test {
     // deterministic.
     #[test]
     fn test_handle_chunks_stream_sizes_and_chunk_counts() {
-        const CAP: usize = MAX_TRANSACTION_SIZE;
+        const CAP: usize = MAX_V1_TRANSACTION_SIZE;
         const STREAM_SIZES: [usize; 13] = [
             0,
             1,
@@ -2241,7 +2197,7 @@ pub mod test {
     // after every batch and the outcome at EOF.
     fn check_stream(total: usize, n_chunks: usize, batch_size: usize) {
         let shape = format!("total={total} n_chunks={n_chunks} batch_size={batch_size}");
-        let max_stream_data_bytes = MAX_TRANSACTION_SIZE as u32;
+        let max_stream_data_bytes = MAX_V1_TRANSACTION_SIZE as u32;
         let cap = max_stream_data_bytes as usize;
         let rtt = Duration::from_millis(50);
         let (sender, receiver) = bounded(1);
@@ -2392,7 +2348,7 @@ pub mod test {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_client_connection_accepts_packet_up_to_configured_max_stream_data_bytes() {
-        let max_stream_data_bytes = MAX_TRANSACTION_SIZE as u32;
+        let max_stream_data_bytes = MAX_V1_TRANSACTION_SIZE as u32;
         let SpawnTestServerResult {
             join_handle,
             receiver,

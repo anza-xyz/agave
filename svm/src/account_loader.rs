@@ -533,8 +533,6 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
         error_metrics,
     )?;
 
-    let loaderv3_programdata_size_floor =
-        account_loader.feature_set.loaderv3_programdata_size_floor;
     let mut collect_loaded_account =
         |account_loader: &mut AccountLoader<CB>, key: &Pubkey, loaded_account| -> Result<()> {
             let LoadedTransactionAccount {
@@ -564,27 +562,14 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
                 if !account_keys.iter().any(|key| programdata_address == *key)
                     && !additional_loaded_accounts.contains(&programdata_address)
                 {
-                    // ...then we:
-                    // * Old behavior: If programdata exists, add base size plus data size.
-                    // * New behavior: Unconditionally add base size plus the greater of
-                    //   its data size or the minimum `size_of_programdata_metadata()`.
-                    let maybe_programdata_account =
-                        account_loader.load_account(&programdata_address);
-
-                    let programdata_charged_size = if loaderv3_programdata_size_floor {
-                        let data_size = maybe_programdata_account
-                            .as_ref()
-                            .map(|account| account.account.data().len())
-                            .unwrap_or(0)
-                            .max(UpgradeableLoaderState::size_of_programdata_metadata());
-
-                        TRANSACTION_ACCOUNT_BASE_SIZE.saturating_add(data_size)
-                    } else {
-                        maybe_programdata_account
-                            .map(|account| account.loaded_size)
-                            .unwrap_or(0)
-                    };
-
+                    // Charge at least the metadata size, even if ProgramData is missing.
+                    let data_size = account_loader
+                        .load_account(&programdata_address)
+                        .map(|account| account.account.data().len())
+                        .unwrap_or(0)
+                        .max(UpgradeableLoaderState::size_of_programdata_metadata());
+                    let programdata_charged_size =
+                        TRANSACTION_ACCOUNT_BASE_SIZE.saturating_add(data_size);
                     loaded_tx_data_size
                         .increase_calculated_data_size(programdata_charged_size, error_metrics)?;
                     additional_loaded_accounts.insert(programdata_address);
@@ -710,6 +695,7 @@ mod tests {
         },
         solana_pubkey::Pubkey,
         solana_rent::Rent,
+        solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
         solana_sdk_ids::{
             bpf_loader, bpf_loader_upgradeable, native_loader, system_program, sysvar,
         },
@@ -2213,7 +2199,7 @@ mod tests {
         );
         message.validate().unwrap();
         assert!(
-            1 + message.size() + Signature::default().as_ref().len() <= v1::MAX_TRANSACTION_SIZE
+            1 + message.size() + Signature::default().as_ref().len() <= MAX_V1_TRANSACTION_SIZE
         );
 
         let sanitized_message =
@@ -2306,13 +2292,10 @@ mod tests {
 
     // note all magic numbers (how many accounts, how many instructions, how big to size buffers) are arbitrary
     // other than trying not to swamp programs with blank accounts and keep transaction size below the 64mb limit
-    #[test_case::test_case(false)]
-    #[test_case::test_case(true)]
-    fn test_load_transaction_accounts_data_sizes(loaderv3_programdata_size_floor: bool) {
+    #[test]
+    fn test_load_transaction_accounts_data_sizes() {
         let mut rng = rand::rng();
         let mut mock_bank = TestCallbacks::default();
-
-        mock_bank.feature_set.loaderv3_programdata_size_floor = loaderv3_programdata_size_floor;
 
         // arbitrary accounts
         for _ in 0..128 {
@@ -2372,14 +2355,10 @@ mod tests {
                             program_id,
                             (
                                 programdata_address,
-                                if loaderv3_programdata_size_floor {
-                                    programdata_account
-                                        .data()
-                                        .len()
-                                        .max(UpgradeableLoaderState::size_of_programdata_metadata())
-                                } else {
-                                    programdata_account.data().len()
-                                },
+                                programdata_account
+                                    .data()
+                                    .len()
+                                    .max(UpgradeableLoaderState::size_of_programdata_metadata()),
                             ),
                         );
                         mock_bank
@@ -2389,7 +2368,7 @@ mod tests {
                     }
 
                     if has_programdata || rng.random() {
-                        if !has_programdata && loaderv3_programdata_size_floor {
+                        if !has_programdata {
                             programdata_tracker.insert(
                                 program_id,
                                 (

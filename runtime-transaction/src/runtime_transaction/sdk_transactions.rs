@@ -2,6 +2,7 @@ use {
     super::RuntimeTransaction,
     crate::{
         instruction_meta::InstructionMeta,
+        transaction_limits::{TransactionAccountLockLimits, validate_account_keys},
         transaction_meta::{
             CachedTransactionMeta, TransactionMeta, VersionedTransactionConfiguration,
         },
@@ -9,7 +10,7 @@ use {
     },
     solana_message::{AddressLoader, TransactionSignatureDetails},
     solana_pubkey::Pubkey,
-    solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage},
+    solana_svm_transaction::instruction::SVMInstruction,
     solana_transaction::{
         sanitized::{MessageHash, SanitizedTransaction},
         versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
@@ -66,7 +67,6 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
             )?;
 
         Ok(Self {
-            implicit_read_locks: Vec::new(),
             transaction: sanitized_versioned_tx,
             meta: CachedTransactionMeta {
                 message_hash,
@@ -86,6 +86,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
         message_hash: MessageHash,
         address_loader: impl AddressLoader,
         reserved_account_keys: &HashSet<Pubkey>,
+        account_lock_limits: TransactionAccountLockLimits,
     ) -> Result<Self> {
         if tx.message.instructions().len()
             > solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH
@@ -105,6 +106,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
             statically_loaded_runtime_tx,
             address_loader,
             reserved_account_keys,
+            account_lock_limits,
         )
     }
 
@@ -115,6 +117,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
         statically_loaded_runtime_tx: RuntimeTransaction<SanitizedVersionedTransaction>,
         address_loader: impl AddressLoader,
         reserved_account_keys: &HashSet<Pubkey>,
+        account_lock_limits: TransactionAccountLockLimits,
     ) -> Result<Self> {
         let hash = *statically_loaded_runtime_tx.message_hash();
         let sanitized_transaction = SanitizedTransaction::try_new(
@@ -124,12 +127,9 @@ impl RuntimeTransaction<SanitizedTransaction> {
             address_loader,
             reserved_account_keys,
         )?;
-        crate::transaction_limits::validate_unique_account_keys(
-            sanitized_transaction.account_keys(),
-        )?;
+        validate_account_keys(&sanitized_transaction, account_lock_limits)?;
 
         Ok(Self {
-            implicit_read_locks: statically_loaded_runtime_tx.implicit_read_locks,
             transaction: sanitized_transaction,
             meta: statically_loaded_runtime_tx.meta,
         })
@@ -167,8 +167,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                 .map(|(program_id, ix)| (program_id, SVMInstruction::from(ix))),
         )
         .expect("failed to extract test transaction instruction metadata");
-        let mut tx = Self {
-            implicit_read_locks: Vec::new(),
+        Self {
             meta: CachedTransactionMeta {
                 message_hash: *transaction.message_hash(),
                 signature_details: transaction.message().get_signature_details(),
@@ -180,9 +179,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
                 instruction_data_len: instruction_meta.instruction_data_len,
             },
             transaction,
-        };
-        tx.load_implicit_read_locks();
-        tx
+        }
     }
 }
 
@@ -190,6 +187,7 @@ impl RuntimeTransaction<SanitizedTransaction> {
 mod tests {
     use {
         super::*,
+        crate::transaction_limits::AccountLockLimitSource,
         agave_feature_set::FeatureSet,
         agave_reserved_account_keys::ReservedAccountKeys,
         solana_compute_budget_interface::ComputeBudgetInstruction,
@@ -296,6 +294,9 @@ mod tests {
             statically_loaded_transaction,
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         let dynamically_loaded_transaction =
             dynamically_loaded_transaction.expect("created from statically loaded tx");
@@ -358,6 +359,9 @@ mod tests {
             .unwrap(),
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         )
         .unwrap();
 
@@ -397,6 +401,9 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         assert!(result.is_ok());
 
@@ -417,6 +424,9 @@ mod tests {
             MessageHash::Compute,
             solana_message::SimpleAddressLoader::Disabled,
             &HashSet::new(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         assert_eq!(
             result.err(),

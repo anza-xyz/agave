@@ -30,12 +30,15 @@ use {
     rayon::{ThreadPool, ThreadPoolBuilder},
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
+    solana_ledger::{
+        leader_schedule_cache::LeaderScheduleCache,
+        shred::filter::MAX_SHRED_SLOT_DISTANCE_FROM_ROOT,
+    },
     solana_measure::measure_us,
     solana_perf::packet::packet_config,
-    solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, bank_forks::SharableBanks, epoch_stakes::BLSPubkeyToRankMap},
     solana_streamer::evicting_sender::EvictingSender,
+    solana_vote_keys::{NodePubkey, VoteAccountAddress},
     std::{
         cmp,
         collections::{HashMap, HashSet, hash_map::Entry},
@@ -51,9 +54,9 @@ use {
 /// If a certificate is so many slots in the future relative to the root slot, it is considered
 /// invalid and discarded.
 ///
-/// At 200ms slot times, 30K slots is 100mins.  We do not expect a node to catch up if it has
-/// fallen so far behind.
-pub const NUM_SLOTS_FOR_VERIFY: Slot = 30_000;
+/// Matches the shred filter window so shreds of blocks with admitted certs pass the filter.
+/// We do not expect a node to catch up if it has fallen so far behind.
+pub const NUM_SLOTS_FOR_VERIFY: Slot = MAX_SHRED_SLOT_DISTANCE_FROM_ROOT;
 
 /// Votes further ahead of the highest ParentReady slot are discarded to bound vote tracking
 /// memory while still allowing enough lookahead to maintain liveness.
@@ -207,8 +210,9 @@ impl SigVerifier {
                 continue;
             }
 
+            let my_pubkey = NodePubkey(self.cluster_info.id());
             let (verify_res, verify_time_us) = measure_us!(self.verify_and_send_inputs(
-                &self.cluster_info.id(),
+                &my_pubkey,
                 &datagrams_buffer,
                 &mut votes_buffer,
                 certificates
@@ -227,7 +231,7 @@ impl SigVerifier {
 
     fn verify_and_send_inputs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -294,7 +298,7 @@ impl SigVerifier {
         &mut self,
         cert_groups: &mut HashMap<CertificateType, Vec<CertPayload>>,
         cert: UnverifiedCertificate,
-        sender_identity_pubkey: Pubkey,
+        sender_identity_pubkey: NodePubkey,
     ) {
         if let CertificateType::Genesis(_) = cert.cert_type {
             return;
@@ -318,7 +322,7 @@ impl SigVerifier {
 
     fn extract_and_filter_msgs(
         &mut self,
-        my_pubkey: &Pubkey,
+        my_pubkey: &NodePubkey,
         datagrams: &[Datagram],
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
@@ -336,6 +340,7 @@ impl SigVerifier {
             ..
         } in datagrams
         {
+            let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
                 message.as_ref(),
@@ -351,7 +356,7 @@ impl SigVerifier {
                 DecodedWireConsensusMessage::Vote(unverified_vote) => {
                     self.extract_and_filter_vote(
                         my_pubkey,
-                        *sender_identity_pubkey,
+                        sender_identity_pubkey,
                         max_vote_slot,
                         root_bank,
                         votes_buffer,
@@ -368,7 +373,7 @@ impl SigVerifier {
                         self.stats.cert_too_far_in_future += 1;
                         continue;
                     }
-                    self.add_certificate_to_group(&mut cert_groups, cert, *sender_identity_pubkey);
+                    self.add_certificate_to_group(&mut cert_groups, cert, sender_identity_pubkey);
                 }
             }
         }
@@ -395,7 +400,11 @@ impl SigVerifier {
             else {
                 continue;
             };
-            self.add_certificate_to_group(&mut cert_groups, certificate, sender_identity_pubkey);
+            self.add_certificate_to_group(
+                &mut cert_groups,
+                certificate,
+                NodePubkey(sender_identity_pubkey),
+            );
         }
         self.stats.num_pkts += num_pkts;
         cert_groups
@@ -403,8 +412,8 @@ impl SigVerifier {
 
     fn extract_and_filter_vote(
         &mut self,
-        my_pubkey: &Pubkey,
-        sender_identity_pubkey: Pubkey,
+        my_pubkey: &NodePubkey,
+        sender_identity_pubkey: NodePubkey,
         max_vote_slot: Slot,
         root_bank: &Bank,
         votes: &mut HashMap<VotePayloadToSign, Batch>,
@@ -484,15 +493,15 @@ impl SigVerifier {
         }
     }
 
-    /// If this vote should be verified, then returns the [`UnverifiedVotePayload`].
+    /// If this vote should be verified, then returns the [`UnverifiedVotePayload`] and the `VoteAccountAddress` of the validator.
     fn keep_vote(
         &mut self,
         rank_map: &BLSPubkeyToRankMap,
         msg: UnverifiedVoteMessage,
-        sender_identity_pubkey: Pubkey,
-    ) -> Option<(UnverifiedVotePayload, Pubkey)> {
+        sender_identity_pubkey: NodePubkey,
+    ) -> Option<(UnverifiedVotePayload, VoteAccountAddress)> {
         let (rank, entry) = rank_map
-            .get_ranked_entry_for_node(&sender_identity_pubkey)
+            .get_ranked_entry_for_node(&sender_identity_pubkey.0)
             .or_else(|| {
                 self.stats.discard_vote_invalid_rank += 1;
                 None
@@ -506,7 +515,7 @@ impl SigVerifier {
                     stake: entry.stake,
                     rank,
                 },
-                entry.vote_account_pubkey,
+                VoteAccountAddress(entry.vote_account_pubkey),
             )),
             Err(VotePoolError::Duplicate) => {
                 self.stats.vote_pool_duplicate += 1;
@@ -514,7 +523,7 @@ impl SigVerifier {
             }
             Err(VotePoolError::Invalid) => {
                 self.stats.invalid_vote_banning_validator += 1;
-                self.ban_sender.ban(sender_identity_pubkey, BAN_TIMEOUT);
+                self.ban_sender.ban(sender_identity_pubkey.0, BAN_TIMEOUT);
                 info!(
                     "bls_sigverifier: banned sender={sender_identity_pubkey} due to invalid vote"
                 );

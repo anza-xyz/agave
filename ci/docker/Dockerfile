@@ -113,9 +113,9 @@ RUN \
   tar -xf grcov-x86_64-unknown-linux-musl.tar.bz2 && \
   mv ./grcov $CARGO_HOME/bin && \
   rm grcov-x86_64-unknown-linux-musl.tar.bz2 && \
-  # codecov
-  curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov" && \
-  curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov.SHA256SUM" && \
+  # codecov (Codecov CLI, https://github.com/codecov/codecov-cli)
+  curl -OsSf "https://cli.codecov.io/${CODECOV_VERSION}/linux/codecov" && \
+  curl -OsSf "https://cli.codecov.io/${CODECOV_VERSION}/linux/codecov.SHA256SUM" && \
   sha256sum -c codecov.SHA256SUM && \
   chmod +x codecov && \
   mv codecov /usr/bin && \

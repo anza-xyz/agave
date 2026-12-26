@@ -35,7 +35,8 @@ pub(super) enum BroadcastItem {
 pub(super) struct ReceiveResults {
     pub item: BroadcastItem,
     pub bank: Arc<Bank>,
-    pub last_tick_height: u64,
+    /// True if the last item received completes the bank's slot.
+    pub is_last_in_slot: bool,
 }
 
 const fn get_target_batch_bytes_default() -> u64 {
@@ -57,13 +58,12 @@ fn get_max_batch_byte_count(serialized_batch_byte_count: u64) -> u64 {
 }
 
 fn keep_coalescing_entries(
-    last_tick_height: u64,
-    max_tick_height: u64,
+    is_last_in_slot: bool,
     serialized_batch_byte_count: u64,
     max_batch_byte_count: u64,
     process_stats: &mut ProcessShredsStats,
 ) -> bool {
-    if last_tick_height >= max_tick_height {
+    if is_last_in_slot {
         // The slot has ended.
         process_stats.coalesce_exited_slot_ended += 1;
         return false;
@@ -109,11 +109,14 @@ fn recv_slot_components_maybe_empty(
     let recv_start = Instant::now();
 
     // If there is a carryover message, use it. Else, see if there is a new message.
-    let (mut bank, (message, mut last_tick_height)) = match carryover_message.take() {
-        Some((bank, (message, tick_height))) => (bank, (message, tick_height)),
+    let WorkingBankMessage {
+        mut bank,
+        message,
+        mut is_last_in_slot,
+    } = match carryover_message.take() {
+        Some(carryover) => carryover,
         None => receiver.recv_timeout(Duration::new(1, 0))?,
     };
-    assert!(last_tick_height <= bank.max_tick_height());
 
     let mut entries: Vec<Entry> = match message {
         RecorderMessage::SlotStart => {
@@ -125,7 +128,7 @@ fn recv_slot_components_maybe_empty(
             return Ok(Some(ReceiveResults {
                 item: BroadcastItem::SlotStart,
                 bank,
-                last_tick_height,
+                is_last_in_slot,
             }));
         }
         RecorderMessage::Marker(marker) => {
@@ -135,7 +138,7 @@ fn recv_slot_components_maybe_empty(
             return Ok(Some(ReceiveResults {
                 item: BroadcastItem::Component(BlockComponent::BlockMarker(marker)),
                 bank,
-                last_tick_height,
+                is_last_in_slot,
             }));
         }
         RecorderMessage::Entry(entry) => {
@@ -159,14 +162,16 @@ fn recv_slot_components_maybe_empty(
     // 5. We're "close enough" to tightly packing erasure batches.
     let mut coalesce_start = Instant::now();
     while keep_coalescing_entries(
-        last_tick_height,
-        bank.max_tick_height(),
+        is_last_in_slot,
         serialized_batch_byte_count,
         max_batch_byte_count,
         process_stats,
     ) {
-        let Ok((try_bank, (message, tick_height))) =
-            receiver.recv_deadline(coalesce_start + ENTRY_COALESCE_DURATION)
+        let Ok(WorkingBankMessage {
+            bank: try_bank,
+            message,
+            is_last_in_slot: try_is_last_in_slot,
+        }) = receiver.recv_deadline(coalesce_start + ENTRY_COALESCE_DURATION)
         else {
             process_stats.coalesce_exited_rcv_timeout += 1;
             break;
@@ -178,7 +183,7 @@ fn recv_slot_components_maybe_empty(
             entries.clear();
             serialized_batch_byte_count = 8; // Vec len
             max_batch_byte_count = get_max_batch_byte_count(serialized_batch_byte_count);
-            last_tick_height = 0;
+            is_last_in_slot = false;
             bank = try_bank.clone();
             coalesce_start = Instant::now();
             debug_assert!(carryover_message.is_none());
@@ -188,7 +193,11 @@ fn recv_slot_components_maybe_empty(
             message @ (RecorderMessage::SlotStart | RecorderMessage::Marker(_)) => {
                 // Control signals and block markers form component boundaries.
                 // Save this item for next time and stop coalescing.
-                *carryover_message = Some((try_bank, (message, tick_height)));
+                *carryover_message = Some(WorkingBankMessage {
+                    bank: try_bank,
+                    message,
+                    is_last_in_slot: try_is_last_in_slot,
+                });
                 break;
             }
             RecorderMessage::Entry(entry) => {
@@ -197,22 +206,24 @@ fn recv_slot_components_maybe_empty(
                 if serialized_batch_byte_count + entry_bytes > max_batch_byte_count {
                     // This entry will push us over the batch byte limit. Save it for
                     // the next batch.
-                    *carryover_message = Some((try_bank, (entry.into(), tick_height)));
+                    *carryover_message = Some(WorkingBankMessage {
+                        bank: try_bank,
+                        message: entry.into(),
+                        is_last_in_slot: try_is_last_in_slot,
+                    });
                     process_stats.coalesce_exited_hit_max += 1;
                     break;
                 }
 
-                // only update the last tick height after confirming we did
-                // not carry over the entry to the next batch.
-                last_tick_height = tick_height;
+                // Only take the entry's flag after confirming we did not
+                // carry it over to the next batch.
+                is_last_in_slot = try_is_last_in_slot;
 
                 // Add the entry to the batch.
                 serialized_batch_byte_count += entry_bytes;
                 entries.push(entry);
             }
         }
-
-        assert!(last_tick_height <= bank.max_tick_height());
     }
     process_stats.receive_elapsed = recv_start.elapsed().as_micros() as u64;
     process_stats.coalesce_elapsed = coalesce_start.elapsed().as_micros() as u64;
@@ -222,7 +233,7 @@ fn recv_slot_components_maybe_empty(
         false => Some(ReceiveResults {
             item: BroadcastItem::Component(BlockComponent::EntryBatch(entries)),
             bank,
-            last_tick_height,
+            is_last_in_slot,
         }),
     })
 }
@@ -319,8 +330,17 @@ mod tests {
         }
     }
 
-    const LAST_TICK_HEIGHT: u64 = 1;
-    const MAX_TICK_HEIGHT: u64 = 10;
+    fn working_bank_message(
+        bank: &Arc<Bank>,
+        message: RecorderMessage,
+        is_last_in_slot: bool,
+    ) -> WorkingBankMessage {
+        WorkingBankMessage {
+            bank: bank.clone(),
+            message,
+            is_last_in_slot,
+        }
+    }
 
     #[test]
     fn test_recv_slot_components_1() {
@@ -340,24 +360,29 @@ mod tests {
             .map(|i| {
                 let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
                 last_hash = entry.hash;
-                s.send((bank1.clone(), (RecorderMessage::Entry(entry.clone()), i)))
-                    .unwrap();
+                let is_last_in_slot = i == bank1.max_tick_height();
+                s.send(working_bank_message(
+                    &bank1,
+                    RecorderMessage::Entry(entry.clone()),
+                    is_last_in_slot,
+                ))
+                .unwrap();
                 entry
             })
             .collect();
 
         let mut res_entries = vec![];
-        let mut last_tick_height = 0;
+        let mut is_last_in_slot = false;
         while let Ok(result) =
             recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default())
         {
             assert_eq!(result.bank.slot(), bank1.slot());
-            last_tick_height = result.last_tick_height;
+            is_last_in_slot = result.is_last_in_slot;
             if let BroadcastItem::Component(BlockComponent::EntryBatch(entries)) = result.item {
                 res_entries.extend(entries);
             }
         }
-        assert_eq!(last_tick_height, bank1.max_tick_height());
+        assert!(is_last_in_slot);
         assert_eq!(res_entries, entries);
     }
 
@@ -368,11 +393,12 @@ mod tests {
         let (s, r) = bounded(1024);
         let mut last_hash = genesis_config.hash();
         let entries: Vec<_> = (1..=3)
-            .map(|tick_height| {
+            .map(|_| {
                 let entry = oversized_entry(&mut last_hash, &tx);
-                s.send((
-                    bank1.clone(),
-                    (RecorderMessage::Entry(entry.clone()), tick_height),
+                s.send(working_bank_message(
+                    &bank1,
+                    RecorderMessage::Entry(entry.clone()),
+                    false,
                 ))
                 .unwrap();
                 entry
@@ -383,7 +409,7 @@ mod tests {
         let result =
             recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
 
-        assert_eq!(result.last_tick_height, 1);
+        assert!(!result.is_last_in_slot);
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::EntryBatch(ref batch))
@@ -413,22 +439,28 @@ mod tests {
         let mut last_hash = genesis_config.hash();
         assert!(bank1.max_tick_height() > 1);
         // Simulate slot 2 interrupting slot 1's transmission
-        let expected_last_height = bank1.max_tick_height();
-        let last_entry = (1..=bank1.max_tick_height())
+        let last_tick_height = bank1.max_tick_height();
+        let last_entry = (1..=last_tick_height)
             .map(|tick_height| {
                 let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
                 last_hash = entry.hash;
-                // Interrupt slot 1 right before the last tick
-                if tick_height == expected_last_height {
-                    s.send((
-                        bank2.clone(),
-                        (RecorderMessage::Entry(entry.clone()), tick_height),
+                // Interrupt slot 1 right before its last entry. Slot 2's entry completes slot 2,
+                // so its flag must survive the bank change.
+                if tick_height == last_tick_height {
+                    s.send(working_bank_message(
+                        &bank2,
+                        RecorderMessage::Entry(entry.clone()),
+                        true,
                     ))
                     .unwrap();
                     Some(entry)
                 } else {
-                    s.send((bank1.clone(), (RecorderMessage::Entry(entry), tick_height)))
-                        .unwrap();
+                    s.send(working_bank_message(
+                        &bank1,
+                        RecorderMessage::Entry(entry),
+                        false,
+                    ))
+                    .unwrap();
                     None
                 }
             })
@@ -437,35 +469,38 @@ mod tests {
             .unwrap();
 
         let mut res_entries = vec![];
-        let mut last_tick_height = 0;
+        let mut is_last_in_slot = false;
         let mut bank_slot = 0;
         while let Ok(result) =
             recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default())
         {
             bank_slot = result.bank.slot();
-            last_tick_height = result.last_tick_height;
+            is_last_in_slot = result.is_last_in_slot;
             if let BroadcastItem::Component(BlockComponent::EntryBatch(entries)) = result.item {
                 res_entries = entries;
             }
         }
         assert_eq!(bank_slot, bank2.slot());
-        assert_eq!(last_tick_height, expected_last_height);
+        assert!(is_last_in_slot);
         assert_eq!(res_entries, vec![last_entry]);
     }
 
     #[test]
-    fn test_marker_carryover_does_not_advance_last_tick_height() {
+    fn test_marker_carryover_does_not_mark_batch_last_in_slot() {
         let (genesis_config, bank0, _bank_forks, tx) = setup_test();
         let bank1 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 1));
         let (s, r) = bounded(1024);
-        let max_tick = bank1.max_tick_height();
 
         let mut last_hash = genesis_config.hash();
-        for tick in 1..=2 {
+        for _ in 1..=2 {
             let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
             last_hash = entry.hash;
-            s.send((bank1.clone(), (RecorderMessage::Entry(entry), tick)))
-                .unwrap();
+            s.send(working_bank_message(
+                &bank1,
+                RecorderMessage::Entry(entry),
+                false,
+            ))
+            .unwrap();
         }
 
         let marker = solana_entry::block_component::VersionedBlockMarker::from_block_header(
@@ -474,8 +509,12 @@ mod tests {
                 parent_block_id: BlockId::default(),
             },
         );
-        s.send((bank1.clone(), (RecorderMessage::Marker(marker), max_tick)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank1,
+            RecorderMessage::Marker(marker),
+            true,
+        ))
+        .unwrap();
 
         let mut carryover = None;
         let result =
@@ -485,7 +524,7 @@ mod tests {
             result.item,
             BroadcastItem::Component(BlockComponent::EntryBatch(ref e)) if e.len() == 2
         ));
-        assert_eq!(result.last_tick_height, 2);
+        assert!(!result.is_last_in_slot);
         assert!(carryover.is_some());
 
         let result =
@@ -494,7 +533,7 @@ mod tests {
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
         ));
-        assert_eq!(result.last_tick_height, max_tick);
+        assert!(result.is_last_in_slot);
     }
 
     #[test]
@@ -507,8 +546,12 @@ mod tests {
 
         let entry1 = Entry::new(&last_hash, 1, vec![tx.clone()]);
         last_hash = entry1.hash;
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry1.clone()), 1)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank1,
+            RecorderMessage::Entry(entry1.clone()),
+            false,
+        ))
+        .unwrap();
 
         let marker = solana_entry::block_component::VersionedBlockMarker::from_block_header(
             solana_entry::block_component::BlockHeaderV1 {
@@ -516,12 +559,20 @@ mod tests {
                 parent_block_id: BlockId::default(),
             },
         );
-        s.send((bank1.clone(), (RecorderMessage::Marker(marker), 2)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank1,
+            RecorderMessage::Marker(marker),
+            false,
+        ))
+        .unwrap();
 
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry2.clone()), 3)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank1,
+            RecorderMessage::Entry(entry2.clone()),
+            true,
+        ))
+        .unwrap();
 
         let mut carryover = None;
 
@@ -535,7 +586,7 @@ mod tests {
         if let BroadcastItem::Component(BlockComponent::EntryBatch(ref entries)) = result.item {
             assert_eq!(entries[0], entry1);
         }
-        assert_eq!(result.last_tick_height, 1);
+        assert!(!result.is_last_in_slot);
 
         // Second call should return the marker
         let result =
@@ -544,7 +595,7 @@ mod tests {
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
         ));
-        assert_eq!(result.last_tick_height, 2);
+        assert!(!result.is_last_in_slot);
 
         // Third call should return entry2
         let result =
@@ -556,7 +607,7 @@ mod tests {
         if let BroadcastItem::Component(BlockComponent::EntryBatch(ref entries)) = result.item {
             assert_eq!(entries[0], entry2);
         }
-        assert_eq!(result.last_tick_height, 3);
+        assert!(result.is_last_in_slot);
     }
 
     #[test]
@@ -576,23 +627,30 @@ mod tests {
 
         let mut last_hash = genesis_config.hash();
 
-        // Send one entry for bank1 with tick_height=5
+        // Send one entry for bank1.
         let entry = Entry::new(&last_hash, 1, vec![tx.clone()]);
         last_hash = entry.hash;
-        s.send((bank1.clone(), (RecorderMessage::Entry(entry), 5)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank1,
+            RecorderMessage::Entry(entry),
+            false,
+        ))
+        .unwrap();
 
-        // Bank changes to bank2, but the next item is a marker with tick_height=3 — this should
-        // leave entries empty after the clear. The stale last_tick_height (5, from bank1) must not
-        // leak into subsequent results.
+        // Bank changes to bank2, but the next item is a marker. This should leave entries empty
+        // after the clear. The marker keeps its own is_last_in_slot flag through the carryover.
         let marker = solana_entry::block_component::VersionedBlockMarker::from_block_header(
             solana_entry::block_component::BlockHeaderV1 {
                 parent_slot: 1,
                 parent_block_id: BlockId::default(),
             },
         );
-        s.send((bank2.clone(), (RecorderMessage::Marker(marker), 3)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank2,
+            RecorderMessage::Marker(marker),
+            true,
+        ))
+        .unwrap();
 
         // Ensure that the inner function returns None when the channel has no more items after the
         // bank change + marker.
@@ -609,18 +667,22 @@ mod tests {
         // Now send a real entry for bank2 so recv_slot_components has something to return after
         // skipping the empty batch.
         let entry2 = Entry::new(&last_hash, 1, vec![tx.clone()]);
-        s.send((bank2.clone(), (RecorderMessage::Entry(entry2.clone()), 2)))
-            .unwrap();
+        s.send(working_bank_message(
+            &bank2,
+            RecorderMessage::Entry(entry2.clone()),
+            false,
+        ))
+        .unwrap();
 
-        // Verify that the outer function skips the empty batch and returns the carried-over marker.
-        // last_tick_height must be 3 (from the marker), not 5 (stale value from bank1).
+        // Verify that the outer function skips the empty batch and returns the carried-over marker
+        // with the marker's own flag.
         let result =
             recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
         ));
-        assert_eq!(result.last_tick_height, 3);
+        assert!(result.is_last_in_slot);
     }
 
     #[test]
@@ -629,13 +691,7 @@ mod tests {
         let mut stats = ProcessShredsStats::default();
         let serialized = typical * 2; // exact boundary
         let max_batch = typical * 4; // still below max
-        let keep = keep_coalescing_entries(
-            LAST_TICK_HEIGHT,
-            MAX_TICK_HEIGHT,
-            serialized,
-            max_batch,
-            &mut stats,
-        );
+        let keep = keep_coalescing_entries(false, serialized, max_batch, &mut stats);
         assert!(!keep);
         assert_eq!(stats.coalesce_exited_tightly_packed, 1);
     }
@@ -649,13 +705,7 @@ mod tests {
         // bytes_to_fill = pad - 1 -> ensure early exit
         let rem = typical - (pad - 1);
         let serialized = typical * 3 + rem;
-        let keep = keep_coalescing_entries(
-            LAST_TICK_HEIGHT,
-            MAX_TICK_HEIGHT,
-            serialized,
-            typical * 10,
-            &mut stats,
-        );
+        let keep = keep_coalescing_entries(false, serialized, typical * 10, &mut stats);
         assert!(!keep);
         assert_eq!(stats.coalesce_exited_tightly_packed, 1);
     }
@@ -668,13 +718,7 @@ mod tests {
         // bytes_to_fill = pad -> should continue
         let rem = typical - pad;
         let serialized = typical + rem;
-        let keep = keep_coalescing_entries(
-            LAST_TICK_HEIGHT,
-            MAX_TICK_HEIGHT,
-            serialized,
-            typical * 10,
-            &mut stats,
-        );
+        let keep = keep_coalescing_entries(false, serialized, typical * 10, &mut stats);
         assert!(keep);
         assert_eq!(stats.coalesce_exited_tightly_packed, 0);
     }
@@ -685,13 +729,7 @@ mod tests {
         let mut stats = ProcessShredsStats::default();
         let serialized = typical * 4;
         let max_batch = typical * 4; // >= triggers hit_max
-        let keep = keep_coalescing_entries(
-            LAST_TICK_HEIGHT,
-            MAX_TICK_HEIGHT,
-            serialized,
-            max_batch,
-            &mut stats,
-        );
+        let keep = keep_coalescing_entries(false, serialized, max_batch, &mut stats);
         assert!(!keep);
         assert_eq!(stats.coalesce_exited_hit_max, 1);
     }
@@ -699,8 +737,7 @@ mod tests {
     #[test]
     fn test_keep_coalescing_slot_ended() {
         let mut stats = ProcessShredsStats::default();
-        let keep =
-            keep_coalescing_entries(MAX_TICK_HEIGHT, MAX_TICK_HEIGHT, 0, 1_000_000, &mut stats);
+        let keep = keep_coalescing_entries(true, 0, 1_000_000, &mut stats);
         assert!(!keep);
         assert_eq!(stats.coalesce_exited_slot_ended, 1);
     }

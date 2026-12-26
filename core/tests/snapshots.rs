@@ -633,11 +633,12 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
     };
 
     let exit = Arc::new(AtomicBool::new(false));
+    let exit_backpressure = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages,
         None,
         exit.clone(),
-        None,
+        exit_backpressure,
         cluster_info,
         snapshot_controller.clone(),
         false,
@@ -789,9 +790,8 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
     _ = snapshot_packager_service.join();
 }
 
-#[test_case(true)]
-#[test_case(false)]
-fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
+#[test]
+fn test_fastboot_snapshots_teardown() {
     agave_logger::setup();
     const FASTBOOT_SNAPSHOT_INTERVAL_SLOTS: Slot = 4;
     // Queue a few fastboot snapshots to make sure the newest one is processed during teardown
@@ -819,9 +819,7 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         bank_forks.read().unwrap().root(),
     ));
 
-    // Enable or disable backpressure based on the test case parameter
-    let exit_backpressure = exit_backpressure.then(|| Arc::new(AtomicBool::new(false)));
-
+    let exit_backpressure = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages.clone(),
@@ -883,14 +881,9 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         &snapshot_test_config.snapshot_config.bank_snapshots_dir,
     );
 
-    if exit_backpressure.is_none() {
-        // Without backpressure, the fastboot snapshot should be present
-        assert!(!bank_snapshots.is_empty());
-    } else {
-        // With backpressure, the fastboot snapshot will not be written until teardown
-        // is triggered by writing true to exit below
-        assert!(bank_snapshots.is_empty());
-    }
+    // With backpressure, the fastboot snapshot will not be written until teardown
+    // is triggered by writing true to exit below
+    assert!(bank_snapshots.is_empty());
 
     // Stop the background services
     exit.store(true, Ordering::Relaxed);

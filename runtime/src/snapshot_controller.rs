@@ -181,7 +181,8 @@ mod tests {
 
     fn create_banks(num_banks: u64) -> Vec<Arc<Bank>> {
         let mut banks = vec![];
-        let (genesis_config, _) = create_genesis_config(1_000_000);
+        let (mut genesis_config, _) = create_genesis_config(1_000_000);
+        crate::genesis_utils::add_genesis_vote_reward_account(&mut genesis_config);
         let (bank0, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let mut parent_bank = bank0;

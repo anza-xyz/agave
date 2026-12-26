@@ -346,7 +346,6 @@ mod tests {
             program_cache::{
                 entry::ProgramCacheEntryType,
                 env::{ProgramRuntimeEnvironment, get_mock_program_runtime_environment},
-                fork_graph::{BlockRelation, ForkGraph},
             },
             solana_sbpf::program::BuiltinProgram,
         },
@@ -357,14 +356,6 @@ mod tests {
         std::{cell::RefCell, collections::HashMap},
         test_case::test_case,
     };
-
-    struct TestForkGraph {}
-
-    impl ForkGraph for TestForkGraph {
-        fn relationship(&self, _a: Slot, _b: Slot) -> BlockRelation {
-            BlockRelation::Unknown
-        }
-    }
 
     #[derive(Default, Clone)]
     pub(crate) struct MockBankCallback {
@@ -607,7 +598,7 @@ mod tests {
     fn test_load_program_not_found() {
         let mock_bank = MockBankCallback::default();
         let key = Pubkey::new_unique();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         let result = load_program_with_pubkey(
             &mock_bank,
@@ -624,7 +615,7 @@ mod tests {
         let program_key = Pubkey::new_unique();
         let programdata_key = Pubkey::new_unique();
         let mock_bank = MockBankCallback::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         // Create a valid program account.
         let program_account = loader_v3_program_account(programdata_key);
@@ -686,7 +677,7 @@ mod tests {
         let program_key = Pubkey::new_unique();
         let programdata_key = Pubkey::new_unique();
         let mock_bank = MockBankCallback::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         // Create a valid program account.
         let program_account = loader_v3_program_account(programdata_key);
@@ -757,7 +748,7 @@ mod tests {
         let mock_bank = MockBankCallback::default();
         let mut account_data = AccountSharedData::default();
         account_data.set_owner(bpf_loader::id());
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
         mock_bank
             .account_shared_data
             .borrow_mut()
@@ -814,7 +805,7 @@ mod tests {
         let key1 = Pubkey::new_unique();
         let key2 = Pubkey::new_unique();
         let mock_bank = MockBankCallback::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
 
         let state = UpgradeableLoaderState::Program {
             programdata_address: key2,
@@ -897,7 +888,7 @@ mod tests {
     fn test_load_program_program_loader_v4() {
         let key = Pubkey::new_unique();
         let mock_bank = MockBankCallback::default();
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
         let environment = batch_processor.program_runtime_environment_for_epoch(20);
 
         // Retracted, closed tombstone.
@@ -963,7 +954,7 @@ mod tests {
         let mock_bank = MockBankCallback::default();
         let mut account_data = AccountSharedData::default();
         account_data.set_owner(bpf_loader::id());
-        let batch_processor = TransactionBatchProcessor::<TestForkGraph>::default();
+        let batch_processor = TransactionBatchProcessor::default();
         let upcoming_environment = get_mock_program_runtime_environment();
         let current_environment =
             ProgramRuntimeEnvironment::clone(&batch_processor.program_runtime_environment);

@@ -12,6 +12,7 @@ use {
             msg_types::{RewardRequestToken, RewardRespSucc},
             reward_certs_service::RewardCertsService,
         },
+        record_channels::RecordReceiver,
         replay_stage::{Finalizer, ReplayStage},
     },
     agave_bls_sigverify::rewards::RewardInput,
@@ -25,6 +26,7 @@ use {
     solana_entry::block_component::{BlockFooterV1, UpdateParentV1, VersionedBlockMarker},
     solana_gossip::cluster_info::ClusterInfo,
     solana_hash::Hash,
+    solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_ledger::{
         blockstore::Blockstore,
         entry_notifier_interface::EntryUpdateParentInfo,
@@ -33,10 +35,7 @@ use {
     },
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
-    solana_poh::{
-        poh_recorder::{GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError},
-        record_channels::RecordReceiver,
-    },
+    solana_poh::poh_recorder::{PohRecorder, PohRecorderError},
     solana_pubkey::Pubkey,
     solana_rpc::{rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier},
     solana_runtime::{
@@ -315,12 +314,6 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         block_user_agent_override,
     };
 
-    // Configure PoH before any Alpenglow leader calls `set_bank()`. At this point,
-    // BlockCreationLoop is the sole modifier of poh_recorder.
-    {
-        let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
-        w_poh_recorder.enable_alpenglow();
-    }
     reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), &ctx);
 
     while !ctx.exit.load(Ordering::Relaxed) {
@@ -427,7 +420,7 @@ fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext) {
         bank.slot(),
         bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
     );
 
     ctx.poh_recorder
@@ -461,7 +454,7 @@ fn refresh_next_leader_slot(ctx: &LeaderContext) {
         search_after_slot,
         &schedule_bank,
         Some(ctx.blockstore.as_ref()),
-        GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
+        NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64,
     );
 
     ctx.poh_recorder
@@ -781,7 +774,6 @@ fn record_and_complete_block(
     block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
     let mut accumulated_txs = vec![];
-    let mut records_shutdown = false;
     let window_has_moved_on = loop {
         if ctx.exit.load(Ordering::Relaxed) {
             return Err(PohRecorderError::ChannelDisconnected);
@@ -803,14 +795,11 @@ fn record_and_complete_block(
 
             // FLH still needs to wait for ParentReady... stop recording so we
             // don't build a giant block or OOM.
-            if !records_shutdown {
-                shutdown_and_drain_record_receiver(
-                    &ctx.poh_recorder,
-                    &mut ctx.record_receiver,
-                    Some(&mut accumulated_txs),
-                )?;
-                records_shutdown = true;
-            }
+            shutdown_and_drain_record_receiver(
+                &ctx.poh_recorder,
+                &mut ctx.record_receiver,
+                Some(&mut accumulated_txs),
+            )?;
 
             // Poll periodically while waiting for ParentReady so shutdown can
             // be observed without a zero-duration spin.
@@ -830,7 +819,6 @@ fn record_and_complete_block(
                     &mut optimistic_parent,
                     &mut accumulated_txs,
                     block_timer,
-                    &mut records_shutdown,
                 )? {
                     break true;
                 }
@@ -857,19 +845,15 @@ fn record_and_complete_block(
         // The cluster has selected a later parent, so this bank will never get a
         // footer. Do not record more transactions into it or wait for reward
         // certs that are only needed for block completion.
-        if !records_shutdown {
-            ctx.record_receiver.shutdown();
-            for _ in ctx.record_receiver.drain_after_shutdown() {}
-        }
+        ctx.record_receiver.shutdown();
+        for _ in ctx.record_receiver.drain_after_shutdown() {}
         abort_working_bank(ctx, bank_slot)
             .map_err(|_| PohRecorderError::ResetBankError(bank_slot, bank_slot))?;
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     }
 
     // Shutdown and clear any inflight records
-    if !records_shutdown {
-        shutdown_and_drain_record_receiver(&ctx.poh_recorder, &mut ctx.record_receiver, None)?;
-    }
+    shutdown_and_drain_record_receiver(&ctx.poh_recorder, &mut ctx.record_receiver, None)?;
 
     // By now, we should have received ParentReady and called handle_parent_ready(), unless
     // we're behind and the window has moved on.
@@ -919,10 +903,8 @@ fn record_and_complete_block(
         return Err(PohRecorderError::WindowMovedOn(bank_slot));
     };
 
-    let max_tick_height = bank.max_tick_height();
-    // Set the tick height for the bank to max_tick_height - 1, so that PohRecorder::flush_cache()
-    // will properly increment the tick_height to max_tick_height.
-    bank.set_tick_height(max_tick_height - 1);
+    // Leave room for PohRecorder's final Alpenglow tick to complete the bank.
+    bank.set_tick_height(bank.max_tick_height() - 1);
 
     let footer = {
         let (reward_cert, skip, notar) = match reward_resp {
@@ -958,7 +940,7 @@ fn record_and_complete_block(
     };
 
     // Write the single tick for this slot
-    w_poh_recorder.tick_alpenglow(max_tick_height, footer)?;
+    w_poh_recorder.tick_alpenglow(footer)?;
     Ok(())
 }
 
@@ -975,7 +957,6 @@ fn process_parent_ready(
     optimistic_parent: &mut Option<Block>,
     accumulated_txs: &mut Vec<VersionedTransaction>,
     block_timer: &mut Instant,
-    records_shutdown: &mut bool,
 ) -> Result<bool, PohRecorderError> {
     if info.start_slot > bank_slot {
         // Window has moved on; we're behind.
@@ -984,18 +965,15 @@ fn process_parent_ready(
     }
 
     if info.start_slot == bank_slot {
-        if let Some(optimistic_parent_block) = optimistic_parent.take()
-            && handle_parent_ready(
+        if let Some(optimistic_parent_block) = optimistic_parent.take() {
+            handle_parent_ready(
                 ctx,
                 slot_metrics,
                 info,
                 optimistic_parent_block,
                 std::mem::take(accumulated_txs),
                 block_timer,
-            )?
-            .is_some()
-        {
-            *records_shutdown = false;
+            )?;
         }
         return Ok(false);
     }
@@ -1458,17 +1436,11 @@ fn create_and_insert_leader_bank(
         ctx.rpc_subscriptions.as_deref(),
         &ctx.slot_status_notifier,
     )
-    .mark_leader_bank();
-
+    .mark_leader_bank()
     // A sad leader handover recreates the bank for the same slot, but the entries emitted before
-    // the UpdateParent marker still occupy shreds in that slot. Preserve their reservations before
-    // exposing the replacement bank to BankingStage.
-    tpu_bank
-        .entry_bytes_budget()
-        .reserve(entry_bytes_consumed)
-        .expect(
-            "No feature flag could have been activated in this same slot to cause reserve to fail",
-        );
+    // the UpdateParent marker still occupy shreds in that slot. Leave them out of the replacement
+    // bank's budget before exposing it to BankingStage.
+    .with_entry_bytes_already_used(entry_bytes_consumed);
 
     // Insertion waits synchronously for ReplayStage, which may be waiting to quiesce this parent.
     drop(parent_execution_guard);
@@ -1503,7 +1475,11 @@ fn create_and_insert_leader_bank(
 mod tests {
     use {
         super::*,
-        crate::{banking_channels, block_creation_loop::rewards::msg_types::RewardRequest},
+        crate::{
+            banking_channels,
+            block_creation_loop::rewards::msg_types::RewardRequest,
+            record_channels::{Record, RecordSender, record_channels},
+        },
         agave_banking_stage_ingress_types::BankingPacketReceiver,
         agave_votor_messages::consensus_message::BlockId,
         crossbeam_channel::bounded,
@@ -1511,11 +1487,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
         solana_ledger::{blockstore::Blockstore, get_tmp_ledger_path_auto_delete},
-        solana_poh::{
-            poh_recorder::{PohRecorder, Record, WorkingBankMessage},
-            record_channels::{RecordSender, record_channels},
-        },
-        solana_poh_config::PohConfig,
+        solana_poh::poh_recorder::{PohRecorder, WorkingBankMessage},
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
             installed_scheduler_pool::BankWithScheduler,
@@ -1575,6 +1547,8 @@ mod tests {
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }
+
+        fn notify_finalized(&self, _block: Block) {}
     }
 
     fn test_bank_forks_controller(
@@ -1612,8 +1586,7 @@ mod tests {
             let leader_schedule_cache = fixed_leader_schedule(scheduled_leader, &root_bank);
 
             let exit = Arc::new(AtomicBool::new(false));
-            let poh_config = PohConfig::default();
-            let (mut poh_recorder, entry_receiver) = PohRecorder::new(
+            let (poh_recorder, entry_receiver) = PohRecorder::new(
                 root_bank.tick_height(),
                 root_bank.last_blockhash(),
                 root_bank.clone(),
@@ -1621,10 +1594,8 @@ mod tests {
                 root_bank.ticks_per_slot(),
                 blockstore.clone(),
                 &leader_schedule_cache,
-                &poh_config,
                 exit.clone(),
             );
-            poh_recorder.enable_alpenglow();
             let poh_recorder = Arc::new(RwLock::new(poh_recorder));
 
             let (record_sender, record_receiver) = record_channels(false);
@@ -1758,7 +1729,7 @@ mod tests {
                 !timeout.is_zero(),
                 "timed out waiting for UpdateParent marker"
             );
-            let (_bank, (message, _tick_height)) = entry_receiver.recv_timeout(timeout).unwrap();
+            let WorkingBankMessage { message, .. } = entry_receiver.recv_timeout(timeout).unwrap();
             let RecorderMessage::Marker(VersionedBlockMarker::V1(marker)) = message else {
                 continue;
             };
@@ -1876,7 +1847,11 @@ mod tests {
             bank.bank_id()
         );
         assert!(!ctx.record_receiver.is_shutdown());
-        let (announced_bank, (message, _)) = entry_receiver.try_recv().unwrap();
+        let WorkingBankMessage {
+            bank: announced_bank,
+            message,
+            ..
+        } = entry_receiver.try_recv().unwrap();
         assert_eq!(announced_bank.bank_id(), bank.bank_id());
         assert!(matches!(message, RecorderMessage::SlotStart));
     }
@@ -2184,7 +2159,9 @@ mod tests {
         assert_eq!(new_bank.parent_slot(), new_parent_slot);
         assert_eq!(
             new_bank.entry_bytes_budget().consumed(),
-            ENTRY_BYTES_CONSUMED_BEFORE_HANDOVER
+            0,
+            "no entry bytes should have been consumed for the _new_ bank created due to the sad \
+             leader handover"
         );
         assert!(
             new_bank
@@ -2243,6 +2220,14 @@ mod tests {
         assert_eq!(rescheduled.len(), 2);
         assert!(rescheduled.contains(&accumulated_tx));
         assert!(rescheduled.contains(&drained_tx));
+
+        let child_bank =
+            Bank::new_from_parent(new_bank.clone(), SlotLeader::new_unique(), leader_slot + 1);
+        assert_eq!(
+            child_bank.entry_bytes_budget().bank_limit(),
+            child_bank.max_entry_bytes_per_slot(),
+            "bytes used before the handover should not reduce the next slot's budget"
+        );
 
         drop(leader_window_info_sender);
     }

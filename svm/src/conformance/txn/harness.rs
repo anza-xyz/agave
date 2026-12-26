@@ -5,7 +5,6 @@ use {
     crate::{
         account_loader::construct_instructions_account,
         conformance::{
-            callback::DefaultCallback,
             nonce_fields::NonceFields,
             setup::{
                 InvokeContextFields, compute_budget as default_compute_budget,
@@ -22,7 +21,7 @@ use {
         program_cache::tx_batch::ProgramCacheForTxBatch, sysvar_cache::SysvarCache,
     },
     solana_pubkey::Pubkey,
-    solana_svm_callback::InvokeContextCallback,
+    solana_svm_callback::{DefaultInvokeContextCallback, InvokeContextCallback},
     solana_svm_timings::ExecuteTimings,
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_transaction_context::{
@@ -38,7 +37,12 @@ pub fn execute_txn(
     program_cache: &mut ProgramCacheForTxBatch,
     sysvar_cache: &SysvarCache,
 ) -> TxnEffects {
-    execute_txn_with_callback(input, &DefaultCallback, program_cache, sysvar_cache)
+    execute_txn_with_callback(
+        input,
+        &DefaultInvokeContextCallback,
+        program_cache,
+        sysvar_cache,
+    )
 }
 
 pub fn execute_txn_with_callback<C: InvokeContextCallback>(
@@ -194,6 +198,8 @@ pub fn execute_txn_with_callback<C: InvokeContextCallback>(
         rollback_accounts: vec![],
         return_data,
         executed_units,
+        #[cfg(feature = "conformance")]
+        depleted_units: timings.details.depleted_units.0,
         fee_details: FeeDetails::new(0, 0),
         loaded_accounts_data_size: 0,
         logs,

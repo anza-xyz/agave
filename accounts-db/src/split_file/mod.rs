@@ -434,7 +434,7 @@ impl SplitFile {
     pub fn get_account_shared_data_if(
         &self,
         offset: LogicalOffset,
-        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
     ) -> Result<Option<AccountSharedData>, SplitFileError> {
         let mut buffer = MetaEntryBuffer::new();
         let from_meta_entry = self.read_account_from_meta_entry(offset, &mut buffer)?;

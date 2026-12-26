@@ -2,12 +2,10 @@
 #[derive(Clone, Copy, Default)]
 pub struct SVMFeatureSet {
     pub move_precompile_verification_to_svm: bool,
-    pub virtual_address_space_adjustments: bool,
-    pub account_data_direct_mapping: bool,
     pub enable_bpf_loader_set_authority_checked_ix: bool,
-    pub deplete_cu_meter_on_vm_failure: bool,
     pub blake3_syscall_enabled: bool,
     pub disable_fees_sysvar: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub disable_sbpf_v0_execution: bool,
     pub disable_sbpf_v0_v1_v2_deployment: bool,
     pub enable_alt_bn128_compression_syscall: bool,
@@ -17,11 +15,10 @@ pub struct SVMFeatureSet {
     pub enable_poseidon_syscall: bool,
     pub get_sysvar_syscall_enabled: bool,
     pub last_restart_slot_sysvar: bool,
+    #[cfg(feature = "dev-context-only-utils")]
     pub reenable_sbpf_v0_execution: bool,
-    pub remaining_compute_units_syscall_enabled: bool,
     pub remove_bpf_loader_incorrect_program_id: bool,
     pub move_stake_and_move_lamports_ixs: bool,
-    pub deprecate_legacy_vote_ixs: bool,
     pub simplify_alt_bn128_syscall_error_codes: bool,
     pub fix_alt_bn128_multiplication_input_length: bool,
     pub formalize_loaded_transaction_data_size: bool,
@@ -48,19 +45,18 @@ pub struct SVMFeatureSet {
     pub loader_v3_allow_prefunded_programdata: bool,
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
-    pub loaderv3_programdata_size_floor: bool,
+    pub reject_unregistered_static_syscalls: bool,
+    pub enable_get_leaders_syscall: bool,
 }
 
 impl SVMFeatureSet {
     pub fn all_enabled() -> Self {
         Self {
             move_precompile_verification_to_svm: true,
-            virtual_address_space_adjustments: true,
-            account_data_direct_mapping: true,
             enable_bpf_loader_set_authority_checked_ix: true,
-            deplete_cu_meter_on_vm_failure: true,
             blake3_syscall_enabled: true,
             disable_fees_sysvar: true,
+            #[cfg(feature = "dev-context-only-utils")]
             disable_sbpf_v0_execution: true,
             disable_sbpf_v0_v1_v2_deployment: true,
             enable_alt_bn128_compression_syscall: true,
@@ -70,11 +66,10 @@ impl SVMFeatureSet {
             enable_poseidon_syscall: true,
             get_sysvar_syscall_enabled: true,
             last_restart_slot_sysvar: true,
+            #[cfg(feature = "dev-context-only-utils")]
             reenable_sbpf_v0_execution: true,
-            remaining_compute_units_syscall_enabled: true,
             remove_bpf_loader_incorrect_program_id: true,
             move_stake_and_move_lamports_ixs: true,
-            deprecate_legacy_vote_ixs: true,
             simplify_alt_bn128_syscall_error_codes: true,
             fix_alt_bn128_multiplication_input_length: true,
             formalize_loaded_transaction_data_size: true,
@@ -101,7 +96,8 @@ impl SVMFeatureSet {
             loader_v3_allow_prefunded_programdata: true,
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
-            loaderv3_programdata_size_floor: true,
+            reject_unregistered_static_syscalls: true,
+            enable_get_leaders_syscall: true,
         }
     }
 }

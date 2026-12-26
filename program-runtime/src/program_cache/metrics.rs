@@ -1,7 +1,6 @@
 #[cfg(feature = "metrics")]
 use solana_svm_timings::ExecuteDetailsTimings;
 use {
-    crate::program_cache::fork_graph::ForkGraph,
     log::{debug, log_enabled, trace},
     solana_pubkey::Pubkey,
     std::{
@@ -160,8 +159,6 @@ pub struct ProgramCacheStats {
     pub reloads: AtomicU64,
     /// a program was loaded or un/re/deployed
     pub insertions: AtomicU64,
-    /// a program was loaded but can not be extracted on its own fork anymore
-    pub lost_insertions: AtomicU64,
     /// a program which was already in the cache was reloaded by mistake
     pub replacements: AtomicU64,
     /// a program was only used once before being unloaded
@@ -188,7 +185,6 @@ impl ProgramCacheStats {
         let evictions: u64 = self.evictions.values().sum();
         let reloads = self.reloads.load(Ordering::Relaxed);
         let insertions = self.insertions.load(Ordering::Relaxed);
-        let lost_insertions = self.lost_insertions.load(Ordering::Relaxed);
         let replacements = self.replacements.load(Ordering::Relaxed);
         let one_hit_wonders = self.one_hit_wonders.load(Ordering::Relaxed);
         let prunes_stale = self.prunes_stale.load(Ordering::Relaxed);
@@ -198,10 +194,10 @@ impl ProgramCacheStats {
         let water_level = self.water_level.load(Ordering::Relaxed);
         debug!(
             "Loaded Programs Cache Stats -- Hits: {hits}, Misses: {misses}, Evictions: \
-             {evictions}, Reloads: {reloads}, Insertions: {insertions}, Lost-Insertions: \
-             {lost_insertions}, Replacements: {replacements}, One-Hit-Wonders: {one_hit_wonders}, \
-             Prunes-Stale: {prunes_stale}, Prunes-Orphan: {prunes_orphan}, Prunes-Environment: \
-             {prunes_environment}, Empty: {empty_entries}, Water-Level: {water_level}"
+             {evictions}, Reloads: {reloads}, Insertions: {insertions}, Replacements: \
+             {replacements}, One-Hit-Wonders: {one_hit_wonders}, Prunes-Stale: {prunes_stale}, \
+             Prunes-Orphan: {prunes_orphan}, Prunes-Environment: {prunes_environment}, Empty: \
+             {empty_entries}, Water-Level: {water_level}"
         );
 
         if log_enabled!(log::Level::Trace) && !self.evictions.is_empty() {
@@ -268,7 +264,7 @@ impl LoadProgramMetrics {
     }
 }
 
-impl<FG: ForkGraph> crate::program_cache::global::ProgramCache<FG> {
+impl crate::program_cache::global::ProgramCache {
     /// Log per-entry statistics for each entry in the global cache.
     #[cfg(feature = "dev-context-only-utils")]
     pub fn output_entry_stats(&self) {

@@ -24,6 +24,7 @@ use {
         pubkeys::VerifiedVotorSlotsMessage,
         rewards::RewardInput,
     },
+    agave_event_system::EventSystem,
     agave_jemalloc::jemalloc::Arena,
     agave_votor::{
         event::{LatestSwitchRequest, LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
@@ -31,7 +32,7 @@ use {
         slot_clock::SharedAlpenglowSlotClock,
         vote_history::VoteHistory,
         vote_history_storage::VoteHistoryStorage,
-        voting_service::{VotingService as BLSVotingService, votor_rate_limit_pps},
+        voting_service::{VotingService, votor_rate_limit_pps},
         votor::{Votor, VotorConfig},
     },
     agave_votor_messages::consensus_message::Block,
@@ -102,7 +103,7 @@ pub struct Tvu {
     replay_stage: ReplayStage,
     blockstore_cleanup_service: BlockstoreCleanupService,
     cost_update_service: CostUpdateService,
-    bls_voting_service: BLSVotingService,
+    voting_service: VotingService,
     peer_list_service: PeerListService,
     drop_bank_service: DropBankService,
     bls_sigverifier: JoinHandle<()>,
@@ -198,7 +199,7 @@ impl Tvu {
         cluster_info: &Arc<ClusterInfo>,
         sockets: TvuSockets,
         blockstore: Arc<Blockstore>,
-        ledger_signal_receiver: Receiver<bool>,
+        replay_wakeup_receiver: Receiver<()>,
         update_parent_receiver: UpdateParentReceiver,
         rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
         poh_leader_state: SharedLeaderState,
@@ -223,9 +224,9 @@ impl Tvu {
         slot_status_notifier: Option<SlotStatusNotifier>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        vote_history_service_exit_backpressure: Option<Arc<AtomicBool>>,
+        event_system: &EventSystem,
     ) -> Result<Self, String> {
-        let migration_status = bank_forks.read().unwrap().migration_status();
-
         let TvuSockets {
             repair: repair_socket,
             fetch: fetch_sockets,
@@ -259,7 +260,7 @@ impl Tvu {
             bounded(MAX_IN_FLIGHT_CONSENSUS_EVENTS);
         let generated_cert_types = Arc::new(GeneratedCertTypes::default());
         let (certificate_sender, certificate_receiver) = bounded(MAX_CERTIFICATES_FROM_BLOCKSTORE);
-        blockstore.set_certificate_sender(certificate_sender, migration_status.clone());
+        blockstore.set_certificate_sender(certificate_sender);
         // Register before WindowService (below) and BroadcastStage (TPU) start inserting shreds.
         let (first_shred_sender, first_shred_receiver) = bounded(MAX_FIRST_SHRED_SIGNALS);
         blockstore.set_first_shred_sender(first_shred_sender);
@@ -295,7 +296,6 @@ impl Tvu {
             votor_peer_list_sender,
             sharable_banks.clone(),
             votor_peer_overrides,
-            migration_status.clone(),
         );
         let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn(
             &votor_rt_handle,
@@ -456,6 +456,7 @@ impl Tvu {
 
         let votor_config = VotorConfig {
             exit: exit.clone(),
+            vote_history_service_exit_backpressure,
             validator_exit,
             vote_account: *vote_account,
             wait_to_vote_slot,
@@ -506,7 +507,7 @@ impl Tvu {
         };
 
         let replay_receivers = ReplayReceivers {
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             optimistic_parent_receiver,
             bank_forks_controller_receiver,
@@ -530,7 +531,8 @@ impl Tvu {
             replay_arena: tvu_config.replay_arena,
         };
 
-        let bls_voting_service = BLSVotingService::new(
+        let voting_service = VotingService::new(
+            exit.clone(),
             bls_receiver,
             cluster_info.clone(),
             votor_egress,
@@ -542,7 +544,12 @@ impl Tvu {
 
         let drop_bank_service = DropBankService::new(drop_bank_receiver);
 
-        let replay_stage = ReplayStage::new(replay_stage_config, replay_senders, replay_receivers)?;
+        let replay_stage = ReplayStage::new(
+            replay_stage_config,
+            replay_senders,
+            replay_receivers,
+            event_system,
+        )?;
 
         let blockstore_cleanup_service = BlockstoreCleanupService::new(
             blockstore.clone(),
@@ -558,7 +565,7 @@ impl Tvu {
             replay_stage,
             blockstore_cleanup_service,
             cost_update_service,
-            bls_voting_service,
+            voting_service,
             peer_list_service,
             drop_bank_service,
             bls_sigverifier,
@@ -579,7 +586,7 @@ impl Tvu {
         self.blockstore_cleanup_service.join()?;
         self.replay_stage.join()?;
         self.cost_update_service.join()?;
-        self.bls_voting_service.join()?;
+        self.voting_service.join()?;
         self.drop_bank_service.join()?;
         if let Some(rt) = self.votor_transport_runtime.take() {
             rt.block_on(self.votor_transport_endpoint.join());
@@ -625,6 +632,7 @@ pub mod tests {
             bank_forks_controller::BankForksControllerHandle,
         },
         solana_signer::Signer,
+        solana_unified_scheduler_pool::DefaultSchedulerPool,
         std::sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -640,6 +648,9 @@ pub mod tests {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(starting_balance);
 
         let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        bank_forks.write().unwrap().install_scheduler_pool(
+            DefaultSchedulerPool::new_for_verification(None, None, None, None),
+        );
 
         //start cluster_info1
         let cluster_info1 = ClusterInfo::new(
@@ -653,7 +664,7 @@ pub mod tests {
         let (blockstore_path, _) = create_new_tmp_ledger!(&genesis_config);
         let BlockstoreSignals {
             blockstore,
-            ledger_signal_receiver,
+            shred_progress_receiver: replay_wakeup_receiver,
             update_parent_receiver,
             ..
         } = Blockstore::open_with_signal(&blockstore_path, BlockstoreOptions::default())
@@ -677,7 +688,6 @@ pub mod tests {
             poh_bank.ticks_per_slot(),
             blockstore.clone(),
             &leader_schedule_cache,
-            &genesis_config.poh_config,
             exit.clone(),
         );
         let poh_recorder = Arc::new(RwLock::new(poh_recorder));
@@ -695,7 +705,7 @@ pub mod tests {
             bounded(1024);
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
         let (bank_forks_controller, bank_forks_controller_receiver) =
-            BankForksControllerHandle::new();
+            BankForksControllerHandle::new(exit.clone());
         let bank_forks_controller = Arc::new(bank_forks_controller);
         let (reward_vote_aggregates_sender, _reward_vote_aggregates_receiver) = bounded(1024);
 
@@ -715,8 +725,8 @@ pub mod tests {
                 fetch: target1.sockets.tvu,
                 block_id_repair: target1.sockets.block_id_repair,
             },
-            blockstore,
-            ledger_signal_receiver,
+            blockstore.clone(),
+            replay_wakeup_receiver,
             update_parent_receiver,
             Some(Arc::new(RpcSubscriptions::new_for_tests(
                 exit.clone(),
@@ -765,8 +775,14 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            None,
+            &EventSystem::stub(),
         )
         .expect("assume success");
+        // Blockstore intentionally works without a first-shred consumer, so deleting TVU's
+        // registration still compiles. Constructing the full TVU must install this link; the
+        // end-to-end channel behavior is covered by Votor's event-handler test.
+        assert!(blockstore.has_first_shred_sender());
         exit.store(true, Ordering::Relaxed);
         tvu.join().unwrap();
     }

@@ -5,7 +5,7 @@ use {
     agave_votor_messages::vote::Vote,
     crossbeam_channel::{Receiver, Sender},
     solana_clock::Slot,
-    solana_pubkey::Pubkey,
+    solana_vote_keys::NodePubkey,
     std::time::Instant,
 };
 
@@ -22,7 +22,7 @@ pub enum ConsensusMetricsEvent {
     /// A block for `slot` that was produced by `leader` finished replaying.
     ReplayCompleted {
         /// The leader that produced the block.
-        leader: Pubkey,
+        leader: NodePubkey,
         /// The slot the block was produced for.
         slot: Slot,
     },

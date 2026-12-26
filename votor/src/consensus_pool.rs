@@ -13,12 +13,10 @@ use {
     agave_bls_sigverify::generated_cert_types::GeneratedCertTypes,
     agave_votor_messages::{
         certificate::{
-            CertSignature, Certificate, CertificateType, FastFinalizeCert, FinalizeCert,
-            GenesisCert, NotarCert,
+            CertSignature, Certificate, CertificateType, FastFinalizeCert, FinalizeCert, NotarCert,
         },
         consensus_message::Block,
         finalized_slot::FinalizedSlot,
-        migration::MigrationStatus,
         stake::Stake,
     },
     log::trace,
@@ -81,8 +79,6 @@ pub(crate) struct ConsensusPool {
     stats: ConsensusPoolStats,
     /// Slot stake counters, used to calculate safe_to_notar and safe_to_skip
     slot_stake_counters_map: BTreeMap<Slot, SlotStakeCounters>,
-    /// Stores details about the genesis vote during the migration.
-    migration_status: Arc<MigrationStatus>,
     /// Pending safe-to-notar blocks for intrawindow slots that need parent verification.
     /// These are blocks that have reached the safe-to-notar threshold but are not the
     /// first block in their leader window. They need to be verified that their parent
@@ -97,7 +93,6 @@ impl ConsensusPool {
         cluster_info: Arc<ClusterInfo>,
         root: &Bank,
         generated_cert_types: Arc<GeneratedCertTypes>,
-        migration_status: Arc<MigrationStatus>,
         initial_parent_ready: ParentReady,
     ) -> Self {
         let parent_ready_tracker =
@@ -111,7 +106,6 @@ impl ConsensusPool {
             parent_ready_tracker,
             stats: ConsensusPoolStats::default(),
             slot_stake_counters_map: BTreeMap::new(),
-            migration_status,
             generated_cert_types,
             pending_safe_to_notar: vec![],
             last_pruned_slot: 0,
@@ -237,18 +231,7 @@ impl ConsensusPool {
                         ));
                 }
             }
-            CertificateType::Genesis(block) => {
-                let genesis_cert = Arc::new(GenesisCert {
-                    block,
-                    signature: CertSignature {
-                        signature: cert.signature,
-                        bitmap: cert.bitmap.clone(),
-                    },
-                });
-                self.migration_status.set_genesis_certificate(genesis_cert);
-                // The genesis block is automatically certified
-                self.parent_ready_tracker.add_genesis(block, events);
-            }
+            CertificateType::Genesis(_) => (),
         }
     }
 
@@ -587,7 +570,7 @@ impl ConsensusPool {
 #[cfg(test)]
 mod tests {
     use {
-        super::{parent_ready_tracker::BlockProductionParent, *},
+        super::*,
         crate::tests::get_cluster_info,
         agave_bls_sigverify::sig_verified_messages::{SigVerifiedBatch, VoteAggregate},
         agave_votor_messages::{
@@ -656,7 +639,6 @@ mod tests {
                     cluster_info,
                     &root_bank,
                     generated_cert_types.clone(),
-                    Arc::new(MigrationStatus::post_migration_status()),
                     initial_parent_ready,
                 ),
                 bank_forks,
@@ -2001,46 +1983,6 @@ mod tests {
             slot: 12,
             parent_block
         } if parent_block == &Block { slot: 11, block_id }))
-        );
-    }
-
-    #[test]
-    fn test_genesis_certificate_at_root_seeds_parent_ready() {
-        let mut ctx = TestContext::new();
-        let parent_bank = ctx.bank_forks.read().unwrap().root_bank();
-        let root_bank = create_bank(63, parent_bank, SlotLeader::new_unique());
-        let root_block_id = BlockId::new_unique();
-        root_bank.set_block_id(Some(root_block_id));
-        root_bank.freeze();
-        let root_block = Block {
-            slot: root_bank.slot(),
-            block_id: root_block_id,
-        };
-        let mut events = vec![];
-
-        ctx.pool.maybe_prune(root_block.slot);
-        assert_eq!(
-            ctx.pool
-                .parent_ready_tracker
-                .block_production_parent(root_block.slot + 1),
-            BlockProductionParent::ParentNotReady
-        );
-
-        ctx.pool.add_pool_msg(
-            &root_bank,
-            PoolMessage::Certificates(vec![Certificate {
-                cert_type: CertificateType::Genesis(root_block),
-                signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-                bitmap: dummy_bitmap(),
-            }]),
-            &mut events,
-        );
-
-        assert_eq!(
-            ctx.pool
-                .parent_ready_tracker
-                .block_production_parent(root_block.slot + 1),
-            BlockProductionParent::Parent(root_block)
         );
     }
 

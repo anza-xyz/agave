@@ -32,5 +32,8 @@ solana-vote-program = { workspace = true }
 solana-zk-elgamal-proof-program = { workspace = true }
 solana-zk-token-proof-program = { workspace = true }
 
+[dev-dependencies]
+solana-builtins = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

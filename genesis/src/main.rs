@@ -987,7 +987,6 @@ mod tests {
     use {
         super::*,
         solana_bls_signatures::{Pubkey as BLSPubkey, keypair::Keypair as BLSKeypair},
-        solana_borsh::v1 as borsh1,
         solana_genesis_config::GenesisConfig,
         solana_stake_interface as stake,
         solana_vote_program::vote_state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
@@ -1487,8 +1486,7 @@ mod tests {
                 );
 
                 let stake_data = genesis_config.accounts[&stake_pk].data.clone();
-                let stake_state =
-                    borsh1::try_from_slice_unchecked::<StakeStateV2>(&stake_data).unwrap();
+                let stake_state = wincode::deserialize::<StakeStateV2>(&stake_data).unwrap();
                 assert!(
                     matches!(stake_state, StakeStateV2::Stake(_, _, _)),
                     "Expected StakeStateV2::Stake variant"

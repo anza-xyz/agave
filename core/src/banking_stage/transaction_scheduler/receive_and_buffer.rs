@@ -19,7 +19,6 @@ use {
     },
     core::time::Duration,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
-    solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
     solana_address_lookup_table_interface::state::estimate_last_valid_slot,
     solana_clock::{Epoch, Slot},
     solana_ed25519_program as ed25519,
@@ -28,8 +27,8 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
-        transaction_with_meta::TransactionWithMeta,
+        runtime_transaction::RuntimeTransaction, transaction_limits::TransactionAccountLockLimits,
+        transaction_meta::TransactionMeta, transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{ed25519_program, secp256k1_program, secp256r1_program},
     solana_secp256k1_program as secp256k1, solana_secp256r1_program as secp256r1,
@@ -54,6 +53,7 @@ pub(crate) enum PacketHandlingError {
     ComputeBudget,
     ALTResolution,
     FilterKey,
+    UnsupportedVersion,
 }
 
 /// Check that each precompile instruction can hold the claimed signature offset table.
@@ -96,15 +96,12 @@ pub(crate) fn precheck_transaction(
     filter_keys: &HashSet<Pubkey>,
 ) -> PrecheckResult {
     let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
-    // Buffered transactions may outlive the working bank; only drop locks after activation is rooted.
+    let remove_transaction_v0 = working_bank.feature_set.snapshot().remove_transaction_v0;
     let (view, deactivation_slot) = translate_to_runtime_view(
         bytes,
         root_bank,
         transaction_account_lock_limits,
-        !root_bank
-            .feature_set
-            .snapshot()
-            .loaderv3_programdata_size_floor,
+        remove_transaction_v0,
     )
     .map_err(IngressCheckError::PacketHandling)?;
 
@@ -152,7 +149,7 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
     data: D,
     bank: &Bank,
     transaction_account_lock_limits: TransactionAccountLockLimits,
-    enable_implicit_read_locks: bool,
+    remove_transaction_v0: bool,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, u64), PacketHandlingError> {
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
         return Err(PacketHandlingError::Sanitization);
@@ -163,7 +160,7 @@ pub(crate) fn translate_to_runtime_view<D: AsRef<[u8]>>(
         bank,
         transaction_account_lock_limits,
         None,
-        enable_implicit_read_locks,
+        remove_transaction_v0,
     )
 }
 
@@ -175,8 +172,9 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
     bank: &Bank,
     transaction_account_lock_limits: TransactionAccountLockLimits,
     preloaded_addresses: Option<(Option<LoadedAddresses>, Slot)>,
-    enable_implicit_read_locks: bool,
+    remove_transaction_v0: bool,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, Slot), PacketHandlingError> {
+    let version = view.version();
     let Ok(view) =
         RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(view, MessageHash::Compute)
     else {
@@ -194,26 +192,27 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
         return Err(PacketHandlingError::LockValidation);
     }
 
+    if remove_transaction_v0 && matches!(version, TransactionVersion::V0) {
+        return Err(PacketHandlingError::UnsupportedVersion);
+    }
+
     let (loaded_addresses, deactivation_slot) = match preloaded_addresses {
         Some(addresses) => addresses,
         None => load_addresses_for_view(&view, bank)?,
     };
 
-    let Ok(mut view) = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
+    let view = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
         view,
         loaded_addresses,
         bank.get_reserved_account_keys(),
-    ) else {
-        return Err(PacketHandlingError::Sanitization);
-    };
-
-    if validate_account_locks(view.account_keys(), transaction_account_lock_limit).is_err() {
-        return Err(PacketHandlingError::LockValidation);
-    }
-
-    if enable_implicit_read_locks {
-        view.load_implicit_read_locks();
-    }
+        transaction_account_lock_limits,
+    )
+    .map_err(|err| match err {
+        TransactionError::TooManyAccountLocks | TransactionError::AccountLoadedTwice => {
+            PacketHandlingError::LockValidation
+        }
+        _ => PacketHandlingError::Sanitization,
+    })?;
 
     Ok((view, deactivation_slot))
 }
@@ -289,7 +288,9 @@ impl ReceivingStats {
 
     fn add_packet_handling_error(&mut self, err: &PacketHandlingError) {
         match err {
-            PacketHandlingError::Sanitization | PacketHandlingError::ALTResolution => {
+            PacketHandlingError::Sanitization
+            | PacketHandlingError::ALTResolution
+            | PacketHandlingError::UnsupportedVersion => {
                 self.num_dropped_on_parsing_and_sanitization += 1;
             }
             PacketHandlingError::LockValidation => {
@@ -589,7 +590,6 @@ mod tests {
         agave_banking_stage_ingress_types::{
             BankingPacketBatch, to_banking_packet_batch, to_single_banking_packet_batch,
         },
-        agave_transaction_view::transaction_view::UnsanitizedTransactionView,
         crossbeam_channel::{Receiver, Sender, bounded},
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_compute_budget_interface::ComputeBudgetInstruction,
@@ -611,9 +611,7 @@ mod tests {
         solana_slot_hashes::get_entries,
         solana_system_interface::instruction as system_instruction,
         solana_system_transaction::transfer,
-        solana_transaction::{
-            Transaction, TransactionVerificationMode, versioned::VersionedTransaction,
-        },
+        solana_transaction::{Transaction, versioned::VersionedTransaction},
         std::{
             collections::HashSet,
             num::NonZeroUsize,
@@ -623,20 +621,29 @@ mod tests {
     };
 
     fn test_bank_forks() -> (Arc<RwLock<BankForks>>, Keypair) {
-        _test_bank_forks(0)
+        _test_bank_forks(0, &[])
     }
 
     fn test_bank_forks_with_fee() -> (Arc<RwLock<BankForks>>, Keypair) {
-        _test_bank_forks(5_000)
+        _test_bank_forks(5_000, &[])
     }
 
-    fn _test_bank_forks(fee: u64) -> (Arc<RwLock<BankForks>>, Keypair) {
+    fn test_bank_forks_disable_features(
+        feature_ids: &[Pubkey],
+    ) -> (Arc<RwLock<BankForks>>, Keypair) {
+        _test_bank_forks(0, feature_ids)
+    }
+
+    fn _test_bank_forks(fee: u64, feature_ids: &[Pubkey]) -> (Arc<RwLock<BankForks>>, Keypair) {
         let GenesisConfigInfo {
             mut genesis_config,
             mint_keypair,
             ..
         } = create_slow_genesis_config(u64::MAX);
         genesis_config.fee_rate_governor = FeeRateGovernor::new(fee, 0);
+        for feature_id in feature_ids {
+            genesis_config.accounts.remove(feature_id);
+        }
 
         let (_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         (bank_forks, mint_keypair)
@@ -734,58 +741,6 @@ mod tests {
         }
     }
 
-    #[test_case(false, false; "before activation")]
-    #[test_case(false, true; "activation not rooted")]
-    #[test_case(true, true; "activation rooted")]
-    fn test_implicit_locks_follow_root_for_production_and_bank_for_replay(
-        root_active: bool,
-        working_active: bool,
-    ) {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_slow_genesis_config(u64::MAX);
-        let feature = agave_feature_set::loaderv3_programdata_size_floor::id();
-        let mut root = Bank::new_for_tests(&genesis_config);
-        if !root_active {
-            Arc::make_mut(&mut root.feature_set).deactivate(&feature);
-        }
-        let (root, _bank_forks) = root.wrap_with_bank_forks_for_tests();
-        let mut working = Bank::new_from_parent(
-            root.clone(),
-            solana_leader_schedule::SlotLeader::new_unique(),
-            1,
-        );
-        if working_active {
-            Arc::make_mut(&mut working.feature_set).activate(&feature, 1);
-        }
-        let transaction = transfer(
-            &mint_keypair,
-            &Pubkey::new_unique(),
-            1,
-            working.last_blockhash(),
-        );
-        let bytes = BytesPacket::from_data(transaction)
-            .unwrap()
-            .buffer()
-            .clone();
-        let checked =
-            precheck_transaction(bytes.clone(), &root, &working, &HashSet::new()).unwrap();
-        assert_eq!(
-            checked.state.transaction().implicit_read_locks().is_empty(),
-            root_active
-        );
-
-        let replay = working
-            .verify_transaction(
-                UnsanitizedTransactionView::try_new_unsanitized(bytes).unwrap(),
-                TransactionVerificationMode::FullVerification,
-            )
-            .unwrap();
-        assert_eq!(replay.implicit_read_locks().is_empty(), working_active);
-    }
-
     const TEST_CONTAINER_CAPACITY: usize = 100;
 
     fn setup_transaction_view_receive_and_buffer(
@@ -817,7 +772,7 @@ mod tests {
             check_work_receiver,
             check_result_sender,
             bank_forks.read().unwrap().sharable_banks(),
-            SharedLeaderState::new(0, None, None),
+            SharedLeaderState::new(None),
             filter_keys,
         );
         let receive_and_buffer = TransactionViewReceiveAndBuffer::new(
@@ -1230,7 +1185,8 @@ mod tests {
     #[test]
     fn test_receive_and_buffer_failed_alt_resolve() {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks();
+        let (bank_forks, mint_keypair) =
+            test_bank_forks_disable_features(&[agave_feature_set::remove_transaction_v0::id()]);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
 

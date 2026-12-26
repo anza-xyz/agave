@@ -15,7 +15,7 @@ export CI_DOCKER_ARG_RUST_VERSION="${rust_stable}"
 export CI_DOCKER_ARG_RUST_NIGHTLY_VERSION="${rust_nightly}"
 export CI_DOCKER_ARG_NEXTEST_VERSION=0.9.137
 export CI_DOCKER_ARG_GRCOV_VERSION=v0.8.18
-export CI_DOCKER_ARG_CODECOV_VERSION=v0.8.0
+export CI_DOCKER_ARG_CODECOV_VERSION=v11.3.2
 
 hash_vars=(
   "$(cat "${ci_docker_env_sh_here}/Dockerfile")"

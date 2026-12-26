@@ -28,7 +28,6 @@ use {
         parse_account_data::SplTokenAdditionalDataV2,
         parse_token::{UiTokenAmount, is_known_spl_token_id, token_amount_to_ui_amount_v3},
     },
-    solana_accounts_db::accounts_index::AccountSecondaryIndexes,
     solana_clock::{Epoch, Slot, UnixTimestamp},
     solana_commitment_config::{CommitmentConfig, CommitmentLevel},
     solana_entry::entry::Entry,
@@ -69,7 +68,9 @@ use {
         prioritization_fee_cache::PrioritizationFeeCache,
         stake_utils,
     },
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
+    },
     solana_send_transaction_service::send_transaction_service::TransactionInfo,
     solana_signature::Signature,
     solana_signer::Signer,
@@ -185,15 +186,12 @@ pub struct JsonRpcConfig {
     pub skip_preflight_health_check: bool,
     pub rpc_bigtable_config: Option<RpcBigtableConfig>,
     pub max_multiple_accounts: Option<usize>,
-    pub account_indexes: AccountSecondaryIndexes,
     pub rpc_threads: usize,
     pub rpc_blocking_threads: usize,
     pub rpc_niceness_adj: i8,
     pub full_api: bool,
     pub rpc_scan_and_fix_roots: bool,
     pub max_request_body_size: Option<usize>,
-    /// If set, abort index scans whose accumulated results exceed this many bytes.
-    pub scan_results_limit_bytes: Option<usize>,
     /// Disable the health check, used for tests and TestValidator
     pub disable_health_check: bool,
 }
@@ -208,14 +206,12 @@ impl Default for JsonRpcConfig {
             skip_preflight_health_check: bool::default(),
             rpc_bigtable_config: Option::default(),
             max_multiple_accounts: Option::default(),
-            account_indexes: AccountSecondaryIndexes::default(),
             rpc_threads: 1,
             rpc_blocking_threads: 1,
             rpc_niceness_adj: Default::default(),
             full_api: Default::default(),
             rpc_scan_and_fix_roots: Default::default(),
             max_request_body_size: Option::default(),
-            scan_results_limit_bytes: Option::default(),
             disable_health_check: Default::default(),
         }
     }
@@ -294,7 +290,7 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config;
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         if let Some(min_context_slot) = min_context_slot
             && bank.slot() < min_context_slot
         {
@@ -313,8 +309,31 @@ impl JsonRpcRequestProcessor {
         Ok(())
     }
 
+    fn ensure_bank_is_frozen(bank: Arc<Bank>) -> Result<Arc<Bank>> {
+        if bank.is_frozen() {
+            Ok(bank)
+        } else {
+            Err(RpcCustomError::BlockNotAvailable { slot: bank.slot() }.into())
+        }
+    }
+
+    // Keep metadata on the selected confirmed chain, even if BankForks has since
+    // replaced a bank at the same slot. A missing ancestor has no safe backfill.
+    fn bank_in_ancestry(bank: &Arc<Bank>, slot: Slot) -> Option<Arc<Bank>> {
+        let mut ancestor = Arc::clone(bank);
+        loop {
+            if ancestor.slot() == slot {
+                return ancestor.is_frozen().then_some(ancestor);
+            }
+            if ancestor.slot() < slot {
+                return None;
+            }
+            ancestor = ancestor.parent()?;
+        }
+    }
+
     #[allow(deprecated)]
-    fn bank(&self, commitment: Option<CommitmentConfig>) -> Arc<Bank> {
+    fn bank(&self, commitment: Option<CommitmentConfig>) -> Result<Arc<Bank>> {
         debug!("RPC commitment_config: {commitment:?}");
 
         let commitment = commitment.unwrap_or_default();
@@ -326,18 +345,20 @@ impl JsonRpcRequestProcessor {
                 .bank
                 .clone();
             debug!("RPC using optimistically confirmed slot: {:?}", bank.slot());
-            return bank;
+            return Self::ensure_bank_is_frozen(bank);
         }
 
-        let slot = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .slot_with_commitment(commitment.commitment);
+        let (slot, processed_bank_id) = {
+            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
+            (
+                block_commitment_cache.slot_with_commitment(commitment.commitment),
+                block_commitment_cache.bank_id(),
+            )
+        };
 
         match commitment.commitment {
             CommitmentLevel::Processed => {
-                debug!("RPC using the heaviest slot: {slot:?}");
+                debug!("RPC using the heaviest bank: slot {slot:?}, bank id {processed_bank_id:?}");
             }
             CommitmentLevel::Finalized => {
                 debug!("RPC using block: {slot:?}");
@@ -346,28 +367,27 @@ impl JsonRpcRequestProcessor {
         };
 
         let r_bank_forks = self.bank_forks.read().unwrap();
-        r_bank_forks.get(slot).unwrap_or_else(|| {
-            // We log a warning instead of returning an error, because all known error cases
-            // are due to known bugs that should be fixed instead.
-            //
-            // The slot may not be found as a result of a known bug in snapshot creation, where
-            // the bank at the given slot was not included in the snapshot.
-            // Also, it may occur after an old bank has been purged from BankForks and a new
-            // BlockCommitmentCache has not yet arrived. To make this case impossible,
-            // BlockCommitmentCache should hold an `Arc<Bank>` everywhere it currently holds
-            // a slot.
-            //
-            // For more information, see https://github.com/solana-labs/solana/issues/11078
-            warn!(
-                "Bank with {:?} not found at slot: {:?}",
-                commitment.commitment, slot
-            );
-            r_bank_forks.root_bank()
-        })
+        let bank = r_bank_forks
+            .get(slot)
+            .filter(|bank| {
+                commitment.commitment != CommitmentLevel::Processed
+                    || bank.bank_id() == processed_bank_id
+            })
+            .unwrap_or_else(|| {
+                // Replay can remove or replace a bank before commitment aggregation catches up.
+                // Use the existing root fallback when the committed bank is unavailable.
+                // get_bank_with_config checks minContextSlot against the bank actually returned.
+                warn!(
+                    "Matching bank with {:?} not found at slot: {:?}",
+                    commitment.commitment, slot
+                );
+                r_bank_forks.root_bank()
+            });
+        Self::ensure_bank_is_frozen(bank)
     }
 
-    fn genesis_creation_time(&self) -> UnixTimestamp {
-        self.bank(None).genesis_creation_time()
+    fn genesis_creation_time(&self) -> Result<UnixTimestamp> {
+        Ok(self.bank(None)?.genesis_creation_time())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -467,6 +487,7 @@ impl JsonRpcRequestProcessor {
 
         let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
         let slot = bank.slot();
+        let bank_id = bank.bank_id();
         let optimistically_confirmed_bank =
             Arc::new(RwLock::new(OptimisticallyConfirmedBank { bank }));
         Self {
@@ -477,6 +498,7 @@ impl JsonRpcRequestProcessor {
                 HashMap::new(),
                 0,
                 CommitmentSlots::new_from_slot(slot),
+                bank_id,
             ))),
             blockstore: Arc::clone(&blockstore),
             validator_exit: create_validator_exit(exit.clone()),
@@ -565,9 +587,10 @@ impl JsonRpcRequestProcessor {
         &self,
         data_len: usize,
         commitment: Option<CommitmentConfig>,
-    ) -> u64 {
-        self.bank(commitment)
-            .get_minimum_balance_for_rent_exemption(data_len)
+    ) -> Result<u64> {
+        Ok(self
+            .bank(commitment)?
+            .get_minimum_balance_for_rent_exemption(data_len))
     }
 
     fn is_stake_reward(reward_type: RewardType) -> bool {
@@ -617,7 +640,7 @@ impl JsonRpcRequestProcessor {
         config: Option<RpcEpochConfig>,
     ) -> Result<Vec<Option<RpcInflationReward>>> {
         let config = config.unwrap_or_default();
-        let epoch_schedule = self.get_epoch_schedule();
+        let epoch_schedule = self.get_epoch_schedule()?;
         let first_available_block = self.get_first_available_block().await;
         let context_config = RpcContextConfig {
             commitment: config.commitment,
@@ -663,7 +686,8 @@ impl JsonRpcRequestProcessor {
         let Ok(Some(epoch_boundary_block)) = self
             .get_block(
                 first_confirmed_block_in_epoch,
-                Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                RpcBlockConfig::rewards_with_commitment(config.commitment),
+                TransactionBinaryEncoding::Base58,
             )
             .await
         else {
@@ -790,7 +814,8 @@ impl JsonRpcRequestProcessor {
                 let Ok(Some(block)) = self
                     .get_block(
                         slot,
-                        Some(RpcBlockConfig::rewards_with_commitment(config.commitment).into()),
+                        RpcBlockConfig::rewards_with_commitment(config.commitment),
+                        TransactionBinaryEncoding::Base58,
                     )
                     .await
                 else {
@@ -824,53 +849,54 @@ impl JsonRpcRequestProcessor {
     pub fn get_inflation_governor(
         &self,
         commitment: Option<CommitmentConfig>,
-    ) -> RpcInflationGovernor {
-        self.bank(commitment).inflation().into()
+    ) -> Result<RpcInflationGovernor> {
+        Ok(self.bank(commitment)?.inflation().into())
     }
 
-    pub fn get_inflation_rate(&self) -> RpcInflationRate {
-        let bank = self.bank(None);
+    pub fn get_inflation_rate(&self) -> Result<RpcInflationRate> {
+        let bank = self.bank(None)?;
         let epoch = bank.epoch();
         if bank.feature_set.snapshot().remove_runtime_float_ops {
             let rate = bank
                 .integer_inflation_rate()
                 .expect("inflation rate calculation failed") as f64
                 / agave_math_utils::inflation::RATE_SCALE as f64;
-            return RpcInflationRate {
+            return Ok(RpcInflationRate {
                 total: rate,
                 validator: rate,
                 foundation: 0.0,
                 epoch,
-            };
+            });
         }
         let inflation = bank.inflation();
         let slot_in_year = bank.slot_in_year_for_inflation();
 
-        RpcInflationRate {
+        Ok(RpcInflationRate {
             total: inflation.total(slot_in_year),
             validator: inflation.validator(slot_in_year),
             foundation: inflation.foundation(slot_in_year),
             epoch,
-        }
+        })
     }
 
-    pub fn get_epoch_schedule(&self) -> EpochSchedule {
+    pub fn get_epoch_schedule(&self) -> Result<EpochSchedule> {
         // Since epoch schedule data comes from the genesis config, any commitment level should be
         // fine
-        let bank = self.bank(Some(CommitmentConfig::finalized()));
-        bank.epoch_schedule().clone()
+        let bank = self.bank(Some(CommitmentConfig::finalized()))?;
+        Ok(bank.epoch_schedule().clone())
     }
 
-    pub fn get_ag_genesis_cert(&self) -> Option<WireBlockCertMessage> {
-        let bank = self.bank(Some(CommitmentConfig::finalized()));
-        bank.get_alpenglow_genesis_certificate()
+    pub fn get_ag_genesis_cert(&self) -> Result<Option<WireBlockCertMessage>> {
+        let bank = self.bank(Some(CommitmentConfig::finalized()))?;
+        Ok(bank
+            .get_alpenglow_genesis_certificate()
             .map(|c| WireBlockCertMessage {
                 block: c.block,
                 signature: WireCertSignature {
                     signature: c.signature.signature,
                     bitmap: c.signature.bitmap,
                 },
-            })
+            }))
     }
 
     pub async fn get_vat_active_set_rank_map(
@@ -935,7 +961,7 @@ impl JsonRpcRequestProcessor {
         signature: &Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<bool>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         let status = bank.get_signature_status(signature);
         match status {
             Some(status) => Ok(new_response(&bank, status.is_ok())),
@@ -982,7 +1008,7 @@ impl JsonRpcRequestProcessor {
         start_slot: Slot,
         limit: usize,
     ) -> Result<Vec<Pubkey>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
 
         let (mut epoch, mut slot_index) =
             bank.epoch_schedule().get_epoch_and_slot_index(start_slot);
@@ -1042,7 +1068,7 @@ impl JsonRpcRequestProcessor {
             None
         };
 
-        let bank = self.bank(config.commitment);
+        let bank = self.bank(config.commitment)?;
         let vote_accounts = bank.vote_accounts();
         let epoch_vote_accounts = bank
             .epoch_vote_accounts(bank.get_epoch_and_slot_index(bank.slot()).0)
@@ -1186,23 +1212,20 @@ impl JsonRpcRequestProcessor {
             )
     }
 
-    #[allow(clippy::result_large_err)]
     pub async fn get_block(
         &self,
         slot: Slot,
-        config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+        config: RpcBlockConfig,
+        instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<UiConfirmedBlock>> {
         self.check_if_transaction_history_enabled()?;
-
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Json);
         validate_max_supported_transaction_version_for_encoding(
             encoding,
             config.max_supported_transaction_version,
         )?;
         let encoding_options = BlockEncodingOptions {
+            instruction_data_encoding,
             transaction_details: config.transaction_details.unwrap_or_default(),
             show_rewards: config.rewards.unwrap_or(true),
             max_supported_transaction_version: config.max_supported_transaction_version,
@@ -1235,14 +1258,13 @@ impl JsonRpcRequestProcessor {
                 let mut encoded_block = self
                     .runtime
                     .spawn_blocking(move || {
-                        confirmed_block
-                            .encode_with_options(encoding, encoding_options)
-                            .map_err(RpcCustomError::from)
+                        confirmed_block.encode_with_options(encoding, encoding_options)
                     })
                     .await
-                    .expect("Failed to spawn blocking task")?;
+                    .expect("Failed to spawn blocking task")
+                    .map_err(RpcCustomError::from)?;
                 if slot == 0 {
-                    encoded_block.block_time = Some(self.genesis_creation_time());
+                    encoded_block.block_time = Some(self.genesis_creation_time()?);
                     encoded_block.block_height = Some(0);
                 }
                 Ok::<UiConfirmedBlock, Error>(encoded_block)
@@ -1265,7 +1287,7 @@ impl JsonRpcRequestProcessor {
             return encoded_block_future.await.transpose();
         } else if commitment.is_confirmed() {
             // Check if block is confirmed
-            let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+            let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()))?;
             if confirmed_bank.status_cache_ancestors().contains(&slot) {
                 let max_complete_slot = if self
                     .bank_forks
@@ -1291,28 +1313,25 @@ impl JsonRpcRequestProcessor {
                     .ok()
                     .map(ConfirmedBlock::from)
                     .map(|mut confirmed_block| async move {
-                        if confirmed_block.block_time.is_none()
-                            || confirmed_block.block_height.is_none()
+                        if (confirmed_block.block_time.is_none()
+                            || confirmed_block.block_height.is_none())
+                            && let Some(bank) = Self::bank_in_ancestry(&confirmed_bank, slot)
                         {
-                            let r_bank_forks = self.bank_forks.read().unwrap();
-                            if let Some(bank) = r_bank_forks.get(slot) {
-                                if confirmed_block.block_time.is_none() {
-                                    confirmed_block.block_time = Some(bank.clock().unix_timestamp);
-                                }
-                                if confirmed_block.block_height.is_none() {
-                                    confirmed_block.block_height = Some(bank.block_height());
-                                }
+                            if confirmed_block.block_time.is_none() {
+                                confirmed_block.block_time = Some(bank.clock().unix_timestamp);
+                            }
+                            if confirmed_block.block_height.is_none() {
+                                confirmed_block.block_height = Some(bank.block_height());
                             }
                         }
                         let encoded_block = self
                             .runtime
                             .spawn_blocking(move || {
-                                confirmed_block
-                                    .encode_with_options(encoding, encoding_options)
-                                    .map_err(RpcCustomError::from)
+                                confirmed_block.encode_with_options(encoding, encoding_options)
                             })
                             .await
-                            .expect("Failed to spawn blocking task")?;
+                            .expect("Failed to spawn blocking task")
+                            .map_err(RpcCustomError::from)?;
 
                         Ok(encoded_block)
                     })
@@ -1506,7 +1525,7 @@ impl JsonRpcRequestProcessor {
         self.check_if_transaction_history_enabled()?;
 
         if slot == 0 {
-            return Ok(Some(self.genesis_creation_time()));
+            return Ok(Some(self.genesis_creation_time()?));
         }
         if slot
             <= self
@@ -1547,9 +1566,9 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<RpcSignatureConfirmation>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         Ok(self
-            .get_transaction_status(signature, &bank)
+            .get_transaction_status(signature, &bank)?
             .map(|transaction_status| {
                 let confirmations = transaction_status
                     .confirmations
@@ -1566,7 +1585,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<transaction::Result<()>>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         Ok(bank
             .get_signature_status_slot(&signature)
             .map(|(_, status)| status))
@@ -1608,7 +1627,7 @@ impl JsonRpcRequestProcessor {
         let mut statuses: Vec<Option<TransactionStatus>> = vec![];
 
         for signature in signatures {
-            let status = if let Some(status) = self.get_transaction_status(signature, &bank) {
+            let status = if let Some(status) = self.get_transaction_status(signature, &bank)? {
                 (!gate_transaction_history
                     || status.slot <= highest_complete_transaction_history_root)
                     .then_some(status)
@@ -1661,10 +1680,12 @@ impl JsonRpcRequestProcessor {
         &self,
         signature: Signature,
         bank: &Bank,
-    ) -> Option<TransactionStatus> {
-        let (slot, status) = bank.get_signature_status_slot(&signature)?;
+    ) -> Result<Option<TransactionStatus>> {
+        let Some((slot, status)) = bank.get_signature_status_slot(&signature) else {
+            return Ok(None);
+        };
 
-        let optimistically_confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+        let optimistically_confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()))?;
         let optimistically_confirmed =
             optimistically_confirmed_bank.get_signature_status_slot(&signature);
 
@@ -1679,7 +1700,7 @@ impl JsonRpcRequestProcessor {
                 .or(Some(0))
         };
         let err = status.clone().err();
-        Some(TransactionStatus {
+        Ok(Some(TransactionStatus {
             slot,
             status,
             confirmations,
@@ -1691,19 +1712,16 @@ impl JsonRpcRequestProcessor {
             } else {
                 Some(TransactionConfirmationStatus::Processed)
             },
-        })
+        }))
     }
 
     pub async fn get_transaction(
         &self,
         signature: Signature,
-        config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+        config: RpcTransactionConfig,
+        instruction_data_encoding: TransactionBinaryEncoding,
     ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>> {
         self.check_if_transaction_history_enabled()?;
-
-        let config = config
-            .map(|config| config.convert_to_current())
-            .unwrap_or_default();
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Json);
         let max_supported_transaction_version = config.max_supported_transaction_version;
         validate_max_supported_transaction_version_for_encoding(
@@ -1713,7 +1731,7 @@ impl JsonRpcRequestProcessor {
         let commitment = config.commitment.unwrap_or_default();
         check_is_at_least_confirmed(commitment)?;
 
-        let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()));
+        let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()))?;
         let highest_complete_transaction_history_root =
             self.highest_complete_transaction_history_root();
         // Fail fast, before consulting the blockstore or bigtable, when this
@@ -1745,10 +1763,14 @@ impl JsonRpcRequestProcessor {
             .await
             .expect("Failed to spawn blocking task");
 
-        let encode_transaction =
-                |confirmed_tx_with_meta: ConfirmedTransactionWithStatusMeta| -> Result<EncodedConfirmedTransactionWithStatusMeta> {
-                    Ok(confirmed_tx_with_meta.encode(encoding, max_supported_transaction_version).map_err(RpcCustomError::from)?)
-                };
+        let encode_transaction = |tx: ConfirmedTransactionWithStatusMeta| {
+            tx.encode(
+                encoding,
+                instruction_data_encoding,
+                max_supported_transaction_version,
+            )
+            .map_err(|err| RpcCustomError::from(err).into())
+        };
         let is_in_confirmed_bank = |slot| {
             commitment.is_confirmed()
                 && confirmed_bank
@@ -1760,9 +1782,7 @@ impl JsonRpcRequestProcessor {
             if transaction.block_time.is_none()
                 || transaction.slot > highest_complete_transaction_history_root
             {
-                let r_bank_forks = self.bank_forks.read().unwrap();
-                transaction.block_time = r_bank_forks
-                    .get(transaction.slot)
+                transaction.block_time = Self::bank_in_ancestry(&confirmed_bank, transaction.slot)
                     .map(|bank| bank.clock().unix_timestamp);
             }
         };
@@ -1881,14 +1901,14 @@ impl JsonRpcRequestProcessor {
                         item.confirmation_status = Some(TransactionConfirmationStatus::Confirmed);
                     }
                     if item.slot > highest_complete_transaction_history_root {
-                        let r_bank_forks = self.bank_forks.read().unwrap();
-                        item.block_time = r_bank_forks
-                            .get(item.slot)
+                        item.block_time = confirmed_bank
+                            .as_ref()
+                            .and_then(|bank| Self::bank_in_ancestry(bank, item.slot))
                             .map(|bank| bank.clock().unix_timestamp);
                     }
                     item
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
 
         if (results.len() < limit && until.is_none()) || (until.is_some() && !found_until) {
@@ -2030,7 +2050,7 @@ impl JsonRpcRequestProcessor {
         pubkey: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         let account = bank.get_account(pubkey).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2054,7 +2074,7 @@ impl JsonRpcRequestProcessor {
         mint: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let bank = self.bank(commitment)?;
         let mint_account = bank.get_account(mint).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2588,7 +2608,7 @@ pub mod rpc_minimal {
                 .transpose()?;
             let key_by_vote_account = config.key_by_vote_account.unwrap_or_default();
 
-            let bank = meta.bank(config.commitment);
+            let bank = meta.bank(config.commitment)?;
             let slot = slot.unwrap_or_else(|| bank.slot());
             let epoch = bank.epoch_schedule().get_epoch(slot);
 
@@ -2708,7 +2728,7 @@ pub mod rpc_bank {
             if data_len as u64 > solana_system_interface::MAX_PERMITTED_DATA_LENGTH {
                 return Err(Error::invalid_request());
             }
-            Ok(meta.get_minimum_balance_for_rent_exemption(data_len, commitment))
+            meta.get_minimum_balance_for_rent_exemption(data_len, commitment)
         }
 
         fn get_inflation_governor(
@@ -2717,17 +2737,17 @@ pub mod rpc_bank {
             commitment: Option<CommitmentConfig>,
         ) -> Result<RpcInflationGovernor> {
             debug!("get_inflation_governor rpc request received");
-            Ok(meta.get_inflation_governor(commitment))
+            meta.get_inflation_governor(commitment)
         }
 
         fn get_inflation_rate(&self, meta: Self::Metadata) -> Result<RpcInflationRate> {
             debug!("get_inflation_rate rpc request received");
-            Ok(meta.get_inflation_rate())
+            meta.get_inflation_rate()
         }
 
         fn get_epoch_schedule(&self, meta: Self::Metadata) -> Result<EpochSchedule> {
             debug!("get_epoch_schedule rpc request received");
-            Ok(meta.get_epoch_schedule())
+            meta.get_epoch_schedule()
         }
 
         fn get_slot_leader(
@@ -2766,7 +2786,7 @@ pub mod rpc_bank {
             meta: Self::Metadata,
         ) -> Result<Option<WireBlockCertMessage>> {
             debug!("get_ag_genesis_cert rpc request received");
-            Ok(meta.get_ag_genesis_cert())
+            meta.get_ag_genesis_cert()
         }
 
         fn get_vat_active_set_rank_map(
@@ -2797,7 +2817,7 @@ pub mod rpc_bank {
                 None
             };
 
-            let bank = meta.bank(config.commitment);
+            let bank = meta.bank(config.commitment)?;
             let (first_slot, last_slot) = match config.range {
                 None => (
                     bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch()),
@@ -2959,6 +2979,35 @@ pub mod rpc_full {
             UiInnerInstructions, UiLoadedAddresses, parse_ui_inner_instructions,
         },
     };
+
+    // Keep the additional wire option out of existing Rust config literals.
+    #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct InstructionDataConfig<T> {
+        #[serde(flatten)]
+        pub config: T,
+        #[serde(default = "base58")]
+        pub instruction_data_encoding: TransactionBinaryEncoding,
+    }
+
+    fn base58() -> TransactionBinaryEncoding {
+        TransactionBinaryEncoding::Base58
+    }
+
+    fn output_config<T: EncodingConfig + Default>(
+        config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<T>>>,
+    ) -> (T, TransactionBinaryEncoding) {
+        match config {
+            Some(RpcEncodingConfigWrapper::Current(Some(config))) => {
+                (config.config, config.instruction_data_encoding)
+            }
+            Some(RpcEncodingConfigWrapper::Deprecated(encoding)) => {
+                (T::new_with_encoding(&encoding), base58())
+            }
+            _ => (T::default(), base58()),
+        }
+    }
+
     #[rpc]
     pub trait Full {
         type Metadata;
@@ -3028,7 +3077,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             slot: Slot,
-            config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcBlockConfig>>>,
         ) -> BoxFuture<Result<Option<UiConfirmedBlock>>>;
 
         #[rpc(meta, name = "getBlockTime")]
@@ -3061,7 +3110,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             signature_str: String,
-            config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcTransactionConfig>>>,
         ) -> BoxFuture<Result<Option<EncodedConfirmedTransactionWithStatusMeta>>>;
 
         #[rpc(meta, name = "getSignaturesForAddress")]
@@ -3252,7 +3301,7 @@ pub mod rpc_full {
             let pubkey = verify_pubkey(&pubkey_str)?;
 
             let config = config.unwrap_or_default();
-            let bank = meta.bank(config.commitment);
+            let bank = meta.bank(config.commitment)?;
 
             let blockhash = if let Some(blockhash) = config.recent_blockhash {
                 verify_hash(&blockhash)?
@@ -3584,7 +3633,11 @@ pub mod rpc_full {
                 map_inner_instructions(info)
                     .map(|converted| match inner_instructions_encoding {
                         UiTransactionEncoding::Json => UiInnerInstructions::from(converted),
-                        _ => parse_ui_inner_instructions(converted, &account_keys),
+                        _ => parse_ui_inner_instructions(
+                            converted,
+                            &account_keys,
+                            TransactionBinaryEncoding::Base58,
+                        ),
                     })
                     .collect()
             });
@@ -3623,10 +3676,14 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             slot: Slot,
-            config: Option<RpcEncodingConfigWrapper<RpcBlockConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcBlockConfig>>>,
         ) -> BoxFuture<Result<Option<UiConfirmedBlock>>> {
             debug!("get_block rpc request received: {slot:?}");
-            Box::pin(async move { meta.get_block(slot, config).await })
+            let (config, instruction_data_encoding) = output_config(config);
+            Box::pin(async move {
+                meta.get_block(slot, config, instruction_data_encoding)
+                    .await
+            })
         }
 
         fn get_blocks(
@@ -3668,14 +3725,18 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             signature_str: String,
-            config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
+            config: Option<RpcEncodingConfigWrapper<InstructionDataConfig<RpcTransactionConfig>>>,
         ) -> BoxFuture<Result<Option<EncodedConfirmedTransactionWithStatusMeta>>> {
             debug!("get_transaction rpc request received: {signature_str:?}");
             let signature = verify_signature(&signature_str);
             if let Err(err) = signature {
                 return Box::pin(future::err(err));
             }
-            Box::pin(async move { meta.get_transaction(signature.unwrap(), config).await })
+            let (config, instruction_data_encoding) = output_config(config);
+            Box::pin(async move {
+                meta.get_transaction(signature.unwrap(), config, instruction_data_encoding)
+                    .await
+            })
         }
 
         fn get_signatures_for_address(
@@ -3778,6 +3839,7 @@ pub mod rpc_full {
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
             let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
+            check_v0_disabled(&message_view, bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
         }
@@ -3864,7 +3926,7 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
                 .get(..2)
                 .is_some_and(|p| p >= V1_BASE64_PREFIX_LOWER_BOUND)
             {
-                (MAX_BASE64_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
+                (MAX_BASE64_SIZE, MAX_V1_TRANSACTION_SIZE)
             } else {
                 (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE)
             };
@@ -3903,10 +3965,17 @@ fn map_transaction_view_error(err: TransactionViewError) -> Error {
     Error::invalid_params(message)
 }
 
+fn check_v0_disabled(tx: &impl SVMStaticMessage, bank: &Bank) -> Result<()> {
+    bank.check_v0_disabled(tx)
+        .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
+}
+
 fn resolve_transaction_view<D: AsRef<[u8]>>(
     transaction: SanitizedTransactionView<D>,
     bank: &Bank,
 ) -> Result<RuntimeTransaction<ResolvedTransactionView<D>>> {
+    check_v0_disabled(&transaction, bank)?;
+
     let loaded_addresses = bank
         .load_addresses_for_view(&transaction)
         .map(|(loaded_addresses, _deactivation_slot)| loaded_addresses)
@@ -3925,6 +3994,7 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
         sanitized_runtime_tx,
         loaded_addresses,
         bank.get_reserved_account_keys(),
+        bank.get_transaction_account_lock_limits(),
     )
     .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
 }
@@ -4038,8 +4108,8 @@ pub mod tests {
         jsonrpc_core::{ErrorCode, MetaIoHandler, Output, Response, Value, futures},
         jsonrpc_core_client::transports::local,
         serde::de::DeserializeOwned,
-        solana_account::{Account, WritableAccount, state_traits::StateMutWincode as _},
-        solana_accounts_db::accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
+        solana_account::{Account, state_traits::StateMutWincode as _},
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
             state::{AddressLookupTable, LookupTableMeta},
@@ -4081,6 +4151,7 @@ pub mod tests {
         },
         solana_runtime::{
             bank::{BankTestConfig, SlotLeader},
+            block_component_processor::increment_credits,
             commitment::{BlockCommitment, CommitmentSlots},
             genesis_utils::{
                 bootstrap_validator_stake_lamports, create_genesis_config_with_tower_leader,
@@ -4106,8 +4177,8 @@ pub mod tests {
         },
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
-            MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit, VoteStateVersions,
-            handler::{VoteStateHandler, VoteStateVersionsInline},
+            Lockout, MAX_LOCKOUT_HISTORY, VOTE_CREDITS_MAXIMUM_PER_SLOT, VoteInit,
+            VoteStateVersions,
         },
         spl_token_2022_interface::{
             extension::{
@@ -4119,8 +4190,9 @@ pub mod tests {
         },
         std::{
             borrow::Cow,
-            collections::{HashMap, HashSet},
+            collections::{HashMap, HashSet, VecDeque},
             net::Ipv4Addr,
+            num::NonZero,
         },
         test_case::test_case,
     };
@@ -4301,6 +4373,19 @@ pub mod tests {
             })
         }
 
+        fn start_with_tx_v0() -> Self {
+            let config = JsonRpcConfig {
+                enable_rpc_transaction_history: true,
+                ..JsonRpcConfig::default()
+            };
+            let mut genesis_config_info = create_genesis_config(TEST_MINT_LAMPORTS);
+            genesis_config_info
+                .genesis_config
+                .accounts
+                .remove(&agave_feature_set::remove_transaction_v0::id());
+            Self::start_with_config_and_genesis(config, genesis_config_info)
+        }
+
         fn start_tower() -> Self {
             let config = JsonRpcConfig {
                 enable_rpc_transaction_history: true,
@@ -4326,10 +4411,7 @@ pub mod tests {
             let (bank_forks, mint_keypair, leader_vote_keypair) =
                 new_bank_forks_with_config_and_genesis(
                     BankTestConfig {
-                        accounts_db_config: AccountsDbConfig {
-                            account_indexes: Some(config.account_indexes.clone()),
-                            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                        },
+                        accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
                     },
                     genesis_config_info,
                 );
@@ -4589,6 +4671,7 @@ pub mod tests {
                 HashMap::new(),
                 0,
                 CommitmentSlots::new_from_slot(self.bank_forks.read().unwrap().highest_slot()),
+                bank.bank_id(),
             );
             *self.block_commitment_cache.write().unwrap() = new_block_commitment;
             bank
@@ -4651,6 +4734,7 @@ pub mod tests {
         let bank = meta.bank_forks.read().unwrap().root_bank();
         bank.transfer(20, &genesis.mint_keypair, &bob_pubkey)
             .unwrap();
+        bank.freeze();
 
         assert_eq!(
             meta.get_transaction_count(RpcContextConfig::default())
@@ -4660,11 +4744,293 @@ pub mod tests {
     }
 
     #[test]
+    fn test_rpc_processed_bank_matches_bank_id() {
+        let rpc = RpcHandler::start();
+        let processed_bank = rpc.advance_bank_to_confirmed_slot(1);
+        let processed_bank_id = processed_bank.bank_id();
+        processed_bank.freeze();
+
+        assert_eq!(
+            rpc.meta
+                .bank(Some(CommitmentConfig::processed()))
+                .unwrap()
+                .bank_id(),
+            processed_bank_id
+        );
+
+        let root_bank = rpc.bank_forks.read().unwrap().root_bank();
+        assert!(
+            rpc.bank_forks
+                .write()
+                .unwrap()
+                .remove(processed_bank.slot())
+                .is_some()
+        );
+        root_bank.mark_banks_removed(&[(processed_bank.slot(), processed_bank_id)]);
+
+        let replacement_bank = Bank::new_from_parent(
+            root_bank.clone(),
+            *root_bank.leader(),
+            processed_bank.slot(),
+        );
+        let replacement_bank_id = replacement_bank.bank_id();
+        assert_ne!(replacement_bank_id, processed_bank_id);
+        assert!(!replacement_bank.is_frozen());
+        rpc.bank_forks.write().unwrap().insert(replacement_bank);
+
+        let rpc_bank = rpc.meta.bank(Some(CommitmentConfig::processed())).unwrap();
+        assert_eq!(rpc_bank.bank_id(), root_bank.bank_id());
+        assert_ne!(rpc_bank.bank_id(), replacement_bank_id);
+    }
+
+    #[test]
+    fn test_processed_replacement_simulation_and_preflight() {
+        let mut rpc = RpcHandler::start();
+        rpc.meta.config.skip_preflight_health_check = true;
+        let root = rpc.working_bank();
+        let tx = system_transaction::transfer(
+            &rpc.mint_keypair,
+            &Pubkey::new_unique(),
+            root.get_minimum_balance_for_rent_exemption(0),
+            root.last_blockhash(),
+        );
+        let encoded = bs58::encode(wincode::serialize(&tx).unwrap()).into_string();
+        let request = |method: &str, min_context_slot| {
+            let commitment = if method == "sendTransaction" {
+                "preflightCommitment"
+            } else {
+                "commitment"
+            };
+            create_test_request(
+                method,
+                Some(json!([encoded, {
+                    (commitment): "processed", "minContextSlot": min_context_slot,
+                }])),
+            )
+        };
+        let original = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        original.freeze();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_slot(1, original.bank_id());
+        let response: RpcResponse<RpcSimulateTransactionResult> =
+            parse_success_result(rpc.handle_request_sync(request("simulateTransaction", 1)));
+        assert_eq!(response.context.slot, 1);
+        assert_eq!(response.value.err, None);
+
+        rpc.bank_forks
+            .write()
+            .unwrap()
+            .dump_slots([1].iter(), false);
+        // While the old bank is absent, both methods can use the frozen root.
+        let response: RpcResponse<RpcSimulateTransactionResult> =
+            parse_success_result(rpc.handle_request_sync(request("simulateTransaction", 0)));
+        assert_eq!(response.context.slot, 0);
+        let signature: String =
+            parse_success_result(rpc.handle_request_sync(request("sendTransaction", 0)));
+        assert_eq!(signature, tx.signatures[0].to_string());
+
+        let replacement = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        assert_ne!(original.bank_id(), replacement.bank_id());
+        assert!(!replacement.is_frozen());
+        // Neither an unfinished replacement nor a frozen but uncommitted replacement
+        // may inherit the original bank's processed status.
+        for freeze in [false, true] {
+            if freeze {
+                replacement.freeze();
+            }
+            let response: RpcResponse<RpcSimulateTransactionResult> =
+                parse_success_result(rpc.handle_request_sync(request("simulateTransaction", 0)));
+            assert_eq!(response.context.slot, 0);
+            let signature: String =
+                parse_success_result(rpc.handle_request_sync(request("sendTransaction", 0)));
+            assert_eq!(signature, tx.signatures[0].to_string());
+            for method in ["simulateTransaction", "sendTransaction"] {
+                assert_eq!(
+                    parse_failure_response(rpc.handle_request_sync(request(method, 1))).0,
+                    JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
+                );
+            }
+        }
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_slot(1, replacement.bank_id());
+        let response: RpcResponse<RpcSimulateTransactionResult> =
+            parse_success_result(rpc.handle_request_sync(request("simulateTransaction", 1)));
+        assert_eq!(response.context.slot, 1);
+        let _: String =
+            parse_success_result(rpc.handle_request_sync(request("sendTransaction", 1)));
+
+        // The RPC boundary also handles an invalid producer publishing an unfinished bank.
+        let unfinished = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(replacement, *root.leader(), 2))
+            .clone_without_scheduler();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_slot(2, unfinished.bank_id());
+        for method in ["simulateTransaction", "sendTransaction"] {
+            assert_eq!(
+                parse_failure_response(rpc.handle_request_sync(request(method, 0))).0,
+                JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+            );
+        }
+    }
+
+    #[test]
+    fn test_processed_signature_queries_follow_bank_identity() {
+        let rpc = RpcHandler::start();
+        let root = rpc.working_bank();
+        let original = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        let tx = solana_system_transaction::transfer(
+            &rpc.mint_keypair,
+            &Pubkey::new_unique(),
+            original.get_minimum_balance_for_rent_exemption(0),
+            original.last_blockhash(),
+        );
+        original.process_transaction(&tx).unwrap();
+        original.freeze();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_slot(1, original.bank_id());
+        let signature = tx.signatures[0];
+        let commitment = Some(CommitmentConfig::processed());
+        let check_status = |expected: bool| {
+            let confirmation = rpc
+                .meta
+                .confirm_transaction(&signature, commitment)
+                .unwrap();
+            assert_eq!(confirmation.value, expected);
+            assert_eq!(
+                rpc.meta
+                    .get_signature_status(signature, commitment)
+                    .unwrap(),
+                expected.then_some(Ok(()))
+            );
+            let status = rpc
+                .meta
+                .get_signature_confirmation_status(signature, commitment)
+                .unwrap();
+            assert_eq!(status.is_some(), expected);
+            if let Some(status) = status {
+                assert_eq!(status.status, Ok(()));
+            }
+        };
+        check_status(true);
+
+        // Replay clears discarded transaction statuses before replaying the slot.
+        original.clear_slot_signatures(1);
+        rpc.bank_forks
+            .write()
+            .unwrap()
+            .dump_slots([1].iter(), false);
+        let replacement = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        check_status(false);
+        assert_eq!(
+            rpc.meta
+                .confirm_transaction(&signature, commitment)
+                .unwrap()
+                .context
+                .slot,
+            0
+        );
+
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_slot(1, replacement.bank_id());
+        for error in [
+            rpc.meta
+                .confirm_transaction(&signature, commitment)
+                .unwrap_err(),
+            rpc.meta
+                .get_signature_status(signature, commitment)
+                .unwrap_err(),
+            rpc.meta
+                .get_signature_confirmation_status(signature, commitment)
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                error.code,
+                ErrorCode::ServerError(JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE)
+            );
+        }
+        replacement.freeze();
+        check_status(false);
+        assert_eq!(
+            rpc.meta
+                .confirm_transaction(&signature, commitment)
+                .unwrap()
+                .context
+                .slot,
+            1
+        );
+    }
+
+    #[test]
+    fn test_rpc_rejects_unfrozen_banks_at_all_commitments() {
+        let rpc = RpcHandler::start();
+        let bank = rpc.working_bank();
+        let commitments = [
+            CommitmentConfig::processed(),
+            CommitmentConfig::confirmed(),
+            CommitmentConfig::finalized(),
+        ];
+
+        for commitment in commitments {
+            let error = rpc.meta.bank(Some(commitment)).unwrap_err();
+            assert_eq!(
+                error.code,
+                error::ErrorCode::ServerError(JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE)
+            );
+            assert_eq!(
+                error.message,
+                format!("Block not available for slot {}", bank.slot())
+            );
+        }
+
+        bank.freeze();
+        for commitment in commitments {
+            assert_eq!(
+                rpc.meta.bank(Some(commitment)).unwrap().bank_id(),
+                bank.bank_id()
+            );
+        }
+    }
+
+    #[test]
     fn test_rpc_get_balance() {
         let genesis = create_genesis_config(20);
         let mint_pubkey = genesis.mint_keypair.pubkey();
         let bank = Bank::new_for_tests(&genesis.genesis_config);
         let meta = JsonRpcRequestProcessor::new_from_bank(bank, SocketAddrSpace::Unspecified);
+        meta.bank_forks.read().unwrap().root_bank().freeze();
 
         let mut io = MetaIoHandler::default();
         io.extend_with(rpc_minimal::MinimalImpl.to_delegate());
@@ -4693,6 +5059,8 @@ pub mod tests {
         let missing_pubkey = Pubkey::new_unique();
         let bank = Bank::new_for_tests(&genesis.genesis_config);
         let meta = JsonRpcRequestProcessor::new_from_bank(bank, SocketAddrSpace::Unspecified);
+
+        meta.bank_forks.read().unwrap().root_bank().freeze();
 
         let mut io = MetaIoHandler::default();
         io.extend_with(rpc_minimal::MinimalImpl.to_delegate());
@@ -4725,6 +5093,7 @@ pub mod tests {
         let mint_pubkey = genesis.mint_keypair.pubkey();
         let bank = Bank::new_for_tests(&genesis.genesis_config);
         let meta = JsonRpcRequestProcessor::new_from_bank(bank, SocketAddrSpace::Unspecified);
+        meta.bank_forks.read().unwrap().root_bank().freeze();
 
         let mut io = MetaIoHandler::default();
         io.extend_with(rpc_minimal::MinimalImpl.to_delegate());
@@ -4769,6 +5138,7 @@ pub mod tests {
                     bitmap: vec![1, 2, 3],
                 },
             });
+        rpc.working_bank().freeze();
 
         let request = create_test_request("getAgGenesisCert", None);
         let result: Value = parse_success_result(rpc.handle_request_sync(request));
@@ -4788,6 +5158,7 @@ pub mod tests {
     #[test]
     fn test_rpc_get_vat_active_set_rank_map() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let request = create_test_request("getVatActiveSetRankMap", Some(json!([0])));
         let response: RpcResponse<Option<RpcVatActiveSetRankMap>> =
             parse_success_result(rpc.handle_request_sync(request));
@@ -4971,6 +5342,7 @@ pub mod tests {
     #[test]
     fn test_rpc_rank_map_errors() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let request = create_test_request("getRankMap", Some(json!([0])));
         let (code, _) = parse_failure_response(rpc.handle_request_sync(request));
         assert_eq!(code, -32601);
@@ -5096,6 +5468,7 @@ pub mod tests {
     #[test]
     fn test_rpc_get_slot_leader() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let request = create_test_request("getSlotLeader", None);
         let result: String = parse_success_result(rpc.handle_request_sync(request));
         let expected = rpc.leader_pubkey().to_string();
@@ -5122,6 +5495,7 @@ pub mod tests {
             .unwrap();
         bank.transfer(4, &genesis.mint_keypair, &bob_pubkey)
             .unwrap();
+        bank.freeze();
 
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"getTransactionCount"}"#;
         let res = io.handle_request_sync(req, meta);
@@ -5146,6 +5520,7 @@ pub mod tests {
     #[test]
     fn test_rpc_get_minimum_balance_for_rent_exemption() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let data_len = 50;
         let request =
             create_test_request("getMinimumBalanceForRentExemption", Some(json!([data_len])));
@@ -5171,6 +5546,7 @@ pub mod tests {
         }
         let rpc = RpcHandler::start_with_config_and_genesis(JsonRpcConfig::default(), genesis);
         let bank = rpc.working_bank();
+        bank.freeze();
         let request = create_test_request("getInflationGovernor", None);
         let result: RpcInflationGovernor = parse_success_result(rpc.handle_request_sync(request));
         let expected: RpcInflationGovernor = bank.inflation().into();
@@ -5220,7 +5596,8 @@ pub mod tests {
             Bank::new_for_tests(&genesis.genesis_config),
             SocketAddrSpace::Unspecified,
         );
-        let mut bank = meta.bank(None);
+        meta.bank_forks.read().unwrap().root_bank().freeze();
+        let mut bank = meta.bank(None).unwrap();
         let ns_per_slot = bank.ns_per_slot_at_slot(0);
         let initial_rate = 80_000_000_000_000;
         let anchor = decayed_rate(initial_rate, 15, 100, ns_per_slot, 2 * slots_per_epoch)
@@ -5256,7 +5633,7 @@ pub mod tests {
                 .unwrap()
                 .set_highest_super_majority_root(slot);
             assert_eq!(
-                meta.get_inflation_rate(),
+                meta.get_inflation_rate().unwrap(),
                 RpcInflationRate {
                     total: expected_rate,
                     validator: expected_rate,
@@ -5271,6 +5648,7 @@ pub mod tests {
     fn test_rpc_get_epoch_schedule() {
         let rpc = RpcHandler::start();
         let bank = rpc.working_bank();
+        bank.freeze();
         let request = create_test_request("getEpochSchedule", None);
         let result: EpochSchedule = parse_success_result(rpc.handle_request_sync(request));
         let expected = bank.epoch_schedule();
@@ -5280,6 +5658,7 @@ pub mod tests {
     #[test]
     fn test_rpc_get_leader_schedule() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
 
         for params in [
             None,
@@ -5366,6 +5745,7 @@ pub mod tests {
     fn test_rpc_get_slot_leaders() {
         let rpc = RpcHandler::start();
         let bank = rpc.working_bank();
+        bank.freeze();
 
         // Test that slot leaders will be returned across epochs
         let query_start = 0;
@@ -5439,8 +5819,12 @@ pub mod tests {
             .set_highest_super_majority_root(260);
 
         let num_partitions = 3;
-        let blockhash = Hash::default(); // the test doesn't fill a real parent blockhash
-        let hasher = EpochRewardsHasher::new(num_partitions, &blockhash);
+        let epoch_boundary_block = rpc
+            .blockstore
+            .get_rooted_block(first_slot_of_epoch, true)
+            .unwrap();
+        let parent_blockhash = Hash::from_str(&epoch_boundary_block.previous_blockhash).unwrap();
+        let hasher = EpochRewardsHasher::new(num_partitions, &parent_blockhash);
         let mut all_partition_rewards = [vec![], vec![], vec![]];
         let stake_only_partition = hasher
             .clone()
@@ -5602,6 +5986,12 @@ pub mod tests {
     fn test_rpc_get_account_info() {
         let rpc = RpcHandler::start();
         let bank = rpc.working_bank();
+        let pubkey = Pubkey::new_unique();
+        let address = pubkey.to_string();
+        let data = vec![1, 2, 3, 4, 5];
+        let account = AccountSharedData::new_with_data(42, data.clone(), &Pubkey::default());
+        bank.store_account(&pubkey, &account);
+        bank.freeze();
 
         let request = create_test_request(
             "getAccountInfo",
@@ -5620,12 +6010,6 @@ pub mod tests {
             },
         });
         assert_eq!(result, expected);
-
-        let pubkey = Pubkey::new_unique();
-        let address = pubkey.to_string();
-        let data = vec![1, 2, 3, 4, 5];
-        let account = AccountSharedData::new_with_data(42, data.clone(), &Pubkey::default());
-        bank.store_account(&pubkey, &account);
 
         let request = create_test_request(
             "getAccountInfo",
@@ -5758,6 +6142,7 @@ pub mod tests {
         let data = vec![1, 2, 3, 4, 5];
         let account = AccountSharedData::new_with_data(42, data.clone(), &Pubkey::default());
         bank.store_account(&pubkey, &account);
+        bank.freeze();
 
         // Test 3 accounts, one empty, one non-existent, and one with data
         let request = create_test_request(
@@ -5886,7 +6271,6 @@ pub mod tests {
         let tx_invalid_recent_blockhash =
             bs58::encode(wincode::serialize(&tx).unwrap()).into_string();
 
-        // Simulation bank must be frozen
         bank.freeze();
 
         let loaded_accounts_data_size = expected_loaded_accounts_data_size(&bank, &tx);
@@ -6637,30 +7021,28 @@ pub mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "simulation bank must be frozen")]
-    fn test_rpc_simulate_transaction_panic_on_unfrozen_bank() {
+    fn test_rpc_simulate_transaction_rejects_unfrozen_bank() {
         let rpc = RpcHandler::start();
         let bank = rpc.working_bank();
-        let recent_blockhash = bank.confirmed_last_blockhash();
-        let RpcHandler {
-            meta,
-            io,
-            mint_keypair,
-            ..
-        } = rpc;
-
         let bob_pubkey = Pubkey::new_unique();
-        let tx = system_transaction::transfer(&mint_keypair, &bob_pubkey, 1234, recent_blockhash);
+        let tx = system_transaction::transfer(
+            &rpc.mint_keypair,
+            &bob_pubkey,
+            1234,
+            bank.confirmed_last_blockhash(),
+        );
         let tx_serialized_encoded = bs58::encode(wincode::serialize(&tx).unwrap()).into_string();
-
-        assert!(!bank.is_frozen());
-
-        let req = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"simulateTransaction","params":["{tx_serialized_encoded}", {{"sigVerify": true}}]}}"#,
+        let request = create_test_request(
+            "simulateTransaction",
+            Some(json!([tx_serialized_encoded, {"sigVerify": true}])),
         );
 
-        // should panic because `bank` is not frozen
-        let _ = io.handle_request_sync(&req, meta);
+        let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+        assert_eq!(code, JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE);
+        assert_eq!(
+            message,
+            format!("Block not available for slot {}", bank.slot())
+        );
     }
 
     #[test]
@@ -6669,6 +7051,7 @@ pub mod tests {
         let bank = rpc.working_bank();
         let recent_blockhash = bank.confirmed_last_blockhash();
         let confirmed_block_signatures = rpc.create_test_transactions_and_populate_blockstore();
+        bank.freeze();
         let RpcHandler {
             mut meta,
             io,
@@ -6764,6 +7147,29 @@ pub mod tests {
             Some(
                 r#"{"jsonrpc":"2.0","error":{"code":-32011,"message":"Transaction history is not available from this node"},"id":1}"#.to_string(),
             )
+        );
+    }
+
+    #[test]
+    fn test_request_airdrop_rejects_unfrozen_bank() {
+        let rpc = RpcHandler::start_with_config(JsonRpcConfig {
+            faucet_addr: Some(socketaddr!(Ipv4Addr::LOCALHOST, 0)),
+            ..JsonRpcConfig::default()
+        });
+        let request = create_test_request(
+            "requestAirdrop",
+            Some(json!([Pubkey::new_unique().to_string(), 50, {
+                "recentBlockhash": "invalid",
+            }])),
+        );
+        assert_eq!(
+            parse_failure_response(rpc.handle_request_sync(request.clone())).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+        rpc.working_bank().freeze();
+        assert_eq!(
+            parse_failure_response(rpc.handle_request_sync(request)).0,
+            ErrorCode::InvalidParams.code()
         );
     }
 
@@ -7145,6 +7551,7 @@ pub mod tests {
             block_commitment,
             42,
             CommitmentSlots::new_from_slot(bank_forks.read().unwrap().highest_slot()),
+            bank_forks.read().unwrap().working_bank().bank_id(),
         )));
 
         let cluster_info = Arc::new(new_test_cluster_info());
@@ -7230,6 +7637,7 @@ pub mod tests {
                 HashMap::from_iter(std::iter::once((0, block_0_commitment.clone()))),
                 expected_total_stake,
                 CommitmentSlots::new_from_slot(0),
+                rpc.working_bank().bank_id(),
             ),
         );
 
@@ -7252,13 +7660,14 @@ pub mod tests {
 
     #[test]
     fn test_get_block_with_versioned_tx() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
 
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
         bank.set_sysvar_for_tests(&SlotHashes::default());
         // Add both legacy and version #0 transactions to the block
         rpc.create_test_versioned_transactions_and_populate_blockstore(None);
+        bank.freeze();
 
         let request = create_test_request(
             "getBlock",
@@ -7297,6 +7706,7 @@ pub mod tests {
     fn test_rpc_get_transaction_min_context_slot() {
         let rpc = RpcHandler::start();
         let signature = rpc.create_test_transactions_and_populate_blockstore()[0].to_string();
+        rpc.working_bank().freeze();
         let expected = (
             JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
             String::from("Minimum context slot has not been reached"),
@@ -7333,11 +7743,12 @@ pub mod tests {
         rpc.blockstore
             .set_block_time(slot, stale_block_time)
             .unwrap();
+        bank.freeze();
         rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = bank.clone();
         rpc.block_commitment_cache
             .write()
             .unwrap()
-            .set_all_slots(slot, slot);
+            .set_all_slots(slot, bank.bank_id(), slot);
         rpc.max_complete_transaction_status_slot
             .store(slot, Ordering::SeqCst);
         rpc.max_complete_and_rooted_transaction_status_slot
@@ -7461,10 +7872,11 @@ pub mod tests {
         let slot = 1;
         let rpc = RpcHandler::start();
         rpc.add_roots_to_blockstore(vec![slot]);
-        rpc.block_commitment_cache
-            .write()
-            .unwrap()
-            .set_all_slots(slot, slot);
+        rpc.block_commitment_cache.write().unwrap().set_all_slots(
+            slot,
+            rpc.working_bank().bank_id(),
+            slot,
+        );
         rpc.max_complete_transaction_status_slot
             .store(slot, Ordering::SeqCst);
         rpc.max_complete_and_rooted_transaction_status_slot
@@ -7491,6 +7903,7 @@ pub mod tests {
         fill_blockstore_slot_with_ticks(&rpc.blockstore, 1, 0, 0, Hash::default());
         let bank = rpc.advance_bank_to_confirmed_slot(slot);
         rpc.create_test_transactions_and_populate_blockstore();
+        bank.freeze();
         rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = bank;
         rpc.max_complete_transaction_status_slot
             .store(slot + 1, Ordering::SeqCst);
@@ -7518,9 +7931,73 @@ pub mod tests {
     }
 
     #[test]
+    fn test_instruction_data_encoding() {
+        let rpc = RpcHandler::start();
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0].to_string();
+        rpc.working_bank().freeze();
+
+        for (method, key) in [("getBlock", json!(0)), ("getTransaction", json!(signature))] {
+            let call = |config: Value| {
+                rpc.handle_request_sync(create_test_request(method, Some(json!([key, config]))))
+            };
+            let fetch = |config| parse_success_result::<Value>(call(config));
+            let legacy = fetch(json!({}));
+            let omitted: Value = parse_success_result(
+                rpc.handle_request_sync(create_test_request(method, Some(json!([key])))),
+            );
+            assert_eq!(legacy, omitted);
+            assert_eq!(legacy, fetch(json!("json")));
+            assert_eq!(legacy, fetch(json!({"instructionDataEncoding": "base58"})));
+            let opt_in = fetch(json!({"instructionDataEncoding": "base64"}));
+            let data = if method == "getBlock" {
+                "/transactions/0/transaction/message/instructions/0/data"
+            } else {
+                "/transaction/message/instructions/0/data"
+            };
+            let bytes = bs58::decode(legacy.pointer(data).unwrap().as_str().unwrap())
+                .into_vec()
+                .unwrap();
+            assert_eq!(
+                *opt_in.pointer(data).unwrap(),
+                json!([BASE64_STANDARD.encode(bytes), "base64"])
+            );
+            // The test block contains only system transfers, which parse fully.
+            for encoding in ["binary", "base58", "base64", "jsonParsed"] {
+                let original = fetch(json!({"encoding": encoding}));
+                assert_eq!(
+                    original,
+                    fetch(json!({"encoding": encoding, "instructionDataEncoding": "base64"}))
+                );
+            }
+            for invalid in [json!("json"), json!("base64+zstd"), Value::Null, json!(64)] {
+                assert_eq!(
+                    parse_failure_response(call(json!({"instructionDataEncoding": invalid}))).0,
+                    ErrorCode::InvalidParams.code()
+                );
+            }
+        }
+        for details in ["accounts", "signatures", "none"] {
+            let fetch =
+                |config| {
+                    parse_success_result::<Value>(rpc.handle_request_sync(create_test_request(
+                        "getBlock",
+                        Some(json!([0, config])),
+                    )))
+                };
+            assert_eq!(
+                fetch(json!({"transactionDetails": details})),
+                fetch(json!({
+                    "transactionDetails": details, "instructionDataEncoding": "base64"
+                }))
+            );
+        }
+    }
+
+    #[test]
     fn test_base58_transaction_encoding_rejects_version_1_or_higher() {
         let rpc = RpcHandler::start();
         let signature = rpc.create_test_transactions_and_populate_blockstore()[0].to_string();
+        rpc.working_bank().freeze();
         let expected = (
             ErrorCode::InvalidParams.code(),
             String::from(
@@ -7566,9 +8043,122 @@ pub mod tests {
     }
 
     #[test]
+    fn test_bank_in_ancestry_requires_frozen_matching_slot() {
+        let genesis = create_genesis_config(TEST_MINT_LAMPORTS);
+        let root = Arc::new(Bank::new_for_tests(&genesis.genesis_config));
+        let bank = Arc::new(Bank::new_from_parent(root.clone(), *root.leader(), 2));
+
+        assert!(JsonRpcRequestProcessor::bank_in_ancestry(&bank, 2).is_none());
+        bank.freeze();
+        for (slot, expected) in [(0, &root), (2, &bank)] {
+            let actual = JsonRpcRequestProcessor::bank_in_ancestry(&bank, slot).unwrap();
+            assert!(Arc::ptr_eq(&actual, expected));
+        }
+        // Neither a skipped slot nor a future slot has metadata on this chain.
+        for slot in [1, 3] {
+            assert!(JsonRpcRequestProcessor::bank_in_ancestry(&bank, slot).is_none());
+        }
+        bank.squash();
+        assert!(JsonRpcRequestProcessor::bank_in_ancestry(&bank, 0).is_none());
+    }
+
+    #[test]
+    fn test_confirmed_history_metadata_uses_selected_bank_ancestry() {
+        let rpc = RpcHandler::start();
+        rpc.create_test_transactions_and_populate_blockstore();
+        let root = rpc.working_bank();
+        let bank = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0];
+        bank.freeze();
+        let confirmed = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(bank.clone(), *root.leader(), 2))
+            .clone_without_scheduler();
+        confirmed.freeze();
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = confirmed;
+        rpc.max_complete_transaction_status_slot
+            .store(1, Ordering::SeqCst);
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(1, Ordering::SeqCst);
+        let config = json!({"commitment": "confirmed"});
+        let requests = [
+            create_test_request("getBlock", Some(json!([1, config]))),
+            create_test_request(
+                "getTransaction",
+                Some(json!([signature.to_string(), config])),
+            ),
+            create_test_request(
+                "getSignaturesForAddress",
+                Some(json!([rpc.mint_keypair.pubkey().to_string(), config])),
+            ),
+        ];
+        let check_metadata = || {
+            let block: Value = parse_success_result(rpc.handle_request_sync(requests[0].clone()));
+            assert_eq!(block["blockTime"], bank.clock().unix_timestamp);
+            assert_eq!(block["blockHeight"], bank.block_height());
+            let tx: Value = parse_success_result(rpc.handle_request_sync(requests[1].clone()));
+            assert_eq!(tx["slot"], 1);
+            assert_eq!(tx["blockTime"], bank.clock().unix_timestamp);
+            let signatures: Vec<RpcConfirmedTransactionStatusWithSignature> =
+                parse_success_result(rpc.handle_request_sync(requests[2].clone()));
+            let status = signatures
+                .iter()
+                .find(|status| status.signature == signature.to_string())
+                .unwrap();
+            assert_eq!(status.slot, 1);
+            assert_eq!(status.block_time, Some(bank.clock().unix_timestamp));
+            assert_eq!(
+                status.confirmation_status,
+                Some(TransactionConfirmationStatus::Confirmed)
+            );
+        };
+        check_metadata();
+
+        // The confirmed result is still in blockstore while its bank is replaced.
+        rpc.bank_forks
+            .write()
+            .unwrap()
+            .dump_slots([1].iter(), false);
+        let replacement = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        let mut clock = replacement.clock();
+        clock.unix_timestamp = bank.clock().unix_timestamp + 100;
+        replacement.set_sysvar_for_tests(&clock);
+        check_metadata();
+        replacement.freeze();
+        assert_ne!(replacement.bank_id(), bank.bank_id());
+        assert_ne!(
+            replacement.clock().unix_timestamp,
+            bank.clock().unix_timestamp
+        );
+        check_metadata();
+
+        // Stored metadata does not need to consult the replacement bank.
+        rpc.blockstore
+            .set_block_time(1, bank.clock().unix_timestamp)
+            .unwrap();
+        rpc.blockstore
+            .set_block_height(1, bank.block_height())
+            .unwrap();
+        check_metadata();
+    }
+
+    #[test]
     fn test_get_block() {
         let mut rpc = RpcHandler::start();
         let confirmed_block_signatures = rpc.create_test_transactions_and_populate_blockstore();
+        rpc.working_bank().freeze();
 
         let request = create_test_request("getBlock", Some(json!([0u64])));
         let result: Option<EncodedConfirmedBlock> =
@@ -7678,6 +8268,7 @@ pub mod tests {
     fn test_get_block_config() {
         let rpc = RpcHandler::start();
         let confirmed_block_signatures = rpc.create_test_transactions_and_populate_blockstore();
+        rpc.working_bank().freeze();
 
         let request = create_test_request(
             "getBlock",
@@ -7878,6 +8469,7 @@ pub mod tests {
     #[test]
     fn test_get_block_time() {
         let mut rpc = RpcHandler::start();
+        let genesis_time = rpc.working_bank().genesis_creation_time();
         rpc.add_roots_to_blockstore(vec![1, 2, 3, 4, 5, 6, 7]);
 
         rpc.block_commitment_cache
@@ -7886,6 +8478,10 @@ pub mod tests {
             .set_highest_super_majority_root(7);
         rpc.max_complete_and_rooted_transaction_status_slot
             .store(6, Ordering::SeqCst);
+
+        let request = create_test_request("getBlockTime", Some(json!([0u64])));
+        let result: Option<UnixTimestamp> = parse_success_result(rpc.handle_request_sync(request));
+        assert_eq!(result, Some(genesis_time));
 
         let request = create_test_request("getBlockTime", Some(json!([2u64])));
         let result: Option<UnixTimestamp> = parse_success_result(rpc.handle_request_sync(request));
@@ -7976,6 +8572,7 @@ pub mod tests {
         );
         rpc.store_vote_account(&alice_vote_keypair.pubkey(), alice_vote_state);
         assert_eq!(bank.vote_accounts().len(), 2);
+        bank.freeze();
 
         // Check getVoteAccounts: the bootstrap validator vote account will be delinquent as it has
         // stake but has never voted, and the vote account with no stake should not be present.
@@ -7995,26 +8592,27 @@ pub mod tests {
             }
         }
 
-        let credits_per_slot = VOTE_CREDITS_MAXIMUM_PER_SLOT as u64;
+        let credits_per_slot = NonZero::new(VOTE_CREDITS_MAXIMUM_PER_SLOT as u64).unwrap();
         let mut advance_bank = || {
             let vote_slot = bank.slot();
             bank.freeze();
             bank = rpc.advance_bank_to_confirmed_slot(bank.slot() + 1);
             for vote_pubkey in [leader_vote_keypair.pubkey(), alice_vote_keypair.pubkey()] {
                 let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
-                let vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
+                let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey)
                     .expect("deserialize vote state");
-                let mut vote_state = VoteStateHandler::try_new_from_vote_state_versions(
-                    VoteStateVersionsInline::V4(vote_state),
-                )
-                .expect("create vote state handler");
-                vote_state.set_latest_vote_slot(vote_slot);
-                vote_state.increment_credits(bank.epoch(), credits_per_slot);
-                vote_state
-                    .serialize_into(vote_account.data_as_mut_slice())
+                vote_state.votes = VecDeque::from([Lockout::new(vote_slot).into()]);
+                increment_credits(
+                    &mut vote_state.epoch_credits,
+                    bank.epoch(),
+                    credits_per_slot,
+                );
+                vote_account
+                    .set_state(&VoteStateVersions::new_v4(vote_state))
                     .expect("serialize vote state");
                 bank.store_account(&vote_pubkey, &vote_account);
             }
+            bank.freeze();
         };
 
         // Advance bank to the next epoch
@@ -8046,12 +8644,16 @@ pub mod tests {
             .unwrap();
         assert_ne!(leader_info.activated_stake, 0);
         // Subtract one because the final vote lands in the next epoch.
-        let expected_credits = (TEST_SLOTS_PER_EPOCH - 1) * credits_per_slot;
+        let expected_credits = (TEST_SLOTS_PER_EPOCH - 1) * credits_per_slot.get();
         assert_eq!(
             leader_info.epoch_credits,
             vec![
                 (0, expected_credits, 0),
-                (1, expected_credits + credits_per_slot, expected_credits) // one vote in current epoch
+                (
+                    1,
+                    expected_credits + credits_per_slot.get(),
+                    expected_credits
+                ) // one vote in current epoch
             ]
         );
 
@@ -8112,7 +8714,8 @@ pub mod tests {
         );
 
         // Advance bank with no voting
-        rpc.advance_bank_to_confirmed_slot(bank.slot() + TEST_SLOTS_PER_EPOCH);
+        rpc.advance_bank_to_confirmed_slot(bank.slot() + TEST_SLOTS_PER_EPOCH)
+            .freeze();
 
         // The leader vote account should now be delinquent, and the other vote account disappears
         // because it's inactive with no stake
@@ -8167,6 +8770,7 @@ pub mod tests {
                 highest_super_majority_root,
                 ..CommitmentSlots::default()
             },
+            bank.bank_id(),
         );
 
         assert!(is_finalized(&block_commitment_cache, &bank, &blockstore, 0));
@@ -8305,6 +8909,7 @@ pub mod tests {
                 });
                 bank.store_account(&Pubkey::from_str(&mint.to_string()).unwrap(), &mint_account);
             }
+            bank.freeze();
 
             let req = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"getTokenAccountBalance","params":["{token_account_pubkey}"]}}"#,
@@ -8520,6 +9125,7 @@ pub mod tests {
             let additional_data = SplTokenAdditionalDataV2::with_decimals(decimals);
             ("spl-token", account_size, mint_size, additional_data)
         };
+        bank.freeze();
 
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{token_account_pubkey}", {{"encoding": "jsonParsed"}}]}}"#,
@@ -8820,7 +9426,7 @@ pub mod tests {
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
         // Base64 is sized for the largest supported transaction version (v1).
-        let ff_tx64_input = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let ff_tx64_input = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
         assert_eq!(tx64.len(), MAX_BASE64_SIZE);
     }
@@ -8844,7 +9450,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_too_large_encoded_base64_v1_payload_fails() {
         // +3 because +2 still fits in base64 encoded worst-case
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 3;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 3;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -8854,8 +9460,7 @@ pub mod tests {
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
                 "base64 encoded data too large: {tx64_len} bytes (max: encoded/raw \
-                 {MAX_BASE64_SIZE}/{})",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                 {MAX_BASE64_SIZE}/{MAX_V1_TRANSACTION_SIZE})"
             ))
         );
     }
@@ -8939,7 +9544,7 @@ pub mod tests {
     fn test_decode_and_deserialize_v1_sized_payload_passes_size_checks() {
         // V1-prefixed payload at the V1 max size. Random bytes will fail
         // wincode deserialization, but should pass the size gates.
-        let mut tx_ser = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
+        let mut tx_ser = vec![0xffu8; MAX_V1_TRANSACTION_SIZE];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
         let tx64 = BASE64_STANDARD.encode(&tx_ser);
@@ -8960,7 +9565,7 @@ pub mod tests {
     #[test]
     fn test_decode_and_deserialize_v1_oversize_payload_fails() {
         // V1-prefixed payload one byte over the V1 max.
-        let too_big = solana_message::v1::MAX_TRANSACTION_SIZE + 1;
+        let too_big = MAX_V1_TRANSACTION_SIZE + 1;
         let mut tx_ser = vec![0xffu8; too_big];
         tx_ser[0] = solana_message::v1::V1_PREFIX;
 
@@ -8968,8 +9573,7 @@ pub mod tests {
         assert_eq!(
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
-                "decoded data too large: {too_big} bytes (max: {} bytes)",
-                solana_message::v1::MAX_TRANSACTION_SIZE,
+                "decoded data too large: {too_big} bytes (max: {MAX_V1_TRANSACTION_SIZE} bytes)"
             ))
         );
     }
@@ -8998,10 +9602,11 @@ pub mod tests {
 
     #[test]
     fn test_rpc_simulate_transaction_missing_lookup_table() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
         bank.set_sysvar_for_tests(&SlotHashes::default());
+        bank.freeze();
         let versioned_tx = VersionedTransaction::try_new(
             VersionedMessage::V0(v0::Message {
                 header: MessageHeader {
@@ -9052,6 +9657,7 @@ pub mod tests {
     #[test]
     fn test_rpc_send_and_simulate_invalid_runtime_transaction() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let bank = rpc.working_bank();
         let transaction = Transaction::new_signed_with_payer(
             &[
@@ -9080,6 +9686,43 @@ pub mod tests {
     }
 
     #[test]
+    fn test_rpc_rejects_tx_v0() {
+        let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
+        let message = VersionedMessage::V0(v0::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                ..MessageHeader::default()
+            },
+            recent_blockhash: rpc.working_bank().last_blockhash(),
+            account_keys: vec![rpc.mint_keypair.pubkey()],
+            ..v0::Message::default()
+        });
+        let message_data = BASE64_STANDARD.encode(wincode::serialize(&message).unwrap());
+        let tx = VersionedTransaction::try_new(message, &[&rpc.mint_keypair]).unwrap();
+        let tx_data = BASE64_STANDARD.encode(wincode::serialize(&tx).unwrap());
+
+        for request in [
+            create_test_request("getFeeForMessage", Some(json!([message_data]))),
+            create_test_request(
+                "simulateTransaction",
+                Some(json!([tx_data, { "encoding": "base64" }])),
+            ),
+            create_test_request(
+                "sendTransaction",
+                Some(json!([tx_data, { "encoding": "base64", "skipPreflight": true }])),
+            ),
+        ] {
+            let (code, message) = parse_failure_response(rpc.handle_request_sync(request));
+            assert_eq!(code, ErrorCode::InvalidParams.code());
+            assert_eq!(
+                message,
+                "invalid transaction: Transaction version is unsupported"
+            );
+        }
+    }
+
+    #[test]
     fn test_get_fee_for_message_invalid_message() {
         let rpc = RpcHandler::start();
         let request = create_test_request(
@@ -9094,6 +9737,7 @@ pub mod tests {
     #[test]
     fn test_rpc_get_stake_minimum_delegation() {
         let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
         let expected_stake_minimum_delegation = stake_utils::get_minimum_delegation();
 
         let request = create_test_request("getStakeMinimumDelegation", None);
@@ -9108,12 +9752,13 @@ pub mod tests {
 
     #[test]
     fn test_get_fee_for_message() {
-        let rpc = RpcHandler::start();
+        let rpc = RpcHandler::start_with_tx_v0();
         let bank = rpc.working_bank();
         // Slot hashes is necessary for processing versioned txs.
         bank.set_sysvar_for_tests(&SlotHashes::default());
         // Correct blockhash is needed because fees are specific to blockhashes
         let recent_blockhash = bank.last_blockhash();
+        bank.freeze();
 
         {
             let legacy_msg = VersionedMessage::Legacy(Message {

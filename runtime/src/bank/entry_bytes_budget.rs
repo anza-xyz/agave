@@ -2,25 +2,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryBytesReserveError {
-    ExceedsSlotLimit,
+    ExceedsBankLimit,
 }
 
 #[derive(Debug)]
 pub struct EntryBytesBudget {
     consumed: AtomicU64,
-    slot_limit: u64,
+    bank_limit: u64,
 }
 
 impl EntryBytesBudget {
-    pub const fn new(slot_limit: u64) -> Self {
+    pub const fn new(bank_limit: u64) -> Self {
         Self {
             consumed: AtomicU64::new(0),
-            slot_limit,
+            bank_limit,
         }
     }
 
-    pub const fn slot_limit(&self) -> u64 {
-        self.slot_limit
+    pub const fn bank_limit(&self) -> u64 {
+        self.bank_limit
     }
 
     pub fn consumed(&self) -> u64 {
@@ -31,8 +31,8 @@ impl EntryBytesBudget {
         let mut current = self.consumed.load(Ordering::Acquire);
         loop {
             let next = current.saturating_add(bytes);
-            if next > self.slot_limit {
-                return Err(EntryBytesReserveError::ExceedsSlotLimit);
+            if next > self.bank_limit {
+                return Err(EntryBytesReserveError::ExceedsBankLimit);
             }
 
             match self.consumed.compare_exchange_weak(
@@ -51,18 +51,18 @@ impl EntryBytesBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const TEST_SLOT_LIMIT: u64 = 1_000;
+    const TEST_BANK_LIMIT: u64 = 1_000;
 
     #[test]
     fn test_load_new() {
-        let budget = EntryBytesBudget::new(TEST_SLOT_LIMIT);
+        let budget = EntryBytesBudget::new(TEST_BANK_LIMIT);
         assert_eq!(budget.consumed(), 0);
-        assert_eq!(budget.slot_limit(), TEST_SLOT_LIMIT);
+        assert_eq!(budget.bank_limit(), TEST_BANK_LIMIT);
     }
 
     #[test]
     fn test_reserve() {
-        let budget = EntryBytesBudget::new(TEST_SLOT_LIMIT);
+        let budget = EntryBytesBudget::new(TEST_BANK_LIMIT);
 
         assert!(budget.reserve(100).is_ok());
         assert_eq!(budget.consumed(), 100);
@@ -70,13 +70,13 @@ mod tests {
 
     #[test]
     fn test_reserve_rejects_over_limit() {
-        let budget = EntryBytesBudget::new(TEST_SLOT_LIMIT);
+        let budget = EntryBytesBudget::new(TEST_BANK_LIMIT);
 
-        assert!(budget.reserve(TEST_SLOT_LIMIT - 1).is_ok());
+        assert!(budget.reserve(TEST_BANK_LIMIT - 1).is_ok());
         assert_eq!(
             budget.reserve(2),
-            Err(EntryBytesReserveError::ExceedsSlotLimit)
+            Err(EntryBytesReserveError::ExceedsBankLimit)
         );
-        assert_eq!(budget.consumed(), TEST_SLOT_LIMIT - 1);
+        assert_eq!(budget.consumed(), TEST_BANK_LIMIT - 1);
     }
 }

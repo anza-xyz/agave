@@ -207,6 +207,18 @@ pub fn archive_snapshot(
                     .map_err(|err| {
                         E::AccountStorageReaderError(err, storage.path().to_path_buf())
                     })?;
+                    // It is possible that every account in a storage is marked obsolete as of
+                    // the snapshot slot. This can happen if there was a `flush-without-clean`,
+                    // and then a later `clean` marked every account obsolete.
+                    // Such a storage has no accounts to archive, and a zero-byte append vec is
+                    // invalid, causing issues at startup. In that case, skip the storage.
+                    if reader.len_for_archive() == 0 {
+                        info!(
+                            "skipping empty storage while snapshotting slot {snapshot_slot}: '{}'",
+                            storage.path().display(),
+                        );
+                        continue;
+                    }
                     let mut header = tar::Header::new_gnu();
                     header.set_path(path_in_archive).map_err(|err| {
                         E::ArchiveAccountStorageFile(err, storage.path().to_path_buf())

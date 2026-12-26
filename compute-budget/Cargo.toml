@@ -24,5 +24,8 @@ dev-context-only-utils = ["solana-program-runtime/dev-context-only-utils"]
 solana-fee-structure = { workspace = true }
 solana-program-runtime = { workspace = true }
 
+[dev-dependencies]
+solana-compute-budget = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

@@ -9,7 +9,6 @@ use {
     itertools::Itertools,
     log::*,
     solana_account::AccountSharedData,
-    solana_accounts_db::accounts_index::{AccountIndex, AccountSecondaryIndexes},
     solana_clap_utils::{
         input_parsers::{pubkey_of, pubkeys_of},
         input_validators::normalize_to_url_if_moniker,
@@ -76,22 +75,6 @@ fn main() {
     let ledger_path = value_t_or_exit!(matches, "ledger_path", PathBuf);
     let reset_ledger = matches.is_present("reset");
 
-    let indexes: HashSet<AccountIndex> = matches
-        .values_of("account_indexes")
-        .unwrap_or_default()
-        .map(|value| match value {
-            "program-id" => AccountIndex::ProgramId,
-            "spl-token-mint" => AccountIndex::SplTokenMint,
-            "spl-token-owner" => AccountIndex::SplTokenOwner,
-            _ => unreachable!(),
-        })
-        .collect();
-
-    let account_indexes = AccountSecondaryIndexes {
-        keys: None,
-        indexes,
-    };
-
     if !ledger_path.exists() {
         fs::create_dir(&ledger_path).unwrap_or_else(|err| {
             println!(
@@ -145,6 +128,13 @@ fn main() {
     info!("{} {}", crate_name!(), solana_version::version!());
     info!("Starting validator with: {:#?}", std::env::args_os());
     solana_core::validator::report_target_features();
+
+    if matches.is_present("account_indexes") {
+        warn!(
+            "--account-index is deprecated. RPC methods using secondary account indexes have been \
+             removed, rendering this arg useless."
+        );
+    }
 
     // TODO: Ideally test-validator should *only* allow private addresses.
     let socket_addr_space = SocketAddrSpace::new(/*allow_private_addr=*/ true);
@@ -385,12 +375,6 @@ fn main() {
     });
 
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
-    if matches.is_present("alpenglow") {
-        println!(
-            "Warning: --alpenglow is deprecated to be removed in a future release, \
-             solana-test-validator will always run alpenglow"
-        );
-    }
 
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
         for (name, long) in &[
@@ -515,7 +499,6 @@ fn main() {
         enable_extended_tx_metadata_storage: true,
         rpc_bigtable_config,
         faucet_addr: Some(faucet_addr),
-        account_indexes,
         ..JsonRpcConfig::default_for_test()
     });
 
