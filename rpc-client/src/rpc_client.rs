@@ -4,6 +4,11 @@
 //! state or submitting transactions, communicates with a Solana node over
 //! [JSON-RPC], using the [`RpcClient`] type.
 //!
+//! For full JSON responses, the typed `getBlock` and `getTransaction` helpers
+//! request base64 instruction data. Older servers can still return base58.
+//! Use [`UiInstructionData::decode`](solana_transaction_status_client_types::UiInstructionData::decode)
+//! to read either format. [`RpcClient::send`] forwards custom parameters unchanged.
+//!
 //! [JSON-RPC]: https://www.jsonrpc.org/specification
 //!
 //! This is a blocking API. For a non-blocking API use the asynchronous client
@@ -4743,6 +4748,135 @@ mod tests {
             .unwrap();
         assert_eq!(response.context.slot, 1);
         assert!(response.value.is_none());
+    }
+
+    #[test]
+    fn test_get_block_instruction_encoding() {
+        use solana_transaction_status_client_types::{
+            EncodedTransaction, TransactionDetails, UiMessage,
+        };
+
+        let (sent, requests) = crossbeam_channel::unbounded();
+        let mut io = IoHandler::default();
+        io.add_sync_method("getBlock", move |params: Params| {
+            let params: Vec<Value> = params.parse()?;
+            let slot = params[0].as_u64().unwrap();
+            sent.send(params).unwrap();
+            // Simulate a server that honors the option and one that silently ignores it.
+            let data = if slot == 1 {
+                json!(["AQID", "base64"])
+            } else {
+                json!("Ldp")
+            };
+            Ok(json!({
+                "blockhash": "block", "previousBlockhash": "parent", "parentSlot": 0,
+                "rewards": [],
+                "transactions": [{"transaction": {"signatures": [], "message": {
+                    "header": {
+                        "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0,
+                        "numReadonlyUnsignedAccounts": 1
+                    },
+                    "recentBlockhash": "hash", "accountKeys": ["payer", "program"],
+                    "instructions": [{"programIdIndex": 1, "accounts": [0], "data": data}]
+                }}}]
+            }))
+        });
+        let server = ServerBuilder::new(io)
+            .start_http(&"127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let client = RpcClient::new_socket(*server.address());
+
+        for slot in [1, 2] {
+            let block = client.get_block(slot).unwrap();
+            let EncodedTransaction::Json(tx) = &block.transactions[0].transaction else {
+                panic!("expected JSON")
+            };
+            let UiMessage::Raw(message) = &tx.message else {
+                panic!("expected raw instructions")
+            };
+            assert_eq!(message.instructions[0].data.decode().unwrap(), [1, 2, 3]);
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                [
+                    json!(slot),
+                    json!({"encoding":"json", "instructionDataEncoding":"base64"})
+                ]
+            );
+        }
+        let config = RpcBlockConfig {
+            transaction_details: Some(TransactionDetails::Signatures),
+            rewards: Some(false),
+            ..RpcBlockConfig::default()
+        };
+        client.get_block_with_config(3, config).unwrap();
+        assert_eq!(requests.try_recv().unwrap(), [json!(3), json!(config)]);
+        client
+            .get_block_with_encoding(4, UiTransactionEncoding::Base64)
+            .unwrap();
+        assert_eq!(requests.try_recv().unwrap(), [json!(4), json!("base64")]);
+
+        let full = RpcBlockConfig {
+            rewards: Some(false),
+            ..RpcBlockConfig::default()
+        };
+        client.get_block_with_config(5, full).unwrap();
+        let mut expected = json!(full);
+        expected["instructionDataEncoding"] = json!("base64");
+        assert_eq!(requests.try_recv().unwrap(), [json!(5), expected]);
+
+        let explicit = json!({"encoding": "json", "instructionDataEncoding": "base58"});
+        client
+            .send::<Value>(RpcRequest::GetBlock, json!([6, explicit]))
+            .unwrap();
+        assert_eq!(requests.try_recv().unwrap(), [json!(6), explicit]);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn test_get_transaction_retries_only_unknown_instruction_encoding() {
+        let (sent, requests) = crossbeam_channel::unbounded();
+        let mut io = IoHandler::default();
+        io.add_sync_method("getTransaction", move |params: Params| {
+            let params: Vec<Value> = params.parse()?;
+            let encoding = params[1]["encoding"].as_str();
+            let error = match encoding {
+                Some("jsonParsed") => "unknown field `instructionDataEncoding`",
+                _ => "unknown field `other`, expected instructionDataEncoding",
+            };
+            sent.send(params).unwrap();
+            Err(Error::invalid_params(error))
+        });
+        let server = ServerBuilder::new(io)
+            .start_http(&"127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let client = RpcClient::new_socket(*server.address());
+        let signature = Signature::from([7; 64]);
+        let key = json!(signature.to_string());
+        let config = RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::JsonParsed),
+            commitment: Some(CommitmentConfig::confirmed()),
+            max_supported_transaction_version: Some(1),
+            min_context_slot: Some(17),
+        };
+        let mut preferred = json!(config);
+        preferred["instructionDataEncoding"] = json!("base64");
+        client
+            .get_transaction_with_config(&signature, config)
+            .unwrap_err();
+        assert_eq!(requests.try_recv().unwrap(), [key.clone(), preferred]);
+        assert_eq!(requests.try_recv().unwrap(), [key.clone(), json!(config)]);
+
+        client
+            .get_transaction(&signature, UiTransactionEncoding::Json)
+            .unwrap_err();
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            [
+                key,
+                json!({"encoding": "json", "instructionDataEncoding":"base64"})
+            ]
+        );
+        assert!(requests.is_empty());
     }
 
     #[test]
