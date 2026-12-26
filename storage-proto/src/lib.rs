@@ -18,6 +18,8 @@ use {
 };
 
 pub mod convert;
+pub mod loaded_addresses;
+pub mod transaction_status;
 
 pub type StoredExtendedRewards = Vec<StoredExtendedReward>;
 
