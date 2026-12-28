@@ -1089,7 +1089,7 @@ impl JsonRpcRequestProcessor {
                 }
 
                 let vote_state_view = account.vote_state_view();
-                let last_vote = vote_state_view.last_voted_slot().unwrap_or(0);
+                let last_vote = vote_state_view.latest_voted_slot().unwrap_or(0);
                 let all_epoch_credits = vote_state_view
                     .accumulated_lamports_iter()
                     .collect::<Vec<_>>();

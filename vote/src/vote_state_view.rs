@@ -1,3 +1,5 @@
+#[cfg(test)]
+use solana_vote_interface::state::Lockout;
 #[cfg(feature = "dev-context-only-utils")]
 use solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions};
 use {
@@ -17,7 +19,7 @@ use {
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_vote_interface::state::{
-        BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout, vote_state_v5::AccumulatedLamports,
+        BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, vote_state_v5::AccumulatedLamports,
     },
     std::sync::Arc,
     thiserror::Error,
@@ -101,6 +103,7 @@ impl VoteStateView {
         unsafe { &*(self.data.as_ptr().add(offset) as *const Pubkey) }
     }
 
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn commission(&self) -> u8 {
         self.inflation_rewards_commission_view()
             .commission_percent()
@@ -143,24 +146,7 @@ impl VoteStateView {
             .and_then(|view| view.pubkey())
     }
 
-    pub fn votes_iter(&self) -> impl Iterator<Item = Lockout> + '_ {
-        self.votes_view().into_iter().map(|vote| {
-            Lockout::new_with_confirmation_count(vote.slot(), vote.confirmation_count())
-        })
-    }
-
-    #[inline]
-    pub fn votes_len(&self) -> usize {
-        self.votes_view().len()
-    }
-
-    pub fn last_lockout(&self) -> Option<Lockout> {
-        self.votes_view().last().map(|item| {
-            Lockout::new_with_confirmation_count(item.slot(), item.confirmation_count())
-        })
-    }
-
-    pub fn last_voted_slot(&self) -> Option<Slot> {
+    pub fn latest_voted_slot(&self) -> Option<Slot> {
         self.votes_view().last().map(|item| item.slot())
     }
 
@@ -383,7 +369,6 @@ mod tests {
                 VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions,
             },
         },
-        std::collections::VecDeque,
     };
 
     fn new_test_vote_state_v4() -> VoteStateV4 {
@@ -609,13 +594,9 @@ mod tests {
             vote_state_view.bls_pubkey_compressed(),
             vote_state.bls_pubkey_compressed
         );
-        let view_votes = vote_state_view.votes_iter().collect::<Vec<_>>();
-        let state_votes = vote_state
-            .votes
-            .iter()
-            .map(|vote| vote.lockout)
-            .collect::<Vec<_>>();
-        assert_eq!(view_votes, state_votes);
+        let view_last_voted_slot = vote_state_view.latest_voted_slot();
+        let state_last_voted_slot = vote_state.votes.iter().last().map(|vote| vote.slot());
+        assert_eq!(view_last_voted_slot, state_last_voted_slot);
         assert_eq!(vote_state_view.root_slot(), vote_state.root_slot);
 
         if let Some((first_voter_epoch, first_voter)) = vote_state.authorized_voters.first() {
@@ -664,19 +645,15 @@ mod tests {
     fn assert_eq_vote_state_v3(vote_state_view: &VoteStateView, vote_state: &VoteStateV3) {
         assert_eq!(vote_state_view.node_pubkey(), &vote_state.node_pubkey);
         assert_eq!(vote_state_view.commission(), vote_state.commission);
-        let view_votes = vote_state_view.votes_iter().collect::<Vec<_>>();
-        let state_votes = vote_state
-            .votes
-            .iter()
-            .map(|vote| vote.lockout)
-            .collect::<Vec<_>>();
-        assert_eq!(view_votes, state_votes);
+        let view_last_voted_slot = vote_state_view.latest_voted_slot();
+        let state_last_voted_slot = vote_state.votes.iter().last().map(|vote| vote.slot());
+        assert_eq!(view_last_voted_slot, state_last_voted_slot);
         assert_eq!(
-            vote_state_view.last_lockout(),
-            vote_state.votes.back().map(|v| v.lockout)
+            vote_state_view.latest_voted_slot(),
+            vote_state.votes.iter().last().map(|v| v.slot())
         );
         assert_eq!(
-            vote_state_view.last_voted_slot(),
+            vote_state_view.latest_voted_slot(),
             vote_state.votes.back().map(|v| v.lockout.slot()),
         );
         assert_eq!(vote_state_view.root_slot(), vote_state.root_slot);
@@ -730,14 +707,17 @@ mod tests {
     ) {
         assert_eq!(vote_state_view.node_pubkey(), &vote_state.node_pubkey);
         assert_eq!(vote_state_view.commission(), vote_state.commission);
-        let view_votes = vote_state_view.votes_iter().collect::<VecDeque<_>>();
-        assert_eq!(view_votes, vote_state.votes);
+        let view_last_voted_slot = vote_state_view.latest_voted_slot();
         assert_eq!(
-            vote_state_view.last_lockout(),
-            vote_state.votes.back().copied()
+            view_last_voted_slot,
+            vote_state.votes.iter().last().map(|vote| vote.slot())
         );
         assert_eq!(
-            vote_state_view.last_voted_slot(),
+            vote_state_view.latest_voted_slot(),
+            vote_state.votes.iter().last().map(|vote| vote.slot())
+        );
+        assert_eq!(
+            vote_state_view.latest_voted_slot(),
             vote_state.votes.back().map(|lockout| lockout.slot()),
         );
         assert_eq!(vote_state_view.root_slot(), vote_state.root_slot);

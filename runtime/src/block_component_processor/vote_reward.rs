@@ -867,7 +867,7 @@ mod tests {
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(vote_state.root_slot(), Some(final_cert.slot().slot()));
         assert_eq!(
-            vote_state.last_voted_slot().unwrap(),
+            vote_state.latest_voted_slot().unwrap(),
             final_cert.slot().slot().max(reward_slot)
         );
     }
@@ -937,7 +937,7 @@ mod tests {
 
         let vote_state = vote_state_from_bank(&bank, &target_vote_pubkey);
         assert_eq!(vote_state.root_slot(), None);
-        assert_eq!(vote_state.last_voted_slot().unwrap(), reward_slot);
+        assert_eq!(vote_state.latest_voted_slot().unwrap(), reward_slot);
     }
 
     #[test]
