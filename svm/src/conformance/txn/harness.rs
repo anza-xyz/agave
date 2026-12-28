@@ -5,7 +5,6 @@ use {
     crate::{
         account_loader::construct_instructions_account,
         conformance::{
-            callback::DefaultCallback,
             nonce_fields::NonceFields,
             setup::{
                 InvokeContextFields, compute_budget as default_compute_budget,
@@ -19,13 +18,16 @@ use {
     solana_instructions_sysvar::check_id as check_instructions_sysvar_id,
     solana_program_runtime::{
         execution_budget::SVMTransactionExecutionBudget, invoke_context::InvokeContext,
-        loaded_programs::ProgramCacheForTxBatch, sysvar_cache::SysvarCache,
+        program_cache::tx_batch::ProgramCacheForTxBatch, sysvar_cache::SysvarCache,
     },
     solana_pubkey::Pubkey,
-    solana_svm_callback::InvokeContextCallback,
+    solana_svm_callback::{DefaultInvokeContextCallback, InvokeContextCallback},
     solana_svm_timings::ExecuteTimings,
     solana_svm_transaction::svm_message::SVMStaticMessage,
-    solana_transaction_context::{DropOnBailOut, transaction::TransactionContext},
+    solana_transaction_context::{
+        DropOnBailOut,
+        transaction::{ComputeMeter, TransactionContext},
+    },
     solana_transaction_error::{TransactionError, TransactionResult},
     std::{collections::HashMap, rc::Rc},
 };
@@ -35,7 +37,12 @@ pub fn execute_txn(
     program_cache: &mut ProgramCacheForTxBatch,
     sysvar_cache: &SysvarCache,
 ) -> TxnEffects {
-    execute_txn_with_callback(input, &DefaultCallback, program_cache, sysvar_cache)
+    execute_txn_with_callback(
+        input,
+        &DefaultInvokeContextCallback,
+        program_cache,
+        sysvar_cache,
+    )
 }
 
 pub fn execute_txn_with_callback<C: InvokeContextCallback>(
@@ -95,6 +102,7 @@ pub fn execute_txn_with_callback<C: InvokeContextCallback>(
         execution_budget.max_instruction_stack_depth,
         execution_budget.max_instruction_trace_length,
         sanitized_message.num_instructions(),
+        ComputeMeter::new(execution_budget.compute_unit_limit),
         DropOnBailOut::Disabled,
     );
 
@@ -190,6 +198,8 @@ pub fn execute_txn_with_callback<C: InvokeContextCallback>(
         rollback_accounts: vec![],
         return_data,
         executed_units,
+        #[cfg(feature = "conformance")]
+        depleted_units: timings.details.depleted_units.0,
         fee_details: FeeDetails::new(0, 0),
         loaded_accounts_data_size: 0,
         logs,
@@ -206,7 +216,7 @@ mod tests {
             setup::{sanitized_message_from_versioned_message, sysvar_cache_from_accounts},
         },
         agave_feature_set::FeatureSet,
-        solana_account::ReadableAccount,
+        solana_account::{ReadableAccount, state_traits::StateMutWincode as _},
         solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta},
         solana_clock::Clock,
         solana_instruction_error::InstructionError,
@@ -255,16 +265,16 @@ mod tests {
         };
 
         let accounts = with_system_program(vec![
-            (from, Account::new(FROM_LAMPORTS, 0, &system_program::id())),
+            (from, Account::empty(FROM_LAMPORTS, &system_program::id())),
             (
                 to_one,
-                Account::new(TO_ONE_LAMPORTS, 0, &system_program::id()),
+                Account::empty(TO_ONE_LAMPORTS, &system_program::id()),
             ),
             (
                 to_two,
-                Account::new(TO_TWO_LAMPORTS, 0, &system_program::id()),
+                Account::empty(TO_TWO_LAMPORTS, &system_program::id()),
             ),
-            (unused, Account::new(1, 0, &system_program::id())),
+            (unused, Account::empty(1, &system_program::id())),
         ]);
         let message = sanitized_message_from_versioned_message(message, &accounts);
         let context =
@@ -321,9 +331,9 @@ mod tests {
         };
 
         let accounts = with_system_program(vec![
-            (c, Account::new(1, 0, &system_program::id())),
-            (b, Account::new(1, 0, &system_program::id())),
-            (a, Account::new(1, 0, &system_program::id())),
+            (c, Account::empty(1, &system_program::id())),
+            (b, Account::empty(1, &system_program::id())),
+            (a, Account::empty(1, &system_program::id())),
         ]);
         let message = sanitized_message_from_versioned_message(message, &accounts);
         let context =
@@ -370,7 +380,7 @@ mod tests {
             v0::Message::try_compile(&payer, &instructions, &[lookup_table], blockhash).unwrap();
 
         let accounts = with_system_program(vec![
-            (to, Account::new(1, 0, &system_program::id())),
+            (to, Account::empty(1, &system_program::id())),
             (
                 lookup_table_key,
                 Account {
@@ -381,20 +391,18 @@ mod tests {
                     rent_epoch: 0,
                 },
             ),
-            (payer, Account::new(5_000_000, 0, &system_program::id())),
+            (payer, Account::empty(5_000_000, &system_program::id())),
             (
                 clock_pubkey,
-                Account {
-                    lamports: 1,
-                    data: wincode::serialize(&Clock {
+                Account::new_data(
+                    1,
+                    &Clock {
                         slot: 1,
                         ..Clock::default()
-                    })
-                    .unwrap(),
-                    owner: sysvar::id(),
-                    executable: false,
-                    rent_epoch: 0,
-                },
+                    },
+                    &sysvar::id(),
+                )
+                .unwrap(),
             ),
         ]);
         let message =
@@ -438,8 +446,8 @@ mod tests {
         ));
 
         let accounts = with_system_program(vec![
-            (from, Account::new(5_000_000, 0, &system_program::id())),
-            (to, Account::new(1, 0, &system_program::id())),
+            (from, Account::empty(5_000_000, &system_program::id())),
+            (to, Account::empty(1, &system_program::id())),
         ]);
         let message = sanitized_message_from_versioned_message(message, &accounts);
         let context = TxnContext {

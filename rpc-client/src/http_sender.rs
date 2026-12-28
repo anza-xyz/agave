@@ -259,7 +259,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn http_sender_returns_error_for_non_object_json_response() {
-        use tokio::net::TcpListener;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -267,18 +270,16 @@ mod tests {
         // Spawn a server that returns a JSON string instead of a JSON object,
         // simulating a misbehaving RPC proxy or load balancer.
         tokio::task::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            stream.readable().await.unwrap();
-            let _ = stream.try_read(&mut buf);
+            let _ = stream.read(&mut buf).await.unwrap();
             let body = r#""Service Unavailable""#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body,
             );
-            stream.writable().await.unwrap();
-            stream.try_write(response.as_bytes()).unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
         });
 
         let http_sender = HttpSender::new(format!("http://{addr}"));

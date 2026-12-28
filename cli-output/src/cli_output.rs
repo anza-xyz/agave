@@ -20,10 +20,7 @@ use {
     serde::{Deserialize, Serialize},
     serde_json::{Map, Value},
     solana_account::ReadableAccount,
-    solana_account_decoder::{
-        UiAccountEncoding, UiDataSliceConfig, encode_ui_account,
-        parse_account_data::AccountAdditionalDataV3, parse_token::UiTokenAccount,
-    },
+    solana_account_decoder_client_types::{UiAccount, UiAccountData, UiAccountEncoding},
     solana_bls_signatures::Signature as BLSSignature,
     solana_clap_utils::keypair::SignOnly,
     solana_clock::{Epoch, Slot, UnixTimestamp},
@@ -33,18 +30,16 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_rpc_client_api::response::{
-        RpcAccountBalance, RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount,
-        RpcSupply, RpcVoteAccountInfo,
+        RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount, RpcVoteAccountInfo,
     },
     solana_signature::Signature,
     solana_stake_history::StakeHistoryItem,
     solana_stake_interface::state::{Authorized, Lockup},
-    solana_transaction::{Transaction, versioned::VersionedTransaction},
-    solana_transaction_status::{
-        EncodedConfirmedBlock, EncodedTransaction, TransactionConfirmationStatus,
-        UiTransactionStatusMeta,
+    solana_transaction::versioned::VersionedTransaction,
+    solana_transaction_status_client_types::{
+        EncodedConfirmedBlock, EncodedTransaction, Rewards, TransactionConfirmationStatus,
+        UiTransactionError, UiTransactionStatusMeta,
     },
-    solana_transaction_status_client_types::{Rewards, UiTransactionError},
     solana_vote_program::{
         authorized_voters::AuthorizedVoters,
         vote_state::{
@@ -165,57 +160,22 @@ pub struct CliAccount {
     pub use_lamports_unit: bool,
 }
 
-pub struct CliAccountNewConfig {
-    pub data_encoding: UiAccountEncoding,
-    pub additional_data: Option<AccountAdditionalDataV3>,
-    pub data_slice_config: Option<UiDataSliceConfig>,
-    pub use_lamports_unit: bool,
-}
-
-impl Default for CliAccountNewConfig {
-    fn default() -> Self {
-        Self {
-            data_encoding: UiAccountEncoding::Base64,
-            additional_data: None,
-            data_slice_config: None,
-            use_lamports_unit: false,
-        }
-    }
-}
-
 impl CliAccount {
     pub fn new<T: ReadableAccount>(address: &Pubkey, account: &T, use_lamports_unit: bool) -> Self {
-        Self::new_with_config(
-            address,
-            account,
-            &CliAccountNewConfig {
-                use_lamports_unit,
-                ..CliAccountNewConfig::default()
-            },
-        )
-    }
-
-    pub fn new_with_config<T: ReadableAccount>(
-        address: &Pubkey,
-        account: &T,
-        config: &CliAccountNewConfig,
-    ) -> Self {
-        let CliAccountNewConfig {
-            data_encoding,
-            additional_data,
-            data_slice_config,
-            use_lamports_unit,
-        } = *config;
         Self {
             keyed_account: RpcKeyedAccount {
                 pubkey: address.to_string(),
-                account: encode_ui_account(
-                    address,
-                    account,
-                    data_encoding,
-                    additional_data,
-                    data_slice_config,
-                ),
+                account: UiAccount {
+                    lamports: account.lamports(),
+                    data: UiAccountData::Binary(
+                        BASE64_STANDARD.encode(account.data()),
+                        UiAccountEncoding::Base64,
+                    ),
+                    owner: account.owner().to_string(),
+                    executable: account.executable(),
+                    rent_epoch: account.rent_epoch(),
+                    space: Some(account.data().len() as u64),
+                },
             },
             use_lamports_unit,
         }
@@ -1133,7 +1093,8 @@ impl VerboseDisplay for CliKeyedEpochRewards {
                 Some(reward) => {
                     writeln!(
                         w,
-                        "  {:<44}  {:<11}  {:<23}  ◎{:<17.9}  ◎{:<19.9}  {:>13.9}%  {:>7}  {:>10}",
+                        "  {:<44}  {:<11}  {:<23}  ◎{:<17.17}  ◎{:<19.19}  {:>13.9}%  {:>7}  \
+                         {:>10}",
                         keyed_reward.address,
                         reward.effective_slot,
                         Utc.timestamp_opt(reward.block_time, 0).unwrap(),
@@ -1180,7 +1141,7 @@ impl fmt::Display for CliKeyedEpochRewards {
                 Some(reward) => {
                     writeln!(
                         f,
-                        "  {:<44}  ◎{:<17.9}  ◎{:<17.9}  {:>13.9}%  {:>7}  {:>10}",
+                        "  {:<44}  ◎{:<17.17}  ◎{:<17.17}  {:>13.9}%  {:>7}  {:>10}",
                         keyed_reward.address,
                         build_balance_message(reward.amount, false, false),
                         build_balance_message(reward.post_balance, false, false),
@@ -1403,7 +1364,7 @@ fn show_epoch_rewards(
             format_as!(
                 f,
                 "{},{},{},{},{},{}%,{},{}",
-                "  {:<6}  {:<11}  {:<26}  ◎{:<17.11}  ◎{:<17.11}  {:>13.3}%  {:>14}  {:>10}",
+                "  {:<6}  {:<11}  {:<26}  ◎{:<17.17}  ◎{:<17.17}  {:>13.3}%  {:>14}  {:>10}",
                 fmt,
                 reward.epoch,
                 reward.effective_slot,
@@ -2149,6 +2110,23 @@ impl fmt::Display for CliAgGenesisInfo {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CliBlockhash {
+    pub blockhash: String,
+    pub last_valid_block_height: u64,
+}
+
+impl QuietDisplay for CliBlockhash {}
+impl VerboseDisplay for CliBlockhash {}
+
+impl fmt::Display for CliBlockhash {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // Only the blockhash, so the output can be passed to `--blockhash`.
+        write!(f, "{}", self.blockhash)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CliBlockTime {
     pub slot: Slot,
     pub timestamp: UnixTimestamp,
@@ -2335,94 +2313,6 @@ impl fmt::Display for CliSignature {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CliAccountBalances {
-    pub accounts: Vec<RpcAccountBalance>,
-}
-
-impl QuietDisplay for CliAccountBalances {}
-impl VerboseDisplay for CliAccountBalances {}
-
-impl fmt::Display for CliAccountBalances {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(
-            f,
-            "{}",
-            style(format!("{:<44}  {}", "Address", "Balance")).bold()
-        )?;
-        for account in &self.accounts {
-            writeln!(
-                f,
-                "{:<44}  {} SOL",
-                account.address,
-                build_balance_message(account.lamports, false, false)
-            )?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliSupply {
-    pub total: u64,
-    pub circulating: u64,
-    pub non_circulating: u64,
-    pub non_circulating_accounts: Vec<String>,
-    #[serde(skip_serializing)]
-    pub print_accounts: bool,
-}
-
-impl From<RpcSupply> for CliSupply {
-    fn from(rpc_supply: RpcSupply) -> Self {
-        Self {
-            total: rpc_supply.total,
-            circulating: rpc_supply.circulating,
-            non_circulating: rpc_supply.non_circulating,
-            non_circulating_accounts: rpc_supply.non_circulating_accounts,
-            print_accounts: false,
-        }
-    }
-}
-
-impl QuietDisplay for CliSupply {}
-impl VerboseDisplay for CliSupply {}
-
-impl fmt::Display for CliSupply {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln_name_value(
-            f,
-            "Total:",
-            &format!("{} SOL", build_balance_message(self.total, false, false)),
-        )?;
-        writeln_name_value(
-            f,
-            "Circulating:",
-            &format!(
-                "{} SOL",
-                build_balance_message(self.circulating, false, false)
-            ),
-        )?;
-        writeln_name_value(
-            f,
-            "Non-Circulating:",
-            &format!(
-                "{} SOL",
-                build_balance_message(self.non_circulating, false, false)
-            ),
-        )?;
-        if self.print_accounts {
-            writeln!(f)?;
-            writeln_name_value(f, "Non-Circulating Accounts:", " ")?;
-            for account in &self.non_circulating_accounts {
-                writeln!(f, "  {account}")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CliFeesInner {
     pub slot: Slot,
     pub blockhash: String,
@@ -2489,50 +2379,6 @@ impl CliFees {
     }
     pub fn none() -> Self {
         Self { inner: None }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliTokenAccount {
-    pub address: String,
-    #[serde(flatten)]
-    pub token_account: UiTokenAccount,
-}
-
-impl QuietDisplay for CliTokenAccount {}
-impl VerboseDisplay for CliTokenAccount {}
-
-impl fmt::Display for CliTokenAccount {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f)?;
-        writeln_name_value(f, "Address:", &self.address)?;
-        let account = &self.token_account;
-        writeln_name_value(
-            f,
-            "Balance:",
-            &account.token_amount.real_number_string_trimmed(),
-        )?;
-        let mint = format!(
-            "{}{}",
-            account.mint,
-            if account.is_native { " (native)" } else { "" }
-        );
-        writeln_name_value(f, "Mint:", &mint)?;
-        writeln_name_value(f, "Owner:", &account.owner)?;
-        writeln_name_value(f, "State:", &format!("{:?}", account.state))?;
-        if let Some(delegate) = &account.delegate {
-            writeln!(f, "Delegation:")?;
-            writeln_name_value(f, "  Delegate:", delegate)?;
-            let allowance = account.delegated_amount.as_ref().unwrap();
-            writeln_name_value(f, "  Allowance:", &allowance.real_number_string_trimmed())?;
-        }
-        writeln_name_value(
-            f,
-            "Close authority:",
-            account.close_authority.as_ref().unwrap_or(&String::new()),
-        )?;
-        Ok(())
     }
 }
 
@@ -2942,14 +2788,14 @@ pub struct ReturnSignersConfig {
 }
 
 pub fn return_signers(
-    tx: &Transaction,
+    tx: &VersionedTransaction,
     output_format: &OutputFormat,
 ) -> Result<String, Box<dyn std::error::Error>> {
     return_signers_with_config(tx, output_format, &ReturnSignersConfig::default())
 }
 
 pub fn return_signers_with_config(
-    tx: &Transaction,
+    tx: &VersionedTransaction,
     output_format: &OutputFormat,
     config: &ReturnSignersConfig,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -2957,14 +2803,17 @@ pub fn return_signers_with_config(
     Ok(output_format.formatted_string(&cli_command))
 }
 
-pub fn return_signers_data(tx: &Transaction, config: &ReturnSignersConfig) -> CliSignOnlyData {
-    let message_data = tx.message_data();
+pub fn return_signers_data(
+    tx: &VersionedTransaction,
+    config: &ReturnSignersConfig,
+) -> CliSignOnlyData {
+    let message_data = tx.message.serialize();
     let mut signers = Vec::new();
     let mut absent = Vec::new();
     let mut bad_sig = Vec::new();
     tx.signatures
         .iter()
-        .zip(tx.message.account_keys.iter())
+        .zip(tx.message.static_account_keys().iter())
         .for_each(|(sig, key)| {
             if *sig == Signature::default() {
                 absent.push(key.to_string());
@@ -2981,7 +2830,7 @@ pub fn return_signers_data(tx: &Transaction, config: &ReturnSignersConfig) -> Cl
     };
 
     CliSignOnlyData {
-        blockhash: tx.message.recent_blockhash.to_string(),
+        blockhash: tx.message.recent_blockhash().to_string(),
         message,
         signers,
         absent,
@@ -3146,7 +2995,7 @@ impl CliBlock {
                         "-".to_string()
                     },
                     format!(
-                        "{}◎{:<14.9}",
+                        "{}◎{:<14.14}",
                         sign,
                         build_balance_message(reward.lamports.unsigned_abs(), false, false)
                     ),
@@ -3154,7 +3003,7 @@ impl CliBlock {
                         "          -                 -".to_string()
                     } else {
                         format!(
-                            "◎{:<19.9}  {:>13.9}%",
+                            "◎{:<19.19}  {:>13.9}%",
                             build_balance_message(reward.post_balance, false, false),
                             (reward.lamports.abs() as f64
                                 / (reward.post_balance as f64 - reward.lamports as f64))
@@ -3172,7 +3021,7 @@ impl CliBlock {
             let sign = if total_rewards < 0 { "-" } else { "" };
             writeln!(
                 f,
-                "Total Rewards: {}◎{:<12.9}",
+                "Total Rewards: {}◎{:<12.12}",
                 sign,
                 build_balance_message(total_rewards.unsigned_abs(), false, false)
             )?;
@@ -3693,6 +3542,7 @@ mod tests {
         let signers = vec![present.as_ref(), absent.as_ref(), bad.as_ref()];
         let blockhash = Hash::new_from_array([7u8; 32]);
         tx.try_partial_sign(&signers, blockhash).unwrap();
+        let tx = VersionedTransaction::from(tx);
         let res = return_signers(&tx, &OutputFormat::JsonCompact).unwrap();
         let sign_only = parse_sign_only_reply_string(&res);
         assert_eq!(sign_only.blockhash, blockhash);

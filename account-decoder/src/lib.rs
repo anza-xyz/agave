@@ -12,7 +12,6 @@ pub mod parse_sysvar;
 pub mod parse_token;
 pub mod parse_token_extension;
 pub mod parse_vote;
-pub mod validator_info;
 
 pub use solana_account_decoder_client_types::{
     UiAccount, UiAccountData, UiAccountEncoding, UiDataSliceConfig,
@@ -140,8 +139,8 @@ fn slice_data(data: &[u8], data_slice_config: Option<UiDataSliceConfig>) -> &[u8
 mod test {
     use {
         super::*,
-        assert_matches::assert_matches,
         solana_account::{Account, AccountSharedData},
+        std::assert_matches,
     };
 
     #[test]
@@ -244,5 +243,66 @@ mod test {
         assert_eq!(decoded_account.data(), &vec![0; 1024]);
         let decoded_account = encoded_account.to_account().unwrap();
         assert_eq!(decoded_account.data(), &vec![0; 1024]);
+    }
+
+    #[test]
+    fn test_parsed_types_implement_clone() {
+        use {
+            crate::{
+                parse_account_data::ParsableAccount,
+                parse_address_lookup_table::{LookupTableAccountType, UiLookupTable},
+                parse_bpf_loader::{
+                    BpfUpgradeableLoaderAccountType, UiBuffer, UiProgram, UiProgramData,
+                },
+                parse_config::{ConfigAccountType, UiConfig, UiConfigKey},
+                parse_nonce::{UiNonceData, UiNonceState},
+                parse_stake::{
+                    StakeAccountType, UiAuthorized, UiDelegation, UiLockup, UiMeta, UiStake,
+                    UiStakeAccount,
+                },
+                parse_sysvar::{
+                    SysvarAccountType, UiClock, UiEpochRewards, UiFees, UiLastRestartSlot,
+                    UiRecentBlockhashesEntry, UiRent, UiRewards, UiSlotHashEntry, UiSlotHistory,
+                    UiStakeHistoryEntry,
+                },
+                parse_vote::{UiVoteState, VoteAccountType},
+            },
+            serde_json::Value,
+        };
+
+        fn assert_clone<T: Clone>() {}
+
+        assert_clone::<ParsableAccount>();
+        assert_clone::<LookupTableAccountType>();
+        assert_clone::<UiLookupTable>();
+        assert_clone::<BpfUpgradeableLoaderAccountType>();
+        assert_clone::<UiBuffer>();
+        assert_clone::<UiProgram>();
+        assert_clone::<UiProgramData>();
+        assert_clone::<ConfigAccountType>();
+        assert_clone::<UiConfigKey>();
+        assert_clone::<UiConfig<Value>>();
+        assert_clone::<UiNonceState>();
+        assert_clone::<UiNonceData>();
+        assert_clone::<StakeAccountType>();
+        assert_clone::<UiStakeAccount>();
+        assert_clone::<UiMeta>();
+        assert_clone::<UiLockup>();
+        assert_clone::<UiAuthorized>();
+        assert_clone::<UiStake>();
+        assert_clone::<UiDelegation>();
+        assert_clone::<SysvarAccountType>();
+        assert_clone::<UiClock>();
+        assert_clone::<UiFees>();
+        assert_clone::<UiRent>();
+        assert_clone::<UiRewards>();
+        assert_clone::<UiRecentBlockhashesEntry>();
+        assert_clone::<UiSlotHashEntry>();
+        assert_clone::<UiSlotHistory>();
+        assert_clone::<UiStakeHistoryEntry>();
+        assert_clone::<UiLastRestartSlot>();
+        assert_clone::<UiEpochRewards>();
+        assert_clone::<VoteAccountType>();
+        assert_clone::<UiVoteState>();
     }
 }

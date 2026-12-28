@@ -1,8 +1,10 @@
+#[cfg(feature = "dev-context-only-utils")]
+use crate::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT;
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 use {
     crate::{
         DropOnBailOut, IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION,
-        MAX_ACCOUNT_DATA_LEN, MAX_ACCOUNTS_PER_TRANSACTION,
+        MAX_ACCOUNT_DATA_LEN, MAX_ACCOUNTS_PER_INSTRUCTION, MAX_ACCOUNTS_PER_TRANSACTION,
         instruction::{InstructionContext, InstructionFrame},
         transaction_accounts::{KeyedAccountSharedData, TransactionAccounts},
         vm_addresses::{
@@ -14,13 +16,53 @@ use {
     solana_instruction_error::InstructionError,
     solana_instructions_sysvar as instructions,
     solana_rent::Rent,
-    solana_sbpf::memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
-    std::{borrow::Cow, cell::Cell, rc::Rc},
+    solana_sbpf::memory_region::{AccessType, MemoryRegion},
+    std::{borrow::Cow, cell::Cell},
 };
 use {
     crate::{instruction_accounts::InstructionAccount, vm_slice::VmSlice},
     solana_pubkey::Pubkey,
 };
+
+#[derive(Debug)]
+pub struct ComputeMeter(Cell<u64>);
+
+impl ComputeMeter {
+    /// Consume compute units
+    pub fn consume_unchecked(&self, amount: u64) {
+        let compute_meter = self.0.get();
+        self.0.set(compute_meter.saturating_sub(amount));
+    }
+
+    /// Consume compute units and check for ComputationalBudgetExceeded
+    pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let compute_meter = self.0.get();
+        let exceeded = compute_meter < amount;
+        self.0.set(compute_meter.saturating_sub(amount));
+        if exceeded {
+            return Err(Box::new(InstructionError::ComputationalBudgetExceeded));
+        }
+        Ok(())
+    }
+
+    /// Set compute units
+    ///
+    /// Only use for tests and benchmarks
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn mock_set_remaining(&self, remaining: u64) {
+        self.0.set(remaining);
+    }
+
+    /// Returns the remaining compute units
+    pub fn get_remaining(&self) -> u64 {
+        self.0.get()
+    }
+
+    /// Construct from compute units
+    pub fn new(remaining: u64) -> Self {
+        Self(Cell::new(remaining))
+    }
+}
 
 /// Used only in fn `take_instruction_trace` for deconstructing TransactionContext
 pub type InstructionTrace<'ix_data> = (
@@ -77,7 +119,7 @@ impl TransactionFrame {
 #[derive(Debug)]
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionContext<'ix_data> {
-    pub(crate) accounts: Rc<TransactionAccounts>,
+    pub(crate) accounts: TransactionAccounts,
     instruction_stack_capacity: usize,
     instruction_trace_capacity: usize,
     instruction_stack: Vec<usize>,
@@ -85,6 +127,12 @@ pub struct TransactionContext<'ix_data> {
     transaction_frame: TransactionFrame,
     return_data_bytes: Vec<u8>,
     next_top_level_instruction_index: usize,
+    /// Instruction compute meter, for tracking compute units consumed against
+    /// the designated compute budget during program execution.
+    #[cfg(not(target_os = "solana"))]
+    pub compute_meter: ComputeMeter,
+    #[cfg(not(target_os = "solana"))]
+    pub(crate) lamports_delta: Cell<i128>,
     #[cfg(not(target_os = "solana"))]
     pub(crate) rent: Rent,
     /// This is an account deduplication map that maps index_in_transaction to index_in_instruction
@@ -107,6 +155,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
         instruction_stack_capacity: usize,
         instruction_trace_capacity: usize,
         number_of_top_level_instructions: usize,
+        compute_meter: ComputeMeter,
         drop_on_bail_out: DropOnBailOut,
     ) -> Self {
         let transaction_frame = TransactionFrame {
@@ -139,10 +188,10 @@ impl<'ix_data> TransactionContext<'ix_data> {
         );
 
         Self {
-            accounts: Rc::new(TransactionAccounts::new_with_feature_flags(
+            accounts: TransactionAccounts::new_with_feature_flags(
                 transaction_accounts,
                 drop_on_bail_out,
-            )),
+            ),
             instruction_stack_capacity,
             instruction_trace_capacity,
             instruction_stack: Vec::with_capacity(instruction_stack_capacity),
@@ -150,6 +199,8 @@ impl<'ix_data> TransactionContext<'ix_data> {
             return_data_bytes: Vec::new(),
             transaction_frame,
             next_top_level_instruction_index: 0,
+            compute_meter,
+            lamports_delta: Cell::new(0),
             rent,
             instruction_accounts: Vec::with_capacity(instruction_trace_capacity),
             deduplication_maps: Vec::with_capacity(instruction_trace_capacity),
@@ -172,24 +223,33 @@ impl<'ix_data> TransactionContext<'ix_data> {
             instruction_stack_capacity,
             instruction_trace_capacity,
             number_of_top_level_instructions,
+            ComputeMeter::new(DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT as u64),
             DropOnBailOut::Disabled,
         )
     }
 
     /// Used in mock_process_instruction
-    pub fn deconstruct_without_keys(self) -> Result<Vec<AccountSharedData>, InstructionError> {
+    pub fn deconstruct_without_keys(mut self) -> Result<Vec<AccountSharedData>, InstructionError> {
         if !self.instruction_stack.is_empty() {
             return Err(InstructionError::CallDepth);
         }
 
-        let accounts = Rc::try_unwrap(self.accounts)
-            .expect("transaction_context.accounts has unexpected outstanding refs")
-            .deconstruct_into_account_shared_data();
+        let accounts = self.accounts.deconstruct_into_account_shared_data();
 
         Ok(accounts)
     }
 
-    pub fn accounts(&self) -> &Rc<TransactionAccounts> {
+    pub(crate) fn add_lamports_delta(&self, balance: i128) -> Result<(), InstructionError> {
+        let delta = self.lamports_delta.get();
+        self.lamports_delta.set(
+            delta
+                .checked_add(balance)
+                .ok_or(InstructionError::ArithmeticOverflow)?,
+        );
+        Ok(())
+    }
+
+    pub fn accounts(&self) -> &TransactionAccounts {
         &self.accounts
     }
 
@@ -335,6 +395,12 @@ impl<'ix_data> TransactionContext<'ix_data> {
         instruction_data: Cow<'ix_data, [u8]>,
         caller_index: Option<u16>,
     ) -> Result<(), InstructionError> {
+        // The deduplication map reserves u8::MAX for an absent account, and
+        // the SBF parameter ABI reserves it as the non-duplicate marker.
+        if instruction_accounts.len() > MAX_ACCOUNTS_PER_INSTRUCTION {
+            return Err(InstructionError::MaxAccountsExceeded);
+        }
+
         debug_assert_eq!(
             deduplication_map.len(),
             usize::from(self.get_number_of_accounts()).min(MAX_ACCOUNTS_PER_TRANSACTION)
@@ -479,7 +545,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
     /// Pushes the next instruction
     pub fn push(&mut self, detect_overflow_early: bool) -> Result<(), InstructionError> {
         let nesting_level = self.get_instruction_stack_height();
-        if !self.instruction_stack.is_empty() && self.accounts.get_lamports_delta() != 0 {
+        if !self.instruction_stack.is_empty() && self.lamports_delta.get() != 0 {
             return Err(InstructionError::UnbalancedInstruction);
         }
         {
@@ -570,7 +636,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
                                 err
                             }
                         })?;
-                    Ok(self.accounts.get_lamports_delta() != 0)
+                    Ok(self.lamports_delta.get() != 0)
                 });
         // Always pop, even if we `detected_an_unbalanced_instruction`
         self.instruction_stack.pop();
@@ -606,114 +672,87 @@ impl<'ix_data> TransactionContext<'ix_data> {
         Ok(())
     }
 
-    /// Returns a new account data write access handler
-    pub fn access_violation_handler(
+    /// Makes unique and grows (if needed) the writable account mapped by `region`, if allowed.
+    pub fn handle_access_violation(
         &self,
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) -> AccessViolationHandler {
-        let accounts = Rc::clone(&self.accounts);
-        Box::new(
-            move |region: &mut MemoryRegion,
-                  address_space_reserved_for_account: u64,
-                  access_type: AccessType,
-                  vm_addr: u64,
-                  len: u64| {
-                if access_type == AccessType::Load {
-                    return;
-                }
-                let Some(index_in_transaction) = region.access_violation_handler_payload else {
-                    // This region is not a writable account.
-                    return;
-                };
-                let region_vm_addr_start = region.vm_addr_range().start;
-                let requested_length = vm_addr
-                    .saturating_add(len)
-                    .saturating_sub(region_vm_addr_start)
-                    as usize;
-                if requested_length > address_space_reserved_for_account as usize {
-                    // Requested access goes further than the account region.
-                    return;
-                }
+        region: &mut MemoryRegion,
+        address_space_reserved_for_account: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        if access_type == AccessType::Load {
+            return;
+        }
+        let Some(index_in_transaction) = region.access_violation_handler_payload else {
+            // This region is not a writable account.
+            return;
+        };
+        let region_vm_addr_start = region.vm_addr_range().start;
+        let requested_length = vm_addr
+            .saturating_add(len)
+            .saturating_sub(region_vm_addr_start) as usize;
+        if requested_length > address_space_reserved_for_account as usize {
+            // Requested access goes further than the account region.
+            return;
+        }
 
-                // The four calls below can't really fail. If they fail because of a bug,
-                // whatever is writing will trigger an EbpfError::AccessViolation like
-                // if the region was readonly, and the transaction will fail gracefully.
-                let Ok(mut account) = accounts.try_borrow_mut(index_in_transaction) else {
-                    debug_assert!(false);
-                    return;
-                };
-                if accounts.touch(index_in_transaction).is_err() {
-                    debug_assert!(false);
-                    return;
-                }
+        // The four calls below can't really fail. If they fail because of a bug,
+        // whatever is writing will trigger an EbpfError::AccessViolation like
+        // if the region was readonly, and the transaction will fail gracefully.
+        let Ok(mut account) = self.accounts.try_borrow_mut(index_in_transaction) else {
+            debug_assert!(false);
+            return;
+        };
 
-                let remaining_allowed_growth = MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION
-                    .saturating_sub(accounts.resize_delta())
-                    .max(0) as usize;
+        let remaining_allowed_growth = MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION
+            .saturating_sub(self.accounts.resize_delta())
+            .max(0) as usize;
 
-                if requested_length > region.len() {
-                    // Realloc immediately here to fit the requested access,
-                    // then later in CPI or deserialization realloc again to the
-                    // account length the program stored in AccountInfo.
-                    let old_len = account.data().len();
-                    let new_len = (address_space_reserved_for_account as usize)
-                        .min(MAX_ACCOUNT_DATA_LEN as usize)
-                        .min(old_len.saturating_add(remaining_allowed_growth));
-                    // The last two min operations ensure the following:
-                    debug_assert!(accounts.can_data_be_resized(old_len, new_len).is_ok());
-                    if accounts
-                        .update_accounts_resize_delta(old_len, new_len)
-                        .is_err()
-                    {
-                        return;
-                    }
+        let new_len = if requested_length > region.len() {
+            // Realloc immediately here to fit the requested access,
+            // then later in CPI or deserialization realloc again to the
+            // account length the program stored in AccountInfo.
+            let old_len = account.data().len();
+            let new_len = (address_space_reserved_for_account as usize)
+                .min(MAX_ACCOUNT_DATA_LEN as usize)
+                .min(old_len.saturating_add(remaining_allowed_growth));
+            // The last two min operations ensure the following:
+            debug_assert!(self.accounts.can_data_be_resized(old_len, new_len).is_ok());
+            if requested_length > new_len
+                || self
+                    .accounts
+                    .update_accounts_resize_delta(old_len, new_len)
+                    .is_err()
+            {
+                return;
+            }
+            Some(new_len)
+        } else {
+            None
+        };
 
-                    account.resize(new_len, 0);
-                    let data_ptr = region.host_buffer().ptr() as *mut u8;
-                    let new_buffer = std::ptr::slice_from_raw_parts_mut(data_ptr, new_len);
-                    unsafe {
-                        // SAFETY:
-                        //
-                        // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
-                        // valid object live for the duration of this `MemoryMapping`.
-                        //
-                        // Evidence: There are two distinct cases, when the account buffer is
-                        // serialized and when the account buffer is directly mapped.
-                        // * In the serialization case we continue pointing at the same buffer as
-                        // before, and the original buffer must have satisfied the liveness
-                        // condition before.
-                        // * In the direct mapping case `account.resize` invalidates the buffer this
-                        // region has been pointing at, but this is fixed up later in the "unshare"
-                        // branch later.
-                        // * In the serialization case the section of serialized buffer has the
-                        // necessary padding after the account payload proper for resize. This
-                        // padding is a part of the originally constructed `MemoryRegion` and is
-                        // only later subsliced to not expose it before the first access to the
-                        // area (which invokes this handler.)
-                        //
-                        // Contract from `MemoryRegion::redirect`: For `MemoryRegion`s marked
-                        // writable, the host buffer must accept arbitrary bytes being overwritten
-                        // without it resulting in unsoundness.
-                        //
-                        // Evidence: The account payloads dont have any internal soundness
-                        // invariants. The buffer in the serialization case starts off and remains
-                        // writable (even though the HostBuffer might have been initially created as
-                        // immutable.) In the direct mapping case we redirect the region to the
-                        // buffer stored in the account later on.
-                        region.redirect(new_buffer);
-                    }
-                }
+        if self.accounts.touch(index_in_transaction).is_err() {
+            debug_assert!(false);
+            return;
+        }
 
-                // Potentially unshare / make the account shared data unique (CoW logic).
-                if virtual_address_space_adjustments && account_data_direct_mapping {
-                    unsafe {
-                        // SAFETY: refer to the comment above.
-                        region.redirect(account.raw_mut_data_slice());
-                    }
-                }
-            },
-        )
+        if let Some(new_len) = new_len {
+            // SAFETY:
+            // We redirect the region to the buffer stored in the account later on.
+            account.resize(new_len, 0);
+        }
+
+        // Potentially unshare / make the account shared data unique (CoW logic).
+        unsafe {
+            // SAFETY:
+            //
+            // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
+            // valid object live for the duration of this `MemoryMapping`. For
+            // `MemoryRegion`s marked writable, the host buffer must accept arbitrary
+            // bytes being overwritten without it resulting in unsoundness.
+            region.redirect(account.raw_mut_data_slice());
+        }
     }
 
     /// Take ownership of the instruction trace
@@ -773,9 +812,7 @@ pub struct ExecutionRecord {
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 impl From<TransactionContext<'_>> for ExecutionRecord {
     fn from(context: TransactionContext) -> Self {
-        let (accounts, touched_flags, resize_delta) = Rc::try_unwrap(context.accounts)
-            .expect("transaction_context.accounts has unexpected outstanding refs")
-            .take();
+        let (accounts, touched_flags, resize_delta) = context.accounts.take();
 
         // The flags only needed interior mutability while the VM was running.
         // Now that we own them, unwrap the per-element `Cell`s into a plain
@@ -824,25 +861,27 @@ mod tests {
         let rent_exempt_lamports = Rent::default().minimum_balance(correct_space);
 
         // First try it with the wrong owner.
-        let account =
-            AccountSharedData::new(rent_exempt_lamports, correct_space, &Pubkey::new_unique());
+        let account = AccountSharedData::new_with_data(
+            rent_exempt_lamports,
+            vec![0; correct_space],
+            &Pubkey::new_unique(),
+        );
         assert_eq!(
             build_transaction_context(account).push(true),
             Err(InstructionError::InvalidAccountOwner),
         );
 
         // Now with the wrong data length.
-        let account =
-            AccountSharedData::new(rent_exempt_lamports, 0, &solana_sdk_ids::sysvar::id());
+        let account = AccountSharedData::empty(rent_exempt_lamports, &solana_sdk_ids::sysvar::id());
         assert_eq!(
             build_transaction_context(account).push(true),
             Err(InstructionError::AccountDataTooSmall),
         );
 
         // Finally provide the correct account setup.
-        let account = AccountSharedData::new(
+        let account = AccountSharedData::new_with_data(
             rent_exempt_lamports,
-            correct_space,
+            vec![0; correct_space],
             &solana_sdk_ids::sysvar::id(),
         );
         assert_eq!(build_transaction_context(account).push(true), Ok(()),);
@@ -853,7 +892,7 @@ mod tests {
         let mut transaction_context = TransactionContext::new(
             vec![(
                 Pubkey::new_unique(),
-                AccountSharedData::new(1, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
             )],
             Rent::default(),
             20,
@@ -1880,5 +1919,273 @@ mod tests {
         } else {
             assert!(result.is_ok());
         }
+    }
+}
+
+/// Tests for account growth through the access violation handler.
+///
+/// The handler is driven as during program execution, through sbpf's
+/// `map_with_access_violation_handler`, which calls the handler on a copy of the region, retries
+/// the access once, and installs the copy in the mapping if the retry succeeds.
+///
+/// After every access, the account's region in the mapping is expected to cover exactly the
+/// account's current data (same length and same host buffer).
+#[cfg(all(test, not(target_arch = "sbf"), not(target_arch = "bpf")))]
+#[expect(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+mod access_violation_handler_tests {
+    use {
+        super::*,
+        crate::MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION,
+        solana_sbpf::{
+            ebpf::MM_INPUT_START,
+            memory_region::{MemoryMapping, map_with_access_violation_handler},
+            program::SBPFVersion,
+            vm::{Config, ContextObject},
+        },
+        test_case::test_case,
+    };
+
+    /// Address space reserved past an account's data for it to grow into (ABI V1).
+    const REALLOC_PADDING: usize = MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION;
+    const MAX_LEN: usize = MAX_ACCOUNT_DATA_LEN as usize;
+    const VADDR: u64 = MM_INPUT_START;
+
+    struct MockVm {
+        transaction_context: TransactionContext<'static>,
+        mapping: Option<MemoryMapping>,
+    }
+
+    impl ContextObject for MockVm {
+        fn consume(&mut self, _amount: u64) {}
+        fn get_remaining(&self) -> u64 {
+            u64::MAX
+        }
+        fn active_mapping(&mut self) -> &mut MemoryMapping {
+            self.mapping.as_mut().unwrap()
+        }
+        fn handle_access_violation(
+            &mut self,
+            region: &mut MemoryRegion,
+            region_max_len: u64,
+            access_type: AccessType,
+            vm_addr: u64,
+            len: u64,
+        ) {
+            self.transaction_context.handle_access_violation(
+                region,
+                region_max_len,
+                access_type,
+                vm_addr,
+                len,
+            );
+        }
+    }
+
+    struct Setup {
+        vm: MockVm,
+        /// Keeps the account's buffer shared, if requested.
+        _other_owner: Option<AccountSharedData>,
+        _next: Box<[u8; 16]>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct State {
+        data_ptr: *const u8,
+        data_len: usize,
+        is_shared: bool,
+        resize_delta: i64,
+    }
+
+    impl Setup {
+        /// One writable account of `len` bytes, mapped at `VADDR` with a reserved window of
+        /// `len + REALLOC_PADDING`, followed by the next region.
+        fn new(len: usize, shared: bool, resize_delta: i64) -> Self {
+            let account =
+                AccountSharedData::new_with_data(1, vec![0xAB_u8; len], &Pubkey::new_unique());
+            let other_owner = shared.then(|| account.clone());
+            let transaction_context = TransactionContext::new(
+                vec![(Pubkey::new_unique(), account)],
+                Rent::default(),
+                1,
+                1,
+                1,
+            );
+            let accounts = transaction_context.accounts();
+            accounts
+                .update_accounts_resize_delta(0, resize_delta as usize)
+                .unwrap();
+
+            // As `create_memory_region_of_account` in program-runtime.
+            let account = accounts.try_borrow(0).unwrap();
+            let mut region = if shared {
+                MemoryRegion::new(&raw const account.data()[..], VADDR)
+            } else {
+                let data = account.data();
+                MemoryRegion::new(
+                    std::ptr::slice_from_raw_parts_mut(data.as_ptr() as *mut u8, data.len()),
+                    VADDR,
+                )
+            };
+            drop(account);
+            region.access_violation_handler_payload = Some(0);
+            let mut next = Box::new([0_u8; 16]);
+            let next_region =
+                MemoryRegion::new(&raw mut next[..], VADDR + (len + REALLOC_PADDING) as u64);
+
+            let config = Config {
+                aligned_memory_mapping: false,
+                ..Config::default()
+            };
+            let mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![MemoryRegion::new_empty(0), region, next_region],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            Self {
+                vm: MockVm {
+                    transaction_context,
+                    mapping: Some(mapping),
+                },
+                _other_owner: other_owner,
+                _next: next,
+            }
+        }
+
+        /// A store of `len` bytes at offset `offset` of the account, as done by a program.
+        fn store(&mut self, offset: usize, len: u64) -> bool {
+            let result: Result<_, _> = map_with_access_violation_handler(
+                &mut self.vm,
+                AccessType::Store,
+                VADDR + offset as u64,
+                len,
+            )
+            .into();
+            self.assert_region_matches_account();
+            result.is_ok()
+        }
+
+        fn state(&self) -> State {
+            let accounts = self.vm.transaction_context.accounts();
+            let account = accounts.try_borrow_mut(0).unwrap();
+            State {
+                data_ptr: account.data().as_ptr(),
+                data_len: account.data().len(),
+                is_shared: account.is_shared(),
+                resize_delta: accounts.resize_delta(),
+            }
+        }
+
+        fn assert_region_matches_account(&self) {
+            let (_, region) = self
+                .vm
+                .mapping
+                .as_ref()
+                .unwrap()
+                .find_region(VADDR)
+                .unwrap();
+            let accounts = self.vm.transaction_context.accounts();
+            let account = accounts.try_borrow(0).unwrap();
+            assert_eq!(
+                region.len(),
+                account.data().len(),
+                "region length differs from the account's data length",
+            );
+            assert_eq!(
+                region.host_buffer().ptr() as *const u8,
+                account.data().as_ptr(),
+                "region does not map the account's data buffer",
+            );
+        }
+
+        fn into_touched(self) -> bool {
+            ExecutionRecord::from(self.vm.transaction_context).touched_flags[0]
+        }
+    }
+
+    /// How the account is mapped into the VM.
+    #[derive(Clone, Copy, Debug)]
+    enum Mapping {
+        /// The account's own (unique) buffer, writable.
+        Unique,
+        /// A buffer shared with another owner (copy-on-write), read-only.
+        Shared,
+    }
+
+    impl Setup {
+        fn with(len: usize, mapping: Mapping, resize_delta: i64) -> Self {
+            match mapping {
+                Mapping::Unique => Self::new(len, false, resize_delta),
+                Mapping::Shared => Self::new(len, true, resize_delta),
+            }
+        }
+    }
+
+    /// Growth beyond the limits: the store is inside the reserved window but does not fit within
+    /// `MAX_ACCOUNT_DATA_LEN` or the remaining growth budget of the transaction. The store fails,
+    /// and the account, the budget and the touched flag are left as they were.
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Unique ; "max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Shared ; "max account len, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Unique ; "budget partially left, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Shared ; "budget partially left, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Unique ; "budget exhausted, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Shared ; "budget exhausted, shared")]
+    fn test_growth_beyond_limits(len: usize, resize_delta: i64, offset: usize, mapping: Mapping) {
+        assert!(offset < len + REALLOC_PADDING); // Inside the reserved window.
+        let mut setup = Setup::with(len, mapping, resize_delta);
+        let before = setup.state();
+        assert!(!setup.store(offset, 1), "store at {offset:#x} must fail");
+        assert_eq!(setup.state(), before, "account or budget changed");
+        assert!(!setup.into_touched(), "account touched");
+    }
+
+    /// Growth beyond the limits, for an account that a previous store has un-shared.
+    #[test]
+    fn test_growth_beyond_limits_after_unshare() {
+        let mut setup = Setup::with(MAX_LEN - 2, Mapping::Shared, 0);
+        assert!(setup.store(0, 1));
+        let before = setup.state();
+        assert!(!before.is_shared);
+        assert!(!setup.store(MAX_LEN + 1, 1));
+        assert_eq!(setup.state(), before);
+    }
+
+    /// Growth within the limits: the account grows to the largest length the limits allow, the
+    /// budget is charged, the account is touched, and the region in the mapping covers the grown
+    /// data.
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Unique ; "to the window, unique")]
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Shared ; "to the window, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Unique ; "to the budget, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Shared ; "to the budget, shared")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Unique ; "to max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Shared ; "to max account len, shared")]
+    fn test_growth_within_limits(
+        len: usize,
+        resize_delta: i64,
+        offset: usize,
+        grown_len: usize,
+        mapping: Mapping,
+    ) {
+        let mut setup = Setup::with(len, mapping, resize_delta);
+        assert!(setup.store(offset, 1), "store at {offset:#x} must succeed");
+        let after = setup.state();
+        assert_eq!(after.data_len, grown_len);
+        assert_eq!(after.resize_delta, resize_delta + (grown_len - len) as i64);
+        assert!(!after.is_shared);
+        assert!(setup.into_touched());
+    }
+
+    /// A store inside the current length of a shared account un-shares it and is served.
+    #[test]
+    fn test_store_to_shared_account_unshares() {
+        let mut setup = Setup::with(0x100, Mapping::Shared, 0);
+        assert!(setup.store(0x10, 8));
+        let after = setup.state();
+        assert_eq!(after.data_len, 0x100);
+        assert_eq!(after.resize_delta, 0);
+        assert!(!after.is_shared);
+        assert!(setup.into_touched());
     }
 }

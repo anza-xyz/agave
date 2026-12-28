@@ -9,8 +9,8 @@ use {
     },
     agave_fs::buffered_reader::RequiredLenBufFileRead,
     solana_clock::Slot,
-    solana_nohash_hasher::IntSet,
     std::{
+        ops::ControlFlow,
         path::Path,
         sync::{
             RwLock, RwLockReadGuard,
@@ -43,7 +43,7 @@ pub struct AccountStorageEntry {
     /// pointing at them; their bytes are retained only so an incremental snapshot taken after the
     /// latest full snapshot still observes the zero-lamport account and propagates the deletion.
     /// Shrink uses this list to recognize tombstone entries without needing to scan the index.
-    tombstone_offsets: RwLock<IntSet<Offset>>,
+    tombstone_offsets: RwLock<ahash::HashSet<Offset>>,
 
     /// Obsolete Accounts. These are accounts that are still present in the storage
     /// but should be ignored during rebuild. They have been removed
@@ -119,14 +119,14 @@ impl AccountStorageEntry {
         self.num_alive_accounts.load(Ordering::Acquire)
     }
 
-    /// Returns the number of bytes requried to store all the *alive* accounts in this storage.
+    /// Returns the number of bytes required to store all the *alive* accounts in this storage.
     ///
     /// Note, this is the size to store accounts into AppendVec format.
     pub fn num_alive_bytes(&self) -> usize {
         self.num_alive_bytes.load(Ordering::Acquire)
     }
 
-    /// Returns the number of bytes requried to store all the accounts in this storage.
+    /// Returns the number of bytes required to store all the accounts in this storage.
     ///
     /// Note, this is the size to store accounts into AppendVec format.
     pub fn num_stored_bytes(&self) -> u64 {
@@ -141,7 +141,7 @@ impl AccountStorageEntry {
             .obsolete_accounts_for_snapshots(slot)
     }
 
-    /// Locks obsolete accounts with a read lock and returns the the accounts with the guard
+    /// Locks obsolete accounts with a read lock and returns the accounts with the guard
     pub(crate) fn obsolete_accounts_read_lock(&self) -> RwLockReadGuard<'_, ObsoleteAccounts> {
         self.obsolete_accounts.read().unwrap()
     }
@@ -175,7 +175,9 @@ impl AccountStorageEntry {
     }
 
     /// Locks the tombstone offset set with a read lock and returns it with the guard.
-    pub(crate) fn tombstone_offsets_read_lock(&self) -> RwLockReadGuard<'_, IntSet<Offset>> {
+    pub(crate) fn tombstone_offsets_read_lock(
+        &self,
+    ) -> RwLockReadGuard<'_, ahash::HashSet<Offset>> {
         self.tombstone_offsets.read().unwrap()
     }
 
@@ -254,8 +256,8 @@ impl AccountStorageEntry {
     }
 
     /// Collect the offsets that should be excluded from scans
-    fn excluded_offsets(&self, obsolete_slot: Option<Slot>) -> IntSet<Offset> {
-        let mut offsets: IntSet<_> = self
+    fn excluded_offsets(&self, obsolete_slot: Option<Slot>) -> ahash::HashSet<Offset> {
+        let mut offsets: ahash::HashSet<_> = self
             .obsolete_accounts_read_lock()
             .filter_obsolete_accounts(obsolete_slot)
             .map(|(offset, _)| offset)
@@ -286,17 +288,30 @@ impl AccountStorageEntry {
         &'a self,
         reader: &mut impl RequiredLenBufFileRead<'a>,
         obsolete_slot: Option<Slot>,
+        callback: impl for<'local> FnMut(Offset, StoredAccountInfo<'local>),
+    ) -> Result<u64, AccountsFileError> {
+        self.accounts.set_file_on_reader(reader)?;
+        self.scan_accounts_with(reader, obsolete_slot, callback)
+    }
+
+    /// Same as [`Self::scan_accounts`], but scans the file already activated on `reader`.
+    pub(crate) fn scan_accounts_with<'a>(
+        &'a self,
+        reader: &mut impl RequiredLenBufFileRead<'a>,
+        obsolete_slot: Option<Slot>,
         mut callback: impl for<'local> FnMut(Offset, StoredAccountInfo<'local>),
     ) -> Result<u64, AccountsFileError> {
         let excluded_offsets = self.excluded_offsets(obsolete_slot);
         let mut num_excluded = 0;
-        self.accounts.scan_accounts(reader, |offset, account| {
-            if excluded_offsets.contains(&offset) {
-                num_excluded += 1;
-                return;
-            }
-            callback(offset, account);
-        })?;
+        self.accounts
+            .scan_accounts_with(reader, |offset, account| {
+                if excluded_offsets.contains(&offset) {
+                    num_excluded += 1;
+                    return ControlFlow::Continue(());
+                }
+                callback(offset, account);
+                ControlFlow::Continue(())
+            })?;
         Ok(num_excluded)
     }
 
@@ -312,9 +327,10 @@ impl AccountStorageEntry {
             .scan_accounts_without_data(|offset, account| {
                 if excluded_offsets.contains(&offset) {
                     num_excluded += 1;
-                    return;
+                    return ControlFlow::Continue(());
                 }
                 callback(offset, account);
+                ControlFlow::Continue(())
             })?;
         Ok(num_excluded)
     }
@@ -330,6 +346,24 @@ impl AccountStorageEntry {
     // Function to modify the list in the account storage entry directly. Only intended for use in testing
     pub(crate) fn obsolete_accounts(&self) -> &RwLock<ObsoleteAccounts> {
         &self.obsolete_accounts
+    }
+}
+
+#[cfg(feature = "dev-context-only-utils")]
+impl AccountStorageEntry {
+    /// Marks every account in this storage obsolete at `slot`.
+    pub fn mark_all_accounts_obsolete_for_tests(&self, slot: Slot) {
+        let mut accounts = Vec::new();
+        self.accounts
+            .scan_accounts_without_data(|offset, account| {
+                accounts.push((offset, account.data_len));
+                ControlFlow::Continue(())
+            })
+            .expect("must scan accounts storage");
+        self.obsolete_accounts
+            .write()
+            .unwrap()
+            .mark_accounts_obsolete(accounts.into_iter(), slot);
     }
 }
 
@@ -362,7 +396,7 @@ mod tests {
         let accounts: Vec<_> = iter::repeat_with(|| {
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(1, 10, &Pubkey::default()),
+                AccountSharedData::new_with_data(1, vec![0; 10], &Pubkey::default()),
             )
         })
         .take(5)

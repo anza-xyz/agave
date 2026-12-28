@@ -16,16 +16,15 @@ use {
         bank::{Bank, BankSlotDelta},
         epoch_stakes::VersionedEpochStakes,
         runtime_config::RuntimeConfig,
-        serde_snapshot::{
-            self, SnapshotAccountsDbFields, SnapshotBankFields, reconstruct_bank_from_fields,
-        },
+        serde_snapshot::{self, SnapshotBankFields, reconstruct_bank_from_fields},
         snapshot_package::SnapshotPackage,
         snapshot_utils::{
-            self, BankSnapshotInfo, StorageAndNextAccountsFileId, UnarchivedSnapshots,
-            rebuild_storages_from_snapshot_dir, verify_and_unarchive_snapshots,
+            self, BankSnapshotInfo, UnarchivedSnapshots, snapshot_storage_rebuilder::StorageToOpen,
+            spawn_read_snapshot_dir, verify_and_unarchive_snapshots,
         },
     },
     agave_fs::io_setup::IoSetupState,
+    agave_memory::{HugePageAlign, HugePages},
     agave_snapshots::{
         SnapshotArchiveKind, SnapshotKind,
         error::{
@@ -42,8 +41,9 @@ use {
         snapshot_hash::SnapshotHash,
     },
     log::*,
+    rand::{rng, seq::SliceRandom},
     solana_accounts_db::{
-        accounts_db::{AccountsDbConfig, AtomicAccountsFileId},
+        accounts_db::{AccountsDb, AccountsDbConfig, IndexGenerationInfo},
         accounts_update_notifier_interface::AccountsUpdateNotifier,
     },
     solana_clock::{Epoch, Slot},
@@ -56,7 +56,8 @@ use {
         collections::{HashMap, HashSet},
         ops::RangeInclusive,
         path::PathBuf,
-        sync::{Arc, atomic::AtomicBool},
+        sync::{Arc, Mutex, atomic::AtomicBool},
+        thread,
     },
 };
 
@@ -129,8 +130,9 @@ fn bank_fields_from_snapshots(
 
     deserialize_snapshot_data_files(&snapshot_root_paths, |snapshot_streams| {
         Ok(match snapshot_version {
-            SnapshotVersion::V1_2_0 => fields_from_streams(snapshot_streams)
-                .map(|(bank_fields, _accountsdb_fields)| bank_fields.collapse_into()),
+            SnapshotVersion::V1_2_0 => {
+                fields_from_streams(snapshot_streams).map(|bank_fields| bank_fields.collapse_into())
+            }
         }?)
     })
 }
@@ -168,13 +170,13 @@ pub fn bank_from_snapshot_archives(
     let io_setup = IoSetupState::default()
         .with_shared_sqpoll()?
         .with_direct_io(snapshot_config.use_direct_io)
-        .with_buffers_registered(snapshot_config.use_registered_io_uring_buffers);
+        .with_buffers_registered(snapshot_config.use_registered_io_uring_buffers)
+        .with_huge_pages(HugePages::Transparent(HugePageAlign::Start));
     let (
         UnarchivedSnapshots {
             full_storage: mut storage,
             incremental_storage,
             bank_fields,
-            accounts_db_fields,
             full_unpacked_snapshots_dir_and_version,
             incremental_unpacked_snapshots_dir_and_version,
             full_measure_untar,
@@ -195,26 +197,22 @@ pub fn bank_from_snapshot_archives(
         storage.extend(incremental_storage);
     }
 
-    let storage_and_next_append_vec_id = StorageAndNextAccountsFileId {
-        storage,
-        next_append_vec_id,
-    };
-
     let mut measure_rebuild = Measure::start("rebuild bank from snapshots");
-    let (bank, info) = reconstruct_bank_from_fields(
-        bank_fields,
-        accounts_db_fields,
-        genesis_config,
-        runtime_config,
-        account_paths,
-        storage_and_next_append_vec_id,
-        debug_keys,
-        leader_for_tests,
-        limit_load_slot_count_from_snapshot,
-        verify_index,
+    let mut accounts_db = AccountsDb::new_with_config(
+        account_paths.to_vec(),
         accounts_db_config,
         accounts_update_notifier,
         exit,
+    );
+    accounts_db.initialize_storages(storage, next_append_vec_id.into_inner());
+    let (bank, info) = reconstruct_bank_from_fields(
+        bank_fields,
+        genesis_config,
+        runtime_config,
+        accounts_db,
+        index_generator(limit_load_slot_count_from_snapshot, verify_index),
+        debug_keys,
+        leader_for_tests,
     )?;
     measure_rebuild.stop();
     info!("{measure_rebuild}");
@@ -381,43 +379,40 @@ pub fn bank_from_snapshot_dir(
 
     // Storages from this snapshot already live under `account_paths`; the storages list
     // inside the bank snapshot dir tells us which ones belong to it, and stale files
-    // (e.g. from later slots) are pruned by `rebuild_storages_from_snapshot_dir`.
-
-    let next_append_vec_id = Arc::new(AtomicAccountsFileId::new(0));
-
-    let ((storage, bank_fields, accounts_db_fields), measure_rebuild_storages) = measure_time!(
-        rebuild_storages_from_snapshot_dir(
-            bank_snapshot,
-            account_paths,
-            next_append_vec_id.clone(),
-        )?,
-        "rebuild storages from snapshot dir"
+    // (e.g. from later slots) are pruned by `spawn_read_snapshot_dir`.
+    let ((accounts_db, snapshot_dir), measure_read_dir) = measure_time!(
+        thread::scope(|scope| {
+            let reader = spawn_read_snapshot_dir(scope, bank_snapshot, account_paths);
+            let accounts_db = AccountsDb::new_with_config(
+                account_paths.to_vec(),
+                accounts_db_config,
+                accounts_update_notifier,
+                exit,
+            );
+            (
+                accounts_db,
+                reader.join().expect("must join the snapshot dir reader"),
+            )
+        }),
+        "read snapshot dir"
     );
-    info!("{measure_rebuild_storages}");
+    info!("{measure_read_dir}, ok: {}", snapshot_dir.is_ok());
+    let (storages_to_open, bank_fields) = snapshot_dir?;
 
-    let next_append_vec_id =
-        Arc::try_unwrap(next_append_vec_id).expect("this is the only strong reference");
-    let storage_and_next_append_vec_id = StorageAndNextAccountsFileId {
-        storage,
-        next_append_vec_id,
-    };
     let snapshot_bank_fields = SnapshotBankFields::new(bank_fields, None);
-    let snapshot_accounts_db_fields = SnapshotAccountsDbFields::new(accounts_db_fields, None);
     let ((bank, info), measure_rebuild_bank) = measure_time!(
         reconstruct_bank_from_fields(
             snapshot_bank_fields,
-            snapshot_accounts_db_fields,
             genesis_config,
             runtime_config,
-            account_paths,
-            storage_and_next_append_vec_id,
+            accounts_db,
+            index_generator_from_storages_to_open(
+                storages_to_open,
+                limit_load_slot_count_from_snapshot,
+                verify_index,
+            ),
             debug_keys,
             leader_for_tests,
-            limit_load_slot_count_from_snapshot,
-            verify_index,
-            accounts_db_config,
-            accounts_update_notifier,
-            exit,
         )?,
         "rebuild bank from snapshot"
     );
@@ -458,10 +453,67 @@ pub fn bank_from_snapshot_dir(
 
     datapoint_info!(
         "bank_from_snapshot_dir",
-        ("rebuild_storages_us", measure_rebuild_storages.as_us(), i64),
+        ("read_snapshot_dir_us", measure_read_dir.as_us(), i64),
         ("rebuild_bank_us", measure_rebuild_bank.as_us(), i64),
     );
     Ok(bank)
+}
+
+/// Returns the generation of the index of an accounts db from its storages.
+pub(crate) fn index_generator(
+    limit_load_slot_count_from_snapshot: Option<usize>,
+    verify_index: bool,
+) -> impl FnOnce(&AccountsDb) -> IndexGenerationInfo {
+    move |accounts_db| {
+        in_index_generation_pool(|| {
+            accounts_db.generate_index(
+                limit_load_slot_count_from_snapshot,
+                verify_index,
+                &INDEX_OWNERS_OF_INTEREST,
+            )
+        })
+    }
+}
+
+/// Like `index_generator`, but from `storages` that the index generation threads open as they scan
+/// them.
+fn index_generator_from_storages_to_open(
+    mut storages: Vec<StorageToOpen>,
+    limit_load_slot_count_from_snapshot: Option<usize>,
+    verify_index: bool,
+) -> impl FnOnce(&AccountsDb) -> IndexGenerationInfo {
+    move |accounts_db| {
+        if let Some(limit) = limit_load_slot_count_from_snapshot {
+            storages.sort_unstable_by_key(|storage| storage.item.slot_and_id().0);
+            storages.truncate(limit); // get rid of the newer slots and keep just the older
+        }
+        let num_storages = storages.len();
+        storages.shuffle(&mut rng());
+        let storages = Mutex::new(storages.into_iter());
+        in_index_generation_pool(|| {
+            accounts_db.generate_index_from(
+                num_storages,
+                || {
+                    let storage = storages.lock().unwrap().next()?;
+                    Some(Arc::new(
+                        storage.open().unwrap_or_else(|err| panic!("{err}")),
+                    ))
+                },
+                verify_index,
+                &INDEX_OWNERS_OF_INTEREST,
+            )
+        })
+    }
+}
+
+const INDEX_OWNERS_OF_INTEREST: [Pubkey; 2] = [solana_sdk_ids::stake::ID, solana_sdk_ids::vote::ID];
+
+fn in_index_generation_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("rayonGenIndex{i:02}"))
+        .build()
+        .expect("new rayon threadpool")
+        .install(op)
 }
 
 /// Verifies the snapshot's slot and hash matches the bank's
@@ -732,7 +784,7 @@ pub fn bank_to_full_snapshot_archive(
         snapshot_config.snapshot_version,
         snapshot_package.bank_snapshot_package,
         snapshot_storages.as_slice(),
-        false, // we do not intend to fastboot, so skip flushing and hard linking the storages
+        false, // we do not intend to fastboot, so skip finalization
         &snapshot_package.startup_hints,
         &io_setup,
     )?;
@@ -806,7 +858,7 @@ pub fn bank_to_incremental_snapshot_archive(
         snapshot_config.snapshot_version,
         snapshot_package.bank_snapshot_package,
         snapshot_storages.as_slice(),
-        false, // we do not intend to fastboot, so skip flushing and hard linking the storages
+        false, // we do not intend to fastboot, so skip finalization
         &snapshot_package.startup_hints,
         &io_setup,
     )?;
@@ -840,19 +892,19 @@ mod tests {
                 get_highest_loadable_bank_snapshot, purge_all_bank_snapshots, purge_bank_snapshot,
                 purge_bank_snapshots_older_than_slot, purge_incomplete_bank_snapshots,
                 purge_old_bank_snapshots, purge_old_bank_snapshots_at_startup,
-                snapshot_storage_rebuilder::get_slot_and_append_vec_id,
+                snapshot_storage_rebuilder::parse_storage_filename,
             },
             status_cache::{Status, StatusCache},
         },
         agave_snapshots::{
             SnapshotVersion, error::VerifySlotDeltasError, paths::get_bank_snapshot_dir,
         },
+        agave_votor_messages::consensus_message::BlockId,
         semver::Version,
         solana_accounts_db::{
             accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsFileId},
-            accounts_file::{AccountsFile, AccountsFileProvider},
+            accounts_file::AccountsFileProvider,
         },
-        solana_hash::Hash,
         solana_keypair::Keypair,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
@@ -865,7 +917,7 @@ mod tests {
             slice,
             sync::{Arc, atomic::Ordering},
         },
-        test_case::test_case,
+        test_case::{test_case, test_matrix},
     };
 
     fn snapshot_config_for_tests(
@@ -901,7 +953,7 @@ mod tests {
                 slot,
             );
             bank.fill_bank_with_ticks_for_tests();
-            bank.set_block_id(Some(Hash::default()));
+            bank.set_block_id(Some(BlockId::default()));
 
             create_bank_snapshot_from_bank(
                 &bank_snapshots_dir,
@@ -979,7 +1031,7 @@ mod tests {
         );
 
         original_bank.fill_bank_with_ticks_for_tests();
-        original_bank.set_block_id(Some(Hash::default()));
+        original_bank.set_block_id(Some(BlockId::default()));
 
         let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -1073,7 +1125,7 @@ mod tests {
             .unwrap();
 
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
 
         let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -1187,7 +1239,7 @@ mod tests {
             .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
             .unwrap();
         bank4.fill_bank_with_ticks_for_tests();
-        bank4.set_block_id(Some(Hash::default()));
+        bank4.set_block_id(Some(BlockId::default()));
 
         let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -1287,7 +1339,7 @@ mod tests {
             .transfer(5 * LAMPORTS_PER_SOL, &mint_keypair, &key5.pubkey())
             .unwrap();
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
 
         let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -1323,7 +1375,7 @@ mod tests {
             .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
             .unwrap();
         bank4.fill_bank_with_ticks_for_tests();
-        bank4.set_block_id(Some(Hash::default()));
+        bank4.set_block_id(Some(BlockId::default()));
 
         let incremental_snapshot_archive_info =
             bank_to_incremental_snapshot_archive(&snapshot_config, &bank4, full_snapshot_slot)
@@ -1402,7 +1454,7 @@ mod tests {
             .transfer(3 * LAMPORTS_PER_SOL, &mint_keypair, &key3.pubkey())
             .unwrap();
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
 
         let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
@@ -1437,7 +1489,7 @@ mod tests {
             .transfer(3 * LAMPORTS_PER_SOL, &mint_keypair, &key3.pubkey())
             .unwrap();
         bank4.fill_bank_with_ticks_for_tests();
-        bank4.set_block_id(Some(Hash::default()));
+        bank4.set_block_id(Some(BlockId::default()));
 
         bank_to_incremental_snapshot_archive(&snapshot_config, &bank4, full_snapshot_slot).unwrap();
 
@@ -1463,7 +1515,7 @@ mod tests {
         let genesis_config = GenesisConfig::default();
         let bank = Bank::new_for_tests(&genesis_config);
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         // freeze the bank before mucking with capitalization, since
         // freezing also changes capitalization (fees, incinerator, etc).
@@ -1591,7 +1643,7 @@ mod tests {
             .transfer(lamports_to_transfer, &key2, &key1.pubkey())
             .unwrap();
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
         let full_snapshot_archive_info =
             bank_to_full_snapshot_archive(&snapshot_config, &bank1).unwrap();
 
@@ -1607,7 +1659,7 @@ mod tests {
             "Ensure Account1's balance is zero"
         );
         bank2.fill_bank_with_ticks_for_tests();
-        bank2.set_block_id(Some(Hash::default()));
+        bank2.set_block_id(Some(BlockId::default()));
         // root and flush so slot 2's storage holding the zero-lamport Account1 is written
         bank2.squash();
         bank2.force_flush_accounts_cache();
@@ -1618,7 +1670,7 @@ mod tests {
             .transfer(lamports_to_transfer, &mint_keypair, &key2.pubkey())
             .unwrap();
         bank3.fill_bank_with_ticks_for_tests();
-        bank3.set_block_id(Some(Hash::default()));
+        bank3.set_block_id(Some(BlockId::default()));
 
         // flush and clean so slot 1's funded Account1 is removed, leaving the zero-lamport account
         // at slot 2 as the lone reference
@@ -1749,7 +1801,7 @@ mod tests {
             .transfer(lamports_to_transfer, &key2, &key1.pubkey())
             .unwrap();
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
 
         let full_snapshot_slot = slot;
         let full_snapshot_archive_info =
@@ -1778,7 +1830,7 @@ mod tests {
             "Ensure Account1's balance is zero"
         );
         bank2.fill_bank_with_ticks_for_tests();
-        bank2.set_block_id(Some(Hash::default()));
+        bank2.set_block_id(Some(BlockId::default()));
 
         // Take an incremental snapshot and then do a roundtrip on the bank and ensure it
         // deserializes correctly.
@@ -1825,7 +1877,7 @@ mod tests {
             bank4.get_account_modified_slot(&key1.pubkey()).is_none(),
             "Ensure Account1 has been cleaned and purged from AccountsDb"
         );
-        bank4.set_block_id(Some(Hash::default()));
+        bank4.set_block_id(Some(BlockId::default()));
 
         // Take an incremental snapshot and then do a roundtrip on the bank and ensure it
         // deserializes correctly
@@ -1861,6 +1913,107 @@ mod tests {
         );
     }
 
+    /// Regression test for https://github.com/anza-xyz/agave/issues/16905.
+    ///
+    /// A snapshot package contains a list of storages to archive. After it is created,
+    /// and before snapshot archiving completes, `clean` can run and could mark every account
+    /// in a storage as obsolete (this could happen if there was a flush-without-clean).
+    /// That storage would have no accounts to snapshot, creating a zero-byte append vec.
+    /// Loading such a snapshot archive would previously fail.
+    #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
+    fn test_snapshot_with_storage_entirely_obsolete(accounts_file_provider: AccountsFileProvider) {
+        let genesis_config = GenesisConfig::default();
+        let accounts_db_config = AccountsDbConfig {
+            accounts_file_provider,
+            ..ACCOUNTS_DB_CONFIG_FOR_TESTING
+        };
+        let (bank0, bank_forks) = Bank::new_with_paths_for_tests(
+            &genesis_config,
+            Some(BankTestConfig {
+                accounts_db_config: accounts_db_config.clone(),
+            }),
+            vec![],
+            None,
+        )
+        .wrap_with_bank_forks_for_tests();
+        let bank0_slot = bank0.slot();
+        let leader = *bank0.leader();
+        bank0.fill_bank_with_ticks_for_tests();
+
+        let bank1 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank0,
+            leader,
+            bank0_slot + 1,
+        );
+        let bank1_slot = bank1.slot();
+        bank1.fill_bank_with_ticks_for_tests();
+        bank1.squash();
+        bank1.force_flush_accounts_cache();
+
+        // Rewrite every account from slot 1 in slot 2, so they are all obsolete as of slot 2.
+        let bank2 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank1,
+            leader,
+            bank1_slot + 1,
+        );
+        let bank2_slot = bank2.slot();
+        let storage1 = bank2
+            .rc
+            .accounts
+            .accounts_db
+            .storage
+            .get_slot_storage_entry(bank1_slot)
+            .unwrap();
+        storage1
+            .accounts
+            .scan_pubkeys(|pubkey| bank2.store_account(pubkey, &bank2.get_account(pubkey).unwrap()))
+            .unwrap();
+        bank2.fill_bank_with_ticks_for_tests();
+        bank2.set_block_id(Some(BlockId::default()));
+        bank2.squash();
+
+        // Flush without reclaiming, since that would remove slot 1's storage.
+        bank2
+            .rc
+            .accounts
+            .accounts_db
+            .flush_accounts_cache_slot_for_tests(bank2_slot);
+        storage1.mark_all_accounts_obsolete_for_tests(bank2_slot);
+
+        // Take the snapshot. Previously, it would contain a zero-byte append vec.
+        let bank_snapshots_dir = TempDir::new().unwrap();
+        let snapshot_archives_dir = TempDir::new().unwrap();
+        let snapshot_config = snapshot_config_for_tests(
+            &bank_snapshots_dir,
+            &snapshot_archives_dir,
+            &snapshot_archives_dir,
+        );
+        let snapshot = bank_to_full_snapshot_archive(&snapshot_config, &bank2).unwrap();
+
+        // Load the snapshot. Previously, this would fail.
+        let accounts_dir = TempDir::new().unwrap();
+        let roundtrip_bank = bank_from_snapshot_archives(
+            &[accounts_dir.path().to_path_buf()],
+            &snapshot,
+            None,
+            &snapshot_config,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            Some(leader), // genesis doesn't have a staked node
+            None,
+            false,
+            accounts_db_config,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(*bank2, roundtrip_bank);
+    }
+
     #[test]
     fn test_bank_fields_from_snapshot() {
         let key1 = Keypair::new();
@@ -1881,7 +2034,7 @@ mod tests {
         let slot = 1;
         let bank1 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank0, leader, slot);
         bank1.fill_bank_with_ticks_for_tests();
-        bank1.set_block_id(Some(Hash::default()));
+        bank1.set_block_id(Some(BlockId::default()));
 
         let all_snapshots_dir = tempfile::TempDir::new().unwrap();
 
@@ -1896,20 +2049,21 @@ mod tests {
             .transfer(LAMPORTS_PER_SOL, &mint_keypair, &key1.pubkey())
             .unwrap();
         bank2.fill_bank_with_ticks_for_tests();
-        bank2.set_block_id(Some(Hash::default()));
+        bank2.set_block_id(Some(BlockId::default()));
 
         bank_to_incremental_snapshot_archive(&snapshot_config, &bank2, full_snapshot_slot).unwrap();
 
         let bank_fields = bank_fields_from_snapshot_archives(&snapshot_config).unwrap();
         assert_eq!(bank_fields.slot, bank2.slot());
         assert_eq!(bank_fields.parent_slot, bank2.parent_slot());
+        assert_eq!(bank_fields.bank_hash_stats, bank2.get_bank_hash_stats());
     }
 
     #[test]
     fn test_bank_snapshot_dir_storages_list() {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
         create_bank_snapshot_from_bank(
@@ -1933,7 +2087,7 @@ mod tests {
     fn test_bank_snapshot_dir_startup_hints() {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
         create_bank_snapshot_from_bank(
@@ -2195,7 +2349,7 @@ mod tests {
             .transfer(lamports_to_transfer, &mint_keypair, &key2.pubkey())
             .unwrap();
         bank3.fill_bank_with_ticks_for_tests();
-        bank3.set_block_id(Some(Hash::default()));
+        bank3.set_block_id(Some(BlockId::default()));
 
         assert!(
             bank3.get_account_modified_slot(&key1.pubkey()).is_none(),
@@ -2255,6 +2409,7 @@ mod tests {
     /// If zero lamport accounts are not handled correctly, Account1 or Account2 will come back
     /// failing the test
     #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
     fn test_fastboot_handle_zero_lamport_accounts(accounts_file_provider: AccountsFileProvider) {
         let key1 = Keypair::new();
         let key2 = Keypair::new();
@@ -2309,7 +2464,7 @@ mod tests {
         let bank2 = Bank::new_from_parent_with_bank_forks(bank_forks.as_ref(), bank1, leader, slot);
         bank2.transfer(lamports * 2, &key2, &mint.pubkey()).unwrap();
         bank2.fill_bank_with_ticks_for_tests();
-        bank2.set_block_id(Some(Hash::default()));
+        bank2.set_block_id(Some(BlockId::default()));
         assert_eq!(bank2.get_balance(&key2.pubkey()), 0);
 
         // Take a bank snapshot, passing `true` for `should_finalize`.
@@ -2383,8 +2538,14 @@ mod tests {
         .unwrap();
     }
 
-    #[test_case(AccountsFileProvider::AppendVec)]
-    fn test_bank_from_snapshot_dir_good(accounts_file_provider: AccountsFileProvider) {
+    #[test_matrix(
+        [AccountsFileProvider::AppendVec, AccountsFileProvider::Split],
+        [false, true]
+    )]
+    fn test_bank_from_snapshot_dir_good(
+        accounts_file_provider: AccountsFileProvider,
+        verify_index: bool,
+    ) {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config_with_leader(
             1_000_000 * LAMPORTS_PER_SOL,
             &Pubkey::new_unique(),
@@ -2404,7 +2565,7 @@ mod tests {
             None,
         );
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         // Take a bank snapshot, passing `true` for `should_finalize`.
         // This ensures that `serialize_snapshot` performs all necessary steps to create
@@ -2428,7 +2589,7 @@ mod tests {
             None,
             None, // leader_for_tests
             None,
-            false,
+            verify_index,
             accounts_db_config,
             None,
             Arc::default(),
@@ -2442,12 +2603,11 @@ mod tests {
             fs::read_dir(path).unwrap().for_each(|entry| {
                 let path = entry.unwrap().path();
                 let filename = path.file_name().unwrap();
-                let (_slot, append_vec_id) =
-                    get_slot_and_append_vec_id(filename.to_str().unwrap()).unwrap();
-                max_id = std::cmp::max(max_id, append_vec_id);
+                let parsed_filename = parse_storage_filename(filename.to_str().unwrap()).unwrap();
+                max_id = std::cmp::max(max_id, parsed_filename.id);
             });
         }
-        let next_id = bank.accounts().accounts_db.next_id.load(Ordering::Relaxed) as usize;
+        let next_id = bank.accounts().accounts_db.next_id.load(Ordering::Relaxed);
         assert_eq!(max_id, next_id - 1);
     }
 
@@ -2456,6 +2616,7 @@ mod tests {
     /// the `(slot, id)` pair isn't in the storages list) while keeping the snapshot's own
     /// storage files in place and producing a working bank.
     #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
     fn test_bank_from_snapshot_dir_prunes_stale_storage(
         accounts_file_provider: AccountsFileProvider,
     ) {
@@ -2478,7 +2639,7 @@ mod tests {
             None,
         );
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         create_bank_snapshot_from_bank(
             &bank_snapshots_dir,
@@ -2511,10 +2672,12 @@ mod tests {
         let stale_id = AccountsFileId::MAX;
         let stale_files: Vec<_> = account_paths
             .iter()
-            .map(|account_path| {
-                let stale = account_path.join(AccountsFile::file_name(stale_slot, stale_id));
-                fs::write(&stale, b"junk").unwrap();
-                stale
+            .flat_map(|account_path| {
+                ["", ".meta", ".data"].map(|suffix| {
+                    let stale = account_path.join(format!("{stale_slot}.{stale_id}{suffix}"));
+                    fs::write(&stale, b"junk").unwrap();
+                    stale
+                })
             })
             .collect();
 
@@ -2557,7 +2720,7 @@ mod tests {
         let bank_snapshots_dir = tempfile::TempDir::new().unwrap();
         let bank = Bank::new_for_tests(&genesis_config);
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
 
         // freeze the bank before mucking with capitalization, since
         // freezing also changes capitalization (fees, incinerator, etc).
@@ -2965,8 +3128,8 @@ mod tests {
             .maximum_full_snapshot_archives_to_retain
             .get();
 
-        // Take some snapshots. Do not flush or hard link storages so that get highest loadable
-        // can be tested when the snapshot has not been marked loadable
+        // Take some snapshots. Do not finalize so that get highest loadable
+        // can be tested when the snapshot has not been marked loadable.
         let _bank = create_snapshot_dirs_for_tests(
             &GenesisConfig::default(),
             &snapshot_config.bank_snapshots_dir,

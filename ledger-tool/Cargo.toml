@@ -21,7 +21,7 @@ stable-abi = []
 
 [dependencies]
 agave-feature-set = { workspace = true }
-agave-logger = { workspace = true }
+agave-logger = { workspace = true, features = ["auto-color"] }
 agave-reserved-account-keys = { workspace = true }
 agave-snapshots = { workspace = true }
 chrono = { workspace = true, features = ["default"] }
@@ -47,7 +47,7 @@ solana-clap-utils = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-clock = { workspace = true }
 solana-cluster-type = { workspace = true }
-solana-core = { workspace = true, features = ["dev-context-only-utils"] }
+solana-core = { workspace = true }
 solana-cost-model = { workspace = true }
 solana-entry = { workspace = true }
 solana-epoch-schedule = { workspace = true, features = ["wincode"] }
@@ -68,6 +68,7 @@ solana-program-runtime = { workspace = true, features = ["dev-context-only-utils
 solana-pubkey = { workspace = true }
 solana-rent = { workspace = true }
 solana-rpc = { workspace = true, features = ["dev-context-only-utils"] }
+solana-rpc-client-api = { workspace = true }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
 solana-runtime-transaction = { workspace = true }
 solana-sbpf = { workspace = true, features = ["debugger", "jit"] }
@@ -103,7 +104,6 @@ signal-hook = { workspace = true }
 [dev-dependencies]
 agave-votor-messages = { workspace = true }
 assert_cmd = { workspace = true }
-solana-bls-signatures = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 

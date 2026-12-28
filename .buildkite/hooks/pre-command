@@ -6,40 +6,17 @@ set -e
 # Ref: https://buildkite.com/docs/pipelines/managing-log-output
 export PS4="++"
 
-#
-# Restore target/ from the previous CI build on this machine
-#
-channel_info="$(cargo xtask channel-info --json)"
-EDGE_CHANNEL="$(jq -r '.EDGE_CHANNEL' <<<"$channel_info")"
-BETA_CHANNEL="$(jq -r '.BETA_CHANNEL' <<<"$channel_info")"
-BETA_CHANNEL_LATEST_TAG="$(jq -r '.BETA_CHANNEL_LATEST_TAG' <<<"$channel_info")"
-STABLE_CHANNEL="$(jq -r '.STABLE_CHANNEL' <<<"$channel_info")"
-STABLE_CHANNEL_LATEST_TAG="$(jq -r '.STABLE_CHANNEL_LATEST_TAG' <<<"$channel_info")"
-CHANNEL="$(jq -r '.CHANNEL' <<<"$channel_info")"
-CHANNEL_LATEST_TAG="$(jq -r '.CHANNEL_LATEST_TAG' <<<"$channel_info")"
-export EDGE_CHANNEL
-export BETA_CHANNEL
-export BETA_CHANNEL_LATEST_TAG
-export STABLE_CHANNEL
-export STABLE_CHANNEL_LATEST_TAG
-export CHANNEL
-export CHANNEL_LATEST_TAG
+# CI has no one to answer a git credential prompt; fail fast instead of hanging.
+export GIT_TERMINAL_PROMPT=0
+
+source ci/env.sh
 
 eval "$(ci/platform-tools-info.sh)"
 source "ci/rust-version.sh"
 HOST_RUST_VERSION="$rust_stable"
 pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
 if [[ ${HOST_RUST_VERSION} =~ ${pattern} ]]; then
-    HOST_RUST_VERSION="${rust_stable%.*}"
+  HOST_RUST_VERSION="${rust_stable%.*}"
 fi
 
 export PLATFORM_TOOLS_VERSION
-
-SCCACHE_KEY_PREFIX="${rust_stable}_${rust_nightly}_${PLATFORM_TOOLS_VERSION}"
-export SCCACHE_KEY_PREFIX
-
-SCCACHE_S3_KEY_PREFIX="$SCCACHE_KEY_PREFIX"
-export SCCACHE_S3_KEY_PREFIX
-
-SCCACHE_GCS_KEY_PREFIX="$SCCACHE_KEY_PREFIX"
-export SCCACHE_GCS_KEY_PREFIX

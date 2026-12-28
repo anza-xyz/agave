@@ -1,11 +1,13 @@
 use {
     crate::{
-        ArchiveFormat, Result, SnapshotArchiveKind, error::ArchiveSnapshotPackageError,
-        multiframe::MultiFrameZstdWriter, paths, snapshot_archive_info::SnapshotArchiveInfo,
+        ArchiveFormat, Result, SnapshotArchiveKind,
+        error::ArchiveSnapshotPackageError,
+        multiframe::{MultiFrameZstdWriter, ZSTD_FRAME_SIZE},
+        paths,
+        snapshot_archive_info::SnapshotArchiveInfo,
         snapshot_hash::SnapshotHash,
     },
     agave_fs::{
-        FileSize,
         buffered_reader::FileBufRead as _,
         buffered_writer::{SizeLimitedWriter, large_file_buf_writer},
         io_setup::IoSetupState,
@@ -42,10 +44,6 @@ const INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO: (usize, usize) = (4, 1);
 const STORAGE_FILE_OPEN_CHUNK_SIZE: usize = 25
     * (INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.0
         + INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.1);
-
-// Uncompressed bytes per zstd frame. 32 MiB keeps compression loss below ~0.02
-// while giving parallel decompressors enough chunk size.
-const ZSTD_FRAME_SIZE: u32 = 32 * 1024 * 1024;
 
 /// Archives a snapshot into `archive_path`
 pub fn archive_snapshot(
@@ -90,20 +88,20 @@ pub fn archive_snapshot(
     })?;
     let staging_snapshot_file = staging_snapshot_dir.join(&slot_str);
     let src_snapshot_file = src_snapshot_dir.join(slot_str);
-    symlink::symlink_file(&src_snapshot_file, &staging_snapshot_file)
+    agave_fs::symlink(&src_snapshot_file, &staging_snapshot_file)
         .map_err(|err| E::SymlinkSnapshot(err, src_snapshot_file, staging_snapshot_file))?;
 
     // Following the existing archive format, the status cache is under snapshots/, not under <slot>/
     // like in the snapshot dir.
     let staging_status_cache = staging_snapshots_dir.join(paths::SNAPSHOT_STATUS_CACHE_FILENAME);
     let src_status_cache = src_snapshot_dir.join(paths::SNAPSHOT_STATUS_CACHE_FILENAME);
-    symlink::symlink_file(&src_status_cache, &staging_status_cache)
+    agave_fs::symlink(&src_status_cache, &staging_status_cache)
         .map_err(|err| E::SymlinkStatusCache(err, src_status_cache, staging_status_cache))?;
 
     // The bank snapshot has the version file, so symlink it to the correct staging path
     let staging_version_file = staging_dir.path().join(paths::SNAPSHOT_VERSION_FILENAME);
     let src_version_file = src_snapshot_dir.join(paths::SNAPSHOT_VERSION_FILENAME);
-    symlink::symlink_file(&src_version_file, &staging_version_file).map_err(|err| {
+    agave_fs::symlink(&src_version_file, &staging_version_file).map_err(|err| {
         E::SymlinkVersionFile(err, src_version_file, staging_version_file.clone())
     })?;
 
@@ -181,21 +179,25 @@ pub fn archive_snapshot(
 
                 // Queue the whole chunk for read-ahead before consuming any of
                 // it, so the io_uring pipeline can saturate across files.
-                for (storage, file) in &chunk {
-                    chunk_reader
-                        .add_file_to_prefetch(file.as_ref(), storage.accounts.len() as FileSize)
-                        .map_err(E::StorageFileBufReaderError)?;
+                for (_, file) in &chunk {
+                    if let Some(file) = file {
+                        chunk_reader
+                            .add_file_to_prefetch(file.as_ref(), file.read_limit())
+                            .map_err(E::StorageFileBufReaderError)?;
+                    }
                 }
 
                 for (storage, file) in &chunk {
                     let path_in_archive = Path::new(ACCOUNTS_DIR)
                         .join(AccountsFile::file_name(storage.slot(), storage.id()));
 
-                    chunk_reader
-                        .set_file(file.as_ref(), storage.accounts.len() as FileSize)
-                        .map_err(|err| {
-                            E::AccountStorageReaderError(err, storage.path().to_path_buf())
-                        })?;
+                    if let Some(file) = file {
+                        chunk_reader
+                            .set_file(file.as_ref(), file.read_limit())
+                            .map_err(|err| {
+                                E::AccountStorageReaderError(err, storage.path().to_path_buf())
+                            })?;
+                    }
                     let reader = AccountStorageReader::new(
                         storage,
                         Some(snapshot_slot),
@@ -205,6 +207,18 @@ pub fn archive_snapshot(
                     .map_err(|err| {
                         E::AccountStorageReaderError(err, storage.path().to_path_buf())
                     })?;
+                    // It is possible that every account in a storage is marked obsolete as of
+                    // the snapshot slot. This can happen if there was a `flush-without-clean`,
+                    // and then a later `clean` marked every account obsolete.
+                    // Such a storage has no accounts to archive, and a zero-byte append vec is
+                    // invalid, causing issues at startup. In that case, skip the storage.
+                    if reader.len_for_archive() == 0 {
+                        info!(
+                            "skipping empty storage while snapshotting slot {snapshot_slot}: '{}'",
+                            storage.path().display(),
+                        );
+                        continue;
+                    }
                     let mut header = tar::Header::new_gnu();
                     header.set_path(path_in_archive).map_err(|err| {
                         E::ArchiveAccountStorageFile(err, storage.path().to_path_buf())

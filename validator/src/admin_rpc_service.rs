@@ -1,8 +1,9 @@
 use {
+    agave_event_system::stream_policy::StreamPolicy,
     agave_votor::{
         event::VotorEvent, vote_history::VoteHistory, vote_history_storage::VoteHistoryStorage,
     },
-    crossbeam_channel::Sender,
+    crossbeam_channel::{Sender, bounded},
     jsonrpc_core::{BoxFuture, ErrorCode, MetaIoHandler, Metadata, Result},
     jsonrpc_core_client::{RpcError, transports::ipc},
     jsonrpc_derive::rpc,
@@ -18,13 +19,13 @@ use {
             BankingControlMsg, BankingStage,
             transaction_scheduler::scheduler_controller::SchedulerConfig,
         },
-        consensus::{Tower, tower_storage::TowerStorage},
         repair::repair_service,
         validator::{
             BlockProductionMethod, SchedulerPacing, TransactionStructure, ValidatorStartProgress,
             should_require_vote_history_file,
         },
     },
+    solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN,
     solana_geyser_plugin_manager::GeyserPluginManagerRequest,
     solana_gossip::contact_info::{ContactInfo, Protocol, SOCKET_ADDR_UNSPECIFIED},
     solana_keypair::{Keypair, read_keypair_file},
@@ -37,7 +38,7 @@ use {
         collections::{HashMap, HashSet},
         env, error,
         fmt::{self, Display},
-        net::{IpAddr, SocketAddr},
+        net::SocketAddr,
         num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::{
@@ -58,9 +59,9 @@ pub struct AdminRpcRequestMetadata {
     pub validator_exit: Arc<RwLock<Exit>>,
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
-    pub tower_storage: Arc<dyn TowerStorage>,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
 }
@@ -100,12 +101,15 @@ pub struct AdminRpcContactInfo {
     pub tpu: SocketAddr,
     pub tpu_quic: Option<SocketAddr>,
     pub tpu_forwards: SocketAddr,
+    /// Retained for compatibility with the legacy admin RPC contact-info schema.
     pub tpu_vote: SocketAddr,
     pub rpc: SocketAddr,
     pub rpc_pubsub: SocketAddr,
     pub serve_repair: SocketAddr,
     pub last_updated_timestamp: u64,
     pub shred_version: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -148,6 +152,7 @@ impl From<ContactInfo> for AdminRpcContactInfo {
             rpc_pubsub: unwrap_socket!(rpc_pubsub),
             serve_repair: unwrap_socket!(serve_repair, Protocol::UDP),
             shred_version: node.shred_version(),
+            version: Some(node.version().as_detailed_string()),
         }
     }
 }
@@ -217,6 +222,18 @@ pub trait AdminRpc {
     #[rpc(name = "setLogFilter")]
     fn set_log_filter(&self, filter: String) -> Result<()>;
 
+    #[rpc(meta, name = "setEventFilter")]
+    fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()>;
+
+    /// Sets the user agent written into the footer of blocks this node produces.
+    /// Must be at most 255 bytes (`MAX_BLOCK_USER_AGENT_LEN`).
+    #[rpc(meta, name = "setBlockUserAgent")]
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()>;
+
+    /// Resets the block footer user agent to the default.
+    #[rpc(meta, name = "resetBlockUserAgent")]
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()>;
+
     #[rpc(meta, name = "startTime")]
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime>;
 
@@ -260,14 +277,11 @@ pub trait AdminRpc {
     #[rpc(meta, name = "validatorAdmissionTicketStatus")]
     fn vat_status(&self, meta: Self::Metadata) -> Result<AdminRpcValidatorAdmissionTicketStatus>;
 
-    #[rpc(meta, name = "selectActiveInterface")]
-    fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()>;
-
     #[rpc(meta, name = "repairShredFromPeer")]
     fn repair_shred_from_peer(
         &self,
         meta: Self::Metadata,
-        pubkey: Option<Pubkey>,
+        pubkey: Pubkey,
         slot: u64,
         shred_index: u64,
     ) -> Result<()>;
@@ -363,8 +377,23 @@ impl AdminRpc for AdminRpcImpl {
                     thread::sleep(Duration::from_millis(100));
                 }
 
-                info!("validator exit requested");
+                info!("Validator exit requested");
                 meta.validator_exit.write().unwrap().exit();
+
+                // `post_init` holds references to state that is referenced by
+                // other validator threads. To enable graceful shutdown,
+                // `drop()` those additional references now.
+                let post_init = meta.post_init.write().unwrap().take();
+                // But `BankForks` must be handled specially. `BankForks` holds
+                // banks which hold an `Arc<Accounts>`. Depending on factors
+                // such as cluster state, AccountsDb may take a while to
+                // `drop()`. So, grab and hold a `BankForks` reference in this
+                // thread to ensure other validator threads do not hold the
+                // final reference and thus get stuck performing the `drop()`.
+                let _bank_forks = post_init
+                    .as_ref()
+                    .map(|post_init| post_init.bank_forks.clone());
+                drop(post_init);
 
                 if !meta.validator_exit_backpressure.is_empty() {
                     let service_names = meta.validator_exit_backpressure.keys();
@@ -390,17 +419,19 @@ impl AdminRpc for AdminRpcImpl {
                     info!("All services have completed");
                 }
 
-                // TODO: Debug why Exit doesn't always cause the validator to fully exit
-                // (rocksdb background processing or some other stuck thread perhaps?).
+                // The main thread should exit before `sleep()` elapses, and the
+                // main thread exiting causes termination of the entire process.
                 //
-                // If the process is still alive after five seconds, exit harder
+                // Exit after the `sleep()` just incase the process is still
+                // alive
+                const DEFAULT_EXIT_TIMEOUT_SECS: u64 = 5;
                 thread::sleep(Duration::from_secs(
                     env::var("SOLANA_VALIDATOR_EXIT_TIMEOUT")
                         .ok()
                         .and_then(|x| x.parse().ok())
-                        .unwrap_or(5),
+                        .unwrap_or(DEFAULT_EXIT_TIMEOUT_SECS),
                 ));
-                warn!("validator exit timeout");
+                error!("Validator exit timed out");
                 std::process::exit(0);
             })
             .unwrap();
@@ -538,6 +569,31 @@ impl AdminRpc for AdminRpcImpl {
         Ok(())
     }
 
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()> {
+        if user_agent.len() > MAX_BLOCK_USER_AGENT_LEN {
+            return Err(jsonrpc_core::Error::invalid_params(format!(
+                "Block user agent must be at most {MAX_BLOCK_USER_AGENT_LEN} bytes"
+            )));
+        }
+        *meta.block_user_agent_override.write().unwrap() = Some(user_agent.into_bytes());
+        Ok(())
+    }
+
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()> {
+        *meta.block_user_agent_override.write().unwrap() = None;
+        Ok(())
+    }
+
+    fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()> {
+        let stream_policy = filter
+            .parse::<StreamPolicy>()
+            .map_err(|err| jsonrpc_core::Error::invalid_params(err.to_string()))?;
+        meta.with_post_init(|post_init| {
+            post_init.event_system.set_stream_policy(stream_policy);
+            Ok(())
+        })
+    }
+
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime> {
         debug!("start_time admin rpc request received");
         Ok(meta.start_time)
@@ -583,7 +639,7 @@ impl AdminRpc for AdminRpcImpl {
         &self,
         meta: Self::Metadata,
         keypair_file: String,
-        require_tower: bool,
+        _require_tower: bool,
         require_vote_history: bool,
     ) -> Result<()> {
         debug!("set_identity request received");
@@ -594,19 +650,14 @@ impl AdminRpc for AdminRpcImpl {
             ))
         })?;
 
-        AdminRpcImpl::set_identity_keypair(
-            meta,
-            identity_keypair,
-            require_tower,
-            require_vote_history,
-        )
+        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_vote_history)
     }
 
     fn set_identity_from_bytes(
         &self,
         meta: Self::Metadata,
         identity_keypair: Vec<u8>,
-        require_tower: bool,
+        _require_tower: bool,
         require_vote_history: bool,
     ) -> Result<()> {
         debug!("set_identity_from_bytes request received");
@@ -617,12 +668,7 @@ impl AdminRpc for AdminRpcImpl {
             ))
         })?;
 
-        AdminRpcImpl::set_identity_keypair(
-            meta,
-            identity_keypair,
-            require_tower,
-            require_vote_history,
-        )
+        AdminRpcImpl::set_identity_keypair(meta, identity_keypair, require_vote_history)
     }
 
     fn set_staked_nodes_overrides(&self, meta: Self::Metadata, path: String) -> Result<()> {
@@ -676,44 +722,31 @@ impl AdminRpc for AdminRpcImpl {
         })
     }
 
-    fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()> {
-        debug!("select_active_interface received: {interface}");
-        meta.with_post_init(|post_init| {
-            let node = post_init.node.as_ref().ok_or_else(|| {
-                jsonrpc_core::Error::invalid_params("`Node` not initialized in post_init")
-            })?;
-
-            node.switch_active_interface(interface, &post_init.cluster_info)
-                .map_err(|e| {
-                    jsonrpc_core::Error::invalid_params(format!(
-                        "Switching failed due to error {e}"
-                    ))
-                })?;
-            info!("Switched primary interface to {interface}");
-            Ok(())
-        })
-    }
-
     fn repair_shred_from_peer(
         &self,
         meta: Self::Metadata,
-        pubkey: Option<Pubkey>,
+        pubkey: Pubkey,
         slot: u64,
         shred_index: u64,
     ) -> Result<()> {
         debug!("repair_shred_from_peer request received");
 
         meta.with_post_init(|post_init| {
-            repair_service::RepairService::request_repair_for_shred_from_peer(
+            let sent = repair_service::RepairService::request_repair_for_shred_from_peer(
                 post_init.cluster_info.clone(),
-                post_init.cluster_slots.clone(),
                 pubkey,
                 slot,
                 shred_index,
                 &post_init.repair_socket,
                 post_init.outstanding_repair_requests.clone(),
             );
-            Ok(())
+            if sent {
+                Ok(())
+            } else {
+                Err(jsonrpc_core::error::Error::invalid_params(format!(
+                    "No valid repair socket found for {pubkey}"
+                )))
+            }
         })
     }
 
@@ -945,7 +978,6 @@ impl AdminRpcImpl {
     fn set_identity_keypair(
         meta: AdminRpcRequestMetadata,
         identity_keypair: Keypair,
-        require_tower: bool,
         require_vote_history: bool,
     ) -> Result<()> {
         meta.with_post_init(|post_init| {
@@ -966,17 +998,6 @@ impl AdminRpcImpl {
                          {new_identity} is not supported"
                     )));
                 }
-            }
-
-            if require_tower {
-                let _ = Tower::restore(meta.tower_storage.as_ref(), &identity_keypair.pubkey())
-                    .map_err(|err| {
-                        jsonrpc_core::error::Error::invalid_params(format!(
-                            "Unable to load tower file for identity {}: {}",
-                            identity_keypair.pubkey(),
-                            err
-                        ))
-                    })?;
             }
 
             if require_vote_history {
@@ -1041,17 +1062,43 @@ impl AdminRpcImpl {
             post_init
                 .cluster_info
                 .set_keypair(Arc::new(identity_keypair));
+            let (sender, receiver) = bounded(1);
             post_init
                 .votor_event_sender
-                .send(VotorEvent::SetIdentity)
+                .send(VotorEvent::SetIdentity(sender))
                 .map_err(|err| jsonrpc_core::error::Error {
                     code: ErrorCode::InternalError,
                     message: format!("Failed to send SetIdentity event: {err}").to_string(),
                     data: None,
                 })?;
-
-            warn!("Identity set to {new_identity}");
-            Ok(())
+            match receiver.recv() {
+                Ok(Ok(())) => {
+                    warn!("Identity set to {new_identity}");
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    error!("Setting identity to {new_identity} failed with {err}.");
+                    Err(jsonrpc_core::error::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!("Votor failed to set identity to {new_identity}: {err}"),
+                        data: None,
+                    })
+                }
+                Err(_) => {
+                    error!(
+                        "Did not receive ack of setting identity to {new_identity}. It probably \
+                         failed."
+                    );
+                    Err(jsonrpc_core::error::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "Votor did not acknowledge setting identity to {new_identity}. It \
+                             probably failed."
+                        ),
+                        data: None,
+                    })
+                }
+            }
         })
     }
 }
@@ -1184,16 +1231,11 @@ mod tests {
         super::*,
         agave_snapshots::snapshot_config::SnapshotConfig,
         agave_votor::event::VotorEventSender,
-        assert_matches::assert_matches,
         crossbeam_channel::bounded,
         serde_json::Value,
-        solana_accounts_db::{
-            accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
-            accounts_index::AccountSecondaryIndexes,
-        },
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_core::{
             admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
-            consensus::tower_storage::NullTowerStorage,
             validator::{Validator, ValidatorConfig, ValidatorTpuConfig},
         },
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
@@ -1212,13 +1254,12 @@ mod tests {
             bank_forks::BankForks,
             genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
-        std::{collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
+        std::{assert_matches, collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
         tokio::sync::mpsc,
     };
 
     #[derive(Default)]
     struct TestConfig {
-        account_indexes: AccountSecondaryIndexes,
         votor_event_sender: Option<VotorEventSender>,
     }
 
@@ -1246,10 +1287,7 @@ mod tests {
             let exit = Arc::new(AtomicBool::new(false));
             let validator_exit = create_validator_exit(exit);
             let (bank_forks, vote_keypair) = new_bank_forks_with_config(BankTestConfig {
-                accounts_db_config: AccountsDbConfig {
-                    account_indexes: Some(config.account_indexes),
-                    ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                },
+                accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             });
 
             let (snapshot_request_sender, _) = bounded(1024);
@@ -1276,11 +1314,11 @@ mod tests {
                 validator_exit,
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: Arc::new(RwLock::new(vec![vote_keypair])),
-                tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
                 ),
                 post_init: Arc::new(RwLock::new(Some(AdminRpcRequestMetadataPostInit {
+                    event_system: agave_event_system::EventSystem::stub(),
                     cluster_info,
                     bank_forks,
                     vote_account,
@@ -1290,16 +1328,13 @@ mod tests {
                     outstanding_repair_requests: Arc::<
                         RwLock<repair_service::OutstandingShredRepairs>,
                     >::default(),
-                    cluster_slots: Arc::new(
-                        solana_core::cluster_slots_service::cluster_slots::ClusterSlots::default_for_tests(),
-                    ),
-                    node: None,
                     banking_control_sender: mpsc::channel(1).0,
                     snapshot_controller,
                     blockstore,
                     votor_event_sender,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
             let mut io = MetaIoHandler::default();
@@ -1322,15 +1357,73 @@ mod tests {
         (BankForks::new_rw_arc(bank), Arc::new(voting_keypair))
     }
 
+    #[test]
+    fn test_set_block_user_agent() {
+        let RpcHandler { io, meta } = RpcHandler::_start();
+        let block_user_agent_override = meta.block_user_agent_override.clone();
+        let send = |method: &str, params: Value| -> Value {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            serde_json::from_str(
+                &io.handle_request_sync(&request.to_string(), meta.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let set = |user_agent: &str| send("setBlockUserAgent", serde_json::json!([user_agent]));
+        let reset = || send("resetBlockUserAgent", serde_json::json!([]));
+        let ok = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null});
+
+        let max_len_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN);
+        for user_agent in ["my-client/1.0", "", max_len_user_agent.as_str()] {
+            assert_eq!(set(user_agent), ok);
+            assert_eq!(
+                *block_user_agent_override.read().unwrap(),
+                Some(user_agent.as_bytes().to_vec())
+            );
+        }
+
+        let too_long_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN + 1);
+        assert_eq!(set(&too_long_user_agent)["error"]["code"], -32602);
+        assert_eq!(
+            *block_user_agent_override.read().unwrap(),
+            Some(max_len_user_agent.into_bytes())
+        );
+
+        assert_eq!(reset(), ok);
+        assert_eq!(*block_user_agent_override.read().unwrap(), None);
+    }
+
+    /// Plays the Votor event loop's part in `set_identity`: answers the first event,
+    /// which must be `SetIdentity`, with `result`.
+    fn spawn_set_identity_responder(
+        votor_event_receiver: crossbeam_channel::Receiver<VotorEvent>,
+        result: std::result::Result<(), String>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let event = votor_event_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Failed to receive SetIdentity event");
+            let VotorEvent::SetIdentity(ack_sender) = event else {
+                panic!("Expected a SetIdentity event");
+            };
+            ack_sender.send(result).unwrap();
+        })
+    }
+
     // This test checks that the rpc call to `set_identity` works a expected with
     // Bank but without validator.
     #[test]
     fn test_set_identity() {
         let (votor_event_sender, votor_event_receiver) = bounded(1024);
         let rpc = RpcHandler::start_with_config(TestConfig {
-            account_indexes: AccountSecondaryIndexes::default(),
             votor_event_sender: Some(votor_event_sender),
         });
+        let responder = spawn_set_identity_responder(votor_event_receiver, Ok(()));
 
         let RpcHandler { io, meta, .. } = rpc;
 
@@ -1367,10 +1460,73 @@ mod tests {
             actual_validator_id,
             expected_validator_id.pubkey().to_string()
         );
-        let event = votor_event_receiver
-            .recv()
-            .expect("Failed to receive SetIdentity event");
-        assert_matches!(event, VotorEvent::SetIdentity);
+        responder.join().unwrap();
+    }
+
+    // Checks that `set_identity` returns an error when Votor fails to switch identity.
+    #[test]
+    fn test_set_identity_returns_error_when_votor_fails() {
+        let (votor_event_sender, votor_event_receiver) = bounded(1024);
+        let rpc = RpcHandler::start_with_config(TestConfig {
+            votor_event_sender: Some(votor_event_sender),
+        });
+        let responder = spawn_set_identity_responder(
+            votor_event_receiver,
+            Err("vote history flush failed".to_string()),
+        );
+
+        let RpcHandler { io, meta, .. } = rpc;
+        let validator_id_bytes = format!("{:?}", Keypair::new().to_bytes());
+        let set_id_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
+        );
+        let response = io.handle_request_sync(&set_id_request, meta);
+        let parsed_response: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+        responder.join().unwrap();
+
+        assert!(parsed_response.get("result").is_none());
+        assert_eq!(
+            parsed_response["error"]["code"],
+            Value::from(ErrorCode::InternalError.code())
+        );
+        let message = parsed_response["error"]["message"]
+            .as_str()
+            .expect("Expected an error message");
+        assert!(message.contains("vote history flush failed"), "{message}");
+    }
+
+    // Checks that `set_identity` returns an error when Votor drops the ack channel
+    // without answering.
+    #[test]
+    fn test_set_identity_returns_error_without_votor_ack() {
+        let (votor_event_sender, votor_event_receiver) = bounded(1024);
+        let rpc = RpcHandler::start_with_config(TestConfig {
+            votor_event_sender: Some(votor_event_sender),
+        });
+        let responder = thread::spawn(move || {
+            let event = votor_event_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("Failed to receive SetIdentity event");
+            assert_matches!(event, VotorEvent::SetIdentity(_));
+            // Dropping the event drops the ack sender unanswered.
+        });
+
+        let RpcHandler { io, meta, .. } = rpc;
+        let validator_id_bytes = format!("{:?}", Keypair::new().to_bytes());
+        let set_id_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"setIdentityFromBytes","params":[{validator_id_bytes}, false, false]}}"#,
+        );
+        let response = io.handle_request_sync(&set_id_request, meta);
+        let parsed_response: Value = serde_json::from_str(&response.expect("actual response"))
+            .expect("actual response deserialization");
+        responder.join().unwrap();
+
+        assert!(parsed_response.get("result").is_none());
+        assert_eq!(
+            parsed_response["error"]["code"],
+            Value::from(ErrorCode::InternalError.code())
+        );
     }
 
     #[test]
@@ -1397,7 +1553,6 @@ mod tests {
             AdminRpcImpl::set_identity_keypair(
                 rpc.meta.clone(),
                 validators[1].node_keypair.insecure_clone(),
-                false,
                 false,
             ),
             Err(jsonrpc_core::Error {
@@ -1493,12 +1648,12 @@ mod tests {
                 validator_exit: validator_config.validator_exit.clone(),
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: authorized_voter_keypairs.clone(),
-                tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
                 ),
                 post_init: post_init.clone(),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
 
@@ -1534,7 +1689,6 @@ mod tests {
                 HashSet::from_iter(vec![
                     KeyUpdaterType::Tpu,
                     KeyUpdaterType::TpuForwards,
-                    KeyUpdaterType::TpuVote,
                     KeyUpdaterType::Forward,
                     KeyUpdaterType::RpcService,
                     KeyUpdaterType::Votor,
@@ -1581,12 +1735,12 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
-            tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
             ),
             post_init: post_init.clone(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 
@@ -1677,12 +1831,12 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs,
-            tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
             ),
             post_init: Arc::new(RwLock::new(None)),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 

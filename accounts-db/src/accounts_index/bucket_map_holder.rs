@@ -42,7 +42,7 @@ pub const DEFAULT_NUM_ENTRIES_OVERHEAD: usize = 5_000;
 /// We want this number to be small, similar to `NUM_ENTRIES_OVERHEAD`, to keep utilization high.
 /// It also must be large enough to ensure once an eviction is triggered that scanning + flushing +
 /// evicting completes before the high watermark is crossed again.
-/// We also want to avoid/ammortize scanning the bins for flush/evict, so a larger number helps
+/// We also want to avoid/amortize scanning the bins for flush/evict, so a larger number helps
 /// with that goal.
 ///
 /// This value is used to compute the low watermark.
@@ -69,8 +69,8 @@ pub struct BucketMapHolder<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>>
 
     pub stats: Stats,
 
-    /// This controlls how often 'age' is incremented.
-    /// Additionally controlls how often the in-mem index runs its flush/evict loop.
+    /// This controls how often 'age' is incremented.
+    /// Additionally controls how often the in-mem index runs its flush/evict loop.
     age_ms: u64,
     age_timer: AtomicInterval,
 
@@ -448,7 +448,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> BucketMapHolder<T, U>
         }
     }
 
-    // intended to execute in a bg thread
+    /// Flush and evict index entries on a disk index worker.
     pub fn background(
         &self,
         exit: Vec<Arc<AtomicBool>>,
@@ -456,24 +456,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> BucketMapHolder<T, U>
         can_advance_age: bool,
     ) {
         let bins = in_mem.len();
-        let flush = self.is_disk_index_enabled();
         let mut throttling_wait_ms = None;
         loop {
-            if !flush {
-                let mut m = Measure::start("wait");
-                self.wait_dirty_or_aged.wait_timeout(Duration::from_millis(
-                    self.stats.remaining_until_next_interval(),
-                ));
-                m.stop();
-                self.stats
-                    .bg_waiting_us
-                    .fetch_add(m.as_us(), Ordering::Relaxed);
-            } else if self.should_thread_sleep() || throttling_wait_ms.is_some() {
-                let mut wait = std::cmp::min(
-                    self.age_timer
-                        .remaining_until_next_interval(self.age_interval_ms()),
-                    self.stats.remaining_until_next_interval(),
-                );
+            if self.should_thread_sleep() || throttling_wait_ms.is_some() {
+                let mut wait = self
+                    .age_timer
+                    .remaining_until_next_interval(self.age_interval_ms());
                 if !can_advance_age {
                     // if this thread cannot advance age, then make sure we don't sleep 0
                     wait = wait.max(1);
@@ -505,11 +493,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> BucketMapHolder<T, U>
 
             self.stats.active_threads.fetch_add(1, Ordering::Relaxed);
             for _ in 0..bins {
-                if flush {
-                    let index = self.next_bucket_to_flush();
-                    in_mem[index].flush(can_advance_age);
-                }
-                self.stats.report_stats(self, &in_mem);
+                let index = self.next_bucket_to_flush();
+                in_mem[index].flush(can_advance_age);
                 if self.all_buckets_flushed_at_current_age() {
                     break;
                 }

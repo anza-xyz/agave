@@ -2,7 +2,6 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 pub mod account_info;
-pub mod account_locks;
 pub mod account_storage;
 pub mod account_storage_entry;
 pub mod account_storage_reader;
@@ -33,7 +32,6 @@ pub mod pubkey_bins;
 pub mod read_only_accounts_cache;
 #[cfg(not(feature = "dev-context-only-utils"))]
 mod read_only_accounts_cache;
-mod rolling_bit_field;
 mod split_file;
 pub mod stake_rewards;
 pub mod storable_accounts;

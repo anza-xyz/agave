@@ -1,10 +1,12 @@
-mod account_map_entry;
+pub(crate) mod account_map_entry;
 mod accounts_index_storage;
 mod bucket_map_holder;
 pub(crate) mod in_mem_accounts_index;
 mod iter;
-mod secondary;
 mod stats;
+pub use bucket_map_holder::{
+    DEFAULT_NUM_ENTRIES_OVERHEAD, DEFAULT_NUM_ENTRIES_TO_EVICT, MINIMAL_THRESHOLD_NUM_BYTES,
+};
 use {
     crate::{
         ancestors::Ancestors,
@@ -12,19 +14,18 @@ use {
         is_zero_lamport::IsZeroLamport,
         pubkey_bins::{PubkeyBinCalculator, PubkeyBinCalculatorBuilder},
     },
-    account_map_entry::{AccountMapEntry, PreAllocatedAccountMapEntry, SlotListWriteGuard},
+    account_map_entry::{
+        AccountMapEntry, LockedSlotListItem, PreAllocatedAccountMapEntry, SlotListReadGuard,
+        SlotListWriteGuard,
+    },
     accounts_index_storage::AccountsIndexStorage,
     bucket_map_holder::Age,
-    in_mem_accounts_index::{
-        ExistedLocation, InMemAccountsIndex, InsertNewEntryResults, StartupStats,
-    },
+    in_mem_accounts_index::{InMemAccountsIndex, InsertNewEntryResults, StartupStats},
     iter::AccountsIndexPubkeyIterator,
     log::*,
     rand::{Rng, rng},
     rayon::iter::{IntoParallelIterator, ParallelIterator},
-    secondary::{RwLockSecondaryIndexEntry, SecondaryIndex, SecondaryIndexEntry},
     smallvec::SmallVec,
-    solana_account::ReadableAccount,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
     stats::Stats,
@@ -36,14 +37,6 @@ use {
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
-    },
-};
-pub use {
-    bucket_map_holder::{
-        DEFAULT_NUM_ENTRIES_OVERHEAD, DEFAULT_NUM_ENTRIES_TO_EVICT, MINIMAL_THRESHOLD_NUM_BYTES,
-    },
-    secondary::{
-        AccountIndex, AccountSecondaryIndexes, AccountSecondaryIndexesIncludeExclude, IndexKey,
     },
 };
 
@@ -89,8 +82,6 @@ pub(crate) struct InsertNewIfMissingIntoPrimaryIndexInfo {
     pub num_did_not_exist: u64,
     /// Number of accounts added to the index that already existed, and were in-mem
     pub num_existed_in_mem: u64,
-    /// Number of accounts added to the index that already existed, and were on-disk
-    pub num_existed_on_disk: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -188,10 +179,6 @@ pub fn default_num_flush_threads() -> NonZeroUsize {
 pub struct AccountsIndex<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> {
     pub account_maps: Box<[Arc<InMemAccountsIndex<T, U>>]>,
     pub bin_calculator: PubkeyBinCalculator,
-    program_id_index: SecondaryIndex<RwLockSecondaryIndexEntry>,
-    spl_token_mint_index: SecondaryIndex<RwLockSecondaryIndexEntry>,
-    spl_token_owner_index: SecondaryIndex<RwLockSecondaryIndexEntry>,
-
     storage: AccountsIndexStorage<T, U>,
 
     pub purge_older_root_entries_one_slot_list: AtomicUsize,
@@ -209,15 +196,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             purge_older_root_entries_one_slot_list: AtomicUsize::default(),
             account_maps,
             bin_calculator,
-            program_id_index: SecondaryIndex::<RwLockSecondaryIndexEntry>::new(
-                "program_id_index_stats",
-            ),
-            spl_token_mint_index: SecondaryIndex::<RwLockSecondaryIndexEntry>::new(
-                "spl_token_mint_index_stats",
-            ),
-            spl_token_owner_index: SecondaryIndex::<RwLockSecondaryIndexEntry>::new(
-                "spl_token_owner_index_stats",
-            ),
             storage,
         }
     }
@@ -269,6 +247,24 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         self.get_bin(pubkey).get_internal_inner(pubkey, callback)
     }
 
+    /// Calls `f` under `pubkey`'s slot list lock if `slot` is its newest version
+    pub(crate) fn if_newest_and_then<R>(
+        &self,
+        pubkey: &Pubkey,
+        slot: Slot,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.get_and_then(pubkey, |entry| {
+            let result = entry.and_then(|entry| {
+                let slot_list = entry.slot_list_read_lock();
+                self.latest_slot(None, &slot_list, None)
+                    .is_some_and(|newest| slot_list[newest].0 == slot)
+                    .then(f)
+            });
+            (false, result)
+        })
+    }
+
     /// Gets the index's entry for `pubkey`, with `ancestors`,
     /// and applies `callback` to it
     pub(crate) fn get_with_and_then<R>(
@@ -276,7 +272,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         pubkey: &Pubkey,
         ancestors: &Ancestors,
         should_add_to_in_mem_cache: bool,
-        callback: impl FnOnce(SlotListItem<T>) -> R,
+        callback: impl FnOnce(LockedSlotListItem<'_, T>) -> R,
     ) -> Option<R> {
         let max_root = ancestors.min_slot();
         self.get_and_then(pubkey, |entry| {
@@ -294,14 +290,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         entry: &AccountMapEntry<T>,
         ancestors: Option<&Ancestors>,
         max_root: Option<Slot>,
-        callback: impl FnOnce(SlotListItem<T>) -> R,
+        callback: impl FnOnce(LockedSlotListItem<'_, T>) -> R,
     ) -> Option<R> {
         let slot_list = entry.slot_list_read_lock();
         self.latest_slot(ancestors, &slot_list, max_root)
-            .map(|found_index| callback(slot_list[found_index]))
+            .map(|found_index| callback(slot_list.locked_item(found_index)))
     }
 
     /// Is `pubkey` in the index?
+    #[cfg(feature = "dev-context-only-utils")]
     pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
         self.get_and_then(pubkey, |entry| (false, entry.is_some()))
     }
@@ -313,34 +310,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             .is_some()
     }
 
-    #[cfg(test)]
-    fn slot_list_mut<RT>(
-        &self,
-        pubkey: &Pubkey,
-        user_fn: impl FnOnce(&mut SlotListWriteGuard<T>) -> RT,
-    ) -> Option<RT> {
-        let read_lock = self.get_bin(pubkey);
-        read_lock.slot_list_mut(pubkey, user_fn)
-    }
-
     /// Remove keys from the account index if the key's slot list is empty.
-    /// Returns the keys that were removed from the index.
-    ///
-    /// When secondary indexes are enabled, callers must pass the returned keys to
-    /// `AccountsDb::purge_secondary_indexes_for_dead_keys`, otherwise their secondary index
-    /// entries leak.
-    #[must_use]
-    pub fn handle_dead_keys(&self, dead_keys: &[Pubkey]) -> Vec<Pubkey> {
-        let mut pubkeys_removed_from_accounts_index = Vec::default();
-        if !dead_keys.is_empty() {
-            for key in dead_keys.iter() {
-                let w_index = self.get_bin(key);
-                if w_index.remove_if_slot_list_empty(*key) {
-                    pubkeys_removed_from_accounts_index.push(*key);
-                }
-            }
+    pub fn handle_dead_keys(&self, dead_keys: &[Pubkey]) {
+        for key in dead_keys {
+            self.get_bin(key).remove_if_slot_list_empty(*key);
         }
-        pubkeys_removed_from_accounts_index
     }
 
     /// call func with every pubkey and index visible from a given set of ancestors.
@@ -352,7 +326,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         mut func: F,
         mut should_abort: impl FnMut() -> bool,
     ) where
-        F: FnMut(&Pubkey, (&T, Slot)),
+        F: FnMut(&Pubkey, LockedSlotListItem<'_, T>),
     {
         for pubkeys in self.iter() {
             for pubkey in pubkeys {
@@ -362,7 +336,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                         if let Some(index) =
                             self.latest_slot(Some(ancestors), list_r, Some(max_root))
                         {
-                            func(&pubkey, (&list_r[index].1, list_r[index].0));
+                            func(&pubkey, list_r.locked_item(index));
                         }
                     }
                     let add_to_in_mem_cache = false;
@@ -372,15 +346,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                     return;
                 }
             }
-        }
-    }
-
-    /// Returns the list of pubkeys from the secondary index for the given key.
-    pub(crate) fn get_index_key_pubkeys(&self, index_key: &IndexKey) -> Vec<Pubkey> {
-        match index_key {
-            IndexKey::ProgramId(key) => self.program_id_index.get(key),
-            IndexKey::SplTokenMint(key) => self.spl_token_mint_index.get(key),
-            IndexKey::SplTokenOwner(key) => self.spl_token_owner_index.get(key),
         }
     }
 
@@ -454,6 +419,12 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         &self.storage.storage.stats
     }
 
+    /// Report index stats when due.
+    pub fn report_stats(&self) {
+        self.stats()
+            .report_stats(&self.storage.storage, &self.account_maps);
+    }
+
     /// Number of pubkeys tracked by the index, in-mem and on-disk.
     pub fn num_accounts(&self) -> usize {
         self.stats().total_count()
@@ -480,7 +451,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     ///   - the second an option of the SlotList
     pub(crate) fn scan<'a, F, I>(&self, pubkeys: I, mut callback: F, filter: ScanFilter)
     where
-        F: FnMut(&'a Pubkey, Option<&[SlotListItem<T>]>),
+        F: FnMut(&'a Pubkey, Option<&SlotListReadGuard<'_, T>>),
         I: Iterator<Item = &'a Pubkey>,
     {
         let mut lock = None;
@@ -496,7 +467,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             let mut internal_callback = |entry: Option<&AccountMapEntry<T>>| {
                 if let Some(locked_entry) = entry {
                     let slot_list = locked_entry.slot_list_read_lock();
-                    callback(pubkey, Some(slot_list.as_ref()));
+                    callback(pubkey, Some(&slot_list));
                 } else {
                     callback(pubkey, None);
                 }
@@ -541,111 +512,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         });
     }
 
-    fn update_spl_token_secondary_indexes<G: spl_generic_token::token::GenericTokenAccount>(
-        &self,
-        token_id: &Pubkey,
-        pubkey: &Pubkey,
-        account_owner: &Pubkey,
-        account_data: &[u8],
-        account_indexes: &AccountSecondaryIndexes,
-    ) {
-        if *account_owner == *token_id {
-            if account_indexes.contains(&AccountIndex::SplTokenOwner)
-                && let Some(owner_key) = G::unpack_account_owner(account_data)
-                && account_indexes.include_key(owner_key)
-            {
-                self.spl_token_owner_index.insert(owner_key, pubkey);
-            }
-
-            if account_indexes.contains(&AccountIndex::SplTokenMint)
-                && let Some(mint_key) = G::unpack_account_mint(account_data)
-                && account_indexes.include_key(mint_key)
-            {
-                self.spl_token_mint_index.insert(mint_key, pubkey);
-            }
-        }
-    }
-
-    pub fn get_index_key_size(&self, index: &AccountIndex, index_key: &Pubkey) -> Option<usize> {
-        match index {
-            AccountIndex::ProgramId => self.program_id_index.index.get(index_key).map(|x| x.len()),
-            AccountIndex::SplTokenOwner => self
-                .spl_token_owner_index
-                .index
-                .get(index_key)
-                .map(|x| x.len()),
-            AccountIndex::SplTokenMint => self
-                .spl_token_mint_index
-                .index
-                .get(index_key)
-                .map(|x| x.len()),
-        }
-    }
-
-    /// log any secondary index counts, if non-zero
-    pub(crate) fn log_secondary_indexes(&self) {
-        if !self.program_id_index.index.is_empty() {
-            info!("secondary index: {:?}", AccountIndex::ProgramId);
-            self.program_id_index.log_contents();
-        }
-        if !self.spl_token_mint_index.index.is_empty() {
-            info!("secondary index: {:?}", AccountIndex::SplTokenMint);
-            self.spl_token_mint_index.log_contents();
-        }
-        if !self.spl_token_owner_index.index.is_empty() {
-            info!("secondary index: {:?}", AccountIndex::SplTokenOwner);
-            self.spl_token_owner_index.log_contents();
-        }
-    }
-
-    pub(crate) fn update_secondary_indexes(
-        &self,
-        pubkey: &Pubkey,
-        account: &impl ReadableAccount,
-        account_indexes: &AccountSecondaryIndexes,
-    ) {
-        if account_indexes.is_empty() {
-            return;
-        }
-
-        let account_owner = account.owner();
-        let account_data = account.data();
-
-        if account_indexes.contains(&AccountIndex::ProgramId)
-            && account_indexes.include_key(account_owner)
-        {
-            self.program_id_index.insert(account_owner, pubkey);
-        }
-        // Note because of the below check below on the account data length, when an
-        // account hits zero lamports and is reset to AccountSharedData::Default, then we skip
-        // the below updates to the secondary indexes.
-        //
-        // Skipping means not updating secondary index to mark the account as missing.
-        // This doesn't introduce false positives during a scan because the caller to scan
-        // provides the ancestors to check. So even if a zero-lamport account is not yet
-        // removed from the secondary index, the scan function will:
-        // 1) consult the primary index via `get(&pubkey, Some(ancestors), max_root)`
-        // and find the zero-lamport version
-        // 2) When the fetch from storage occurs, it will return AccountSharedData::Default
-        // (as persisted tombstone for snapshots). This will then ultimately be
-        // filtered out by post-scan filters, like in `get_filtered_spl_token_accounts_by_owner()`.
-
-        self.update_spl_token_secondary_indexes::<spl_generic_token::token::Account>(
-            &spl_generic_token::token::id(),
-            pubkey,
-            account_owner,
-            account_data,
-            account_indexes,
-        );
-        self.update_spl_token_secondary_indexes::<spl_generic_token::token_2022::Account>(
-            &spl_generic_token::token_2022::id(),
-            pubkey,
-            account_owner,
-            account_data,
-            account_indexes,
-        );
-    }
-
     pub(crate) fn get_bin(&self, pubkey: &Pubkey) -> &InMemAccountsIndex<T, U> {
         &self.account_maps[self.bin_calculator.bin_from_pubkey(pubkey)]
     }
@@ -671,24 +537,20 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     /// 2. holds the write lock for the duration of adding the items
     ///
     /// Can save time when inserting lots of new keys.
-    /// But, does NOT update secondary index
     /// This is designed to be called at startup time.
     pub(crate) fn insert_new_if_missing_into_primary_index(
         &self,
         slot: Slot,
         items: &mut Vec<(Pubkey, T)>,
     ) -> InsertNewIfMissingIntoPrimaryIndexInfo {
-        let use_disk = self.storage.storage.is_disk_index_enabled();
+        if !self.storage.storage.is_disk_index_enabled() {
+            return self.insert_new_if_missing_into_in_mem_index(slot, items);
+        }
 
         let mut count = 0;
 
-        // accumulated stats after inserting pubkeys into the index
-        let mut num_did_not_exist = 0;
-        let mut num_existed_in_mem = 0;
-        let mut num_existed_on_disk = 0;
-
         // offset bin processing in the 'binned' array by a random amount.
-        // This results in calls to insert_new_entry_if_missing_with_lock from different threads starting at different bins to avoid
+        // This results in calls to startup_insert_only from different threads starting at different bins to avoid
         // lock contention.
         let bins = self.bins();
         let random_bin_offset = rng().random_range(0..bins);
@@ -699,7 +561,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
                 .then_with(|| pubkey_a.cmp(pubkey_b))
         });
 
-        let storage = self.storage.storage.as_ref();
         while !items.is_empty() {
             let mut start_index = items.len() - 1;
             let mut last_pubkey = &items[start_index].0;
@@ -724,51 +585,50 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
             count += items.len() - start_index;
 
             let items = items.drain(start_index..);
-            if use_disk {
-                r_account_maps.startup_insert_only(slot, items);
-            } else {
-                // not using disk buckets, so just write to in-mem
-                // this is no longer the default case
-                let mut duplicates_from_in_memory = vec![];
-                items.for_each(|(pubkey, account_info)| {
-                    let new_entry =
-                        PreAllocatedAccountMapEntry::new(slot, account_info, storage, use_disk);
-                    match r_account_maps.insert_new_entry_if_missing_with_lock(pubkey, new_entry) {
-                        InsertNewEntryResults::DidNotExist => {
-                            num_did_not_exist += 1;
-                        }
-                        InsertNewEntryResults::Existed {
-                            other_slot,
-                            location,
-                        } => {
-                            if let Some(other_slot) = other_slot {
-                                duplicates_from_in_memory.push((other_slot, pubkey));
-                            }
-                            duplicates_from_in_memory.push((slot, pubkey));
-
-                            match location {
-                                ExistedLocation::InMem => {
-                                    num_existed_in_mem += 1;
-                                }
-                                ExistedLocation::OnDisk => {
-                                    num_existed_on_disk += 1;
-                                }
-                            }
-                        }
-                    }
-                });
-
-                r_account_maps
-                    .startup_update_duplicates_from_in_memory_only(duplicates_from_in_memory);
-            }
+            r_account_maps.startup_insert_only(slot, items);
         }
 
         InsertNewIfMissingIntoPrimaryIndexInfo {
             count,
-            num_did_not_exist,
-            num_existed_in_mem,
-            num_existed_on_disk,
+            ..Default::default()
         }
+    }
+
+    fn insert_new_if_missing_into_in_mem_index(
+        &self,
+        slot: Slot,
+        items: &mut Vec<(Pubkey, T)>,
+    ) -> InsertNewIfMissingIntoPrimaryIndexInfo {
+        let mut info = InsertNewIfMissingIntoPrimaryIndexInfo {
+            count: items.len(),
+            ..Default::default()
+        };
+        let bin_calc = &self.bin_calculator;
+        // Inserting in bin order probes the index faster than inserting in storage order.
+        items.sort_unstable_by_key(|(pubkey, _)| bin_calc.bin_from_pubkey(pubkey));
+        // Threads start at different bins to avoid lock contention.
+        let start_bin = rng().random_range(0..self.bins());
+        let start =
+            items.partition_point(|(pubkey, _)| bin_calc.bin_from_pubkey(pubkey) < start_bin);
+        let (before_start, from_start) = items.split_at(start);
+        let storage = self.storage.storage.as_ref();
+        for &(pubkey, account_info) in from_start.iter().chain(before_start) {
+            let r_account_maps = self.account_maps[bin_calc.bin_from_pubkey(&pubkey)].as_ref();
+            let new_entry = PreAllocatedAccountMapEntry::new(slot, account_info, storage, false);
+            match r_account_maps.insert_new_entry_if_missing_with_lock(pubkey, new_entry) {
+                InsertNewEntryResults::DidNotExist => info.num_did_not_exist += 1,
+                InsertNewEntryResults::Existed { other_slot, .. } => {
+                    let duplicates = other_slot
+                        .map(|other_slot| (other_slot, pubkey))
+                        .into_iter()
+                        .chain([(slot, pubkey)]);
+                    r_account_maps.startup_update_duplicates_from_in_memory_only(duplicates);
+                    info.num_existed_in_mem += 1;
+                }
+            }
+        }
+        items.clear();
+        info
     }
 
     /// use Vec<> because the internal vecs are already allocated per bin
@@ -790,11 +650,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     }
 
     /// Updates the primary index for `pubkey` at `new_slot` with `account_info`.
-    ///
-    /// Does NOT update the secondary indexes — callers that need that must update separately.
-    /// The primary and secondary indexes are not updated atomically, and a brief inconsistency is
-    /// acceptable: the secondary index is only consulted for `scan`, which is only supported on
-    /// frozen banks, and is never used as a source of truth for gets/stores.
     ///
     /// On return, the previous account info may be returned in `reclaims` depending on `reclaim`.
     pub fn upsert(
@@ -851,29 +706,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
         })
     }
 
-    /// Purges `inner_key` from each enabled secondary index
-    pub(crate) fn purge_secondary_indexes_by_inner_key_if(
-        &self,
-        inner_key: &Pubkey,
-        account_indexes: &AccountSecondaryIndexes,
-        should_remove: impl Fn() -> bool,
-    ) {
-        if account_indexes.contains(&AccountIndex::ProgramId) {
-            self.program_id_index
-                .remove_by_inner_key_if(inner_key, &should_remove);
-        }
-
-        if account_indexes.contains(&AccountIndex::SplTokenOwner) {
-            self.spl_token_owner_index
-                .remove_by_inner_key_if(inner_key, &should_remove);
-        }
-
-        if account_indexes.contains(&AccountIndex::SplTokenMint) {
-            self.spl_token_mint_index
-                .remove_by_inner_key_if(inner_key, &should_remove);
-        }
-    }
-
     /// Reclaims every entry older than the newest entry at or below the clean root.
     /// Each reclaim carries the slot of that newest entry.
     /// Returns true if the slot list was completely purged (is empty at the end).
@@ -907,10 +739,6 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> AccountsIndex<T, U> {
     /// Remove all older rooted entries for `pubkey` from the accounts index, pushing each
     /// removed entry into `reclaims`.
     /// Return true if this call removed the pubkey's entry from the accounts index.
-    ///
-    /// When secondary indexes are enabled and this returns true, callers must pass `pubkey` to
-    /// `AccountsDb::purge_secondary_indexes_for_dead_keys`, otherwise its secondary index
-    /// entries leak.
     #[must_use]
     pub fn clean_rooted_entries(
         &self,
@@ -966,78 +794,13 @@ pub(crate) enum Startup {
 }
 
 #[cfg(test)]
-pub(crate) mod test_utils {
-    use {
-        super::{AccountIndex, secondary::AccountSecondaryIndexes},
-        std::collections::HashSet,
-    };
-    pub fn program_id_index_enabled() -> AccountSecondaryIndexes {
-        let mut account_indexes = HashSet::new();
-        account_indexes.insert(AccountIndex::ProgramId);
-        AccountSecondaryIndexes {
-            indexes: account_indexes,
-            keys: None,
-        }
-    }
-    pub fn spl_token_mint_index_enabled() -> AccountSecondaryIndexes {
-        let mut account_indexes = HashSet::new();
-        account_indexes.insert(AccountIndex::SplTokenMint);
-        AccountSecondaryIndexes {
-            indexes: account_indexes,
-            keys: None,
-        }
-    }
-    pub fn spl_token_owner_index_enabled() -> AccountSecondaryIndexes {
-        let mut account_indexes = HashSet::new();
-        account_indexes.insert(AccountIndex::SplTokenOwner);
-        AccountSecondaryIndexes {
-            indexes: account_indexes,
-            keys: None,
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use {
         super::{bucket_map_holder::BucketMapHolder, *},
         crate::accounts_index::account_map_entry::AccountMapEntryMeta,
-        solana_account::AccountSharedData,
-        solana_pubkey::PUBKEY_BYTES,
-        spl_generic_token::{spl_token_ids, token::SPL_TOKEN_ACCOUNT_OWNER_OFFSET},
         std::collections::HashSet,
         test_case::test_matrix,
     };
-
-    enum SecondaryIndexTypes<'a> {
-        // We don't access the inner value, but we do use it for type checking during cmopilation.
-        #[allow(dead_code)]
-        RwLock(&'a SecondaryIndex<RwLockSecondaryIndexEntry>),
-    }
-
-    fn create_spl_token_mint_secondary_index_state() -> (usize, usize, AccountSecondaryIndexes) {
-        {
-            // Check that we're actually testing the correct variant
-            let index = AccountsIndex::<bool, bool>::default_for_tests();
-            let _type_check = SecondaryIndexTypes::RwLock(&index.spl_token_mint_index);
-        }
-
-        (0, PUBKEY_BYTES, test_utils::spl_token_mint_index_enabled())
-    }
-
-    fn create_spl_token_owner_secondary_index_state() -> (usize, usize, AccountSecondaryIndexes) {
-        {
-            // Check that we're actually testing the correct variant
-            let index = AccountsIndex::<bool, bool>::default_for_tests();
-            let _type_check = SecondaryIndexTypes::RwLock(&index.spl_token_owner_index);
-        }
-
-        (
-            SPL_TOKEN_ACCOUNT_OWNER_OFFSET,
-            SPL_TOKEN_ACCOUNT_OWNER_OFFSET + PUBKEY_BYTES,
-            test_utils::spl_token_owner_index_enabled(),
-        )
-    }
 
     #[test]
     fn test_get_empty() {
@@ -1052,52 +815,28 @@ mod tests {
         assert_eq!(num, 0);
     }
 
+    const UPSERT_RECLAIM_TEST_DEFAULT: UpsertReclaim = UpsertReclaim::ReclaimOldSlots;
+
     #[test]
-    fn test_secondary_index_include_exclude() {
-        let pk1 = Pubkey::new_unique();
-        let pk2 = Pubkey::new_unique();
-        let mut index = AccountSecondaryIndexes::default();
-
-        assert!(!index.contains(&AccountIndex::ProgramId));
-        index.indexes.insert(AccountIndex::ProgramId);
-        assert!(index.contains(&AccountIndex::ProgramId));
-        assert!(index.include_key(&pk1));
-        assert!(index.include_key(&pk2));
-
-        let exclude = false;
-        index.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [pk1].iter().cloned().collect::<HashSet<_>>(),
-            exclude,
-        });
-        assert!(index.include_key(&pk1));
-        assert!(!index.include_key(&pk2));
-
-        let exclude = true;
-        index.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [pk1].iter().cloned().collect::<HashSet<_>>(),
-            exclude,
-        });
-        assert!(!index.include_key(&pk1));
-        assert!(index.include_key(&pk2));
-
-        let exclude = true;
-        index.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [pk1, pk2].iter().cloned().collect::<HashSet<_>>(),
-            exclude,
-        });
-        assert!(!index.include_key(&pk1));
-        assert!(!index.include_key(&pk2));
-
-        let exclude = false;
-        index.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [pk1, pk2].iter().cloned().collect::<HashSet<_>>(),
-            exclude,
-        });
-        assert!(index.include_key(&pk1));
-        assert!(index.include_key(&pk2));
+    fn test_in_memory_index_without_flusher() {
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        assert_eq!(index.storage.storage.threads, 0);
+        let key = Pubkey::new_unique();
+        let mut reclaims = ReclaimsSlotList::new();
+        index.upsert(0, 0, &key, true, &mut reclaims, UPSERT_RECLAIM_TEST_DEFAULT);
+        assert!(index.contains_with(&key, &Ancestors::default()));
     }
 
-    const UPSERT_RECLAIM_TEST_DEFAULT: UpsertReclaim = UpsertReclaim::ReclaimOldSlots;
+    #[test]
+    fn test_disk_index_starts_configured_flushers() {
+        let config = AccountsIndexConfig {
+            index_limit: INDEX_LIMIT_THRESHOLD_FOR_TESTING,
+            num_flush_threads: NonZeroUsize::new(2),
+            ..ACCOUNTS_INDEX_CONFIG_FOR_TESTING
+        };
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
+        assert_eq!(index.storage.storage.threads, 2);
+    }
 
     #[test]
     fn test_insert_no_ancestors() {
@@ -1128,7 +867,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Accounts may only be stored once per slot:")]
-    fn test_insert_duplicates() {
+    fn test_insert_duplicates_disk_index() {
         let key = solana_pubkey::new_rand();
         let pubkey = &key;
         let slot = 0;
@@ -1136,7 +875,9 @@ mod tests {
         ancestors.insert(slot);
 
         let account_info = true;
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        let mut config = ACCOUNTS_INDEX_CONFIG_FOR_TESTING;
+        config.index_limit = INDEX_LIMIT_THRESHOLD_FOR_TESTING;
+        let index = AccountsIndex::<bool, bool>::new(&config, Arc::default());
         let account_info2: bool = !account_info;
         let mut items = vec![(*pubkey, account_info), (*pubkey, account_info2)];
         index.set_startup(Startup::Startup);
@@ -1533,9 +1274,9 @@ mod tests {
 
         let ancestors = Ancestors::from(vec![0]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 0);
-                assert!(account_info);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 0);
+                assert!(slot_list_item.info());
             })
             .unwrap();
 
@@ -1625,9 +1366,9 @@ mod tests {
 
         let ancestors = Ancestors::from(vec![0]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 0);
-                assert!(account_info);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 0);
+                assert!(slot_list_item.info());
             })
             .unwrap();
     }
@@ -1641,9 +1382,9 @@ mod tests {
         index.upsert(0, 0, &key, 1, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
         assert!(gc.is_empty());
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 0);
-                assert_eq!(account_info, 1);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 0);
+                assert_eq!(slot_list_item.info(), 1);
             })
             .unwrap();
 
@@ -1651,9 +1392,9 @@ mod tests {
         index.upsert(0, 0, &key, 0, &mut gc, UPSERT_RECLAIM_TEST_DEFAULT);
         assert_eq!(gc, ReclaimsSlotList::from([(0, 1)]));
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 0);
-                assert_eq!(account_info, 0);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 0);
+                assert_eq!(slot_list_item.info(), 0);
             })
             .unwrap();
     }
@@ -1669,16 +1410,16 @@ mod tests {
         index.upsert(1, 1, &key, false, &mut gc, UpsertReclaim::IgnoreReclaims);
         assert!(gc.is_empty());
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 0);
-                assert!(account_info);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 0);
+                assert!(slot_list_item.info());
             })
             .unwrap();
         let ancestors = Ancestors::from(vec![1]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 1);
-                assert!(!account_info);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 1);
+                assert!(!slot_list_item.info());
             })
             .unwrap();
     }
@@ -1701,9 +1442,9 @@ mod tests {
         assert_eq!(gc, ReclaimsSlotList::new());
         let ancestors = Ancestors::from(vec![max_root]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, 3);
-                assert!(account_info);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), 3);
+                assert!(slot_list_item.info());
             })
             .unwrap();
 
@@ -1715,7 +1456,7 @@ mod tests {
             |pubkey, index| {
                 if pubkey == &key {
                     found_key = true;
-                    assert_eq!(index, (&true, 3));
+                    assert_eq!((index.info(), index.slot()), (true, 3));
                 };
                 num += 1
             },
@@ -1868,83 +1609,53 @@ mod tests {
         );
     }
 
-    fn make_empty_token_account_data() -> Vec<u8> {
-        const SPL_TOKEN_INITIALIZED_OFFSET: usize = 108;
-        let mut data = vec![0; spl_generic_token::token::Account::get_packed_len()];
-        data[SPL_TOKEN_INITIALIZED_OFFSET] = 1;
-        data
+    #[test]
+    fn test_if_newest_and_then_newest_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
+
+        // slot 2 is the newest version, so `f` runs
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 2, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, Some(42));
+        assert!(called);
     }
 
-    fn run_test_purge_exact_secondary_index<
-        SecondaryIndexEntryType: SecondaryIndexEntry + Default + Sync + Send,
-    >(
-        index: &AccountsIndex<bool, bool>,
-        secondary_index: &SecondaryIndex<SecondaryIndexEntryType>,
-        key_start: usize,
-        key_end: usize,
-        secondary_indexes: &AccountSecondaryIndexes,
-    ) {
-        // No roots, should be no reclaims
-        let slots = vec![1, 2, 5, 9];
-        let index_key = Pubkey::new_unique();
-        let account_key = Pubkey::new_unique();
+    #[test]
+    fn test_if_newest_and_then_older_slot() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
+        index.upsert_simple_test(&key, 1, true);
+        index.upsert_simple_test(&key, 2, true);
 
-        let mut account_data = make_empty_token_account_data();
-        account_data[key_start..key_end].clone_from_slice(&(index_key.to_bytes()));
+        // slot 1 is older than slot 2, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
+    }
 
-        // Insert slots into secondary index
-        for slot in &slots {
-            index.upsert(
-                *slot,
-                *slot,
-                &account_key,
-                true,
-                &mut ReclaimsSlotList::new(),
-                UPSERT_RECLAIM_TEST_DEFAULT,
-            );
-            // Make sure these accounts are added to secondary index
-            index.update_secondary_indexes(
-                &account_key,
-                &AccountSharedData::create_from_existing_shared_data(
-                    0,
-                    Arc::new(account_data.to_vec()),
-                    spl_generic_token::token::id(),
-                    false,
-                    0,
-                ),
-                secondary_indexes,
-            );
-        }
+    #[test]
+    fn test_if_newest_and_then_absent_pubkey() {
+        let key = Pubkey::new_unique();
+        let index = AccountsIndex::<bool, bool>::default_for_tests();
 
-        // Only one top level index entry exists
-        assert_eq!(secondary_index.index.get(&index_key).unwrap().len(), 1);
-
-        // In the reverse index, one account maps across multiple slots
-        // to the same top level key
-        assert_eq!(
-            secondary_index
-                .reverse_index
-                .get(&account_key)
-                .unwrap()
-                .value()
-                .read()
-                .unwrap()
-                .len(),
-            1
-        );
-
-        index.purge_exact(
-            &account_key,
-            slots.into_iter().collect::<HashSet<Slot>>(),
-            &mut ReclaimsSlotList::new(),
-        );
-
-        let pubkeys = index.handle_dead_keys(&[account_key]);
-        for pubkey in pubkeys {
-            index.purge_secondary_indexes_by_inner_key_if(&pubkey, secondary_indexes, || true);
-        }
-        assert!(secondary_index.index.is_empty());
-        assert!(secondary_index.reverse_index.is_empty());
+        // `key` is not in the index, so `f` does not run
+        let mut called = false;
+        let result = index.if_newest_and_then(&key, 1, || {
+            called = true;
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called);
     }
 
     #[test]
@@ -1999,47 +1710,20 @@ mod tests {
         // Verify that the item added is in in the slot list
         let ancestors = Ancestors::from(vec![reclaim_slot]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, reclaim_slot);
-                assert_eq!(account_info, account_value);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), reclaim_slot);
+                assert_eq!(slot_list_item.info(), account_value);
             })
             .unwrap();
 
         // Verify that the newer item remains in the slot list
         let ancestors = Ancestors::from(vec![reclaim_slot + 1]);
         index
-            .get_with_and_then(&key, &ancestors, false, |(slot, account_info)| {
-                assert_eq!(slot, reclaim_slot + 1);
-                assert_eq!(account_info, account_value + 1);
+            .get_with_and_then(&key, &ancestors, false, |slot_list_item| {
+                assert_eq!(slot_list_item.slot(), reclaim_slot + 1);
+                assert_eq!(slot_list_item.info(), account_value + 1);
             })
             .unwrap();
-    }
-
-    #[test]
-    fn test_purge_exact_spl_token_mint_secondary_index() {
-        let (key_start, key_end, secondary_indexes) = create_spl_token_mint_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        run_test_purge_exact_secondary_index(
-            &index,
-            &index.spl_token_mint_index,
-            key_start,
-            key_end,
-            &secondary_indexes,
-        );
-    }
-
-    #[test]
-    fn test_purge_exact_spl_token_owner_secondary_index() {
-        let (key_start, key_end, secondary_indexes) =
-            create_spl_token_owner_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        run_test_purge_exact_secondary_index(
-            &index,
-            &index.spl_token_owner_index,
-            key_start,
-            key_end,
-            &secondary_indexes,
-        );
     }
 
     #[test]
@@ -2123,351 +1807,6 @@ mod tests {
         );
     }
 
-    fn check_secondary_index_mapping_correct<SecondaryIndexEntryType>(
-        secondary_index: &SecondaryIndex<SecondaryIndexEntryType>,
-        secondary_index_keys: &[Pubkey],
-        account_key: &Pubkey,
-    ) where
-        SecondaryIndexEntryType: SecondaryIndexEntry + Default + Sync + Send,
-    {
-        // Check secondary index has unique mapping from secondary index key
-        // to the account key and slot
-        for secondary_index_key in secondary_index_keys {
-            assert_eq!(secondary_index.index.len(), secondary_index_keys.len());
-            let account_key_map = secondary_index.get(secondary_index_key);
-            assert_eq!(account_key_map.len(), 1);
-            assert_eq!(account_key_map, vec![*account_key]);
-        }
-        // Check reverse index contains all of the `secondary_index_keys`
-        let secondary_index_key_map = secondary_index.reverse_index.get(account_key).unwrap();
-        assert_eq!(
-            &*secondary_index_key_map.value().read().unwrap(),
-            secondary_index_keys
-        );
-    }
-
-    fn run_test_spl_token_secondary_indexes<
-        SecondaryIndexEntryType: SecondaryIndexEntry + Default + Sync + Send,
-    >(
-        token_id: &Pubkey,
-        index: &AccountsIndex<bool, bool>,
-        secondary_index: &SecondaryIndex<SecondaryIndexEntryType>,
-        key_start: usize,
-        key_end: usize,
-        secondary_indexes: &AccountSecondaryIndexes,
-    ) {
-        let mut secondary_indexes = secondary_indexes.clone();
-        let account_key = Pubkey::new_unique();
-        let index_key = Pubkey::new_unique();
-        let mut account_data = make_empty_token_account_data();
-        account_data[key_start..key_end].clone_from_slice(&(index_key.to_bytes()));
-
-        // Wrong program id
-        index.upsert(
-            0,
-            0,
-            &account_key,
-            true,
-            &mut ReclaimsSlotList::new(),
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data.to_vec()),
-                Pubkey::default(),
-                false,
-                0,
-            ),
-            &secondary_indexes,
-        );
-        assert!(secondary_index.index.is_empty());
-        assert!(secondary_index.reverse_index.is_empty());
-
-        // Wrong account data size
-        index.upsert(
-            0,
-            0,
-            &account_key,
-            true,
-            &mut ReclaimsSlotList::new(),
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data[1..].to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            &secondary_indexes,
-        );
-        assert!(secondary_index.index.is_empty());
-        assert!(secondary_index.reverse_index.is_empty());
-
-        secondary_indexes.keys = None;
-
-        // Just right. Inserting the same index multiple times should be ok
-        for _ in 0..2 {
-            index.update_secondary_indexes(
-                &account_key,
-                &AccountSharedData::create_from_existing_shared_data(
-                    0,
-                    Arc::new(account_data.to_vec()),
-                    *token_id,
-                    false,
-                    0,
-                ),
-                &secondary_indexes,
-            );
-            check_secondary_index_mapping_correct(secondary_index, &[index_key], &account_key);
-        }
-
-        // included
-        assert!(!secondary_index.index.is_empty());
-        assert!(!secondary_index.reverse_index.is_empty());
-
-        secondary_indexes.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [index_key].iter().cloned().collect::<HashSet<_>>(),
-            exclude: false,
-        });
-        secondary_index.index.clear();
-        secondary_index.reverse_index.clear();
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data.to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            &secondary_indexes,
-        );
-        assert!(!secondary_index.index.is_empty());
-        assert!(!secondary_index.reverse_index.is_empty());
-        check_secondary_index_mapping_correct(secondary_index, &[index_key], &account_key);
-
-        // not-excluded
-        secondary_indexes.keys = Some(AccountSecondaryIndexesIncludeExclude {
-            keys: [].iter().cloned().collect::<HashSet<_>>(),
-            exclude: true,
-        });
-        secondary_index.index.clear();
-        secondary_index.reverse_index.clear();
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data.to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            &secondary_indexes,
-        );
-        assert!(!secondary_index.index.is_empty());
-        assert!(!secondary_index.reverse_index.is_empty());
-        check_secondary_index_mapping_correct(secondary_index, &[index_key], &account_key);
-
-        secondary_indexes.keys = None;
-
-        index.slot_list_mut(&account_key, |slot_list| slot_list.clear());
-
-        // Everything should be deleted
-        let pubkeys = index.handle_dead_keys(&[account_key]);
-        for pubkey in pubkeys {
-            index.purge_secondary_indexes_by_inner_key_if(&pubkey, &secondary_indexes, || true);
-        }
-        assert!(secondary_index.index.is_empty());
-        assert!(secondary_index.reverse_index.is_empty());
-    }
-
-    #[test]
-    fn test_spl_token_mint_secondary_index() {
-        let (key_start, key_end, secondary_indexes) = create_spl_token_mint_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        for token_id in &spl_token_ids() {
-            run_test_spl_token_secondary_indexes(
-                token_id,
-                &index,
-                &index.spl_token_mint_index,
-                key_start,
-                key_end,
-                &secondary_indexes,
-            );
-        }
-    }
-
-    #[test]
-    fn test_spl_token_owner_secondary_index() {
-        let (key_start, key_end, secondary_indexes) =
-            create_spl_token_owner_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        for token_id in &spl_token_ids() {
-            run_test_spl_token_secondary_indexes(
-                token_id,
-                &index,
-                &index.spl_token_owner_index,
-                key_start,
-                key_end,
-                &secondary_indexes,
-            );
-        }
-    }
-
-    fn run_test_secondary_indexes_same_slot_and_forks<
-        SecondaryIndexEntryType: SecondaryIndexEntry + Default + Sync + Send,
-    >(
-        token_id: &Pubkey,
-        index: &AccountsIndex<bool, bool>,
-        secondary_index: &SecondaryIndex<SecondaryIndexEntryType>,
-        index_key_start: usize,
-        index_key_end: usize,
-        secondary_indexes: &AccountSecondaryIndexes,
-    ) {
-        let account_key = Pubkey::new_unique();
-        let secondary_key1 = Pubkey::new_unique();
-        let secondary_key2 = Pubkey::new_unique();
-        let slot = 1;
-        let mut account_data1 = make_empty_token_account_data();
-        account_data1[index_key_start..index_key_end]
-            .clone_from_slice(&(secondary_key1.to_bytes()));
-        let mut account_data2 = make_empty_token_account_data();
-        account_data2[index_key_start..index_key_end]
-            .clone_from_slice(&(secondary_key2.to_bytes()));
-
-        // First write one mint index
-        index.upsert(
-            slot,
-            slot,
-            &account_key,
-            true,
-            &mut ReclaimsSlotList::new(),
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data1.to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            secondary_indexes,
-        );
-
-        // Now write a different mint index for the same account
-        index.upsert(
-            slot,
-            slot,
-            &account_key,
-            true,
-            &mut ReclaimsSlotList::new(),
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data2.to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            secondary_indexes,
-        );
-
-        // Both pubkeys will now be present in the index
-        check_secondary_index_mapping_correct(
-            secondary_index,
-            &[secondary_key1, secondary_key2],
-            &account_key,
-        );
-
-        // If a later slot also introduces secondary_key1, then it should still exist in the index
-        let later_slot = slot + 1;
-        index.upsert(
-            later_slot,
-            later_slot,
-            &account_key,
-            true,
-            &mut ReclaimsSlotList::new(),
-            UPSERT_RECLAIM_TEST_DEFAULT,
-        );
-        index.update_secondary_indexes(
-            &account_key,
-            &AccountSharedData::create_from_existing_shared_data(
-                0,
-                Arc::new(account_data1.to_vec()),
-                *token_id,
-                false,
-                0,
-            ),
-            secondary_indexes,
-        );
-        assert_eq!(secondary_index.get(&secondary_key1), vec![account_key]);
-
-        // If we set a root at `later_slot`, and clean, then even though the account with secondary_key1
-        // was outdated by the update in the later slot, the primary account key is still alive,
-        // so both secondary keys will still be kept alive.
-        let _ =
-            index.clean_rooted_entries(&account_key, &mut ReclaimsWithNewestSlot::new(), Slot::MAX);
-
-        check_secondary_index_mapping_correct(
-            secondary_index,
-            &[secondary_key1, secondary_key2],
-            &account_key,
-        );
-
-        // Removing the remaining entry for this pubkey in the index should mark the
-        // pubkey as dead and finally remove all the secondary indexes
-        let mut reclaims = ReclaimsSlotList::new();
-        index.purge_exact(&account_key, later_slot, &mut reclaims);
-        let pubkeys = index.handle_dead_keys(&[account_key]);
-        for pubkey in pubkeys {
-            index.purge_secondary_indexes_by_inner_key_if(&pubkey, secondary_indexes, || true);
-        }
-        assert!(secondary_index.index.is_empty());
-        assert!(secondary_index.reverse_index.is_empty());
-    }
-
-    #[test]
-    fn test_spl_token_mint_secondary_index_same_slot_and_forks() {
-        let (key_start, key_end, account_index) = create_spl_token_mint_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        for token_id in &spl_token_ids() {
-            run_test_secondary_indexes_same_slot_and_forks(
-                token_id,
-                &index,
-                &index.spl_token_mint_index,
-                key_start,
-                key_end,
-                &account_index,
-            );
-        }
-    }
-
-    #[test]
-    fn test_rwlock_secondary_index_same_slot_and_forks() {
-        let (key_start, key_end, account_index) = create_spl_token_owner_secondary_index_state();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-        for token_id in &spl_token_ids() {
-            run_test_secondary_indexes_same_slot_and_forks(
-                token_id,
-                &index,
-                &index.spl_token_owner_index,
-                key_start,
-                key_end,
-                &account_index,
-            );
-        }
-    }
-
     impl IndexValue for bool {}
     impl IndexValue for u64 {}
     impl DiskIndexValue for bool {}
@@ -2538,13 +1877,5 @@ mod tests {
         assert_eq!(gc, ReclaimsWithNewestSlot::from([((slot1, value), slot2)]));
         // The slot1 entry was removed at reclaim, leaving only the slot2 entry in the slot list
         assert_eq!(index.slot_list_len(&key), 1);
-    }
-
-    #[test]
-    fn test_handle_dead_keys_return() {
-        let key = solana_pubkey::new_rand();
-        let index = AccountsIndex::<bool, bool>::default_for_tests();
-
-        assert_eq!(index.handle_dead_keys(&[key]), vec![key]);
     }
 }

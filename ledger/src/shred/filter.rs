@@ -3,17 +3,18 @@
 
 use {
     super::{
-        DATA_SHREDS_PER_FEC_BLOCK, Error, Payload, Shred, ShredFetchStats, ShredFlags, ShredType,
-        ShredVariant, layout, merkle,
+        Error, Payload, Shred, ShredFetchStats, ShredFlags, ShredType, ShredVariant, layout,
+        merkle::{self, ErasureBatch},
     },
     crate::blockstore,
     agave_feature_set as feature_set,
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
+    agave_worker_pool::WorkerPool,
     solana_clock::Slot,
     solana_epoch_schedule::EpochSchedule,
     solana_perf::packet::BytesPacket,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
-    solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
     std::{
         sync::{
             Arc,
@@ -22,6 +23,14 @@ use {
         time::{Duration, Instant},
     },
 };
+
+/// Shreds further ahead of root than this are dropped.
+///
+/// A node lagging further behind the cluster than this cannot catch up via repair and has to
+/// restart from a fresh snapshot. Also used as the cert admission bound in bls-sigverify so
+/// that blocks with admitted certs can always be repaired.
+/// At time of writing, this is 100 minutes.
+pub const MAX_SHRED_SLOT_DISTANCE_FROM_ROOT: Slot = 30_000;
 
 /// Per-slot shred index limits used by bank-aware shred filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,10 +189,19 @@ pub struct ShredFilterContext {
     // is refreshed together with `shred_limit_context`.
     enforce_correct_proof_size_from: Option<Slot>,
 
+    // Earliest shred slot for which SIMD-0504 `stricter_shred_validation` is
+    // effective, or None while the feature is inactive.
+    stricter_shred_validation_from: Option<Slot>,
+
     pub stats: ShredFetchStats,
 }
 
 impl ShredFilterContext {
+    /// First slot that requires SIMD-0504 validation, if the root bank has activated the feature.
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
+        self.stricter_shred_validation_from
+    }
+
     pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         Self::new_with_turbine_mode(root_bank, shred_version, None)
     }
@@ -194,7 +212,7 @@ impl ShredFilterContext {
         turbine_mode: Option<TurbineMode>,
     ) -> Self {
         let root = root_bank.slot();
-        let max_slot = max_shred_slot(root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+        let max_slot = max_shred_slot(root);
         let cached_turbine_mode = turbine_mode
             .as_ref()
             .map(TurbineMode::get)
@@ -209,6 +227,10 @@ impl ShredFilterContext {
             cached_turbine_mode,
             enforce_correct_proof_size_from: feature_first_effective_slot(
                 &feature_set::enforce_correct_proof_size::id(),
+                &root_bank,
+            ),
+            stricter_shred_validation_from: feature_first_effective_slot(
+                &feature_set::stricter_shred_validation::id(),
                 &root_bank,
             ),
             shred_limit_context: ShredLimitContext::new(root_bank),
@@ -227,16 +249,26 @@ impl ShredFilterContext {
         if self.last_updated.elapsed().as_nanos() > root_bank.ns_per_slot {
             self.last_updated = Instant::now();
             self.root = root_bank.slot();
-            self.max_slot =
-                max_shred_slot(self.root, root_bank.get_slots_in_epoch(root_bank.epoch()));
+            self.max_slot = max_shred_slot(self.root);
             debug_assert!(self.root < self.max_slot);
 
             self.enforce_correct_proof_size_from = feature_first_effective_slot(
                 &feature_set::enforce_correct_proof_size::id(),
                 &root_bank,
             );
+            self.stricter_shred_validation_from = feature_first_effective_slot(
+                &feature_set::stricter_shred_validation::id(),
+                &root_bank,
+            );
             self.shred_limit_context = ShredLimitContext::new(root_bank);
         }
+    }
+
+    /// Returns true if SIMD-0504 `stricter_shred_validation` is effective for
+    /// shreds of the given slot.
+    pub(crate) fn is_stricter_shred_validation_active(&self, slot: Slot) -> bool {
+        self.stricter_shred_validation_from
+            .is_some_and(|first_slot| slot >= first_slot)
     }
 
     fn shred_limits(&self, slot: Slot) -> ShredLimits {
@@ -337,6 +369,19 @@ impl ShredFilterContext {
                     self.stats.misaligned_erasure_config += 1;
                     return true;
                 }
+
+                // SIMD-0504: coding shred indices start at fec_set_index, so
+                // the position in the coding batch is fixed by the index.
+                let Ok(position) = layout::get_position(shred) else {
+                    self.stats.erasure_config_bad_deserialize += 1;
+                    return true;
+                };
+                if index.checked_sub(fec_set_index) != Some(u32::from(position)) {
+                    self.stats.misaligned_coding_position += 1;
+                    if self.is_stricter_shred_validation_active(slot) {
+                        return true;
+                    }
+                }
             }
             ShredType::Data => {
                 if !shred_limits.is_data_index_in_bounds(index) {
@@ -357,9 +402,13 @@ impl ShredFilterContext {
                 }
 
                 let Ok(shred_flags) = layout::get_flags(shred) else {
-                    self.stats.shred_flags_bad_deserialize += 1;
+                    self.stats.invalid_shred_flags += 1;
                     return true;
                 };
+                if !shred_flags.is_valid() {
+                    self.stats.invalid_shred_flags += 1;
+                    return true;
+                }
 
                 let expected_data_complete_index = fec_set_index
                     .checked_add(DATA_SHREDS_PER_FEC_BLOCK as u32)
@@ -462,15 +511,8 @@ fn first_effective_shred_slot(feature_slot: Slot, epoch_schedule: &EpochSchedule
 }
 
 /// The maximum shred slot we allow for ingest given a current `root` slot.
-fn max_shred_slot(root: Slot, slots_per_epoch: Slot) -> Slot {
-    // When running with very short epochs (e.g. for testing), we want to avoid
-    // filtering out shreds that we actually need. This value was chosen empirically
-    // because it's large enough to protect against observed short epoch problems
-    // while being small enough to keep the overhead small on deduper, blockstore,
-    // etc.
-    const MAX_SHRED_DISTANCE_MINIMUM: Slot = 500;
-    // Allow shreds up to half an epoch into the future to support catching up to the tip of the cluster.
-    root.saturating_add(MAX_SHRED_DISTANCE_MINIMUM.max(slots_per_epoch / 2))
+fn max_shred_slot(root: Slot) -> Slot {
+    root.saturating_add(MAX_SHRED_SLOT_DISTANCE_FROM_ROOT)
 }
 
 /// Returns true if `index` and `fec_set_index` are valid under the assumption that
@@ -499,30 +541,84 @@ fn check_last_data_shred_index(index: u32) -> bool {
 
 /// Holds the context to perform filtering on shred recovery
 pub struct ShredRecoveryContext {
-    /// Sender to retransmit the recovered shreds
-    retransmit_sender: EvictingSender<Vec<Payload>>,
     /// Used for filtering recovered shreds
     shred_filter_ctx: ShredFilterContext,
+    /// Scratch space for the parity check of erasure batches, reused across
+    /// recoveries.
+    parity_buffer: Vec<u8>,
+}
+
+/// Maximum number of shreds sent to retransmit workers in one job.
+///
+/// Heavy-load measurements showed sigverify at ~5us/shred and retransmit at
+/// ~18us/shred. Splitting the typical 64-shred sigverify output into four
+/// retransmit jobs gives the worker pool enough parallelism to keep up.
+pub const RETRANSMIT_SHRED_BATCH_SIZE: usize = 16;
+
+pub type ShredBatch = Vec<Payload>;
+/// Shared retransmit pool. Its last owner drains queued jobs and joins the workers.
+pub type RetransmitSender = Arc<WorkerPool<ShredBatch>>;
+
+/// Creates a retransmit sender whose single worker discards submitted shreds.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn new_dummy_retransmit_sender() -> RetransmitSender {
+    use {agave_worker_pool::WorkerPoolConfig, std::num::NonZeroUsize};
+
+    let config = WorkerPoolConfig::new("solTestRetrans", NonZeroUsize::MIN);
+    Arc::new(WorkerPool::spawn(config, |_| |_| {}).unwrap())
+}
+
+/// Creates a retransmit pool that forwards jobs to a bounded test receiver.
+/// Drop the sender before inspecting all jobs so the worker has finished forwarding them.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn new_test_retransmit_sender() -> (RetransmitSender, crossbeam_channel::Receiver<ShredBatch>) {
+    use {agave_worker_pool::WorkerPoolConfig, std::num::NonZeroUsize};
+
+    let (sender, receiver) = crossbeam_channel::bounded(1024);
+    let mut config = WorkerPoolConfig::new("solTestRetrans", NonZeroUsize::MIN);
+    config.job_queue_capacity = NonZeroUsize::new(1024).unwrap();
+    let pool = WorkerPool::spawn(config, move |_| {
+        let sender = sender.clone();
+        move |shreds| sender.try_send(shreds).unwrap()
+    })
+    .unwrap();
+    (Arc::new(pool), receiver)
 }
 
 impl ShredRecoveryContext {
-    pub fn new(
-        retransmit_sender: EvictingSender<Vec<Payload>>,
-        root_bank: Arc<Bank>,
-        shred_version: u16,
-    ) -> Self {
+    pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         let shred_filter_ctx = ShredFilterContext::new(root_bank, shred_version);
         Self {
-            retransmit_sender,
             shred_filter_ctx,
+            parity_buffer: Vec::new(),
         }
     }
 
     /// Periodically (no more than once per slot) update the context used for filtering
-    /// recovered shreds. This is not latency sensitive as feature flags and slot filtering windows
-    /// have an epoch order tolerance
+    /// recovered shreds. This is not latency sensitive as feature flags have an epoch order
+    /// tolerance and the slot filtering window spans [`MAX_SHRED_SLOT_DISTANCE_FROM_ROOT`] slots.
     pub fn maybe_update(&mut self, root_bank: Arc<Bank>) {
         self.shred_filter_ctx.maybe_update(root_bank);
+    }
+
+    /// Returns true if SIMD-0504 `stricter_shred_validation` is effective for
+    /// shreds of the given slot.
+    pub(crate) fn is_stricter_shred_validation_active(&self, slot: Slot) -> bool {
+        self.shred_filter_ctx
+            .is_stricter_shred_validation_active(slot)
+    }
+
+    /// Returns the first slot for which SIMD-0504 `stricter_shred_validation`
+    /// is effective.
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
+        self.shred_filter_ctx.stricter_shred_validation_from
+    }
+
+    /// Apply the activation known by an insertion task to this worker's filters.
+    /// The worker can receive the task before it refreshes its own root bank.
+    pub(crate) fn require_stricter_shred_validation(&mut self, slot: Slot) {
+        let first_slot = &mut self.shred_filter_ctx.stricter_shred_validation_from;
+        *first_slot = Some(first_slot.unwrap_or(slot).min(slot));
     }
 
     /// Submit stats at most every two seconds
@@ -532,51 +628,96 @@ impl ShredRecoveryContext {
     }
 
     /// Recover shreds and apply filtering to the recovered shreds
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn recover<T: IntoIterator<Item = Shred>>(
         &mut self,
         shreds: T,
         recovered_shreds: &mut Vec<Payload>,
         recovered_data_shreds: &mut Vec<Shred>,
     ) -> Result<(), Error> {
+        let batch = self.rebuild_erasure_batch(shreds)?;
+        let shreds = self.check_recovered_shreds(batch);
+        Self::collect_recovered_shreds(shreds, recovered_shreds, recovered_data_shreds);
+        Ok(())
+    }
+
+    /// Rebuild the whole erasure batch from the given shreds, after applying
+    /// filtering to them.
+    ///
+    /// The leader signs the Merkle root of the erasure batch, so the same signature
+    /// is valid for every shred. For recovered shreds the signature is copied from shreds
+    /// which were received from turbine (or repair) and are already sig-verified. It
+    /// verifies for recovered shreds too, because rebuilding checks that the Merkle tree
+    /// of the erasure batch yields the same Merkle root.
+    ///
+    /// Once SIMD-0504 is active, received shreds may carry different signatures
+    /// over the same Merkle root.
+    pub(crate) fn rebuild_erasure_batch<T: IntoIterator<Item = Shred>>(
+        &mut self,
+        shreds: T,
+    ) -> Result<ErasureBatch, Error> {
         let shreds: Vec<_> = shreds
             .into_iter()
             .filter(|shred| !self.shred_filter_ctx.should_discard_shred(shred.payload()))
             .collect();
+        let must_match_signatures = !shreds
+            .first()
+            .is_some_and(|shred| self.is_stricter_shred_validation_active(shred.slot()));
 
-        // With Merkle shreds, leader signs the Merkle root of the erasure batch
-        // and all shreds within the same erasure batch have the same signature.
-        // For recovered shreds, the (unique) signature is copied from shreds which
-        // were received from turbine (or repair) and are already sig-verified.
-        // The same signature also verifies for recovered shreds because when
-        // reconstructing the Merkle tree for the erasure batch, we will obtain the
-        // same Merkle root.
-        let shreds = merkle::recover(shreds)?;
-        shreds
-            .filter_map(|shred| shred.ok())
-            .filter(|shred| !self.should_discard_shred(shred))
-            .for_each(|shred| {
-                // All shreds should be retransmitted, but because there are no
-                // more missing data shreds in the erasure batch, coding shreds
-                // are not stored in blockstore.
-                match shred.shred_type() {
-                    ShredType::Code => {
-                        // Don't need Arc overhead here!
-                        recovered_shreds.push(shred.into_payload());
-                    }
-                    ShredType::Data => {
-                        // Verify that the cloning is cheap here.
-                        recovered_shreds.push(shred.payload().clone());
-                        recovered_data_shreds.push(shred);
-                    }
-                }
-            });
-        Ok(())
+        merkle::rebuild_erasure_batch_with_buffer(
+            shreds,
+            must_match_signatures,
+            &mut self.parity_buffer,
+        )
     }
-    /// Send recovered shreds for retransmit
-    pub fn try_retransmit_shreds(&self, recovered_shreds: Vec<Payload>) {
-        if !recovered_shreds.is_empty() {
-            let _ = self.retransmit_sender.try_send(recovered_shreds);
+
+    /// Checks the reconstructed shreds of the erasure batch.
+    ///
+    /// Yields `Err(())` in place of each reconstructed shred which fails filtering.
+    pub(crate) fn check_recovered_shreds(
+        &mut self,
+        batch: ErasureBatch,
+    ) -> impl Iterator<Item = Result<Shred, ()>> + '_ {
+        batch.into_recovered().map(|shred| {
+            if self.should_discard_shred(&shred) {
+                Err(())
+            } else {
+                Ok(shred)
+            }
+        })
+    }
+
+    /// Collect checked reconstructed shreds for retransmit and blockstore
+    /// insertion, skipping the ones which failed the checks.
+    ///
+    /// Returns true if any of the shreds failed the checks.
+    pub(crate) fn collect_recovered_shreds(
+        shreds: impl IntoIterator<Item = Result<Shred, ()>>,
+        recovered_shreds: &mut Vec<Payload>,
+        recovered_data_shreds: &mut Vec<Shred>,
+    ) -> bool {
+        let mut invalid_shreds_found = false;
+        for shred in shreds {
+            let Ok(shred) = shred else {
+                invalid_shreds_found = true;
+                continue;
+            };
+            // All shreds should be retransmitted, but because there are no
+            // more missing data shreds in the erasure batch, coding shreds
+            // are not stored in blockstore.
+            match shred.shred_type() {
+                ShredType::Code => {
+                    // Don't need Arc overhead here!
+                    recovered_shreds.push(shred.into_payload());
+                }
+                ShredType::Data => {
+                    // Verify that the cloning is cheap here.
+                    recovered_shreds.push(shred.payload().clone());
+                    recovered_data_shreds.push(shred);
+                }
+            }
         }
+        invalid_shreds_found
     }
 
     /// Apply filtering rules to recovered shreds.
@@ -590,8 +731,8 @@ mod tests {
     use {
         super::{
             super::{
-                OFFSET_OF_SHRED_VARIANT, PROOF_ENTRIES_FOR_32_32_BATCH, Shred,
-                make_merkle_shreds_for_tests, override_proof_size,
+                PROOF_ENTRIES_FOR_32_32_BATCH, Shred, make_merkle_shreds_for_tests,
+                override_proof_size,
             },
             *,
         },
@@ -599,21 +740,32 @@ mod tests {
             genesis_utils::create_genesis_config,
             shred::{MAX_CODE_SHREDS_PER_SLOT, tests::*},
         },
-        assert_matches::assert_matches,
+        agave_shred_wire_format::constants::{
+            CODING_SHREDS_PER_FEC_BLOCK, OFFSET_OF_DATA_SIZE, OFFSET_OF_FEC_SET_INDEX,
+            OFFSET_OF_FLAGS, OFFSET_OF_INDEX, OFFSET_OF_NUM_DATA_SHREDS, OFFSET_OF_VARIANT,
+        },
         itertools::Itertools,
+        solana_clock::DEFAULT_NS_PER_TICK_400_MS,
+        solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
-        solana_perf::packet::{BytesPacket, Packet, PacketFlags},
+        solana_perf::packet::{BytesPacket, PacketFlags},
         solana_runtime::{
             bank::Bank,
             slot_params::{slot_time_feature_gates, slot_time_feature_ids},
         },
+        solana_signer::Signer,
         std::{
+            assert_matches,
             io::{Cursor, Seek, SeekFrom, Write},
             sync::Arc,
             time::Duration,
         },
         test_case::test_case,
     };
+
+    fn to_packet(payload: &[u8]) -> BytesPacket {
+        BytesPacket::from_bytes(None, payload.to_vec())
+    }
 
     fn new_test_bank(slot: Slot) -> Arc<Bank> {
         let genesis_config = create_genesis_config(1).genesis_config;
@@ -642,7 +794,9 @@ mod tests {
         activate: impl IntoIterator<Item = Pubkey>,
         deactivate: impl IntoIterator<Item = Pubkey>,
     ) -> Arc<Bank> {
-        let genesis_config = create_genesis_config(1).genesis_config;
+        let mut genesis_config = create_genesis_config(1).genesis_config;
+        genesis_config.poh_config.target_tick_duration =
+            Duration::from_nanos(DEFAULT_NS_PER_TICK_400_MS);
         let mut root_bank = Bank::new_for_tests(&genesis_config);
         deactivate_slot_time_features(&mut root_bank);
         for feature_id in activate {
@@ -693,133 +847,124 @@ mod tests {
         let root_bank = new_test_bank(0);
         let parent_exceeded_root_bank = new_test_bank(parent_slot + 1);
         let slot_root_bank = new_test_bank(slot);
-        let mut packet = Packet::default();
+        let mut payload = shreds[0].payload().to_vec();
 
         {
-            let shred = shreds.first().unwrap();
-            assert_eq!(shred.shred_type(), ShredType::Data);
-            shred.copy_to_packet(&mut packet);
+            assert_eq!(shreds[0].shred_type(), ShredType::Data);
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(!shred_filter_context.should_discard_packet(&to_packet(&payload)));
         }
         {
-            let mut packet = packet.clone();
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            packet.meta_mut().size = OFFSET_OF_SHRED_VARIANT;
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = to_packet(&payload[..OFFSET_OF_VARIANT]);
+            assert!(shred_filter_context.should_discard_packet(&packet));
             assert_eq!(shred_filter_context.stats.index_overrun, 1);
 
-            packet.meta_mut().size = OFFSET_OF_SHRED_INDEX;
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = to_packet(&payload[..OFFSET_OF_INDEX]);
+            assert!(shred_filter_context.should_discard_packet(&packet));
             assert_eq!(shred_filter_context.stats.index_overrun, 2);
 
-            packet.meta_mut().size = OFFSET_OF_SHRED_INDEX + 1;
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = to_packet(&payload[..OFFSET_OF_INDEX + 1]);
+            assert!(shred_filter_context.should_discard_packet(&packet));
             assert_eq!(shred_filter_context.stats.index_overrun, 3);
 
-            packet.meta_mut().size = OFFSET_OF_SHRED_INDEX + SIZE_OF_SHRED_INDEX - 1;
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = to_packet(&payload[..OFFSET_OF_INDEX + SIZE_OF_SHRED_INDEX - 1]);
+            assert!(shred_filter_context.should_discard_packet(&packet));
             assert_eq!(shred_filter_context.stats.index_overrun, 4);
 
-            packet.meta_mut().size = OFFSET_OF_SHRED_INDEX + SIZE_OF_SHRED_INDEX + 2;
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = to_packet(&payload[..OFFSET_OF_INDEX + SIZE_OF_SHRED_INDEX + 2]);
+            assert!(shred_filter_context.should_discard_packet(&packet));
             assert_eq!(shred_filter_context.stats.index_overrun, 5);
         }
         {
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version.wrapping_add(1));
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.shred_version_mismatch, 1);
         }
         {
             let mut shred_filter_context =
                 ShredFilterContext::new(parent_exceeded_root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.slot_out_of_range, 1);
         }
         {
             let parent_offset = 0u16;
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor.seek(SeekFrom::Start(83)).unwrap();
                 cursor.write_all(&parent_offset.to_le_bytes()).unwrap();
             }
-            assert_eq!(
-                layout::get_parent_offset(packet.data(..).unwrap()),
-                Some(parent_offset)
-            );
+            assert_eq!(layout::get_parent_offset(&payload), Some(parent_offset));
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.slot_out_of_range, 1);
         }
         {
             let parent_offset = u16::try_from(slot + 1).unwrap();
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor.seek(SeekFrom::Start(83)).unwrap();
                 cursor.write_all(&parent_offset.to_le_bytes()).unwrap();
             }
-            assert_eq!(
-                layout::get_parent_offset(packet.data(..).unwrap()),
-                Some(parent_offset)
-            );
+            assert_eq!(layout::get_parent_offset(&payload), Some(parent_offset));
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.bad_parent_offset, 1);
         }
         {
             let index = u32::MAX - 10;
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor
-                    .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                    .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                     .unwrap();
                 cursor.write_all(&index.to_le_bytes()).unwrap();
             }
-            assert_eq!(layout::get_index(packet.data(..).unwrap()), Some(index));
+            assert_eq!(layout::get_index(&payload), Some(index));
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.index_out_of_bounds, 1);
         }
 
         {
             let shred = shreds.last().unwrap();
             assert_eq!(shred.shred_type(), ShredType::Code);
-            shreds.last().unwrap().copy_to_packet(&mut packet);
+            payload = shred.payload().to_vec();
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(!shred_filter_context.should_discard_packet(&to_packet(&payload)));
         }
         {
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version.wrapping_add(1));
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.shred_version_mismatch, 1);
         }
         {
             let mut shred_filter_context =
                 ShredFilterContext::new(slot_root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.slot_out_of_range, 1);
         }
         {
             let index = u32::try_from(MAX_CODE_SHREDS_PER_SLOT).unwrap();
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor
-                    .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                    .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                     .unwrap();
                 cursor.write_all(&index.to_le_bytes()).unwrap();
             }
-            assert_eq!(layout::get_index(packet.data(..).unwrap()), Some(index));
+            assert_eq!(layout::get_index(&payload), Some(index));
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.index_out_of_bounds, 1);
         }
     }
@@ -845,9 +990,7 @@ mod tests {
         // Feed recovery only coding shreds. Without the custom limit below, this
         // is enough parity to recover the missing data shreds.
         let max_code_shreds_per_slot = coding_shreds[0].index();
-        let (dummy_retransmit_sender, _) = EvictingSender::new_bounded(0);
-        let mut shred_recovery_context =
-            ShredRecoveryContext::new(dummy_retransmit_sender, new_test_bank(0), shred_version);
+        let mut shred_recovery_context = ShredRecoveryContext::new(new_test_bank(0), shred_version);
         shred_recovery_context
             .shred_filter_ctx
             .set_shred_limits_for_tests(ShredLimits::new(
@@ -859,7 +1002,7 @@ mod tests {
         let mut recovered_shreds = Vec::new();
         let mut recovered_data_shreds = Vec::new();
 
-        // Recovery sees insufficient parity shreds and cannot recover the FEC.
+        // Recovery sees insufficient shreds and cannot recover the FEC.
         assert_matches!(
             shred_recovery_context.recover(
                 coding_shreds,
@@ -867,11 +1010,78 @@ mod tests {
                 &mut recovered_data_shreds,
             ),
             Err(Error::Erasure(
-                reed_solomon_erasure::Error::TooFewParityShards
+                reed_solomon_erasure::Error::TooFewShardsPresent
             ))
         );
         assert!(recovered_shreds.is_empty());
         assert!(recovered_data_shreds.is_empty());
+    }
+
+    /// SIMD-0504 allows shreds of a FEC set to carry different signatures over the same Merkle
+    /// root. Recovery must reject such FEC sets until the feature is active for the shred
+    /// slot, and allow after.
+    #[test]
+    fn test_rebuild_erasure_batch_mixed_signatures_feature_gate() {
+        let mut rng = rand::rng();
+        let feature_gate_id = feature_set::stricter_shred_validation::id();
+        let root_bank = root_bank_for_tests([feature_gate_id], []);
+        let root_epoch = root_bank.epoch();
+        let first_slot = first_gated_slot(&root_bank);
+        assert_eq!(
+            first_slot,
+            root_bank.slot()
+                + root_bank
+                    .epoch_schedule()
+                    .get_last_slot_in_epoch(root_epoch)
+                + 1
+        );
+
+        let mut rebuild_mixed_signatures = |slot: Slot| {
+            let data_size = 1200 * 5;
+            let is_last_in_slot = true;
+            let shreds =
+                make_merkle_shreds_for_tests(&mut rng, slot, data_size, is_last_in_slot).unwrap();
+            let shred_version = shreds[0].common_header().version;
+            let (data_shreds, coding_shreds): (Vec<_>, Vec<_>) = shreds
+                .into_iter()
+                .partition(|shred| shred.shred_type() == ShredType::Data);
+            // Drop some data shreds, so the coding shred takes part in the rebuild.
+            let mut subset: Vec<Shred> = data_shreds[..DATA_SHREDS_PER_FEC_BLOCK - 2]
+                .iter()
+                .chain(coding_shreds[0..2].iter())
+                .cloned()
+                .collect();
+            let merkle_root = subset[0].merkle_root().unwrap();
+            // overwrite the signature of one data and one code shred
+            subset[0].set_signature(Keypair::new().sign_message(merkle_root.as_ref()));
+            subset[DATA_SHREDS_PER_FEC_BLOCK - 1]
+                .set_signature(Keypair::new().sign_message(merkle_root.as_ref()));
+
+            let mut shred_recovery_context =
+                ShredRecoveryContext::new(root_bank.clone(), shred_version);
+            (
+                shred_recovery_context.is_stricter_shred_validation_active(slot),
+                shred_recovery_context.rebuild_erasure_batch(subset),
+            )
+        };
+
+        let (feature_active, result) = rebuild_mixed_signatures(first_slot - 1);
+        assert!(
+            !feature_active,
+            "the feature should not be active in the activation epoch (because turbine)"
+        );
+        assert_matches!(
+            result.err(),
+            Some(Error::InvalidMerkleRoot),
+            "mixed signatures should be rejected until SIMD-0504 is active"
+        );
+
+        let (gate_active, result) = rebuild_mixed_signatures(first_slot);
+        assert!(gate_active, "the feature should be active at this time");
+        assert!(
+            result.is_ok(),
+            "mixed signatures over the same Merkle root should rebuild once SIMD-0504 is active"
+        );
     }
 
     #[test]
@@ -889,29 +1099,28 @@ mod tests {
         let shred = shreds[0].clone();
         let shred_version = shred.common_header().version;
         let turbine_mode = TurbineMode::new(TurbineModeKind::TurbineDisabled);
-        let mut packet = Packet::default();
-        shred.copy_to_packet(&mut packet);
+        let mut packet = shred.payload().to_bytes_packet(None);
 
         let mut shred_filter_context = ShredFilterContext::new_with_turbine_mode(
             root_bank.clone(),
             shred_version,
             Some(turbine_mode.clone()),
         );
-        assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(shred_filter_context.should_discard_packet(&packet));
 
         packet.meta_mut().flags.insert(PacketFlags::REPAIR);
-        assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(!shred_filter_context.should_discard_packet(&packet));
 
         turbine_mode.set(TurbineModeKind::TurbineAndRepairDisabled);
         shred_filter_context.last_updated = Instant::now() - Duration::from_secs(1);
         shred_filter_context.maybe_update(root_bank.clone());
-        assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(shred_filter_context.should_discard_packet(&packet));
 
         packet.meta_mut().flags.remove(PacketFlags::REPAIR);
         turbine_mode.set(TurbineModeKind::Enabled);
         shred_filter_context.last_updated = Instant::now() - Duration::from_secs(1);
         shred_filter_context.maybe_update(root_bank.clone());
-        assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(!shred_filter_context.should_discard_packet(&packet));
     }
 
     #[test]
@@ -933,12 +1142,11 @@ mod tests {
         let root_bank = new_test_bank(0);
 
         {
-            let mut packet = Packet::default();
-            shreds[0].copy_to_packet(&mut packet);
+            let mut payload = shreds[0].payload().to_vec();
 
             let bad_fec_set_index = 5u32;
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor
                     .seek(SeekFrom::Start(OFFSET_OF_FEC_SET_INDEX as u64))
                     .unwrap();
@@ -947,20 +1155,19 @@ mod tests {
 
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.misaligned_fec_set, 1);
         }
 
         {
-            let mut packet = Packet::default();
-            shreds[0].copy_to_packet(&mut packet);
+            let mut payload = shreds[0].payload().to_vec();
 
             let fec_set_index = 64u32;
             let bad_index = 100u32;
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor
-                    .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                    .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                     .unwrap();
                 cursor.write_all(&bad_index.to_le_bytes()).unwrap();
                 cursor
@@ -971,7 +1178,7 @@ mod tests {
 
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.misaligned_fec_set, 1);
         }
 
@@ -980,21 +1187,20 @@ mod tests {
                 .iter()
                 .find(|s| s.shred_type() == ShredType::Code)
                 .unwrap();
-            let mut packet = Packet::default();
-            code_shred.copy_to_packet(&mut packet);
+            let mut payload = code_shred.payload().to_vec();
 
             let bad_num_data = 16u16;
             {
-                let mut cursor = Cursor::new(packet.buffer_mut());
+                let mut cursor = Cursor::new(&mut payload[..]);
                 cursor
-                    .seek(SeekFrom::Start(OFFSET_OF_NUM_DATA as u64))
+                    .seek(SeekFrom::Start(OFFSET_OF_NUM_DATA_SHREDS as u64))
                     .unwrap();
                 cursor.write_all(&bad_num_data.to_le_bytes()).unwrap();
             }
 
             let mut shred_filter_context =
                 ShredFilterContext::new(root_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.misaligned_erasure_config, 1);
         }
 
@@ -1012,16 +1218,15 @@ mod tests {
             .collect();
         let last_data_shred = data_shreds.last().unwrap();
         assert!(last_data_shred.last_in_slot());
-        let mut packet = Packet::default();
-        last_data_shred.copy_to_packet(&mut packet);
+        let mut payload = last_data_shred.payload().to_vec();
 
         // Keep DATA_COMPLETE placement valid so this isolates LAST_SHRED_IN_SLOT alignment.
         let fec_set_index = 1u32;
         let bad_last_index = fec_set_index + DATA_SHREDS_PER_FEC_BLOCK as u32 - 1;
         {
-            let mut cursor = Cursor::new(packet.buffer_mut());
+            let mut cursor = Cursor::new(&mut payload[..]);
             cursor
-                .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                 .unwrap();
             cursor.write_all(&bad_last_index.to_le_bytes()).unwrap();
             cursor
@@ -1031,7 +1236,7 @@ mod tests {
         }
 
         let mut shred_filter_context = ShredFilterContext::new(root_bank.clone(), shred_version);
-        assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
         assert_eq!(shred_filter_context.stats.misaligned_last_data_index, 1);
     }
 
@@ -1119,6 +1324,50 @@ mod tests {
         check_feature_activation(feature_slot, shred_slot, &epoch_schedule)
     }
 
+    /// SIMD-0504 requires `position == index - fec_set_index` for coding shreds.
+    /// A coding shred violating it is counted, and discarded once the feature is
+    /// effective.
+    #[test]
+    fn test_should_discard_shred_misaligned_coding_position() {
+        agave_logger::setup();
+        let mut rng = rand::rng();
+        let feature_id = feature_set::stricter_shred_validation::id();
+        let enforcing_bank = root_bank_for_tests([feature_id], []);
+        let permissive_bank = root_bank_for_tests([], [feature_id]);
+        let slot = first_gated_slot(&enforcing_bank);
+        let data_size = 1200 * 5;
+        let is_last_in_slot = false;
+        let shreds =
+            make_merkle_shreds_for_tests(&mut rng, slot, data_size, is_last_in_slot).unwrap();
+        let shred_version = shreds[0].common_header().version;
+        let shred = shreds
+            .iter()
+            .find(|shred| shred.shred_type() == ShredType::Code)
+            .expect("shredder should produce coding shreds");
+        let mut payload = shred.payload().to_vec();
+        let position = layout::get_position(&payload).expect("coding shred should have a position");
+        let bad_position = (position + 1) % CODING_SHREDS_PER_FEC_BLOCK as u16;
+        payload[87..87 + 2].copy_from_slice(&bad_position.to_le_bytes());
+        assert_eq!(layout::get_position(&payload).unwrap(), bad_position);
+
+        for (root_bank, expect_discard) in [(permissive_bank, false), (enforcing_bank, true)] {
+            let mut shred_filter_context = ShredFilterContext::new(root_bank, shred_version);
+            for shred in &shreds {
+                assert!(!shred_filter_context.should_discard_packet(&to_packet(shred.payload())));
+            }
+            assert_eq!(
+                shred_filter_context.stats.misaligned_coding_position, 0,
+                "shredder output should have aligned coding positions"
+            );
+            assert_eq!(
+                shred_filter_context.should_discard_packet(&to_packet(&payload)),
+                expect_discard,
+                "misaligned coding position is discarded only under the feature gate"
+            );
+            assert_eq!(shred_filter_context.stats.misaligned_coding_position, 1);
+        }
+    }
+
     // Shreds produced by the shredder must pass the new checks, otherwise
     // activating the feature would stall the cluster.
     #[test_case(true ; "last_in_slot")]
@@ -1138,9 +1387,8 @@ mod tests {
         let shred_version = shreds[0].common_header().version;
         let mut shred_filter_context = ShredFilterContext::new(root_bank, shred_version);
         for shred in &shreds {
-            let mut packet = Packet::default();
-            shred.copy_to_packet(&mut packet);
-            assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            let packet = shred.payload().to_bytes_packet(None);
+            assert!(!shred_filter_context.should_discard_packet(&packet));
         }
     }
 
@@ -1171,21 +1419,20 @@ mod tests {
                 .iter()
                 .find(|shred| shred.shred_type() == shred_type)
                 .unwrap();
-            let mut packet = Packet::default();
-            shred.copy_to_packet(&mut packet);
+            let mut payload = shred.payload().to_vec();
             assert_eq!(
                 shred.common_header().shred_variant.proof_size(),
                 PROOF_ENTRIES_FOR_32_32_BATCH
             );
-            override_proof_size(packet.buffer_mut(), bad_proof_size);
+            override_proof_size(&mut payload, bad_proof_size);
 
             let mut shred_filter_context =
                 ShredFilterContext::new(permissive_bank.clone(), shred_version);
-            assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(!shred_filter_context.should_discard_packet(&to_packet(&payload)));
 
             let mut shred_filter_context =
                 ShredFilterContext::new(enforcing_bank.clone(), shred_version);
-            assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+            assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
             assert_eq!(shred_filter_context.stats.invalid_proof_size, 1);
         }
     }
@@ -1210,18 +1457,17 @@ mod tests {
             .iter()
             .find(|shred| shred.shred_type() == ShredType::Data)
             .unwrap();
-        let mut packet = Packet::default();
-        shred.copy_to_packet(&mut packet);
+        let mut payload = shred.payload().to_vec();
         // Larger than the data buffer of a shred in a 32:32 erasure set.
         let bad_size = u16::MAX;
-        packet.buffer_mut()[OFFSET_OF_DATA_SIZE..][..2].copy_from_slice(&bad_size.to_le_bytes());
+        payload[OFFSET_OF_DATA_SIZE..][..2].copy_from_slice(&bad_size.to_le_bytes());
 
         // Rejecting a shred the rest of the cluster still accepts would fork it,
         // so the bound only applies once the feature is active.
         for (root_bank, expect_discard) in [(permissive_bank, false), (enforcing_bank, true)] {
             let mut shred_filter_context = ShredFilterContext::new(root_bank, shred_version);
             assert_eq!(
-                shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)),
+                shred_filter_context.should_discard_packet(&to_packet(&payload)),
                 expect_discard,
                 "bad data size is discarded only under the feature gate"
             );
@@ -1337,16 +1583,15 @@ mod tests {
 
         let shred_version = data_shred.common_header().version;
 
-        let mut packet = Packet::default();
-        data_shred.copy_to_packet(&mut packet);
+        let mut payload = data_shred.payload().to_vec();
 
         let fec_set_index = 64u32;
         let wrong_index = fec_set_index + 10;
 
         {
-            let mut cursor = Cursor::new(packet.buffer_mut());
+            let mut cursor = Cursor::new(&mut payload[..]);
             cursor
-                .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                 .unwrap();
             cursor.write_all(&wrong_index.to_le_bytes()).unwrap();
             cursor
@@ -1354,7 +1599,7 @@ mod tests {
                 .unwrap();
             cursor.write_all(&fec_set_index.to_le_bytes()).unwrap();
             cursor
-                .seek(SeekFrom::Start(OFFSET_OF_SHRED_FLAGS as u64))
+                .seek(SeekFrom::Start(OFFSET_OF_FLAGS as u64))
                 .unwrap();
             cursor
                 .write_all(&[ShredFlags::DATA_COMPLETE_SHRED.bits()])
@@ -1362,20 +1607,20 @@ mod tests {
         }
 
         let mut shred_filter_context = ShredFilterContext::new(root_bank.clone(), shred_version);
-        assert!(shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(shred_filter_context.should_discard_packet(&to_packet(&payload)));
         assert_eq!(shred_filter_context.stats.unexpected_data_complete_shred, 1);
 
         let correct_index = fec_set_index + DATA_SHREDS_PER_FEC_BLOCK as u32 - 1;
         {
-            let mut cursor = Cursor::new(packet.buffer_mut());
+            let mut cursor = Cursor::new(&mut payload[..]);
             cursor
-                .seek(SeekFrom::Start(OFFSET_OF_SHRED_INDEX as u64))
+                .seek(SeekFrom::Start(OFFSET_OF_INDEX as u64))
                 .unwrap();
             cursor.write_all(&correct_index.to_le_bytes()).unwrap();
         }
 
         let mut shred_filter_context = ShredFilterContext::new(root_bank, shred_version);
-        assert!(!shred_filter_context.should_discard_packet(&BytesPacket::from(&packet)));
+        assert!(!shred_filter_context.should_discard_packet(&to_packet(&payload)));
         assert_eq!(shred_filter_context.stats.unexpected_data_complete_shred, 0);
     }
 }

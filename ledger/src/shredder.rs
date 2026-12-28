@@ -270,11 +270,10 @@ impl Shredder {
 mod tests {
     use {
         super::*,
-        crate::shred::{
-            CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, ShredType,
-            max_ticks_per_n_shreds, verify_test_data_shred,
+        crate::shred::{ShredType, max_ticks_per_n_shreds, verify_test_data_shred},
+        agave_shred_wire_format::constants::{
+            CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK,
         },
-        assert_matches::assert_matches,
         itertools::Itertools,
         rand::Rng,
         solana_hash::Hash,
@@ -283,7 +282,7 @@ mod tests {
         solana_shred_version as shred_version,
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
-        std::{collections::HashSet, sync::Arc},
+        std::{assert_matches, collections::HashSet, sync::Arc},
         test_case::test_matrix,
     };
 
@@ -408,13 +407,15 @@ mod tests {
             })
             .collect();
 
+        let next_shred_index = 384;
+        let next_code_index = next_shred_index;
         let (data_shreds, coding_shreds) = shredder.entries_to_merkle_shreds_for_tests(
             &keypair,
             &entries,
             is_last_in_slot,
             Hash::new_from_array(rand::rng().random()), // chained_merkle_root
-            369,                                        // next_shred_index
-            776,                                        // next_code_index
+            next_shred_index,
+            next_code_index,
             &mut ProcessShredsStats::default(),
         );
         for shred in [data_shreds, coding_shreds].into_iter().flatten() {
@@ -598,8 +599,8 @@ mod tests {
             .collect_vec();
 
         let chained_merkle_root = Hash::new_from_array(rand::rng().random());
-        let next_shred_index = 10;
-        let next_code_index = 5;
+        let next_shred_index = 32;
+        let next_code_index = next_shred_index;
 
         // Shred using entries directly
         let (data_shreds_entries, coding_shreds_entries) = shredder
@@ -662,7 +663,7 @@ mod tests {
             })
             .collect();
 
-        let start_index = 0x12;
+        let start_index = 0x20;
         let (data_shreds, coding_shreds) = shredder.entries_to_merkle_shreds_for_tests(
             &keypair,
             &entries,

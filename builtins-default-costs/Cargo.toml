@@ -32,6 +32,7 @@ solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
 
 [dev-dependencies]
+solana-builtins-default-costs = { path = ".", features = ["agave-unstable-api"] }
 solana-pubkey = { workspace = true, features = ["std"] }
 static_assertions = { workspace = true }
 

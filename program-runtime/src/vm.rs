@@ -4,27 +4,33 @@
 use qualifier_attr::qualifiers;
 use {
     crate::{
+        abi::ABI,
         execution_budget::MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268,
         invoke_context::{BpfAllocator, InvokeContext},
         mem_pool::VmMemoryPool,
         memory_context::{MemoryContext, SerializedAccountMetadata},
-        program_cache_entry::ProgramCacheEntry,
-        serialization, stable_log,
+        program_cache::entry::ProgramCacheEntry,
+        serialization::{self, SerializationResult},
+        stable_log,
     },
     solana_instruction_error::InstructionError,
-    solana_program_entrypoint::{MAX_PERMITTED_DATA_INCREASE, SUCCESS},
+    solana_program_entrypoint::SUCCESS,
     solana_sbpf::{
-        ebpf::{self, MM_HEAP_START, MM_RODATA_START, MM_STACK_START},
+        ebpf::{self, MM_BYTECODE_START, MM_HEAP_START, MM_RODATA_START, MM_STACK_START},
         elf::Executable,
         error::{EbpfError, ProgramResult},
         memory_region::{AccessType, MemoryMapping, MemoryRegion},
         vm::{ContextObject, EbpfVm, ExecutionMode},
     },
-    solana_sdk_ids::bpf_loader_deprecated,
     solana_svm_log_collector::ic_logger_msg,
     solana_svm_measure::measure::Measure,
     solana_transaction_context::IndexOfAccount,
-    std::{cell::RefCell, mem, time::Duration},
+    std::{
+        cell::RefCell,
+        mem,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    },
 };
 
 thread_local! {
@@ -82,23 +88,20 @@ unsafe fn configure_program_regions<C: ContextObject>(
     heap: *mut [u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-    let regions = mapping.get_regions_mut();
-    let [ro_area, stack_area, heap_area, ..] = regions else {
-        panic!("the regions vector must have at least three entries")
+    // SAFETY: contract delegated to the caller.
+    let regions = unsafe { mapping.get_regions_mut() };
+    let [first, second, third, forth, ..] = regions else {
+        panic!("there must be at least four memory regions");
     };
-    *ro_area = executable.get_ro_region();
-    let sbpf_version = executable.get_sbpf_version();
-    let config = executable.get_config();
-    *stack_area = MemoryRegion::new_gapped(
-        stack,
-        MM_STACK_START,
-        if sbpf_version.stack_frame_gaps() && config.enable_stack_frame_gaps {
-            config.stack_frame_size as u64
-        } else {
-            0
-        },
-    );
-    *heap_area = MemoryRegion::new(heap, MM_HEAP_START);
+    if executable.get_sbpf_version().enable_lower_rodata_vaddr() {
+        *first = executable.get_ro_region();
+        *second = MemoryRegion::new(&[0u8; 0] as *const [u8], MM_BYTECODE_START);
+    } else {
+        *first = MemoryRegion::new(&[0u8; 0] as *const [u8], MM_RODATA_START);
+        *second = executable.get_ro_region();
+    }
+    *third = MemoryRegion::new(stack, MM_STACK_START);
+    *forth = MemoryRegion::new(heap, MM_HEAP_START);
     mapping
         .initialize()
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
@@ -112,12 +115,10 @@ macro_rules! create_vm {
         let stack_size = $program.get_config().stack_size();
         let heap_size = invoke_context.get_compute_budget().heap_size;
         let heap_cost_result =
-            invoke_context
-                .compute_meter
-                .consume_checked($crate::__private::calculate_heap_cost(
-                    heap_size,
-                    invoke_context.get_execution_cost().heap_cost,
-                ));
+            invoke_context.consume_checked($crate::__private::calculate_heap_cost(
+                heap_size,
+                invoke_context.get_execution_cost().heap_cost,
+            ));
         let $vm = heap_cost_result.and_then(|_| {
             let (mut stack, mut heap) = $crate::__private::MEMORY_POOL
                 .with_borrow_mut(|pool| (pool.get_stack(stack_size), pool.get_heap(heap_size)));
@@ -140,37 +141,37 @@ macro_rules! create_vm {
 /// # Safety
 ///
 /// The [`MemoryRegion`]s must satisfy the safety preconditions for
-/// [`MemoryMapping::new_uninitialized`].
+/// [`MemoryMapping::get_regions_mut`].
 unsafe fn set_memory_context<'b>(
     additional_initialized_regions: Vec<MemoryRegion>,
     accounts_metadata: Vec<SerializedAccountMetadata>,
     invoke_context: &mut InvokeContext<'b, 'b>,
     executable: &Executable<InvokeContext<'b, 'b>>,
-    virtual_address_space_adjustments: bool,
-    account_data_direct_mapping: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
     let regions = [
         MemoryRegion::new_empty(MM_RODATA_START),
+        MemoryRegion::new_empty(MM_BYTECODE_START),
         MemoryRegion::new_empty(MM_STACK_START),
         MemoryRegion::new_empty(MM_HEAP_START),
     ]
     .into_iter()
     .chain(additional_initialized_regions)
-    .collect();
-    let memory_mapping = unsafe {
-        // SAFETY: all memory regions are `default` (and thus implicitly valid) or valid by
-        // delegating the safety invariant upon the caller.
-        MemoryMapping::new_uninitialized(
-            regions,
-            executable.get_config(),
-            executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
-        )
-    };
+    .collect::<Vec<_>>();
+    let mut memory_mapping = MemoryMapping::new(
+        regions.len(),
+        executable.get_config(),
+        executable.get_sbpf_version(),
+    );
+    // SAFETY: all memory regions are empty (and thus implicitly valid) or valid by delegating the
+    // safety invariant upon the caller. The mapping is left uninitialized, it is initialized by
+    // `configure_program_regions`.
+    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(regions)
+    {
+        *slot = region;
+    }
 
     invoke_context
         .memory_contexts
@@ -182,7 +183,39 @@ unsafe fn set_memory_context<'b>(
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
 }
 
-#[cfg_attr(feature = "svm-internal", qualifiers(pub))]
+static PARROT_JIT: AtomicBool = AtomicBool::new(false);
+static PARROT_INTERPRETER: AtomicBool = AtomicBool::new(false);
+
+const PARROT_WARNING: &str = "This run is using the experimental Parrot backend! Feel free to \
+                              experiment, but avoid running on staked nodes yet!";
+
+/// Compile programs with the experimental parrot JIT.
+///
+/// Must be called before any program is loaded or executed.
+pub fn enable_parrot_jit() {
+    log::warn!("--experimental-parrot-jit: {PARROT_WARNING}");
+    PARROT_JIT.store(true, Ordering::Relaxed);
+}
+
+/// Run programs with the experimental parrot interpreter without compiling them. Takes precedence
+/// over [`enable_parrot_jit`].
+///
+/// Must be called before any program is loaded or executed.
+pub fn enable_parrot_interpreter() {
+    log::warn!("--experimental-parrot-interpreter: {PARROT_WARNING}");
+    PARROT_INTERPRETER.store(true, Ordering::Relaxed);
+}
+
+/// Whether programs should be compiled with the parrot JIT.
+pub fn parrot_jit_enabled() -> bool {
+    PARROT_JIT.load(Ordering::Relaxed) && !parrot_interpreter_enabled()
+}
+
+/// Whether programs should be run with the parrot interpreter (and not compiled at all).
+pub fn parrot_interpreter_enabled() -> bool {
+    PARROT_INTERPRETER.load(Ordering::Relaxed)
+}
+
 pub fn execute<'a, 'b: 'a>(
     executable: &'a Executable<InvokeContext<'static, 'static>>,
     invoke_context: &'a mut InvokeContext<'b, 'b>,
@@ -197,28 +230,33 @@ pub fn execute<'a, 'b: 'a>(
         >(executable)
     };
     let log_collector = invoke_context.get_log_collector();
+    let abi = invoke_context.abi();
     let transaction_context = &invoke_context.transaction_context;
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let program_id = *instruction_context.get_program_key()?;
-    let is_loader_deprecated =
-        instruction_context.get_program_owner()? == bpf_loader_deprecated::id();
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
     let direct_account_pointers_in_program_input = invoke_context
         .get_feature_set()
         .direct_account_pointers_in_program_input;
+    let pass_input_metadata_in_vm_r3_r5 = invoke_context
+        .get_feature_set()
+        .pass_input_metadata_in_vm_r3_r5;
 
     let mut serialize_time = Measure::start("serialize");
-    let (parameter_bytes, regions, accounts_metadata, instruction_data_offset) =
-        serialization::serialize_parameters(
-            &instruction_context,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-            direct_account_pointers_in_program_input,
-        )?;
+    let SerializationResult {
+        parameter_bytes,
+        regions,
+        accounts_metadata,
+        instruction_data_offset,
+        account_pointers_offset,
+    } = serialization::serialize_parameters(
+        &instruction_context,
+        abi,
+        direct_account_pointers_in_program_input,
+    )?;
     serialize_time.stop();
+
+    let instruction_data_len = instruction_context.get_instruction_data().len();
+    let number_of_instruction_accounts = instruction_context.get_number_of_instruction_accounts();
 
     // save the account addresses so in case we hit an AccessViolation error we
     // can map to a more specific error
@@ -228,11 +266,7 @@ pub fn execute<'a, 'b: 'a>(
             let vm_end = m
                 .vm_data_addr
                 .saturating_add(m.original_data_len as u64)
-                .saturating_add(if !is_loader_deprecated {
-                    MAX_PERMITTED_DATA_INCREASE as u64
-                } else {
-                    0
-                });
+                .saturating_add(abi.account_realloc_padding() as u64);
             m.vm_data_addr..vm_end
         })
         .collect::<Vec<_>>();
@@ -267,18 +301,16 @@ pub fn execute<'a, 'b: 'a>(
         // SAFETY: The memory pointed to by regions is valid for the useful lifetime of
         // `invoke_context`, which in turn contains the `MemoryMapping` that allows access to this
         // memory.
-        set_memory_context(
-            regions,
-            accounts_metadata,
-            invoke_context,
-            executable,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )?
+        set_memory_context(regions, accounts_metadata, invoke_context, executable)?
     };
 
     let execution_result = {
-        let mut execution_mode = ExecutionMode::PreferJit;
+        let mut execution_mode = if parrot_interpreter_enabled() {
+            ExecutionMode::ParrotInterpreted
+        } else {
+            // `PreferJit` runs whichever JIT compiled the program.
+            ExecutionMode::PreferJit
+        };
 
         #[cfg(feature = "sbpf-debugger")]
         if invoke_context.debug_port.is_some() {
@@ -312,6 +344,26 @@ pub fn execute<'a, 'b: 'a>(
 
         vm.registers[1] = ebpf::MM_INPUT_START;
         vm.registers[2] = instruction_data_offset as u64;
+
+        // SIMD-0683: Pass ABIv1 input metadata via registers r3–r5.
+        if abi == ABI::V1 && pass_input_metadata_in_vm_r3_r5 {
+            vm.registers[3] = instruction_data_len as u64;
+            vm.registers[4] = if let Some(account_pointers_offset) = account_pointers_offset {
+                account_pointers_offset as u64
+            } else {
+                // SIMD-0683 depends on SIMD-0449, which provides the account
+                // pointers array. Since this path only handles ABIv1, the offset
+                // should always be present when SIMD-0683 is enabled so this error
+                // should never happen.
+                ic_logger_msg!(
+                    log_collector,
+                    "Failed to create SBF VM: cannot determine account pointers offset"
+                );
+                return Err(Box::new(InstructionError::ProgramEnvironmentSetupFailure));
+            };
+            vm.registers[5] = number_of_instruction_accounts as u64;
+        }
+
         let mut call_frames =
             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
         let (compute_units_consumed, result) =
@@ -340,7 +392,9 @@ pub fn execute<'a, 'b: 'a>(
         let this_call_us = this_call_ns / 1000;
         invoke_context.timings.execute_us += this_call_us;
         match execution_mode {
-            ExecutionMode::Interpreted => cache_entry.stats.interpreter_executed(this_call_us),
+            ExecutionMode::Interpreted | ExecutionMode::ParrotInterpreted => {
+                cache_entry.stats.interpreter_executed(this_call_us)
+            }
             ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
             ExecutionMode::PreferJit => { /* not actually executed? */ }
         }
@@ -363,85 +417,70 @@ pub fn execute<'a, 'b: 'a>(
                 Err(Box::new(error) as Box<dyn std::error::Error>)
             }
             ProgramResult::Err(mut error) => {
-                // Don't clean me up!!
-                // This feature is active on all networks, but we still toggle
-                // it off during fuzzing.
-                if invoke_context
-                    .get_feature_set()
-                    .deplete_cu_meter_on_vm_failure
-                    && !matches!(error, EbpfError::SyscallError(_))
-                {
-                    // when an exception is thrown during the execution of a
-                    // Basic Block (e.g., a null memory dereference or other
-                    // faults), determining the exact number of CUs consumed
-                    // up to the point of failure requires additional effort
-                    // and is unnecessary since these cases are rare.
-                    //
-                    // In order to simplify CU tracking, simply consume all
-                    // remaining compute units so that the block cost
-                    // tracker uses the full requested compute unit cost for
-                    // this failed transaction.
-                    invoke_context.consume(invoke_context.get_remaining());
+                if !matches!(error, EbpfError::SyscallError(_)) {
+                    // SIMD-0182 charges the full CU budget on a VM fault.
+                    // Record the remaining units before draining the meter.
+                    let remaining = invoke_context.get_remaining();
+                    #[cfg(feature = "conformance")]
+                    {
+                        invoke_context.timings.depleted_units += remaining;
+                    }
+                    invoke_context.consume(remaining);
                 }
 
-                if virtual_address_space_adjustments {
-                    if let EbpfError::SyscallError(err) = error {
-                        error = err
-                            .downcast::<EbpfError>()
-                            .map(|err| *err)
-                            .unwrap_or_else(EbpfError::SyscallError);
-                    }
-                    if let EbpfError::AccessViolation(access_type, vm_addr, len, _section_name) =
-                        error
+                if let EbpfError::SyscallError(err) = error {
+                    error = err
+                        .downcast::<EbpfError>()
+                        .map(|err| *err)
+                        .unwrap_or_else(EbpfError::SyscallError);
+                }
+                if let EbpfError::AccessViolation(access_type, vm_addr, len, _section_name) = error
+                {
+                    // If a program tries to write to a readonly region we'll get a memory access violation.
+                    // Map it to a more specific error so it's easier for developers to see what happened.
+                    if let Some((instruction_account_index, vm_addr_range)) = account_region_addrs
+                        .iter()
+                        .enumerate()
+                        .find(|(_, vm_addr_range)| vm_addr_range.contains(&vm_addr))
                     {
-                        // If virtual_address_space_adjustments is enabled and a program tries to write to a readonly
-                        // region we'll get a memory access violation. Map it to a more specific
-                        // error so it's easier for developers to see what happened.
-                        if let Some((instruction_account_index, vm_addr_range)) =
-                            account_region_addrs
-                                .iter()
-                                .enumerate()
-                                .find(|(_, vm_addr_range)| vm_addr_range.contains(&vm_addr))
-                        {
-                            let transaction_context = &invoke_context.transaction_context;
-                            let instruction_context =
-                                transaction_context.get_current_instruction_context()?;
-                            let account = instruction_context.try_borrow_instruction_account(
-                                instruction_account_index as IndexOfAccount,
-                            )?;
-                            if vm_addr.saturating_add(len) <= vm_addr_range.end {
-                                // The access was within the range of the accounts address space,
-                                // but it might not be within the range of the actual data.
-                                let is_access_outside_of_data = vm_addr
-                                    .saturating_add(len)
-                                    .saturating_sub(vm_addr_range.start)
-                                    as usize
-                                    > account.get_data().len();
-                                error = EbpfError::SyscallError(Box::new(match access_type {
-                                    AccessType::Store => {
-                                        if let Err(err) = account.can_data_be_changed() {
-                                            err
-                                        } else {
-                                            // The store was allowed but failed,
-                                            // thus it must have been an attempt to grow the account.
-                                            debug_assert!(is_access_outside_of_data);
-                                            InstructionError::InvalidRealloc
-                                        }
-                                    }
-                                    AccessType::Load => {
-                                        // Loads should only fail when they are outside of the account data.
+                        let transaction_context = &invoke_context.transaction_context;
+                        let instruction_context =
+                            transaction_context.get_current_instruction_context()?;
+                        let account = instruction_context.try_borrow_instruction_account(
+                            instruction_account_index as IndexOfAccount,
+                        )?;
+                        if vm_addr.saturating_add(len) <= vm_addr_range.end {
+                            // The access was within the range of the accounts address space,
+                            // but it might not be within the range of the actual data.
+                            let is_access_outside_of_data = vm_addr
+                                .saturating_add(len)
+                                .saturating_sub(vm_addr_range.start)
+                                as usize
+                                > account.get_data().len();
+                            error = EbpfError::SyscallError(Box::new(match access_type {
+                                AccessType::Store => {
+                                    if let Err(err) = account.can_data_be_changed() {
+                                        err
+                                    } else {
+                                        // The store was allowed but failed,
+                                        // thus it must have been an attempt to grow the account.
                                         debug_assert!(is_access_outside_of_data);
-                                        if account.can_data_be_changed().is_err() {
-                                            // Load beyond readonly account data happened because the program
-                                            // expected more data than there actually is.
-                                            InstructionError::AccountDataTooSmall
-                                        } else {
-                                            // Load beyond writable account data also attempted to grow.
-                                            InstructionError::InvalidRealloc
-                                        }
+                                        InstructionError::InvalidRealloc
                                     }
-                                }));
-                            }
+                                }
+                                AccessType::Load => {
+                                    // Loads should only fail when they are outside of the account data.
+                                    debug_assert!(is_access_outside_of_data);
+                                    if account.can_data_be_changed().is_err() {
+                                        // Load beyond readonly account data happened because the program
+                                        // expected more data than there actually is.
+                                        InstructionError::AccountDataTooSmall
+                                    } else {
+                                        // Load beyond writable account data also attempted to grow.
+                                        InstructionError::InvalidRealloc
+                                    }
+                                }
+                            }));
                         }
                     }
                 }
@@ -457,16 +496,14 @@ pub fn execute<'a, 'b: 'a>(
 
     fn deserialize_parameters(
         invoke_context: &mut InvokeContext,
+        abi: ABI,
         parameter_bytes: &[u8],
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
     ) -> Result<(), InstructionError> {
         serialization::deserialize_parameters(
             &invoke_context
                 .transaction_context
                 .get_current_instruction_context()?,
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
+            abi,
             parameter_bytes,
             &invoke_context
                 .memory_contexts
@@ -477,13 +514,8 @@ pub fn execute<'a, 'b: 'a>(
 
     let mut deserialize_time = Measure::start("deserialize");
     let execute_or_deserialize_result = execution_result.and_then(|_| {
-        deserialize_parameters(
-            invoke_context,
-            parameter_bytes.as_slice(),
-            virtual_address_space_adjustments,
-            account_data_direct_mapping,
-        )
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+        deserialize_parameters(invoke_context, abi, parameter_bytes.as_slice())
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     });
     deserialize_time.stop();
 

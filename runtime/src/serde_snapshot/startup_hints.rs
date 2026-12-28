@@ -1,5 +1,10 @@
+#[cfg(feature = "stable-abi")]
+use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
-    crate::{bank::Bank, serde_snapshot::deserialize_wincode_from},
+    crate::{
+        bank::Bank,
+        serde_snapshot::{STARTUP_HINTS_CONFIG, deserialize_from},
+    },
     log::*,
     wincode::{ReadError, ReadResult, SchemaRead, SchemaWrite, io::Reader},
 };
@@ -7,6 +12,7 @@ use {
 /// A single startup tuning hint.
 ///
 /// Hints are identified by tag, so extend by adding variants; never change an existing one.
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub enum StartupHint {
     /// Number of accounts in the snapshot's bank.
@@ -18,6 +24,15 @@ pub enum StartupHint {
 /// Written next to the bank snapshot on graceful exit, read back when starting from fastboot
 /// state. Local-only (never archived) and wholly optional: every component must still initialize
 /// correctly without it.
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(StableAbi, StableAbiSample),
+    frozen_abi(
+        abi_digest = "5PMJgfyiVpoK21xamLxssKDbWXmGLEz2oMHqP2Zhz9To",
+        abi_serializer = "wincode",
+        test_roundtrip = "eq_and_wire"
+    )
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct StartupHints {
     hints: Vec<StartupHint>,
@@ -37,7 +52,7 @@ impl StartupHints {
     /// `None` when the hints came from a newer version: wincode cannot read past a tag it does
     /// not know, so the whole lot is dropped rather than partially decoded.
     pub(crate) fn read_from<'a>(reader: impl Reader<'a>) -> ReadResult<Option<Self>> {
-        match deserialize_wincode_from(reader) {
+        match deserialize_from(reader, STARTUP_HINTS_CONFIG) {
             Ok(startup_hints) => Ok(Some(startup_hints)),
             Err(ReadError::InvalidTagEncoding(tag)) => {
                 warn!("ignoring startup hints: unknown hint {tag}");
@@ -58,11 +73,10 @@ impl StartupHints {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::serde_snapshot::serialize_into};
+    use super::*;
 
     fn roundtrip(hints: &StartupHints) -> StartupHints {
-        let mut buf = Vec::new();
-        serialize_into(&mut buf, hints).unwrap();
+        let buf = wincode::config::serialize(hints, STARTUP_HINTS_CONFIG).unwrap();
         StartupHints::read_from(buf.as_slice()).unwrap().unwrap()
     }
 

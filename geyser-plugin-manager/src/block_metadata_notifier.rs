@@ -1,8 +1,6 @@
 use {
-    crate::{
-        block_metadata_notifier_interface::BlockMetadataNotifier,
-        geyser_plugin_manager::GeyserPluginManager,
-    },
+    crate::block_metadata_notifier_interface::BlockMetadataNotifier,
+    agave_geyser_plugin_host::GeyserPluginHost,
     agave_geyser_plugin_interface::{
         geyser_plugin_interface::{ReplicaBlockInfoV5, ReplicaBlockInfoVersions},
         transaction_status_meta::{Reward, RewardsAndNumPartitions},
@@ -15,7 +13,7 @@ use {
 };
 
 pub(crate) struct BlockMetadataNotifierImpl {
-    plugin_manager: Arc<ArcSwap<GeyserPluginManager>>,
+    plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
 }
 
 impl BlockMetadataNotifier for BlockMetadataNotifierImpl {
@@ -32,10 +30,9 @@ impl BlockMetadataNotifier for BlockMetadataNotifierImpl {
         block_height: Option<u64>,
         executed_transaction_count: u64,
         entry_count: u64,
-        commission_rate_in_basis_points: bool,
     ) {
         let plugin_manager = self.plugin_manager.load();
-        if plugin_manager.plugins.is_empty() {
+        if plugin_manager.plugins().next().is_none() {
             return;
         }
 
@@ -46,8 +43,7 @@ impl BlockMetadataNotifier for BlockMetadataNotifierImpl {
             .iter()
             .map(|(pubkey, _)| pubkey.to_string())
             .collect();
-        let mirror_rewards: Vec<Reward> =
-            Self::build_rewards(rewards, &reward_pubkeys, commission_rate_in_basis_points);
+        let mirror_rewards: Vec<Reward> = Self::build_rewards(rewards, &reward_pubkeys);
         let rewards = RewardsAndNumPartitions {
             rewards: &mirror_rewards,
             num_partitions: rewards.num_partitions,
@@ -64,7 +60,7 @@ impl BlockMetadataNotifier for BlockMetadataNotifierImpl {
             entry_count,
         );
 
-        for plugin in plugin_manager.plugins.iter() {
+        for plugin in plugin_manager.plugins() {
             let block_info = ReplicaBlockInfoVersions::V0_0_5(&block_info);
             match plugin.notify_block_metadata_for_bank(block_info, bank_id.into()) {
                 Err(err) => {
@@ -91,7 +87,6 @@ impl BlockMetadataNotifierImpl {
     fn build_rewards<'a>(
         rewards: &KeyedRewardsAndNumPartitions,
         reward_pubkeys: &'a [String],
-        commission_rate_in_basis_points: bool,
     ) -> Vec<Reward<'a>> {
         rewards
             .keyed_rewards
@@ -102,16 +97,8 @@ impl BlockMetadataNotifierImpl {
                 lamports: reward.lamports,
                 post_balance: reward.post_balance,
                 reward_type: Some(reward.reward_type),
-                commission: if commission_rate_in_basis_points {
-                    None
-                } else {
-                    reward.commission_bps.map(|bps| (bps / 100) as u8)
-                },
-                commission_bps: if commission_rate_in_basis_points {
-                    reward.commission_bps
-                } else {
-                    None
-                },
+                commission: None,
+                commission_bps: reward.commission_bps,
             })
             .collect()
     }
@@ -141,7 +128,7 @@ impl BlockMetadataNotifierImpl {
         }
     }
 
-    pub fn new(plugin_manager: Arc<ArcSwap<GeyserPluginManager>>) -> Self {
+    pub fn new(plugin_manager: Arc<ArcSwap<GeyserPluginHost>>) -> Self {
         Self { plugin_manager }
     }
 }
@@ -150,7 +137,7 @@ impl BlockMetadataNotifierImpl {
 mod tests {
     use {
         super::*,
-        crate::geyser_plugin_manager::{GeyserPluginManager, LoadedGeyserPlugin},
+        agave_geyser_plugin_host::{GeyserPluginHost, LoadedGeyserPlugin},
         agave_geyser_plugin_interface::geyser_plugin_interface::{
             GeyserPlugin, GeyserPluginError, Result,
         },
@@ -207,23 +194,20 @@ mod tests {
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap();
 
-        Arc::new(LoadedGeyserPlugin::new(
-            Library::from(library),
-            Box::new(plugin),
-            None,
-        ))
+        // SAFETY: This plugin is defined in the current executable and starts no background work.
+        Arc::new(unsafe { LoadedGeyserPlugin::new(Library::from(library), Box::new(plugin), None) })
     }
 
     #[test]
     fn test_notify_block_metadata_includes_bank_id() {
         let updates = Arc::new(Mutex::new(Vec::new()));
-        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginManager {
-            plugins: vec![loaded_test_plugin(TestBlockMetadataPlugin {
+        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::from_plugins(
+            vec![loaded_test_plugin(TestBlockMetadataPlugin {
                 updates: updates.clone(),
                 rewards_debug: Arc::new(Mutex::new(Vec::new())),
                 fail: false,
             })],
-        })));
+        ))));
         let notifier = BlockMetadataNotifierImpl::new(plugin_manager);
         let rewards = KeyedRewardsAndNumPartitions {
             keyed_rewards: Vec::new(),
@@ -241,7 +225,6 @@ mod tests {
             Some(10),
             7,
             3,
-            false,
         );
 
         assert_eq!(*updates.lock().unwrap(), vec![(42, 9, 7, 3)]);
@@ -250,9 +233,7 @@ mod tests {
     #[test]
     fn converts_rewards_reports_errors_and_skips_empty() {
         // Empty plugin set: dispatch returns before building anything.
-        let empty = Arc::new(ArcSwap::from(Arc::new(GeyserPluginManager {
-            plugins: vec![],
-        })));
+        let empty = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::default())));
         let notifier = BlockMetadataNotifierImpl::new(empty);
         let no_rewards = KeyedRewardsAndNumPartitions {
             keyed_rewards: vec![],
@@ -269,7 +250,6 @@ mod tests {
             None,
             0,
             0,
-            false,
         );
 
         // A failing plugin first, a recording plugin second: the error is
@@ -278,8 +258,8 @@ mod tests {
         let fail_rewards_debug = Arc::new(Mutex::new(Vec::new()));
         let updates = Arc::new(Mutex::new(Vec::new()));
         let rewards_debug = Arc::new(Mutex::new(Vec::new()));
-        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginManager {
-            plugins: vec![
+        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::from_plugins(
+            vec![
                 loaded_test_plugin(TestBlockMetadataPlugin {
                     updates: fail_updates.clone(),
                     rewards_debug: fail_rewards_debug.clone(),
@@ -291,7 +271,7 @@ mod tests {
                     fail: false,
                 }),
             ],
-        })));
+        ))));
         let notifier = BlockMetadataNotifierImpl::new(plugin_manager);
 
         let pk = Pubkey::new_unique();
@@ -322,37 +302,9 @@ mod tests {
             None,
             7,
             3,
-            false,
-        );
-        notifier.notify_block_metadata(
-            42,
-            "ph",
-            43,
-            BankId::new(9),
-            "bh",
-            &keyed,
-            None,
-            None,
-            7,
-            3,
-            true,
         );
 
         let pk_s = pk.to_string();
-        let expected_pct = format!(
-            "{:?}",
-            RewardsAndNumPartitions {
-                rewards: &[Reward {
-                    pubkey: &pk_s,
-                    lamports: 5,
-                    post_balance: 100,
-                    reward_type: Some(RewardType::Staking),
-                    commission: Some(3),
-                    commission_bps: None,
-                }],
-                num_partitions: Some(2),
-            }
-        );
         let expected_bps = format!(
             "{:?}",
             RewardsAndNumPartitions {
@@ -367,15 +319,9 @@ mod tests {
                 num_partitions: Some(2),
             }
         );
-        assert_eq!(
-            *rewards_debug.lock().unwrap(),
-            vec![expected_pct.clone(), expected_bps.clone()]
-        );
-        assert_eq!(
-            *fail_rewards_debug.lock().unwrap(),
-            vec![expected_pct, expected_bps]
-        );
-        assert_eq!(updates.lock().unwrap().len(), 2);
-        assert_eq!(fail_updates.lock().unwrap().len(), 2);
+        assert_eq!(*rewards_debug.lock().unwrap(), vec![expected_bps.clone()]);
+        assert_eq!(*fail_rewards_debug.lock().unwrap(), vec![expected_bps]);
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        assert_eq!(fail_updates.lock().unwrap().len(), 1);
     }
 }

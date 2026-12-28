@@ -43,10 +43,11 @@ stable-abi = [
 
 [dependencies]
 agave-fs = { workspace = true }
+agave-memory = { workspace = true }
 ahash = { workspace = true }
 blake3 = { workspace = true }
-bv = { workspace = true, features = ["serde"] }
 dashmap = { workspace = true, features = ["rayon", "raw-api"] }
+hashbrown = { workspace = true, features = ["allocator-api2", "inline-more"] }
 itertools = { workspace = true }
 log = { workspace = true }
 modular-bitfield = { workspace = true }
@@ -56,7 +57,6 @@ rand = { workspace = true }
 rayon = { workspace = true }
 semver = { workspace = true }
 seqlock = { workspace = true }
-serde = { workspace = true, features = ["rc"] }
 smallvec = { workspace = true, features = ["const_generics"] }
 solana-account = { workspace = true, features = ["serde"] }
 solana-address-lookup-table-interface = { workspace = true, features = ["bytemuck", "wincode"] }
@@ -64,7 +64,7 @@ solana-bucket-map = { workspace = true }
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-fee-calculator = { workspace = true, features = ["serde", "wincode"] }
-solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
+solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi-wincode"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-hash = { workspace = true, features = ["serde", "wincode", "rand"] }
 solana-keypair = { workspace = true, optional = true }
@@ -72,10 +72,8 @@ solana-lattice-hash = { workspace = true }
 solana-measure = { workspace = true }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
-solana-nohash-hasher = { workspace = true }
 solana-nonce = { workspace = true }
 solana-pubkey = { workspace = true, features = ["rand"] }
-solana-rayon-threadlimit = { workspace = true }
 solana-rent = { workspace = true, optional = true }
 solana-reward-info = { workspace = true, features = ["serde"] }
 solana-signer = { workspace = true, optional = true }
@@ -87,19 +85,15 @@ solana-sysvar = { workspace = true }
 solana-time-utils = { workspace = true }
 solana-transaction = { workspace = true }
 solana-transaction-context = { workspace = true }
-solana-transaction-error = { workspace = true }
 solana-vote-program = { workspace = true, optional = true }
-spl-generic-token = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 agave-reserved-account-keys = { path = "../reserved-account-keys", features = ["agave-unstable-api"] }
-assert_matches = { workspace = true }
 criterion = { workspace = true }
-memoffset = { workspace = true }
 rand_chacha = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-accounts-db = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
@@ -139,10 +133,6 @@ bench = false
 
 [[bench]]
 name = "bench_serde"
-harness = false
-
-[[bench]]
-name = "bench_lock_accounts"
 harness = false
 
 [lints]

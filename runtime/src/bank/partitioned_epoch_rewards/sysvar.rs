@@ -1,12 +1,8 @@
 use {
     super::Bank,
-    crate::{
-        inflation_rewards::points::PointValue,
-        sysvar_account::{create_account, from_account},
-    },
+    crate::sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
     log::info,
     solana_account::{ReadableAccount, WritableAccount},
-    solana_clock::INITIAL_RENT_EPOCH,
     solana_sysvar::{self as sysvar, epoch_rewards::EpochRewards},
 };
 
@@ -29,10 +25,10 @@ impl Bank {
         distributed_rewards: u64,
         distribution_starting_block_height: u64,
         num_partitions: u64,
-        point_value: &PointValue,
+        total_rewards_for_epoch: u64,
         block_rewards: u64,
     ) {
-        assert!(point_value.rewards >= distributed_rewards);
+        assert!(total_rewards_for_epoch >= distributed_rewards);
 
         let parent_blockhash = self.last_blockhash();
 
@@ -40,8 +36,8 @@ impl Bank {
             distribution_starting_block_height,
             num_partitions,
             parent_blockhash,
-            total_points: point_value.points,
-            total_rewards: point_value.rewards,
+            total_points: 0,
+            total_rewards: total_rewards_for_epoch,
             distributed_rewards,
             active: true,
         };
@@ -49,16 +45,13 @@ impl Bank {
         // Do the first store to create the account from scratch, update
         // capitalization if needed, etc
         self.update_sysvar_account(&sysvar::epoch_rewards::id(), |account| {
-            create_account(
-                &epoch_rewards,
-                self.inherit_specially_retained_account_fields(account),
-            )
+            create_account(&epoch_rewards, self.inherit_lamports(account))
         });
 
         // Now add the lamports separately without updating capitalization,
         // since block reward lamports already existed
         let mut account = self
-            .get_account_with_fixed_root(&sysvar::epoch_rewards::id())
+            .get_account(&sysvar::epoch_rewards::id())
             .expect("created sysvar account exists");
 
         // SAFETY: block rewards come from existing lamports, which cannot
@@ -83,16 +76,13 @@ impl Bank {
         epoch_rewards.distribute(inflation_reward_lamports_minted_and_burned);
 
         self.update_sysvar_account(&sysvar::epoch_rewards::id(), |account| {
-            create_account(
-                &epoch_rewards,
-                self.inherit_specially_retained_account_fields(account),
-            )
+            create_account(&epoch_rewards, self.inherit_lamports(account))
         });
 
         // Debit the lamports separately without updating capitalization,
         // since block reward lamports already existed
         let mut account = self
-            .get_account_with_fixed_root(&sysvar::epoch_rewards::id())
+            .get_account(&sysvar::epoch_rewards::id())
             .expect("created sysvar account exists");
 
         // SAFETY: programmer error if we debit too many block rewards
@@ -111,33 +101,19 @@ impl Bank {
     /// Update EpochRewards sysvar with distributed rewards and burn any
     /// remaining lamports over the rent-exempt reserve
     pub(in crate::bank::partitioned_epoch_rewards) fn set_epoch_rewards_sysvar_to_inactive(&self) {
-        const RENT_UNADJUSTED_INITIAL_BALANCE: u64 = 1;
-
         let mut epoch_rewards = self.get_epoch_rewards_sysvar();
         assert!(epoch_rewards.total_rewards >= epoch_rewards.distributed_rewards);
         epoch_rewards.active = false;
 
         self.update_sysvar_account(&sysvar::epoch_rewards::id(), |account| {
             if self.feature_set.snapshot().block_revenue_sharing {
-                // Don't use `inherit_specially_retained_account_fields()` to
-                // ensure that any remaining lamports get burned, lamports are
-                // set to the rent-exempt minimum during `update_sysvar_account`,
-                // and capitalization is updated
-                create_account(
-                    &epoch_rewards,
-                    (
-                        RENT_UNADJUSTED_INITIAL_BALANCE,
-                        account
-                            .as_ref()
-                            .map(|a| a.rent_epoch())
-                            .unwrap_or(INITIAL_RENT_EPOCH),
-                    ),
-                )
+                // Don't use `inherit_lamports()` to ensure that any remaining
+                // lamports get burned, lamports are set to the rent-exempt
+                // minimum during `update_sysvar_account`, and capitalization
+                // is updated
+                create_account(&epoch_rewards, RENT_UNADJUSTED_INITIAL_BALANCE)
             } else {
-                create_account(
-                    &epoch_rewards,
-                    self.inherit_specially_retained_account_fields(account),
-                )
+                create_account(&epoch_rewards, self.inherit_lamports(account))
             }
         });
 
@@ -184,11 +160,6 @@ mod tests {
 
         let total_rewards = 1_000_000_000;
         let num_partitions = 2; // num_partitions is arbitrary and unimportant for this test
-        let total_points = (total_rewards * 42) as u128; // total_points is arbitrary for the purposes of this test
-        let point_value = PointValue {
-            rewards: total_rewards,
-            points: total_points,
-        };
 
         let first_block_rewards = 5_000_000_000;
 
@@ -197,7 +168,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash: bank.last_blockhash(),
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 10,
             active: true,
@@ -212,7 +183,13 @@ mod tests {
         assert_eq!(epoch_rewards, EpochRewards::default());
 
         let pre_capitalization = bank.capitalization();
-        bank.create_epoch_rewards_sysvar(10, 42, num_partitions, &point_value, first_block_rewards);
+        bank.create_epoch_rewards_sysvar(
+            10,
+            42,
+            num_partitions,
+            total_rewards,
+            first_block_rewards,
+        );
         let post_capitalization = bank.capitalization();
 
         let account = bank.get_account(&sysvar::epoch_rewards::id()).unwrap();
@@ -255,7 +232,7 @@ mod tests {
             10,
             42,
             num_partitions,
-            &point_value,
+            total_rewards,
             second_block_rewards,
         );
         let post_capitalization = bank.capitalization();
@@ -269,7 +246,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 10,
             active: true,
@@ -303,7 +280,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 20,
             active: true,
@@ -323,7 +300,7 @@ mod tests {
             distribution_starting_block_height: 42,
             num_partitions,
             parent_blockhash,
-            total_points,
+            total_points: 0,
             total_rewards,
             distributed_rewards: 20,
             active: false,

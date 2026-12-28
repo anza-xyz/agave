@@ -8,7 +8,6 @@ use {
     chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc},
     console::style,
     indicatif::{ProgressBar, ProgressStyle},
-    solana_bincode::limited_deserialize,
     solana_cli_config::SettingType,
     solana_clock::UnixTimestamp,
     solana_hash::Hash,
@@ -16,14 +15,15 @@ use {
         VersionedMessage, compiled_instruction::CompiledInstruction, v0::MessageAddressTableLookup,
         v1,
     },
+    solana_packet::PACKET_DATA_WINCODE_CONFIG,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     solana_stake_interface as stake,
     solana_transaction::versioned::{TransactionVersion, VersionedTransaction},
-    solana_transaction_status::{
-        Rewards, UiReturnDataEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
+    solana_transaction_status_client_types::{
+        Rewards, UiReturnDataEncoding, UiTransactionError, UiTransactionReturnData,
+        UiTransactionStatusMeta,
     },
-    solana_transaction_status_client_types::UiTransactionError,
     spl_memo_interface::{
         v1::id as spl_memo_v1_id, v3::id as spl_memo_v3_id, v4::id as spl_memo_v4_id,
     },
@@ -461,28 +461,30 @@ fn write_instruction<'a, W: io::Write>(
     if let AccountKeyType::Known(program_pubkey) = program_pubkey {
         if program_pubkey == &solana_vote_program::id() {
             if let Ok(vote_instruction) =
-                limited_deserialize::<solana_vote_program::vote_instruction::VoteInstruction>(
-                    &instruction.data,
-                    solana_packet::PACKET_DATA_SIZE as u64,
-                )
+                wincode::config::deserialize::<
+                    solana_vote_program::vote_instruction::VoteInstruction,
+                    _,
+                >(&instruction.data, PACKET_DATA_WINCODE_CONFIG)
             {
                 writeln!(w, "{prefix}  {vote_instruction:?}")?;
                 raw = false;
             }
         } else if program_pubkey == &stake::program::id() {
-            if let Ok(stake_instruction) = limited_deserialize::<stake::instruction::StakeInstruction>(
-                &instruction.data,
-                solana_packet::PACKET_DATA_SIZE as u64,
-            ) {
+            if let Ok(stake_instruction) =
+                wincode::config::deserialize::<stake::instruction::StakeInstruction, _>(
+                    &instruction.data,
+                    PACKET_DATA_WINCODE_CONFIG,
+                )
+            {
                 writeln!(w, "{prefix}  {stake_instruction:?}")?;
                 raw = false;
             }
         } else if program_pubkey == &solana_sdk_ids::system_program::id() {
             if let Ok(system_instruction) =
-                limited_deserialize::<solana_system_interface::instruction::SystemInstruction>(
-                    &instruction.data,
-                    solana_packet::PACKET_DATA_SIZE as u64,
-                )
+                wincode::config::deserialize::<
+                    solana_system_interface::instruction::SystemInstruction,
+                    _,
+                >(&instruction.data, PACKET_DATA_WINCODE_CONFIG)
             {
                 writeln!(w, "{prefix}  {system_instruction:?}")?;
                 raw = false;
@@ -796,11 +798,12 @@ mod test {
             v1::{self as v1_message, TransactionConfig},
         },
         solana_pubkey::Pubkey,
+        solana_reward_info::RewardType,
         solana_seed_derivable::SeedDerivable,
         solana_signer::Signer,
         solana_transaction::Transaction,
         solana_transaction_context::transaction::TransactionReturnData,
-        solana_transaction_status::{Reward, RewardType, TransactionStatusMeta},
+        solana_transaction_status_client_types::{Reward, TransactionStatusMeta},
         std::io::BufWriter,
     };
 
@@ -898,6 +901,7 @@ mod test {
             }),
             compute_units_consumed: Some(1234u64),
             cost_units: Some(5678),
+            loaded_accounts_data_size: Some(4096),
         };
 
         let output = {
@@ -998,6 +1002,7 @@ Rewards:
             }),
             compute_units_consumed: Some(2345u64),
             cost_units: Some(5678),
+            loaded_accounts_data_size: Some(4096),
         };
 
         let output = {

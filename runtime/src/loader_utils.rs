@@ -1,9 +1,10 @@
 #![cfg(feature = "dev-context-only-utils")]
 use {
     crate::{bank::Bank, bank_client::BankClient, bank_forks::BankForks},
-    solana_account::{AccountSharedData, WritableAccount},
+    solana_account::{AccountSharedData, WritableAccount, state_traits::StateMutWincode as _},
     solana_client_traits::{Client, SyncClient},
     solana_clock::Clock,
+    solana_hash::Hash,
     solana_instruction::{AccountMeta, Instruction},
     solana_keypair::Keypair,
     solana_leader_schedule::SlotLeader,
@@ -16,33 +17,29 @@ use {
     solana_rent::Rent,
     solana_sdk_ids::bpf_loader_upgradeable,
     solana_signer::Signer,
+    solana_transaction::Transaction,
     std::{
         env,
         fs::File,
         io::Read,
-        path::PathBuf,
         sync::{Arc, RwLock},
     },
 };
 
 const CHUNK_SIZE: usize = 512; // Size of chunk just needs to fit into tx
 
+/// Cargo's build layout puts the target directory six directories above the test executable.
+const MAX_TARGET_DEPTH: usize = 6;
+
 pub fn load_program_from_file(name: &str) -> Vec<u8> {
-    let mut pathbuf = {
-        let current_exe = env::current_exe().unwrap();
-        PathBuf::from(
-            current_exe
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap(),
-        )
-    };
-    pathbuf.push("deploy");
-    pathbuf.push(name);
-    pathbuf.set_extension("so");
+    let current_exe = env::current_exe().unwrap();
+    let pathbuf = current_exe
+        .ancestors()
+        .skip(1)
+        .take(MAX_TARGET_DEPTH)
+        .map(|dir| dir.join("deploy").join(name).with_extension("so"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("No deploy/{name}.so above {}", current_exe.display()));
     let mut file = File::open(&pathbuf).unwrap_or_else(|err| {
         panic!("Failed to open {}: {}", pathbuf.display(), err);
     });
@@ -88,16 +85,13 @@ pub fn create_program_with_elf(
 pub fn create_buffer_with_elf(bank: &Bank, authority_address: &Pubkey, elf: &[u8]) -> Pubkey {
     let buffer_address = Pubkey::new_unique();
     let size = UpgradeableLoaderState::size_of_buffer(elf.len());
-    let mut account = AccountSharedData::new(
+    let mut account = AccountSharedData::new_data_with_space(
         bank.get_minimum_balance_for_rent_exemption(size),
-        size,
-        &bpf_loader_upgradeable::id(),
-    );
-    wincode::serialize_into(
-        account.data_as_mut_slice(),
         &UpgradeableLoaderState::Buffer {
             authority_address: Some(*authority_address),
         },
+        size,
+        &bpf_loader_upgradeable::id(),
     )
     .unwrap();
     account
@@ -250,6 +244,29 @@ pub fn load_upgradeable_program_and_advance_slot(
         .expect("Failed to advance the slot");
 
     (bank, program_id)
+}
+
+pub fn deploy_transaction(
+    payer: &Keypair,
+    program: &Keypair,
+    buffer: &Pubkey,
+    rent: &Rent,
+    blockhash: Hash,
+) -> Transaction {
+    let instructions = solana_loader_v3_interface::instruction::deploy_with_max_program_len(
+        &payer.pubkey(),
+        &program.pubkey(),
+        buffer,
+        &payer.pubkey(),
+        rent.minimum_balance(UpgradeableLoaderState::size_of_program()),
+        64 * 1024,
+    )
+    .unwrap();
+    Transaction::new(
+        &[payer, program],
+        Message::new(&instructions, Some(&payer.pubkey())),
+        blockhash,
+    )
 }
 
 pub fn upgrade_program<T: Client>(

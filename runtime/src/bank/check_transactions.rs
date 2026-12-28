@@ -13,13 +13,14 @@ use {
     solana_program_runtime::execution_budget::SVMTransactionExecutionAndFeeBudgetLimits,
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{
-        StaticMessageWithMeta, TransactionWithMeta,
+        StaticMessageWithMeta, StaticTransactionWithMeta,
     },
     solana_svm::{
         account_loader::{CheckedTransactionDetails, TransactionCheckResult},
         transaction_error_metrics::TransactionErrorMetrics,
     },
-    solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
+    solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
 };
 
@@ -28,19 +29,25 @@ impl Bank {
     /// authority, returning the validated nonce address, and does not check status cache.
     pub fn check_transaction_without_status_cache(
         &self,
-        tx: &impl TransactionWithMeta,
+        tx: &impl StaticTransactionWithMeta,
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> TransactionResult<Option<Pubkey>> {
+        self.check_v0_disabled(tx)?;
+
         let hash_queue = self.blockhash_queue.read().unwrap();
         let next_durable_nonce = hash_queue.next_durable_nonce();
+        let strict_nonce_checks = true;
 
         if self.check_blockhash_age(tx, max_age, &hash_queue) {
             return Ok(None);
         }
 
-        if let Some(nonce_address) = self.check_nonce_semantics(tx, &next_durable_nonce)
-            && self.check_nonce_account(tx, nonce_address, true).is_some()
+        if let Some(nonce_address) =
+            self.check_nonce_semantics(tx, &next_durable_nonce, strict_nonce_checks)
+            && self
+                .check_nonce_account(tx, nonce_address, strict_nonce_checks)
+                .is_some()
         {
             return Ok(Some(nonce_address));
         }
@@ -50,7 +57,7 @@ impl Bank {
     }
 
     /// The consensus check function that runs before SVM in both block-production and replay.
-    pub(super) fn check_transactions_before_execution<Tx: TransactionWithMeta>(
+    pub(super) fn check_transactions_before_execution<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
         lock_results: &[TransactionResult<()>],
@@ -63,7 +70,7 @@ impl Bank {
 
     /// External interface for our check function, hiding `strict_nonce_checks`,
     /// which is always true for non-consensus-related uses.
-    pub fn check_transactions_external<Tx: TransactionWithMeta>(
+    pub fn check_transactions_external<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
         lock_results: &[TransactionResult<()>],
@@ -81,14 +88,30 @@ impl Bank {
         )
     }
 
+    /// Check a batch of messages against the status cache under one read lock.
+    pub fn get_processed_slots_from_status_cache<'a, Msg: StaticMessageWithMeta + 'a>(
+        &self,
+        messages: impl ExactSizeIterator<Item = &'a Msg>,
+    ) -> Vec<Option<Slot>> {
+        // Allocate before acquiring the status-cache lock.
+        let mut processed_slots = Vec::with_capacity(messages.len());
+        let status_cache = self.status_cache.read().unwrap();
+        for message in messages {
+            processed_slots.push(self.get_processed_slot(message, &status_cache));
+        }
+        processed_slots
+    }
+
     // The heart of runtime transaction checking. We perform these operations, in sequence:
+    // * Reject V0 transactions once the feature is active.
     // * Parse and validate the compute budget and limits, producing the struct for SVM,
     //   or reject the transaction if the compute budget is malformed.
     // * Check the transaction lifetime specifier, in this order:
     //   - First, check if the lifetime specifier is one of the last 151 blockhashes.
     //     If so, the transaction is valid as a normal blockhash transaction.
     //   - If not, check whether the transaction is structurally valid as a nonce transaction.
-    //     This depends on no account state but does depend on ALT resolution due to write demotion.
+    //     This depends on neither account state nor ALT resolution. The nonce must be requested
+    //     writable; SVM itself checks the nonce is actually writable after write-lock demotion.
     //     Then, load the nonce account and provisionally validate the nonce can be advanced.
     //   - If neither condition holds, reject the transaction.
     // * Check if the transaction message hash is present in the StatusCache.
@@ -96,7 +119,7 @@ impl Bank {
     //
     // The options collect_processed_slots and strict_nonce_checks are not part of consensus.
     // We include everything in one omnibus function to have one clear implementation.
-    fn check_transactions<Tx: TransactionWithMeta>(
+    fn check_transactions<Tx: StaticTransactionWithMeta>(
         &self,
         txs: &[impl core::borrow::Borrow<Tx>],
         lock_results: &[TransactionResult<()>],
@@ -115,6 +138,8 @@ impl Bank {
                     let tx = tx.borrow();
                     lock_result.clone()?;
 
+                    self.check_v0_disabled(tx)?;
+
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;
 
@@ -125,7 +150,8 @@ impl Bank {
                         ));
                     }
 
-                    if let Some(nonce_address) = self.check_nonce_semantics(tx, &next_durable_nonce)
+                    if let Some(nonce_address) =
+                        self.check_nonce_semantics(tx, &next_durable_nonce, strict_nonce_checks)
                         && self
                             .check_nonce_account(tx, nonce_address, strict_nonce_checks)
                             .is_some()
@@ -143,6 +169,16 @@ impl Bank {
         };
 
         self.check_status_cache(txs, check_results, collect_processed_slots, error_counters)
+    }
+
+    pub fn check_v0_disabled(&self, tx: &impl SVMStaticMessage) -> TransactionResult<()> {
+        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
+
+        if remove_transaction_v0 && tx.version() == TransactionVersion::Number(0) {
+            Err(TransactionError::UnsupportedVersion)
+        } else {
+            Ok(())
+        }
     }
 
     fn check_compute_budget_and_limits(
@@ -204,15 +240,16 @@ impl Bank {
 
     fn check_nonce_semantics(
         &self,
-        tx: &impl SVMMessage,
+        tx: &impl SVMStaticMessage,
         next_durable_nonce: &DurableNonce,
+        disallow_nonce_as_program_id: bool,
     ) -> Option<Pubkey> {
         let nonce_is_advanceable = tx.recent_blockhash() != next_durable_nonce.as_hash();
         if !nonce_is_advanceable {
             return None;
         }
 
-        tx.get_durable_nonce().copied()
+        tx.get_durable_nonce(disallow_nonce_as_program_id).copied()
     }
 
     fn check_nonce_account(
@@ -221,7 +258,7 @@ impl Bank {
         nonce_address: Pubkey,
         strict_nonce_checks: bool,
     ) -> Option<NonceData> {
-        let nonce_account = self.get_account_with_fixed_root(&nonce_address)?;
+        let nonce_account = self.get_account(&nonce_address)?;
 
         if strict_nonce_checks && nonce_account.data().len() != NonceState::size() {
             return None;
@@ -300,9 +337,8 @@ mod tests {
                 setup_nonce_with_bank,
             },
         },
-        solana_account::{
-            AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
-        },
+        agave_feature_set::FeatureSet,
+        solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
         solana_hash::Hash,
         solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
@@ -315,7 +351,9 @@ mod tests {
         },
         solana_nonce::{state::State as NonceState, versions::Versions as NonceVersions},
         solana_runtime_transaction::{
-            runtime_transaction::RuntimeTransaction, transaction_meta::TransactionMeta,
+            runtime_transaction::RuntimeTransaction,
+            transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
+            transaction_meta::TransactionMeta,
         },
         solana_sdk_ids::sysvar,
         solana_signer::Signer,
@@ -326,7 +364,7 @@ mod tests {
         },
         solana_transaction::{
             sanitized::{MessageHash, SanitizedTransaction},
-            versioned::{TransactionVersion, VersionedTransaction},
+            versioned::VersionedTransaction,
         },
         std::collections::HashSet,
     };
@@ -362,7 +400,7 @@ mod tests {
         bank.store_account(&nonce_pubkey, &nonce_account);
 
         let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce())
+            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
             .unwrap();
         assert_eq!(nonce_address, nonce_pubkey);
 
@@ -392,7 +430,7 @@ mod tests {
             &nonce_hash,
         ));
         assert!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce())
+            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
                 .is_none()
         );
     }
@@ -415,17 +453,17 @@ mod tests {
         ));
 
         let nonce_account = bank.get_account(&nonce_pubkey).unwrap();
-        let mut resized_nonce_account = AccountSharedData::new(
+        let mut resized_data = nonce_account.data().to_vec();
+        resized_data.resize(NonceState::size() + 1, 0);
+        let resized_nonce_account = AccountSharedData::new_with_data(
             nonce_account.lamports(),
-            NonceState::size() + 1,
+            resized_data,
             nonce_account.owner(),
         );
-        resized_nonce_account.data_as_mut_slice()[..nonce_account.data().len()]
-            .copy_from_slice(nonce_account.data());
         bank.store_account(&nonce_pubkey, &resized_nonce_account);
 
         let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce())
+            .check_nonce_semantics(&message, &bank.next_durable_nonce(), true)
             .unwrap();
         assert!(
             bank.check_nonce_account(&message, nonce_address, true)
@@ -451,8 +489,12 @@ mod tests {
         );
         message.instructions[0].accounts.clear();
         assert!(
-            bank.check_nonce_semantics(&new_sanitized_message(message), &bank.next_durable_nonce())
-                .is_none()
+            bank.check_nonce_semantics(
+                &new_sanitized_message(message),
+                &bank.next_durable_nonce(),
+                false
+            )
+            .is_none()
         );
     }
 
@@ -475,7 +517,7 @@ mod tests {
             &nonce_hash,
         ));
         let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce())
+            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
             .unwrap();
         assert_eq!(nonce_address, missing_pubkey);
         assert!(
@@ -500,7 +542,7 @@ mod tests {
             &Hash::default(),
         ));
         let nonce_address = bank
-            .check_nonce_semantics(&message, &bank.next_durable_nonce())
+            .check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
             .unwrap();
         assert!(
             bank.check_nonce_account(&message, nonce_address, false)
@@ -534,7 +576,7 @@ mod tests {
         ));
 
         assert!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce())
+            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false)
                 .is_none()
         );
     }
@@ -592,12 +634,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            bank.check_nonce_semantics(&message, &bank.next_durable_nonce()),
+            bank.check_nonce_semantics(&message, &bank.next_durable_nonce(), false),
             None,
         );
     }
 
-    fn make_test_tx(version: TransactionVersion) -> impl TransactionWithMeta {
+    fn make_test_tx(version: TransactionVersion) -> impl StaticTransactionWithMeta {
         make_test_tx_with_blockhash(version, Hash::new_unique())
     }
 
@@ -642,9 +684,11 @@ mod tests {
         let rt = RuntimeTransaction::try_create(
             tx,
             MessageHash::Compute,
-            None,
             address_loader,
             &ReservedAccountKeys::empty_key_set(),
+            TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                &FeatureSet::all_enabled(),
+            )),
         );
         rt.unwrap()
     }
@@ -686,7 +730,28 @@ mod tests {
         assert_eq!(check_result, Ok(None));
     }
 
-    fn check_transactions_for_tests<Tx: TransactionWithMeta>(
+    #[test]
+    fn test_get_processed_slots_from_status_cache_batch() {
+        let (genesis_config, _mint_keypair) = solana_genesis_config::create_genesis_config(1);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let processed =
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, bank.last_blockhash());
+        let unprocessed =
+            make_test_tx_with_blockhash(TransactionVersion::LEGACY, bank.last_blockhash());
+
+        bank.status_cache.write().unwrap().insert(
+            processed.recent_blockhash(),
+            processed.message_hash(),
+            bank.slot(),
+            Ok(()),
+        );
+
+        let slots =
+            bank.get_processed_slots_from_status_cache([&processed, &unprocessed].into_iter());
+        assert_eq!(slots, vec![Some(bank.slot()), None]);
+    }
+
+    fn check_transactions_for_tests<Tx: StaticTransactionWithMeta>(
         bank: &Bank,
         txs: &[Tx],
         lock_results: &[TransactionResult<()>],
@@ -742,6 +807,34 @@ mod tests {
                 &mut TransactionErrorMetrics::default(),
             ),
             Ok(None),
+        );
+    }
+
+    #[test]
+    fn test_check_transactions_rejects_v0_when_feature_enabled() {
+        let (genesis_config, _mint_keypair) = solana_genesis_config::create_genesis_config(1);
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        bank.activate_feature(&agave_feature_set::remove_transaction_v0::id());
+        let txs = vec![make_test_tx_with_blockhash(
+            TransactionVersion::Number(0),
+            bank.last_blockhash(),
+        )];
+        let lock_results = vec![Ok(())];
+
+        let filtered = check_transactions_for_tests(&bank, &txs, &lock_results);
+
+        assert_eq!(filtered, [Err(TransactionError::UnsupportedVersion)]);
+        assert_eq!(
+            bank.check_transaction_without_status_cache(
+                &txs[0],
+                bank.max_processing_age(),
+                &mut TransactionErrorMetrics::default(),
+            ),
+            Err(TransactionError::UnsupportedVersion),
+        );
+        assert_eq!(
+            bank.resanitize_transaction_minimally(&txs[0], bank.epoch(), u64::MAX),
+            Err(TransactionError::UnsupportedVersion),
         );
     }
 

@@ -3,7 +3,10 @@
 use std::{fmt::Display, num::NonZeroU64};
 
 /// Numerator / denominator, for precise comparisons without floating point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Do not `#[derive(Hash)]` without reducing by GCD first, as `PartialEq`
+/// compares mathematical value rather than raw fields.
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct Fraction {
     numerator: u64,
     denominator: NonZeroU64,
@@ -35,6 +38,12 @@ impl Fraction {
     /// Approximates this fraction as an f64.
     pub fn approx_f64(&self) -> f64 {
         self.numerator as f64 / self.denominator.get() as f64
+    }
+}
+
+impl PartialEq for Fraction {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -71,6 +80,15 @@ mod tests {
         assert!(frac(2, 4) <= frac(1, 2));
         assert!(frac(2, 4) >= frac(1, 2));
         assert!(frac(3, 4) > frac(2, 3));
+    }
+
+    #[test]
+    fn test_eq_consistent_with_ord() {
+        assert_eq!(frac(2, 4), frac(1, 2));
+        assert_eq!(frac(0, 1), frac(0, 5));
+        assert_eq!(frac(3, 5), Fraction::from_percentage(60));
+        assert_eq!(frac(u64::MAX, u64::MAX), frac(1, 1));
+        assert_ne!(frac(1, 3), frac(1, 2));
     }
 
     #[test]

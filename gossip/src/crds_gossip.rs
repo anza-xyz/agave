@@ -7,28 +7,22 @@
 use {
     crate::{
         cluster_info_metrics::GossipStats,
-        crds::{Crds, GossipRoute, LOCK_CHUNK_SIZE, NodesCursor},
-        crds_data::CrdsData,
+        crds::{Crds, NodesCursor},
         crds_gossip_error::CrdsGossipError,
         crds_gossip_pull::{
             CrdsFilter, CrdsGossipPull, CrdsTimeouts, ProcessPullStats, PullRequest,
         },
         crds_gossip_push::CrdsGossipPush,
         crds_value::CrdsValue,
-        duplicate_shred::{self, DuplicateShredIndex, MAX_DUPLICATE_SHREDS},
         protocol::{Ping, PingCache},
     },
     parking_lot::RwLock,
     rand::{CryptoRng, Rng},
     rayon::ThreadPool,
-    solana_clock::Slot,
     solana_hash::Hash,
     solana_keypair::{Address, Keypair},
-    solana_ledger::shred::Shred,
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
-    solana_signer::Signer,
-    solana_time_utils::timestamp,
     std::{
         cmp,
         collections::{HashMap, HashSet},
@@ -84,74 +78,6 @@ impl CrdsGossip {
     ) {
         self.push
             .new_push_messages(pubkey, &self.crds, now, stakes, should_retain_crds_value)
-    }
-
-    pub(crate) fn push_duplicate_shred<F>(
-        &self,
-        keypair: &Keypair,
-        shred: &Shred,
-        other_payload: &[u8],
-        leader_schedule: Option<F>,
-        // Maximum serialized size of each DuplicateShred chunk payload.
-        max_payload_size: usize,
-        shred_version: u16,
-    ) -> Result<(), duplicate_shred::Error>
-    where
-        F: FnOnce(Slot) -> Option<Pubkey>,
-    {
-        let pubkey = keypair.pubkey();
-        // Skip if there are already records of duplicate shreds for this slot.
-        let shred_slot = shred.slot();
-        let mut crds = self.crds.write();
-        if crds
-            .get_records(&pubkey)
-            .any(|value| match value.value.data() {
-                CrdsData::DuplicateShred(_, value) => value.slot == shred_slot,
-                _ => false,
-            })
-        {
-            return Ok(());
-        }
-        let chunks = duplicate_shred::from_shred(
-            shred.clone(),
-            pubkey,
-            Vec::from(other_payload),
-            leader_schedule,
-            timestamp(),
-            max_payload_size,
-            shred_version,
-        )?;
-        // Find the index of oldest duplicate shred.
-        let mut num_dup_shreds = 0;
-        let offset = crds
-            .get_records(&pubkey)
-            .filter_map(|value| match value.value.data() {
-                CrdsData::DuplicateShred(ix, value) => {
-                    num_dup_shreds += 1;
-                    Some((value.wallclock, *ix))
-                }
-                _ => None,
-            })
-            .min() // Override the oldest records.
-            .map(|(_ /*wallclock*/, ix)| ix)
-            .unwrap_or(0);
-        let offset = if num_dup_shreds < MAX_DUPLICATE_SHREDS {
-            num_dup_shreds
-        } else {
-            offset
-        };
-        let entries = chunks.enumerate().map(|(k, chunk)| {
-            let index = (offset + k as DuplicateShredIndex) % MAX_DUPLICATE_SHREDS;
-            let data = CrdsData::DuplicateShred(index, chunk);
-            CrdsValue::new(data, keypair)
-        });
-        let now = timestamp();
-        for entry in entries {
-            if let Err(err) = crds.insert(entry, now, GossipRoute::LocalMessage) {
-                error!("push_duplicate_shred failed: {err:?}");
-            }
-        }
-        Ok(())
     }
 
     /// Add the `from` to the peer's filter of nodes.
@@ -230,15 +156,15 @@ impl CrdsGossip {
         )
     }
 
-    pub fn generate_pull_responses(
+    pub fn generate_pull_responses<'a>(
         &self,
-        requests: &[PullRequest],
+        requests: impl IntoIterator<Item = &'a PullRequest>,
         output_size_limit: usize, // Limit number of crds values returned.
         now: u64,
         should_retain_crds_value: impl Fn(&CrdsValue) -> bool,
         try_consume_scan_budget: impl Fn(&PullRequest, usize) -> bool,
         stats: &GossipStats,
-    ) -> Vec<Vec<CrdsValue>> {
+    ) -> Vec<(SocketAddr, Vec<CrdsValue>)> {
         CrdsGossipPull::generate_pull_responses(
             &self.crds,
             requests,
@@ -335,20 +261,15 @@ pub(crate) fn get_gossip_nodes<R: Rng>(
     let active_cutoff = now.saturating_sub(ACTIVE_TIMEOUT.as_millis() as u64);
     // Copy out the needed fields one chunk of nodes per read lock, and apply the
     // other filters outside the lock.
-    let mut cursor = NodesCursor::new(&crds.read());
-    while !cursor.is_done() {
-        cursor.read_chunk(&crds.read(), LOCK_CHUNK_SIZE, |value| {
-            let node = value.value.contact_info()?;
-            if !verify_shred_version(node.shred_version()) {
-                return None;
-            }
-            Some((node.gossip()?, *node.pubkey(), value.local_timestamp))
-        });
-    }
-    let nodes = cursor.into_unique(|&(_, node_pubkey, _)| node_pubkey);
+    let nodes = NodesCursor::collect(crds, |_, value| {
+        let node = value.value.contact_info()?;
+        if !verify_shred_version(node.shred_version()) {
+            return None;
+        }
+        Some((node.gossip()?, value.local_timestamp))
+    });
     nodes
-        .into_iter()
-        .filter_map(|(gossip, node_pubkey, local_timestamp)| {
+        .filter_map(|(node_pubkey, (gossip, local_timestamp))| {
             if !socket_addr_space.check(&gossip)
                 || &node_pubkey == pubkey
                 || gossip_validators.is_some_and(|nodes| !nodes.contains(&node_pubkey))
@@ -406,8 +327,11 @@ mod test {
         crate::{
             cluster_info::{GOSSIP_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS, GOSSIP_PING_CACHE_TTL},
             contact_info::ContactInfo,
+            crds::{GossipRoute, LOCK_CHUNK_SIZE},
+            crds_data::CrdsData,
         },
         solana_sha256_hasher::hash,
+        solana_signer::Signer,
         solana_time_utils::timestamp,
         std::iter::repeat_with,
     };

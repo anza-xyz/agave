@@ -8,7 +8,6 @@
 //! is what keeps this at parity with SolFuzz-Agave.
 
 use {
-    agave_feature_set::virtual_address_space_adjustments,
     agave_transaction_view::transaction_view::UnsanitizedTransactionView,
     ahash::AHashSet,
     bytes::Bytes,
@@ -18,12 +17,7 @@ use {
         TxnResult as ProtoTxnResult,
     },
     solana_account::{Account, AccountSharedData},
-    solana_accounts_db::{
-        accounts::Accounts,
-        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
-        ancestors::Ancestors,
-        blockhash_queue::BlockhashQueue,
-    },
+    solana_accounts_db::{ancestors::Ancestors, blockhash_queue::BlockhashQueue},
     solana_clock::{Clock, DEFAULT_TICKS_PER_SLOT, Epoch, MAX_PROCESSING_AGE},
     solana_epoch_schedule::EpochSchedule,
     solana_fee_calculator::FeeRateGovernor,
@@ -33,8 +27,7 @@ use {
     solana_runtime::{
         bank::{Bank, BankFieldsToDeserialize, BankRc},
         epoch_stakes::VersionedEpochStakes,
-        stake_history::StakeHistory,
-        stakes::{DeserializableDelegationStakes, SerdeStakesToStakeFormat, Stakes},
+        stakes::{SerdeStakesToStakeFormat, Stakes},
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_sdk_ids::sysvar,
@@ -54,8 +47,7 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_transaction::TransactionVerificationMode,
     solana_transaction_error::TransactionError,
-    solana_vote::vote_account::VoteAccounts,
-    std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
+    std::collections::HashMap,
 };
 #[cfg(not(test))]
 use {prost::Message, std::ffi::c_int};
@@ -81,8 +73,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
         .as_ref()
         .map(feature_set_from_proto)
         .unwrap();
-    let virtual_address_space_adjustments_active =
-        feature_set.is_active(&virtual_address_space_adjustments::id());
 
     let tx = context.tx.as_ref().unwrap();
     let proto_message = tx.message.as_ref().unwrap();
@@ -102,13 +92,15 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let epoch = epoch_schedule.get_epoch(slot);
 
     // Populate the accounts DB with the input accounts at the parent slot.
-    let bank_rc = BankRc::new(new_accounts_for_tests_single_threaded());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
     let bank_id = bank_rc.next_bank_id();
-    let ancestors = Ancestors::from(vec![parent_slot]);
-    bank_rc
-        .accounts
-        .store_accounts((parent_slot, &accounts[..]), bank_id, None, &ancestors);
-    bank_rc.accounts.accounts_db.add_root(parent_slot);
+    bank_rc.accounts.store_accounts(
+        (parent_slot, &accounts[..]),
+        bank_id,
+        None,
+        &Ancestors::default(),
+    );
+    bank_rc.accounts.accounts_db.add_root(bank_id);
 
     // Dummy epoch stakes with the provided total stake at the current and next epoch.
     let mut epoch_stakes: HashMap<Epoch, VersionedEpochStakes> = HashMap::new();
@@ -121,16 +113,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
         epoch_stakes.insert(key, entry);
     }
 
-    // `new_for_txn_tests` ignores `stakes`/`versioned_epoch_stakes`, but the
-    // struct still has to be constructed.
-    let stakes = DeserializableDelegationStakes {
-        vote_accounts: VoteAccounts::default(),
-        stake_delegations: vec![],
-        unused: 0,
-        epoch,
-        stake_history: StakeHistory::default(),
-    };
-
     let bank_fields = BankFieldsToDeserialize {
         blockhash_queue,
         parent_slot,
@@ -141,7 +123,6 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
         block_height: slot,
         fee_rate_governor,
         epoch_schedule,
-        stakes,
         ..BankFieldsToDeserialize::default()
     };
 
@@ -179,7 +160,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let mut timings = ExecuteTimings::default();
     let mut metrics = TransactionErrorMetrics::default();
     let result = {
-        let batch = bank.prepare_locked_batch_from_single_tx(&runtime_transaction);
+        let batch = bank.prepare_unlocked_batch_from_single_tx(&runtime_transaction);
         bank.load_and_execute_transactions(
             &batch,
             MAX_PROCESSING_AGE,
@@ -197,7 +178,9 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let sanitized_message = sanitized_transaction.message();
 
     let mut effects = match &result {
-        Ok(txn) => processed_transaction_effects(txn, sanitized_message),
+        Ok(txn) => {
+            processed_transaction_effects(txn, sanitized_message, timings.details.depleted_units.0)
+        }
         Err(err) => return unprocessed_txn_result(err.clone()),
     };
     effects.zero_precompile_custom_error(sanitized_message);
@@ -223,12 +206,7 @@ pub fn execute_txn_proto(context: &ProtoTxnContext) -> ProtoTxnResult {
     let has_err = effects.status.is_err();
     let mut txn_result = ProtoTxnResult::from(effects);
 
-    direct_mapping_handle_cu_exhaustion(
-        virtual_address_space_adjustments_active,
-        cu_avail,
-        has_err,
-        txn_result.modified_accounts.iter_mut(),
-    );
+    direct_mapping_handle_cu_exhaustion(cu_avail, has_err, txn_result.modified_accounts.iter_mut());
 
     txn_result
 }
@@ -270,23 +248,6 @@ pub(crate) fn fee_rate_governor_from_proto(
     }
 }
 
-fn new_accounts_db_config_for_tests_single_threaded() -> AccountsDbConfig {
-    let single_thread = NonZeroUsize::new(1).unwrap();
-    AccountsDbConfig {
-        num_background_threads: Some(single_thread),
-        read_cache_num_shards: Some(2),
-        skip_initial_hash_calc: true,
-        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-    }
-}
-
-pub(crate) fn new_accounts_for_tests_single_threaded() -> Accounts {
-    Accounts::new(Arc::new(AccountsDb::new_for_tests_with_config(
-        Vec::new(),
-        new_accounts_db_config_for_tests_single_threaded(),
-    )))
-}
-
 /// Rejected before processing. Precompile error codes are not conformant, so
 /// the custom code is dropped.
 fn failed_verification_result(err: TransactionError) -> ProtoTxnResult {
@@ -313,6 +274,7 @@ fn rollback_accounts_to_native(rollback_accounts: &RollbackAccounts) -> Vec<(Pub
 fn processed_transaction_effects(
     txn: &ProcessedTransaction,
     sanitized_message: &SanitizedMessage,
+    depleted_units: u64,
 ) -> TxnEffects {
     let (resulting_accounts, rollback_accounts, return_data, compute_unit_limit) = match txn {
         ProcessedTransaction::Executed(executed_tx) => {
@@ -359,6 +321,7 @@ fn processed_transaction_effects(
         rollback_accounts,
         return_data,
         executed_units,
+        depleted_units,
         fee_details: txn.fee_details(),
         loaded_accounts_data_size: u64::from(txn.loaded_accounts_data_size()),
         // The bank records logs, but the fixture does not compare them.
@@ -412,7 +375,7 @@ pub unsafe extern "C" fn sol_compat_txn_execute_v1(
 mod tests {
     use {
         super::{ProtoTxnResult, execute_txn_proto},
-        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution},
+        agave_feature_set::{FEATURE_NAMES, disable_sbpf_v0_execution, remove_transaction_v0},
         protosol::protos::{
             BlockhashQueueEntry as ProtoBlockhashQueueEntry,
             CompiledInstruction as ProtoCompiledInstruction, FeatureSet as ProtoFeatureSet,
@@ -422,7 +385,10 @@ mod tests {
             TransactionMessage as ProtoTransactionMessage, TxnBank as ProtoTxnBank,
             TxnContext as ProtoTxnContext, acct_state::DataRepr,
         },
-        solana_account::{AccountSharedData, ReadableAccount},
+        solana_account::{
+            AccountSharedData, ReadableAccount, WincodeConfig, WritableAccount,
+            state_traits::StateMutWincode as _,
+        },
         solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta},
         solana_clock::Clock,
         solana_epoch_schedule::EpochSchedule,
@@ -435,13 +401,15 @@ mod tests {
             v0::{self, MessageAddressTableLookup},
         },
         solana_pubkey::Pubkey,
-        solana_sdk_ids::{bpf_loader_upgradeable, native_loader, sysvar},
+        solana_runtime::sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account},
+        solana_sdk_ids::{bpf_loader_upgradeable, native_loader},
         solana_signature::Signature,
         solana_slot_hashes::SlotHashes,
         solana_svm::{
             conformance::fd_hash::fd_hash_or_zero,
             transaction_processing_result::ProcessedTransaction,
         },
+        solana_sysvar_id::SysvarId,
         solana_transaction::versioned::VersionedTransaction,
         std::{borrow::Cow, collections::HashSet, env, fs, sync::Arc},
     };
@@ -454,20 +422,16 @@ mod tests {
     }
 
     /// Every feature except `disable_sbpf_v0_execution`, so the v0
-    /// `complex-transfer` program loads. `set_exempt_rent_epoch_max` is among
+    /// `complex-transfer` program loads, and `remove_transaction_v0`, so v0
+    /// transactions execute. `set_exempt_rent_epoch_max` is among
     /// them, matching the accounts' `u64::MAX` rent epoch.
-    ///
-    /// Filtering happens in fixture-id space, not pubkey space:
-    /// `reenable_sbpf_v0_execution` shares its first eight bytes with
-    /// `disable_sbpf_v0_execution`, so leaving it in would re-add the same id
-    /// and `feature_set_from_proto` would resolve it to either feature.
     fn proto_feature_set() -> ProtoFeatureSet {
-        let disabled = feature_id(&disable_sbpf_v0_execution::id());
+        let disabled = [disable_sbpf_v0_execution::id(), remove_transaction_v0::id()];
         ProtoFeatureSet {
             features: FEATURE_NAMES
                 .keys()
+                .filter(|pubkey| !disabled.contains(pubkey))
                 .map(feature_id)
-                .filter(|id| *id != disabled)
                 .collect(),
         }
     }
@@ -588,28 +552,22 @@ mod tests {
     }
 
     fn account(lamports: u64, data: Vec<u8>, owner: Pubkey, executable: bool) -> AccountSharedData {
-        AccountSharedData::create_from_existing_shared_data(
-            lamports,
-            Arc::new(data),
-            owner,
-            executable,
-            u64::MAX,
-        )
+        AccountSharedData::new_with_shared_data(lamports, Arc::new(data), &owner, executable)
     }
 
     fn empty_account(lamports: u64) -> AccountSharedData {
         account(lamports, vec![], Pubkey::default(), false)
     }
 
-    fn sysvar_account<T: serde::Serialize>(id: Pubkey, state: &T) -> (Pubkey, AccountSharedData) {
+    fn sysvar_account<T>(sysvar: &T) -> (Pubkey, AccountSharedData)
+    where
+        T: wincode::SchemaWrite<WincodeConfig, Src = T>
+            + for<'de> wincode::SchemaRead<'de, WincodeConfig, Dst = T>
+            + SysvarId,
+    {
         (
-            id,
-            account(
-                1,
-                bincode::serialize(state).unwrap(),
-                native_loader::id(),
-                false,
-            ),
+            T::id(),
+            create_account(sysvar, RENT_UNADJUSTED_INITIAL_BALANCE),
         )
     }
 
@@ -621,7 +579,7 @@ mod tests {
             leader_schedule_epoch: 1,
             unix_timestamp: 1720556855,
         };
-        sysvar_account(sysvar::clock::id(), &clock)
+        sysvar_account(&clock)
     }
 
     fn epoch_schedule_sysvar_account() -> (Pubkey, AccountSharedData) {
@@ -632,23 +590,15 @@ mod tests {
             first_normal_epoch: 14,
             first_normal_slot: 524256,
         };
-        sysvar_account(sysvar::epoch_schedule::id(), &epoch_schedule)
+        sysvar_account(&epoch_schedule)
     }
 
     fn rent_sysvar_account() -> (Pubkey, AccountSharedData) {
-        sysvar_account(sysvar::rent::id(), &solana_rent::Rent::default())
+        sysvar_account(&solana_rent::Rent::default())
     }
 
     fn slot_hashes_sysvar_account() -> (Pubkey, AccountSharedData) {
-        (
-            sysvar::slot_hashes::id(),
-            account(
-                1,
-                wincode::serialize(&SlotHashes::default()).unwrap(),
-                native_loader::id(),
-                false,
-            ),
-        )
+        sysvar_account(&SlotHashes::default())
     }
 
     fn system_program_account() -> (Pubkey, AccountSharedData) {
@@ -674,30 +624,29 @@ mod tests {
         let program_account = Pubkey::new_unique();
         let program_data_account = Pubkey::new_unique();
 
-        let state = UpgradeableLoaderState::Program {
-            programdata_address: program_data_account,
-        };
-        let program = account(
+        let mut program = AccountSharedData::new_data(
             25,
-            bincode::serialize(&state).unwrap(),
-            bpf_loader_upgradeable::id(),
-            true,
-        );
+            &UpgradeableLoaderState::Program {
+                programdata_address: program_data_account,
+            },
+            &bpf_loader_upgradeable::id(),
+        )
+        .unwrap();
+        program.set_executable(true);
 
-        let state = UpgradeableLoaderState::ProgramData {
-            slot: 0,
-            upgrade_authority_address: None,
-        };
-        let mut header = bincode::serialize(&state).unwrap();
-        let mut complement = vec![
-            0;
-            UpgradeableLoaderState::size_of_programdata_metadata()
-                .saturating_sub(header.len())
-        ];
-        let mut buffer = load_program(name);
-        header.append(&mut complement);
-        header.append(&mut buffer);
-        let program_data = account(25, header, bpf_loader_upgradeable::id(), false);
+        let elf = load_program(name);
+        let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+        let mut program_data = AccountSharedData::new_data_with_space(
+            25,
+            &UpgradeableLoaderState::ProgramData {
+                slot: 0,
+                upgrade_authority_address: None,
+            },
+            metadata_size.saturating_add(elf.len()),
+            &bpf_loader_upgradeable::id(),
+        )
+        .unwrap();
+        program_data.data_as_mut_slice()[metadata_size..].copy_from_slice(&elf);
 
         [
             (program_account, program),
@@ -757,6 +706,7 @@ mod tests {
         let effects = super::processed_transaction_effects(
             &processed,
             &sanitized_message_with_program(Pubkey::new_unique()),
+            0,
         );
         // A NoOp reports the full limit as consumed, so nothing is left over.
         assert_eq!(effects.cu_avail, 0);
@@ -772,6 +722,7 @@ mod tests {
         assert_eq!(result.instruction_error_index, 0);
         assert_eq!(result.custom_error, 0);
         assert_eq!(result.executed_units, COMPUTE_UNIT_LIMIT);
+        assert_eq!(result.depleted_units, 0);
         assert_eq!(
             result.loaded_accounts_data_size,
             u64::from(LOADED_ACCOUNTS_BYTES_LIMIT)
@@ -828,8 +779,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_simple_transfer() {
+    fn simple_transfer_context() -> (ProtoTxnContext, Pubkey, Pubkey) {
         let [(program_id, program), (program_data_id, program_data)] =
             deploy_program("simple-transfer");
         let fee_payer = Pubkey::new_unique();
@@ -870,11 +820,41 @@ mod tests {
             slot_hashes_sysvar_account(),
         ];
 
-        let result = execute_txn_proto(&txn_context(accounts, transaction, blockhash_queue));
+        let context = txn_context(accounts, transaction, blockhash_queue);
+        (context, sender, recipient)
+    }
+
+    #[test]
+    fn test_simple_transfer() {
+        let (context, sender, recipient) = simple_transfer_context();
+        let result = execute_txn_proto(&context);
 
         assert_executed_ok(&result);
         assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
         assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+    }
+
+    #[test]
+    fn test_v1_transfer() {
+        const PRIORITY_FEE: u64 = 42;
+
+        let (mut context, sender, recipient) = simple_transfer_context();
+        let message = context.tx.as_mut().unwrap().message.as_mut().unwrap();
+        message.version = protosol::protos::TransactionVersion::V1 as i32;
+        // In v1, omitted compute unit and loaded account data limits default to zero.
+        message.v1_config = Some(protosol::protos::TransactionConfig {
+            priority_fee: Some(PRIORITY_FEE),
+            compute_unit_limit: Some(200_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024 * 1024),
+            heap_size: Some(64 * 1024),
+        });
+
+        let result = execute_txn_proto(&context);
+
+        assert_executed_ok(&result);
+        assert_eq!(writable_account_lamports(&result, &sender), Some(899990));
+        assert_eq!(writable_account_lamports(&result, &recipient), Some(900010));
+        assert_eq!(result.fee_details.unwrap().prioritization_fee, PRIORITY_FEE);
     }
 
     #[test]

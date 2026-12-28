@@ -1,11 +1,7 @@
 //! A stage to broadcast data from a leader node to validators
 #![allow(clippy::rc_buffer)]
 use {
-    self::{
-        broadcast_duplicates_run::{BroadcastDuplicatesConfig, BroadcastDuplicatesRun},
-        broadcast_metrics::*,
-        standard_broadcast_run::StandardBroadcastRun,
-    },
+    self::{broadcast_metrics::*, standard_broadcast_run::StandardBroadcastRun},
     crate::{
         XdpSender,
         cluster_nodes::{ClusterNodes, ClusterNodesCache},
@@ -20,7 +16,6 @@ use {
         cluster_info::{ClusterInfo, ClusterInfoError},
         contact_info::Protocol,
     },
-    solana_keypair::Keypair,
     solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_ledger::{
         blockstore::Blockstore,
@@ -37,7 +32,7 @@ use {
     solana_streamer::sendmmsg::{SendPktsError, batch_send},
     solana_time_utils::{AtomicInterval, timestamp},
     std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         net::{SocketAddr, UdpSocket},
         sync::{
             Arc, Mutex, RwLock,
@@ -49,7 +44,6 @@ use {
     thiserror::Error,
 };
 
-pub mod broadcast_duplicates_run;
 pub mod broadcast_metrics;
 pub(crate) mod broadcast_utils;
 pub(crate) mod standard_broadcast_run;
@@ -149,99 +143,6 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum BroadcastStageReturnType {
-    ChannelDisconnected,
-}
-
-#[derive(Clone, Debug)]
-pub enum BroadcastStageType {
-    Standard,
-    BroadcastDuplicates(BroadcastDuplicatesConfig),
-}
-
-impl BroadcastStageType {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_broadcast_stage(
-        &self,
-        sock: Vec<UdpSocket>,
-        cluster_info: Arc<ClusterInfo>,
-        receiver: Receiver<WorkingBankMessage>,
-        retransmit_slots_receiver: Receiver<Slot>,
-        exit_sender: Arc<AtomicBool>,
-        blockstore: Arc<Blockstore>,
-        bank_forks: Arc<RwLock<BankForks>>,
-        leader_schedule_cache: Arc<LeaderScheduleCache>,
-        shred_version: u16,
-        xdp_sender: Option<XdpSender>,
-        votor_event_sender: VotorEventSender,
-    ) -> BroadcastStage {
-        let migration_status = bank_forks.read().unwrap().migration_status();
-        match self {
-            BroadcastStageType::Standard => BroadcastStage::new(
-                sock,
-                cluster_info,
-                receiver,
-                retransmit_slots_receiver,
-                exit_sender,
-                blockstore,
-                bank_forks,
-                StandardBroadcastRun::new(
-                    shred_version,
-                    migration_status,
-                    votor_event_sender,
-                    leader_schedule_cache,
-                ),
-                xdp_sender,
-            ),
-
-            BroadcastStageType::BroadcastDuplicates(config) => BroadcastStage::new(
-                sock,
-                cluster_info,
-                receiver,
-                retransmit_slots_receiver,
-                exit_sender,
-                blockstore,
-                bank_forks,
-                BroadcastDuplicatesRun::new(
-                    shred_version,
-                    config.clone(),
-                    migration_status,
-                    votor_event_sender,
-                ),
-                xdp_sender,
-            ),
-        }
-    }
-}
-
-trait BroadcastRun {
-    fn run<'db>(
-        &mut self,
-        keypair: &Keypair,
-        blockstore: &'db Blockstore,
-        pinnable_slice: &mut DBPinnableSlice<'db>,
-        write_batch: &mut WriteBatch,
-        receiver: &Receiver<WorkingBankMessage>,
-        socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-        blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-    ) -> Result<()>;
-    fn transmit(
-        &mut self,
-        receiver: &TransmitReceiver,
-        cluster_info: &ClusterInfo,
-        sock: BroadcastSocket,
-        bank_forks: &RwLock<BankForks>,
-    ) -> Result<()>;
-    fn record<'db>(
-        &mut self,
-        receiver: &RecordReceiver,
-        blockstore: &'db Blockstore,
-        pinnable_slice: &mut DBPinnableSlice<'db>,
-        write_batch: &mut WriteBatch,
-    ) -> Result<()>;
-}
-
 // Implement a destructor for the BroadcastStage thread to signal it exited
 // even on panics
 struct Finalizer {
@@ -261,7 +162,7 @@ impl Drop for Finalizer {
 }
 
 pub struct BroadcastStage {
-    thread_hdls: Vec<JoinHandle<BroadcastStageReturnType>>,
+    thread_hdls: Vec<JoinHandle<()>>,
 }
 
 impl BroadcastStage {
@@ -272,8 +173,8 @@ impl BroadcastStage {
         receiver: &Receiver<WorkingBankMessage>,
         socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-        mut broadcast_stage_run: impl BroadcastRun,
-    ) -> BroadcastStageReturnType {
+        mut broadcast_stage_run: StandardBroadcastRun,
+    ) {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         loop {
@@ -286,29 +187,31 @@ impl BroadcastStage {
                 socket_sender,
                 blockstore_sender,
             );
-            let res = Self::handle_error(res, "run");
-            if let Some(res) = res {
-                return res;
+
+            if Self::should_exit_on_error(res, "run") {
+                break;
             }
         }
     }
-    fn handle_error(r: Result<()>, name: &str) -> Option<BroadcastStageReturnType> {
-        if let Err(e) = r {
-            match e {
-                Error::RecvTimeout(RecvTimeoutError::Disconnected)
-                | Error::Send
-                | Error::Recv(RecvError) => {
-                    return Some(BroadcastStageReturnType::ChannelDisconnected);
-                }
-                Error::RecvTimeout(RecvTimeoutError::Timeout)
-                | Error::ClusterInfo(ClusterInfoError::NoPeers) => (), // TODO: Why are the unit-tests throwing hundreds of these?
-                _ => {
-                    inc_new_counter_error!("streamer-broadcaster-error", 1, 1);
-                    error!("{name} broadcaster error: {e:?}");
-                }
+
+    fn should_exit_on_error(result: Result<()>, name: &str) -> bool {
+        let Err(err) = result else { return false };
+
+        match err {
+            Error::RecvTimeout(RecvTimeoutError::Disconnected)
+            | Error::Send
+            | Error::Recv(RecvError) => true,
+            Error::RecvTimeout(RecvTimeoutError::Timeout)
+            | Error::ClusterInfo(ClusterInfoError::NoPeers) => {
+                // TODO: Why are the unit-tests throwing hundreds of these?
+                false
+            }
+            _ => {
+                inc_new_counter_error!("streamer-broadcaster-error", 1, 1);
+                error!("{name} broadcaster error: {err:?}");
+                false
             }
         }
-        None
     }
 
     /// Service to broadcast messages from the leader to layer 1 nodes.
@@ -328,22 +231,24 @@ impl BroadcastStage {
     /// which will then close FetchStage in the Tpu, and then the rest of the Tpu,
     /// completing the cycle.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         socks: Vec<UdpSocket>,
         cluster_info: Arc<ClusterInfo>,
         receiver: Receiver<WorkingBankMessage>,
-        retransmit_slots_receiver: Receiver<Slot>,
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
         bank_forks: Arc<RwLock<BankForks>>,
-        mut broadcast_stage_run: impl BroadcastRun + Send + 'static + Clone,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
+        shred_version: u16,
         xdp_sender: Option<XdpSender>,
+        votor_event_sender: VotorEventSender,
     ) -> Self {
+        let mut broadcast_stage_run =
+            StandardBroadcastRun::new(shred_version, votor_event_sender, leader_schedule_cache);
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let bs_run = broadcast_stage_run.clone();
 
-        let socket_sender_ = socket_sender.clone();
         let thread_hdl = {
             let blockstore = blockstore.clone();
             let cluster_info = cluster_info.clone();
@@ -355,7 +260,7 @@ impl BroadcastStage {
                         cluster_info,
                         &blockstore,
                         &receiver,
-                        &socket_sender_,
+                        &socket_sender,
                         &blockstore_sender,
                         bs_run,
                     )
@@ -363,34 +268,7 @@ impl BroadcastStage {
                 .unwrap()
         };
         let mut thread_hdls = vec![thread_hdl];
-        let num_broadcast_sockets_per_interface = socks.len() / cluster_info.bind_ip_addrs().len();
-        let num_interfaces: usize = cluster_info.bind_ip_addrs().len();
-
-        // Partition by interface
-        // With 2 interfaces and the default of 4 sockets per interface, `sockets_by_interface` is:
-        // sockets_by_interface = [[s0, s1, s2, s3], [s4, s5, s6, s7]]
-        let mut it = socks.into_iter();
-        let sockets_by_interface: Vec<Vec<UdpSocket>> = (0..num_interfaces)
-            .map(|_| {
-                it.by_ref()
-                    .take(num_broadcast_sockets_per_interface)
-                    .collect()
-            })
-            .collect();
-
-        let mut iters: Vec<_> = sockets_by_interface
-            .into_iter()
-            .map(|sockets| sockets.into_iter())
-            .collect();
-
-        // Spawn `num_broadcast_sockets_per_interface` threads
-        // Each thread gets a socket from each interface (i.e. 2 sockets per thread if multihomed w/ 2 interfaces)
-        thread_hdls.extend((0..num_broadcast_sockets_per_interface).map(|_| {
-            let mut group = Vec::with_capacity(num_interfaces);
-            for it in &mut iters {
-                group.push(it.next().expect("aligned lengths"));
-            }
-
+        thread_hdls.extend(socks.into_iter().map(|socket| {
             let socket_receiver = socket_receiver.clone();
             let mut bs_transmit = broadcast_stage_run.clone();
             let cluster_info = cluster_info.clone();
@@ -399,11 +277,7 @@ impl BroadcastStage {
             let run_transmit = move || loop {
                 let sock_variant = match xdp_sender.as_ref() {
                     Some(xdp) => BroadcastSocket::Xdp(xdp),
-                    None => {
-                        let active_index = cluster_info.bind_ip_addrs().active_index();
-                        let active_socket = &group[active_index];
-                        BroadcastSocket::Udp(active_socket)
-                    }
+                    None => BroadcastSocket::Udp(&socket),
                 };
                 let res = bs_transmit.transmit(
                     &socket_receiver,
@@ -411,8 +285,9 @@ impl BroadcastStage {
                     sock_variant,
                     &bank_forks,
                 );
-                if let Some(res) = Self::handle_error(res, "solana-broadcaster-transmit") {
-                    return res;
+
+                if Self::should_exit_on_error(res, "solana-broadcaster-transmit") {
+                    break;
                 }
             };
             Builder::new()
@@ -424,7 +299,6 @@ impl BroadcastStage {
         // Blockstore::insert_threads() obtains and holds a write lock for the entire function.
         // Until this changes, only a single inserter thread is necessary.
         thread_hdls.push({
-            let blockstore = blockstore.clone();
             let run_record = move || {
                 let mut pinnable_slice = blockstore.new_pinnable_slice();
                 let mut write_batch = blockstore.get_write_batch();
@@ -435,9 +309,9 @@ impl BroadcastStage {
                         &mut pinnable_slice,
                         &mut write_batch,
                     );
-                    let res = Self::handle_error(res, "solana-broadcaster-record");
-                    if let Some(res) = res {
-                        return res;
+
+                    if Self::should_exit_on_error(res, "solana-broadcaster-record") {
+                        break;
                     }
                 }
             };
@@ -446,79 +320,14 @@ impl BroadcastStage {
                 .spawn(run_record)
                 .unwrap()
         });
-
-        let retransmit_thread = Builder::new()
-            .name("solBroadcastRtx".to_string())
-            .spawn(move || {
-                loop {
-                    if let Some(res) = Self::handle_error(
-                        Self::check_retransmit_signals(
-                            &blockstore,
-                            &retransmit_slots_receiver,
-                            &socket_sender,
-                        ),
-                        "solana-broadcaster-retransmit-check_retransmit_signals",
-                    ) {
-                        return res;
-                    }
-                }
-            })
-            .unwrap();
-
-        thread_hdls.push(retransmit_thread);
         Self { thread_hdls }
     }
 
-    fn check_retransmit_signals(
-        blockstore: &Blockstore,
-        retransmit_slots_receiver: &Receiver<Slot>,
-        socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
-    ) -> Result<()> {
-        const RECV_TIMEOUT: Duration = Duration::from_millis(100);
-        let retransmit_slots: HashSet<Slot> =
-            std::iter::once(retransmit_slots_receiver.recv_timeout(RECV_TIMEOUT)?)
-                .chain(retransmit_slots_receiver.try_iter())
-                .collect();
-
-        for new_retransmit_slot in retransmit_slots {
-            let data_shreds = Arc::new(
-                blockstore
-                    .get_data_shreds_for_slot(new_retransmit_slot, 0)
-                    .expect("My own shreds must be reconstructable"),
-            );
-            debug_assert!(
-                data_shreds
-                    .iter()
-                    .all(|shred| shred.slot() == new_retransmit_slot)
-            );
-            if !data_shreds.is_empty() {
-                try_send_or_block(socket_sender, (data_shreds, None), "network egress")?;
-            }
-
-            let coding_shreds = Arc::new(
-                blockstore
-                    .get_coding_shreds_for_slot(new_retransmit_slot, 0)
-                    .expect("My own shreds must be reconstructable"),
-            );
-
-            debug_assert!(
-                coding_shreds
-                    .iter()
-                    .all(|shred| shred.slot() == new_retransmit_slot)
-            );
-            if !coding_shreds.is_empty() {
-                try_send_or_block(socket_sender, (coding_shreds, None), "network egress")?;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn join(self) -> thread::Result<BroadcastStageReturnType> {
+    pub fn join(self) -> thread::Result<()> {
         for thread_hdl in self.thread_hdls.into_iter() {
             let _ = thread_hdl.join();
         }
-        Ok(BroadcastStageReturnType::ChannelDisconnected)
+        Ok(())
     }
 }
 
@@ -644,9 +453,7 @@ impl<T> From<crossbeam_channel::SendError<T>> for Error {
 pub mod test {
     use {
         super::*,
-        agave_votor_messages::migration::MigrationStatus,
         crossbeam_channel::bounded,
-        rand::Rng,
         solana_entry::{entry::create_ticks, recorder_message::RecorderMessage},
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
         solana_hash::Hash,
@@ -657,7 +464,6 @@ pub mod test {
             genesis_utils::{GenesisConfigInfo, create_genesis_config},
             get_tmp_ledger_path_auto_delete,
             leader_schedule_cache::LeaderScheduleCache,
-            shred::{ProcessShredsStats, Shredder, max_ticks_per_n_shreds},
         },
         solana_runtime::bank::Bank,
         solana_signer::Signer,
@@ -668,73 +474,6 @@ pub mod test {
             thread::sleep,
         },
     };
-
-    #[allow(clippy::implicit_hasher)]
-    #[allow(clippy::type_complexity)]
-    fn make_transmit_shreds(
-        slot: Slot,
-        num: u64,
-    ) -> (
-        Vec<Shred>,
-        Vec<Shred>,
-        Vec<Arc<Vec<Shred>>>,
-        Vec<Arc<Vec<Shred>>>,
-    ) {
-        let num_entries = max_ticks_per_n_shreds(num, None);
-        let entries = create_ticks(num_entries, /*hashes_per_tick:*/ 0, Hash::default());
-        let shredder = Shredder::new(
-            slot, /*parent_slot:*/ 0, /*reference_tick:*/ 0, /*version:*/ 0,
-        )
-        .unwrap();
-        let (data_shreds, coding_shreds) = shredder.entries_to_merkle_shreds_for_tests(
-            &Keypair::new(),
-            &entries,
-            true, // is_last_in_slot
-            // chained_merkle_root
-            Hash::new_from_array(rand::rng().random()),
-            0, // next_shred_index,
-            0, // next_code_index
-            &mut ProcessShredsStats::default(),
-        );
-        (
-            data_shreds.clone(),
-            coding_shreds.clone(),
-            data_shreds
-                .into_iter()
-                .map(|shred| Arc::new(vec![shred]))
-                .collect(),
-            coding_shreds
-                .into_iter()
-                .map(|shred| Arc::new(vec![shred]))
-                .collect(),
-        )
-    }
-
-    fn check_all_shreds_received(
-        transmit_receiver: &TransmitReceiver,
-        mut data_index: u64,
-        mut coding_index: u64,
-        num_expected_data_shreds: u64,
-        num_expected_coding_shreds: u64,
-    ) {
-        while let Ok((shreds, _)) = transmit_receiver.try_recv() {
-            if shreds[0].is_data() {
-                for data_shred in shreds.iter() {
-                    assert_eq!(data_shred.index() as u64, data_index);
-                    data_index += 1;
-                }
-            } else {
-                assert_eq!(shreds[0].index() as u64, coding_index);
-                for coding_shred in shreds.iter() {
-                    assert_eq!(coding_shred.index() as u64, coding_index);
-                    coding_index += 1;
-                }
-            }
-        }
-
-        assert_eq!(num_expected_data_shreds, data_index);
-        assert_eq!(num_expected_coding_shreds, coding_index);
-    }
 
     fn fixed_leader_schedule_cache(
         slot_leaders: Vec<SlotLeader>,
@@ -796,46 +535,6 @@ pub mod test {
         );
     }
 
-    #[test]
-    fn test_duplicate_retransmit_signal() {
-        // Setup
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
-        let (transmit_sender, transmit_receiver) = bounded(1024);
-        let (retransmit_slots_sender, retransmit_slots_receiver) = bounded(1024);
-
-        // Make some shreds
-        let updated_slot = 0;
-        let (all_data_shreds, all_coding_shreds, _, _all_coding_transmit_shreds) =
-            make_transmit_shreds(updated_slot, 10);
-        let num_data_shreds = all_data_shreds.len();
-        let num_coding_shreds = all_coding_shreds.len();
-        assert!(num_data_shreds >= 10);
-
-        // Insert all the shreds
-        blockstore.insert_shreds(all_data_shreds, true).unwrap();
-        blockstore.insert_shreds(all_coding_shreds, true).unwrap();
-
-        // Insert duplicate retransmit signal, blocks should
-        // only be retransmitted once
-        retransmit_slots_sender.send(updated_slot).unwrap();
-        retransmit_slots_sender.send(updated_slot).unwrap();
-        BroadcastStage::check_retransmit_signals(
-            &blockstore,
-            &retransmit_slots_receiver,
-            &transmit_sender,
-        )
-        .unwrap();
-        // Check all the data shreds were received only once
-        check_all_shreds_received(
-            &transmit_receiver,
-            0,
-            0,
-            num_data_shreds as u64,
-            num_coding_shreds as u64,
-        );
-    }
-
     struct MockBroadcastStage {
         blockstore: Arc<Blockstore>,
         broadcast_service: BroadcastStage,
@@ -846,7 +545,6 @@ pub mod test {
         leader_keypair: Arc<Keypair>,
         ledger_path: &Path,
         entry_receiver: Receiver<WorkingBankMessage>,
-        retransmit_slots_receiver: Receiver<Slot>,
     ) -> MockBroadcastStage {
         // Make the database ledger
         let blockstore = Arc::new(Blockstore::open(ledger_path).unwrap());
@@ -890,21 +588,18 @@ pub mod test {
         ));
 
         // Start up the broadcast stage
+        let shred_version = 0;
         let broadcast_service = BroadcastStage::new(
             leader_info.sockets.broadcast,
             cluster_info,
             entry_receiver,
-            retransmit_slots_receiver,
             exit_sender,
             blockstore.clone(),
             bank_forks,
-            StandardBroadcastRun::new(
-                0,
-                Arc::new(MigrationStatus::default()),
-                votor_event_sender,
-                leader_schedule_cache,
-            ),
+            leader_schedule_cache,
+            shred_version,
             None,
+            votor_event_sender,
         );
 
         MockBroadcastStage {
@@ -923,13 +618,8 @@ pub mod test {
         let leader_keypair = Arc::new(Keypair::new());
 
         let (entry_sender, entry_receiver) = bounded(1024);
-        let (retransmit_slots_sender, retransmit_slots_receiver) = bounded(1024);
-        let broadcast_service = setup_dummy_broadcast_service(
-            leader_keypair,
-            ledger_path.path(),
-            entry_receiver,
-            retransmit_slots_receiver,
-        );
+        let broadcast_service =
+            setup_dummy_broadcast_service(leader_keypair, ledger_path.path(), entry_receiver);
         let start_tick_height;
         let max_tick_height;
         let ticks_per_slot;
@@ -943,15 +633,14 @@ pub mod test {
             num_expected_entries = (max_tick_height - start_tick_height) as usize;
             slot = bank.slot();
             let ticks = create_ticks(max_tick_height - start_tick_height, 0, Hash::default());
+            let num_ticks = ticks.len();
             for (i, tick) in ticks.into_iter().enumerate() {
                 entry_sender
-                    .send((
-                        bank.clone(),
-                        (
-                            RecorderMessage::Entry(tick),
-                            start_tick_height + i as u64 + 1,
-                        ),
-                    ))
+                    .send(WorkingBankMessage {
+                        bank: bank.clone(),
+                        message: RecorderMessage::Entry(tick),
+                        is_last_in_slot: i + 1 == num_ticks,
+                    })
                     .expect("Expect successful send to broadcast service");
             }
         }
@@ -974,7 +663,6 @@ pub mod test {
         }
 
         drop(entry_sender);
-        drop(retransmit_slots_sender);
         broadcast_service
             .broadcast_service
             .join()

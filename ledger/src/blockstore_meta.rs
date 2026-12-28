@@ -2,11 +2,10 @@ use {
     crate::{
         bit_vec::{BitVec, BitVecRef},
         blockstore::ParentInfo,
-        shred::{
-            self, DATA_SHREDS_PER_FEC_BLOCK, MAX_DATA_SHREDS_PER_SLOT, Shred, ShredType,
-            merkle_tree::{SIZE_OF_MERKLE_PROOF_ENTRY, get_proof_size},
-        },
+        shred::{self, MAX_DATA_SHREDS_PER_SLOT, Shred, ShredType, merkle_tree::get_proof_size},
     },
+    agave_shred_wire_format::constants::{DATA_SHREDS_PER_FEC_BLOCK, SIZE_OF_MERKLE_PROOF_ENTRY},
+    agave_votor_messages::consensus_message::BlockId,
     bitflags::bitflags,
     smallvec::SmallVec,
     solana_clock::{Slot, UnixTimestamp},
@@ -198,8 +197,8 @@ pub struct SlotMetaV3 {
     ///
     /// Populated by the block header initially, then replaced if an UpdateParent
     /// marker changes the replay parent for this slot.
-    #[wincode(with = "DefaultOnEmptyRead<Hash>")]
-    pub parent_block_id: Hash,
+    #[wincode(with = "DefaultOnEmptyRead<BlockId>")]
+    pub parent_block_id: BlockId,
     /// Shred/FEC-set index where replay should start for this slot.
     ///
     /// A value of zero means replay starts from the block header. A non-zero
@@ -227,7 +226,7 @@ impl UpdateParentInfo {
                 .has_update_parent()
                 .then_some(slot_meta.replay_fec_set_index)?,
             parent_slot: slot_meta.parent_slot?,
-            parent_block_id: slot_meta.parent_block_id,
+            parent_block_id: slot_meta.parent_block_id.to_hash(),
         })
     }
 }
@@ -428,29 +427,29 @@ impl Display for BlockLocation {
 
 #[derive(SchemaRead, SchemaWrite, Debug, PartialEq, Eq)]
 pub enum FrozenHashVersioned {
-    Current(FrozenHashStatus),
+    /// Legacy RocksDB rows included Tower duplicate-confirmation state.
+    Legacy(FrozenHashStatusLegacy),
+    Current(Hash),
 }
 
 impl FrozenHashVersioned {
-    pub fn frozen_hash(&self) -> Hash {
-        match self {
-            FrozenHashVersioned::Current(frozen_hash_status) => frozen_hash_status.frozen_hash,
-        }
+    pub(crate) fn new(frozen_hash: Hash) -> Self {
+        Self::Current(frozen_hash)
     }
 
-    pub fn is_duplicate_confirmed(&self) -> bool {
+    pub fn frozen_hash(&self) -> Hash {
         match self {
-            FrozenHashVersioned::Current(frozen_hash_status) => {
-                frozen_hash_status.is_duplicate_confirmed
-            }
+            FrozenHashVersioned::Legacy(frozen_hash_status) => frozen_hash_status.frozen_hash,
+            FrozenHashVersioned::Current(frozen_hash) => *frozen_hash,
         }
     }
 }
 
+/// Decode-only representation of legacy bank-hash column entries.
 #[derive(SchemaRead, SchemaWrite, Debug, PartialEq, Eq)]
-pub struct FrozenHashStatus {
-    pub frozen_hash: Hash,
-    pub is_duplicate_confirmed: bool,
+pub struct FrozenHashStatusLegacy {
+    frozen_hash: Hash,
+    _is_duplicate_confirmed: bool,
 }
 
 impl Index {
@@ -536,6 +535,7 @@ impl ShredIndex {
         width <= self.num_shreds as u64 && self.count_range(bounds) as u64 == width
     }
 
+    #[cfg(test)]
     pub(crate) fn range<R>(&self, bounds: R) -> impl Iterator<Item = u64> + '_
     where
         R: RangeBounds<u64>,
@@ -569,6 +569,15 @@ pub struct ShredIndexRef<'a> {
 impl ShredIndexRef<'_> {
     pub fn num_shreds(&self) -> usize {
         self.num_shreds
+    }
+
+    pub(crate) fn count_range<R>(&self, bounds: R) -> usize
+    where
+        R: RangeBounds<u64>,
+    {
+        let start = bounds.start_bound().map(|&b| b as usize);
+        let end = bounds.end_bound().map(|&b| b as usize);
+        self.index.range((start, end)).count_ones()
     }
 
     pub(crate) fn range<R>(&self, bounds: R) -> impl Iterator<Item = u64> + '_
@@ -697,8 +706,8 @@ impl SlotMeta {
     }
 
     pub(crate) fn update_from_parent_info(&mut self, parent_info: ParentInfo) {
-        self.parent_slot = Some(parent_info.parent_slot);
-        self.parent_block_id = parent_info.parent_block_id;
+        self.parent_slot = Some(parent_info.parent_block.slot);
+        self.parent_block_id = parent_info.parent_block.block_id;
         self.replay_fec_set_index = parent_info.replay_fec_set_index;
     }
 
@@ -765,16 +774,6 @@ impl ErasureMeta {
         self.config
     }
 
-    pub(crate) fn fec_set_index(&self) -> u32 {
-        self.fec_set_index
-    }
-
-    pub(crate) fn data_shreds_indices(&self) -> Range<u64> {
-        let num_data = self.config.num_data as u64;
-        let fec_set_index = u64::from(self.fec_set_index);
-        fec_set_index..fec_set_index + num_data
-    }
-
     pub(crate) fn coding_shreds_indices(&self) -> Range<u64> {
         let num_coding = self.config.num_coding as u64;
         self.first_coding_index..self.first_coding_index + num_coding
@@ -783,39 +782,14 @@ impl ErasureMeta {
     pub(crate) fn first_received_coding_shred_index(&self) -> Option<u32> {
         u32::try_from(self.first_received_coding_index).ok()
     }
-
-    // Returns true if some data shreds are missing, but there are enough data
-    // and coding shreds to recover the erasure batch.
-    // TODO: In order to retransmit all shreds from the erasure batch, we need
-    // to always recover the batch as soon as possible, even if no data shreds
-    // are missing. But because we currently do not store recovered coding
-    // shreds into the blockstore we cannot identify if the batch was already
-    // recovered (and retransmitted) or not.
-    pub(crate) fn should_recover_shreds(&self, index: &Index) -> bool {
-        let num_data = index.data().range(self.data_shreds_indices()).count();
-        if num_data >= self.config.num_data {
-            return false; // No data shreds is missing.
-        }
-        let num_coding = index.coding().range(self.coding_shreds_indices()).count();
-        self.config.num_data <= num_data + num_coding
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_first_received_coding_shred_index(&mut self) {
-        self.first_received_coding_index = 0;
-    }
 }
 
 impl MerkleRootMeta {
-    pub(crate) fn from_shred(shred: &Shred) -> Self {
+    // `merkle_root` is the shred's Merkle root, optionally precomputed by the caller.
+    // A `None` means that merkle root will be computed by this function.
+    pub(crate) fn from_shred(shred: &Shred, merkle_root: Option<Hash>) -> Self {
         Self {
-            // An error here after the shred has already sigverified
-            // can only indicate that the leader is sending
-            // legacy or malformed shreds. We should still store
-            // `None` for those cases in blockstore, as a later
-            // shred that contains a proper merkle root would constitute
-            // a valid duplicate shred proof.
-            merkle_root: shred.merkle_root().ok(),
+            merkle_root: merkle_root.or_else(|| shred.merkle_root().ok()),
             first_received_shred_index: shred.index(),
             first_received_shred_type: shred.shred_type(),
         }
@@ -956,11 +930,7 @@ impl DoubleMerkleMeta {
 
 #[cfg(test)]
 mod test {
-    use {
-        super::*,
-        proptest::prelude::*,
-        rand::{prelude::IndexedRandom as _, rng},
-    };
+    use {super::*, proptest::prelude::*};
 
     #[test]
     #[allow(clippy::reversed_empty_ranges)]
@@ -990,61 +960,6 @@ mod test {
         let meta = SlotMeta::new(0 /* slot */, None /* parent */);
         assert!(meta.is_parent_connected());
         assert!(!meta.is_connected());
-    }
-
-    #[test]
-    fn test_should_recover_shreds() {
-        let fec_set_index = 0;
-        let erasure_config = ErasureConfig {
-            num_data: 8,
-            num_coding: 16,
-        };
-        let e_meta = ErasureMeta {
-            fec_set_index,
-            first_coding_index: u64::from(fec_set_index),
-            config: erasure_config,
-            first_received_coding_index: 0,
-        };
-        let mut rng = rng();
-        let mut index = Index::new(0);
-
-        let data_indexes = 0..erasure_config.num_data as u64;
-        let coding_indexes = 0..erasure_config.num_coding as u64;
-
-        assert!(!e_meta.should_recover_shreds(&index));
-
-        for ix in data_indexes.clone() {
-            index.data_mut().insert(ix);
-        }
-
-        assert!(!e_meta.should_recover_shreds(&index));
-
-        for ix in coding_indexes.clone() {
-            index.coding_mut().insert(ix);
-        }
-
-        for &idx in data_indexes
-            .clone()
-            .collect::<Vec<_>>()
-            .choose_multiple(&mut rng, erasure_config.num_data)
-        {
-            index.data_mut().remove(idx);
-
-            assert!(e_meta.should_recover_shreds(&index));
-        }
-
-        for ix in data_indexes {
-            index.data_mut().insert(ix);
-        }
-
-        for &idx in coding_indexes
-            .collect::<Vec<_>>()
-            .choose_multiple(&mut rng, erasure_config.num_coding)
-        {
-            index.coding_mut().remove(idx);
-
-            assert!(!e_meta.should_recover_shreds(&index));
-        }
     }
 
     /// Generate a random Range<u64>.
@@ -1113,7 +1028,7 @@ mod test {
                     next_slots: next_slots.into(),
                     connected_flags: ConnectedFlags::from_bits_truncate(connected_flags),
                     completed_data_indexes: completed_data_indexes.into_iter().collect(),
-                    parent_block_id: Hash::new_from_array(parent_block_id),
+                    parent_block_id: BlockId::from(Hash::new_from_array(parent_block_id)),
                     replay_fec_set_index,
                 },
             )
@@ -1345,6 +1260,35 @@ mod test {
             .set(ConnectedFlags::PARENT_CONNECTED, true);
         assert!(
             wincode::deserialize::<WithBool>(&wincode::serialize(&with_flags).unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn test_frozen_hash_status_legacy_compatibility() {
+        #[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
+        enum LegacyFrozenHashVersioned {
+            Current(LegacyFrozenHashStatus),
+        }
+
+        #[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
+        struct LegacyFrozenHashStatus {
+            frozen_hash: Hash,
+            is_duplicate_confirmed: bool,
+        }
+
+        let frozen_hash = Hash::new_unique();
+        let legacy = LegacyFrozenHashVersioned::Current(LegacyFrozenHashStatus {
+            frozen_hash,
+            is_duplicate_confirmed: true,
+        });
+        let current =
+            wincode::deserialize::<FrozenHashVersioned>(&wincode::serialize(&legacy).unwrap())
+                .unwrap();
+        assert_eq!(current.frozen_hash(), frozen_hash);
+
+        assert_eq!(
+            FrozenHashVersioned::new(frozen_hash),
+            FrozenHashVersioned::Current(frozen_hash)
         );
     }
 

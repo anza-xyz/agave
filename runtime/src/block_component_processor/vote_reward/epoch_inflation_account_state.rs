@@ -3,9 +3,7 @@ use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     crate::bank::Bank,
     serde::{Deserialize, Serialize},
-    solana_account::{
-        Account, AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _,
-    },
+    solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_clock::Epoch,
     solana_genesis_config::GenesisConfig,
     solana_pubkey::Pubkey,
@@ -97,7 +95,7 @@ impl EpochInflationAccountState {
     /// the expected size.
     pub(crate) fn new_from_bank(bank: &Bank) -> Option<Self> {
         bank.get_account(&VOTE_REWARD_ACCOUNT_ADDR)
-            .and_then(|acct| wincode::deserialize(acct.data()).ok())
+            .and_then(|acct| acct.state().ok())
     }
 
     /// Returns the epoch-start inflation rewards recorded for `epoch`.
@@ -110,16 +108,14 @@ impl EpochInflationAccountState {
     fn set_state(&self, bank: &Bank) {
         let data = wincode::serialize(&self).unwrap();
         let lamports = bank.get_minimum_balance_for_rent_exemption(data.len());
-        let mut account = AccountSharedData::new(lamports, data.len(), &system_program::ID);
-        account.set_data_from_slice(&data);
+        let account = AccountSharedData::new_with_data(lamports, data, &system_program::ID);
         bank.store_account_and_update_capitalization(&VOTE_REWARD_ACCOUNT_ADDR, &account);
     }
 
-    /// Inserts a dummy account for [`Self`] into the `genesis_config` to aid local cluster testing.
-    pub(crate) fn insert_into_genesis_config(genesis_config: &mut GenesisConfig) {
+    pub(crate) fn genesis_account(slots_per_epoch: u64, rent: &Rent) -> Account {
         let current = EpochInflationState {
             max_possible_validator_reward: 0,
-            slots_per_epoch: genesis_config.epoch_schedule.slots_per_epoch,
+            slots_per_epoch,
             epoch: 0,
         };
         let account = Self {
@@ -127,10 +123,17 @@ impl EpochInflationAccountState {
             prev: None,
         };
         let account_size = wincode::serialized_size(&account).unwrap();
-        let lamports = Rent::default()
+        let lamports = rent
             .minimum_balance(account_size.try_into().unwrap())
             .max(1);
-        let account = Account::new_data(lamports, &account, &system_program::ID).unwrap();
+        Account::new_data(lamports, &account, &system_program::ID).unwrap()
+    }
+
+    pub(crate) fn insert_into_genesis_config(genesis_config: &mut GenesisConfig) {
+        let account = Self::genesis_account(
+            genesis_config.epoch_schedule.slots_per_epoch,
+            &Rent::default(),
+        );
         genesis_config
             .accounts
             .insert(*VOTE_REWARD_ACCOUNT_ADDR, account);
@@ -182,8 +185,8 @@ mod tests {
         crate::{
             bank_forks::BankForks,
             genesis_utils::{
-                GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config,
-                create_genesis_config_with_tower_leader, create_genesis_config_with_vote_accounts,
+                GenesisConfigInfo, ValidatorVoteKeypairs, add_genesis_vote_reward_account,
+                create_genesis_config, create_genesis_config_with_vote_accounts,
                 deactivate_features,
             },
             slot_params::slot_time_feature_ids,
@@ -272,20 +275,22 @@ mod tests {
         genesis_config.epoch_schedule = EpochSchedule::custom(64, 64, true);
         deactivate_features(&mut genesis_config, &slot_time_feature_ids().to_vec());
 
+        let mut slot_params_genesis_config = GenesisConfig {
+            inflation: Inflation::full(),
+            ..GenesisConfig::default()
+        };
+        add_genesis_vote_reward_account(&mut slot_params_genesis_config);
         for (case, genesis_config, activate_slot_time_feature) in [
             ("current reward budget", genesis_config, false),
             (
                 "current epoch slot params",
-                GenesisConfig {
-                    inflation: Inflation::full(),
-                    ..GenesisConfig::default()
-                },
+                slot_params_genesis_config,
                 true,
             ),
         ] {
             let mut bank_epoch_0 = Bank::new_for_tests(&genesis_config);
             if activate_slot_time_feature {
-                bank_epoch_0.activate_feature(&feature_set::reduce_slot_time_to_350ms::id());
+                bank_epoch_0.activate_feature(&feature_set::reduce_slot_time_to_250ms::id());
             }
             let bank_forks = BankForks::new_rw_arc(bank_epoch_0);
             let bank_epoch_0 = bank_forks.read().unwrap().root_bank();
@@ -335,28 +340,5 @@ mod tests {
                 "{case}",
             );
         }
-    }
-
-    #[test]
-    fn handles_prefunded_account() {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_with_tower_leader(10_000, &Pubkey::new_unique(), 0);
-        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
-        let root_bank = bank_forks.read().unwrap().root_bank();
-
-        let prefund_lamports = 100;
-        root_bank
-            .transfer(prefund_lamports, &mint_keypair, &VOTE_REWARD_ACCOUNT_ADDR)
-            .unwrap();
-
-        assert!(root_bank.get_account(&VOTE_REWARD_ACCOUNT_ADDR).is_some());
-        assert_eq!(
-            root_bank.get_balance(&VOTE_REWARD_ACCOUNT_ADDR),
-            prefund_lamports,
-        );
-        assert_eq!(EpochInflationAccountState::new_from_bank(&root_bank), None);
     }
 }

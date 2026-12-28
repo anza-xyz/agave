@@ -21,9 +21,12 @@ name = "solana_streamer"
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = []
+dev-context-only-utils = [
+    "solana-net-utils/dev-context-only-utils",
+]
 
 [dependencies]
+agave-wake-channel = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
 futures = { workspace = true }
@@ -33,7 +36,6 @@ libc = { workspace = true }
 log = { workspace = true }
 nix = { workspace = true, features = ["net", "poll", "signal"] }
 num_cpus = { workspace = true }
-pem = { workspace = true }
 quinn = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
@@ -54,14 +56,13 @@ tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 anyhow = { workspace = true }
-assert_matches = { workspace = true }
 chrono = { workspace = true, features = ["now"] }
 clap = { version = "4.5.31", features = ["cargo", "derive", "error-context"] }
-solana-message = { workspace = true }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
+solana-runtime-transaction = { path = "../runtime-transaction", features = ["agave-unstable-api"] }
 solana-streamer = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
 
 [lints]

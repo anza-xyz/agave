@@ -2,6 +2,7 @@
 
 #[cfg(feature = "conformance")]
 pub mod account_state;
+#[cfg(feature = "conformance")]
 pub mod callback;
 #[cfg(feature = "conformance")]
 pub mod direct_mapping;
@@ -11,6 +12,8 @@ pub mod err;
 pub mod fd_hash;
 #[cfg(feature = "conformance")]
 pub mod feature_set;
+#[cfg(feature = "conformance")]
+mod fixture;
 pub mod instr;
 pub mod nonce_fields;
 pub mod programs;

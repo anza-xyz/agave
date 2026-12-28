@@ -59,16 +59,16 @@ solana-signer = { workspace = true }
 solana-stake-interface = { workspace = true, features = ["wincode"] }
 solana-system-interface = { workspace = true }
 solana-transaction = { workspace = true }
-solana-transaction-status = { workspace = true }
+solana-transaction-status-client-types = { workspace = true }
 solana-version = { workspace = true }
-spl-associated-token-account-interface = { version = "=2.0.0" }
+spl-associated-token-account-interface = { workspace = true }
 spl-token-interface = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-agave-logger = { path = "../logger", features = ["agave-unstable-api"] }
-assert_matches = { workspace = true }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
+serial_test = { workspace = true }
 solana-test-validator = { path = "../test-validator", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-transaction-error = { workspace = true }
 wincode = { workspace = true }

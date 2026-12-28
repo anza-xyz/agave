@@ -5,7 +5,9 @@ use solana_stake_interface::config::Config as StakeConfig;
 use {
     crate::{
         bank::DEFAULT_VAT_TO_BURN_PER_EPOCH,
-        block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
+        block_component_processor::vote_reward::epoch_inflation_account_state::{
+            EpochInflationAccountState, VOTE_REWARD_ACCOUNT_ADDR,
+        },
         stake_utils,
     },
     agave_feature_set::{FEATURE_NAMES, FeatureSet},
@@ -17,9 +19,7 @@ use {
     },
     bitvec::vec::BitVec,
     log::*,
-    solana_account::{
-        Account, AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _,
-    },
+    solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{
         BLS_SIGNATURE_AFFINE_SIZE, Pubkey as BLSPubkey, Signature as BLSSignature,
         keypair::Keypair as BLSKeypair, pubkey::PubkeyCompressed as BLSPubkeyCompressed,
@@ -43,7 +43,7 @@ use {
     solana_sysvar::epoch_rewards,
     solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
     solana_vote_program::vote_state,
-    std::{borrow::Borrow, sync::Arc},
+    std::borrow::Borrow,
     wincode::{SchemaRead, SchemaWrite},
 };
 
@@ -140,6 +140,18 @@ pub fn create_genesis_config(mint_lamports: u64) -> GenesisConfigInfo {
         mint_lamports,
         &solana_pubkey::new_rand(), // validator_pubkey
         0,                          // validator_stake_lamports
+    )
+}
+
+#[cfg(feature = "dev-context-only-utils")]
+pub fn create_genesis_config_with_default_rent(mint_lamports: u64) -> GenesisConfigInfo {
+    create_genesis_config_with_leader_with_mint_keypair_and_feature_set(
+        Keypair::from_seed(&MINT_KEYPAIR_SEED).unwrap(),
+        mint_lamports,
+        &solana_pubkey::new_rand(), // validator_pubkey
+        0,                          // validator_stake_lamports
+        &FeatureSet::all_enabled(),
+        Rent::default(),
     )
 }
 
@@ -295,6 +307,7 @@ pub fn create_genesis_config_with_tower_leader(
         validator_pubkey,
         validator_stake_lamports,
         &feature_set,
+        Rent::free(),
     )
 }
 
@@ -310,6 +323,7 @@ pub fn create_genesis_config_with_leader_with_mint_keypair(
         validator_pubkey,
         validator_stake_lamports,
         &FeatureSet::all_enabled(),
+        Rent::free(),
     )
 }
 
@@ -319,6 +333,7 @@ fn create_genesis_config_with_leader_with_mint_keypair_and_feature_set(
     validator_pubkey: &Pubkey,
     validator_stake_lamports: u64,
     feature_set: &FeatureSet,
+    rent: Rent,
 ) -> GenesisConfigInfo {
     // Use deterministic keypair so we don't get confused by randomness in tests
     let voting_keypair = Keypair::from_seed(&[
@@ -344,7 +359,7 @@ fn create_genesis_config_with_leader_with_mint_keypair_and_feature_set(
         validator_stake_lamports,
         VALIDATOR_LAMPORTS,
         FeeRateGovernor::new(0, 0), // most tests can't handle transaction fees
-        Rent::free(),               // most tests don't expect rent
+        rent,
         ClusterType::Development,
         feature_set,
         vec![],
@@ -366,6 +381,15 @@ pub fn activate_all_features(genesis_config: &mut GenesisConfig) {
 pub fn activate_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
     activate_feature(genesis_config, agave_feature_set::alpenglow::id());
     configure_alpenglow_at_genesis(genesis_config);
+}
+
+/// Builds the epoch-zero inflation account for test fixtures that start after genesis.
+#[cfg(feature = "dev-context-only-utils")]
+pub fn genesis_vote_reward_account(slots_per_epoch: u64, rent: &Rent) -> (Pubkey, Account) {
+    (
+        *VOTE_REWARD_ACCOUNT_ADDR,
+        EpochInflationAccountState::genesis_account(slots_per_epoch, rent),
+    )
 }
 
 fn configure_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
@@ -396,6 +420,7 @@ fn configure_alpenglow_at_genesis(genesis_config: &mut GenesisConfig) {
 
 pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
     do_activate_all_features::<false>(genesis_config);
+    add_genesis_vote_reward_account(genesis_config);
 }
 
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
@@ -473,7 +498,7 @@ pub(crate) fn create_validator(
         stake_lamports,
     );
 
-    let node_account = AccountSharedData::new(node_lamports, 0, &system_program::id());
+    let node_account = AccountSharedData::empty(node_lamports, &system_program::id());
 
     vec![
         (vote_pubkey, vote_account),
@@ -516,7 +541,7 @@ pub fn create_genesis_config_with_leader_ex_no_features(
 
     initial_accounts.push((
         *mint_pubkey,
-        AccountSharedData::new(mint_lamports, 0, &system_program::id()),
+        AccountSharedData::empty(mint_lamports, &system_program::id()),
     ));
     let mut validator_accounts = create_validator(
         &rent,
@@ -530,13 +555,11 @@ pub fn create_genesis_config_with_leader_ex_no_features(
     );
     initial_accounts.append(&mut validator_accounts);
 
-    let native_mint_account = solana_account::AccountSharedData::from(Account {
-        owner: spl_generic_token::token::id(),
-        data: spl_generic_token::token::native_mint::ACCOUNT_DATA.to_vec(),
-        lamports: LAMPORTS_PER_SOL,
-        executable: false,
-        rent_epoch: 1,
-    });
+    let native_mint_account = AccountSharedData::new_with_data(
+        LAMPORTS_PER_SOL,
+        spl_generic_token::token::native_mint::ACCOUNT_DATA.to_vec(),
+        &spl_generic_token::token::id(),
+    );
     initial_accounts.push((
         spl_generic_token::token::native_mint::id(),
         native_mint_account,
@@ -556,6 +579,7 @@ pub fn create_genesis_config_with_leader_ex_no_features(
 
     add_genesis_stake_config_account(&mut genesis_config);
     add_genesis_epoch_rewards_account(&mut genesis_config);
+    add_genesis_vote_reward_account(&mut genesis_config);
 
     genesis_config
 }
@@ -672,17 +696,24 @@ pub fn add_genesis_epoch_rewards_account(genesis_config: &mut GenesisConfig) -> 
     let data = vec![0; epoch_rewards::SIZE];
     let lamports = std::cmp::max(genesis_config.rent.minimum_balance(data.len()), 1);
 
-    let account = AccountSharedData::create_from_existing_shared_data(
-        lamports,
-        Arc::new(data),
-        sysvar::id(),
-        false,
-        u64::MAX,
-    );
+    let account = AccountSharedData::new_with_data(lamports, data, &sysvar::id());
 
     genesis_config.add_account(epoch_rewards::id(), account);
 
     lamports
+}
+
+/// Adds the epoch-zero reward budget needed at the first epoch boundary.
+pub fn add_genesis_vote_reward_account(genesis_config: &mut GenesisConfig) {
+    genesis_config
+        .accounts
+        .entry(*VOTE_REWARD_ACCOUNT_ADDR)
+        .or_insert_with(|| {
+            EpochInflationAccountState::genesis_account(
+                genesis_config.epoch_schedule.slots_per_epoch,
+                &genesis_config.rent,
+            )
+        });
 }
 
 // genesis investor accounts
@@ -692,25 +723,24 @@ pub fn create_lockup_stake_account(
     rent: &Rent,
     lamports: u64,
 ) -> AccountSharedData {
-    let mut stake_account =
-        AccountSharedData::new(lamports, StakeStateV2::size_of(), &stake_program::id());
-
-    let rent_exempt_reserve = rent.minimum_balance(stake_account.data().len());
+    let rent_exempt_reserve = rent.minimum_balance(StakeStateV2::size_of());
     assert!(
         lamports >= rent_exempt_reserve,
         "lamports: {lamports} is less than rent_exempt_reserve {rent_exempt_reserve}"
     );
 
-    stake_account
-        .set_state(&StakeStateV2::Initialized(Meta {
+    AccountSharedData::new_data_with_space(
+        lamports,
+        &StakeStateV2::Initialized(Meta {
             authorized: *authorized,
             lockup: *lockup,
             #[expect(deprecated)]
             rent_exempt_reserve,
-        }))
-        .expect("set_state");
-
-    stake_account
+        }),
+        StakeStateV2::size_of(),
+        &stake_program::id(),
+    )
+    .expect("stake state fits StakeStateV2::size_of()")
 }
 
 #[cfg(test)]
@@ -808,6 +838,11 @@ mod tests {
             create_genesis_config_with_tower_leader(1_000_000, &Pubkey::new_unique(), 1)
                 .genesis_config;
         assert_tower_genesis(&leader_genesis);
+        assert!(
+            leader_genesis
+                .accounts
+                .contains_key(&VOTE_REWARD_ACCOUNT_ADDR)
+        );
 
         let mut activated_genesis = GenesisConfig::default();
         activate_all_features_tower(&mut activated_genesis);

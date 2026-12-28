@@ -7,13 +7,14 @@ use {
         bucket_map_holder::{Age, AtomicAge, BucketMapHolder},
         stats::Stats,
     },
+    agave_memory::{AllocOptions, HugePageAlign, HugePages, PageAllocator},
+    hashbrown::hash_map::{Entry, HashMap},
     rand::{Rng, rng},
     solana_bucket_map::bucket_api::BucketApi,
     solana_clock::Slot,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     std::{
-        collections::{HashMap, HashSet, hash_map::Entry},
         fmt::Debug,
         mem,
         num::NonZeroUsize,
@@ -29,12 +30,20 @@ pub struct StartupStats {
     pub copy_data_us: AtomicU64,
 }
 
+type BinMap<T> = HashMap<Pubkey, Box<AccountMapEntry<T>>, ahash::RandomState, PageAllocator>;
+type BinEntry<'a, T> =
+    Entry<'a, Pubkey, Box<AccountMapEntry<T>>, ahash::RandomState, PageAllocator>;
+// Allocator that backs the table's end with huge pages when the table size isn't a multiple of the
+// huge page size. This speeds up hashbrown's hot path, which probes the control bytes at the end.
+const BIN_MAP_ALLOC: PageAllocator =
+    PageAllocator::new(AllocOptions::new().huge_pages(HugePages::Transparent(HugePageAlign::End)));
+
 // one instance of this represents one bin of the accounts index.
 pub struct InMemAccountsIndex<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> {
     last_age_flushed: AtomicAge,
 
     // backing store
-    map_internal: RwLock<HashMap<Pubkey, Box<AccountMapEntry<T>>, ahash::RandomState>>,
+    map_internal: RwLock<BinMap<T>>,
     storage: Arc<BucketMapHolder<T, U>>,
     _bin: usize,
 
@@ -91,7 +100,7 @@ struct StartupInfoDuplicates<T: IndexValue> {
     /// When all entries have been inserted, these can be resolved and held in memory.
     duplicates: Vec<(Slot, Pubkey, T)>,
     /// pubkeys that were already added to disk and later found to be duplicates,
-    duplicates_put_on_disk: HashSet<(Slot, Pubkey)>,
+    duplicates_put_on_disk: ahash::HashSet<(Slot, Pubkey)>,
 
     /// (slot, pubkey) pairs that are found to be duplicates when we are
     /// starting from in-memory only index. This field is used only when disk
@@ -124,12 +133,16 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                     .as_ref()
                     .map_or(usize::MAX, |thresholds| thresholds.target_entries),
             );
-            RwLock::new(HashMap::with_capacity_and_hasher(
+            RwLock::new(HashMap::with_capacity_and_hasher_in(
                 capacity_per_bin,
                 ahash::RandomState::default(),
+                BIN_MAP_ALLOC,
             ))
         } else {
-            RwLock::default()
+            RwLock::new(HashMap::with_hasher_in(
+                ahash::RandomState::default(),
+                BIN_MAP_ALLOC,
+            ))
         };
 
         Self {
@@ -178,7 +191,8 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         Self::update_stat(&self.stats().keys, 1);
 
         // Collect keys from the in-memory map first.
-        let mut keys: HashSet<_> = self.map_internal.read().unwrap().keys().cloned().collect();
+        let mut keys: ahash::HashSet<_> =
+            self.map_internal.read().unwrap().keys().cloned().collect();
 
         // Next, collect keys from the disk.
         if let Some(disk) = self.bucket.as_ref() {
@@ -248,11 +262,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
 
         let stats = self.stats();
         let (count, time) = if found {
-            (&stats.gets_from_mem, &stats.get_mem_us)
+            (&stats.gets_from_mem, &stats.get_mem_ns)
         } else {
-            (&stats.gets_missing, &stats.get_missing_us)
+            (&stats.gets_missing, &stats.get_missing_ns)
         };
-        Self::update_stat(time, m.as_us());
+        Self::update_stat(time, m.as_ns());
         Self::update_stat(count, 1);
 
         result
@@ -326,10 +340,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
 
     /// return false if the entry is in the index (disk or memory) and has a slot list len > 0
     /// return true in all other cases, including if the entry is NOT in the index at all
-    fn remove_if_slot_list_empty_entry(
-        &self,
-        entry: Entry<Pubkey, Box<AccountMapEntry<T>>>,
-    ) -> bool {
+    fn remove_if_slot_list_empty_entry(&self, entry: BinEntry<T>) -> bool {
         match entry {
             Entry::Occupied(occupied) => {
                 let result = self
@@ -697,11 +708,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
     fn update_entry_stats(&self, stopped_measure: Measure, found: bool) {
         let stats = self.stats();
         let (count, time) = if found {
-            (&stats.entries_from_mem, &stats.entry_mem_us)
+            (&stats.entries_from_mem, &stats.entry_mem_ns)
         } else {
-            (&stats.entries_missing, &stats.entry_missing_us)
+            (&stats.entries_missing, &stats.entry_missing_ns)
         };
-        Self::update_stat(time, stopped_measure.as_us());
+        Self::update_stat(time, stopped_measure.as_ns());
         Self::update_stat(count, 1);
     }
 
@@ -826,7 +837,10 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
             .fetch_add(m.end_as_us(), Ordering::Relaxed);
     }
 
-    pub fn startup_update_duplicates_from_in_memory_only(&self, items: Vec<(Slot, Pubkey)>) {
+    pub fn startup_update_duplicates_from_in_memory_only(
+        &self,
+        items: impl IntoIterator<Item = (Slot, Pubkey)>,
+    ) {
         assert!(self.storage.get_startup());
         assert!(self.bucket.is_none());
 
@@ -854,6 +868,15 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
                 let (slot, account_info) = new_entry.into();
 
                 let slot_list = occupied.get().slot_list_read_lock();
+                #[cfg(debug_assertions)]
+                if slot_list
+                    .iter()
+                    .any(|(existing_slot, _)| *existing_slot == slot)
+                {
+                    log::warn!(
+                        "Accounts may only be stored once per slot: slot {slot}, pubkey {pubkey}"
+                    );
+                }
 
                 // If there is only one entry in the slot list, it means that
                 // the previous entry inserted was a duplicate, which should be
@@ -1030,7 +1053,7 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         // merge all items into the disk index now
         let disk = self.bucket.as_ref().unwrap();
         let duplicate_entries_and_indices = disk.batch_insert_non_duplicates(&insert);
-        let duplicate_addresses: HashSet<_> = duplicate_entries_and_indices
+        let duplicate_addresses: ahash::HashSet<_> = duplicate_entries_and_indices
             .iter()
             .map(|(index, _entry)| &insert[*index].0)
             .collect();
@@ -1321,7 +1344,11 @@ impl<T: IndexValue, U: DiskIndexValue + From<T> + Into<T>> InMemAccountsIndex<T,
         // backing storage stays stable across eviction cycles. Building a brand-new
         // map (rather than `shrink_to_fit`) guarantees a full rehash, which is what
         // actually clears the tombstones.
-        let mut new_map = HashMap::with_capacity_and_hasher(target_entries, map.hasher().clone());
+        let mut new_map = HashMap::with_capacity_and_hasher_in(
+            target_entries,
+            map.hasher().clone(),
+            BIN_MAP_ALLOC,
+        );
         new_map.extend(map.drain());
         *map = new_map;
         let capacity_post = map.capacity();
@@ -1443,7 +1470,7 @@ impl ReservoirState {
 /// `InMemAccountsIndex`.  When this structure is dropped (falls out of scope), the flag will be
 /// cleared (set to false).
 ///
-/// After successfully locking (calling `FlushGuard::lock()`), pass a reference to the `FlashGuard`
+/// After successfully locking (calling `FlushGuard::lock()`), pass a reference to the `FlushGuard`
 /// instance to any function/code that requires the `flushing_active` flag has been set (to true).
 #[derive(Debug)]
 struct FlushGuard<'a> {
@@ -1483,9 +1510,8 @@ mod tests {
             INDEX_LIMIT_THRESHOLD_FOR_TESTING, IndexLimit, IndexLimitThreshold,
             bucket_map_holder::ThresholdEntriesPerBin,
         },
-        assert_matches::assert_matches,
         itertools::Itertools,
-        std::iter,
+        std::{assert_matches, collections::HashMap, iter},
         test_case::test_case,
     };
 

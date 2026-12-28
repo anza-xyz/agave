@@ -1,8 +1,8 @@
 #[cfg(feature = "dev-context-only-utils")]
 use {
-    crate::program_cache_entry::ProgramCacheEntry,
+    crate::program_cache::entry::ProgramCacheEntry,
     qualifier_attr::qualifiers,
-    solana_account::{AccountSharedData, WritableAccount},
+    solana_account::{AccountSharedData, WritableAccount, state_traits::StateMutWincode as _},
     solana_epoch_schedule::EpochSchedule,
     solana_instruction::AccountMeta,
     solana_message::{LegacyMessage, Message, SanitizedMessage},
@@ -12,12 +12,14 @@ use {
 };
 use {
     crate::{
+        abi::ABI,
         execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
-        loaded_programs::{
-            ProgramCacheForTxBatch, ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
-        },
         memory_context::{MemoryContext, MemoryContexts},
-        program_cache_entry::ProgramCacheEntryType,
+        program_cache::{
+            entry::ProgramCacheEntryType,
+            env::{ProgramRuntimeEnvironment, ProgramRuntimeEnvironments},
+            tx_batch::ProgramCacheForTxBatch,
+        },
         stable_log,
         sysvar_cache::SysvarCache,
     },
@@ -29,14 +31,14 @@ use {
         ebpf::MM_HEAP_START,
         elf::{ElfError, Executable as GenericExecutable},
         error::{EbpfError, ProgramResult},
-        memory_region::MemoryMapping,
+        memory_region::{AccessType, MemoryMapping, MemoryRegion},
         program::{BuiltinProgram, SBPFVersion},
         vm::{Config, ContextObject, EbpfVm},
     },
     solana_sdk_ids::{
         bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, loader_v4, native_loader,
     },
-    solana_svm_callback::InvokeContextCallback,
+    solana_svm_callback::{InvokeContextCallback, LeaderInfo},
     solana_svm_feature_set::SVMFeatureSet,
     solana_svm_log_collector::{LogCollector, ic_msg},
     solana_svm_measure::{measure::Measure, measure_us},
@@ -50,9 +52,8 @@ use {
     std::{
         alloc::Layout,
         borrow::Cow,
-        cell::{Cell, RefCell},
+        cell::RefCell,
         fmt::{self, Debug},
-        ptr,
         rc::Rc,
         time::Duration,
     },
@@ -84,7 +85,7 @@ macro_rules! declare_process_instruction {
 
                 let consumption_result = if $cu_to_consume > 0
                 {
-                    invoke_context.compute_meter.consume_checked($cu_to_consume)
+                    invoke_context.consume_checked($cu_to_consume)
                 } else {
                     Ok(())
                 };
@@ -102,24 +103,36 @@ macro_rules! declare_process_instruction {
 
 impl ContextObject for InvokeContext<'_, '_> {
     fn consume(&mut self, amount: u64) {
-        // 1 to 1 instruction to compute unit mapping
-        // ignore overflow, Ebpf will bail if exceeded
-        let compute_meter = self.compute_meter.0.get();
-        self.compute_meter
-            .0
-            .set(compute_meter.saturating_sub(amount));
+        self.transaction_context
+            .compute_meter
+            .consume_unchecked(amount);
     }
 
     fn get_remaining(&self) -> u64 {
-        self.compute_meter.0.get()
+        self.transaction_context.compute_meter.get_remaining()
     }
 
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
-        let memory = self
-            .memory_contexts
+    fn active_mapping(&mut self) -> &mut MemoryMapping {
+        self.memory_contexts
             .memory_mapping_mut()
-            .expect("The memory context must have been set for the current instruction");
-        ptr::NonNull::from_mut(memory)
+            .expect("The memory context must have been set for the current instruction")
+    }
+
+    fn handle_access_violation(
+        &mut self,
+        region: &mut MemoryRegion,
+        region_max_len: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        self.transaction_context.handle_access_violation(
+            region,
+            region_max_len,
+            access_type,
+            vm_addr,
+            len,
+        );
     }
 }
 
@@ -162,7 +175,6 @@ impl BpfAllocator {
 pub struct EnvironmentConfig<'a> {
     pub blockhash: Hash,
     pub blockhash_lamports_per_signature: u64,
-    alpenglow_migration_succeeded: bool,
     epoch_stake_callback: &'a dyn InvokeContextCallback,
     feature_set: &'a SVMFeatureSet,
     program_runtime_environments: &'a ProgramRuntimeEnvironments,
@@ -172,7 +184,6 @@ impl<'a> EnvironmentConfig<'a> {
     pub fn new(
         blockhash: Hash,
         blockhash_lamports_per_signature: u64,
-        alpenglow_migration_succeeded: bool,
         epoch_stake_callback: &'a dyn InvokeContextCallback,
         feature_set: &'a SVMFeatureSet,
         program_runtime_environments: &'a ProgramRuntimeEnvironments,
@@ -181,7 +192,6 @@ impl<'a> EnvironmentConfig<'a> {
         Self {
             blockhash,
             blockhash_lamports_per_signature,
-            alpenglow_migration_succeeded,
             epoch_stake_callback,
             feature_set,
             program_runtime_environments,
@@ -190,31 +200,8 @@ impl<'a> EnvironmentConfig<'a> {
     }
 
     /// Get cached sysvars
-    pub fn sysvar_cache(&self) -> &SysvarCache {
+    pub fn sysvar_cache(&self) -> &'a SysvarCache {
         self.sysvar_cache
-    }
-}
-
-pub struct ComputeMeter(Cell<u64>);
-
-impl ComputeMeter {
-    /// Consume compute units
-    pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
-        let compute_meter = self.0.get();
-        let exceeded = compute_meter < amount;
-        self.0.set(compute_meter.saturating_sub(amount));
-        if exceeded {
-            return Err(Box::new(InstructionError::ComputationalBudgetExceeded));
-        }
-        Ok(())
-    }
-
-    /// Set compute units
-    ///
-    /// Only use for tests and benchmarks
-    #[cfg(feature = "dev-context-only-utils")]
-    pub fn mock_set_remaining(&self, remaining: u64) {
-        self.0.set(remaining);
     }
 }
 
@@ -230,9 +217,6 @@ pub struct InvokeContext<'a, 'ix_data> {
     compute_budget: SVMTransactionExecutionBudget,
     /// The compute cost for the current invocation.
     execution_cost: SVMTransactionExecutionCost,
-    /// Instruction compute meter, for tracking compute units consumed against
-    /// the designated compute budget during program execution.
-    pub compute_meter: ComputeMeter,
     log_collector: Option<Rc<RefCell<LogCollector>>>,
     /// Time spent so far executing nested program calls.
     pub total_nested_exec_time: Duration,
@@ -261,7 +245,6 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             log_collector,
             compute_budget,
             execution_cost,
-            compute_meter: ComputeMeter(Cell::new(compute_budget.compute_unit_limit)),
             total_nested_exec_time: Duration::ZERO,
             timings: ExecuteDetailsTimings::default(),
             memory_contexts: MemoryContexts::new(),
@@ -706,12 +689,7 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             .set_memory_context_abi_v1(MemoryContext::new(
                 BpfAllocator::new(0),
                 Vec::new(),
-                // SAFETY:
-                // This path invokes a builtin program, so this mapping is never used.
-                unsafe {
-                    MemoryMapping::new(Vec::new(), &Config::default(), SBPFVersion::Reserved)
-                        .unwrap()
-                },
+                MemoryMapping::new(0, &Config::default(), SBPFVersion::Reserved),
             ))?;
         let mut vm = EbpfVm::new(
             Arc::clone(
@@ -761,14 +739,22 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
         result
     }
 
-    /// Get this invocation's LogCollector
-    pub fn get_log_collector(&self) -> Option<Rc<RefCell<LogCollector>>> {
-        self.log_collector.clone()
+    pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
+        self.transaction_context
+            .compute_meter
+            .consume_checked(amount)
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn set_alpenglow_migration_succeeded_for_tests(&mut self, succeeded: bool) {
-        self.environment_config.alpenglow_migration_succeeded = succeeded;
+    pub fn mock_set_remaining(&self, remaining: u64) {
+        self.transaction_context
+            .compute_meter
+            .mock_set_remaining(remaining)
+    }
+
+    /// Get this invocation's LogCollector
+    pub fn get_log_collector(&self) -> Option<Rc<RefCell<LogCollector>>> {
+        self.log_collector.clone()
     }
 
     /// Get this invocation's compute budget
@@ -792,16 +778,6 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             .get_env_for_deployment()
     }
 
-    pub fn is_deprecate_legacy_vote_ixs_active(&self) -> bool {
-        self.environment_config
-            .feature_set
-            .deprecate_legacy_vote_ixs
-    }
-
-    pub fn is_alpenglow_migration_succeeded(&self) -> bool {
-        self.environment_config.alpenglow_migration_succeeded
-    }
-
     /// Get cached epoch total stake.
     pub fn get_epoch_stake(&self) -> u64 {
         self.environment_config
@@ -822,8 +798,15 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             .is_precompile(pubkey)
     }
 
-    // Should alignment be enforced during user pointer translation
-    pub fn get_check_aligned(&self) -> bool {
+    /// Returns the leader of the current slot.
+    pub fn get_leader_info(&self) -> LeaderInfo {
+        self.environment_config
+            .epoch_stake_callback
+            .get_leader_info()
+    }
+
+    /// Get the current instruction's [`ABI`].
+    pub fn abi(&self) -> ABI {
         self.transaction_context
             .get_current_instruction_context()
             .and_then(|instruction_context| {
@@ -831,8 +814,8 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
                 debug_assert!(owner_id.is_ok());
                 owner_id
             })
-            .map(|owner_key| owner_key != bpf_loader_deprecated::id())
-            .unwrap_or(true)
+            .map(|owner_id| ABI::resolve(&owner_id))
+            .unwrap_or(ABI::V1)
     }
 
     /// Insert a VM register trace
@@ -886,19 +869,20 @@ macro_rules! with_mock_invoke_context_with_feature_set {
         $all_accounts:expr $(,)?
     ) => {
         use {
-            solana_svm_callback::InvokeContextCallback,
+            solana_svm_callback::DefaultInvokeContextCallback,
             solana_svm_log_collector::LogCollector,
             $crate::{
-                __private::{DropOnBailOut, Hash, ReadableAccount, Rent, TransactionContext},
+                __private::{
+                    ComputeMeter, DropOnBailOut, Hash, ReadableAccount, Rent, TransactionContext,
+                },
                 execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
                 invoke_context::{EnvironmentConfig, InvokeContext},
-                loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironments},
+                program_cache::{
+                    env::ProgramRuntimeEnvironments, tx_batch::ProgramCacheForTxBatch,
+                },
                 sysvar_cache::SysvarCache,
             },
         };
-
-        struct MockInvokeContextCallback {}
-        impl InvokeContextCallback for MockInvokeContextCallback {}
 
         let compute_budget = SVMTransactionExecutionBudget::new_with_defaults(
             $feature_set.raise_cpi_nesting_limit_to_8,
@@ -917,14 +901,14 @@ macro_rules! with_mock_invoke_context_with_feature_set {
             compute_budget.max_instruction_stack_depth,
             compute_budget.max_instruction_trace_length,
             $top_level_instructions,
+            ComputeMeter::new(compute_budget.compute_unit_limit),
             DropOnBailOut::Disabled,
         );
         let program_runtime_environments = ProgramRuntimeEnvironments::mock();
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockInvokeContextCallback {},
+            &DefaultInvokeContextCallback,
             $feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -1027,7 +1011,7 @@ where
                 .map(|(_, a)| AccountSharedData::from(a.clone()))
                 .unwrap_or_else(|| {
                     if key == program_id {
-                        let mut account = AccountSharedData::new(0, 0, loader_key);
+                        let mut account = AccountSharedData::empty(0, loader_key);
                         account.set_executable(true);
                         account
                     } else {
@@ -1063,8 +1047,13 @@ pub fn mock_process_instruction_with_feature_set<
         .iter()
         .any(|(key, _)| *key == sysvar::epoch_schedule::id())
     {
-        let mut account = AccountSharedData::new(1, solana_epoch_schedule::SIZE, &sysvar::id());
-        wincode::serialize_into(account.data_as_mut_slice(), &EpochSchedule::default()).unwrap();
+        let account = AccountSharedData::new_data_with_space(
+            1,
+            &EpochSchedule::default(),
+            solana_epoch_schedule::SIZE,
+            &sysvar::id(),
+        )
+        .unwrap();
         accounts.push((sysvar::epoch_schedule::id(), account));
     }
 
@@ -1170,7 +1159,7 @@ mod tests {
             ec::{EcGroup, EcKey},
             nid::Nid,
         },
-        solana_account::{Account, DUMMY_INHERITABLE_ACCOUNT_FIELDS, ReadableAccount},
+        solana_account::{Account, ReadableAccount},
         solana_ed25519_program::new_ed25519_instruction_with_signature,
         solana_keypair::{Address, Keypair},
         solana_message::AccountKeys,
@@ -1183,6 +1172,7 @@ mod tests {
         },
         solana_secp256r1_program::{new_secp256r1_instruction_with_signature, sign_message},
         solana_signer::Signer,
+        solana_svm_callback::DefaultInvokeContextCallback,
         solana_svm_feature_set::SVMFeatureSet,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         solana_transaction_context::{MAX_ACCOUNTS_PER_INSTRUCTION, MAX_ACCOUNTS_PER_TRANSACTION},
@@ -1291,7 +1281,6 @@ mod tests {
                         desired_result,
                     } => {
                         invoke_context
-                            .compute_meter
                             .consume_checked(compute_units_to_consume)
                             .map_err(|_| InstructionError::ComputationalBudgetExceeded)?;
                         return desired_result;
@@ -1335,7 +1324,7 @@ mod tests {
             invoke_stack.push(program_id);
             transaction_accounts.push((
                 solana_pubkey::new_rand(),
-                AccountSharedData::new(1, 1, &program_id),
+                AccountSharedData::new_with_data(1, vec![0; 1], &program_id),
             ));
             instruction_accounts.push(InstructionAccount::new(
                 index as IndexOfAccount,
@@ -1350,7 +1339,7 @@ mod tests {
         for (index, program_id) in invoke_stack.iter().enumerate() {
             transaction_accounts.push((
                 *program_id,
-                AccountSharedData::new(1, 1, &solana_pubkey::Pubkey::default()),
+                AccountSharedData::new_with_data(1, vec![0; 1], &solana_pubkey::Pubkey::default()),
             ));
             instruction_accounts.push(InstructionAccount::new(
                 index as IndexOfAccount,
@@ -1405,7 +1394,7 @@ mod tests {
         let mut transaction_context = TransactionContext::new(
             vec![(
                 Pubkey::new_unique(),
-                AccountSharedData::new(1, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
             )],
             Rent::default(),
             1,
@@ -1438,7 +1427,7 @@ mod tests {
         let mut transaction_context = TransactionContext::new(
             vec![(
                 Pubkey::new_unique(),
-                AccountSharedData::new(1, 1, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
             )],
             Rent::default(),
             256,
@@ -1509,11 +1498,14 @@ mod tests {
         expected_result: Result<(), InstructionError>,
     ) {
         let callee_program_id = solana_pubkey::new_rand();
-        let owned_account = AccountSharedData::new(42, 1, &callee_program_id);
-        let not_owned_account = AccountSharedData::new(84, 1, &solana_pubkey::new_rand());
-        let readonly_account = AccountSharedData::new(168, 1, &solana_pubkey::new_rand());
-        let loader_account = AccountSharedData::new(0, 1, &native_loader::id());
-        let mut program_account = AccountSharedData::new(1, 1, &native_loader::id());
+        let owned_account = AccountSharedData::new_with_data(42, vec![0; 1], &callee_program_id);
+        let not_owned_account =
+            AccountSharedData::new_with_data(84, vec![0; 1], &solana_pubkey::new_rand());
+        let readonly_account =
+            AccountSharedData::new_with_data(168, vec![0; 1], &solana_pubkey::new_rand());
+        let loader_account = AccountSharedData::new_with_data(0, vec![0; 1], &native_loader::id());
+        let mut program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &native_loader::id());
         program_account.set_executable(true);
         let transaction_accounts = vec![
             (solana_pubkey::new_rand(), owned_account),
@@ -1564,11 +1556,14 @@ mod tests {
         expected_result: Result<(), InstructionError>,
     ) {
         let callee_program_id = solana_pubkey::new_rand();
-        let owned_account = AccountSharedData::new(42, 1, &callee_program_id);
-        let not_owned_account = AccountSharedData::new(84, 1, &solana_pubkey::new_rand());
-        let readonly_account = AccountSharedData::new(168, 1, &solana_pubkey::new_rand());
-        let loader_account = AccountSharedData::new(0, 1, &native_loader::id());
-        let mut program_account = AccountSharedData::new(1, 1, &native_loader::id());
+        let owned_account = AccountSharedData::new_with_data(42, vec![0; 1], &callee_program_id);
+        let not_owned_account =
+            AccountSharedData::new_with_data(84, vec![0; 1], &solana_pubkey::new_rand());
+        let readonly_account =
+            AccountSharedData::new_with_data(168, vec![0; 1], &solana_pubkey::new_rand());
+        let loader_account = AccountSharedData::new_with_data(0, vec![0; 1], &native_loader::id());
+        let mut program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &native_loader::id());
         program_account.set_executable(true);
         let transaction_accounts = vec![
             (solana_pubkey::new_rand(), owned_account),
@@ -1662,11 +1657,12 @@ mod tests {
     #[test_case(-1; "Resize the account smaller")]
     fn test_process_instruction_accounts_resize_delta(resize_delta: i64) {
         let program_key = Pubkey::new_unique();
-        let user_account_data_len = 123u64;
+        let user_account_data_len = 123usize;
         let user_account =
-            AccountSharedData::new(100, user_account_data_len as usize, &program_key);
-        let dummy_account = AccountSharedData::new(10, 0, &program_key);
-        let mut program_account = AccountSharedData::new(500, 500, &native_loader::id());
+            AccountSharedData::new_with_data(100, vec![0; user_account_data_len], &program_key);
+        let dummy_account = AccountSharedData::empty(10, &program_key);
+        let mut program_account =
+            AccountSharedData::new_with_data(500, vec![0; 500], &native_loader::id());
         program_account.set_executable(true);
         let transaction_accounts = vec![
             (Pubkey::new_unique(), user_account),
@@ -1703,7 +1699,7 @@ mod tests {
 
     #[test]
     fn test_prepare_instruction_maximum_accounts() {
-        const MAX_ACCOUNTS_REFERENCED: usize = u16::MAX as usize;
+        const MAX_ACCOUNTS_REFERENCED: usize = MAX_ACCOUNTS_PER_INSTRUCTION;
         let mut transaction_accounts: Vec<KeyedAccountSharedData> =
             Vec::with_capacity(MAX_ACCOUNTS_PER_TRANSACTION);
         let mut account_metas: Vec<AccountMeta> = Vec::with_capacity(MAX_ACCOUNTS_REFERENCED);
@@ -1712,30 +1708,25 @@ mod tests {
         let fee_payer = Keypair::new();
         transaction_accounts.push((
             fee_payer.pubkey(),
-            AccountSharedData::new(1, 1, &Pubkey::new_unique()),
+            AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
         ));
         account_metas.push(AccountMeta::new(fee_payer.pubkey(), true));
 
         let program_id = Pubkey::new_unique();
-        let mut program_account = AccountSharedData::new(1, 1, &Pubkey::new_unique());
+        let mut program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique());
         program_account.set_executable(true);
         transaction_accounts.push((program_id, program_account));
         account_metas.push(AccountMeta::new_readonly(program_id, false));
 
-        for i in 2..MAX_ACCOUNTS_REFERENCED {
-            // Let's reference 256 unique accounts, and the rest is repeated.
-            if i < MAX_ACCOUNTS_PER_TRANSACTION {
-                let key = Pubkey::new_unique();
-                transaction_accounts
-                    .push((key, AccountSharedData::new(1, 1, &Pubkey::new_unique())));
-                account_metas.push(AccountMeta::new_readonly(key, false));
-            } else {
-                let repeated_key = transaction_accounts
-                    .get(i % MAX_ACCOUNTS_PER_TRANSACTION)
-                    .unwrap()
-                    .0;
-                account_metas.push(AccountMeta::new_readonly(repeated_key, false));
-            }
+        // Reference the maximum number of instruction accounts.
+        for _ in 2..MAX_ACCOUNTS_REFERENCED {
+            let key = Pubkey::new_unique();
+            transaction_accounts.push((
+                key,
+                AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
+            ));
+            account_metas.push(AccountMeta::new_readonly(key, false));
         }
 
         with_mock_invoke_context!(invoke_context, transaction_context, 2, transaction_accounts);
@@ -1769,19 +1760,8 @@ mod tests {
                 let other_ix_index = instruction_context
                     .get_index_of_account_in_instruction(index_in_transaction)
                     .unwrap();
-                if (index_in_instruction as usize) < MAX_ACCOUNTS_PER_TRANSACTION {
-                    assert_eq!(index_in_instruction, index_in_transaction);
-                    assert_eq!(index_in_instruction, other_ix_index);
-                } else {
-                    assert_eq!(
-                        index_in_instruction as usize % MAX_ACCOUNTS_PER_TRANSACTION,
-                        index_in_transaction as usize
-                    );
-                    assert_eq!(
-                        index_in_instruction as usize % MAX_ACCOUNTS_PER_TRANSACTION,
-                        other_ix_index as usize
-                    );
-                }
+                assert_eq!(index_in_instruction, index_in_transaction);
+                assert_eq!(index_in_instruction, other_ix_index);
             }
         }
 
@@ -1802,17 +1782,8 @@ mod tests {
                     (MAX_ACCOUNTS_REFERENCED as u16)
                         .saturating_sub(index_in_instruction)
                         .saturating_sub(1)
-                        .overflowing_rem(MAX_ACCOUNTS_PER_TRANSACTION as u16)
-                        .0
                 );
-                if (index_in_instruction as usize) < MAX_ACCOUNTS_PER_TRANSACTION {
-                    assert_eq!(index_in_instruction, other_ix_index);
-                } else {
-                    assert_eq!(
-                        index_in_instruction as usize % MAX_ACCOUNTS_PER_TRANSACTION,
-                        other_ix_index as usize
-                    );
-                }
+                assert_eq!(index_in_instruction, other_ix_index);
             }
         }
 
@@ -1857,12 +1828,13 @@ mod tests {
         let fee_payer = Keypair::new();
         transaction_accounts.push((
             fee_payer.pubkey(),
-            AccountSharedData::new(1, 1, &Pubkey::new_unique()),
+            AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
         ));
         account_metas.push(AccountMeta::new(fee_payer.pubkey(), true));
 
         let program_id = Pubkey::new_unique();
-        let mut program_account = AccountSharedData::new(1, 1, &Pubkey::new_unique());
+        let mut program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique());
         program_account.set_executable(true);
         transaction_accounts.push((program_id, program_account));
         account_metas.push(AccountMeta::new_readonly(program_id, false));
@@ -1870,8 +1842,10 @@ mod tests {
         for i in 2..account_metas.capacity() {
             if i % 2 == 0 {
                 let key = Pubkey::new_unique();
-                transaction_accounts
-                    .push((key, AccountSharedData::new(1, 1, &Pubkey::new_unique())));
+                transaction_accounts.push((
+                    key,
+                    AccountSharedData::new_with_data(1, vec![0; 1], &Pubkey::new_unique()),
+                ));
                 account_metas.push(AccountMeta::new_readonly(key, false));
             } else {
                 let last_key = transaction_accounts.last().unwrap().0;
@@ -1959,11 +1933,14 @@ mod tests {
         inner_instruction: Instruction,
         signer_seeds: &[&[&[u8]]],
     ) -> Result<(), InstructionError> {
-        let target_account = AccountSharedData::new(100, 0, &TEST_CALLEE_PROGRAM_ID);
-        let mock_extra_account = AccountSharedData::new(0, 1, &system_program::id());
-        let mut caller_program_account = AccountSharedData::new(1, 1, &native_loader::id());
+        let target_account = AccountSharedData::empty(100, &TEST_CALLEE_PROGRAM_ID);
+        let mock_extra_account =
+            AccountSharedData::new_with_data(0, vec![0; 1], &system_program::id());
+        let mut caller_program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &native_loader::id());
         caller_program_account.set_executable(true);
-        let mut callee_program_account = AccountSharedData::new(1, 1, &native_loader::id());
+        let mut callee_program_account =
+            AccountSharedData::new_with_data(1, vec![0; 1], &native_loader::id());
         callee_program_account.set_executable(true);
         let transaction_accounts = vec![
             (target_key, target_account),
@@ -1992,6 +1969,22 @@ mod tests {
         let result = invoke_context.native_invoke_signed(inner_instruction, signer_seeds);
         invoke_context.pop().unwrap();
         result
+    }
+
+    #[test]
+    fn test_native_invoke_signed_instruction_account_limit() {
+        let instruction = Instruction::new_with_wincode(
+            TEST_CALLEE_PROGRAM_ID,
+            &MockInstruction::NoopSuccess,
+            vec![
+                AccountMeta::new_readonly(TEST_ACCOUNT_KEY, false);
+                MAX_ACCOUNTS_PER_INSTRUCTION + 1
+            ],
+        );
+        assert_eq!(
+            run_native_invoke_signed_test(TEST_ACCOUNT_KEY, false, instruction, &[]),
+            Err(InstructionError::MaxAccountsExceeded),
+        );
     }
 
     // Valid PDA seeds grant signer privilege to the derived address.
@@ -2117,22 +2110,49 @@ mod tests {
         assert!(!message.is_signer(0));
     }
 
-    struct MockCallback {}
-    impl InvokeContextCallback for MockCallback {}
-
     fn create_loadable_account_for_test(name: &str) -> AccountSharedData {
-        let (lamports, rent_epoch) = DUMMY_INHERITABLE_ACCOUNT_FIELDS;
         AccountSharedData::from(Account {
-            lamports,
+            lamports: 1,
             owner: native_loader::id(),
             data: name.as_bytes().to_vec(),
             executable: true,
-            rent_epoch,
+            rent_epoch: u64::MAX,
         })
     }
 
     fn new_sanitized_message(message: Message) -> SanitizedMessage {
         SanitizedMessage::try_from_legacy_message(message, &HashSet::new()).unwrap()
+    }
+
+    #[test]
+    fn test_reject_instruction_with_more_than_255_accounts() {
+        let payer = Pubkey::new_unique();
+        let other_account = Pubkey::new_unique();
+        let program_id = Pubkey::new_unique();
+        let mut instruction_accounts = vec![0; 256];
+        instruction_accounts.push(1);
+        let message = new_sanitized_message(Message::new_with_compiled_instructions(
+            1,
+            0,
+            2,
+            vec![payer, other_account, program_id],
+            Hash::default(),
+            vec![solana_message::compiled_instruction::CompiledInstruction {
+                program_id_index: 2,
+                accounts: instruction_accounts,
+                data: vec![],
+            }],
+        ));
+        let accounts = vec![
+            (payer, AccountSharedData::default()),
+            (other_account, AccountSharedData::default()),
+            (program_id, create_loadable_account_for_test("noop")),
+        ];
+        with_mock_invoke_context!(invoke_context, transaction_context, accounts);
+        assert_eq!(
+            invoke_context.prepare_top_level_instructions(&message),
+            Err((0, InstructionError::MaxAccountsExceeded)),
+        );
     }
 
     #[test]
@@ -2179,11 +2199,11 @@ mod tests {
         let accounts = vec![
             (
                 writable_pubkey,
-                AccountSharedData::new(100, 1, &mock_system_program_id),
+                AccountSharedData::new_with_data(100, vec![0; 1], &mock_system_program_id),
             ),
             (
                 readonly_pubkey,
-                AccountSharedData::new(0, 1, &mock_system_program_id),
+                AccountSharedData::new_with_data(0, vec![0; 1], &mock_system_program_id),
             ),
             (
                 mock_system_program_id,
@@ -2229,8 +2249,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2281,8 +2300,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2319,8 +2337,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2397,11 +2414,11 @@ mod tests {
         let accounts = vec![
             (
                 solana_pubkey::new_rand(),
-                AccountSharedData::new(100, 1, &mock_program_id),
+                AccountSharedData::new_with_data(100, vec![0; 1], &mock_program_id),
             ),
             (
                 solana_pubkey::new_rand(),
-                AccountSharedData::new(0, 1, &mock_program_id),
+                AccountSharedData::new_with_data(0, vec![0; 1], &mock_program_id),
             ),
             (
                 mock_program_id,
@@ -2445,8 +2462,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2476,8 +2492,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2512,8 +2527,7 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
-            &MockCallback {},
+            &DefaultInvokeContextCallback,
             &feature_set,
             &program_runtime_environments,
             &sysvar_cache,
@@ -2555,11 +2569,12 @@ mod tests {
     fn secp256k1_instruction_for_test() -> Instruction {
         let message = b"hello";
         let bytes: [u8; 32] = rand::random();
-        let secret_key = libsecp256k1::SecretKey::parse(&bytes).unwrap();
-        let pubkey = libsecp256k1::PublicKey::from_secret_key(&secret_key);
-        let eth_address = eth_address_from_pubkey(&pubkey.serialize()[1..].try_into().unwrap());
+        let secret_key = k256::ecdsa::SigningKey::from_slice(&bytes).unwrap();
+        let pubkey = secret_key.verifying_key().to_sec1_point(false);
+        let eth_address =
+            eth_address_from_pubkey(&pubkey.as_bytes().get(1..).unwrap().try_into().unwrap());
         let (signature, recovery_id) =
-            solana_secp256k1_program::sign_message(&secret_key.serialize(), &message[..]).unwrap();
+            solana_secp256k1_program::sign_message(&bytes, &message[..]).unwrap();
         new_secp256k1_instruction_with_signature(
             &message[..],
             &signature,
@@ -2598,20 +2613,20 @@ mod tests {
             Err(InstructionError::Custom(0xbabb1e))
         });
 
-        let mut secp256k1_account = AccountSharedData::new(1, 0, &native_loader::id());
+        let mut secp256k1_account = AccountSharedData::empty(1, &native_loader::id());
         secp256k1_account.set_executable(true);
-        let mut ed25519_account = AccountSharedData::new(1, 0, &native_loader::id());
+        let mut ed25519_account = AccountSharedData::empty(1, &native_loader::id());
         ed25519_account.set_executable(true);
-        let mut secp256r1_account = AccountSharedData::new(1, 0, &native_loader::id());
+        let mut secp256r1_account = AccountSharedData::empty(1, &native_loader::id());
         secp256r1_account.set_executable(true);
-        let mut mock_program_account = AccountSharedData::new(1, 0, &native_loader::id());
+        let mut mock_program_account = AccountSharedData::empty(1, &native_loader::id());
         mock_program_account.set_executable(true);
 
         let fee_payer = Pubkey::new_unique();
         let accounts_map: HashMap<Address, AccountSharedData> = HashMap::from([
             (
                 fee_payer,
-                AccountSharedData::new(1, 0, &system_program::id()),
+                AccountSharedData::empty(1, &system_program::id()),
             ),
             (secp256k1_program::id(), secp256k1_account),
             (ed25519_program::id(), ed25519_account),
@@ -2669,7 +2684,6 @@ mod tests {
         let environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
             &MockCallback {},
             &feature_set,
             &program_runtime_environments,
@@ -2691,5 +2705,43 @@ mod tests {
             transaction_context.number_of_called_instructions_in_trace(),
             4
         );
+    }
+
+    #[test]
+    fn test_abi_follows_instruction_stack() {
+        let transaction_accounts = vec![
+            (
+                Pubkey::new_unique(),
+                AccountSharedData::empty(0, &bpf_loader_deprecated::id()),
+            ),
+            (
+                Pubkey::new_unique(),
+                AccountSharedData::empty(0, &bpf_loader_upgradeable::id()),
+            ),
+        ];
+        with_mock_invoke_context!(invoke_context, transaction_context, transaction_accounts);
+
+        // No instruction.
+        assert_eq!(invoke_context.abi(), ABI::V1);
+
+        // ABIv0 program.
+        invoke_context
+            .transaction_context
+            .configure_top_level_instruction_for_tests(0, vec![], vec![])
+            .unwrap();
+        invoke_context.push().unwrap();
+        assert_eq!(invoke_context.abi(), ABI::V0);
+
+        // It invokes an ABIv1 program.
+        invoke_context
+            .transaction_context
+            .configure_next_cpi_for_tests(1, vec![], vec![])
+            .unwrap();
+        invoke_context.push().unwrap();
+        assert_eq!(invoke_context.abi(), ABI::V1);
+
+        // The callee returns.
+        invoke_context.pop().unwrap();
+        assert_eq!(invoke_context.abi(), ABI::V0);
     }
 }

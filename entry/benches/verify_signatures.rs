@@ -1,4 +1,5 @@
 use {
+    agave_feature_set::FeatureSet,
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_transaction_view::transaction_view::{
         SanitizedTransactionView, UnsanitizedTransactionView,
@@ -12,7 +13,7 @@ use {
     solana_keypair::Keypair,
     solana_runtime_transaction::{
         runtime_transaction::{ReplayTransaction, RuntimeTransaction},
-        sanitize_config::sanitize_config,
+        transaction_limits::{AccountLockLimitSource, TransactionAccountLockLimits},
     },
     solana_signer::Signer,
     solana_system_transaction::transfer,
@@ -33,17 +34,19 @@ fn build_unverified_signatures(num_transactions: usize) -> UnverifiedSignatures<
     let validate_transaction =
         move |unsanitized: UnsanitizedTransactionView<Bytes>| -> Result<ReplayTransaction> {
             let sanitized = unsanitized
-                .sanitize(&sanitize_config())
+                .sanitize()
                 .map_err(|_| TransactionError::SanitizeFailure)?;
             let statically_loaded = RuntimeTransaction::<SanitizedTransactionView<Bytes>>::try_new(
                 sanitized,
                 MessageHash::Compute,
-                None,
             )?;
             ReplayTransaction::try_new(
                 statically_loaded,
                 None,
                 &ReservedAccountKeys::empty_key_set(),
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
         };
 

@@ -4,7 +4,7 @@ use {
     criterion::{Criterion, criterion_group, criterion_main},
     itertools::iproduct,
     solana_account::{
-        Account, AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _,
+        Account, AccountSharedData, WritableAccount, state_traits::StateMutWincode as _,
     },
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
@@ -22,8 +22,7 @@ use {
         state::{Delegation, Meta, Stake, StakeStateV2},
     },
     solana_sysvar::epoch_rewards::{self, EpochRewards},
-    solana_vote_interface::state::{MAX_LOCKOUT_HISTORY, VoteStateV4, VoteStateVersions},
-    solana_vote_program::vote_state::{handler::VoteStateHandler, process_slot_vote_unchecked},
+    solana_vote::vote_state_view_mut::VoteStateViewMut,
     std::{
         hint::black_box,
         sync::{Arc, RwLock},
@@ -42,7 +41,7 @@ const MANY_INACTIVE_ACCOUNTS: usize = 250_000;
 const DELEGATED_STAKE_LAMPORTS: u64 = 1_000 * LAMPORTS_PER_SOL;
 const VALIDATOR_STAKE_LAMPORTS: u64 = 1_000 * LAMPORTS_PER_SOL;
 const GENESIS_MINT_LAMPORTS: u64 = 1_000_000 * LAMPORTS_PER_SOL;
-const SYNTHETIC_VOTE_SLOTS: u64 = (MAX_LOCKOUT_HISTORY as u64) + 42;
+const SYNTHETIC_REWARD_CREDITS: u64 = 42;
 const PENDING_DELEGATOR_REWARDS: u64 = 1_000;
 
 fn create_stake_account(
@@ -72,12 +71,13 @@ fn create_stake_account(
 
     let stake_state = StakeStateV2::Stake(meta, stake, StakeFlags::empty());
 
-    let mut account = AccountSharedData::new(
+    let account = AccountSharedData::new_data_with_space(
         total_lamports,
+        &stake_state,
         StakeStateV2::size_of(),
         &stake_program::id(),
-    );
-    account.set_state(&stake_state).unwrap();
+    )
+    .unwrap();
     Account::from(account)
 }
 
@@ -88,26 +88,25 @@ fn populate_vote_accounts(
 ) {
     for vote_pubkey in vote_pubkeys.into_iter() {
         let mut vote_account = bank.get_account(&vote_pubkey).unwrap();
+        let mut vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
 
-        let mut v4 = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        v4.pending_delegator_rewards = PENDING_DELEGATOR_REWARDS;
         if external_inflation_collector {
             let commission_collector = Pubkey::new_unique();
-            v4.inflation_rewards_collector = commission_collector;
+            vote_state
+                .set_inflation_rewards_collector(&commission_collector)
+                .unwrap();
             let lamports = bank.rent_collector().rent.minimum_balance(0);
-            let account =
-                AccountSharedData::new(lamports, 0, &solana_sdk_ids::system_program::id());
+            let account = AccountSharedData::empty(lamports, &solana_sdk_ids::system_program::id());
             bank.store_account(&commission_collector, &account);
         }
 
-        let mut vote_state = VoteStateHandler::new_v4(v4);
-
-        for i in 0..SYNTHETIC_VOTE_SLOTS {
-            process_slot_vote_unchecked(&mut vote_state, i);
-        }
-
-        let versioned = VoteStateVersions::V4(Box::new(vote_state.unwrap_v4()));
-        vote_account.set_state(&versioned).unwrap();
+        vote_state.reset_pending_delegator_rewards();
+        vote_state
+            .increment_pending_delegator_rewards_checked(PENDING_DELEGATOR_REWARDS)
+            .unwrap();
+        vote_state
+            .increment_credits(bank.epoch(), SYNTHETIC_REWARD_CREDITS)
+            .unwrap();
 
         bank.store_account(&vote_pubkey, &vote_account);
     }
@@ -202,8 +201,9 @@ fn bench_epoch_turnover(c: &mut Criterion) {
         } else {
             "vote_account"
         };
-        let name =
-            format!("{vote_accounts}_votes_{stake_accounts}_stakes_{inactive_accounts}_inactive_{collector_type}_collector");
+        let name = format!(
+            "{vote_accounts}_votes_{stake_accounts}_stakes_{inactive_accounts}_inactive_{collector_type}_collector"
+        );
 
         let (initial_bank, bank_forks) = setup_bank(
             vote_accounts,
@@ -245,11 +245,11 @@ fn bench_epoch_rewards_period(c: &mut Criterion) {
             first_epoch_slot,
         ));
 
-        let rewards_steps = bank
+        let epoch_rewards: EpochRewards = bank
             .get_account(&epoch_rewards::id())
-            .and_then(|account| wincode::deserialize::<EpochRewards>(account.data()).ok())
-            .unwrap()
-            .num_partitions;
+            .and_then(|account| account.state().ok())
+            .unwrap();
+        let rewards_steps = epoch_rewards.num_partitions;
 
         let final_rewards_slot = first_epoch_slot + rewards_steps;
 

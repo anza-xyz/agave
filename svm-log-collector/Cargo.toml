@@ -21,5 +21,8 @@ agave-unstable-api = []
 [dependencies]
 log = { workspace = true }
 
+[dev-dependencies]
+solana-svm-log-collector = { path = ".", features = ["agave-unstable-api"] }
+
 [lints]
 workspace = true

@@ -41,20 +41,21 @@ bip39 = { workspace = true }
 bs58 = { workspace = true }
 clap = { workspace = true }
 console = { workspace = true }
-const_format = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
 log = { workspace = true }
 num-traits = { workspace = true }
 pretty-hex = { workspace = true }
+rand = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "brotli", "deflate", "gzip", "rustls-tls", "rustls-tls-native-roots", "json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
-solana-account-decoder = { workspace = true }
-solana-address-lookup-table-interface = { workspace = true }
+solana-account-decoder-client-types = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true, features = ["bytemuck", "wincode"] }
 solana-bls-signatures = { workspace = true }
 solana-borsh = { workspace = true }
+solana-builtins-default-costs = { workspace = true }
 solana-clap-utils = { workspace = true }
 solana-cli-config = { workspace = true }
 solana-cli-output = { workspace = true }
@@ -73,7 +74,6 @@ solana-keypair = { workspace = true }
 solana-loader-v3-interface = { workspace = true, features = ["wincode"] }
 solana-message = { workspace = true }
 solana-native-token = { workspace = true }
-solana-net-utils = { workspace = true }
 solana-nonce = { workspace = true }
 solana-offchain-message = { workspace = true, features = ["verify"] }
 solana-packet = { workspace = true }
@@ -85,6 +85,7 @@ solana-rent = { workspace = true, features = ["wincode"] }
 solana-rpc-client = { workspace = true, features = ["default"] }
 solana-rpc-client-api = { workspace = true }
 solana-rpc-client-nonce-utils = { workspace = true, features = ["clap"] }
+solana-runtime-transaction = { workspace = true }
 solana-sbpf = { workspace = true, features = ["jit"] }
 solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true }
@@ -96,31 +97,31 @@ solana-stake-history = { workspace = true, features = ["wincode"] }
 solana-stake-interface = { workspace = true, features = ["wincode"] }
 solana-syscalls = { workspace = true }
 solana-system-interface = { workspace = true }
-solana-tpu-client = { workspace = true, features = ["default"] }
-solana-tpu-client-next = { workspace = true, features = ["websocket-node-address-service"] }
 solana-transaction = { workspace = true, features = ["wincode"] }
 solana-transaction-error = { workspace = true }
-solana-transaction-status = { workspace = true }
+solana-transaction-status-client-types = { workspace = true }
 solana-version = { workspace = true }
-solana-vote-program = { workspace = true }
+solana-vote-interface = { workspace = true, features = ["wincode"] }
 spl-memo-interface = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-assert_matches = { workspace = true }
+agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
+base64 = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
+solana-account-decoder = { path = "../account-decoder", features = ["agave-unstable-api"] }
 solana-client = { path = "../client", features = ["dev-context-only-utils"] }
 solana-faucet = { path = "../faucet", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-fee-calculator = { workspace = true }
 solana-fee-structure = { workspace = true }
-solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api"] }
+solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-nonce = { workspace = true, features = ["wincode"] }
 solana-nonce-account = { workspace = true, features = ["wincode"] }
 solana-presigner = { workspace = true }
 solana-rpc = { path = "../rpc", features = ["agave-unstable-api"] }
+solana-runtime = { path = "../runtime", features = ["agave-unstable-api"] }
 solana-sha256-hasher = { workspace = true }
 solana-test-validator = { path = "../test-validator", features = ["agave-unstable-api", "dev-context-only-utils"] }
 tempfile = { workspace = true }

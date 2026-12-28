@@ -1,3 +1,5 @@
+#[cfg(test)]
+use smallvec::SmallVec;
 use {
     super::{
         committer::{CommitTransactionDetails, Committer},
@@ -5,29 +7,25 @@ use {
         qos_service::QosService,
         scheduler_messages::MaxAge,
     },
-    smallvec::SmallVec,
+    crate::transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     solana_measure::measure_us,
-    solana_poh::{
-        poh_recorder::PohRecorderError,
-        transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
-    },
+    solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
         bank::{
             Bank, LoadAndExecuteTransactionsOutput, entry_bytes_budget::EntryBytesReserveError,
         },
-        transaction_batch::TransactionBatch,
+        transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
     solana_runtime_transaction::transaction_with_meta::{
         StaticMessageWithMeta, TransactionWithMeta,
     },
     solana_svm::{
-        account_loader::{TransactionCheckResult, validate_fee_payer},
+        account_loader::{TransactionCheckResult, fee_payer_load_filter, validate_fee_payer},
         transaction_error_metrics::TransactionErrorMetrics,
         transaction_processing_result::TransactionProcessingResultExtensions,
         transaction_processor::{ExecutionRecordingConfig, TransactionProcessingConfig},
     },
     solana_transaction_error::{TransactionError, TransactionResult},
-    solana_vote::vote_parser,
     std::num::Saturating,
 };
 
@@ -36,10 +34,13 @@ pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
 
-const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
+pub(crate) const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
+    /// Execute against the current bank without reserving costs, locking accounts,
+    /// recording entries, or committing results.
+    pub simulate: bool,
     /// Should failing transactions within the batch be dropped (no fee charged
     /// & not committed).
     pub drop_on_failure: bool,
@@ -79,8 +80,7 @@ pub struct ProcessTransactionBatchOutput {
 }
 
 pub struct ExecuteAndCommitTransactionsOutput {
-    // Transactions counts reported to `ConsumeWorkerMetrics` and then
-    // accumulated later for `LeaderSlotMetrics`
+    // Transaction counts reported to `ConsumeWorkerMetrics`.
     pub(crate) transaction_counts: LeaderProcessedTransactionCounts,
     // Transactions that either were not executed, or were executed and failed to be committed due
     // to the block ending.
@@ -123,6 +123,7 @@ impl Consumer {
         }
     }
 
+    #[cfg(test)]
     pub fn process_and_record_transactions(
         &self,
         bank: &Bank,
@@ -138,25 +139,14 @@ impl Consumer {
             bank.max_processing_age(),
             &mut error_counters,
         );
-        let check_results = check_results
-            .into_iter()
-            .zip(txs.iter())
-            .map(|(result, tx)| match result {
-                Ok(_) => {
-                    if bank.vote_only_bank() && !vote_parser::is_valid_vote_only_transaction(tx) {
-                        Err(TransactionError::SanitizeFailure)
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(err) => Err(err),
-            });
+        let check_results = check_results.into_iter().map(|result| result.map(|_| ()));
 
         let mut output = self.process_and_record_transactions_with_pre_results(
             bank,
             txs,
             check_results,
             &ExecutionFlags {
+                simulate: false,
                 drop_on_failure: false,
                 all_or_nothing: false,
             },
@@ -197,6 +187,17 @@ impl Consumer {
         pre_results: impl Iterator<Item = Result<(), TransactionError>>,
         flags: &ExecutionFlags,
     ) -> ProcessTransactionBatchOutput {
+        if flags.simulate {
+            let batch =
+                TransactionBatch::new(pre_results.collect(), bank, OwnedOrBorrowed::Borrowed(txs));
+            return ProcessTransactionBatchOutput {
+                cost_model_throttled_transactions_count: 0,
+                cost_model_us: 0,
+                execute_and_commit_transactions_output: self
+                    .execute_and_commit_transactions(bank, &batch, flags),
+            };
+        }
+
         let (
             (transaction_qos_cost_results, cost_model_throttled_transactions_count),
             cost_model_us,
@@ -206,10 +207,9 @@ impl Consumer {
             pre_results
         ));
 
-        // Only lock accounts for those transactions are selected for the block;
-        // Once accounts are locked, other threads cannot encode transactions that will modify the
-        // same account state
-        let (batch, lock_us) = measure_us!(bank.prepare_sanitized_batch_with_results(
+        // No bank account locks, the scheduler must never send conflicting batches
+        // to different workers.
+        let (batch, validate_us) = measure_us!(bank.prepare_unlocked_batch_with_results(
             txs,
             transaction_qos_cost_results.iter().map(|r| match r {
                 Ok(_cost) => Ok(()),
@@ -217,14 +217,10 @@ impl Consumer {
             })
         ));
 
-        // retryable_txs includes AccountInUse, WouldExceedMaxBlockCostLimit
-        // WouldExceedMaxAccountCostLimit, WouldExceedMaxVoteCostLimit
-        // and WouldExceedMaxAccountDataCostLimit
+        // retryable_txs includes WouldExceedMaxBlockCostLimit, WouldExceedMaxAccountCostLimit,
+        // WouldExceedMaxVoteCostLimit and WouldExceedMaxAccountDataCostLimit
         let execute_and_commit_transactions_output =
-            self.execute_and_commit_transactions_locked(bank, &batch, flags);
-
-        // Once the accounts are new transactions can enter the pipeline to process them
-        let (_, unlock_us) = measure_us!(drop(batch));
+            self.execute_and_commit_transactions(bank, &batch, flags);
 
         let ExecuteAndCommitTransactionsOutput {
             ref commit_transactions_result,
@@ -243,10 +239,9 @@ impl Consumer {
         );
 
         debug!(
-            "bank: {} lock: {}us unlock: {}us txs_len: {}",
+            "bank: {} validate: {}us txs_len: {}",
             bank.slot(),
-            lock_us,
-            unlock_us,
+            validate_us,
             txs.len(),
         );
 
@@ -257,13 +252,14 @@ impl Consumer {
         }
     }
 
-    fn execute_and_commit_transactions_locked(
+    fn execute_and_commit_transactions(
         &self,
         bank: &Bank,
         batch: &TransactionBatch<impl TransactionWithMeta>,
         flags: &ExecutionFlags,
     ) -> ExecuteAndCommitTransactionsOutput {
-        let transaction_status_sender_enabled = self.committer.transaction_status_sender_enabled();
+        let transaction_status_sender_enabled =
+            !flags.simulate && self.committer.transaction_status_sender_enabled();
         let mut execute_and_commit_timings = LeaderExecuteAndCommitTimings::default();
 
         let mut error_counters = TransactionErrorMetrics::default();
@@ -274,8 +270,12 @@ impl Consumer {
             .filter_map(|(index, res)| match res {
                 // following are retryable errors
                 Err(TransactionError::AccountInUse) => {
+                    // Batches are unlocked, so a lock conflict means a bug elsewhere.
+                    error!(
+                        "Unexpected AccountInUse in unlocked batch for slot {}",
+                        bank.slot()
+                    );
                     error_counters.account_in_use += 1;
-                    // locking failure due to vote conflict or jito - immediately retry.
                     Some(RetryableIndex {
                         index,
                         immediately_retryable: true,
@@ -344,7 +344,7 @@ impl Consumer {
                     ..LeaderProcessedTransactionCounts::default()
                 },
                 retryable_transaction_indexes,
-                commit_transactions_result: Err(PohRecorderError::MaxHeightReached),
+                commit_transactions_result: Err(PohRecorderError::RecordRejected),
                 execute_and_commit_timings,
                 error_counters,
             };
@@ -385,6 +385,18 @@ impl Consumer {
             attempted_processing_count: processing_results.len() as u64,
         };
 
+        if flags.simulate {
+            let commit_results = Bank::create_commit_results(processing_results);
+            let commit_transaction_statuses = Committer::transaction_details(&commit_results);
+            return ExecuteAndCommitTransactionsOutput {
+                transaction_counts,
+                retryable_transaction_indexes,
+                commit_transactions_result: Ok(commit_transaction_statuses),
+                execute_and_commit_timings,
+                error_counters,
+            };
+        }
+
         let mut entry_bytes = SERIALIZED_ENTRIES_OVERHEAD;
         let (processed_transactions, processing_results_to_transactions_us) = measure_us!({
             let mut processed_transactions =
@@ -412,7 +424,7 @@ impl Consumer {
             bank.entry_bytes_budget()
                 .reserve(entry_bytes)
                 .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::MaxHeightReached,
+                    EntryBytesReserveError::ExceedsBankLimit => PohRecorderError::RecordRejected,
                 });
         let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
             self.transaction_recorder
@@ -493,7 +505,7 @@ impl Consumer {
         );
 
         debug!(
-            "execute_and_commit_transactions_locked: {:?}",
+            "execute_and_commit_transactions: {:?}",
             execute_and_commit_timings.execute_timings,
         );
 
@@ -536,8 +548,8 @@ impl Consumer {
             bank.fee_features(),
         );
         let mut fee_payer_account = bank
-            .get_account_with_fixed_root(fee_payer)
-            .ok_or(TransactionError::AccountNotFound)?;
+            .get_account_if(fee_payer, fee_payer_load_filter)
+            .ok_or(TransactionError::InvalidAccountForFee)?;
 
         validate_fee_payer(
             &mut fee_payer_account,
@@ -545,9 +557,6 @@ impl Consumer {
             error_counters,
             &bank.rent_collector().rent,
             fee,
-            bank.feature_set
-                .snapshot()
-                .relax_post_exec_min_balance_check,
         )
     }
 }
@@ -556,7 +565,10 @@ impl Consumer {
 mod tests {
     use {
         super::*,
-        crate::banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+        crate::{
+            banking_stage::tests::{create_slow_genesis_config, sanitize_transactions},
+            record_channels::{RecordReceiver, record_channels},
+        },
         agave_reserved_account_keys::ReservedAccountKeys,
         crossbeam_channel::bounded,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
@@ -580,7 +592,6 @@ mod tests {
         },
         solana_nonce::{self as nonce, state::DurableNonce},
         solana_nonce_account::verify_nonce_account,
-        solana_poh::record_channels::{RecordReceiver, record_channels},
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank_forks::BankForks,
@@ -594,6 +605,7 @@ mod tests {
             Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
         },
         std::{
+            assert_matches,
             borrow::Cow,
             slice,
             sync::{Arc, RwLock},
@@ -627,8 +639,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
         record_receiver.restart(bank.bank_id());
 
-        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
-        let committer = Committer::new(transaction_status_sender, replay_vote_sender, None);
+        let committer = Committer::new(transaction_status_sender, None);
         let consumer = Consumer::new(committer, recorder, None);
 
         TestFrame {
@@ -650,8 +661,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
         record_receiver.restart(bank.bank_id());
 
-        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
-        let committer = Committer::new(None, replay_vote_sender, None);
+        let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
         consumer.process_and_record_transactions(&bank, &transactions)
     }
@@ -671,13 +681,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_simulate_executes_without_shared_resource_changes() {
+        let TestFrame {
+            mint_keypair,
+            bank,
+            mut record_receiver,
+            consumer,
+            ..
+        } = setup_test(None);
+        let recipient = Pubkey::new_unique();
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            1,
+            bank.last_blockhash(),
+        )]);
+        bank.write_cost_tracker().unwrap().set_limits(
+            solana_cost_model::cost_tracker::CostTrackerLimits::new(0, 0, 0),
+        );
+        let payer_balance = bank.get_balance(&mint_keypair.pubkey());
+        let block_cost = bank.read_cost_tracker().unwrap().block_cost();
+
+        let output = consumer.process_and_record_transactions_with_pre_results(
+            &bank,
+            &transactions,
+            std::iter::once(Ok(())),
+            &ExecutionFlags {
+                simulate: true,
+                drop_on_failure: false,
+                all_or_nothing: false,
+            },
+        );
+        let details = output
+            .execute_and_commit_transactions_output
+            .commit_transactions_result
+            .unwrap();
+        assert!(matches!(
+            details.as_slice(),
+            [CommitTransactionDetails::Committed { result: Ok(()), .. }]
+        ));
+        assert_eq!(bank.get_balance(&mint_keypair.pubkey()), payer_balance);
+        assert_eq!(bank.get_balance(&recipient), 0);
+        assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), block_cost);
+        record_receiver.shutdown();
+        assert!(record_receiver.drain().next().is_none());
+    }
+
     fn store_nonce_account(
         bank: &Bank,
         account_address: Pubkey,
         nonce_state: nonce::state::State,
     ) -> AccountSharedData {
-        let mut account =
-            AccountSharedData::new(1, nonce::state::State::size(), &system_program::id());
+        let mut account = AccountSharedData::new_with_data(
+            1,
+            vec![0; nonce::state::State::size()],
+            &system_program::id(),
+        );
         account
             .set_state(&nonce::versions::Versions::new(nonce_state))
             .unwrap();
@@ -692,9 +752,8 @@ mod tests {
         address_lookup_table: AddressLookupTable<'static>,
     ) -> AccountSharedData {
         let data = address_lookup_table.serialize_for_tests().unwrap();
-        let mut account =
-            AccountSharedData::new(1, data.len(), &address_lookup_table::program::id());
-        account.set_data_from_slice(&data);
+        let account =
+            AccountSharedData::new_with_data(1, data, &address_lookup_table::program::id());
         bank.store_account(&account_address, &account);
 
         account
@@ -778,7 +837,7 @@ mod tests {
         );
         assert_matches!(
             commit_transactions_result,
-            Err(PohRecorderError::MaxHeightReached)
+            Err(PohRecorderError::RecordRejected)
         );
 
         assert_eq!(bank.get_balance(&pubkey), 1);
@@ -862,14 +921,12 @@ mod tests {
             consumer,
         } = setup_test(None);
 
-        let pubkey = solana_pubkey::new_rand();
-        let transactions = {
-            let mut tx =
-                system_transaction::transfer(&mint_keypair, &pubkey, 1, bank.last_blockhash());
-            // Add duplicate account key
-            tx.message.account_keys.push(pubkey);
-            sanitize_transactions(vec![tx])
-        };
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            1,
+            Hash::new_unique(), // Blockhash is not in the bank's recent blockhash queue.
+        )]);
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -894,7 +951,7 @@ mod tests {
             commit_transactions_result.ok(),
             Some(vec![
                 CommitTransactionDetails::NotCommitted(
-                    TransactionError::AccountLoadedTwice
+                    TransactionError::BlockhashNotFound
                 );
                 1
             ])
@@ -944,9 +1001,8 @@ mod tests {
         assert_ne!(block_cost, 0);
         assert_eq!(get_tx_count(), 1);
 
-        // TEST: it's expected that the allocation will execute but the transfer will not
-        // because of a shared write-lock between mint_keypair. Ensure only the first transaction
-        // takes compute units in the block
+        // TEST: the transfer has an unknown blockhash. Ensure only the first transaction takes
+        // compute units in the block
         let allocate_keypair = Keypair::new();
         let transactions = sanitize_transactions(vec![
             system_transaction::allocate(
@@ -955,17 +1011,8 @@ mod tests {
                 bank.last_blockhash(),
                 100,
             ),
-            // this one won't execute in process_and_record_transactions from shared account lock overlap
-            system_transaction::transfer(&mint_keypair, &pubkey, 2, bank.last_blockhash()),
+            system_transaction::transfer(&mint_keypair, &pubkey, 2, Hash::default()),
         ]);
-
-        let conflicting_transaction = sanitize_transactions(vec![system_transaction::transfer(
-            &Keypair::new(),
-            &pubkey,
-            1,
-            bank.last_blockhash(),
-        )]);
-        bank.try_lock_accounts(&conflicting_transaction);
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -979,8 +1026,7 @@ mod tests {
         assert_eq!(transaction_counts.processed_with_successful_result_count, 1);
         assert!(commit_transactions_result.is_ok());
 
-        // first one should have been committed, second one not committed due to AccountInUse error during
-        // account locking
+        // first one should have been committed, second one not committed for its unknown blockhash
         let commit_transactions_result = commit_transactions_result.unwrap();
         assert_eq!(commit_transactions_result.len(), 2);
         assert_matches!(
@@ -989,12 +1035,11 @@ mod tests {
         );
         assert_matches!(
             commit_transactions_result.get(1),
-            Some(CommitTransactionDetails::NotCommitted(_))
+            Some(CommitTransactionDetails::NotCommitted(
+                TransactionError::BlockhashNotFound
+            ))
         );
-        assert_eq!(
-            retryable_transaction_indexes,
-            vec![RetryableIndex::new(1, true)]
-        );
+        assert_eq!(retryable_transaction_indexes, vec![]);
 
         let expected_block_cost = {
             let (actual_programs_execution_cost, actual_loaded_accounts_data_size_cost) =
@@ -1067,7 +1112,7 @@ mod tests {
         assert_eq!(
             commit_transactions_result.ok(),
             Some(vec![CommitTransactionDetails::NotCommitted(
-                TransactionError::AccountNotFound
+                TransactionError::InvalidAccountForFee
             )])
         );
 
@@ -1076,9 +1121,8 @@ mod tests {
         assert_eq!(get_tx_count(), 0);
     }
 
-    #[test_case(false; "locked")]
-    #[test_case(true; "duplicate")]
-    fn test_bank_process_and_record_transactions_account_in_use(use_duplicate_transaction: bool) {
+    #[test]
+    fn test_bank_process_and_record_transactions_duplicate() {
         let TestFrame {
             mint_keypair,
             bank,
@@ -1088,38 +1132,14 @@ mod tests {
         } = setup_test(None);
 
         let pubkey = solana_pubkey::new_rand();
-        let pubkey1 = solana_pubkey::new_rand();
-
         let transactions = sanitize_transactions(vec![
             system_transaction::transfer(&mint_keypair, &pubkey, 1, bank.last_blockhash()),
-            system_transaction::transfer(
-                &mint_keypair,
-                if use_duplicate_transaction {
-                    &pubkey
-                } else {
-                    &pubkey1
-                },
-                1,
-                bank.last_blockhash(),
-            ),
+            system_transaction::transfer(&mint_keypair, &pubkey, 1, bank.last_blockhash()),
         ]);
         assert_eq!(
-            transactions[0].message_hash() == transactions[1].message_hash(),
-            use_duplicate_transaction
+            transactions[0].message_hash(),
+            transactions[1].message_hash()
         );
-
-        // with a duplicate transaction, we get a conflict from message hash equality in the batch
-        // with no duplicate, we must take a cross-batch lock on an account to create a conflict
-        if !use_duplicate_transaction {
-            let conflicting_transaction =
-                sanitize_transactions(vec![system_transaction::transfer(
-                    &Keypair::new(),
-                    &pubkey1,
-                    1,
-                    bank.last_blockhash(),
-                )]);
-            bank.try_lock_accounts(&conflicting_transaction);
-        }
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -1140,16 +1160,8 @@ mod tests {
             }
         );
         assert!(commit_transactions_result.is_ok());
-
-        // duplicate transactions are not retryable
-        if use_duplicate_transaction {
-            assert_eq!(retryable_transaction_indexes, Vec::<_>::new());
-        } else {
-            assert_eq!(
-                retryable_transaction_indexes,
-                vec![RetryableIndex::new(1, true)]
-            );
-        }
+        // Duplicate transactions are not retryable.
+        assert_eq!(retryable_transaction_indexes, Vec::<_>::new());
     }
 
     #[test]
@@ -1208,9 +1220,9 @@ mod tests {
         );
     }
 
-    #[test_case(false; "locked")]
+    #[test_case(false; "conflicting")]
     #[test_case(true; "duplicate")]
-    fn test_process_transactions_account_in_use(use_duplicate_transaction: bool) {
+    fn test_process_transactions_conflicting_in_batch(use_duplicate_transaction: bool) {
         agave_logger::setup();
         let GenesisConfigInfo {
             genesis_config,
@@ -1420,8 +1432,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_write_persist_loaded_addresses() {
+    #[test_case(false; "allow_tx_v0")]
+    #[test_case(true; "remove_tx_v0")]
+    fn test_write_persist_loaded_addresses(remove_transaction_v0: bool) {
         let (transaction_status_sender, transaction_status_receiver) = bounded(1024);
         let tss = Some(TransactionStatusSender {
             sender: transaction_status_sender,
@@ -1440,7 +1453,10 @@ mod tests {
         let address_table_state = generate_new_address_lookup_table(None, 2);
         store_address_lookup_table(&bank, address_table_key, address_table_state);
 
-        let new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        let mut new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
+        if !remove_transaction_v0 {
+            new_bank.deactivate_feature(&agave_feature_set::remove_transaction_v0::id());
+        }
         let bank = bank_forks
             .write()
             .unwrap()
@@ -1470,9 +1486,9 @@ mod tests {
         let sanitized_tx = RuntimeTransaction::try_create(
             tx,
             MessageHash::Compute,
-            Some(false),
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
+            bank.get_transaction_account_lock_limits(),
         )
         .unwrap();
         let batch_transactions_inner = [&sanitized_tx]
@@ -1482,8 +1498,22 @@ mod tests {
 
         bank.transfer(1, &mint_keypair, &keypair.pubkey()).unwrap();
 
-        let _ = consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
+        let output =
+            consumer.process_and_record_transactions(&bank, slice::from_ref(&sanitized_tx));
         drop(consumer); // drop/disconnect transaction_status_sender
+
+        if remove_transaction_v0 {
+            assert_matches!(
+                output
+                    .execute_and_commit_transactions_output
+                    .commit_transactions_result
+                    .as_deref(),
+                Ok([CommitTransactionDetails::NotCommitted(
+                    TransactionError::UnsupportedVersion
+                )])
+            );
+            return;
+        }
 
         let status_messages = transaction_status_receiver.into_iter().collect::<Vec<_>>();
         assert_eq!(status_messages.len(), 1);

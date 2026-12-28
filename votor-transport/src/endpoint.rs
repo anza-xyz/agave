@@ -42,6 +42,22 @@ pub struct Datagram {
     pub message: Bytes,
 }
 
+/// Outbound message for the endpoint: broadcast to all peers or unicast to one.
+#[derive(Debug)]
+pub enum EgressMessage {
+    /// Send to every connected peer.
+    Broadcast(Bytes),
+    /// Send to a single peer over its existing connection (if any).
+    Unicast { peer: Pubkey, message: Bytes },
+}
+
+#[cfg(any(test, feature = "dev-context-only-utils"))]
+impl From<Bytes> for EgressMessage {
+    fn from(message: Bytes) -> Self {
+        Self::Broadcast(message)
+    }
+}
+
 /// Datagram-only QUIC endpoint.
 pub struct QuicDatagramEndpoint {
     cancel: CancellationToken,
@@ -83,7 +99,7 @@ impl QuicDatagramEndpoint {
         socket_addr_space: SocketAddrSpace,
         max_datagrams_per_second_per_peer: usize,
         cancel: CancellationToken,
-    ) -> Result<(mpsc::Sender<Bytes>, Self), Error> {
+    ) -> Result<(mpsc::Sender<EgressMessage>, Self), Error> {
         assert!(!inbound_sockets.is_empty(), "Must have sockets provided");
         assert!(
             inbound_sockets.len() <= MAX_ENDPOINTS,
@@ -386,8 +402,13 @@ pub fn stub_ban_channel_for_tests(capacity: usize) -> (BanSender, mpsc::Receiver
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use {
-        super::{BanSender, Datagram, QuicDatagramEndpoint},
-        crate::{METRICS_INTERVAL, PeerList, PeerListSender, transport::MAX_IDLE_TIMEOUT},
+        super::{BanSender, Datagram, EgressMessage, QuicDatagramEndpoint},
+        crate::{
+            METRICS_INTERVAL, PeerList, PeerListSender,
+            client::{HANDSHAKE_TIMEOUT as CLIENT_HANDSHAKE_TIMEOUT, RECONCILE_INTERVAL},
+            stats::ServerStats,
+            transport::{KEEP_ALIVE_INTERVAL, MAX_IDLE_TIMEOUT},
+        },
         bytes::Bytes,
         crossbeam_channel::{Receiver, bounded},
         solana_keypair::{Keypair, Signer},
@@ -398,6 +419,7 @@ mod tests {
                 SocketConfiguration, bind_more_with_config, bind_to, bind_to_localhost_unique,
                 unique_port_range_for_tests,
             },
+            udp_relay::UdpRelay,
         },
         solana_pubkey::Pubkey,
         solana_tls_utils::NotifyKeyUpdate,
@@ -433,7 +455,7 @@ mod tests {
 
     struct Node {
         endpoint: QuicDatagramEndpoint,
-        egress: mpsc::Sender<Bytes>,
+        egress: mpsc::Sender<EgressMessage>,
         ingress_receiver: Receiver<Datagram>,
         addr: SocketAddr,
         keypair: Keypair,
@@ -446,10 +468,28 @@ mod tests {
             self.keypair.pubkey()
         }
 
+        /// While `frozen`, the periodic metrics report does not reset server
+        /// counters, so test assertions observe cumulative totals across ticks.
+        fn freeze_server_stats(&self, frozen: bool) {
+            self.endpoint
+                .server_stats
+                .report_frozen
+                .store(frozen, Ordering::Relaxed);
+        }
+
         /// Broadcast `payload` to every peer in this node's peer_list.
         fn send(&self, payload: &Bytes) {
             self.egress
-                .try_send(payload.clone())
+                .try_send(payload.clone().into())
+                .expect("This channel must never overflow");
+        }
+
+        fn unicast(&self, peer: Pubkey, payload: &Bytes) {
+            self.egress
+                .try_send(EgressMessage::Unicast {
+                    peer,
+                    message: payload.clone(),
+                })
                 .expect("This channel must never overflow");
         }
 
@@ -540,17 +580,38 @@ mod tests {
         once((peer, None)).collect()
     }
 
-    /// Re-send `payload` until `cond` matches a received datagram or the delivery
-    /// window elapses.
+    /// Re-send `payload` until `cond` matches a received datagram or the default
+    /// delivery window elapses.
     fn send_until_received<T>(
         sender: &Node,
         payload: &Bytes,
         receiver: &Receiver<Datagram>,
+        cond: impl FnMut(&Datagram) -> Option<T>,
+    ) -> Result<T, ()> {
+        send_until_received_within(sender, payload, receiver, cond, Duration::from_secs(5))
+    }
+
+    /// [`send_until_received`] with an explicit delivery window.
+    fn send_until_received_within<T>(
+        sender: &Node,
+        payload: &Bytes,
+        receiver: &Receiver<Datagram>,
+        cond: impl FnMut(&Datagram) -> Option<T>,
+        timeout: Duration,
+    ) -> Result<T, ()> {
+        retry_until_received(|| sender.send(payload), receiver, cond, timeout)
+    }
+
+    /// Call `send` until `cond` matches a received datagram or `timeout` elapses.
+    fn retry_until_received<T>(
+        mut send: impl FnMut(),
+        receiver: &Receiver<Datagram>,
         mut cond: impl FnMut(&Datagram) -> Option<T>,
+        timeout: Duration,
     ) -> Result<T, ()> {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            sender.send(payload);
+        while start.elapsed() < timeout {
+            send();
             if let Ok(item) = receiver.recv_timeout(Duration::from_millis(100))
                 && let Some(t) = cond(&item)
             {
@@ -581,6 +642,51 @@ mod tests {
             if let Ok(d) = receiver.recv_timeout(Duration::from_millis(150)) {
                 assert_ne!(&d.message, payload, "payload must not be delivered");
             }
+        }
+    }
+
+    /// Keep sending `payload` until deliveries dry up for `quiet` in a row.
+    /// Panics if traffic was still arriving when `timeout` elapsed.
+    ///
+    /// `quiet` must sit well above the delivery latency of a healthy connection
+    /// (sub-millisecond on loopback) and below `MAX_IDLE_TIMEOUT`, so that a
+    /// gap this long can only mean the sender's connection is gone rather than
+    /// merely stalled.
+    fn wait_until_delivery_stops(
+        sender: &Node,
+        payload: &Bytes,
+        receiver: &Receiver<Datagram>,
+        quiet: Duration,
+        timeout: Duration,
+    ) {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(50));
+            sender.send(payload);
+            if receiver.recv_timeout(quiet).is_err() {
+                return;
+            }
+        }
+        panic!("Connection still live after timeout");
+    }
+
+    /// Server-side count of connections that went away, however they ended.
+    fn connections_reaped(stats: &ServerStats) -> u64 {
+        stats.connection_lost.load(Ordering::Relaxed)
+            + stats.connection_failed.load(Ordering::Relaxed)
+    }
+
+    /// Wait until the server has torn down at least one more connection than
+    /// `before`, panicking if it still holds the dead one after `timeout`.
+    /// See [`REAP_TIMEOUT`] for how long that legitimately takes.
+    fn wait_for_reap(stats: &ServerStats, before: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while connections_reaped(stats) <= before {
+            assert!(
+                Instant::now() < deadline,
+                "server must reap the blackholed connection instead of holding it open"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -646,6 +752,51 @@ mod tests {
         .expect("A never received B's datagram");
     }
 
+    #[test]
+    fn test_unicast_reaches_only_target_peer() {
+        let rt = make_runtime_for_tests();
+        let keypair_a = Keypair::new();
+        let keypair_b = Keypair::new();
+        let keypair_c = Keypair::new();
+        let pubkey_a = keypair_a.pubkey();
+        let pubkey_b = keypair_b.pubkey();
+        let pubkey_c = keypair_c.pubkey();
+        let node_a = Node::spawn_node(&rt, keypair_a, HashMap::new(), HIGH_PPS);
+        let node_b = Node::spawn_node(&rt, keypair_b, HashMap::new(), HIGH_PPS);
+        let node_c = Node::spawn_node(&rt, keypair_c, HashMap::new(), HIGH_PPS);
+        node_b.set_peer_list(peer_list_of(pubkey_a, node_a.addr));
+        node_c.set_peer_list(peer_list_of(pubkey_a, node_a.addr));
+        node_a.set_peer_list(HashMap::from([
+            (pubkey_b, Some(node_b.addr)),
+            (pubkey_c, Some(node_c.addr)),
+        ]));
+
+        let warmup = Bytes::from_static(b"warmup");
+        for receiver in [&node_b.ingress_receiver, &node_c.ingress_receiver] {
+            send_until_received(&node_a, &warmup, receiver, |d| {
+                (d.peer_pubkey == pubkey_a && d.message == warmup).then_some(())
+            })
+            .expect("A never connected to a peer");
+        }
+        drain_backlog(&node_b.ingress_receiver);
+        drain_backlog(&node_c.ingress_receiver);
+
+        let unicast = Bytes::from_static(b"unicast-to-B");
+        retry_until_received(
+            || node_a.unicast(pubkey_b, &unicast),
+            &node_b.ingress_receiver,
+            |d| (d.peer_pubkey == pubkey_a && d.message == unicast).then_some(()),
+            Duration::from_secs(5),
+        )
+        .expect("B never received the unicast");
+        while let Ok(d) = node_c
+            .ingress_receiver
+            .recv_timeout(Duration::from_millis(300))
+        {
+            assert_ne!(d.message, unicast, "a unicast to B must not reach C");
+        }
+    }
+
     /// A peer in the server's peer_list is admitted; one that is not is rejected
     /// at admission (NOT_ADMITTED) and never reaches ingress.
     #[test]
@@ -659,6 +810,8 @@ mod tests {
             peer_list_with_unknown_addr(pubkey_a),
             HIGH_PPS,
         );
+        // Keep `handshake_rejected_unauthorized` cumulative across report ticks.
+        server.freeze_server_stats(true);
         let server_pk = server.pubkey();
         let client_a = Node::spawn_node(
             &rt,
@@ -759,6 +912,8 @@ mod tests {
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
+        // Keep `connection_closed_banned` cumulative across report ticks.
+        server.freeze_server_stats(true);
         let client = Node::spawn_node(
             &rt,
             client_keypair,
@@ -808,11 +963,7 @@ mod tests {
         );
         let server_pk = server.pubkey();
         // Keep `handshake_rejected_overload` cumulative across report ticks.
-        server
-            .endpoint
-            .server_stats
-            .report_frozen
-            .store(true, Ordering::Relaxed);
+        server.freeze_server_stats(true);
         let peers = peer_list_of(server_pk, server.addr);
         let client1 = Node::spawn_node(&rt, shared.insecure_clone(), peers.clone(), HIGH_PPS);
         let client2 = Node::spawn_node(&rt, shared.insecure_clone(), peers.clone(), HIGH_PPS);
@@ -857,6 +1008,8 @@ mod tests {
             peer_list_with_unknown_addr(shared_pk),
             HIGH_PPS,
         );
+        // Keep `connection_closed_not_in_peer_list` cumulative across report ticks.
+        server.freeze_server_stats(true);
         let peers = peer_list_of(server.pubkey(), server.addr);
         let client1 = Node::spawn_node(&rt, shared.insecure_clone(), peers.clone(), HIGH_PPS);
         let client2 = Node::spawn_node(&rt, shared.insecure_clone(), peers.clone(), HIGH_PPS);
@@ -900,8 +1053,8 @@ mod tests {
     /// the bucket dry closes the connection.
     #[test]
     fn test_server_rate_limit_drops_then_closes_on_sustained_flood() {
-        // pps=20 => burst bucket = ceil(20*BURST_WINDOW=1s)=20,
-        // DoS bucket = ceil(20*DOS_WINDOW=10s)=200.
+        // pps=20 => shaper bucket = ceil(20*BURST_WINDOW=1s)=20,
+        // flood bucket = ceil(20*DOS_WINDOW=60s)=1200, drained by drops only.
         const PPS: usize = 20;
         const BURST: usize = 20;
         let rt = make_runtime_for_tests();
@@ -914,11 +1067,7 @@ mod tests {
             PPS,
         );
         // Keep `datagram_rate_limited` / `connection_lost` cumulative across report ticks.
-        server
-            .endpoint
-            .server_stats
-            .report_frozen
-            .store(true, Ordering::Relaxed);
+        server.freeze_server_stats(true);
         let client = Node::spawn_node(
             &rt,
             client_keypair,
@@ -936,7 +1085,7 @@ mod tests {
         rt.block_on(async {
             for i in 0..(BURST * 4) {
                 let payload = Bytes::from(format!("burst-{i:04}").into_bytes());
-                let _ = client.egress.send(payload).await;
+                let _ = client.egress.send(payload.into()).await;
             }
         });
         std::thread::sleep(Duration::from_secs(1));
@@ -968,13 +1117,17 @@ mod tests {
             "delivered {delivered} datagrams post-probe, exceeds the allowance {BURST}"
         );
 
-        // After the bucket refills, the SAME connection resumes delivery.
-        std::thread::sleep(Duration::from_secs(10));
+        // Dropped datagrams must not build up debt, so the SAME connection
+        // resumes delivery as soon as the shaper refills.
         let resume = Bytes::from_static(b"after-refill");
-        send_until_received(&client, &resume, &server.ingress_receiver, |d| {
-            (d.message == resume).then_some(())
-        })
-        .expect("post-refill datagram never arrived");
+        send_until_received_within(
+            &client,
+            &resume,
+            &server.ingress_receiver,
+            |d| (d.message == resume).then_some(()),
+            Duration::from_secs(1),
+        )
+        .expect("delivery should resume within 1s after the burst ends");
 
         // A sustained flood that drains the bucket dry closes the connection
         // (connection_lost grows).
@@ -988,7 +1141,7 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
                 for _ in 0..2000 {
-                    let _ = client.egress.send(flood.clone()).await;
+                    let _ = client.egress.send(flood.clone().into()).await;
                 }
                 if server
                     .endpoint
@@ -1094,7 +1247,7 @@ mod tests {
         let sender = std::thread::spawn(move || {
             let mut seq = 0u32;
             while !sender_stop.load(Ordering::Relaxed) {
-                let _ = egress.try_send(Bytes::from(seq.to_be_bytes().to_vec()));
+                let _ = egress.try_send(Bytes::from(seq.to_be_bytes().to_vec()).into());
                 seq = seq.wrapping_add(1);
                 std::thread::sleep(SEND_INTERVAL);
             }
@@ -1145,6 +1298,8 @@ mod tests {
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
+        // Keep `connection_closed_identity_changed` cumulative across report ticks.
+        server.freeze_server_stats(true);
         let server_pubkey1 = server.pubkey();
         let client = Node::spawn_node(
             &rt,
@@ -1284,6 +1439,9 @@ mod tests {
         let keypair = Keypair::new();
         let self_pubkey = keypair.pubkey();
         let node = Node::spawn_node(&rt, keypair, HashMap::new(), HIGH_PPS);
+        // A report tick would reset the counters asserted to be zero below,
+        // hiding a self-connection that did happen.
+        node.freeze_server_stats(true);
         // Our own identity, mapped to our own inbound address.
         node.set_peer_list(peer_list_of(self_pubkey, node.addr));
 
@@ -1326,6 +1484,8 @@ mod tests {
             peer_list_of(server.pubkey(), server.addr),
             HIGH_PPS,
         );
+        // Keep `connection_lost` cumulative until it has been observed.
+        server.freeze_server_stats(true);
         let stats = &server.endpoint.server_stats;
 
         // Establish the connection: the server now holds one inbound peer entry.
@@ -1345,6 +1505,9 @@ mod tests {
         client.set_peer_list(HashMap::new());
         let lost = wait_for_stat(&stats.connection_lost, 1, MAX_IDLE_TIMEOUT * 2);
         assert_eq!(lost, 1, "server must observe the client-initiated close");
+        // The reclaim below is observed through the report tick re-baselining
+        // `peak_unique_peers`, so reporting has to run again.
+        server.freeze_server_stats(false);
 
         // The background maintenance tick must reclaim the entry once
         // its rate limiter has refilled. peak_unique_peers returns to zero after
@@ -1467,6 +1630,235 @@ mod tests {
             (d.peer_pubkey == client_pubkey && d.message == after).then_some(())
         })
         .expect("client did not reconnect and resume delivery after server restart");
+    }
+
+    /// Worst-case time from reopening a blackholed direction to a datagram going across:
+    ///
+    /// - `MAX_IDLE_TIMEOUT`: the client may still believe the connection is up at
+    ///   the moment we reopen. Both peers run `KEEP_ALIVE_INTERVAL`, so while only
+    ///   the send path is broken the server's keep-alives keep resetting the
+    ///   client's idle timer until the server itself times out; only then does the
+    ///   client's own timer start running out.
+    /// - `CLIENT_HANDSHAKE_TIMEOUT`: a doomed attempt spawned just before we
+    ///   reopened holds the peer in `Connecting`.
+    /// - `RECONCILE_INTERVAL`: until the tick that spawns the next attempt.
+    /// - `CLIENT_HANDSHAKE_TIMEOUT` again: the attempt that has to succeed.
+    ///
+    /// Delivery itself then takes one send cycle, which the poll loop covers.
+    const RECONNECT_TIMEOUT: Duration = MAX_IDLE_TIMEOUT
+        .saturating_add(CLIENT_HANDSHAKE_TIMEOUT.saturating_mul(2))
+        .saturating_add(RECONCILE_INTERVAL);
+
+    /// Worst-case time for the server to tear down a connection whose peer went
+    /// silent, measured from the last packet the server received:
+    ///
+    /// - `MAX_IDLE_TIMEOUT`: the server's idle timer.
+    /// - `KEEP_ALIVE_INTERVAL`: sending an ack-eliciting keep-alive while none is
+    ///   outstanding restarts the idle timer once more.
+    ///
+    /// Doubled, because this budget is only ever spent when the test is about
+    /// to fail anyway.
+    const REAP_TIMEOUT: Duration = MAX_IDLE_TIMEOUT
+        .saturating_add(KEEP_ALIVE_INTERVAL)
+        .saturating_mul(2);
+
+    /// Matches a datagram carrying exactly `payload` from `peer`.
+    fn datagram_from(peer: Pubkey, payload: Bytes) -> impl FnMut(&Datagram) -> Option<()> {
+        move |d: &Datagram| (d.peer_pubkey == peer && d.message == payload).then_some(())
+    }
+
+    /// A client and a server that can only reach each other through a relay,
+    /// either direction of which can be blackholed independently.
+    struct BlackholedPair {
+        client: Node,
+        server: Node,
+        blackhole: UdpRelay,
+        _rt: Runtime,
+    }
+
+    impl BlackholedPair {
+        /// Spawn the pair and establish the baseline: a single connection through
+        /// the relay, over which datagrams demonstrably arrive.
+        fn spawn() -> BlackholedPair {
+            let rt = make_runtime_for_tests();
+            let client_keypair = Keypair::new();
+            let client_pubkey = client_keypair.pubkey();
+            let server = Node::spawn_node(
+                &rt,
+                Keypair::new(),
+                peer_list_with_unknown_addr(client_pubkey),
+                HIGH_PPS,
+            );
+            // Counters must stay cumulative: these tests outlive several
+            // reporting ticks.
+            server.freeze_server_stats(true);
+
+            // The client can only reach the server through the relay. Delivery is
+            // asserted on peer_pubkey, never on peer_address: from the server's
+            // side every packet now originates at the relay's back socket.
+            let blackhole = UdpRelay::spawn(server.addr);
+            let client = Node::spawn_node(
+                &rt,
+                client_keypair,
+                peer_list_of(server.pubkey(), blackhole.client_facing_address()),
+                HIGH_PPS,
+            );
+
+            let probe = Bytes::from_static(b"pre-blackhole");
+            send_until_received(
+                &client,
+                &probe,
+                &server.ingress_receiver,
+                datagram_from(client_pubkey, probe.clone()),
+            )
+            .expect("server never received the pre-blackhole probe");
+            assert_eq!(
+                server
+                    .endpoint
+                    .server_stats
+                    .handshakes_completed
+                    .load(Ordering::Relaxed),
+                1,
+                "baseline must be a single established connection"
+            );
+            drain_backlog(&server.ingress_receiver);
+
+            BlackholedPair {
+                client,
+                blackhole,
+                server,
+                _rt: rt,
+            }
+        }
+
+        fn stats(&self) -> &ServerStats {
+            &self.server.endpoint.server_stats
+        }
+
+        /// Assert that `payload` cannot reach the server while the path is broken,
+        /// and that the relay is what caused it.
+        /// `dropped` chooses the metric to probe to confirm drop source.
+        fn assert_silenced(&self, payload: &Bytes, dropped: fn(&UdpRelay) -> u64) {
+            let dropped_before = dropped(&self.blackhole);
+            assert_not_delivered(&self.client, payload, &self.server.ingress_receiver, 10);
+            assert!(
+                dropped(&self.blackhole) > dropped_before,
+                "the relay, not a client that stopped sending, must be what silenced the path"
+            );
+        }
+
+        /// Broadcast `payload` until the server receives it.
+        fn expect_recovery(&self, payload: Bytes, context: &str) {
+            send_until_received_within(
+                &self.client,
+                &payload,
+                &self.server.ingress_receiver,
+                datagram_from(self.client.pubkey(), payload.clone()),
+                RECONNECT_TIMEOUT,
+            )
+            .unwrap_or_else(|_| panic!("client must rebuild the connection: {context}"));
+        }
+
+        /// Recovery must have gone through a fresh handshake, and the server must
+        /// have treated it as the same peer coming back rather than a new one.
+        fn assert_reconnected(&self) {
+            assert!(
+                self.stats().handshakes_completed.load(Ordering::Relaxed) >= 2,
+                "recovery must go through a fresh handshake, not a surviving connection"
+            );
+            assert_eq!(
+                self.stats()
+                    .handshake_rejected_overload
+                    .load(Ordering::Relaxed),
+                0,
+                "reconnecting after a blackhole must not be refused for lack of slots"
+            );
+            assert_eq!(
+                self.stats().peak_unique_peers.load(Ordering::Relaxed),
+                1,
+                "every reconnect must land on the same peer entry"
+            );
+        }
+    }
+
+    /// Only server->client is lost: datagrams still reach the server and
+    /// `send_datagram` still returns Ok, so nothing but the idle timeout can tell
+    /// the client that its connection is sending to nowhere.
+    #[test]
+    fn test_client_recovers_from_return_path_blackhole() {
+        let pair = BlackholedPair::spawn();
+        let reaped_before = connections_reaped(pair.stats());
+
+        pair.blackhole.set_drop_towards_client(true);
+        let payload = Bytes::from_static(b"return-path-blackhole");
+        // The client only learns of the break when its idle timer expires, so
+        // silence must appear within MAX_IDLE_TIMEOUT plus the quiet window, and
+        // the budget leaves room for a slow CI machine on top of that.
+        wait_until_delivery_stops(
+            &pair.client,
+            &payload,
+            &pair.server.ingress_receiver,
+            Duration::from_secs(2),
+            MAX_IDLE_TIMEOUT * 3,
+        );
+        // Handshake replies travel the blackholed direction, so reconnects keep
+        // failing and the relay keeps dropping the server's side of them.
+        pair.assert_silenced(&payload, UdpRelay::dropped_towards_client);
+        wait_for_reap(pair.stats(), reaped_before, REAP_TIMEOUT);
+
+        pair.blackhole.set_drop_towards_client(false);
+        pair.expect_recovery(
+            Bytes::from_static(b"after-return-path"),
+            "the return path is restored",
+        );
+        pair.assert_reconnected();
+    }
+
+    /// Both directions lose all packets: nothing arrives from the first packet onwards.
+    #[test]
+    fn test_client_recovers_from_symmetric_blackhole() {
+        let pair = BlackholedPair::spawn();
+        let reaped_before = connections_reaped(pair.stats());
+
+        pair.blackhole.set_drop_towards_server(true);
+        pair.blackhole.set_drop_towards_client(true);
+        pair.assert_silenced(
+            &Bytes::from_static(b"symmetric-blackhole"),
+            UdpRelay::dropped_towards_server,
+        );
+        wait_for_reap(pair.stats(), reaped_before, REAP_TIMEOUT);
+
+        pair.blackhole.set_drop_towards_server(false);
+        pair.blackhole.set_drop_towards_client(false);
+        pair.expect_recovery(
+            Bytes::from_static(b"after-symmetric"),
+            "the path is restored",
+        );
+        pair.assert_reconnected();
+    }
+
+    /// Client->server packets are lost: the return path stays intact, so the client
+    /// keeps hearing from the server while everything it sends vanishes, its
+    /// reconnect attempts included, since the handshake's Initial packets travel
+    /// the broken direction.
+    #[test]
+    fn test_client_recovers_from_send_path_blackhole() {
+        let pair = BlackholedPair::spawn();
+        let reaped_before = connections_reaped(pair.stats());
+
+        pair.blackhole.set_drop_towards_server(true);
+        pair.assert_silenced(
+            &Bytes::from_static(b"send-path-blackhole"),
+            UdpRelay::dropped_towards_server,
+        );
+        wait_for_reap(pair.stats(), reaped_before, REAP_TIMEOUT);
+
+        pair.blackhole.set_drop_towards_server(false);
+        pair.expect_recovery(
+            Bytes::from_static(b"after-send-path"),
+            "its send path is restored",
+        );
+        pair.assert_reconnected();
     }
 
     /// The client verifies the server's attested identity against the pubkey it

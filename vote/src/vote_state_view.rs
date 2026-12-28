@@ -1,9 +1,11 @@
+#[cfg(feature = "dev-context-only-utils")]
+use solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions};
 use {
     self::{
         field_frames::{
-            AuthorizedVotersListFrame, BlsPubkeyCompressedFrame, BlsPubkeyCompressedView,
-            EpochCreditsItem, EpochCreditsListFrame, PendingDelegatorRewardsView, RootSlotFrame,
-            RootSlotView, VotesFrame,
+            AccumulatedLamportsItem, AccumulatedLamportsListFrame, AuthorizedVotersListFrame,
+            BlsPubkeyCompressedFrame, BlsPubkeyCompressedView, PendingDelegatorRewardsView,
+            RootSlotFrame, RootSlotView, VotesFrame,
         },
         frame_v1_14_11::VoteStateFrameV1_14_11,
         frame_v3::VoteStateFrameV3,
@@ -16,11 +18,7 @@ use {
     solana_pubkey::Pubkey,
     solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout},
     std::sync::Arc,
-};
-#[cfg(feature = "dev-context-only-utils")]
-use {
-    bincode,
-    solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions},
+    thiserror::Error,
 };
 
 mod field_frames;
@@ -29,17 +27,28 @@ mod frame_v3;
 pub(crate) mod frame_v4;
 mod list_view;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum VoteStateViewError {
+    #[error("account data is too small")]
     AccountDataTooSmall,
+    #[error("invalid votes length")]
     InvalidVotesLength,
+    #[error("invalid root slot option")]
     InvalidRootSlotOption,
+    #[error("invalid bls pubkey compression option")]
     InvalidBlsPubkeyCompressedOption,
+    #[error("invalid authorized voters length")]
     InvalidAuthorizedVotersLength,
+    #[error("invalid epoch credits length")]
     InvalidEpochCreditsLength,
+    #[error("old version")]
     OldVersion,
+    #[error("unsupported version")]
     UnsupportedVersion,
-    AccountDataSizeIncorrect,
+    #[error("deserializing with wincode failed with {0}")]
+    WincodeReadError(#[from] wincode::ReadError),
+    #[error("serializing with wincode failed with {0}")]
+    WincodeWriteError(#[from] wincode::WriteError),
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;
@@ -77,6 +86,11 @@ impl VoteStateView {
     pub fn try_new(data: Arc<Vec<u8>>) -> Result<Self> {
         let frame = VoteStateFrame::try_new(data.as_ref())?;
         Ok(Self { data, frame })
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn deconstruct(self) -> Arc<Vec<u8>> {
+        self.data
     }
 
     pub fn node_pubkey(&self) -> &Pubkey {
@@ -156,18 +170,18 @@ impl VoteStateView {
         self.authorized_voters_view().get_authorized_voter(epoch)
     }
 
-    pub fn num_epoch_credits(&self) -> usize {
-        self.epoch_credits_view().len()
+    pub fn num_accumulated_lamports(&self) -> usize {
+        self.accumulated_lamports_view().len()
     }
 
-    pub fn epoch_credits_iter(&self) -> impl Iterator<Item = &EpochCreditsItem> + '_ {
-        self.epoch_credits_view().into_iter()
+    pub fn accumulated_lamports_iter(&self) -> impl Iterator<Item = &AccumulatedLamportsItem> + '_ {
+        self.accumulated_lamports_view().into_iter()
     }
 
-    pub fn credits(&self) -> u64 {
-        self.epoch_credits_view()
+    pub fn accumulated_lamports(&self) -> u64 {
+        self.accumulated_lamports_view()
             .last()
-            .map(|item| item.credits())
+            .map(|item| item.lamports())
             .unwrap_or(0)
     }
 
@@ -234,17 +248,20 @@ impl VoteStateView {
         ListView::new(self.frame.authorized_voters_frame(), &self.data[offset..])
     }
 
-    fn epoch_credits_view(&self) -> ListView<'_, EpochCreditsListFrame> {
+    fn accumulated_lamports_view(&self) -> ListView<'_, AccumulatedLamportsListFrame> {
         let offset = self.frame.offset(Field::EpochCredits);
         // SAFETY: `frame` was created from `data`.
-        ListView::new(self.frame.epoch_credits_frame(), &self.data[offset..])
+        ListView::new(
+            self.frame.accumulated_lamports_frame(),
+            &self.data[offset..],
+        )
     }
 }
 
 #[cfg(feature = "dev-context-only-utils")]
 impl From<VoteStateV3> for VoteStateView {
     fn from(vote_state: VoteStateV3) -> Self {
-        let vote_account_data = bincode::serialize(&VoteStateVersions::new_v3(vote_state)).unwrap();
+        let vote_account_data = wincode::serialize(&VoteStateVersions::new_v3(vote_state)).unwrap();
         VoteStateView::try_new(Arc::new(vote_account_data)).unwrap()
     }
 }
@@ -252,7 +269,7 @@ impl From<VoteStateV3> for VoteStateView {
 #[cfg(feature = "dev-context-only-utils")]
 impl From<VoteStateV4> for VoteStateView {
     fn from(vote_state: VoteStateV4) -> Self {
-        let vote_account_data = bincode::serialize(&VoteStateVersions::new_v4(vote_state)).unwrap();
+        let vote_account_data = wincode::serialize(&VoteStateVersions::new_v4(vote_state)).unwrap();
         VoteStateView::try_new(Arc::new(vote_account_data)).unwrap()
     }
 }
@@ -337,7 +354,7 @@ impl VoteStateFrame {
         }
     }
 
-    fn epoch_credits_frame(&self) -> EpochCreditsListFrame {
+    fn accumulated_lamports_frame(&self) -> AccumulatedLamportsListFrame {
         match &self {
             Self::V1_14_11(frame) => frame.epoch_credits_frame,
             Self::V3(frame) => frame.epoch_credits_frame,
@@ -426,7 +443,7 @@ mod tests {
     fn test_vote_state_view_v4() {
         let target_vote_state = new_test_vote_state_v4();
         let target_vote_state_versions = VoteStateVersions::new_v4(target_vote_state.clone());
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_v4(&vote_state_view, &target_vote_state);
     }
@@ -435,7 +452,7 @@ mod tests {
     fn test_vote_state_view_v4_default() {
         let target_vote_state = VoteStateV4::default();
         let target_vote_state_versions = VoteStateVersions::new_v4(target_vote_state.clone());
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_v4(&vote_state_view, &target_vote_state);
     }
@@ -459,7 +476,7 @@ mod tests {
             }
 
             let target_vote_state_versions = VoteStateVersions::new_v4(target_vote_state.clone());
-            let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+            let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
             let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
             assert_eq_vote_state_v4(&vote_state_view, &target_vote_state);
         }
@@ -468,7 +485,7 @@ mod tests {
     fn test_vote_state_view_v3() {
         let target_vote_state = new_test_vote_state_v3();
         let target_vote_state_versions = VoteStateVersions::V3(Box::new(target_vote_state.clone()));
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_v3(&vote_state_view, &target_vote_state);
     }
@@ -477,7 +494,7 @@ mod tests {
     fn test_vote_state_view_v3_default() {
         let target_vote_state = VoteStateV3::default();
         let target_vote_state_versions = VoteStateVersions::V3(Box::new(target_vote_state.clone()));
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_v3(&vote_state_view, &target_vote_state);
     }
@@ -502,7 +519,7 @@ mod tests {
 
             let target_vote_state_versions =
                 VoteStateVersions::V3(Box::new(target_vote_state.clone()));
-            let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+            let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
             let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
             assert_eq_vote_state_v3(&vote_state_view, &target_vote_state);
         }
@@ -513,7 +530,7 @@ mod tests {
         let target_vote_state: VoteState1_14_11 = new_test_vote_state_v3().into();
         let target_vote_state_versions =
             VoteStateVersions::V1_14_11(Box::new(target_vote_state.clone()));
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_1_14_11(&vote_state_view, &target_vote_state);
     }
@@ -523,7 +540,7 @@ mod tests {
         let target_vote_state = VoteState1_14_11::default();
         let target_vote_state_versions =
             VoteStateVersions::V1_14_11(Box::new(target_vote_state.clone()));
-        let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+        let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
         let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
         assert_eq_vote_state_1_14_11(&vote_state_view, &target_vote_state);
     }
@@ -553,7 +570,7 @@ mod tests {
 
             let target_vote_state_versions =
                 VoteStateVersions::V1_14_11(Box::new(target_vote_state.clone()));
-            let vote_state_buf = bincode::serialize(&target_vote_state_versions).unwrap();
+            let vote_state_buf = wincode::serialize(&target_vote_state_versions).unwrap();
             let vote_state_view = VoteStateView::try_new(Arc::new(vote_state_buf)).unwrap();
             assert_eq_vote_state_1_14_11(&vote_state_view, &target_vote_state);
         }
@@ -614,17 +631,17 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_epoch_credits(),
+            vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
         let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
-            .epoch_credits_iter()
+            .accumulated_lamports_iter()
             .map(Into::into)
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.credits(),
+            vote_state_view.accumulated_lamports(),
             vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
@@ -670,17 +687,17 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_epoch_credits(),
+            vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
         let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
-            .epoch_credits_iter()
+            .accumulated_lamports_iter()
             .map(Into::into)
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.credits(),
+            vote_state_view.accumulated_lamports(),
             vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
@@ -724,17 +741,17 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_epoch_credits(),
+            vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
         let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
-            .epoch_credits_iter()
+            .accumulated_lamports_iter()
             .map(Into::into)
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.credits(),
+            vote_state_view.accumulated_lamports(),
             vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
@@ -745,7 +762,10 @@ mod tests {
         for i in 0..4 {
             let vote_data = Arc::new(vec![0; i]);
             let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-            assert_eq!(vote_state_view_err, VoteStateViewError::AccountDataTooSmall);
+            assert!(matches!(
+                vote_state_view_err,
+                VoteStateViewError::AccountDataTooSmall
+            ));
         }
     }
 
@@ -753,14 +773,20 @@ mod tests {
     fn test_vote_state_view_old_version() {
         let vote_data = Arc::new(0u32.to_le_bytes().to_vec());
         let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-        assert_eq!(vote_state_view_err, VoteStateViewError::OldVersion);
+        assert!(matches!(
+            vote_state_view_err,
+            VoteStateViewError::OldVersion
+        ));
     }
 
     #[test]
     fn test_vote_state_view_unsupported_version() {
         let vote_data = Arc::new(4u32.to_le_bytes().to_vec());
         let vote_state_view_err = VoteStateView::try_new(vote_data).unwrap_err();
-        assert_eq!(vote_state_view_err, VoteStateViewError::UnsupportedVersion);
+        assert!(matches!(
+            vote_state_view_err,
+            VoteStateViewError::UnsupportedVersion
+        ));
     }
 
     #[test]
@@ -778,7 +804,7 @@ mod tests {
                     ..Default::default()
                 };
                 let versioned = VoteStateVersions::V1_14_11(Box::new(state));
-                let buf = Arc::new(bincode::serialize(&versioned).unwrap());
+                let buf = Arc::new(wincode::serialize(&versioned).unwrap());
                 let view = VoteStateView::try_new(buf).unwrap();
                 assert_eq!(view.commission(), commission_pct);
                 assert_eq!(view.inflation_rewards_commission(), expected_bps);
@@ -796,7 +822,7 @@ mod tests {
                     &Clock::default(),
                 );
                 let versioned = VoteStateVersions::V3(Box::new(state));
-                let buf = Arc::new(bincode::serialize(&versioned).unwrap());
+                let buf = Arc::new(wincode::serialize(&versioned).unwrap());
                 let view = VoteStateView::try_new(buf).unwrap();
                 assert_eq!(view.commission(), commission_pct);
                 assert_eq!(view.inflation_rewards_commission(), expected_bps);
@@ -809,7 +835,7 @@ mod tests {
                     ..VoteStateV4::default()
                 };
                 let versioned = VoteStateVersions::new_v4(state);
-                let buf = Arc::new(bincode::serialize(&versioned).unwrap());
+                let buf = Arc::new(wincode::serialize(&versioned).unwrap());
                 let view = VoteStateView::try_new(buf).unwrap();
                 assert_eq!(
                     view.commission(),
@@ -836,7 +862,7 @@ mod tests {
                 ..VoteStateV4::default()
             };
             let versioned = VoteStateVersions::new_v4(state);
-            let buf = Arc::new(bincode::serialize(&versioned).unwrap());
+            let buf = Arc::new(wincode::serialize(&versioned).unwrap());
             let view = VoteStateView::try_new(buf).unwrap();
             assert_eq!(view.commission(), expected);
         }
@@ -848,7 +874,7 @@ mod tests {
         // VoteStateView accessor results.
         let target_vote_state = new_test_vote_state_v4();
         let versioned = VoteStateVersions::new_v4(target_vote_state.clone());
-        let mut buf = bincode::serialize(&versioned).unwrap();
+        let mut buf = wincode::serialize(&versioned).unwrap();
         buf.extend_from_slice(&[0xAB; 100]);
         let view = VoteStateView::try_new(Arc::new(buf)).unwrap();
         assert_eq_vote_state_v4(&view, &target_vote_state);
@@ -860,7 +886,7 @@ mod tests {
         // garbage — should produce identical accessor results.
         let target_vote_state = new_test_vote_state_v4();
         let versioned = VoteStateVersions::new_v4(target_vote_state);
-        let base = bincode::serialize(&versioned).unwrap();
+        let base = wincode::serialize(&versioned).unwrap();
 
         let mut buf_zero = base.clone();
         buf_zero.extend_from_slice(&[0x00; 100]);
@@ -878,8 +904,8 @@ mod tests {
         );
         assert_eq!(view_zero.root_slot(), view_garbage.root_slot());
         assert_eq!(
-            view_zero.num_epoch_credits(),
-            view_garbage.num_epoch_credits()
+            view_zero.num_accumulated_lamports(),
+            view_garbage.num_accumulated_lamports()
         );
     }
 }

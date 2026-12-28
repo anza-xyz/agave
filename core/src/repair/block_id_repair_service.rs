@@ -23,6 +23,7 @@ use {
         },
         shred_fetch_stage::SHRED_FETCH_CHANNEL_SIZE,
     },
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     agave_votor::{
         common::DELTA,
         event::{RepairEvent, RepairEventReceiver},
@@ -37,7 +38,6 @@ use {
     solana_ledger::{
         blockstore::{Blockstore, BlockstoreError, CompletedSlotsReceiver, SlotMeta},
         blockstore_meta::BlockLocation,
-        shred::DATA_SHREDS_PER_FEC_BLOCK,
     },
     solana_perf::packet::{BytesPacket, PacketBatch, packet_config},
     solana_pubkey::Pubkey,
@@ -303,13 +303,12 @@ impl BlockIdRepairService {
             .name("solBlockIdRep".to_string())
             .spawn(move || {
                 info!("BlockIdRepairService started");
-                let (sharable_banks, migration_status) = {
-                    let bank_forks_r = context.repair_info.bank_forks.read().unwrap();
-                    (
-                        bank_forks_r.sharable_banks(),
-                        bank_forks_r.migration_status(),
-                    )
-                };
+                let sharable_banks = context
+                    .repair_info
+                    .bank_forks
+                    .read()
+                    .unwrap()
+                    .sharable_banks();
                 let mut state = RepairState {
                     // One day we'll actually split out the build request functionality from the full ServeRepair :'(
                     serve_repair: ServeRepair::new(
@@ -317,7 +316,6 @@ impl BlockIdRepairService {
                         sharable_banks.clone(),
                         context.repair_info.repair_whitelist.clone(),
                         Box::new(StandardRepairHandler::new(context.blockstore.clone())),
-                        migration_status,
                     ),
                     peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),
                     outstanding_requests: OutstandingBlockIdRepairs::default(),
@@ -615,7 +613,7 @@ impl BlockIdRepairService {
                 state.push_pending_repair_event(RepairEvent::FetchBlock {
                     block: Block {
                         slot: p_slot,
-                        block_id: BlockId::from(p_block_id),
+                        block_id: p_block_id,
                     },
                 });
 
@@ -626,7 +624,7 @@ impl BlockIdRepairService {
                         let fec_set_index = i * DATA_SHREDS_PER_FEC_BLOCK as u32;
                         OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
                             slot,
-                            block_id: block_id.to_hash(),
+                            block_id,
                             fec_set_index,
                             fec_set_count,
                         })
@@ -844,7 +842,7 @@ impl BlockIdRepairService {
                     .push(OutgoingMessage::Metadata(
                         BlockIdRepairType::ParentAndFecSetCount {
                             slot: block.slot,
-                            block_id: block.block_id.to_hash(),
+                            block_id: block.block_id,
                         },
                     ));
                 state.requested_blocks.insert(block);
@@ -866,7 +864,7 @@ impl BlockIdRepairService {
         state.push_pending_repair_event(RepairEvent::FetchBlock {
             block: Block {
                 slot: meta.parent_slot.expect("Parent must exist for full slots"),
-                block_id: BlockId::from(meta.parent_block_id),
+                block_id: meta.parent_block_id,
             },
         });
 
@@ -1060,13 +1058,12 @@ mod tests {
     use {
         super::*,
         crate::repair::request_response::RequestResponse as _,
+        agave_shred_wire_format::constants::SIZE_OF_MERKLE_PROOF_ENTRY,
         solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo, ping_pong::Ping},
         solana_hash::Hash,
         solana_keypair::{Keypair, Signer},
         solana_ledger::{
-            blockstore::Blockstore,
-            get_tmp_ledger_path_auto_delete,
-            shred::merkle_tree::{MerkleTree, SIZE_OF_MERKLE_PROOF_ENTRY},
+            blockstore::Blockstore, get_tmp_ledger_path_auto_delete, shred::merkle_tree::MerkleTree,
         },
         solana_net_utils::SocketAddrSpace,
         solana_perf::packet::BytesPacket,
@@ -1206,7 +1203,7 @@ mod tests {
     fn test_deserialize_parent_fec_set_count_response() {
         let fec_set_count = 3u32;
         let parent_slot = 99u64;
-        let parent_block_id = Hash::new_unique();
+        let parent_block_id = BlockId::new_unique();
         let parent_proof = vec![1u8; SIZE_OF_MERKLE_PROOF_ENTRY * 2];
 
         let response = BlockIdRepairResponse::ParentFecSetCount {
@@ -1299,7 +1296,7 @@ mod tests {
         // 1. Expired metadata request (ParentAndFecSetCount) - should retry
         let expired_metadata = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
             slot: 100,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
         });
         state
             .sent_requests
@@ -1308,14 +1305,14 @@ mod tests {
         // 2. Recent metadata request - should stay in sent_requests
         let recent_metadata = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
             slot: 101,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
         });
         state.sent_requests.insert(recent_metadata.clone(), now);
 
         // 3. Expired metadata request (FecSetRoot) - should retry
         let expired_fec_set_root = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
             slot: 102,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
             fec_set_index: 0,
             fec_set_count: 1,
         });
@@ -1391,7 +1388,7 @@ mod tests {
 
         let slot = 100u64;
         let parent_slot = 99u64;
-        let parent_block_id = Hash::new_unique();
+        let parent_block_id = BlockId::new_unique();
         let fec_set_count = 2u32;
         let fec_set_count_usize = usize::try_from(fec_set_count).unwrap();
 
@@ -1399,12 +1396,13 @@ mod tests {
         let fec_set_roots: Vec<Hash> = (0..fec_set_count).map(|_| Hash::new_unique()).collect();
         let parent_info_leaf = hashv(&[
             &parent_slot.to_le_bytes(),
-            parent_block_id.as_ref(),
+            parent_block_id.as_bytes(),
             &fec_set_count.to_le_bytes(),
         ]);
         let mut leaves = fec_set_roots.clone();
         leaves.push(parent_info_leaf);
         let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
         let parent_proof = proofs[fec_set_count_usize].clone();
 
         // Create the request that would have been sent
@@ -1441,7 +1439,7 @@ mod tests {
         assert_eq!(state.pending_repair_events.len(), 1);
         let RepairEvent::FetchBlock { block } = state.pending_repair_events.first().unwrap();
         assert_eq!(block.slot, parent_slot);
-        assert_eq!(block.block_id.to_hash(), parent_block_id);
+        assert_eq!(block.block_id, parent_block_id);
 
         // Verify: FecSetRoot requests were added to pending
         assert_eq!(state.pending_repair_requests.len(), fec_set_count_usize);
@@ -1480,6 +1478,7 @@ mod tests {
         let mut leaves = fec_set_roots.clone();
         leaves.push(parent_info_leaf);
         let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
 
         // The FEC set root for fec_set_index=32 corresponds to leaf index 1 (32/32=1)
         let fec_set_leaf_index = fec_set_index as usize / DATA_SHREDS_PER_FEC_BLOCK;
@@ -1544,7 +1543,7 @@ mod tests {
                             && index < fec_set_index + DATA_SHREDS_PER_FEC_BLOCK as u32
                     );
                     assert_eq!(fec_set_merkle_root, fec_set_root);
-                    assert_eq!(b.to_hash(), block_id);
+                    assert_eq!(b, block_id);
                 }
                 _ => panic!("Expected ShredForBlockId request"),
             }
@@ -1570,7 +1569,7 @@ mod tests {
         // Create a response with a nonce that wasn't registered
         let response = BlockIdRepairResponse::ParentFecSetCount {
             fec_set_count: 2,
-            parent_info: (99, Hash::new_unique()),
+            parent_info: (99, BlockId::new_unique()),
             parent_proof: vec![0u8; SIZE_OF_MERKLE_PROOF_ENTRY * 2],
         };
 
@@ -1606,19 +1605,20 @@ mod tests {
 
         let slot = 100u64;
         let parent_slot = 99u64;
-        let parent_block_id = Hash::new_unique();
+        let parent_block_id = BlockId::new_unique();
         let fec_set_count = 2u32;
 
         // Create valid merkle tree for the response
         let fec_set_roots: Vec<Hash> = (0..fec_set_count).map(|_| Hash::new_unique()).collect();
         let parent_info_leaf = hashv(&[
             &parent_slot.to_le_bytes(),
-            parent_block_id.as_ref(),
+            parent_block_id.as_bytes(),
             &fec_set_count.to_le_bytes(),
         ]);
         let mut leaves = fec_set_roots.clone();
         leaves.push(parent_info_leaf);
         let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
         let parent_proof = proofs[usize::try_from(fec_set_count).unwrap()].clone();
 
         // Create the request that would have been sent. It is registered in
@@ -1787,7 +1787,7 @@ mod tests {
                 block_id: b,
             }) => {
                 assert_eq!(s, slot);
-                assert_eq!(b, block_id.to_hash());
+                assert_eq!(b, block_id);
             }
             _ => panic!("Expected ParentAndFecSetCount request"),
         }
@@ -1862,7 +1862,7 @@ mod tests {
                 block_id: b,
             }) => {
                 assert_eq!(s, slot);
-                assert_eq!(b, requested_block_id.to_hash());
+                assert_eq!(b, requested_block_id);
             }
             _ => panic!("Expected ParentAndFecSetCount request"),
         }

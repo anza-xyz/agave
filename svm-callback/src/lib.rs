@@ -1,8 +1,23 @@
 #![cfg(feature = "agave-unstable-api")]
 use {
-    solana_account::AccountSharedData, solana_precompile_error::PrecompileError,
+    solana_account::{AccountSharedData, ReadableAccount},
+    solana_precompile_error::PrecompileError,
     solana_pubkey::Pubkey,
 };
+
+/// One entry of the array written by the `sol_get_leaders` syscall, laid out as
+/// specified by SIMD-0558.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeaderInfo {
+    /// Identity of the leader.
+    pub identity: Pubkey,
+    /// Vote account of the leader.
+    pub vote: Pubkey,
+}
+
+const _: () = assert!(size_of::<LeaderInfo>() == 64);
+const _: () = assert!(align_of::<LeaderInfo>() == 1);
 
 /// Callback used by InvokeContext in SVM
 pub trait InvokeContextCallback {
@@ -30,21 +45,33 @@ pub trait InvokeContextCallback {
     ) -> Result<(), PrecompileError> {
         Err(PrecompileError::InvalidPublicKey)
     }
-}
 
-/// Runtime callbacks for transaction processing.
-pub trait TransactionProcessingCallback {
-    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData>;
-
-    fn inspect_account(&self, _address: &Pubkey, _account_state: AccountState, _is_writable: bool) {
+    /// Returns the leader of the current slot for the `sol_get_leaders` syscall.
+    fn get_leader_info(&self) -> LeaderInfo {
+        LeaderInfo::default()
     }
 }
 
-/// The state the account is in initially, before transaction processing
-#[derive(Debug)]
-pub enum AccountState<'a> {
-    /// This account is dead, and will be created by this transaction
-    Dead,
-    /// This account is alive, and already existed prior to this transaction
-    Alive(&'a AccountSharedData),
+#[cfg(feature = "dev-context-only-utils")]
+pub struct DefaultInvokeContextCallback;
+
+#[cfg(feature = "dev-context-only-utils")]
+impl InvokeContextCallback for DefaultInvokeContextCallback {}
+
+/// Account loading for SVM.
+pub trait AccountLoadCallback {
+    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData>;
+}
+
+/// Runtime callbacks for transaction processing.
+pub trait TransactionProcessingCallback: AccountLoadCallback {
+    fn get_account_shared_data_if(
+        &self,
+        pubkey: &Pubkey,
+        load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
+    ) -> Option<AccountSharedData> {
+        self.get_account_shared_data(pubkey).filter(|account| {
+            load_filter(account.lamports(), account.owner(), account.data().len())
+        })
+    }
 }

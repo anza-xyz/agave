@@ -7,48 +7,41 @@
 
 use {
     agave_feature_set::FeatureSet,
-    agave_votor_messages::migration::MigrationStatus,
+    agave_shred_wire_format::constants::{CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK},
+    agave_transaction_view::transaction_view::SanitizedTransactionView,
     prost::Message,
     protosol::protos::{BlockParseResult, FecSetParseResult, ShredParseContext, ShredParseEffects},
     solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
-    solana_accounts_db::{
-        account_locks::validate_account_locks,
-        accounts::Accounts,
-        accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDb, AccountsDbConfig},
-        ancestors::Ancestors,
-    },
-    solana_clock::{DEFAULT_HASHES_PER_TICK, DEFAULT_TICKS_PER_SLOT, Slot},
+    solana_accounts_db::ancestors::Ancestors,
+    solana_clock::{DEFAULT_HASHES_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Slot},
     solana_epoch_schedule::EpochSchedule,
     solana_ledger::{
-        blockstore::{
-            Blockstore, BlockstoreInsertionMetrics, PossibleDuplicateShred, PurgeType,
-            handle_duplicate_shred,
-        },
-        blockstore_processor::verify_ticks,
+        blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType},
+        blockstore_meta::BlockLocation,
+        blockstore_processor::{set_alpenglow_ticks, verify_ticks},
         shred::{
-            CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, Payload, Shred,
-            filter::{ShredFilterContext, ShredRecoveryContext},
+            Shred,
+            filter::{ShredFilterContext, ShredRecoveryContext, new_dummy_retransmit_sender},
             wire,
         },
     },
     solana_message::AccountKeys,
-    solana_packet::PACKET_DATA_SIZE,
     solana_rent::Rent,
     solana_runtime::{
         bank::{Bank, BankFieldsToDeserialize, BankRc},
         epoch_stakes::VersionedEpochStakes,
     },
-    solana_runtime_transaction::sanitize_config::sanitize_config,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{validate_account_count, validate_unique_account_keys},
+    },
     solana_sdk_ids::sysvar,
-    solana_streamer::evicting_sender::EvictingSender,
     solana_svm::conformance::fd_hash::fd_hash_or_zero,
-    solana_transaction::sanitized::MAX_TX_ACCOUNT_LOCKS,
+    solana_transaction::sanitized::MessageHash,
     std::{
-        borrow::Cow,
         cell::{Cell, RefCell},
         collections::{BTreeMap, HashMap},
         ffi::c_int,
-        num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::Arc,
     },
@@ -122,9 +115,10 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
     // Bank at the root slot: drives the filter/recovery slot bounds, verify_ticks
     // tick params, and the dup feature gate.
     // FD: resolver + sched config (shred_version, advance_slot_old(root_slot)).
-    let feature_set = FeatureSet::default();
+    let mut feature_set = FeatureSet::default();
+    feature_set.activate(&agave_feature_set::alpenglow::id(), 0);
     let bank = build_root_bank(root_slot, feature_set);
-    let migration = MigrationStatus::default();
+    set_alpenglow_ticks(&bank);
 
     // Step 1: parse each shred; record whether it's a chained Merkle shred.
     // FD: fd_shred_parse + fd_shred_is_chained. should_discard_shred only gates accumulation.
@@ -166,35 +160,76 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             open_ledger()
         }
     };
-    let (retransmit_sender, _retransmit_rx) = EvictingSender::<Vec<Payload>>::new_bounded(0);
-    let mut recovery = ShredRecoveryContext::new(retransmit_sender, bank.clone(), shred_version);
+    let retransmit_sender = new_dummy_retransmit_sender();
+    let mut recovery = ShredRecoveryContext::new(bank.clone(), shred_version);
     let mut metrics = BlockstoreInsertionMetrics::default();
-    let handle_duplicate = |duplicate: PossibleDuplicateShred| {
-        let _duplicate_proof = handle_duplicate_shred(
-            &blockstore,
-            duplicate,
-            false, // no_verify_chained_merkle_root: keep pre-Alpenglow validation
-        )
-        .expect("handle duplicate shred");
-    };
-    let shreds_iter = parsed
-        .iter()
-        .map(|shred| (Cow::Borrowed(shred), /*is_repaired:*/ false));
-    let _ = blockstore.insert_shreds_handle_duplicate(
-        shreds_iter,
-        false, // is_trusted: keep dedup + integrity checks
-        &mut recovery,
-        &handle_duplicate,
-        &mut metrics,
-    );
-
     let mut slots: Vec<Slot> = parsed.iter().map(Shred::slot).collect();
     slots.sort_unstable();
     slots.dedup();
+    {
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let shreds_iter = parsed.into_iter().map(|shred| {
+            (
+                shred,
+                /*is_repaired:*/ false,
+                BlockLocation::Original,
+                None,
+            )
+        });
+        if let Ok((_, tasks)) = blockstore.insert_shreds_with_recovered(
+            shreds_iter,
+            &mut [],
+            &retransmit_sender,
+            recovery.stricter_shred_validation_from(),
+            &mut pinnable_slice,
+            &mut write_batch,
+            &mut metrics,
+        ) {
+            // Complete recovery before reading blockstore below.
+            let mut recovered_batches: Vec<_> = tasks
+                .into_iter()
+                .filter_map(|task| blockstore.recover_shreds_from_task(task, &mut recovery))
+                .collect();
+            if !recovered_batches.is_empty() {
+                let _ = blockstore.insert_shreds_with_recovered(
+                    std::iter::empty(),
+                    &mut recovered_batches,
+                    &retransmit_sender,
+                    recovery.stricter_shred_validation_from(),
+                    &mut pinnable_slice,
+                    &mut write_batch,
+                    &mut metrics,
+                );
+            }
+        }
+    }
+
+    // Replay only reaches a slot whose parent chain is connected to the root
+    // through full slots; the other slots are held unverified.  FEC sets are
+    // completed and reported for every slot regardless.
+    let mut linkable: std::collections::HashSet<Slot> =
+        std::collections::HashSet::from([root_slot]);
+    let mut delivered: std::collections::HashSet<Slot> = std::collections::HashSet::new();
+    for &slot in &slots {
+        let Some(meta) = blockstore.meta(slot).ok().flatten() else {
+            continue;
+        };
+        let Some(parent) = meta.parent_slot else {
+            continue;
+        };
+        if !linkable.contains(&parent) {
+            continue;
+        }
+        delivered.insert(slot);
+        if meta.is_full() {
+            linkable.insert(slot);
+        }
+    }
 
     // Deshred + tick verify per slot (PoH intentionally not run).
     // FD: fd_sched_fec_ingest (PoH verify bypassed).
-    for &slot in &slots {
+    for &slot in slots.iter().filter(|slot| delivered.contains(slot)) {
         let Ok((entries, _num_shreds, is_full)) =
             blockstore.get_slot_entry_views_with_shred_info(slot, 0, false)
         else {
@@ -205,20 +240,39 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             continue;
         }
         // Mirror FD's fd_sched_parse_txn: reject non-sanitizable, duplicate-account, or over-MTU txns.
-        let sanitize_config = sanitize_config();
+        // The MTU depends on the transaction version, as in `Bank::verify_transaction`.
         for tx in entries.iter().flat_map(|entry| &entry.transactions) {
-            let oversized = tx.data().len() > PACKET_DATA_SIZE;
-            let bad_locks = validate_account_locks(
-                AccountKeys::new(tx.static_account_keys(), None),
-                MAX_TX_ACCOUNT_LOCKS,
-            )
-            .is_err();
-            if (*tx).clone().sanitize(&sanitize_config).is_err() || bad_locks || oversized {
+            let bad_locks = bank
+                .get_transaction_account_lock_limits()
+                .for_version(tx.version().into())
+                .and_then(|limit| {
+                    let account_keys = AccountKeys::new(tx.static_account_keys(), None);
+                    validate_account_count(account_keys.clone(), limit)?;
+                    validate_unique_account_keys(account_keys)
+                })
+                .is_err();
+            let invalid_tx = match (*tx).clone().sanitize() {
+                Ok(view) => RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
+                    view,
+                    MessageHash::Compute,
+                )
+                .is_err(),
+                Err(_) => true,
+            };
+            if invalid_tx || bad_locks {
                 effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
             }
         }
         let mut tick_hash_count = 0u64;
-        if verify_ticks(&bank, &entries, is_full, &mut tick_hash_count, &migration).is_err() {
+        if verify_ticks(
+            &bank,
+            bank.tick_height(),
+            &entries,
+            is_full,
+            &mut tick_hash_count,
+        )
+        .is_err()
+        {
             effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
         }
     }
@@ -235,16 +289,11 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
         }
 
         // Mirror FD reasm: deliver the contiguous chain-validated prefix from index 0, rejecting at the first set that doesn't chain to its predecessor.
-        // FD rejects a slot that has a complete FEC set but no complete index-0 set, since the slot's first set must chain to the parent.
+        // Without a complete index-0 set nothing links to the parent: the sets stay orphaned and yield no result.
         let has_complete_set0 = by_fec
             .get(&0)
             .is_some_and(|group| group.len() == DATA_SHREDS_PER_FEC_BLOCK);
-        if !has_complete_set0
-            && by_fec
-                .values()
-                .any(|group| group.len() == DATA_SHREDS_PER_FEC_BLOCK)
-        {
-            effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
+        if !has_complete_set0 {
             continue;
         }
 
@@ -322,7 +371,7 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
     let epoch = epoch_schedule.get_epoch(root_slot);
     let parent_slot = root_slot.saturating_sub(1);
 
-    let bank_rc = BankRc::new(create_accounts_db());
+    let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
     let bank_id = bank_rc.next_bank_id();
     let rent_account = AccountSharedData::new_data(1, &Rent::default(), &sysvar::id()).unwrap();
     bank_rc.accounts.store_accounts(
@@ -331,7 +380,7 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
         None,
         &Ancestors::default(),
     );
-    bank_rc.accounts.accounts_db.add_root(parent_slot);
+    bank_rc.accounts.accounts_db.add_root(bank_id);
 
     let epoch_stakes = [epoch, epoch.saturating_add(1)]
         .into_iter()
@@ -347,7 +396,8 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
         parent_slot,
         tick_height: DEFAULT_TICKS_PER_SLOT.saturating_mul(root_slot),
         max_tick_height: DEFAULT_TICKS_PER_SLOT.saturating_mul(root_slot.saturating_add(1)),
-        hashes_per_tick: Some(DEFAULT_HASHES_PER_TICK),
+        // Fixtures are generated with 400ms slots.
+        hashes_per_tick: Some(DEFAULT_HASHES_PER_TICK_400_MS),
         ticks_per_slot: DEFAULT_TICKS_PER_SLOT,
         slot: root_slot,
         block_height: root_slot,
@@ -361,20 +411,6 @@ fn build_root_bank(root_slot: Slot, feature_set: FeatureSet) -> Arc<Bank> {
         feature_set,
         epoch_stakes,
     ))
-}
-
-fn create_accounts_db() -> Accounts {
-    let single_thread = NonZeroUsize::new(1).unwrap();
-    let accounts_db_config = AccountsDbConfig {
-        num_background_threads: Some(single_thread),
-        read_cache_num_shards: Some(2),
-        skip_initial_hash_calc: true,
-        ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-    };
-    Accounts::new(Arc::new(AccountsDb::new_for_tests_with_config(
-        vec![],
-        accounts_db_config,
-    )))
 }
 
 /// Conformance harness entry point for shred parsing.

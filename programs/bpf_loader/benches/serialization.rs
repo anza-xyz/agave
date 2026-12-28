@@ -12,7 +12,7 @@ mod bench {
     use {
         criterion::{Criterion, criterion_group},
         solana_account::{Account, AccountSharedData},
-        solana_program_runtime::serialization::serialize_parameters,
+        solana_program_runtime::{abi::ABI, serialization::serialize_parameters},
         solana_pubkey::Pubkey,
         solana_rent::Rent,
         solana_sdk_ids::{bpf_loader, bpf_loader_deprecated},
@@ -132,26 +132,7 @@ mod bench {
             b.iter(|| {
                 let _ = serialize_parameters(
                     &instruction_context,
-                    true,  // virtual_address_space_adjustments
-                    true,  // account_data_direct_mapping
-                    false, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_unaligned_copy_account_data(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader_deprecated::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        c.bench_function("serialize_unaligned_copy_account_data", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    false, // virtual_address_space_adjustments
-                    false, // account_data_direct_mapping
+                    ABI::V0,
                     false, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -169,27 +150,8 @@ mod bench {
             b.iter(|| {
                 let _ = serialize_parameters(
                     &instruction_context,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
+                    ABI::V1,
                     true, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_aligned_copy_account_data(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        c.bench_function("serialize_aligned_copy_account_data", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    false, // virtual_address_space_adjustments
-                    false, // account_data_direct_mapping
-                    false, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
             });
@@ -206,8 +168,7 @@ mod bench {
             b.iter(|| {
                 let _ = serialize_parameters(
                     &instruction_context,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
+                    ABI::V0,
                     true, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -225,8 +186,7 @@ mod bench {
             b.iter(|| {
                 let _ = serialize_parameters(
                     &instruction_context,
-                    true, // virtual_address_space_adjustments
-                    true, // account_data_direct_mapping
+                    ABI::V1,
                     true, // direct_account_pointers_in_program_input
                 )
                 .unwrap();
@@ -237,9 +197,7 @@ mod bench {
     criterion_group!(
         benches,
         bench_serialize_unaligned,
-        bench_serialize_unaligned_copy_account_data,
         bench_serialize_aligned,
-        bench_serialize_aligned_copy_account_data,
         bench_serialize_unaligned_max_accounts,
         bench_serialize_aligned_max_accounts
     );

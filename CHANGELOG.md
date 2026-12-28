@@ -9,11 +9,11 @@ and follows a [Backwards Compatibility Policy](https://docs.anza.xyz/backwards-c
 
 Release channels have their own copy of this changelog:
 
-* [edge - v4.5](#450-unreleased)
-* [beta - v4.4](https://github.com/anza-xyz/agave/blob/v4.4/CHANGELOG.md)
-* [stable - v4.3](https://github.com/anza-xyz/agave/blob/v4.3/CHANGELOG.md)
+* [edge - v5.1](#510-unreleased)
+* [beta - v5.0](https://github.com/anza-xyz/agave/blob/v5.0/CHANGELOG.md)
+* [stable - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
 
-## 4.5.0-Unreleased
+## 5.1.0-Unreleased
 
 ### RPC
 
@@ -21,14 +21,9 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
-* `getBlocksWithLimit` now enforces `minContextSlot` before falling back to BigTable: it returns
-  `MinContextSlotNotReached` (-32016) when the node's context slot at the finalized commitment is
-  below the minimum, instead of silently serving blocks from BigTable. This mirrors the existing
-  `getBlocks` behavior.
-* Added `getRankMap` to return validator ranks, vote accounts, identities, BLS keys, and stakes
-  for the epoch containing a requested slot, with an optional identity filter. Always queries
-  finalized state; there is no commitment parameter.
-* Added `RpcClient::get_rank_map` and `RpcClient::get_rank_map_with_config`.
+* `getBlock` and `getTransaction` accept `instructionDataEncoding: "base64"` to
+  return raw instruction data as `[data, "base64"]` in `json` and `jsonParsed`
+  responses. The default remains a base58 string.
 
 ### Validator
 
@@ -36,16 +31,257 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
-* Added `agave-validator --no-xdp-zero-copy` to explicitly select XDP copy mode. It conflicts
-  with `--xdp-zero-copy` and `--no-xdp`.
-* The default full snapshot interval is now 200,000 slots.
+### CLI
+
+#### Breaking
+
+#### Changes
+
+## 5.0.0
+
+### RPC
+
+#### Breaking
+
+* The `/v0/circulating-supply` endpoint has been removed.
+* The `rpc_accounts_scan` RPC methods have been removed.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* Geyser account update notifications use `ReplicaAccountInfoV5`.
+* RPC will now fail to parse the following Tower related instructions as they are no longer supported:
+  * `Vote`
+  * `VoteSwitch`
+  * `UpdateVoteState`
+  * `UpdateVoteStateSwitch`
+  * `CompactUpdateVoteState`
+  * `CompactUpdateVoteStateSwitch`
+  * `TowerSync`
+  * `TowerSyncSwitch`
+* `sendTransaction` and `simulateTransaction` reject transactions that reference more accounts than
+  the account lock limit or reference an account twice with an invalid params error (`-32602`), also
+  when `skipPreflight` is set. Previously `simulateTransaction` returned `TooManyAccountLocks` or
+  `AccountLoadedTwice` in `result.err`, and `sendTransaction` failed preflight (`-32002`) or
+  forwarded the transaction to the leader.
+
+#### Changes
+
+* Added `jsonParsed` support for associated token account `createWithArgs` and extended
+  `recoverNested` (different token programs and multisig wallets) per
+  [SIMD-0567](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md).
+* The Rust RPC client accepts both legacy base58 strings and tagged base64
+  pairs in compiled and partially decoded instruction `data`. The field type
+  is now `UiInstructionData`. Use `decode()` to get the instruction bytes.
+
+### Validator
+
+#### Breaking
+
+* Multihoming support has been removed. `--bind-address` accepts a single IP address, and the `selectActiveInterface` admin RPC method has been removed.
+* The following TowerBFT/PoH related flags have been removed `--tower`, `--no-poh-speed-test`,
+  `--no-wait-for-vote-to-start-leader`, `--poh-pinned-cpu-core`, and `--poh-hashes-per-batch`
+* Removed `--no-delay-leader-block-for-pending-fork` from the validator CLI. Remove it from
+  validator startup arguments when upgrading to v5.0.
+* Removed deprecated arguments
+  * `--account-shrink-path`
+  * `--accounts-db-access-storages-method`
+  * `--accounts-db-cache-limit-mb`
+  * `--accounts-db-foreground-threads`
+  * `--enable-accounts-disk-index`
+  * `--no-skip-initial-accounts-db-clean`
+  * `--require-tower` (also removed from `agave-validator set-identity`)
+  * `--tpu-vote-transaction-receive-threads`
+* `solana-test-validator` no longer accepts the deprecated `--alpenglow` flag.
+
+#### Deprecations
+
+* Now that the RPC methods using secondary account indexes have been removed,
+  the corresponding CLI args are deprecated:
+  * `--account-index`
+  * `--account-index-include-key`
+  * `--account-index-exclude-key`
+* `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
+
+#### Changes
+
+* Initial implementation of a new backend for executing programs – **Parrot** – has been
+  implemented. Those wishing to try it out, may pass `--experimental-parrot-jit` (for AOT JIT) or
+  `--experimental-parrot-interpreter` to `agave-validator` or `agave-ledger-tool`. However, be
+  aware that parrot is not yet production ready, so beware of enabling it on nodes with any
+  meaningful amount of stake. Feedback is welcome.
+* Changed the default account storage file format to SplitFile.
+* Banking stage no longer takes bank account locks when executing transactions as leader.
+  External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
+* `--xdp-zero-copy` now fails at startup with an actionable error when the interface is a bond or
+  its driver does not support AF_XDP zero copy (Linux 6.3+). The `xdp-network-config` metric
+  reports the zero copy mode the kernel actually bound.
 
 ### CLI
 
 #### Breaking
 
+* The following `solana` subcommands have been removed:
+  * `solana largest-accounts`
+  * `solana supply`
+
+#### Changes
+
+* Added `solana blockhash`, which prints the latest blockhash at the configured commitment so it can be passed to `--blockhash` when signing offline. `--output json` also returns the last valid block height.
+* `solana-keygen verify` now returns an error instead of panicking when the public key isn't
+  valid base58
+* `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
+  upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
+  could be deployed.
+* `solana program close` now returns an error when the account address isn't valid, instead of
+  closing every buffer account that matches the authority
+* `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
+  the delay between consecutive write transactions. The default stays at 5 ms; `0` disables
+  throttling.
+
+### solana-client
+
+#### Breaking
+
+* All mechanisms for sending transactions via UDP have been removed since Alpenglow nodes do not have any open UDP ports for transactions.
+* `solana-udp-client` crate has been removed.
+* `ConnectionCache::Udp`, `BlockingClientConnection::Udp`, `NonblockingClientConnection::Udp` variants and `ConnectionCache::protocol()`/`use_quic()` methods have been removed; `Protocol` is no longer re-exported from `solana_client::connection_cache`.
+* `ConnectionCache` has been removed; transactions are sent to the TPU via `solana-tpu-client-next`. `solana-client` no longer depends on `solana-connection-cache`, `solana-quic-client` or `solana-tpu-client`.
+  * The `connection_cache` and (blocking) `tpu_client` modules have been removed.
+  * `nonblocking::tpu_client::TpuClient` is now a thin wrapper over `solana-tpu-client-next` that tracks leaders via RPC and websocket. The generic `TpuClient<P, M, C>`, `new_with_connection_cache()` and the `LeaderTpuService` re-export have been removed.
+  * `send_and_confirm_transactions_in_parallel_v2()`, `send_and_confirm_transactions_in_parallel_blocking_v2()` and `SendAndConfirmConfigV2` have been removed; use `send_and_confirm_transactions_in_parallel_v3()`.
+  * `TpuSenderError` and `Result` are now defined in `solana_client::nonblocking::tpu_client`.
+
+### solana-tpu-client
+
+#### Breaking
+
+* UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
+
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
+
+The `solana-banks-client`, `solana-banks-interface`, and `solana-banks-server` crates have also been removed.
+
+## 4.5.0
+
+### RPC
+
+#### Breaking
+
+* `getBlockTime` now requires `--enable-rpc-transaction-history` to serve results. Previously, RPC
+  nodes without the flag could serve `getBlockTime` for blocks newer than the latest finalized
+  block.
+
+#### Deprecations
+
+* The `rpc_accounts_scan` RPC methods are deprecated.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* The `/v0/circulating-supply` endpoint is deprecated.
+
+#### Changes
+
+* `getBlocksWithLimit` now enforces `minContextSlot` before falling back to BigTable: it returns
+  `MinContextSlotNotReached` (-32016) when the node's context slot at the finalized commitment is
+  below the minimum, instead of silently serving blocks from BigTable. This mirrors the existing
+  `getBlocks` behavior.
+* Added `getVatActiveSetRankMap` to return validator ranks, vote accounts, identities, BLS keys,
+  and stakes for the epoch containing a requested slot, with an optional identity filter.
+  Always queries finalized state; there is no commitment parameter.
+* Added `RpcClient::get_vat_active_set_rank_map`, which accepts an optional identity filter
+  and minimum context slot through its config argument.
+* Added `innerInstructionsEncoding` to the `simulateTransaction` config. `json` returns inner
+  instructions in compiled form (`programIdIndex`, `accounts`, `data`); `jsonParsed` (the default)
+  preserves the existing parsed output.
+* `getAccountInfo` and `getMultipleAccounts` are now available on validators running without
+  `--full-rpc-api`.
+* `getFeeForMessage` now computes the fee from the message alone. It no longer returns `null` when
+  the message's recent blockhash has expired or its durable nonce is invalid, and no longer returns
+  an `invalid transaction message` error when it references missing or invalid address lookup
+  tables.
+* `getInflationReward` provides the block rewards for stake accounts as a separate
+  `blockRewardAmount` field in the response, if block revenue sharing is enabled in the epoch.
+  Otherwise, the field is present with a value of `null`. The `amount` field always contains
+  both inflation and block rewards. To get inflation rewards, calculate `amount - blockRewardAmount`.
+* `getBlock` returns block revenue rewards as separate entries in the `rewards` field. This
+  means a single stake account has two separate reward entries in a block if it received
+  block rewards and inflation rewards. The new entries can only appear when block revenue
+  sharing is enabled.
+* Some error messages from `sendTransaction`, `simulateTransaction` and `getFeeForMessage` changed,
+  error codes are unchanged. Size errors say `data` instead of a type name
+  (`base64 encoded data too large: …`), malformed transactions return
+  `failed to deserialize transaction` (including some previously reported as
+  `Transaction failed to sanitize accounts offsets correctly`), and malformed messages return
+  `invalid transaction message` without further detail.
+* `jsonParsed` ProgramData accounts of programs without an upgrade authority no longer return the
+  removed authority's 32 bytes in front of the program data.
+
+### Validator
+
+#### Breaking
+
+* `agave-validator repair-shred-from-peer` now requires `--pubkey`, and the `repairShredFromPeer`
+  admin RPC now requires `pubkey`. Sampling repair peers when no pubkey is given is no longer supported
+  due to the Alpenglow migration. The request now returns an error if the peer has no valid repair socket.
+
+#### Changes
+
+* Added `agave-validator --no-xdp-zero-copy` to explicitly select XDP copy mode. It conflicts
+  with `--xdp-zero-copy` and `--no-xdp`.
+* The default full snapshot interval is now 200,000 slots.
+* XDP interface, address, and transmitter setup failures now report startup errors instead of
+  panicking.
+* Banking trace has been removed. The validator no longer writes the `banking_trace` directory in
+  the ledger, and an existing one can be deleted.
+* The TPU vote QUIC server has been removed; the node no longer advertises a `tpu_vote` QUIC
+  address in gossip. Votes are received over UDP `tpu_vote` and gossip.
+
+#### Deprecations
+
+* `--vote-use-quic` is deprecated - it only applied to TowerBFT quic-vote path.
+* `--enable-banking-trace` is deprecated and a no-op, since banking trace has been removed.
+* `--tpu-max-connections-per-peer` is deprecated and will be removed in a future release. Until then,
+  it still overrides `--tpu-max-connections-per-staked-peer` and `--tpu-max-connections-per-unstaked-peer`.
+  Replace `--tpu-max-connections-per-peer N` with
+  `--tpu-max-connections-per-staked-peer N --tpu-max-connections-per-unstaked-peer N`.
+* `--require-tower` is deprecated and will be removed in a future release.
+* `--tpu-vote-transaction-receive-threads` is deprecated - it only applied to TowerBFT and is a no-op.
+
+### CLI
+
+#### Breaking
+
+* Prebuilt MacOS x86-64 releases are no longer provided.
 * Prebuilt Windows releases are no longer provided.
 * `solana-genesis` no longer accepts the `--alpenglow` option.
+* **`cargo-build-sbf` and `cargo-test-sbf` are no longer bundled with the Agave
+  release.** Installing or updating via `agave-install` (including the
+  `release.anza.xyz/<version>/install` script) no longer puts them in
+  `active_release/bin`. After upgrading, `cargo build-sbf` and `cargo test-sbf`
+  will fail with `no such command`, or silently use an older copy found
+  elsewhere on your `PATH`. Install them separately with
+  `cargo install cargo-build-sbf --force --locked` (this installs both), and run
+  `which cargo-build-sbf` to confirm which copy you're using. Releases are
+  published in the
+  [`cargo-build-sbf`](https://github.com/anza-xyz/cargo-build-sbf) repository.
+* The `solana` CLI now creates version 1 transactions (txv1). Hardware wallets that do not
+  support parsing and signing txv1 transactions may no longer work with the CLI.
+* `withdraw-from-vote-account --sign-only` now requires
+  `--allow-vat-withdrawal`, because the vote account balance and VAT reserve cannot be
+  checked offline.
+* **`solana program deploy` no longer generates an ephemeral keypair signer as a
+  default fallback**. Users must explicitly call `--generate-ephemeral-program-id`
+  if this behavior is desired. This affects both `solana program deploy` and `solana
+  program deploy --buffer <BUFFER>`. This prevents users from creating keypairs they
+  can no longer recover unless they opt in.
 
 #### Changes
 
@@ -54,6 +290,28 @@ Release channels have their own copy of this changelog:
 * `solana-test-validator` now activates Alpenglow consensus at genesis by default. The `--alpenglow` flag
   no longer has any effect and it is no longer possible to start a test-validator with TowerBFT.
 * `solana-genesis` now activates Alpenglow consensus at genesis by default.
+* `withdraw-from-vote-account` now preserves enough SOL for the next Validator Admission Ticket (VAT)
+  burn, in addition to the rent-exempt minimum and any rewards pending distribution to delegators.
+  Pass `--allow-vat-withdrawal` to include the VAT reserve in the withdrawable balance; the flag is
+  required with `--sign-only`.
+
+### Geyser
+
+#### Changes
+
+* Contact info notifications now include unchanged gossip republishes. Plugins that subscribe to
+  contact info should be prepared for thousands of callbacks per second, many carrying duplicates.
+  Deduplicate locally if only field changes are needed. Keep callbacks short: a blocked callback
+  can fill the shared channel and cause updates to be dropped for all subscribed plugins.
+  Plugins loaded later can learn about unchanged nodes from subsequent republishes.
+
+## 4.4.2
+
+### RPC
+
+#### Breaking
+
+* The `/v0/circulating-supply` endpoint now requires `--full-rpc-api`.
 
 ## 4.4.0
 

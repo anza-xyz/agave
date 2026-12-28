@@ -7,15 +7,11 @@ use {
         recvmmsg::PacketBufferPool,
         sendmmsg::SendPktsError,
     },
-    crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, TrySendError},
-    solana_measure::measure::Measure,
-    solana_net_utils::{
-        SocketAddrSpace,
-        multihomed_sockets::{
-            BindIpAddrs, CurrentSocket, FixedSocketProvider, MultihomedSocketProvider,
-            SocketProvider,
-        },
+    crossbeam_channel::{
+        Receiver, RecvTimeoutError, SendError, Sender, TryRecvError, TrySendError,
     },
+    solana_measure::measure::Measure,
+    solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
     std::{
         cmp::Reverse,
@@ -36,7 +32,7 @@ use {
     std::os::fd::AsFd,
 };
 
-pub trait ChannelSend<T>: Send + 'static {
+pub trait ChannelSend<T>: Clone + Send + 'static {
     fn try_send(&self, msg: T) -> std::result::Result<(), TrySendError<T>>;
 
     fn is_empty(&self) -> bool;
@@ -61,6 +57,53 @@ where
     #[inline]
     fn len(&self) -> usize {
         self.len()
+    }
+}
+
+impl<T> ChannelSend<T> for agave_wake_channel::Sender<T>
+where
+    T: Send + 'static,
+{
+    #[inline]
+    fn try_send(&self, msg: T) -> std::result::Result<(), TrySendError<T>> {
+        self.try_send(msg)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The receiving-side counterpart of [`ChannelSend`], for code that needs to pop from a channel it
+/// also sends to, such as [`crate::evicting_sender::EvictingSender`].
+pub trait ChannelTryRecv<T>: Clone + Send + 'static {
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError>;
+}
+
+impl<T> ChannelTryRecv<T> for Receiver<T>
+where
+    T: Send + 'static,
+{
+    #[inline]
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
+        self.try_recv()
+    }
+}
+
+impl<T, Mode> ChannelTryRecv<T> for agave_wake_channel::common::Receiver<T, Mode>
+where
+    T: Send + 'static,
+    Mode: Send + 'static,
+{
+    #[inline]
+    fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
+        self.try_recv()
     }
 }
 
@@ -147,28 +190,22 @@ impl StreamerReceiveStats {
 
 pub type Result<T> = std::result::Result<T, StreamerError>;
 
-fn recv_loop<P: SocketProvider>(
-    provider: &mut P,
+fn recv_loop(
+    socket: &UdpSocket,
     exit: &AtomicBool,
     packet_batch_sender: &impl ChannelSend<PacketBatch>,
     stats: &StreamerReceiveStats,
     coalesce: Option<Duration>,
     is_staked_service: bool,
 ) -> Result<()> {
-    fn setup_socket(socket: &UdpSocket) -> Result<()> {
-        // Non-unix implementation may block indefinitely due to its lack of polling support,
-        // so we set a read timeout to avoid blocking indefinitely.
-        #[cfg(not(unix))]
-        socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
+    // Non-unix implementation may block indefinitely due to its lack of polling support,
+    // so we set a read timeout to avoid blocking indefinitely.
+    #[cfg(not(unix))]
+    socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
 
-        #[cfg(unix)]
-        socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    socket.set_nonblocking(true)?;
 
-        Ok(())
-    }
-
-    let mut socket = provider.current_socket_ref();
-    setup_socket(socket)?;
     #[cfg(unix)]
     let mut poll_fd = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
     // Receive buffers outlive the batches they are handed to, so that a call that reads
@@ -224,16 +261,6 @@ fn recv_loop<P: SocketProvider>(
                 break;
             }
         }
-
-        if let CurrentSocket::Changed(s) = provider.current_socket() {
-            socket = s;
-            setup_socket(socket)?;
-
-            #[cfg(unix)]
-            {
-                poll_fd = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
-            }
-        }
     }
 }
 
@@ -250,36 +277,8 @@ pub fn receiver(
     Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let mut provider = FixedSocketProvider::new(socket);
             let _ = recv_loop(
-                &mut provider,
-                &exit,
-                &packet_batch_sender,
-                &stats,
-                coalesce,
-                is_staked_service,
-            );
-        })
-        .unwrap()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn receiver_atomic(
-    thread_name: String,
-    sockets: Arc<[UdpSocket]>,
-    bind_ip_addrs: Arc<BindIpAddrs>,
-    exit: Arc<AtomicBool>,
-    packet_batch_sender: impl ChannelSend<PacketBatch>,
-    stats: Arc<StreamerReceiveStats>,
-    coalesce: Option<Duration>,
-    is_staked_service: bool,
-) -> JoinHandle<()> {
-    Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let mut provider = MultihomedSocketProvider::new(sockets, bind_ip_addrs);
-            let _ = recv_loop(
-                &mut provider,
+                &socket,
                 &exit,
                 &packet_batch_sender,
                 &stats,
@@ -529,7 +528,7 @@ mod test {
     use {
         super::*,
         crate::{
-            packet::{BytesPacket, BytesPacketBatch, Meta, PACKET_DATA_SIZE, Packet},
+            packet::{BytesPacket, BytesPacketBatch, Meta, PACKET_DATA_SIZE},
             sendmmsg::batch_send,
             streamer::receiver,
         },
@@ -577,7 +576,6 @@ mod test {
 
     #[test]
     fn streamer_debug() {
-        write!(io::sink(), "{:?}", Packet::default()).unwrap();
         write!(io::sink(), "{:?}", BytesPacketBatch::default()).unwrap();
     }
     #[test]

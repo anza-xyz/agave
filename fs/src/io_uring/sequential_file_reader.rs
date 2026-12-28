@@ -3,14 +3,16 @@
 use {
     super::{
         IO_PRIO_BE_HIGHEST,
-        memory::{IoBufferChunk, PageAlignedMemory},
+        memory::{IoBufferChunk, new_io_buffer},
     },
     crate::{FileSize, IoSize, buffered_reader::FileBufRead, io_uring::sqpoll},
     agave_io_uring::{Completion, Ring, RingAccess as _, RingOp},
+    agave_memory::{AlignedBuffer, HugePages},
     io_uring::{IoUring, opcode, squeue, types},
     std::{
         collections::VecDeque,
         fs::{File, OpenOptions},
+        hint,
         io::{self, BufRead, Read},
         marker::PhantomData,
         mem,
@@ -34,6 +36,9 @@ const DEFAULT_MAX_IOWQ_WORKERS: u32 = 2;
 // This is conservative read size alignment for use with direct IO, some block devices may have
 // relaxed requirements, but detecting it is not trivial.
 const DIRECT_IO_READ_LEN_ALIGNMENT: IoSize = 4096;
+// Completion queue polls before blocking on a pending read, covering a few microseconds:
+// longer than reads served from the device cache, shorter than a context switch pair.
+const WAIT_SPINS: u32 = 64;
 
 /// Utility for building `SequentialFileReader` with specified tuning options.
 pub struct SequentialFileReaderBuilder<'sp> {
@@ -45,6 +50,7 @@ pub struct SequentialFileReaderBuilder<'sp> {
     register_buffer: bool,
     /// Toggle option for opening files with the O_DIRECT flag
     use_direct_io: bool,
+    huge_pages: HugePages,
 }
 
 impl<'sp> SequentialFileReaderBuilder<'sp> {
@@ -56,6 +62,7 @@ impl<'sp> SequentialFileReaderBuilder<'sp> {
             shared_sqpoll_fd: None,
             register_buffer: false,
             use_direct_io: false,
+            huge_pages: HugePages::Off,
         }
     }
 
@@ -85,6 +92,15 @@ impl<'sp> SequentialFileReaderBuilder<'sp> {
         self
     }
 
+    /// Set the huge page backing of the buffer, regular pages by default.
+    ///
+    /// Transparent huge pages suit buffers allocated once, since allocating them can stall on
+    /// memory compaction.
+    pub fn huge_pages(mut self, huge_pages: HugePages) -> Self {
+        self.huge_pages = huge_pages;
+        self
+    }
+
     /// Use (or remove) a shared kernel thread to drain submission queue for IO operations
     pub fn shared_sqpoll(mut self, shared_sqpoll_fd: Option<BorrowedFd<'sp>>) -> Self {
         self.shared_sqpoll_fd = shared_sqpoll_fd;
@@ -99,7 +115,7 @@ impl<'sp> SequentialFileReaderBuilder<'sp> {
     /// multiple `read_capacity` sized reads in parallel to fill the buffer.
     pub fn build<'a>(self, buf_capacity: usize) -> io::Result<SequentialFileReader<'a>> {
         let buf_capacity = buf_capacity.max(self.read_capacity as usize);
-        let buffer = PageAlignedMemory::new(buf_capacity)?;
+        let buffer = new_io_buffer(buf_capacity, self.huge_pages)?;
         self.build_with_buffer(buffer)
     }
 
@@ -111,7 +127,7 @@ impl<'sp> SequentialFileReaderBuilder<'sp> {
     /// The reader will execute multiple `read_capacity` sized reads in parallel to fill the buffer.
     fn build_with_buffer<'a>(
         self,
-        mut buffer: PageAlignedMemory,
+        mut buffer: AlignedBuffer,
     ) -> io::Result<SequentialFileReader<'a>> {
         // Align buffer capacity to read capacity, so we always read equally sized chunks
         let buf_capacity =
@@ -206,7 +222,7 @@ pub struct SequentialFileReader<'a> {
     state: SequentialFileReaderState,
     /// Owned buffer used (chunked into `FixedIoBuffer` items) across lifespan of `inner`
     /// (should get dropped last)
-    backing_buffer: PageAlignedMemory,
+    backing_buffer: AlignedBuffer,
     _phantom: PhantomData<&'a ()>,
 }
 
@@ -313,13 +329,12 @@ impl<'a> SequentialFileReader<'a> {
                 .find_map(|f| f.start_buf_index)
                 .unwrap_or(state.next_read_buf_index);
             let num_bufs = self.ring.context().len();
+            let mut num_waits = 0;
             loop {
                 self.ring.process_completions()?;
                 let current_buf = self.ring.context_mut().get_mut(state.current_buf_index);
                 if current_buf.is_reading() {
-                    // Still no data, wait for more completions, but submit in case there are queued
-                    // entries in the submission queue.
-                    self.ring.submit()?;
+                    Self::wait_for_completion(&mut self.ring, &mut num_waits)?;
                     continue;
                 }
                 current_buf.transition_to_uninit();
@@ -367,6 +382,26 @@ impl<'a> SequentialFileReader<'a> {
         Ok(())
     }
 
+    /// Continues waiting for a pending read, between checks of the completion queue.
+    ///
+    /// The first call submits queued reads, the next `WAIT_SPINS` calls only pause, and later
+    /// calls block until the kernel completes a read, so a long wait doesn't keep a CPU busy.
+    /// `num_waits` counts the calls.
+    fn wait_for_completion(
+        ring: &mut Ring<BuffersState, ReadOp>,
+        num_waits: &mut u32,
+    ) -> io::Result<()> {
+        if *num_waits == 0 {
+            ring.submit()?;
+        } else if *num_waits <= WAIT_SPINS {
+            hint::spin_loop();
+        } else {
+            ring.submit_and_wait(1, None)?;
+        }
+        *num_waits = num_waits.saturating_add(1);
+        Ok(())
+    }
+
     fn wait_current_buf_full(&mut self) -> io::Result<bool> {
         if self
             .state
@@ -377,6 +412,7 @@ impl<'a> SequentialFileReader<'a> {
             return Ok(false);
         }
         let num_bufs = self.ring.context().len();
+        let mut num_waits = 0;
         loop {
             self.ring.process_completions()?;
 
@@ -416,13 +452,10 @@ impl<'a> SequentialFileReader<'a> {
 
                     // A buffer was freed, so try to queue up next read.
                     self.try_schedule_new_ops()?;
+                    num_waits = 0;
                 }
 
-                ReadBufState::Reading => {
-                    // Still no data, wait for more completions, but submit in case there are queued
-                    // entries in the submission queue.
-                    self.ring.submit()?
-                }
+                ReadBufState::Reading => Self::wait_for_completion(&mut self.ring, &mut num_waits)?,
 
                 ReadBufState::Uninit(_) => unreachable!("should be initialized"),
             }
@@ -482,7 +515,7 @@ impl<'a> BufRead for SequentialFileReader<'a> {
 
 impl<'a> FileBufRead<'a> for SequentialFileReader<'a> {
     /// The `SequentialFileReader` must be in direct io mode if passing in direct io files.
-    /// `read_limit` must be less than the file size if using direct io.
+    /// `read_limit` must be less than or equal to the file size if using direct io.
     /// See `add_owned_file_to_prefetch` for more details.
     fn set_file(&mut self, file: &'a File, read_limit: FileSize) -> io::Result<()> {
         // Pop the front file while it's a different file, or while it's the same file
@@ -868,7 +901,8 @@ impl RingOp<BuffersState> for ReadOp {
         } = self;
         let buffers = completion.context_mut();
 
-        let last_read_len = res? as IoSize;
+        // `entry()` rounds direct io reads up past `read_len`, which may cross `read_limit`
+        let last_read_len = (res? as IoSize).min(*read_len);
 
         let total_read_len = *buf_offset + last_read_len;
         let buf = mem::replace(buf, IoBufferChunk::empty());
@@ -922,6 +956,22 @@ mod tests {
         read_capacity: IoSize,
         use_direct_io: bool,
     ) {
+        check_reading_file_with_limit(
+            file_size,
+            file_size,
+            backing_buffer_size,
+            read_capacity,
+            use_direct_io,
+        );
+    }
+
+    fn check_reading_file_with_limit(
+        file_size: FileSize,
+        read_limit: FileSize,
+        backing_buffer_size: usize,
+        read_capacity: IoSize,
+        use_direct_io: bool,
+    ) {
         let pattern: Vec<u8> = (0..251).collect();
 
         // Create a temp file and write the pattern to it repeatedly
@@ -935,18 +985,24 @@ mod tests {
         )
         .unwrap();
 
-        let buf = PageAlignedMemory::new(backing_buffer_size).unwrap();
+        let buf = AlignedBuffer::new_page_aligned(backing_buffer_size).unwrap();
         let mut reader = SequentialFileReaderBuilder::new()
             .use_direct_io(use_direct_io)
             .read_capacity(read_capacity)
             .build_with_buffer(buf)
             .unwrap();
-        reader.set_path(temp_file.path()).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(reader.open_file_flags)
+            .open(temp_file.path())
+            .unwrap();
+        reader.add_owned_file_to_prefetch(file, read_limit).unwrap();
 
         // Read contents from the reader and verify length
         let all_read_data = read_as_vec(&mut reader);
-        assert_eq!(all_read_data.len() as FileSize, file_size);
-        assert_eq!(reader.get_file_offset(), file_size);
+        let expected_len = file_size.min(read_limit);
+        assert_eq!(all_read_data.len() as FileSize, expected_len);
+        assert_eq!(reader.get_file_offset(), expected_len);
 
         // Verify the contents
         for (i, byte) in all_read_data.iter().enumerate() {
@@ -1036,6 +1092,14 @@ mod tests {
         check_reading_file(4096, 16384, 4096, true);
         check_reading_file(16384, 4096, 4096, true);
         check_reading_file(16384, 16384, 4096, true);
+    }
+
+    #[test]
+    fn test_direct_io_read_limit_below_file_size() {
+        for read_limit in [2_500, 4096, 6_596] {
+            check_reading_file_with_limit(8192, read_limit, 16384, 4096, true);
+            check_reading_file_with_limit(8192, read_limit, 16384, 16384, true);
+        }
     }
 
     #[test]

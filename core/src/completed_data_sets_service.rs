@@ -18,16 +18,13 @@ use {
         },
     },
     solana_measure::measure::Measure,
-    solana_message::{VersionedMessage, v0::LoadedAddresses},
+    solana_message::v0::LoadedAddresses,
     solana_metrics::*,
     solana_rpc::{max_slots::MaxSlots, rpc_subscriptions::RpcSubscriptions},
     solana_runtime::bank_forks::BankForks,
     solana_signature::Signature,
     solana_svm_transaction::message_address_table_lookup::SVMMessageAddressTableLookup,
-    solana_transaction::{
-        simple_vote_transaction_checker::is_simple_vote_transaction_impl,
-        versioned::VersionedTransaction,
-    },
+    solana_transaction::versioned::VersionedTransaction,
     std::{
         sync::{
             Arc, RwLock,
@@ -40,18 +37,6 @@ use {
 
 pub type CompletedDataSetsReceiver = Receiver<Vec<CompletedDataSetInfo>>;
 pub type CompletedDataSetsSender = Sender<Vec<CompletedDataSetInfo>>;
-
-/// Check if a versioned transaction is a simple vote transaction.
-/// This avoids cloning by extracting the required data directly.
-fn is_simple_vote_transaction(tx: &VersionedTransaction) -> bool {
-    let is_legacy = matches!(&tx.message, VersionedMessage::Legacy(_));
-    let instruction_programs = tx.message.instructions().iter().filter_map(|ix| {
-        tx.message
-            .static_account_keys()
-            .get(ix.program_id_index as usize)
-    });
-    is_simple_vote_transaction_impl(&tx.signatures, is_legacy, instruction_programs)
-}
 
 /// Result of attempting to load addresses from address lookup tables.
 enum LutLoadResult {
@@ -74,6 +59,10 @@ fn load_transaction_addresses(
     };
     if address_table_lookups.is_empty() {
         return LutLoadResult::NoLookups;
+    }
+    // Deshred notifications can arrive before replay validates the message.
+    if tx.message.sanitize().is_err() {
+        return LutLoadResult::Failed;
     }
 
     match bank.load_addresses_from_ref(
@@ -256,8 +245,6 @@ impl CompletedDataSetsService {
                 };
 
                 stats.total_transactions += 1;
-                let is_vote = is_simple_vote_transaction(tx);
-
                 let mut lut_measure = Measure::start("load_lut");
                 let lut_result = root_bank
                     .map(|bank| load_transaction_addresses(tx, bank))
@@ -284,7 +271,6 @@ impl CompletedDataSetsService {
                     completed_data_set_starting_shred_index,
                     completed_data_set_ending_shred_index_exclusive,
                     signature,
-                    is_vote,
                     tx,
                     loaded_addresses.as_ref(),
                 );
@@ -357,7 +343,6 @@ pub mod test {
         completed_data_set_starting_shred_index: u32,
         completed_data_set_ending_shred_index_exclusive: u32,
         signature: Signature,
-        is_vote: bool,
         transaction: VersionedTransaction,
         loaded_addresses: Option<LoadedAddresses>,
     }
@@ -375,7 +360,6 @@ pub mod test {
             completed_data_set_starting_shred_index: u32,
             completed_data_set_ending_shred_index_exclusive: u32,
             signature: &Signature,
-            is_vote: bool,
             transaction: &VersionedTransaction,
             loaded_addresses: Option<&LoadedAddresses>,
         ) {
@@ -387,7 +371,6 @@ pub mod test {
                     completed_data_set_starting_shred_index,
                     completed_data_set_ending_shred_index_exclusive,
                     signature: *signature,
-                    is_vote,
                     transaction: transaction.clone(),
                     loaded_addresses: loaded_addresses.cloned(),
                 });
@@ -450,24 +433,6 @@ pub mod test {
     }
 
     #[test]
-    fn test_is_simple_vote_transaction_paths() {
-        let vote_instruction =
-            Instruction::new_with_bytes(solana_sdk_ids::vote::ID, &[], Vec::new());
-        let non_vote_instruction =
-            Instruction::new_with_bytes(Pubkey::new_unique(), &[], Vec::new());
-
-        assert!(is_simple_vote_transaction(&legacy_transaction(
-            vote_instruction
-        )));
-        assert!(!is_simple_vote_transaction(&legacy_transaction(
-            non_vote_instruction
-        )));
-        assert!(!is_simple_vote_transaction(&versioned_v0_transaction(
-            Instruction::new_with_bytes(solana_sdk_ids::vote::ID, &[], Vec::new()),
-        )));
-    }
-
-    #[test]
     fn test_load_transaction_addresses_returns_no_lookups_without_lookups() {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
 
@@ -503,7 +468,7 @@ pub mod test {
             &[],
             Vec::new(),
         ));
-        let legacy_non_vote_tx = legacy_transaction(Instruction::new_with_bytes(
+        let legacy_tx = legacy_transaction(Instruction::new_with_bytes(
             Pubkey::new_unique(),
             &[],
             Vec::new(),
@@ -514,11 +479,7 @@ pub mod test {
         };
         let entries = vec![
             next_versioned_entry(&Hash::default(), 1, vec![legacy_vote_tx.clone()]),
-            next_versioned_entry(
-                &Hash::new_unique(),
-                1,
-                vec![legacy_non_vote_tx.clone(), unsigned_tx],
-            ),
+            next_versioned_entry(&Hash::new_unique(), 1, vec![legacy_tx.clone(), unsigned_tx]),
         ];
         let mut stats = DeshredBatchStats::default();
 
@@ -541,14 +502,12 @@ pub mod test {
             9
         );
         assert_eq!(notifications[0].signature, legacy_vote_tx.signatures[0]);
-        assert!(notifications[0].is_vote);
         assert_eq!(notifications[1].completed_data_set_starting_shred_index, 7);
         assert_eq!(
             notifications[1].completed_data_set_ending_shred_index_exclusive,
             9
         );
-        assert_eq!(notifications[1].signature, legacy_non_vote_tx.signatures[0]);
-        assert!(!notifications[1].is_vote);
+        assert_eq!(notifications[1].signature, legacy_tx.signatures[0]);
         assert!(
             notifications
                 .iter()
@@ -664,7 +623,7 @@ pub mod test {
         let mut shreds = make_marker_shreds(
             VersionedBlockMarker::from_block_header(BlockHeaderV1 {
                 parent_slot: 11,
-                parent_block_id: Hash::new_unique(),
+                parent_block_id: BlockId::new_unique(),
             }),
             0,
         );
@@ -760,6 +719,81 @@ pub mod test {
                 && notification.completed_data_set_ending_shred_index_exclusive
                     == completed_data_set.indices.end
         }));
+    }
+
+    #[test]
+    fn test_deshred_addresses_require_a_valid_message() {
+        use {
+            solana_account::AccountSharedData,
+            solana_address_lookup_table_interface::{
+                program,
+                state::{AddressLookupTable, LookupTableMeta},
+            },
+            solana_instruction::AccountMeta,
+            solana_message::AddressLookupTableAccount,
+            solana_runtime::{bank::SlotLeader, genesis_utils::create_genesis_config},
+        };
+
+        let (parent, _forks) =
+            Bank::new_with_bank_forks_for_tests(&create_genesis_config(1_000_000).genesis_config);
+        let bank = Bank::new_from_parent(parent, SlotLeader::default(), 1);
+        let address = Pubkey::new_unique();
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![address],
+        };
+        let data = AddressLookupTable {
+            meta: LookupTableMeta::default(),
+            addresses: table.addresses.as_slice().into(),
+        }
+        .serialize_for_tests()
+        .unwrap();
+        bank.store_account(
+            &table.key,
+            &AccountSharedData::new_with_data(1, data, &program::id()),
+        );
+
+        let payer = Keypair::new();
+        let instruction = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[],
+            vec![AccountMeta::new(address, false)],
+        );
+        let mut message =
+            v0::Message::try_compile(&payer.pubkey(), &[instruction], &[table], Hash::default())
+                .unwrap();
+        let sign = |message| {
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap()
+        };
+        let valid = sign(message.clone());
+        message.header.num_readonly_signed_accounts = 1;
+        let invalid = sign(message);
+        let entries = [next_versioned_entry(
+            &Hash::default(),
+            1,
+            vec![valid, invalid.clone()],
+        )];
+        let notifier = TestDeshredTransactionNotifier::default();
+        let mut stats = DeshredBatchStats::default();
+        CompletedDataSetsService::notify_deshred_transactions_for_completed_data_set(
+            1,
+            0,
+            1,
+            &entries,
+            Some(&notifier),
+            Some(&bank),
+            &mut stats,
+        );
+
+        let notifications = notifier.notifications.lock().unwrap();
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(
+            notifications[0].loaded_addresses.as_ref().unwrap().writable,
+            [address]
+        );
+        assert_eq!(notifications[1].transaction, invalid);
+        assert!(notifications[1].loaded_addresses.is_none());
+        assert_eq!((stats.lut_transactions, stats.lut_failures), (1, 1));
     }
 
     #[test]

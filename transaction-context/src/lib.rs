@@ -17,13 +17,14 @@ pub const MAX_ACCOUNTS_PER_TRANSACTION: usize = 256;
 pub const MAX_ACCOUNTS_PER_INSTRUCTION: usize = 255;
 pub const MAX_INSTRUCTION_DATA_LEN: usize = 10 * 1024;
 pub const MAX_ACCOUNT_DATA_LEN: u64 = 10 * 1024 * 1024;
-// Note: With virtual_address_space_adjustments programs can grow accounts
-// faster than they intend to, because the AccessViolationHandler might grow
+// Note: Programs can grow accounts faster than they intend to,
+// because the access violation handler might grow
 // an account up to MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION at once.
 pub const MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION: i64 = MAX_ACCOUNT_DATA_LEN as i64 * 2;
 pub const MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION: usize = 10 * 1_024;
 // Maximum cross-program invocation and instructions per transaction
 pub const MAX_INSTRUCTION_TRACE_LENGTH: usize = 64;
+pub const DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT: u32 = 200_000;
 
 #[cfg(test)]
 static_assertions::const_assert_eq!(

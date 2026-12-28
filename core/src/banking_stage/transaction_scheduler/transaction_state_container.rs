@@ -295,8 +295,15 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
         priority: u64,
         cost: u64,
     ) -> bool {
-        let priority_id =
-            self.insert_map_only(TransactionState::new(transaction, max_age, priority, cost));
+        let priority_id = self.insert_map_only(TransactionState::new(
+            transaction,
+            max_age,
+            priority,
+            solana_cost_model::transaction_cost::TrackedCost {
+                cost,
+                ..solana_cost_model::transaction_cost::TrackedCost::default()
+            },
+        ));
 
         self.push_ids_into_queue(std::iter::once(priority_id)) > 0
     }
@@ -330,13 +337,17 @@ mod tests {
     use {
         super::*,
         crate::banking_stage::scheduler_messages::MaxAge,
+        agave_feature_set::FeatureSet,
         agave_transaction_view::transaction_view::SanitizedTransactionView,
         solana_compute_budget_interface::ComputeBudgetInstruction,
+        solana_cost_model::transaction_cost::TrackedCost,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
         solana_perf::packet::BytesPacket,
-        solana_runtime_transaction::sanitize_config::sanitize_config,
+        solana_runtime_transaction::transaction_limits::{
+            AccountLockLimitSource, TransactionAccountLockLimits,
+        },
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{
@@ -349,7 +360,12 @@ mod tests {
     /// Returns (transaction_ttl, priority, cost)
     fn test_transaction(
         priority: u64,
-    ) -> (RuntimeTransaction<SanitizedTransaction>, MaxAge, u64, u64) {
+    ) -> (
+        RuntimeTransaction<SanitizedTransaction>,
+        MaxAge,
+        u64,
+        TrackedCost,
+    ) {
         let from_keypair = Keypair::new();
         let ixs = vec![
             system_instruction::transfer(&from_keypair.pubkey(), &solana_pubkey::new_rand(), 1),
@@ -362,7 +378,15 @@ mod tests {
             Hash::default(),
         ));
         const TEST_TRANSACTION_COST: u64 = 5000;
-        (tx, MaxAge::MAX, priority, TEST_TRANSACTION_COST)
+        (
+            tx,
+            MaxAge::MAX,
+            priority,
+            TrackedCost {
+                cost: TEST_TRANSACTION_COST,
+                ..TrackedCost::default()
+            },
+        )
     }
 
     fn push_to_container(
@@ -371,7 +395,7 @@ mod tests {
     ) {
         for priority in 0..num as u64 {
             let (transaction, max_age, priority, cost) = test_transaction(priority);
-            container.insert_new_transaction(transaction, max_age, priority, cost);
+            container.insert_new_transaction(transaction, max_age, priority, cost.cost);
         }
     }
 
@@ -479,18 +503,19 @@ mod tests {
 
         let reserved_addresses = HashSet::default();
         let packet_parser = |data, priority, cost| {
-            let view =
-                SanitizedTransactionView::try_new_sanitized(data, &sanitize_config()).unwrap();
+            let view = SanitizedTransactionView::try_new_sanitized(data).unwrap();
             let view = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
                 view,
                 MessageHash::Compute,
-                None,
             )
             .unwrap();
             let view = RuntimeTransaction::<ResolvedTransactionView<_>>::try_new(
                 view,
                 None,
                 &reserved_addresses,
+                TransactionAccountLockLimits::new(AccountLockLimitSource::Features(
+                    &FeatureSet::all_enabled(),
+                )),
             )
             .unwrap();
 
@@ -550,7 +575,7 @@ mod tests {
         let mut container = TransactionStateContainer::with_capacity(8);
         for priority in [5, 10, 5, 1] {
             let (transaction, max_age, priority, cost) = test_transaction(priority);
-            container.insert_new_transaction(transaction, max_age, priority, cost);
+            container.insert_new_transaction(transaction, max_age, priority, cost.cost);
         }
 
         let seen_priorities: Vec<_> = container.recheck_iter(None).map(|id| id.priority).collect();
@@ -571,7 +596,7 @@ mod tests {
         let mut container = TransactionStateContainer::with_capacity(4);
         for priority in [10, 5] {
             let (transaction, max_age, priority, cost) = test_transaction(priority);
-            container.insert_new_transaction(transaction, max_age, priority, cost);
+            container.insert_new_transaction(transaction, max_age, priority, cost.cost);
         }
 
         // Walk the full iterator and remember the last (lowest) cursor.
@@ -596,7 +621,7 @@ mod tests {
         let mut container = TransactionStateContainer::with_capacity(4);
         for priority in [7, 3] {
             let (transaction, max_age, priority, cost) = test_transaction(priority);
-            container.insert_new_transaction(transaction, max_age, priority, cost);
+            container.insert_new_transaction(transaction, max_age, priority, cost.cost);
         }
 
         let (highest, lowest) = (

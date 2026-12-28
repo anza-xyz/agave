@@ -4,6 +4,7 @@ use {
         IoUring, cqueue, squeue,
         types::{SubmitArgs, Timespec},
     },
+    log::error,
     smallvec::{SmallVec, smallvec},
     std::{io, os::fd::RawFd, time::Duration},
 };
@@ -31,6 +32,9 @@ pub trait RingAccess {
 }
 
 /// An io_uring instance.
+///
+/// On drop, the ring waits for the operations in flight to prevent kernel writes into freed
+/// memory of the operations, the context or the owner. If the wait fails, the process aborts.
 pub struct Ring<T, E: RingOp<T>> {
     ring: IoUring,
     entries: FixedSlab<E>,
@@ -125,17 +129,20 @@ impl<T, E: RingOp<T>> Ring<T, E> {
         let mut new_entries = smallvec![];
         while let Some(cqe) = completion.next() {
             let completed_key = cqe.user_data() as usize;
-            let entry = self.entries.get_mut(completed_key).unwrap();
-            let result = entry.result(cqe.result());
             let mut comp_ctx = Completion {
                 context: &mut self.context,
                 new_entries,
             };
-            let res = entry.complete(&mut comp_ctx, result);
-            if !cqueue::more(cqe.flags()) {
-                self.entries.remove(completed_key);
-            }
-            res?;
+            // Remove entries without follow-up CQEs before `complete` can panic.
+            let mut removed;
+            let entry = if cqueue::more(cqe.flags()) {
+                self.entries.get_mut(completed_key).unwrap()
+            } else {
+                removed = self.entries.remove(completed_key);
+                &mut removed
+            };
+            let result = entry.result(cqe.result());
+            entry.complete(&mut comp_ctx, result)?;
             new_entries = std::mem::take(&mut comp_ctx.new_entries);
             if !new_entries.is_empty() {
                 completion.sync();
@@ -153,26 +160,62 @@ impl<T, E: RingOp<T>> Ring<T, E> {
     /// Drains the ring.
     ///
     /// This will submit all pending operations to the kernel and process all
-    /// completions until the ring is empty.
+    /// completions until the ring is empty. The drain continues after an operation error and
+    /// returns the first error after the ring is empty.
     pub fn drain(&mut self) -> io::Result<()> {
+        let mut first_err = None;
         loop {
-            self.process_completions()?;
+            if let Err(err) = self.process_completions() {
+                first_err.get_or_insert(err);
+                continue;
+            }
 
             if self.entries.is_empty() {
                 break;
             }
-
-            match self.ring.submitter().submit_with_args(
-                1,
-                &SubmitArgs::new().timespec(&Timespec::from(Duration::from_millis(10))),
-            ) {
-                Ok(_) => {}
-                Err(e) if e.raw_os_error() == Some(libc::ETIME) => {}
-                Err(e) => return Err(e),
-            }
+            self.submit_and_wait_for_any()?;
         }
 
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Waits for the operations in flight and drops them without [RingOp::complete].
+    fn reap(&mut self) -> io::Result<()> {
+        while !self.entries.is_empty() {
+            self.submit_and_wait_for_any()?;
+            for cqe in self.ring.completion() {
+                if !cqueue::more(cqe.flags()) {
+                    self.entries.remove(cqe.user_data() as usize);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Submits pending operations and waits a short time for a completion.
+    fn submit_and_wait_for_any(&mut self) -> io::Result<()> {
+        let timeout = Timespec::from(Duration::from_millis(10));
+        let args = SubmitArgs::new().timespec(&timeout);
+        // The caller processes completions and waits again after a temporary error.
+        if let Err(e) = self.ring.submitter().submit_with_args(1, &args)
+            && !matches!(
+                e.raw_os_error(),
+                Some(libc::ETIME | libc::EINTR | libc::EAGAIN | libc::EBUSY)
+            )
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl<T, E: RingOp<T>> Drop for Ring<T, E> {
+    fn drop(&mut self) {
+        // Abort on failure, because the kernel can still write into buffers of ops in flight.
+        if let Err(err) = self.reap() {
+            error!("drop failed, {} ops in flight: {err}", self.entries.len());
+            std::process::abort();
+        }
     }
 }
 
@@ -223,15 +266,19 @@ impl<T, E: RingOp<T>> RingAccess for Ring<T, E> {
     ///
     /// See also [Ring::submit].
     fn push(&mut self, op: E) -> io::Result<()> {
+        // Make room in both `entries` and the submission queue, so both update together.
         loop {
             self.process_completions()?;
 
-            if !self.entries.is_full() {
+            if self.entries.is_full() {
+                // if the entries slab is full, we need to submit and poll
+                // completions to make room
+                self.submit_and_wait(1, None)?;
+            } else if self.ring.submission().is_full() {
+                self.submit()?;
+            } else {
                 break;
             }
-            // if the entries slab is full, we need to submit and poll
-            // completions to make room
-            self.submit_and_wait(1, None)?;
         }
         let key = self.entries.insert(op);
         let entry = self.entries.get_mut(key).unwrap().entry();
@@ -239,10 +286,8 @@ impl<T, E: RingOp<T>> RingAccess for Ring<T, E> {
         // Safety: the entry is stored in self.entries and guaranteed to be valid for the lifetime
         // of the operation. E implementations must still ensure that the entry
         // remains valid until the last E::complete call.
-        while unsafe { self.ring.submission().push(&entry) }.is_err() {
-            self.submit()?;
-            self.process_completions()?;
-        }
+        unsafe { self.ring.submission().push(&entry) }
+            .expect("the submission queue must still have the room made above");
 
         Ok(())
     }
@@ -267,5 +312,76 @@ impl<T, E: RingOp<T>> RingAccess for Completion<'_, T, E> {
     fn push(&mut self, op: E) -> io::Result<()> {
         self.new_entries.push(op);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        io_uring::opcode,
+        std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    type OnComplete = fn() -> io::Result<()>;
+
+    /// Counts its completion in the ring context, then runs its `OnComplete`
+    struct NopOp(OnComplete);
+
+    impl RingOp<Arc<AtomicUsize>> for NopOp {
+        fn entry(&mut self) -> squeue::Entry {
+            opcode::Nop::new().build()
+        }
+
+        fn complete(
+            &mut self,
+            ctx: &mut Completion<Arc<AtomicUsize>, Self>,
+            _: io::Result<i32>,
+        ) -> io::Result<()> {
+            ctx.context().fetch_add(1, Ordering::Relaxed);
+            (self.0)()
+        }
+    }
+
+    fn new_ring(ops: &[OnComplete]) -> (Ring<Arc<AtomicUsize>, NopOp>, Arc<AtomicUsize>) {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut ring = Ring::new(IoUring::new(4).unwrap(), Arc::clone(&completed));
+        for &op in ops {
+            ring.push(NopOp(op)).unwrap();
+        }
+        (ring, completed)
+    }
+
+    #[test]
+    fn test_drop_reaps_unsubmitted_op_without_complete() {
+        let (ring, completed) = new_ring(&[|| Ok(())]);
+        drop(ring);
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_push_error_leaves_no_unsubmitted_entry() {
+        let fail: OnComplete = || Err(io::Error::other("op failed"));
+        let (mut ring, completed) = new_ring(&[fail; 4]);
+        assert!(ring.push(NopOp(|| Ok(()))).is_err());
+        assert!(ring.drain().is_err());
+        assert_eq!(completed.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn test_drain_continues_past_op_error() {
+        let (mut ring, completed) = new_ring(&[|| Err(io::Error::other("op failed")), || Ok(())]);
+        assert!(ring.drain().is_err());
+        assert_eq!(completed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "op panicked")]
+    fn test_drop_after_panic_in_complete() {
+        let (mut ring, _) = new_ring(&[|| panic!("op panicked"), || Ok(())]);
+        ring.drain().unwrap();
     }
 }

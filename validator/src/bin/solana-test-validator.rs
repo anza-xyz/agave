@@ -9,13 +9,11 @@ use {
     itertools::Itertools,
     log::*,
     solana_account::AccountSharedData,
-    solana_accounts_db::accounts_index::{AccountIndex, AccountSecondaryIndexes},
     solana_clap_utils::{
         input_parsers::{pubkey_of, pubkeys_of},
         input_validators::normalize_to_url_if_moniker,
     },
     solana_clock::Slot,
-    solana_core::consensus::tower_storage::FileTowerStorage,
     solana_epoch_schedule::EpochSchedule,
     solana_faucet::faucet::{Faucet, run_faucet},
     solana_inflation::Inflation,
@@ -77,22 +75,6 @@ fn main() {
     let ledger_path = value_t_or_exit!(matches, "ledger_path", PathBuf);
     let reset_ledger = matches.is_present("reset");
 
-    let indexes: HashSet<AccountIndex> = matches
-        .values_of("account_indexes")
-        .unwrap_or_default()
-        .map(|value| match value {
-            "program-id" => AccountIndex::ProgramId,
-            "spl-token-mint" => AccountIndex::SplTokenMint,
-            "spl-token-owner" => AccountIndex::SplTokenOwner,
-            _ => unreachable!(),
-        })
-        .collect();
-
-    let account_indexes = AccountSecondaryIndexes {
-        keys: None,
-        indexes,
-    };
-
     if !ledger_path.exists() {
         fs::create_dir(&ledger_path).unwrap_or_else(|err| {
             println!(
@@ -126,7 +108,7 @@ fn main() {
         );
 
         let _ = fs::remove_file(&validator_log_symlink);
-        symlink::symlink_file(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
+        agave_fs::symlink(&validator_log_with_timestamp, &validator_log_symlink).unwrap();
 
         Some(ledger_path.join(validator_log_with_timestamp))
     } else {
@@ -146,6 +128,13 @@ fn main() {
     info!("{} {}", crate_name!(), solana_version::version!());
     info!("Starting validator with: {:#?}", std::env::args_os());
     solana_core::validator::report_target_features();
+
+    if matches.is_present("account_indexes") {
+        warn!(
+            "--account-index is deprecated. RPC methods using secondary account indexes have been \
+             removed, rendering this arg useless."
+        );
+    }
 
     // TODO: Ideally test-validator should *only* allow private addresses.
     let socket_addr_space = SocketAddrSpace::new(/*allow_private_addr=*/ true);
@@ -386,12 +375,6 @@ fn main() {
     });
 
     let features_to_deactivate = pubkeys_of(&matches, "deactivate_feature").unwrap_or_default();
-    if matches.is_present("alpenglow") {
-        println!(
-            "Warning: --alpenglow is deprecated to be removed in a future release, \
-             solana-test-validator will always run alpenglow"
-        );
-    }
 
     if TestValidatorGenesis::ledger_exists(&ledger_path) {
         for (name, long) in &[
@@ -436,7 +419,6 @@ fn main() {
         value_t!(matches, "transaction_account_lock_limit", usize).ok();
     genesis.enable_scheduler_bindings = matches.is_present("enable_scheduler_bindings");
 
-    let tower_storage = Arc::new(FileTowerStorage::new(ledger_path.clone()));
     let vote_history_storage = Arc::new(FileVoteHistoryStorage::new(ledger_path.clone()));
 
     let admin_service_post_init = genesis.admin_rpc_service_post_init.clone();
@@ -458,8 +440,8 @@ fn main() {
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs: genesis.authorized_voter_keypairs.clone(),
             staked_nodes_overrides: genesis.staked_nodes_overrides.clone(),
+            block_user_agent_override: genesis.block_user_agent_override.clone(),
             post_init: admin_service_post_init,
-            tower_storage: tower_storage.clone(),
             vote_history_storage: vote_history_storage.clone(),
             rpc_to_plugin_manager_sender,
         },
@@ -494,10 +476,9 @@ fn main() {
 
     genesis
         .ledger_path(&ledger_path)
-        .tower_storage(tower_storage)
         .add_account(
             faucet_pubkey,
-            AccountSharedData::new(faucet_lamports, 0, &system_program::id()),
+            AccountSharedData::empty(faucet_lamports, &system_program::id()),
         )
         .pubsub_config(pub_sub_config)
         .rpc_port(rpc_port)
@@ -518,7 +499,6 @@ fn main() {
         enable_extended_tx_metadata_storage: true,
         rpc_bigtable_config,
         faucet_addr: Some(faucet_addr),
-        account_indexes,
         ..JsonRpcConfig::default_for_test()
     });
 

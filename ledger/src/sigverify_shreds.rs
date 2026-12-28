@@ -1,11 +1,13 @@
 #![allow(clippy::implicit_hasher)]
 use {
-    crate::shred,
-    rayon::prelude::*,
+    crate::{
+        blockstore_meta::BlockLocation,
+        shred::{self, Shred},
+    },
     solana_clock::Slot,
     solana_hash::Hash,
     solana_nohash_hasher::BuildNoHashHasher,
-    solana_perf::packet::{BytesPacket, PacketBatch},
+    solana_perf::packet::BytesPacket,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     std::{collections::HashMap, sync::RwLock},
@@ -17,56 +19,42 @@ pub type LruCache = lazy_lru::LruCache<(Signature, Pubkey, /*merkle root:*/ Hash
 
 pub type SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>;
 
+/// A sigverified shred sent to window service for insertion into blockstore.
+pub struct VerifiedShred {
+    pub shred: Shred,
+    pub is_repaired: bool,
+    pub location: BlockLocation,
+    pub merkle_root: Hash,
+}
+
+/// Verifies the leader signature of the shred in `packet` and returns its
+/// Merkle root if the signature is valid.
 #[must_use]
 pub fn verify_shred_cpu(
     packet: &BytesPacket,
     slot_leaders: &SlotPubkeys,
     cache: &RwLock<LruCache>,
-) -> bool {
+) -> Option<Hash> {
     if packet.meta().discard() {
-        return false;
+        return None;
     }
-    let Some(shred) = shred::layout::get_shred(packet) else {
-        return false;
-    };
-    let Some(slot) = shred::layout::get_slot(shred) else {
-        return false;
-    };
+    let shred = shred::layout::get_shred(packet)?;
+    let slot = shred::layout::get_slot(shred)?;
     trace!("slot {slot}");
-    let Some(pubkey) = slot_leaders.get(&slot) else {
-        return false;
-    };
-    let Some(signature) = shred::layout::get_signature(shred) else {
-        return false;
-    };
+    let pubkey = slot_leaders.get(&slot)?;
+    let signature = shred::layout::get_signature(shred)?;
     trace!("signature {signature}");
-    let Some(data) = shred::layout::get_merkle_root(shred) else {
-        return false;
-    };
+    let merkle_root = shred::layout::get_merkle_root(shred)?;
 
-    let key = (signature, *pubkey, data);
+    let key = (signature, *pubkey, merkle_root);
     if cache.read().unwrap().get(&key).is_some() {
-        true
+        Some(merkle_root)
     } else if key.0.verify(key.1.as_ref(), key.2.as_ref()) {
         cache.write().unwrap().put(key, ());
-        true
+        Some(merkle_root)
     } else {
-        false
+        None
     }
-}
-
-pub fn par_verify_shreds(
-    batches: &mut [PacketBatch],
-    slot_leaders: &SlotPubkeys,
-    cache: &RwLock<LruCache>,
-) {
-    batches.par_iter_mut().for_each(|batch| {
-        batch.par_iter_mut().for_each(|packet| {
-            if !packet.meta().discard() && !verify_shred_cpu(packet, slot_leaders, cache) {
-                packet.meta_mut().set_discard(true);
-            }
-        });
-    });
 }
 
 #[cfg(test)]
@@ -97,40 +85,45 @@ mod tests {
             shred::{ProcessShredsStats, Shred},
             shredder::Shredder,
         },
-        assert_matches::assert_matches,
+        agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
         itertools::Itertools,
         rand::{Rng, seq::SliceRandom},
-        rayon::{ThreadPool, ThreadPoolBuilder},
         solana_entry::entry::Entry,
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_perf::packet::BytesPacketBatch,
+        solana_perf::packet::{BytesPacketBatch, PacketBatch},
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
         solana_transaction::Transaction,
-        std::iter::{once, repeat_with},
+        std::{
+            assert_matches,
+            iter::{once, repeat_with},
+        },
         test_case::test_case,
     };
 
-    fn verify_shreds(
-        thread_pool: &ThreadPool,
+    fn verify_batches(
         batches: &mut [PacketBatch],
         slot_leaders: &SlotPubkeys,
         cache: &RwLock<LruCache>,
     ) {
-        thread_pool.install(|| {
-            par_verify_shreds(batches, slot_leaders, cache);
-        });
+        for batch in batches {
+            for packet in batch.iter_mut() {
+                if !packet.meta().discard()
+                    && verify_shred_cpu(packet, slot_leaders, cache).is_none()
+                {
+                    packet.meta_mut().set_discard(true);
+                }
+            }
+        }
     }
 
-    fn sign_shreds(thread_pool: &ThreadPool, keypair: &Keypair, batches: &mut [PacketBatch]) {
-        thread_pool.install(|| {
-            batches.par_iter_mut().for_each(|batch| {
-                batch
-                    .par_iter_mut()
-                    .for_each(|p| sign_shred_cpu(keypair, p));
-            });
-        });
+    fn sign_shreds(keypair: &Keypair, batches: &mut [PacketBatch]) {
+        for batch in batches {
+            for packet in batch.iter_mut() {
+                sign_shred_cpu(keypair, packet);
+            }
+        }
     }
 
     fn run_test_sigverify_shred_cpu(slot: Slot) {
@@ -153,14 +146,14 @@ mod tests {
         let packet = shred.payload().to_bytes_packet(None);
 
         let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
-        assert!(verify_shred_cpu(&packet, &leader_slots, &cache));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_some());
 
         let wrong_keypair = Keypair::new();
         let leader_slots: SlotPubkeys = [(slot, wrong_keypair.pubkey())].into_iter().collect();
-        assert!(!verify_shred_cpu(&packet, &leader_slots, &cache));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_none());
 
         let leader_slots: SlotPubkeys = HashMap::default();
-        assert!(!verify_shred_cpu(&packet, &leader_slots, &cache));
+        assert!(verify_shred_cpu(&packet, &leader_slots, &cache).is_none());
     }
 
     #[test]
@@ -168,124 +161,7 @@ mod tests {
         run_test_sigverify_shred_cpu(0xdead_c0de);
     }
 
-    fn run_test_sigverify_shreds_cpu(thread_pool: &ThreadPool, slot: Slot) {
-        agave_logger::setup();
-        let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
-        let keypair = Keypair::new();
-
-        let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| !packet.meta().discard())
-        );
-
-        let wrong_keypair = Keypair::new();
-        let leader_slots: SlotPubkeys = [(slot, wrong_keypair.pubkey())].into_iter().collect();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-
-        let leader_slots: SlotPubkeys = HashMap::default();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        let leader_slots: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
-        batches[0].iter_mut().for_each(|packet_ref| {
-            packet_ref.copy_from_slice(&[]);
-            packet_ref.meta_mut().size = 0;
-        });
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-    }
-
-    #[test]
-    fn test_sigverify_shreds_cpu() {
-        let thread_pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        run_test_sigverify_shreds_cpu(&thread_pool, 0xdead_c0de);
-    }
-
-    fn run_test_sigverify_shreds(thread_pool: &ThreadPool, slot: Slot) {
-        agave_logger::setup();
-        let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
-
-        let keypair = Keypair::new();
-        let leader_slots: SlotPubkeys = [(u64::MAX, Pubkey::default()), (slot, keypair.pubkey())]
-            .into_iter()
-            .collect();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| !packet.meta().discard())
-        );
-
-        let wrong_keypair = Keypair::new();
-        let leader_slots: SlotPubkeys = [
-            (u64::MAX, Pubkey::default()),
-            (slot, wrong_keypair.pubkey()),
-        ]
-        .into_iter()
-        .collect();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-
-        let leader_slots: SlotPubkeys = [(u64::MAX, Pubkey::default())].into_iter().collect();
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-
-        let mut batches = [make_packet_batch(&keypair, slot)];
-        batches[0].iter_mut().for_each(|packet_ref| {
-            packet_ref.copy_from_slice(&[]);
-            packet_ref.meta_mut().size = 0;
-        });
-        let leader_slots: SlotPubkeys = [(u64::MAX, Pubkey::default()), (slot, keypair.pubkey())]
-            .into_iter()
-            .collect();
-        verify_shreds(thread_pool, &mut batches, &leader_slots, &cache);
-        assert!(
-            batches
-                .iter()
-                .flatten()
-                .all(|packet| packet.meta().discard())
-        );
-    }
-
-    fn make_packet_batch(keypair: &Keypair, slot: u64) -> PacketBatch {
+    fn make_packet_batch(keypair: &Keypair, slot: Slot) -> PacketBatch {
         let shredder = Shredder::new(slot, slot.saturating_sub(1), 0, 0).unwrap();
         let (shreds, _) = shredder.entries_to_merkle_shreds_for_tests(
             keypair,
@@ -304,9 +180,40 @@ mod tests {
     }
 
     #[test]
-    fn test_sigverify_shreds() {
-        let thread_pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        run_test_sigverify_shreds(&thread_pool, 0xdead_c0de);
+    fn test_verify_batches_missing_slot_leader() {
+        let slot = 0xdead_c0de;
+        let keypair = Keypair::new();
+        let cache = RwLock::new(LruCache::new(128));
+
+        let mut batches = [make_packet_batch(&keypair, slot)];
+        assert!(!batches[0].is_empty());
+
+        let leaders: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
+        verify_batches(&mut batches, &leaders, &cache);
+        assert!(batches.iter().flatten().all(|p| !p.meta().discard()));
+
+        let mut batches = [make_packet_batch(&keypair, slot)];
+        verify_batches(&mut batches, &SlotPubkeys::default(), &cache);
+        assert!(batches.iter().flatten().all(|p| p.meta().discard()));
+    }
+
+    #[test]
+    fn test_verify_batches_zero_size_packets() {
+        let slot = 0xdead_c0de;
+        let keypair = Keypair::new();
+        let cache = RwLock::new(LruCache::new(128));
+        let leaders: SlotPubkeys = [(slot, keypair.pubkey())].into_iter().collect();
+
+        let mut batches = [make_packet_batch(&keypair, slot)];
+        assert!(!batches[0].is_empty());
+
+        for packet in batches[0].iter_mut() {
+            packet.copy_from_slice(&[]);
+            packet.meta_mut().size = 0;
+        }
+
+        verify_batches(&mut batches, &leaders, &cache);
+        assert!(batches.iter().flatten().all(|p| p.meta().discard()));
     }
 
     fn make_transaction<R: Rng>(rng: &mut R) -> Transaction {
@@ -348,6 +255,8 @@ mod tests {
             .flat_map(|(&slot, keypair)| {
                 let parent_slot = slot - rng.random::<u16>().max(1) as Slot;
                 let num_entries = rng.random_range(64..128);
+                let next_shred_index = rng.random_range(0..83) * DATA_SHREDS_PER_FEC_BLOCK as u32;
+                let next_code_index = next_shred_index;
                 Shredder::new(
                     slot,
                     parent_slot,
@@ -360,8 +269,8 @@ mod tests {
                     &make_entries(rng, num_entries),
                     is_last_in_slot,
                     Hash::new_from_array(rng.random()), // chained_merkle_root
-                    rng.random_range(0..2671),          // next_shred_index
-                    rng.random_range(0..2781),          // next_code_index
+                    next_shred_index,
+                    next_code_index,
                     &mut ProcessShredsStats::default(),
                 )
                 .into_iter()
@@ -409,7 +318,6 @@ mod tests {
     fn test_verify_shreds_fuzz(is_last_in_slot: bool) {
         let mut rng = rand::rng();
         let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
-        let thread_pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let keypairs = repeat_with(|| rng.random_range(169_367_809..169_906_789))
             .map(|slot| (slot, Keypair::new()))
             .take(3)
@@ -421,7 +329,7 @@ mod tests {
             .chain(once((Slot::MAX, Pubkey::default())))
             .collect();
         let mut packets = make_packets(&mut rng, &shreds);
-        verify_shreds(&thread_pool, &mut packets, &pubkeys, &cache);
+        verify_batches(&mut packets, &pubkeys, &cache);
         assert!(
             packets
                 .iter()
@@ -444,7 +352,7 @@ mod tests {
                     .collect::<Vec<bool>>()
             })
             .collect::<Vec<_>>();
-        verify_shreds(&thread_pool, &mut packets, &pubkeys, &cache);
+        verify_batches(&mut packets, &pubkeys, &cache);
         assert!(
             packets
                 .iter()
@@ -463,7 +371,6 @@ mod tests {
     fn test_sign_shreds(is_last_in_slot: bool) {
         let mut rng = rand::rng();
         let cache = RwLock::new(LruCache::new(/*capacity:*/ 128));
-        let thread_pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let shreds = {
             let keypairs = repeat_with(|| rng.random_range(169_367_809..169_906_789))
                 .map(|slot| (slot, Keypair::new()))
@@ -483,7 +390,7 @@ mod tests {
         };
         let mut packets = make_packets(&mut rng, &shreds);
         // Assert that initially all signatures are invalid.
-        verify_shreds(&thread_pool, &mut packets, &pubkeys, &cache);
+        verify_batches(&mut packets, &pubkeys, &cache);
         assert!(
             packets
                 .iter()
@@ -496,8 +403,8 @@ mod tests {
                 .iter_mut()
                 .for_each(|packet| packet.meta_mut().set_discard(false));
         });
-        sign_shreds(&thread_pool, &keypair, &mut packets);
-        verify_shreds(&thread_pool, &mut packets, &pubkeys, &cache);
+        sign_shreds(&keypair, &mut packets);
+        verify_batches(&mut packets, &pubkeys, &cache);
         assert!(
             packets
                 .iter()

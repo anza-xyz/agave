@@ -1,5 +1,3 @@
-#![cfg(feature = "ffi")]
-
 //! Gossip conformance tests and fixture generation.
 
 mod fixtures;

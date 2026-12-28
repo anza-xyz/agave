@@ -24,6 +24,7 @@ solana-pubkey = { workspace = true, default-features = false }
 solana-sdk-ids = { workspace = true }
 
 [dev-dependencies]
+agave-reserved-account-keys = { path = ".", features = ["agave-unstable-api"] }
 solana-message = { workspace = true }
 solana-pubkey = { workspace = true, default-features = false, features = ["std"] }
 solana-sysvar = { workspace = true }

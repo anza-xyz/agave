@@ -105,19 +105,20 @@ pub fn load_genesis_accounts(file: &str, genesis_config: &mut GenesisConfig) -> 
             ))
         })?;
 
-        let mut account = AccountSharedData::new(account_details.balance, 0, &owner_program_id);
-        if account_details.data != "~" {
-            account.set_data_from_slice(
-                &BASE64_STANDARD
-                    .decode(account_details.data.as_str())
-                    .map_err(|err| {
-                        io::Error::other(format!(
-                            "Invalid account data: {}: {:?}",
-                            account_details.data, err
-                        ))
-                    })?,
-            );
-        }
+        let data = if account_details.data == "~" {
+            vec![]
+        } else {
+            BASE64_STANDARD
+                .decode(account_details.data.as_str())
+                .map_err(|err| {
+                    io::Error::other(format!(
+                        "Invalid account data: {}: {:?}",
+                        account_details.data, err
+                    ))
+                })?
+        };
+        let mut account =
+            AccountSharedData::new_with_data(account_details.balance, data, &owner_program_id);
         account.set_executable(account_details.executable);
         lamports += account.lamports();
         genesis_config.add_account(pubkey, account);
@@ -270,7 +271,7 @@ fn add_validator_accounts(
 
         genesis_config.add_account(
             *identity_pubkey,
-            AccountSharedData::new(lamports, 0, &system_program::id()),
+            AccountSharedData::empty(lamports, &system_program::id()),
         );
 
         let bls_pubkey_compressed_bytes = bls_pubkeys_iter
@@ -663,7 +664,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 .global(true)
                 .validator(is_url_or_moniker)
                 .help(
-                    "URL for Solana's JSON RPC or moniker (or their first letter): [mainnet-beta, \
+                    "URL for Solana's JSON RPC or moniker (or their first letter): [mainnet, \
                      testnet, devnet, localhost]. Used for cloning feature sets",
                 ),
         )
@@ -674,10 +675,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     if matches.is_present("lamports_per_byte_year") {
         eprintln!("lamports_per_byte_year is deprecated and will be removed in a future release");
     }
-    if matches.is_present("rent_exemption_threshold") {
+    if matches.occurrences_of("rent_exemption_threshold") > 0 {
         eprintln!("rent_exemption_threshold is deprecated and will be removed in a future release");
     }
-    if matches.is_present("rent_burn_percentage") {
+    if matches.occurrences_of("rent_burn_percentage") > 0 {
         eprintln!("rent_burn_percentage is deprecated and will be removed in a future release");
     }
 
@@ -820,7 +821,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 u64::from(value_t_or_exit!(matches, "faucet_lamports", NonZeroU64));
             genesis_config.add_account(
                 faucet_pubkey,
-                AccountSharedData::new(faucet_lamports, 0, &system_program::id()),
+                AccountSharedData::empty(faucet_lamports, &system_program::id()),
             );
             faucet_lamports
         })
@@ -909,7 +910,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                     data: program_data,
                     executable: true,
                     owner: loader,
-                    rent_epoch: 0,
+                    ..Account::default()
                 }),
             );
         }
@@ -945,13 +946,11 @@ fn main() -> Result<(), Box<dyn error::Error>> {
             program_data.extend_from_slice(&program_data_elf);
             genesis_config.add_account(
                 programdata_address,
-                AccountSharedData::from(Account {
-                    lamports: genesis_config.rent.minimum_balance(program_data.len()),
-                    data: program_data,
-                    owner: loader,
-                    executable: false,
-                    rent_epoch: 0,
-                }),
+                AccountSharedData::new_with_data(
+                    genesis_config.rent.minimum_balance(program_data.len()),
+                    program_data,
+                    &loader,
+                ),
             );
 
             let program_data = wincode::serialize(&UpgradeableLoaderState::Program {
@@ -965,7 +964,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                     data: program_data,
                     owner: loader,
                     executable: true,
-                    rent_epoch: 0,
+                    ..Account::default()
                 }),
             );
         }
@@ -988,7 +987,6 @@ mod tests {
     use {
         super::*,
         solana_bls_signatures::{Pubkey as BLSPubkey, keypair::Keypair as BLSKeypair},
-        solana_borsh::v1 as borsh1,
         solana_genesis_config::GenesisConfig,
         solana_stake_interface as stake,
         solana_vote_program::vote_state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
@@ -1488,8 +1486,7 @@ mod tests {
                 );
 
                 let stake_data = genesis_config.accounts[&stake_pk].data.clone();
-                let stake_state =
-                    borsh1::try_from_slice_unchecked::<StakeStateV2>(&stake_data).unwrap();
+                let stake_state = wincode::deserialize::<StakeStateV2>(&stake_data).unwrap();
                 assert!(
                     matches!(stake_state, StakeStateV2::Stake(_, _, _)),
                     "Expected StakeStateV2::Stake variant"
@@ -1500,9 +1497,9 @@ mod tests {
                     assert_eq!(meta.authorized.withdrawer, identity_pk);
 
                     assert_eq!(stake.delegation.voter_pubkey, vote_pk);
-                    let stake_account = AccountSharedData::new(
+                    let stake_account = AccountSharedData::new_with_data(
                         b64_account.stake_lamports,
-                        StakeStateV2::size_of(),
+                        vec![0; StakeStateV2::size_of()],
                         &stake::program::id(),
                     );
                     let rent_exempt_reserve =

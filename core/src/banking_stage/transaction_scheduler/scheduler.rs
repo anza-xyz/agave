@@ -8,6 +8,13 @@ use {
     std::num::Saturating,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SchedulingBudget {
+    pub compute_units: u64,
+    pub allocated_accounts_data_size: u64,
+    pub entry_bytes: u64,
+}
+
 pub(crate) trait Scheduler<Tx: TransactionWithMeta> {
     /// Schedule transactions from `container`.
     /// pre-graph and pre-lock filters may be passed to be applied
@@ -16,7 +23,7 @@ pub(crate) trait Scheduler<Tx: TransactionWithMeta> {
         &mut self,
         container: &mut S,
         slot: Slot,
-        budget: u64,
+        budget: SchedulingBudget,
     ) -> Result<SchedulingSummary, SchedulerError>;
 
     /// Returns true if any scheduled transactions have not yet been returned

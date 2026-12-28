@@ -10,15 +10,18 @@ use {
     solana_ledger::blockstore_options::AccessType,
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_program_runtime::{
+        abi::ABI,
         create_vm,
         invoke_context::{BpfAllocator, InvokeContext},
-        loaded_programs::ProgramRuntimeEnvironment,
         memory_context::MemoryContext,
-        program_cache_entry::{
-            DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry, ProgramCacheEntryType,
+        program_cache::{
+            DELAY_VISIBILITY_SLOT_OFFSET,
+            entry::{ProgramCacheEntry, ProgramCacheEntryType},
+            env::ProgramRuntimeEnvironment,
+            metrics::LoadProgramMetrics,
         },
-        program_metrics::LoadProgramMetrics,
-        serialization::serialize_parameters,
+        serialization::{SerializationResult, serialize_parameters},
+        vm::parrot_interpreter_enabled,
         with_mock_invoke_context,
     },
     solana_pubkey::Pubkey,
@@ -112,6 +115,7 @@ impl ProgramSubCommand for App<'_, '_> {
             .index(1);
 
         let load_genesis_config_arg = load_genesis_arg();
+        let accounts_db_config_args = accounts_db_args();
         let snapshot_config_args = snapshot_args();
 
         self.subcommand(
@@ -165,6 +169,7 @@ and the following fields are required
                         .default_value("0"),
                 )
                 .arg(&load_genesis_config_arg)
+                .args(&accounts_db_config_args)
                 .args(&snapshot_config_args)
                 .arg(
                     Arg::with_name("mode")
@@ -316,7 +321,11 @@ fn load_program<'a>(
     }
     .unwrap();
     #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
-    verified_executable.jit_compile().unwrap();
+    if solana_program_runtime::vm::parrot_jit_enabled() {
+        verified_executable.parrot_compile().unwrap();
+    } else if !parrot_interpreter_enabled() {
+        verified_executable.jit_compile().unwrap();
+    }
     unsafe {
         std::mem::transmute::<
             Executable<InvokeContext<'static, 'static>>,
@@ -378,7 +387,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             let pubkey = Pubkey::new_unique();
             transaction_accounts.push((
                 pubkey,
-                AccountSharedData::new(0, allocation_size, &Pubkey::new_unique()),
+                AccountSharedData::new_with_data(
+                    0,
+                    vec![0; allocation_size],
+                    &Pubkey::new_unique(),
+                ),
             ));
             instruction_accounts.push(InstructionAccount::new(0, false, true));
             vec![]
@@ -405,7 +418,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                     });
                     let data = account_info.data.unwrap_or_default();
                     let space = data.len();
-                    let account = if let Some(account) = bank.get_account_with_fixed_root(&pubkey) {
+                    let account = if let Some(account) = bank.get_account(&pubkey) {
                         let owner = *account.owner();
                         if bpf_loader_upgradeable::check_id(&owner)
                             && let Ok(UpgradeableLoaderState::Program {
@@ -413,19 +426,14 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                             }) = account.state()
                         {
                             debug!("Program data address {programdata_address}");
-                            if bank
-                                .get_account_with_fixed_root(&programdata_address)
-                                .is_some()
-                            {
+                            if bank.get_account(&programdata_address).is_some() {
                                 cached_account_keys.push(pubkey);
                             }
                         }
                         // Override account data and lamports from input file if provided
                         if space > 0 {
                             let lamports = account_info.lamports.unwrap_or(account.lamports());
-                            let mut account = AccountSharedData::new(lamports, space, &owner);
-                            account.set_data_from_slice(&data);
-                            account
+                            AccountSharedData::new_with_data(lamports, data, &owner)
                         } else {
                             account
                         }
@@ -438,9 +446,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
                             Pubkey::new_unique()
                         });
                         let lamports = account_info.lamports.unwrap_or(0);
-                        let mut account = AccountSharedData::new(lamports, space, &owner);
-                        account.set_data_from_slice(&data);
-                        account
+                        AccountSharedData::new_with_data(lamports, data, &owner)
                     };
                     let txn_acct_index = if let Some(idx) = txn_acct_indices.get(&pubkey) {
                         *idx
@@ -463,11 +469,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     let program_index: u16 = instruction_accounts.len().try_into().unwrap();
     transaction_accounts.push((
         loader_id,
-        AccountSharedData::new(0, 0, &solana_sdk_ids::native_loader::id()),
+        AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
     ));
     transaction_accounts.push((
         program_id, // ID of the loaded program. It can modify accounts with the same owner key
-        AccountSharedData::new(0, 0, &loader_id),
+        AccountSharedData::empty(0, &loader_id),
     ));
     let epoch_schedule_account = AccountSharedData::new_data_with_space(
         1,
@@ -501,17 +507,21 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
         )
         .unwrap();
     invoke_context.push().unwrap();
-    let (_parameter_bytes, regions, account_lengths, instruction_data_offset) =
-        serialize_parameters(
-            &invoke_context
-                .transaction_context
-                .get_current_instruction_context()
-                .unwrap(),
-            false, // virtual_address_space_adjustments
-            false, // account_data_direct_mapping
-            false, // direct_account_pointers_in_program_input
-        )
-        .unwrap();
+    let SerializationResult {
+        parameter_bytes: _parameter_bytes,
+        regions,
+        accounts_metadata: account_lengths,
+        instruction_data_offset,
+        ..
+    } = serialize_parameters(
+        &invoke_context
+            .transaction_context
+            .get_current_instruction_context()
+            .unwrap(),
+        ABI::V1,
+        false, // direct_account_pointers_in_program_input
+    )
+    .unwrap();
 
     let regions = [
         MemoryRegion::new_empty(MM_RODATA_START),
@@ -520,26 +530,23 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     ]
     .into_iter()
     .chain(regions)
-    .collect();
+    .collect::<Vec<_>>();
     let program = matches.value_of("PROGRAM").unwrap();
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
-    let memory_mapping = unsafe {
-        MemoryMapping::new_uninitialized(
-            regions,
-            verified_executable.get_config(),
-            verified_executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
-        )
-    };
+    let mut memory_mapping = MemoryMapping::new(
+        regions.len(),
+        verified_executable.get_config(),
+        verified_executable.get_sbpf_version(),
+    );
+    // SAFETY: the regions point to memory that outlives the mapping.
+    for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
+        .iter_mut()
+        .zip(regions)
+    {
+        *slot = region;
+    }
 
     invoke_context
         .memory_contexts
@@ -562,12 +569,16 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     } else if mode == "debugger" {
         vm.debug_port = Some(matches.value_of("port").unwrap().parse::<u16>().unwrap());
         ExecutionMode::Interpreted
+    } else if parrot_interpreter_enabled() {
+        ExecutionMode::ParrotInterpreted
     } else {
         ExecutionMode::Interpreted
     };
     let mut call_frames = match execution_mode {
         ExecutionMode::Jit => vec![],
-        ExecutionMode::Interpreted | ExecutionMode::PreferJit => {
+        ExecutionMode::Interpreted
+        | ExecutionMode::PreferJit
+        | ExecutionMode::ParrotInterpreted => {
             vec![CallFrame::default(); verified_executable.get_config().max_call_depth]
         }
     };
