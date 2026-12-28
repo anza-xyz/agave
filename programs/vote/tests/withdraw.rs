@@ -662,6 +662,19 @@ fn create_v5_account_with_accumulated_lamports(
 }
 
 // Full withdraw of a V5 account, at epoch 10, by history:
+// - no history at all: it never earned rewards, so it can close
+#[test_case(0, &[], Ok(()); "no_entries")]
+// - a full history with the marker in the middle: the last real entry decides
+#[test_case(
+    5, &[(1, 10, 0), (2, 20, 10), MIGRATION_MARKER, (6, 30, 20), (7, 40, 30)],
+    Ok(());
+    "full_history_marker_in_middle_inactive"
+)]
+#[test_case(
+    5, &[(1, 10, 0), (2, 20, 10), MIGRATION_MARKER, (8, 30, 20), (9, 40, 30)],
+    Err(VoteError::ActiveVoteAccountClose.into());
+    "full_history_marker_in_middle_active"
+)]
 // - only a migration marker: no rewards history, so it can close
 #[test_case(1, &[MIGRATION_MARKER], Ok(()); "marker_only")]
 // - marker after an old entry: the marker is skipped and the old entry decides
