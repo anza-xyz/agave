@@ -6,19 +6,12 @@
 
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
-#[cfg(test)]
-use {
-    crate::vote_state::v4::VoteStateVersionsInline,
-    solana_vote_interface::{
-        authorized_voters::AuthorizedVoters,
-        state::{BlockTimestamp, LandedVote, Lockout},
-    },
-    std::collections::VecDeque,
-};
 #[cfg(any(test, feature = "dev-context-only-utils"))]
 use {crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot};
 use {
-    crate::vote_state::v4::serialize_v4_checked,
+    crate::vote_state::v4::{
+        VoteStateVersionsInline, deserialize_and_maybe_upgrade_to_v4, serialize_v4_checked,
+    },
     solana_clock::Epoch,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
@@ -27,6 +20,14 @@ use {
         error::VoteError,
         state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
     },
+};
+#[cfg(test)]
+use {
+    solana_vote_interface::{
+        authorized_voters::AuthorizedVoters,
+        state::{BlockTimestamp, LandedVote, Lockout},
+    },
+    std::collections::VecDeque,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -47,6 +48,35 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
+    pub(crate) fn try_new_maybe_upgrade_v4(
+        vote_account: &BorrowedInstructionAccount,
+    ) -> Result<Self, InstructionError> {
+        let data = vote_account.get_data();
+        let version_bytes = data
+            .first_chunk::<4>()
+            .ok_or(InstructionError::InvalidAccountData)?;
+        let version = u32::from_le_bytes(*version_bytes);
+        match version {
+            1..=3 => {
+                let vote_state = deserialize_and_maybe_upgrade_to_v4(vote_account)?;
+                Ok(VoteStateHandler {
+                    target_state: TargetVoteState::V4(vote_state),
+                })
+            }
+            _ => Err(InstructionError::InvalidAccountData),
+        }
+    }
+
+    pub(crate) fn try_new_not_upgrading_to_v4(
+        vote_account: &BorrowedInstructionAccount,
+    ) -> Result<Self, InstructionError> {
+        let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
+        match versioned {
+            VoteStateVersionsInline::V4(v4) => Ok(Self::new_v4(v4)),
+            _ => Err(InstructionError::InvalidAccountData),
+        }
+    }
+
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.authorized_withdrawer = authorized_withdrawer,

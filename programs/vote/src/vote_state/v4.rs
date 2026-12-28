@@ -60,7 +60,7 @@ pub(crate) enum VoteStateVersionsRef<'a> {
     V4(&'a VoteStateV4),
 }
 
-pub(crate) fn deserialize_into_v4(
+pub(crate) fn deserialize_and_maybe_upgrade_to_v4(
     vote_account: &BorrowedInstructionAccount,
 ) -> Result<VoteStateV4, InstructionError> {
     // New flow after v4 feature gate activation:
