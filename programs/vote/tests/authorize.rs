@@ -888,11 +888,11 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
     }
 }
 
-/// V5 stores a single authorized voter. Once a new voter is authorized for a future epoch, the
-/// previous voter is gone and the new one can't act until its epoch starts, so in between only
-/// the withdrawer can authorize a voter.
+/// V5 stores a single authorized voter (SIMD-0701). Authorizing a new voter replaces the stored
+/// one, and the new voter can act immediately, even before its target epoch. Authorizing again
+/// for the same target epoch fails with `TooSoonToReauthorize`.
 #[test]
-fn test_authorize_voter_with_bls_v5_pending_voter() {
+fn test_authorize_voter_with_bls_v5() {
     use solana_vote_program::vote_state::{
         VoteInitV2,
         vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
@@ -968,25 +968,49 @@ fn test_authorize_voter_with_bls_v5_pending_voter() {
     // Epoch 1: the original voter authorizes `new_voter` for epoch 3.
     vote_account = authorize(vote_account, 1, new_voter, original_voter, Ok(()));
 
-    // Epochs 1 and 2: neither voter can act, since the original is gone and the new one is
-    // pending, but the withdrawer can still authorize.
-    for epoch in [1, 2] {
-        for signer in [original_voter, new_voter] {
-            authorize(
-                vote_account.clone(),
-                epoch,
-                solana_pubkey::new_rand(),
-                signer,
-                Err(InstructionError::MissingRequiredSignature),
-            );
-        }
-    }
-    authorize(vote_account.clone(), 2, new_voter, withdrawer, Ok(()));
+    // Epoch 1: the original voter has been replaced, so it can no longer sign.
+    authorize(
+        vote_account.clone(),
+        1,
+        solana_pubkey::new_rand(),
+        original_voter,
+        Err(InstructionError::MissingRequiredSignature),
+    );
 
-    // Epoch 3: `new_voter` is active.
+    // Epoch 1: `new_voter` is already the authorized voter, but epoch 3 already has a voter.
+    // The same holds when the withdrawer signs.
+    for signer in [new_voter, withdrawer] {
+        authorize(
+            vote_account.clone(),
+            1,
+            solana_pubkey::new_rand(),
+            signer,
+            Err(VoteError::TooSoonToReauthorize.into()),
+        );
+    }
+
+    // Epoch 2: an unrelated signer is rejected.
+    authorize(
+        vote_account.clone(),
+        2,
+        solana_pubkey::new_rand(),
+        solana_pubkey::new_rand(),
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Epoch 2: the withdrawer can authorize a voter for epoch 4.
+    authorize(
+        vote_account.clone(),
+        2,
+        solana_pubkey::new_rand(),
+        withdrawer,
+        Ok(()),
+    );
+
+    // Epoch 2: `new_voter` can authorize a voter for epoch 4, before its own target epoch.
     authorize(
         vote_account,
-        3,
+        2,
         solana_pubkey::new_rand(),
         new_voter,
         Ok(()),

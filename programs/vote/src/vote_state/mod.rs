@@ -228,7 +228,7 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let mut vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut vote_account)?;
+    let mut vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&vote_account)?;
 
     // Require authorized withdrawer to sign.
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
@@ -272,7 +272,8 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
 
     // SIMD-0123 states we must validate the vote account deserializes to a v4
     // *before* attempting CPI, then update the `pending_delegator_rewards`
-    // field *last*.
+    // field *last*. SIMD-0701 extends this to v5. Older versions are rejected
+    // rather than upgraded.
     // We can deserialize it, and hold onto the deserialized payload in-memory.
     // This way, we can drop the account borrow but avoid re-deserializing
     // later, since we know only lamports will change.
@@ -337,7 +338,7 @@ pub fn withdraw<S: std::hash::BuildHasher>(
 ) -> Result<(), InstructionError> {
     let mut vote_account =
         instruction_context.try_borrow_instruction_account(vote_account_index)?;
-    let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut vote_account)?;
+    let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&vote_account)?;
 
     verify_authorized_signer(vote_state.authorized_withdrawer(), signers)?;
 
@@ -742,7 +743,7 @@ mod tests {
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state =
-            VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed_account).unwrap();
+            VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -761,7 +762,7 @@ mod tests {
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state =
-            VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed_account).unwrap();
+            VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert!(vote_state == converted_vote_state);
@@ -787,7 +788,7 @@ mod tests {
 
         // Convert the vote state to current as would occur during vote instructions
         let converted_vote_state =
-            VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed_account).unwrap();
+            VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed_account).unwrap();
 
         // Check to make sure that the vote_state is unchanged
         assert_eq!(vote_state, converted_vote_state);
@@ -1079,7 +1080,7 @@ mod tests {
 
         // `VoteStateHandler::try_new_maybe_upgrade_v4` triggers the full deser -> conversion
         // path; `set_vote_account_state` writes it back.
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         // Inspect raw account data written by the handler.
@@ -1112,7 +1113,7 @@ mod tests {
         // through the handler again to verify the program handles it.
         borrowed.get_data_mut().unwrap()[v4_serialized_len..].fill(0xDE);
 
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1175,7 +1176,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Step 2: V3 -> V4 conversion via the handler.
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4_after_convert = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1234,7 +1235,7 @@ mod tests {
         );
 
         // Round-trip through the handler with the stale bytes.
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1249,7 +1250,7 @@ mod tests {
         // the handler is not sensitive to arbitrary trailing content.
         borrowed.get_data_mut().unwrap()[v4_empty_serialized_len..].fill(0xCD);
 
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1290,7 +1291,7 @@ mod tests {
             }
 
             // Round-trip through the handler to verify.
-            let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+            let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
             vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
             let deserialized = VoteStateV4::deserialize(borrowed.get_data(), &vote_pubkey).unwrap();
@@ -1314,7 +1315,7 @@ mod tests {
 
     #[test]
     fn test_bls_absent_after_v3_to_v4_migration() {
-        // V3 to V4 migration via VoteStateHandler::try_new_maybe_upgrade_v4must
+        // V3 to V4 migration via VoteStateHandler::try_new_maybe_upgrade_v4 must
         // produce bls_pubkey_compressed = None.
         let vote_pubkey = solana_pubkey::new_rand();
         let v3 = VoteStateV3::new(
@@ -1347,7 +1348,7 @@ mod tests {
         let mut borrowed = ix.try_borrow_instruction_account(0).unwrap();
 
         // Drive conversion through the handler.
-        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&mut borrowed).unwrap();
+        let vote_state = VoteStateHandler::try_new_maybe_upgrade_v4(&borrowed).unwrap();
         vote_state.set_vote_account_state(&mut borrowed).unwrap();
 
         let v4 = VoteStateHandler::new_v4(

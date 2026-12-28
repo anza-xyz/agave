@@ -38,7 +38,6 @@ solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-instruction = { workspace = true }
 solana-instruction-error = { workspace = true }
-solana-nullable = { workspace = true }
 solana-packet = { workspace = true, features = ["wincode"] }
 solana-program-runtime = { workspace = true }
 solana-pubkey = { workspace = true, features = ["curve25519"] }
@@ -60,6 +59,7 @@ solana-epoch-schedule = { workspace = true, features = ["wincode"] }
 solana-fee-calculator = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic"] }
 solana-instruction = { workspace = true }
+solana-nullable = { workspace = true }
 solana-program-runtime = { path = "../../program-runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-pubkey = { workspace = true, features = ["rand"] }
 solana-rent = { workspace = true, features = ["wincode"] }

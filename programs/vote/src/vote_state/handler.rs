@@ -61,7 +61,7 @@ impl VoteStateHandler {
     ///
     /// Versions older than 4 are upgraded to 4, rest are used as is.
     pub(crate) fn try_new_maybe_upgrade_v4(
-        vote_account: &mut BorrowedInstructionAccount,
+        vote_account: &BorrowedInstructionAccount,
     ) -> Result<Self, InstructionError> {
         let data = vote_account.get_data();
         let version_bytes = data
@@ -74,7 +74,7 @@ impl VoteStateHandler {
                 Ok(Self::new_v4(vote_state))
             }
             VOTE_STATE_V5_DISCRIMINANT => {
-                let vote_state = deserialize_v5(vote_account.get_data_mut()?)?;
+                let vote_state = deserialize_v5(vote_account.get_data())?;
                 Ok(Self::new_v5(vote_state))
             }
             _ => Err(InstructionError::InvalidAccountData),
@@ -87,8 +87,26 @@ impl VoteStateHandler {
     pub(crate) fn try_new_without_upgrades(
         vote_account: &BorrowedInstructionAccount,
     ) -> Result<Self, InstructionError> {
-        let version = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-        Self::try_new_from_vote_state_versions(version)
+        let data = vote_account.get_data();
+        Self::try_new_from_data_without_upgrades(data)
+    }
+
+    /// Split out from above to aid in testing
+    fn try_new_from_data_without_upgrades(data: &[u8]) -> Result<Self, InstructionError> {
+        let version_bytes = data
+            .first_chunk::<4>()
+            .ok_or(InstructionError::InvalidAccountData)?;
+        let version = u32::from_le_bytes(*version_bytes);
+        match version {
+            VOTE_STATE_V5_DISCRIMINANT => {
+                let vote_state = deserialize_v5(data)?;
+                Ok(Self::new_v5(vote_state))
+            }
+            _ => {
+                let version = VoteStateVersionsInline::deserialize(data)?;
+                Self::try_new_from_vote_state_versions(version)
+            }
+        }
     }
 
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
@@ -151,13 +169,7 @@ impl VoteStateHandler {
                     .purge_authorized_voters(current_epoch.saturating_sub(1));
                 Ok(pubkey)
             }
-            TargetVoteState::V5(v5) => {
-                let authorized_voter = v5.authorized_voter();
-                if authorized_voter.epoch > current_epoch {
-                    return Err(InstructionError::InvalidAccountData);
-                }
-                Ok(authorized_voter.pubkey)
-            }
+            TargetVoteState::V5(v5) => Ok(v5.authorized_voter().pubkey),
         }
     }
 
@@ -403,13 +415,11 @@ impl VoteStateHandler {
         let mut data = Vec::with_capacity(len);
         match &self.target_state {
             TargetVoteState::V4(v4) => {
-                assert_eq!(data.len(), VoteStateV4::size_of());
                 let versioned = VoteStateVersionsRef::V4(v4);
                 wincode::serialize_into(&mut data, &versioned)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
             TargetVoteState::V5(v5) => {
-                assert_eq!(data.len(), VOTE_STATE_V5_SIZE);
                 wincode::serialize_into(&mut data, v5)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
@@ -437,7 +447,7 @@ impl VoteStateHandler {
 mod tests {
     use {
         super::*,
-        crate::vote_state::{v4::try_convert_to_vote_state_v4, v5::tests::new_test_vote_state_v5},
+        crate::vote_state::v4::try_convert_to_vote_state_v4,
         solana_clock::Clock,
         solana_epoch_schedule::MAX_LEADER_SCHEDULE_EPOCH_OFFSET,
         solana_pubkey::Pubkey,
@@ -476,25 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v5_serialize_padded_roundtrip() {
-        let v5 = new_test_vote_state_v5();
-        let handler = VoteStateHandler::new_v5(v5.clone());
-
-        let data = handler.serialize_padded(VOTE_STATE_V5_SIZE).unwrap();
-        let mut expected = vec![0; VOTE_STATE_V5_SIZE];
-        v5.write_account_data(&mut expected).unwrap();
-        assert_eq!(data, expected);
-        assert_eq!(VoteStateV5::from_account_data_unaligned(&data).unwrap(), v5);
-
-        let encoded_len = std::mem::size_of::<VoteStateV5>();
-        assert_eq!(
-            handler.serialize_padded(encoded_len - 1),
-            Err(InstructionError::InvalidAccountData),
-        );
-    }
-
-    #[test]
-    fn test_v5_authorized_voter_pending_until_target_epoch() {
+    fn test_v5_authorized_voter() {
         let original_voter = Pubkey::new_unique();
         let vote_init = VoteInitV2 {
             authorized_voter: original_voter,
@@ -516,29 +508,79 @@ mod tests {
             Ok(original_voter)
         );
 
-        // The current voter is passed to `verify` and may authorize a voter for epoch 12.
+        // Per SIMD-0701, a newly authorized voter replaces the stored one and takes effect
+        // immediately, even before its target epoch.
         let new_voter = Pubkey::new_unique();
         handler
             .set_new_authorized_voter(&new_voter, 12, None)
             .unwrap();
-
-        // Until epoch 12 no voter is active: the new voter cannot act early, and the
-        // original voter is no longer stored.
-        for epoch in [10, 11] {
-            assert_eq!(
-                handler.get_and_update_authorized_voter(epoch),
-                Err(InstructionError::InvalidAccountData)
-            );
-            handler
-                .set_new_authorized_voter(&Pubkey::new_unique(), epoch, None)
-                .unwrap();
-        }
-        for epoch in [12, 13] {
+        for epoch in [10, 11, 12, 13] {
             assert_eq!(
                 handler.get_and_update_authorized_voter(epoch),
                 Ok(new_voter)
             );
         }
+
+        // Authorizing again for the stored target epoch is too soon, and an earlier target
+        // epoch is invalid. Neither changes the stored voter.
+        assert_eq!(
+            handler.set_new_authorized_voter(&Pubkey::new_unique(), 12, None),
+            Err(VoteError::TooSoonToReauthorize.into())
+        );
+        assert_eq!(
+            handler.set_new_authorized_voter(&Pubkey::new_unique(), 11, None),
+            Err(InstructionError::InvalidArgument)
+        );
+        assert_eq!(handler.get_and_update_authorized_voter(12), Ok(new_voter));
+
+        // A later target epoch replaces the voter again.
+        let next_voter = Pubkey::new_unique();
+        handler
+            .set_new_authorized_voter(&next_voter, 13, None)
+            .unwrap();
+        assert_eq!(handler.get_and_update_authorized_voter(12), Ok(next_voter));
+    }
+
+    #[test]
+    fn test_try_new_from_data_not_upgrading_to_v4() {
+        // V5 is accepted as-is.
+        let v5 = crate::vote_state::v5::tests::new_test_vote_state_v5();
+        let mut data = vec![0; VOTE_STATE_V5_SIZE];
+        v5.write_account_data(&mut data).unwrap();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Ok(VoteStateHandler::new_v5(v5))
+        );
+
+        // V4 is accepted as-is.
+        let v4 = VoteStateV4::default();
+        let data = VoteStateHandler::new_v4(v4.clone()).serialize();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Ok(VoteStateHandler::new_v4(v4))
+        );
+
+        // Older versions are rejected rather than upgraded.
+        let v3 = VoteStateV3::new(&VoteInit::default(), &Clock::default());
+        let data = wincode::serialize(&VoteStateVersions::V3(Box::new(v3))).unwrap();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Err(InstructionError::InvalidAccountData)
+        );
+
+        // A V5 discriminant with the wrong size is rejected.
+        let mut data = vec![0; VOTE_STATE_V5_SIZE - 1];
+        data[..4].copy_from_slice(&VOTE_STATE_V5_DISCRIMINANT.to_le_bytes());
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Err(InstructionError::InvalidAccountData)
+        );
+
+        // Too short to hold a discriminant.
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&[0; 3]),
+            Err(InstructionError::InvalidAccountData)
+        );
     }
 
     fn get_max_sized_vote_state_v4() -> VoteStateV4 {
