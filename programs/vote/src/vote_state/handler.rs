@@ -7,18 +7,26 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
 #[cfg(test)]
-use solana_vote_interface::authorized_voters::AuthorizedVoters;
 use {
-    crate::vote_state::v4::{VoteStateVersionsInline, VoteStateVersionsRef, serialize_v4_checked},
-    solana_clock::{Epoch, Slot},
+    crate::vote_state::v4::VoteStateVersionsInline,
+    solana_vote_interface::{
+        authorized_voters::AuthorizedVoters,
+        state::{BlockTimestamp, LandedVote, Lockout},
+    },
+    std::collections::VecDeque,
+};
+#[cfg(any(test, feature = "dev-context-only-utils"))]
+use {crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot};
+use {
+    crate::vote_state::v4::serialize_v4_checked,
+    solana_clock::Epoch,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::{
         error::VoteError,
-        state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, LandedVote, Lockout, VoteStateV4},
+        state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
     },
-    std::collections::VecDeque,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -39,23 +47,9 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
-        }
-    }
-
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.authorized_withdrawer = authorized_withdrawer,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.authorized_voters,
         }
     }
 
@@ -108,13 +102,6 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.inflation_rewards_commission_bps = commission_bps,
-        }
-    }
-
     pub(crate) fn set_block_revenue_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.block_revenue_commission_bps = commission_bps,
@@ -160,64 +147,9 @@ impl VoteStateHandler {
         }
     }
 
-    pub fn set_latest_vote_slot(&mut self, slot: Slot) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.votes = VecDeque::from([LandedVote {
-                    lockout: Lockout::new(slot),
-                    latency: 0,
-                }])
-            }
-        }
-    }
-
-    pub fn latest_vote_slot(&self) -> Option<Slot> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => v4.votes.back().map(|vote| vote.lockout.slot()),
-        }
-    }
-
-    pub fn root_slot(&self) -> Option<Slot> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => v4.root_slot,
-        }
-    }
-
-    pub fn set_root_slot(&mut self, root_slot: Option<Slot>) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.root_slot = root_slot,
-        }
-    }
-
     pub(crate) fn last_epoch_entry(&self) -> Option<&(Epoch, u64, u64)> {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.epoch_credits.iter().last(),
-        }
-    }
-
-    #[cfg(feature = "dev-context-only-utils")]
-    pub fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.epoch_credits,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => &mut v4.epoch_credits,
-        }
-    }
-
-    pub fn last_timestamp(&self) -> &BlockTimestamp {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.last_timestamp,
-        }
-    }
-
-    pub fn set_last_timestamp(&mut self, timestamp: BlockTimestamp) {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => v4.last_timestamp = timestamp,
         }
     }
 
@@ -237,6 +169,81 @@ impl VoteStateHandler {
     }
 
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => &v4.authorized_voters,
+        }
+    }
+
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
+        match &mut self.target_state {
+            TargetVoteState::V4(v4) => v4.inflation_rewards_commission_bps = commission_bps,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latest_vote_slot(&mut self, slot: Slot) {
+        match &mut self.target_state {
+            TargetVoteState::V4(v4) => {
+                v4.votes = VecDeque::from([LandedVote {
+                    lockout: Lockout::new(slot),
+                    latency: 0,
+                }])
+            }
+        }
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn latest_vote_slot(&self) -> Option<Slot> {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => v4.votes.back().map(|vote| vote.lockout.slot()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_slot(&self) -> Option<Slot> {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => v4.root_slot,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_root_slot(&mut self, root_slot: Option<Slot>) {
+        match &mut self.target_state {
+            TargetVoteState::V4(v4) => v4.root_slot = root_slot,
+        }
+    }
+
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => &v4.epoch_credits,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
+        match &mut self.target_state {
+            TargetVoteState::V4(v4) => &mut v4.epoch_credits,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_timestamp(&self) -> &BlockTimestamp {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => &v4.last_timestamp,
+        }
+    }
+
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
         Self {
             target_state: TargetVoteState::V4(vote_state),
@@ -247,7 +254,8 @@ impl VoteStateHandler {
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
     /// `VoteStateVersions` is not supported by `VoteStateHandler`.
-    pub fn try_new_from_vote_state_versions(
+    #[cfg(test)]
+    fn try_new_from_vote_state_versions(
         versions: VoteStateVersionsInline,
     ) -> Result<Self, InstructionError> {
         match versions {
@@ -281,7 +289,8 @@ impl VoteStateHandler {
     /// encoding.
     ///
     /// Returns `Err(InstructionError::InvalidAccountData)` if the encoding exceeds `len` bytes.
-    pub fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    fn serialize_padded(&self, len: usize) -> Result<Vec<u8>, InstructionError> {
         let mut data = Vec::with_capacity(len);
         match &self.target_state {
             TargetVoteState::V4(v4) => {
