@@ -4,7 +4,7 @@ use {
     crate::vote_state,
     log::*,
     solana_instruction_error::InstructionError,
-    solana_packet::PACKET_DATA_WINCODE_CONFIG,
+    solana_packet::PACKET_DATA_SIZE,
     solana_program_runtime::{
         declare_process_instruction, invoke_context::InvokeContext,
         sysvar_cache::get_sysvar_with_account_check,
@@ -100,21 +100,19 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             .consume_checked(BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS)
             .map_err(|_| InstructionError::ComputationalBudgetExceeded)
     };
-    // Only SIMD-0772 registration may consume more than a packet. Both decoders
-    // continue to accept trailing bytes after the instruction.
+
     let registration_enabled = invoke_context
         .get_feature_set()
         .enable_pq_finalization_key_registration;
-    let instruction: VoteInstruction =
-        if registration_enabled && data.starts_with(&REGISTER_ML_DSA_44_PUBKEY_TAG) {
-            wincode::config::deserialize(
-                data,
-                PACKET_DATA_WINCODE_CONFIG
-                    .with_deserialization_size_limit::<REGISTER_ML_DSA_44_PUBKEY_SIZE>(),
-            )
-        } else {
-            wincode::config::deserialize(data, PACKET_DATA_WINCODE_CONFIG)
-        }
+    // Only SIMD-0772 registration may consume more than a packet. Limit the
+    // bytes available to the decoder so trailing bytes remain valid.
+    let size_limit = if registration_enabled && data.starts_with(&REGISTER_ML_DSA_44_PUBKEY_TAG) {
+        REGISTER_ML_DSA_44_PUBKEY_SIZE
+    } else {
+        PACKET_DATA_SIZE
+    };
+
+    let instruction: VoteInstruction = wincode::deserialize(&data[..data.len().min(size_limit)])
         .map_err(|_| InstructionError::InvalidInstructionData)?;
     match instruction {
         VoteInstruction::InitializeAccount(vote_init) => {
