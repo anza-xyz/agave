@@ -37,6 +37,32 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+### Geyser
+
+#### Breaking
+
+* Validator startup replay now emits `SlotStatus::CreatedBank` for each child bank it replays
+  from the local ledger, before replaying its entries. A plugin handling both
+  `notify_bank_creation` and `CreatedBank` can receive both, in that order, for the same bank ID.
+  Startup replay also emits block metadata after the bank freezes and passes its bank-hash check.
+  A bank that fails replay receives `SlotStatus::Dead` instead of metadata, as in live replay.
+  These notifications exclude bank 0 and the restored snapshot root. `agave-ledger-tool` does
+  not emit them.
+* Startup block metadata can arrive before queued transaction or entry callbacks for the same
+  bank finish. Plugins reconstructing a block should wait until they have processed the
+  advertised transaction and entry counts for that bank.
+* Plugins that persist state across validator restarts can receive `CreatedBank` and block
+  metadata again for a previously observed slot. Bank IDs are unique only within one validator
+  run. These callbacks run synchronously during startup replay. Slow callbacks delay startup,
+  and plugins loaded later receive no backfill.
+
+### solana-ledger
+
+#### Breaking
+
+* The unstable `solana-ledger` API adds a replayed entry count to `ProcessSlotCallback` and
+  `new_bank_callback` and `dead_bank_callback` fields to `ProcessOptions`.
+
 ## 5.0.0
 
 ### RPC
@@ -140,32 +166,6 @@ Release channels have their own copy of this changelog:
 * `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
   the delay between consecutive write transactions. The default stays at 5 ms; `0` disables
   throttling.
-
-### Geyser
-
-#### Breaking
-
-* Validator startup replay now emits `SlotStatus::CreatedBank` for each child bank it replays
-  from the local ledger, before replaying its entries. A plugin handling both
-  `notify_bank_creation` and `CreatedBank` can receive both, in that order, for the same bank ID.
-  Startup replay also emits block metadata after the bank freezes and passes its bank-hash check.
-  A bank that fails replay receives `SlotStatus::Dead` instead of metadata, as in live replay.
-  These notifications exclude bank 0 and the restored snapshot root. `agave-ledger-tool` does
-  not emit them.
-* Startup block metadata can arrive before queued transaction or entry callbacks for the same
-  bank finish. Plugins reconstructing a block should wait until they have processed the
-  advertised transaction and entry counts for that bank.
-* Plugins that persist state across validator restarts can receive `CreatedBank` and block
-  metadata again for a previously observed slot. Bank IDs are unique only within one validator
-  run. These callbacks run synchronously during startup replay. Slow callbacks delay startup,
-  and plugins loaded later receive no backfill.
-
-### solana-ledger
-
-#### Breaking
-
-* The unstable `solana-ledger` API adds a replayed entry count to `ProcessSlotCallback` and
-  `new_bank_callback` and `dead_bank_callback` fields to `ProcessOptions`.
 
 ### solana-client
 
