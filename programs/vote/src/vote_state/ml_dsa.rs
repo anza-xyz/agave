@@ -8,7 +8,8 @@ use {
     solana_sdk_ids::system_program,
     solana_system_interface::instruction as system_instruction,
     solana_transaction_context::{
-        instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
+        IndexOfAccount, instruction::InstructionContext,
+        instruction_accounts::BorrowedInstructionAccount,
     },
     solana_vote_interface::{
         instruction::derive_ml_dsa_44_pubkey_address,
@@ -23,11 +24,15 @@ use {
 
 const REGISTRATION_SIZE: usize = ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
 
+// Both registration and unregistration use the same first three accounts.
+const VOTE_ACCOUNT_INDEX: IndexOfAccount = 0;
+const REGISTRATION_ACCOUNT_INDEX: IndexOfAccount = 1;
+const WITHDRAWER_ACCOUNT_INDEX: IndexOfAccount = 2;
+
 fn check_withdrawer_and_get_vote_pubkey(
     context: &InstructionContext,
 ) -> Result<Pubkey, InstructionError> {
-    // It is required that the account at index 0 is the vote account
-    let vote = context.try_borrow_instruction_account(0)?;
+    let vote = context.try_borrow_instruction_account(VOTE_ACCOUNT_INDEX)?;
     let data = vote.get_data();
     let withdrawer = if VoteStateV4::is_correct_size_and_initialized(data) {
         VoteStateV4::deserialize(data, vote.get_key())?.authorized_withdrawer
@@ -35,9 +40,8 @@ fn check_withdrawer_and_get_vote_pubkey(
         VoteStateV5::from_account_data_unaligned(data)?.authorized_withdrawer
     };
 
-    // It is required that the account at index 2 is the authorized withdrawer
-    if *context.get_key_of_instruction_account(2)? != withdrawer
-        || !context.is_instruction_account_signer(2)?
+    if *context.get_key_of_instruction_account(WITHDRAWER_ACCOUNT_INDEX)? != withdrawer
+        || !context.is_instruction_account_signer(WITHDRAWER_ACCOUNT_INDEX)?
     {
         return Err(InstructionError::MissingRequiredSignature);
     }
@@ -86,15 +90,18 @@ pub(crate) fn register(
     invoke_context: &mut InvokeContext,
     args: &RegisterMlDsa44PubkeyArgs,
 ) -> Result<(), InstructionError> {
+    const PAYER_ACCOUNT_INDEX: IndexOfAccount = 3;
+    const SYSTEM_PROGRAM_INDEX: IndexOfAccount = 4;
+
     let context = invoke_context
         .transaction_context
         .get_current_instruction_context()?;
     let vote = check_withdrawer_and_get_vote_pubkey(&context)?;
-    if !system_program::check_id(context.get_key_of_instruction_account(4)?) {
+    if !system_program::check_id(context.get_key_of_instruction_account(SYSTEM_PROGRAM_INDEX)?) {
         return Err(InstructionError::IncorrectProgramId);
     }
     let payer = {
-        let account = context.try_borrow_instruction_account(3)?;
+        let account = context.try_borrow_instruction_account(PAYER_ACCOUNT_INDEX)?;
         if !account.is_signer() {
             return Err(InstructionError::MissingRequiredSignature);
         }
@@ -112,7 +119,7 @@ pub(crate) fn register(
         .map_err(|_| InstructionError::ComputationalBudgetExceeded)?;
     verify_proof(&vote, args)?;
 
-    let registration = context.try_borrow_instruction_account(1)?;
+    let registration = context.try_borrow_instruction_account(REGISTRATION_ACCOUNT_INDEX)?;
     let bump = check_registration_pda_and_get_bump(&vote, &registration)?;
     if system_program::check_id(registration.get_owner()) {
         if !registration.get_data().is_empty() {
@@ -150,7 +157,7 @@ pub(crate) fn register(
     let context = invoke_context
         .transaction_context
         .get_current_instruction_context()?;
-    let mut registration = context.try_borrow_instruction_account(1)?;
+    let mut registration = context.try_borrow_instruction_account(REGISTRATION_ACCOUNT_INDEX)?;
     let (tag, key) = registration
         .get_data_mut()?
         .split_at_mut(ML_DSA_44_REGISTRATION_TAG.len());
@@ -160,14 +167,16 @@ pub(crate) fn register(
 }
 
 pub(crate) fn unregister(context: &InstructionContext) -> Result<(), InstructionError> {
+    const RECIPIENT_ACCOUNT_INDEX: IndexOfAccount = 3;
+
     let vote = check_withdrawer_and_get_vote_pubkey(context)?;
-    let mut registration = context.try_borrow_instruction_account(1)?;
+    let mut registration = context.try_borrow_instruction_account(REGISTRATION_ACCOUNT_INDEX)?;
     check_registration_pda_and_get_bump(&vote, &registration)?;
     check_existing_registration(&registration)?;
-    if context.get_key_of_instruction_account(3)? == registration.get_key() {
+    if context.get_key_of_instruction_account(RECIPIENT_ACCOUNT_INDEX)? == registration.get_key() {
         return Err(InstructionError::InvalidArgument);
     }
-    let mut recipient = context.try_borrow_instruction_account(3)?;
+    let mut recipient = context.try_borrow_instruction_account(RECIPIENT_ACCOUNT_INDEX)?;
     recipient.checked_add_lamports(registration.get_lamports())?;
     registration.set_lamports(0)?;
     registration.set_data_length(0)?;
