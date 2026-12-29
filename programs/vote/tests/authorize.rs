@@ -889,8 +889,8 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
 }
 
 /// V5 stores a single authorized voter (SIMD-0701). Authorizing a new voter replaces the stored
-/// one, and the new voter can act immediately, even before its target epoch. Authorizing again
-/// for the same target epoch fails with `TooSoonToReauthorize`.
+/// one and its BLS key, and the new voter can act immediately, even before its target epoch.
+/// Authorizing again for the same target epoch fails with `TooSoonToReauthorize`.
 #[test]
 fn test_authorize_voter_with_bls_v5() {
     use solana_vote_program::vote_state::{
@@ -902,12 +902,12 @@ fn test_authorize_voter_with_bls_v5() {
     let withdrawer = solana_pubkey::new_rand();
     let original_voter = solana_pubkey::new_rand();
     let new_voter = solana_pubkey::new_rand();
-    let (bls_pubkey, _) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+    let (original_bls_pubkey, _) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
     let v5 = VoteStateV5::new(
         &VoteInitV2 {
             node_pubkey: solana_pubkey::new_rand(),
             authorized_voter: original_voter,
-            authorized_voter_bls_pubkey: bls_pubkey,
+            authorized_voter_bls_pubkey: original_bls_pubkey,
             authorized_withdrawer: withdrawer,
             ..VoteInitV2::default()
         },
@@ -923,7 +923,11 @@ fn test_authorize_voter_with_bls_v5() {
         &id(),
     );
 
-    // Authorizes `authorized` as voter at `epoch` (target epoch `epoch + 2`), signed by `signer`.
+    // Authorizes `authorized` as voter at `epoch` (target epoch `epoch + 2`), signed by `signer`,
+    // with a freshly generated BLS key, and returns the resulting account.
+    //
+    // On success, checks that the stored voter, its target epoch and the BLS key were replaced,
+    // and that nothing else in the account changed. On failure, checks the account is untouched.
     let authorize = |vote_account: Account,
                      epoch: u64,
                      authorized: Pubkey,
@@ -955,14 +959,38 @@ fn test_authorize_voter_with_bls_v5() {
                 ],
             ),
             vec![
-                (vote_pubkey, vote_account),
+                (vote_pubkey, vote_account.clone()),
                 (sysvar::clock::id(), create_sysvar_account(&clock)),
                 (signer, Account::default()),
             ],
-            expected_result,
+            expected_result.clone(),
             DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
         );
-        accounts[0].1.clone()
+        let result_account = accounts[0].1.clone();
+
+        if expected_result.is_ok() {
+            let before = VoteStateV5::from_account_data_unaligned(vote_account.data()).unwrap();
+            let after = VoteStateV5::from_account_data_unaligned(result_account.data()).unwrap();
+            let target_epoch = epoch + 2;
+
+            assert_eq!(after.authorized_voter().pubkey, authorized);
+            assert_eq!(after.authorized_voter().epoch, target_epoch);
+            assert_eq!(after.bls_pubkey_compressed, bls_pubkey);
+            assert_ne!(after.bls_pubkey_compressed, before.bls_pubkey_compressed);
+
+            // Every other field, the withdrawer included, is preserved.
+            let mut expected = before;
+            expected
+                .set_authorized_voter(target_epoch, authorized)
+                .unwrap();
+            expected.bls_pubkey_compressed = bls_pubkey;
+            assert_eq!(after, expected);
+            assert_eq!(after.authorized_withdrawer, withdrawer);
+            assert_eq!(result_account.data().len(), VOTE_STATE_V5_SIZE);
+        } else {
+            assert_eq!(result_account, vote_account);
+        }
+        result_account
     };
 
     // Epoch 1: the original voter authorizes `new_voter` for epoch 3.

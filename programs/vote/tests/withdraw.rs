@@ -18,8 +18,10 @@ use {
         vote_error::VoteError,
         vote_instruction::VoteInstruction,
         vote_state::{
-            VoteAuthorize, VoteInit, VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions,
+            VoteAuthorize, VoteInit, VoteInitV2, VoteState1_14_11, VoteStateV3, VoteStateV4,
+            VoteStateVersions,
             handler::VoteStateHandler,
+            vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
         },
     },
     test_case::test_case,
@@ -340,26 +342,86 @@ fn test_vote_withdraw_rent_exempt_boundary() {
     withdraw_with_surplus(100, 101, Err(InstructionError::InsufficientFunds));
 }
 
-#[test]
+/// Vote state versions that the SIMD-0123 pending-delegator-rewards withdraw rules apply to.
+#[derive(Clone, Copy, Debug)]
+enum Version {
+    V4,
+    V5,
+}
+
+impl Version {
+    fn size_of(self) -> usize {
+        match self {
+            Version::V4 => VoteStateV4::size_of(),
+            Version::V5 => VOTE_STATE_V5_SIZE,
+        }
+    }
+}
+
+/// Creates a rent-exempt vote account of `version` with no epoch credits / accumulated lamports
+/// history. Returns `(vote_pubkey, authorized_withdrawer, account)`.
+fn create_test_account_with_withdrawer(version: Version) -> (Pubkey, Pubkey, Account) {
+    match version {
+        Version::V4 => {
+            let (vote_pubkey, _authorized_voter, authorized_withdrawer, vote_account) =
+                create_test_account_with_authorized();
+            (vote_pubkey, authorized_withdrawer, vote_account)
+        }
+        Version::V5 => {
+            let authorized_withdrawer = solana_pubkey::new_rand();
+            let vote_account =
+                create_v5_account_with_accumulated_lamports(authorized_withdrawer, 0, &[]);
+            (
+                solana_pubkey::new_rand(),
+                authorized_withdrawer,
+                vote_account,
+            )
+        }
+    }
+}
+
+/// Overwrites `pending_delegator_rewards` in `vote_account`, keeping the account's size.
+fn set_pending_delegator_rewards(
+    version: Version,
+    vote_account: &mut Account,
+    vote_pubkey: &Pubkey,
+    pending_delegator_rewards: u64,
+) {
+    match version {
+        Version::V4 => {
+            let mut vote_state =
+                VoteStateV4::deserialize(vote_account.data(), vote_pubkey).unwrap();
+            vote_state.pending_delegator_rewards = pending_delegator_rewards;
+            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+        }
+        Version::V5 => {
+            let mut vote_state =
+                VoteStateV5::from_account_data_unaligned(vote_account.data()).unwrap();
+            vote_state.pending_delegator_rewards = pending_delegator_rewards;
+            vote_state
+                .write_account_data(&mut vote_account.data)
+                .unwrap();
+        }
+    }
+}
+
+#[test_case(Version::V4; "v4")]
+#[test_case(Version::V5; "v5")]
 #[allow(clippy::arithmetic_side_effects)]
-fn test_withdraw_pending_delegator_rewards() {
+fn test_withdraw_pending_delegator_rewards(version: Version) {
     let rent_sysvar = Rent::default();
-    let rent_minimum_balance = rent_sysvar.minimum_balance(VoteStateV4::size_of());
+    let rent_minimum_balance = rent_sysvar.minimum_balance(version.size_of());
 
     let pending_rewards = 500_000;
     let extra_for_withdraw = 100_000;
     let vote_account_lamports = rent_minimum_balance + pending_rewards + extra_for_withdraw;
 
-    let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-        create_test_account_with_authorized();
+    let (vote_pubkey, authorized_withdrawer, mut vote_account) =
+        create_test_account_with_withdrawer(version);
 
     // Set some pending delegator rewards.
-    {
-        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        vote_state.pending_delegator_rewards = pending_rewards;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
-        vote_account.set_lamports(vote_account_lamports);
-    };
+    set_pending_delegator_rewards(version, &mut vote_account, &vote_pubkey, pending_rewards);
+    vote_account.set_lamports(vote_account_lamports);
 
     let features = VoteProgramFeatures::all_enabled();
 
@@ -434,12 +496,8 @@ fn test_withdraw_pending_delegator_rewards() {
     }
 
     // Now clear pending delegator rewards.
-    {
-        let mut vote_state = VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-        vote_state.pending_delegator_rewards = 0;
-        vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
-        vote_account.set_lamports(vote_account_lamports);
-    };
+    set_pending_delegator_rewards(version, &mut vote_account, &vote_pubkey, 0);
+    vote_account.set_lamports(vote_account_lamports);
 
     // Should pass, no pending delegator rewards, so we can close the whole
     // thing out.
@@ -460,18 +518,19 @@ fn test_withdraw_pending_delegator_rewards() {
     );
 
     assert_eq!(accounts[0].1.lamports(), 0);
-    assert_eq!(accounts[0].1.data(), vec![0; VoteStateV4::size_of()]);
+    assert_eq!(accounts[0].1.data(), vec![0; version.size_of()]);
     assert_eq!(accounts[1].1.lamports(), vote_account_lamports);
 }
 
-#[test]
+#[test_case(Version::V4; "v4")]
+#[test_case(Version::V5; "v5")]
 #[allow(clippy::arithmetic_side_effects)]
-fn test_withdraw_pending_delegator_rewards_boundary() {
+fn test_withdraw_pending_delegator_rewards_boundary(version: Version) {
     // Withdrawable balance is `lamports - rent_exempt_minimum -
     // pending_delegator_rewards`, and full close is blocked while any rewards
     // are pending (SIMD-0123).
     let rent = Rent::default();
-    let rent_minimum_balance = rent.minimum_balance(VoteStateV4::size_of());
+    let rent_minimum_balance = rent.minimum_balance(version.size_of());
 
     // Withdraws `withdraw_lamports` from a vote account holding
     // `pending_delegator_rewards`, funded with `surplus_lamports` above the
@@ -481,12 +540,14 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
          surplus_lamports: u64,
          withdraw_lamports: u64,
          expected_result: Result<(), InstructionError>| {
-            let (vote_pubkey, _authorized_voter, authorized_withdrawer, mut vote_account) =
-                create_test_account_with_authorized();
-            let mut vote_state =
-                VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap();
-            vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            vote_account.data = VoteStateHandler::new_v4(vote_state).serialize();
+            let (vote_pubkey, authorized_withdrawer, mut vote_account) =
+                create_test_account_with_withdrawer(version);
+            set_pending_delegator_rewards(
+                version,
+                &mut vote_account,
+                &vote_pubkey,
+                pending_delegator_rewards,
+            );
             vote_account.set_lamports(rent_minimum_balance + surplus_lamports);
             process_instruction_with_conformance_harness(
                 VoteProgramFeatures::default(),
@@ -536,6 +597,7 @@ fn test_withdraw_pending_delegator_rewards_boundary() {
     // Should pass - full close when pending = 0.
     let accounts = withdraw_with_pending(0, 100, rent_minimum_balance + 100, Ok(()));
     assert_eq!(accounts[0].1.lamports(), 0);
+    assert_eq!(accounts[0].1.data(), vec![0; version.size_of()]);
 }
 
 #[test_case(
@@ -629,11 +691,6 @@ fn create_v5_account_with_accumulated_lamports(
     len: u32,
     entries: &[(u64, u64, u64)],
 ) -> Account {
-    use solana_vote_program::vote_state::{
-        VoteInitV2,
-        vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
-    };
-
     let vote_init = VoteInitV2 {
         node_pubkey: solana_pubkey::new_rand(),
         authorized_voter: solana_pubkey::new_rand(),
