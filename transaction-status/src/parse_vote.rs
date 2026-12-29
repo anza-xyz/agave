@@ -239,7 +239,10 @@ mod test {
         solana_sdk_ids::sysvar,
         solana_vote_interface::{
             instruction::{self as vote_instruction, CommissionKind},
-            state::{RegisterMlDsa44PubkeyArgs, VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4},
+            state::{
+                ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SIGNATURE_SIZE, RegisterMlDsa44PubkeyArgs,
+                VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4,
+            },
         },
     };
 
@@ -250,8 +253,8 @@ mod test {
         let recipient = Pubkey::new_unique();
         let (registration, _) = vote_instruction::derive_ml_dsa_44_pubkey_address(&vote);
         let args = RegisterMlDsa44PubkeyArgs {
-            public_key: [1; 1312],
-            proof_of_possession: [2; 2420],
+            public_key: [1; ML_DSA_44_PUBLIC_KEY_SIZE],
+            proof_of_possession: [2; ML_DSA_44_SIGNATURE_SIZE],
         };
         let instructions = [
             vote_instruction::register_ml_dsa_44_pubkey(

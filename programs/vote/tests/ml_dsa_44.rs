@@ -23,8 +23,10 @@ use {
             DEFAULT_COMPUTE_UNITS, ML_DSA_44_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
         },
         vote_state::{
-            ML_DSA_44_POP_CONTEXT, RegisterMlDsa44PubkeyArgs, VoteInit, VoteStateV3, VoteStateV4,
-            VoteStateVersions, generate_ml_dsa_44_pop_message,
+            ML_DSA_44_POP_CONTEXT, ML_DSA_44_PUBLIC_KEY_SIZE,
+            ML_DSA_44_REGISTRATION_INSTRUCTION_TAG, ML_DSA_44_REGISTRATION_TAG,
+            RegisterMlDsa44PubkeyArgs, VoteInit, VoteStateV3, VoteStateV4, VoteStateVersions,
+            generate_ml_dsa_44_pop_message,
             vote_state_v5::{Location, VOTE_STATE_V5_SIZE, VoteStateV5},
         },
     },
@@ -35,7 +37,7 @@ mod common;
 
 const REGISTRATION_CUS: u64 =
     DEFAULT_COMPUTE_UNITS + ML_DSA_44_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS;
-const REGISTRATION_SIZE: usize = 1_316;
+const REGISTRATION_SIZE: usize = ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
 
 fn registration_args(vote: &Pubkey, seed: u8) -> RegisterMlDsa44PubkeyArgs {
     let key = SigningKey::<MlDsa44>::from_seed(&[seed; 32].into());
@@ -104,8 +106,9 @@ fn test_registration_lifecycle(prefunded: u64, withdrawer_pays: bool, use_v5: bo
         );
         let registration = &accounts[1].1;
         assert_eq!(registration.owner, id());
-        assert_eq!(&registration.data[..4], b"PQF1");
-        assert_eq!(registration.data[4..], public_key);
+        let (tag, key) = registration.data.split_at(ML_DSA_44_REGISTRATION_TAG.len());
+        assert_eq!(tag, ML_DSA_44_REGISTRATION_TAG);
+        assert_eq!(key, public_key);
         assert_eq!(registration.lamports, rent.max(prefunded));
         assert_eq!(accounts[2].1.lamports, rent - shortfall);
         assert_eq!(accounts[0].1, vote_account);
@@ -231,7 +234,7 @@ fn test_register_and_unregister_checks() {
     let payer = Pubkey::new_unique();
     let rent = Rent::default().minimum_balance(REGISTRATION_SIZE);
     let mut data = vec![0; REGISTRATION_SIZE];
-    data[..4].copy_from_slice(b"PQF1");
+    data[..ML_DSA_44_REGISTRATION_TAG.len()].copy_from_slice(ML_DSA_44_REGISTRATION_TAG);
     let accounts = vec![
         (vote, vote_account),
         (pda, Account::new_with_data(rent, data, &id())),
@@ -246,7 +249,9 @@ fn test_register_and_unregister_checks() {
 
     // Even a rotation must verify possession before overwriting the old key.
     let mut bad_proof = register.clone();
-    bad_proof.data[REGISTRATION_SIZE] ^= 1;
+    const PROOF_OFFSET: usize =
+        ML_DSA_44_REGISTRATION_INSTRUCTION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
+    bad_proof.data[PROOF_OFFSET] ^= 1;
     assert_rejected(
         bad_proof,
         &accounts,

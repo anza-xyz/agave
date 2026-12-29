@@ -16,7 +16,10 @@ use {
     solana_vote_interface::{
         instruction::VoteInstruction,
         program::id,
-        state::{ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_SIGNATURE_SIZE, VoteAuthorize},
+        state::{
+            ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_REGISTRATION_INSTRUCTION_TAG,
+            ML_DSA_44_SIGNATURE_SIZE, VoteAuthorize,
+        },
     },
     std::collections::HashSet,
 };
@@ -77,9 +80,9 @@ pub const BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS: u64 = 34_500;
 /// Cost in compute units for ML-DSA-44 proof-of-possession verification (SIMD-0772).
 pub const ML_DSA_44_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS: u64 = 2_500;
 
-const REGISTER_ML_DSA_44_PUBKEY_TAG: [u8; 4] = 21u32.to_le_bytes();
-const REGISTER_ML_DSA_44_PUBKEY_SIZE: usize =
-    REGISTER_ML_DSA_44_PUBKEY_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE + ML_DSA_44_SIGNATURE_SIZE;
+const ML_DSA_44_REGISTRATION_INSTRUCTION_SIZE: usize = ML_DSA_44_REGISTRATION_INSTRUCTION_TAG.len()
+    + ML_DSA_44_PUBLIC_KEY_SIZE
+    + ML_DSA_44_SIGNATURE_SIZE;
 
 declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context| {
     let transaction_context = &invoke_context.transaction_context;
@@ -106,11 +109,12 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         .enable_pq_finalization_key_registration;
     // Only SIMD-0772 registration may consume more than a packet. Limit the
     // bytes available to the decoder so trailing bytes remain valid.
-    let size_limit = if registration_enabled && data.starts_with(&REGISTER_ML_DSA_44_PUBKEY_TAG) {
-        REGISTER_ML_DSA_44_PUBKEY_SIZE
-    } else {
-        PACKET_DATA_SIZE
-    };
+    let size_limit =
+        if registration_enabled && data.starts_with(&ML_DSA_44_REGISTRATION_INSTRUCTION_TAG) {
+            ML_DSA_44_REGISTRATION_INSTRUCTION_SIZE
+        } else {
+            PACKET_DATA_SIZE
+        };
 
     let instruction: VoteInstruction = wincode::deserialize(&data[..data.len().min(size_limit)])
         .map_err(|_| InstructionError::InvalidInstructionData)?;

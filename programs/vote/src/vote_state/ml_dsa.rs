@@ -14,14 +14,14 @@ use {
         instruction::derive_ml_dsa_44_pubkey_address,
         program::id,
         state::{
-            ML_DSA_44_POP_CONTEXT, ML_DSA_44_PUBLIC_KEY_SIZE, RegisterMlDsa44PubkeyArgs,
-            VoteStateV4, generate_ml_dsa_44_pop_message, vote_state_v5::VoteStateV5,
+            ML_DSA_44_PDA_SEED, ML_DSA_44_POP_CONTEXT, ML_DSA_44_PUBLIC_KEY_SIZE,
+            ML_DSA_44_REGISTRATION_TAG, RegisterMlDsa44PubkeyArgs, VoteStateV4,
+            generate_ml_dsa_44_pop_message, vote_state_v5::VoteStateV5,
         },
     },
 };
 
-const REGISTRATION_TAG: &[u8; 4] = b"PQF1";
-const REGISTRATION_SIZE: usize = REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
+const REGISTRATION_SIZE: usize = ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
 
 fn check_withdrawer(context: &InstructionContext) -> Result<Pubkey, InstructionError> {
     // The processor has checked vote program ownership. Require a stored V4
@@ -62,7 +62,7 @@ fn check_existing_registration(
         return Err(InstructionError::InvalidAccountOwner);
     }
     let data = registration.get_data();
-    if data.len() != REGISTRATION_SIZE || !data.starts_with(REGISTRATION_TAG) {
+    if data.len() != REGISTRATION_SIZE || !data.starts_with(ML_DSA_44_REGISTRATION_TAG) {
         return Err(InstructionError::InvalidAccountData);
     }
     Ok(())
@@ -132,7 +132,7 @@ pub(crate) fn register(
                 &[],
             )?;
         }
-        let seeds: &[&[u8]] = &[vote.as_ref(), b"pq_finalization_vote_pubkey", &[bump]];
+        let seeds: &[&[u8]] = &[vote.as_ref(), ML_DSA_44_PDA_SEED, &[bump]];
         invoke_context.native_invoke_signed(
             system_instruction::allocate(&address, REGISTRATION_SIZE as u64),
             &[seeds],
@@ -150,8 +150,8 @@ pub(crate) fn register(
     let mut registration = context.try_borrow_instruction_account(1)?;
     let (tag, key) = registration
         .get_data_mut()?
-        .split_at_mut(REGISTRATION_TAG.len());
-    tag.copy_from_slice(REGISTRATION_TAG);
+        .split_at_mut(ML_DSA_44_REGISTRATION_TAG.len());
+    tag.copy_from_slice(ML_DSA_44_REGISTRATION_TAG);
     key.copy_from_slice(&args.public_key);
     Ok(())
 }

@@ -9014,7 +9014,7 @@ dependencies = [
 [[package]]
 name = "solana-vote-interface"
 version = "11.0.0"
-source = "git+https://github.com/anza-xyz/solana-sdk?rev=efb4d850a5549e7604f606228e9e8c9a1170dabb#efb4d850a5549e7604f606228e9e8c9a1170dabb"
+source = "git+https://github.com/anza-xyz/solana-sdk?rev=8a1f1e87677101a482de067cfb8c679b1cacfe6f#8a1f1e87677101a482de067cfb8c679b1cacfe6f"
 dependencies = [
  "cfg_eval",
  "num-derive 0.4.2",
