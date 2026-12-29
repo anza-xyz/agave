@@ -86,7 +86,7 @@ pub struct FeatureSnapshot {
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
     pub remove_transaction_v0: bool,
-    pub enable_ml_dsa_44_key_registration: bool,
+    pub enable_pq_finalization_key_registration: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -200,7 +200,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             ),
             enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
             remove_transaction_v0: is_active(&remove_transaction_v0::ID),
-            enable_ml_dsa_44_key_registration: is_active(&enable_ml_dsa_44_key_registration::ID),
+            enable_pq_finalization_key_registration: is_active(
+                &enable_pq_finalization_key_registration::ID,
+            ),
         }
     }
 }
@@ -353,7 +355,8 @@ impl FeatureSet {
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
             enable_get_leaders_syscall: snapshot.enable_get_leaders_syscall,
-            enable_ml_dsa_44_key_registration: snapshot.enable_ml_dsa_44_key_registration,
+            enable_pq_finalization_key_registration: snapshot
+                .enable_pq_finalization_key_registration,
         }
     }
 
@@ -419,7 +422,7 @@ impl FeatureSet {
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
             enable_get_leaders_syscall,
-            enable_ml_dsa_44_key_registration,
+            enable_pq_finalization_key_registration,
         }
     }
 }
@@ -1690,7 +1693,7 @@ pub mod remove_transaction_v0 {
     solana_pubkey::declare_id!("DevRmVZero1111111111111111111111111111111111");
 }
 
-pub mod enable_ml_dsa_44_key_registration {
+pub mod enable_pq_finalization_key_registration {
     solana_pubkey::declare_id!("MLDSA44KeyRegistration111111111111111111111");
 }
 
@@ -2851,7 +2854,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0741: Remove Transaction V0",
         ),
         (
-            enable_ml_dsa_44_key_registration::id(),
+            enable_pq_finalization_key_registration::id(),
             "SIMD-0772: Enable ML-DSA-44 key registration and unregistration",
         ),
         /*************** ADD NEW FEATURES HERE ***************/

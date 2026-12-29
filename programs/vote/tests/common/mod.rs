@@ -56,7 +56,7 @@ pub fn deserialize_vote_state_for_test(
 pub struct VoteProgramFeatures {
     pub block_revenue_sharing: bool,
     pub vote_account_initialize_v2: bool,
-    pub enable_ml_dsa_44_key_registration: bool,
+    pub enable_pq_finalization_key_registration: bool,
 }
 
 impl VoteProgramFeatures {
@@ -64,7 +64,7 @@ impl VoteProgramFeatures {
         Self {
             block_revenue_sharing: true,
             vote_account_initialize_v2: true,
-            enable_ml_dsa_44_key_registration: true,
+            enable_pq_finalization_key_registration: true,
         }
     }
 }
@@ -96,7 +96,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
     let VoteProgramFeatures {
         block_revenue_sharing,
         vote_account_initialize_v2,
-        enable_ml_dsa_44_key_registration,
+        enable_pq_finalization_key_registration,
     } = features;
     add_required_accounts(&mut transaction_accounts, &instruction.program_id);
 
@@ -105,7 +105,7 @@ pub fn process_instruction_with_conformance_harness_and_cu_check(
         feature_set: SVMFeatureSet {
             block_revenue_sharing,
             vote_account_initialize_v2,
-            enable_ml_dsa_44_key_registration,
+            enable_pq_finalization_key_registration,
             ..SVMFeatureSet::all_enabled()
         },
         accounts: transaction_accounts,

@@ -104,7 +104,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
     // continue to accept trailing bytes after the instruction.
     let registration_enabled = invoke_context
         .get_feature_set()
-        .enable_ml_dsa_44_key_registration;
+        .enable_pq_finalization_key_registration;
     let instruction: VoteInstruction =
         if registration_enabled && data.starts_with(&REGISTER_ML_DSA_44_PUBKEY_TAG) {
             wincode::config::deserialize(
