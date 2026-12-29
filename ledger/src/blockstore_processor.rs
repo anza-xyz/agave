@@ -282,9 +282,13 @@ impl From<BlockComponentProcessorError> for BlockstoreProcessorError {
 /// verified while processing the blockstore, with the number of entries replayed
 pub type ProcessSlotCallback = Arc<dyn Fn(&Bank, u64) + Sync + Send>;
 
-/// Callback for each bank created while processing the blockstore, before any
-/// of its entries are replayed
+/// Callback for each bank taken up for replay while processing the blockstore,
+/// before any of its entries are replayed
 pub type NewBankCallback = Arc<dyn Fn(&Bank) + Sync + Send>;
+
+/// Callback for each bank that fails replay while processing the blockstore,
+/// after it was passed to the `NewBankCallback` and before it is removed
+pub type DeadBankCallback = Arc<dyn Fn(&Bank, &BlockstoreProcessorError) + Sync + Send>;
 
 #[derive(Default, Clone)]
 pub struct ProcessOptions {
@@ -295,6 +299,7 @@ pub struct ProcessOptions {
     pub halt_at_slot: Option<Slot>,
     pub slot_callback: Option<ProcessSlotCallback>,
     pub new_bank_callback: Option<NewBankCallback>,
+    pub dead_bank_callback: Option<DeadBankCallback>,
     pub new_hard_forks: Option<Vec<Slot>>,
     pub debug_keys: Option<Arc<HashSet<Pubkey>>>,
     pub limit_load_slot_count_from_snapshot: Option<usize>,
@@ -1822,9 +1827,6 @@ fn process_next_slots(
                     .unwrap(),
                 *next_slot,
             );
-            if let Some(new_bank_callback) = &opts.new_bank_callback {
-                new_bank_callback(&next_bank);
-            }
             set_alpenglow_ticks(&next_bank);
             trace!(
                 "New bank for slot {}, parent slot is {}",
@@ -1952,6 +1954,11 @@ fn load_frozen_forks(
                 progress.num_shreds = u64::from(meta.replay_fec_set_index);
             }
             let mut m = Measure::start("process_single_slot");
+            // Announce the bank only once it is replayed: pending banks can be
+            // pruned by a new root without replay.
+            if let Some(new_bank_callback) = &opts.new_bank_callback {
+                new_bank_callback(&bank);
+            }
             let bank = bank_forks.write().unwrap().insert(bank);
             if let Err(error) = process_single_slot(
                 blockstore,
@@ -1968,6 +1975,10 @@ fn load_frozen_forks(
                 let _ = progress.wait_for_all_verification_results(&mut 0, &mut 0);
                 bank.quiesce_transaction_execution();
                 let _ = bank.wait_for_completed_scheduler();
+                // Every announced bank that fails replay is closed, as in live replay.
+                if let Some(dead_bank_callback) = &opts.dead_bank_callback {
+                    dead_bank_callback(&bank, &error);
+                }
                 bank_forks.write().unwrap().clear_bank(bank.slot(), false);
                 if opts.abort_on_invalid_block {
                     return Err(error);
@@ -2119,16 +2130,17 @@ pub fn process_single_slot(
         ));
     }
 
-    if let Some(slot_callback) = &opts.slot_callback {
-        slot_callback(bank, progress.num_entries as u64);
-    }
-
     if blockstore.is_primary_access() {
         blockstore.insert_bank_hash(bank.slot(), bank.hash());
     }
 
     if let Some(transaction_status_sender) = transaction_status_sender {
         transaction_status_sender.send_transaction_status_freeze_message(bank);
+    }
+
+    // After the freeze message, in the order live replay sends block metadata.
+    if let Some(slot_callback) = &opts.slot_callback {
+        slot_callback(bank, progress.num_entries as u64);
     }
 
     Ok(())
@@ -3559,6 +3571,10 @@ pub mod tests {
             entry_count: u64,
             executed_transaction_count: u64,
         },
+        Dead {
+            slot: Slot,
+            bank_id: solana_runtime::bank::BankId,
+        },
     }
 
     // Records the startup replay callbacks a geyser host would turn into
@@ -3587,6 +3603,16 @@ pub mod tests {
                     bank_id: bank.bank_id(),
                     entry_count,
                     executed_transaction_count: bank.executed_transaction_count(),
+                });
+            }
+        }));
+        opts.dead_bank_callback = Some(Arc::new({
+            let events = events.clone();
+            // A bank hash mismatch is found after freezing: the bank may be frozen.
+            move |bank: &Bank, _: &BlockstoreProcessorError| {
+                events.lock().unwrap().push(StartupReplayEvent::Dead {
+                    slot: bank.slot(),
+                    bank_id: bank.bank_id(),
                 });
             }
         }));
@@ -3634,6 +3660,29 @@ pub mod tests {
         }
     }
 
+    // Every dead bank was announced as created first, under the same bank id.
+    // Returns the dead slots in the order they were announced.
+    fn assert_dead_after_created(events: &[StartupReplayEvent]) -> Vec<Slot> {
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                let StartupReplayEvent::Dead { slot, bank_id } = event else {
+                    return None;
+                };
+                assert!(
+                    events[..i].iter().any(|created| matches!(
+                        created,
+                        StartupReplayEvent::Created { slot: s, bank_id: b, .. }
+                            if s == slot && b == bank_id
+                    )),
+                    "slot {slot} dead before it was created: {events:?}"
+                );
+                Some(*slot)
+            })
+            .collect()
+    }
+
     #[test]
     fn test_startup_replay_bank_callbacks() {
         agave_logger::setup();
@@ -3672,8 +3721,10 @@ pub mod tests {
         };
         write_slot(4, 0, Hash::new_unique(), vec![]);
         let hash1 = write_slot(1, 0, hash0, vec![transfer(), transfer()]);
-        // Writing a slot replays the ones before it, so slot 2 comes last.
+        // Writing a slot replays the ones before it, so slot 2 comes last: its
+        // bank hash is not stored yet when the callbacks below run.
         write_slot(2, 1, hash1, vec![]);
+        assert_eq!(blockstore.get_bank_hash(2), None);
 
         let mut opts = ProcessOptions {
             run_verification: true,
@@ -3684,12 +3735,41 @@ pub mod tests {
         // Nothing drains the transaction status channel while the blockstore is
         // processed, so transaction notifications lag the bank callbacks the way
         // a slow TransactionStatusService would: the callbacks must not wait.
-        let (transaction_status_sender, _transaction_status_receiver) =
+        let (transaction_status_sender, transaction_status_receiver) =
             crossbeam_channel::unbounded();
         let transaction_status_sender = TransactionStatusSender {
             sender: transaction_status_sender,
             dependency_tracker: None,
         };
+
+        // Block metadata goes out in live replay's order: after the bank hash is
+        // stored and the bank's freeze message is queued for the transaction
+        // status service. Inspect the undrained channel without blocking: a
+        // blocking receive would hang replay if the order regressed.
+        let freezes_seen_before_metadata = Arc::new(AtomicUsize::new(0));
+        let record_frozen = opts.slot_callback.take().unwrap();
+        opts.slot_callback = Some(Arc::new({
+            let blockstore = blockstore.clone();
+            let transaction_status_receiver = transaction_status_receiver.clone();
+            let freezes_seen_before_metadata = freezes_seen_before_metadata.clone();
+            move |bank: &Bank, entry_count: u64| {
+                assert_eq!(blockstore.get_bank_hash(bank.slot()), Some(bank.hash()));
+                let freeze_queued = transaction_status_receiver.try_iter().any(|message| {
+                    matches!(
+                        message,
+                        TransactionStatusMessage::Freeze(frozen)
+                            if frozen.slot() == bank.slot() && frozen.bank_id() == bank.bank_id()
+                    )
+                });
+                assert!(
+                    freeze_queued,
+                    "slot {} metadata before its freeze",
+                    bank.slot()
+                );
+                freezes_seen_before_metadata.fetch_add(1, Ordering::Relaxed);
+                record_frozen(bank, entry_count);
+            }
+        }));
 
         let exit = Arc::default();
         let (bank_forks, _) = crate::bank_forks_utils::load_bank_forks_from_genesis(
@@ -3724,6 +3804,8 @@ pub mod tests {
             None,
         )
         .unwrap();
+        // Slots 1 and 2 found their freeze message still queued.
+        assert_eq!(freezes_seen_before_metadata.load(Ordering::Relaxed), 2);
         assert_eq!(
             frozen_bank_slots(&bank_forks.read().unwrap()),
             vec![0, 1, 2]
@@ -3731,9 +3813,11 @@ pub mod tests {
 
         let events = events.lock().unwrap();
         // Bank 0 is built from genesis, not replayed: never announced. Slot 4 was
-        // created but failed verification: never frozen.
+        // created but failed verification: announced dead under the same bank
+        // id, never frozen.
         assert_eq!(startup_replay_slots(&events, true), vec![1, 2, 4]);
         assert_eq!(startup_replay_slots(&events, false), vec![1, 2]);
+        assert_eq!(assert_dead_after_created(&events), vec![4]);
         assert_frozen_after_created(&events, &blockstore);
         let bank_forks = bank_forks.read().unwrap();
         for event in events.iter() {
@@ -3750,6 +3834,7 @@ pub mod tests {
                     assert_eq!(*bank_id, bank_forks[*slot].bank_id());
                     assert_eq!(*executed_transaction_count, if *slot == 1 { 2 } else { 0 });
                 }
+                StartupReplayEvent::Dead { .. } => (),
             }
         }
     }
@@ -3803,6 +3888,105 @@ pub mod tests {
     }
 
     #[test]
+    fn test_startup_replay_pruned_pending_bank_not_announced() {
+        /*
+                 slot 0
+                   |
+                 slot 1 (root)
+               /   |    \
+          slot 2   |   slot 8 (still queued when root 4 prunes it)
+             |     |
+          slot 3 slot 4 (root)
+        */
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let write_slot = |slot, parent, hash| {
+            fill_blockstore_slot_with_transactions(
+                &blockstore,
+                &genesis_config,
+                slot,
+                parent,
+                hash,
+                vec![],
+            )
+        };
+        let hash1 = write_slot(1, 0, hash0);
+        let hash2 = write_slot(2, 1, hash1);
+        write_slot(3, 2, hash2);
+        write_slot(4, 1, hash1);
+        write_slot(8, 1, hash1);
+        blockstore.set_roots([0, 1, 4].iter()).unwrap();
+
+        let mut opts = ProcessOptions {
+            run_verification: true,
+            ..ProcessOptions::default()
+        };
+        let events = record_startup_replay_events(&mut opts);
+        let (bank_forks, ..) = test_process_blockstore(&genesis_config, &blockstore, &opts);
+        assert_eq!(bank_forks.read().unwrap().root(), 4);
+
+        // Slots 2 and 3 are replayed before root 4 prunes them; slot 8 was queued
+        // behind slot 4 and is dropped without replay, so it is never announced.
+        let events = events.lock().unwrap();
+        assert_eq!(startup_replay_slots(&events, true), vec![1, 2, 3, 4]);
+        assert_eq!(startup_replay_slots(&events, false), vec![1, 2, 3, 4]);
+        assert!(assert_dead_after_created(&events).is_empty());
+        assert_frozen_after_created(&events, &blockstore);
+    }
+
+    #[test]
+    fn test_startup_replay_abort_on_invalid_block_announces_dead() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
+        let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        // Two forks off slot 0: the entry chain of slot 1 starts at the wrong hash.
+        for (slot, hash) in [(1, Hash::new_unique()), (4, hash0)] {
+            fill_blockstore_slot_with_transactions(
+                &blockstore,
+                &genesis_config,
+                slot,
+                0,
+                hash,
+                vec![],
+            );
+        }
+        let mut opts = ProcessOptions {
+            run_verification: true,
+            halt_at_slot: Some(0),
+            ..ProcessOptions::default()
+        };
+        let (bank_forks, leader_schedule_cache) =
+            test_process_blockstore(&genesis_config, &blockstore, &opts);
+
+        opts.halt_at_slot = None;
+        opts.abort_on_invalid_block = true;
+        let events = record_startup_replay_events(&mut opts);
+        // The bank is announced dead before replay stops with its error.
+        assert_matches!(
+            process_blockstore_from_root(
+                &blockstore,
+                &bank_forks,
+                compute_shred_version(&genesis_config.hash(), None),
+                &leader_schedule_cache,
+                &opts,
+                None,
+                None,
+                None, // snapshot_controller
+            ),
+            Err(BlockstoreProcessorError::InvalidBlock(
+                BlockError::InvalidEntryHash
+            ))
+        );
+
+        let events = events.lock().unwrap();
+        assert_eq!(startup_replay_slots(&events, true), vec![1]);
+        assert!(startup_replay_slots(&events, false).is_empty());
+        assert_eq!(assert_dead_after_created(&events), vec![1]);
+        assert!(bank_forks.read().unwrap().get(1).is_none());
+    }
+
+    #[test]
     fn test_startup_replay_bank_hash_mismatch_sends_no_metadata() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let (ledger_path, hash0) = create_new_tmp_ledger_auto_delete!(&genesis_config);
@@ -3836,7 +4020,7 @@ pub mod tests {
                 // the one in the block footer.
                 bank.store_account(
                     &Pubkey::new_unique(),
-                    &AccountSharedData::new(1, 0, &Pubkey::default()),
+                    &AccountSharedData::empty(1, &Pubkey::default()),
                 );
             }
             let bank = BankWithScheduler::new_without_scheduler(Arc::new(bank));
