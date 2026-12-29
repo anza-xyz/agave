@@ -23,7 +23,9 @@ use {
 
 const REGISTRATION_SIZE: usize = ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE;
 
-fn check_withdrawer(context: &InstructionContext) -> Result<Pubkey, InstructionError> {
+fn check_withdrawer_and_get_vote_pubkey(
+    context: &InstructionContext,
+) -> Result<Pubkey, InstructionError> {
     // The processor has checked vote program ownership. Require a stored V4
     // or later state without upgrading older accounts during deserialization.
     let vote = context.try_borrow_instruction_account(0)?;
@@ -86,7 +88,7 @@ pub(crate) fn register(
     let context = invoke_context
         .transaction_context
         .get_current_instruction_context()?;
-    let vote = check_withdrawer(&context)?;
+    let vote = check_withdrawer_and_get_vote_pubkey(&context)?;
     if !system_program::check_id(context.get_key_of_instruction_account(4)?) {
         return Err(InstructionError::IncorrectProgramId);
     }
@@ -157,7 +159,7 @@ pub(crate) fn register(
 }
 
 pub(crate) fn unregister(context: &InstructionContext) -> Result<(), InstructionError> {
-    let vote = check_withdrawer(context)?;
+    let vote = check_withdrawer_and_get_vote_pubkey(context)?;
     let mut registration = context.try_borrow_instruction_account(1)?;
     check_registration_pda(&vote, &registration)?;
     check_existing_registration(&registration)?;
