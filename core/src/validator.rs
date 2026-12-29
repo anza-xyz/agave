@@ -3137,6 +3137,7 @@ mod tests {
     #[derive(Default)]
     struct StartupReplayGeyser {
         created: Mutex<Vec<(Slot, Slot, BankId)>>,
+        dead: Mutex<Vec<(Slot, Slot, BankId, String)>>,
         metadata: Mutex<Vec<StartupBlockMetadata>>,
     }
 
@@ -3151,7 +3152,13 @@ mod tests {
         fn notify_created_bank(&self, slot: Slot, parent: Slot, bank_id: BankId) {
             self.0.created.lock().unwrap().push((slot, parent, bank_id));
         }
-        fn notify_dead_bank(&self, _: Slot, _: Slot, _: BankId, _: String) {}
+        fn notify_dead_bank(&self, slot: Slot, parent: Slot, bank_id: BankId, error: String) {
+            self.0
+                .dead
+                .lock()
+                .unwrap()
+                .push((slot, parent, bank_id, error));
+        }
     }
 
     impl solana_geyser_plugin_manager::block_metadata_notifier_interface::BlockMetadataNotifier
@@ -3198,6 +3205,7 @@ mod tests {
             Some(geyser.clone()),
         );
         let new_bank_callback = process_options.new_bank_callback.unwrap();
+        let dead_bank_callback = process_options.dead_bank_callback.unwrap();
         let slot_callback = process_options.slot_callback.unwrap();
 
         // Invoke the callbacks the way startup replay does for each bank, and
@@ -3214,7 +3222,24 @@ mod tests {
             replay_stage::notify_block_metadata(&live, &bank, slot + 10);
             parent = bank;
         }
+        assert!(geyser.dead.lock().unwrap().is_empty());
+        let failed = Bank::new_from_parent(parent, SlotLeader::default(), 4);
+        expected_created.push((4, 3, failed.bank_id()));
+        new_bank_callback(&failed);
+        dead_bank_callback(
+            &failed,
+            &blockstore_processor::BlockstoreProcessorError::FailedToLoadMeta,
+        );
         assert_eq!(*geyser.created.lock().unwrap(), expected_created);
+        assert_eq!(
+            *geyser.dead.lock().unwrap(),
+            vec![(
+                4,
+                3,
+                failed.bank_id(),
+                "error: FailedToLoadMeta".to_string()
+            )]
+        );
         let metadata = geyser.metadata.lock().unwrap();
         assert_eq!(*metadata, *live.metadata.lock().unwrap());
         assert_eq!(metadata.len(), 3);

@@ -1975,7 +1975,8 @@ fn load_frozen_forks(
                 let _ = progress.wait_for_all_verification_results(&mut 0, &mut 0);
                 bank.quiesce_transaction_execution();
                 let _ = bank.wait_for_completed_scheduler();
-                // Every announced bank that fails replay is closed, as in live replay.
+                // Every bank announced at startup is closed: dead here, or metadata
+                // once it is frozen and verified.
                 if let Some(dead_bank_callback) = &opts.dead_bank_callback {
                     dead_bank_callback(&bank, &error);
                 }
@@ -3742,9 +3743,9 @@ pub mod tests {
             dependency_tracker: None,
         };
 
-        // Block metadata goes out in live replay's order: after the bank hash is
-        // stored and the bank's freeze message is queued for the transaction
-        // status service. Inspect the undrained channel without blocking: a
+        // Block metadata goes out after the bank's freeze message is queued for
+        // the transaction status service, as in live replay, and after the bank
+        // hash is stored. Inspect the undrained channel without blocking: a
         // blocking receive would hang replay if the order regressed.
         let freezes_seen_before_metadata = Arc::new(AtomicUsize::new(0));
         let record_frozen = opts.slot_callback.take().unwrap();

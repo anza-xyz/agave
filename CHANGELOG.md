@@ -45,7 +45,7 @@ Release channels have their own copy of this changelog:
   from the local ledger, before replaying its entries. A plugin handling both
   `notify_bank_creation` and `CreatedBank` can receive both, in that order, for the same bank ID.
   Startup replay also emits block metadata after the bank freezes and passes its bank-hash check.
-  A bank that fails replay receives `SlotStatus::Dead` instead of metadata, as in live replay.
+  A bank that fails startup replay receives `SlotStatus::Dead` instead of metadata.
   These notifications exclude bank 0 and the restored snapshot root. `agave-ledger-tool` does
   not emit them.
 * Startup block metadata can arrive before queued transaction or entry callbacks for the same
