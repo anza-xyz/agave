@@ -275,7 +275,7 @@ pub fn deposit_delegator_rewards<S: std::hash::BuildHasher>(
     // We can deserialize it, and hold onto the deserialized payload in-memory.
     // This way, we can drop the account borrow but avoid re-deserializing
     // later, since we know only lamports will change.
-    let mut vote_state = VoteStateHandler::try_new_not_upgrading_to_v4(
+    let mut vote_state = VoteStateHandler::try_new_without_upgrades(
         &instruction_context.try_borrow_instruction_account(vote_account_index)?,
     )?;
 

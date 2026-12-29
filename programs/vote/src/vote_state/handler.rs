@@ -48,6 +48,9 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
+    /// Constructs a new `VoteStateHandler`.
+    ///
+    /// Versions older than 4 are upgraded to 4, rest are used as is.
     pub(crate) fn try_new_maybe_upgrade_v4(
         vote_account: &BorrowedInstructionAccount,
     ) -> Result<Self, InstructionError> {
@@ -59,22 +62,20 @@ impl VoteStateHandler {
         match version {
             1..=3 => {
                 let vote_state = deserialize_and_maybe_upgrade_to_v4(vote_account)?;
-                Ok(VoteStateHandler {
-                    target_state: TargetVoteState::V4(vote_state),
-                })
+                Ok(Self::new_v4(vote_state))
             }
             _ => Err(InstructionError::InvalidAccountData),
         }
     }
 
-    pub(crate) fn try_new_not_upgrading_to_v4(
+    /// Constructs a new `VoteStateHandler`.
+    ///
+    /// Versions older than 4 fail and no versions are automatically upgraded.
+    pub(crate) fn try_new_without_upgrades(
         vote_account: &BorrowedInstructionAccount,
     ) -> Result<Self, InstructionError> {
-        let versioned = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
-        match versioned {
-            VoteStateVersionsInline::V4(v4) => Ok(Self::new_v4(v4)),
-            _ => Err(InstructionError::InvalidAccountData),
-        }
+        let version = VoteStateVersionsInline::deserialize(vote_account.get_data())?;
+        Self::try_new_from_vote_state_versions(version)
     }
 
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
@@ -198,6 +199,28 @@ impl VoteStateHandler {
         }
     }
 
+    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
+    ///
+    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
+    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
+    fn try_new_from_vote_state_versions(
+        versions: VoteStateVersionsInline,
+    ) -> Result<Self, InstructionError> {
+        match versions {
+            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
+            VoteStateVersionsInline::V3(_)
+            | VoteStateVersionsInline::V1_14_11(_)
+            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
+        }
+    }
+
+    #[cfg_attr(any(test, feature = "dev-context-only-utils"), qualifiers(pub))]
+    fn new_v4(vote_state: VoteStateV4) -> Self {
+        Self {
+            target_state: TargetVoteState::V4(vote_state),
+        }
+    }
+
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
@@ -205,17 +228,17 @@ impl VoteStateHandler {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.authorized_voters,
-        }
-    }
-
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.inflation_rewards_commission_bps = commission_bps,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => &v4.authorized_voters,
         }
     }
 
@@ -271,34 +294,6 @@ impl VoteStateHandler {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.last_timestamp,
         }
-    }
-
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
-        Self {
-            target_state: TargetVoteState::V4(vote_state),
-        }
-    }
-
-    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
-    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
-    #[cfg(test)]
-    fn try_new_from_vote_state_versions(
-        versions: VoteStateVersionsInline,
-    ) -> Result<Self, InstructionError> {
-        match versions {
-            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
-            VoteStateVersionsInline::V3(_)
-            | VoteStateVersionsInline::V1_14_11(_)
-            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
-        }
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn default_v4() -> Self {
-        Self::new_v4(VoteStateV4::default())
     }
 
     #[cfg(any(test, feature = "dev-context-only-utils"))]
