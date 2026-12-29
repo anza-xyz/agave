@@ -26,8 +26,7 @@ const REGISTRATION_SIZE: usize = ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PU
 fn check_withdrawer_and_get_vote_pubkey(
     context: &InstructionContext,
 ) -> Result<Pubkey, InstructionError> {
-    // The processor has checked vote program ownership. Require a stored V4
-    // or later state without upgrading older accounts during deserialization.
+    // It is required that the account at index 0 is the vote account
     let vote = context.try_borrow_instruction_account(0)?;
     let data = vote.get_data();
     let withdrawer = if VoteStateV4::is_correct_size_and_initialized(data) {
@@ -35,6 +34,8 @@ fn check_withdrawer_and_get_vote_pubkey(
     } else {
         VoteStateV5::from_account_data_unaligned(data)?.authorized_withdrawer
     };
+
+    // It is required that the account at index 2 is the authorized withdrawer
     if *context.get_key_of_instruction_account(2)? != withdrawer
         || !context.is_instruction_account_signer(2)?
     {
@@ -43,7 +44,7 @@ fn check_withdrawer_and_get_vote_pubkey(
     Ok(*vote.get_key())
 }
 
-fn check_registration_pda(
+fn check_registration_pda_and_get_bump(
     vote: &Pubkey,
     registration: &BorrowedInstructionAccount,
 ) -> Result<u8, InstructionError> {
@@ -112,7 +113,7 @@ pub(crate) fn register(
     verify_proof(&vote, args)?;
 
     let registration = context.try_borrow_instruction_account(1)?;
-    let bump = check_registration_pda(&vote, &registration)?;
+    let bump = check_registration_pda_and_get_bump(&vote, &registration)?;
     if system_program::check_id(registration.get_owner()) {
         if !registration.get_data().is_empty() {
             return Err(InstructionError::InvalidAccountData);
@@ -161,7 +162,7 @@ pub(crate) fn register(
 pub(crate) fn unregister(context: &InstructionContext) -> Result<(), InstructionError> {
     let vote = check_withdrawer_and_get_vote_pubkey(context)?;
     let mut registration = context.try_borrow_instruction_account(1)?;
-    check_registration_pda(&vote, &registration)?;
+    check_registration_pda_and_get_bump(&vote, &registration)?;
     check_existing_registration(&registration)?;
     if context.get_key_of_instruction_account(3)? == registration.get_key() {
         return Err(InstructionError::InvalidArgument);
