@@ -1,24 +1,117 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
-    solana_account::ReadableAccount,
+    ml_dsa::{Keypair as _, MlDsa44, SigningKey},
+    solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
+    solana_clap_utils::keypair::DefaultSigner,
     solana_cli::{
         check_balance,
-        cli::{CliCommand, CliConfig, process_command, request_and_confirm_airdrop},
+        clap_app::get_clap_app,
+        cli::{CliCommand, CliConfig, parse_command, process_command, request_and_confirm_airdrop},
         spend_utils::SpendAmount,
     },
     solana_cli_output::{OutputFormat, parse_sign_only_reply_string},
     solana_client::nonblocking::blockhash_query::Source,
     solana_commitment_config::CommitmentConfig,
     solana_faucet::faucet::run_local_faucet_with_unique_port_for_tests,
-    solana_keypair::Keypair,
+    solana_keypair::{Keypair, write_keypair_file},
+    solana_native_token::LAMPORTS_PER_SOL,
     solana_net_utils::SocketAddrSpace,
+    solana_pubkey::Pubkey,
+    solana_rent::Rent,
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
+    solana_sdk_ids::{system_program, vote},
     solana_signer::{Signer, null_signer::NullSigner},
-    solana_test_validator::TestValidator,
-    solana_vote_interface::state::{VoteAuthorize, VoteStateV4},
+    solana_test_validator::{TestValidator, TestValidatorGenesis},
+    solana_vote_interface::{
+        instruction::derive_ml_dsa_44_pubkey_address,
+        state::{
+            ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_REGISTRATION_TAG, VoteAuthorize, VoteStateV4,
+            VoteStateVersions,
+        },
+    },
+    tempfile::tempdir,
     test_case::test_case,
 };
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_vote_ml_dsa_44_registration() {
+    let withdrawer = Keypair::new();
+    let vote_address = Pubkey::new_unique();
+    let vote_account = AccountSharedData::new_data_with_space(
+        Rent::default().minimum_balance(VoteStateV4::size_of()),
+        &VoteStateVersions::new_v4(VoteStateV4 {
+            authorized_withdrawer: withdrawer.pubkey(),
+            ..VoteStateV4::default()
+        }),
+        VoteStateV4::size_of(),
+        &vote::id(),
+    )
+    .unwrap();
+    let (validator, payer) = TestValidatorGenesis::default_for_tests()
+        .add_account(vote_address, vote_account)
+        .add_account(
+            withdrawer.pubkey(),
+            AccountSharedData::empty(LAMPORTS_PER_SOL, &system_program::id()),
+        )
+        .start_async()
+        .await;
+    let rpc_client = validator.get_async_rpc_client();
+    let dir = tempdir().unwrap();
+    let payer_path = dir.path().join("payer.json");
+    let withdrawer_path = dir.path().join("withdrawer.json");
+    write_keypair_file(&payer, &payer_path).unwrap();
+    write_keypair_file(&withdrawer, &withdrawer_path).unwrap();
+    let default_signer = DefaultSigner::new("keypair", payer_path.to_str().unwrap());
+    let run = async |command: &str, argument: &str| {
+        let matches = get_clap_app("solana", "test", "version")
+            .get_matches_from_safe([
+                "solana",
+                command,
+                &vote_address.to_string(),
+                argument,
+                "--authorized-withdrawer",
+                withdrawer_path.to_str().unwrap(),
+                "--with-compute-unit-price",
+                "1",
+            ])
+            .unwrap();
+        let info = parse_command(&matches, &default_signer, &mut None).unwrap();
+        process_command(&CliConfig {
+            command: info.command,
+            signers: info.signers.iter().map(|s| s.as_ref()).collect(),
+            json_rpc_url: validator.rpc_url(),
+            ..CliConfig::recent_for_tests()
+        })
+        .await
+        .unwrap();
+    };
+
+    let (registration, _) = derive_ml_dsa_44_pubkey_address(&vote_address);
+    let rent = rpc_client
+        .get_minimum_balance_for_rent_exemption(
+            ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE,
+        )
+        .await
+        .unwrap();
+    let key_path = dir.path().join("ml-dsa-44.json");
+    for seed in [[1u8; 32], [2u8; 32]] {
+        std::fs::write(&key_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+        run("vote-register-ml-dsa-44", key_path.to_str().unwrap()).await;
+        let account = rpc_client.get_account(&registration).await.unwrap();
+        assert_eq!(account.owner, vote::id());
+        assert_eq!(account.lamports, rent);
+        let key = SigningKey::<MlDsa44>::from_seed(&seed.into());
+        let (tag, public_key) = account.data.split_at(ML_DSA_44_REGISTRATION_TAG.len());
+        assert_eq!(tag, ML_DSA_44_REGISTRATION_TAG);
+        assert_eq!(public_key, key.verifying_key().encode().as_slice());
+    }
+
+    let recipient = Pubkey::new_unique();
+    run("vote-unregister-ml-dsa-44", &recipient.to_string()).await;
+    assert_eq!(rpc_client.get_balance(&registration).await.unwrap(), 0);
+    assert_eq!(rpc_client.get_balance(&recipient).await.unwrap(), rent);
+}
 
 #[test_case(None; "base")]
 #[test_case(Some(1_000_000); "with_compute_unit_price")]

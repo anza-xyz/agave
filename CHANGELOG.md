@@ -37,6 +37,12 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Added `solana-keygen ml-dsa-44` to generate an ML-DSA-44 keypair and
+  `solana-keygen ml-dsa-44-pubkey` to display its base64-encoded public key.
+* Added support for [SIMD-0772](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0772-post-quantum-consensus-safety.md)
+  finalization keys on vote accounts. Use `solana vote-register-ml-dsa-44` to register or rotate a key and
+  `solana vote-unregister-ml-dsa-44` to remove it and reclaim the registration balance.
+
 ## 5.0.0
 
 ### RPC

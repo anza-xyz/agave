@@ -438,6 +438,7 @@ pub enum CliCommand {
         fee_payer: SignerIndex,
         compute_unit_price: Option<u64>,
     },
+    VoteMlDsa44(VoteMlDsa44Command),
     // Wallet Commands
     Address,
     Airdrop {
@@ -793,6 +794,9 @@ pub fn parse_command(
         }
         ("vote-update-commission-collector", Some(matches)) => {
             parse_vote_update_commission_collector(matches, default_signer, wallet_manager)
+        }
+        ("vote-register-ml-dsa-44" | "vote-unregister-ml-dsa-44", Some(matches)) => {
+            parse_vote_ml_dsa_44(matches, default_signer, wallet_manager)
         }
         ("vote-authorize-voter", Some(matches)) => parse_vote_authorize(
             matches,
@@ -1760,6 +1764,8 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
             )
             .await
         }
+
+        CliCommand::VoteMlDsa44(command) => command.process(&rpc_client, config).await,
 
         // Wallet Commands
 
