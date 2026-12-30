@@ -17,7 +17,6 @@ rustdoc-args = ["--cfg=docsrs"]
 
 [features]
 agave-unstable-api = []
-dev-context-only-utils = []
 
 [dependencies]
 agave-scheduler-bindings = { workspace = true }
