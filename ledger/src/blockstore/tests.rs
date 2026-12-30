@@ -3367,6 +3367,22 @@ fn test_get_complete_block_with_block_markers() {
         blockstore.get_rooted_block_with_components(slot, true),
         Err(BlockstoreError::SlotCleanedUp)
     ));
+
+    // The parent of `child_slot` ends with a data set that only holds a block
+    // marker, so its blockhash comes from the data set before it
+    let child_slot = slot + 1;
+    let child_entries = create_ticks(4, 0, Hash::new_unique());
+    blockstore
+        .insert_shreds(
+            entries_to_test_shreds(&child_entries, child_slot, slot, true, 0),
+            false,
+        )
+        .unwrap();
+    let child_block = blockstore.get_complete_block(child_slot, true).unwrap();
+    assert_eq!(
+        child_block.previous_blockhash,
+        entries.last().unwrap().hash.to_string()
+    );
 }
 
 #[test]

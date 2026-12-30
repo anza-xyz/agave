@@ -5042,6 +5042,44 @@ impl Blockstore {
         Ok(VersionedConfirmedBlockWithComponents { block, components })
     }
 
+    /// Returns the blockhash of `slot`, the hash of its final entry, or `None`
+    /// if the slot is not full or cannot be read.
+    ///
+    /// Only the data sets at the end of the slot are read, back to the last
+    /// one that holds entries.
+    fn get_full_slot_blockhash(&self, slot: Slot, allow_dead_slots: bool) -> Option<Hash> {
+        let start_index = self.meta(slot).ok()??.replay_fec_set_index;
+        let (completed_ranges, slot_meta, _) = self
+            .get_slot_data_with_shred_info_common(slot, u64::from(start_index), allow_dead_slots)
+            .ok()??;
+        // The blockhash is specifically the final entry hash in a block so
+        // ensure the block is full
+        if !slot_meta.is_full() {
+            return None;
+        }
+
+        for completed_range in completed_ranges.iter().rev() {
+            let components = self
+                .get_slot_components_in_block(
+                    slot,
+                    std::slice::from_ref(completed_range),
+                    Some(&slot_meta),
+                )
+                .ok()?;
+            let blockhash = components
+                .iter()
+                .rev()
+                .find_map(|component| match component {
+                    BlockComponent::EntryBatch(entries) => entries.last().map(|entry| entry.hash),
+                    BlockComponent::BlockMarker(_) => None,
+                });
+            if blockhash.is_some() {
+                return blockhash;
+            }
+        }
+        None
+    }
+
     // Helper to build VersionConfirmedBlock from blockhash and transactions
     fn build_versioned_confirmed_block(
         &self,
@@ -5052,32 +5090,9 @@ impl Blockstore {
         blockhash: &Hash,
         slot_transaction_iterator: impl Iterator<Item = VersionedTransaction>,
     ) -> Result<VersionedConfirmedBlock> {
-        let previous_blockhash = slot_meta.parent_slot.and_then(|parent_slot| {
-            let parent_slot_meta = self.meta(parent_slot).ok().flatten()?;
-            self.get_slot_components_with_shred_info(
-                parent_slot,
-                u64::from(parent_slot_meta.replay_fec_set_index),
-                allow_dead_slots,
-            )
-            .ok()
-            .and_then(|(components, _, is_full)| {
-                // The blockhash is specifically the final entry hash in a
-                // block so ensure the block is full
-                if is_full {
-                    components
-                        .iter()
-                        .rev()
-                        .find_map(|component| match component {
-                            BlockComponent::EntryBatch(entries) => {
-                                entries.last().map(|entry| entry.hash)
-                            }
-                            BlockComponent::BlockMarker(_) => None,
-                        })
-                } else {
-                    None
-                }
-            })
-        });
+        let previous_blockhash = slot_meta
+            .parent_slot
+            .and_then(|parent_slot| self.get_full_slot_blockhash(parent_slot, allow_dead_slots));
         if previous_blockhash.is_none() && require_previous_blockhash {
             return Err(BlockstoreError::ParentEntriesUnavailable);
         }
