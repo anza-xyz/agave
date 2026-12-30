@@ -7919,6 +7919,7 @@ dependencies = [
  "itertools 0.15.0",
  "libc",
  "log",
+ "ml-dsa",
  "mockall",
  "num-derive 0.5.1",
  "num-traits",

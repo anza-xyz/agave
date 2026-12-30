@@ -87,6 +87,7 @@ pub struct FeatureSnapshot {
     pub enable_get_leaders_syscall: bool,
     pub remove_transaction_v0: bool,
     pub enable_pq_finalization_key_registration: bool,
+    pub require_pq_finalization_key_for_vat: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -202,6 +203,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             remove_transaction_v0: is_active(&remove_transaction_v0::ID),
             enable_pq_finalization_key_registration: is_active(
                 &enable_pq_finalization_key_registration::ID,
+            ),
+            require_pq_finalization_key_for_vat: is_active(
+                &require_pq_finalization_key_for_vat::ID,
             ),
         }
     }
@@ -1697,6 +1701,10 @@ pub mod enable_pq_finalization_key_registration {
     solana_pubkey::declare_id!("MLDSA44KeyRegistration111111111111111111111");
 }
 
+pub mod require_pq_finalization_key_for_vat {
+    solana_pubkey::declare_id!("MLDSA44UniqueKeyForVAT111111111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2856,6 +2864,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             enable_pq_finalization_key_registration::id(),
             "SIMD-0772: Enable ML-DSA-44 key registration and unregistration",
+        ),
+        (
+            require_pq_finalization_key_for_vat::id(),
+            "SIMD-0772: Require a unique ML-DSA-44 public key for VAT eligibility",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

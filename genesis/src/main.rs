@@ -43,7 +43,10 @@ use {
     solana_rpc_client_api::request::MAX_MULTIPLE_ACCOUNTS,
     solana_runtime::{
         bank::DEFAULT_VAT_TO_BURN_PER_EPOCH,
-        genesis_utils::{add_genesis_epoch_rewards_account, add_genesis_stake_config_account},
+        genesis_utils::{
+            add_genesis_epoch_rewards_account, add_genesis_stake_config_account,
+            add_ml_dsa_44_registration,
+        },
         stake_utils,
     },
     solana_sdk_ids::system_program,
@@ -304,6 +307,9 @@ fn add_validator_accounts(
             ),
         );
         genesis_config.add_account(*vote_pubkey, vote_account);
+        if genesis_config.cluster_type == ClusterType::Development {
+            add_ml_dsa_44_registration(genesis_config, vote_pubkey);
+        }
     }
     Ok(())
 }
@@ -988,6 +994,7 @@ mod tests {
         super::*,
         solana_bls_signatures::{Pubkey as BLSPubkey, keypair::Keypair as BLSKeypair},
         solana_genesis_config::GenesisConfig,
+        solana_runtime::genesis_utils::create_ml_dsa_44_registration,
         solana_stake_interface as stake,
         solana_vote_program::vote_state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
         std::{collections::HashMap, fs::remove_file, io::Write, path::Path},
@@ -1339,6 +1346,50 @@ mod tests {
         remove_file(path).unwrap();
 
         assert_eq!(genesis_config.accounts.len(), 3);
+    }
+
+    #[test_case(ClusterType::Development, true, true; "active in development")]
+    #[test_case(ClusterType::Development, false, false; "inactive in development")]
+    #[test_case(ClusterType::Devnet, true, false; "never synthesize devnet keys")]
+    fn test_validator_ml_dsa_44_registrations(
+        cluster_type: ClusterType,
+        activate: bool,
+        expect_registration: bool,
+    ) {
+        let mut genesis_config = GenesisConfig {
+            cluster_type,
+            ..GenesisConfig::default()
+        };
+        if activate {
+            solana_runtime::genesis_utils::activate_feature(
+                &mut genesis_config,
+                agave_feature_set::require_pq_finalization_key_for_vat::id(),
+            );
+        }
+        let rent = genesis_config.rent.clone();
+        let pubkeys: [Pubkey; 6] = std::array::from_fn(|_| Pubkey::new_unique());
+        let (pda, _) = create_ml_dsa_44_registration(&pubkeys[1], &rent);
+        let (custom_pda, mut custom) = create_ml_dsa_44_registration(&pubkeys[4], &rent);
+        custom.set_lamports(custom.lamports() + 1);
+        genesis_config.add_account(custom_pda, custom.clone());
+
+        add_validator_accounts(
+            &mut genesis_config,
+            &mut pubkeys.iter(),
+            &mut [].iter(),
+            LAMPORTS_PER_SOL,
+            LAMPORTS_PER_SOL,
+            0,
+            &rent,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            genesis_config.accounts.contains_key(&pda),
+            expect_registration
+        );
+        assert_eq!(genesis_config.accounts[&custom_pda], Account::from(custom));
     }
 
     #[test_case(true, true, false; "add bls compressed pubkey")]

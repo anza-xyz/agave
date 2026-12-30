@@ -184,6 +184,7 @@ pub fn generate_vote_tx(
         vote_account_pubkey: expected_vote_pubkey,
         node_pubkey: expected_node_pubkey,
         bls_pubkey: expected_bls_pubkey,
+        ml_dsa_44_pubkey: _,
         stake,
     } = rank_map
         .get_pubkey_stake_entry(my_rank as usize)

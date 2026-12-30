@@ -438,7 +438,8 @@ mod tests {
             },
             genesis_utils::{
                 GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config_with_leader,
-                create_genesis_config_with_vote_accounts, deactivate_features,
+                create_genesis_config_with_vote_accounts, create_ml_dsa_44_registration,
+                deactivate_features,
             },
             reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
             runtime_config::RuntimeConfig,
@@ -707,6 +708,17 @@ mod tests {
         bank.store_account(vote_address, &vote_account);
     }
 
+    pub(super) fn store_vote_account_with_registration(
+        bank: &Bank,
+        vote_address: &Pubkey,
+        vote_account: &AccountSharedData,
+    ) {
+        let (pda, registration) =
+            create_ml_dsa_44_registration(vote_address, &bank.rent_collector.rent);
+        bank.store_account(vote_address, vote_account);
+        bank.store_account(&pda, &registration);
+    }
+
     pub(super) fn add_vote_and_stake_accounts(
         bank: &Bank,
         voters: &mut HashSet<Pubkey>,
@@ -742,7 +754,10 @@ mod tests {
                 deactivation_epoch,
             );
         vote_account.checked_add_lamports(vote_lamports).unwrap();
+        let (pda, registration) =
+            create_ml_dsa_44_registration(&vote_address, &bank.rent_collector.rent);
         bank.store_account_and_update_capitalization(&vote_address, &vote_account);
+        bank.store_account_and_update_capitalization(&pda, &registration);
         bank.store_account_and_update_capitalization(&stake_address, &stake_account);
         voters.insert(vote_address);
         stakers.insert(stake_address);
@@ -1672,7 +1687,7 @@ mod tests {
                 &bank.rent_collector.rent,
             );
 
-        bank.store_account(&non_vat_vote_address, &non_vat_vote_account);
+        store_vote_account_with_registration(&bank, &non_vat_vote_address, &non_vat_vote_account);
         bank.store_account(&stake_address, &stake_account);
 
         let ((vat_vote_address, mut vat_vote_account), (stake_address, stake_account)) =
@@ -1682,7 +1697,7 @@ mod tests {
             );
         vat_vote_account.set_lamports(bank.vat_to_burn_per_epoch() * 5);
 
-        bank.store_account(&vat_vote_address, &vat_vote_account);
+        store_vote_account_with_registration(&bank, &vat_vote_address, &vat_vote_account);
         bank.store_account(&stake_address, &stake_account);
 
         // Advance to first normal slot
@@ -1714,7 +1729,11 @@ mod tests {
                 .set_state(&StakeStateV2::Stake(meta, stake, StakeFlags::empty()))
                 .expect("set_state");
         }
-        bank.store_account(&unstaked_vat_vote_address, &unstaked_vat_vote_account);
+        store_vote_account_with_registration(
+            &bank,
+            &unstaked_vat_vote_address,
+            &unstaked_vat_vote_account,
+        );
         bank.store_account(&stake_address, &stake_account);
 
         {
@@ -1740,7 +1759,7 @@ mod tests {
             delegated_stakes: _,
             reward_epoch_delegated_stakes,
             inert_stake_delegations: _,
-            filtered_distribution_vote_accounts,
+            vat_selection,
             rewards_calculation: _,
             calculate_activated_stake_time_us: _,
             update_rewards_with_thread_pool_time_us: _,
@@ -1750,6 +1769,7 @@ mod tests {
             null_tracer(),
             &mut rewards_metrics,
         );
+        let filtered_distribution_vote_accounts = vat_selection.vote_accounts;
         unfiltered_distribution_vote_accounts
             .get(&non_vat_vote_address)
             .unwrap();

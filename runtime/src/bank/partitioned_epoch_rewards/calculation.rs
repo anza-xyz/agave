@@ -1144,6 +1144,7 @@ mod tests {
                         RewardBank, SLOTS_PER_EPOCH, build_partitioned_stake_rewards,
                         create_reward_bank, create_reward_bank_for_block_revenue_sharing,
                         create_reward_bank_with_specific_stakes, modify_vote_state,
+                        store_vote_account_with_registration,
                     },
                 },
                 tests::create_genesis_config,
@@ -1608,7 +1609,7 @@ mod tests {
                 account
                     .set_state(&VoteStateVersions::new_v4(vote_state))
                     .unwrap();
-                bank.store_account(vote_address, &account);
+                store_vote_account_with_registration(&bank, vote_address, &account);
             }
 
             if let Some(stake_amount) = &vote_op.delegate_stake_amount {
@@ -3027,6 +3028,7 @@ mod tests {
             let vote_pubkey = Pubkey::new_unique();
             let stake_pubkey = Pubkey::new_unique();
 
+            genesis_utils::add_ml_dsa_44_registration(&mut genesis_config, &vote_pubkey);
             genesis_config.accounts.insert(
                 vote_pubkey,
                 vote_state::create_v4_account_with_authorized(

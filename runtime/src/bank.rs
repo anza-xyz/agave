@@ -73,9 +73,7 @@ use {
             MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST, MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2,
             MaxAllowableDrift, calculate_stake_weighted_timestamp,
         },
-        stakes::{
-            DelegatedStakes, EpochBoundaryStakes, SerdeStakesToStakeFormat, Stakes, StakesCache,
-        },
+        stakes::{DelegatedStakes, EpochBoundaryStakes, Stakes, StakesCache},
         status_cache::{SlotDelta, StatusCache},
         sysvar_account::{RENT_UNADJUSTED_INITIAL_BALANCE, create_account, from_account},
         transaction_batch::{OwnedOrBorrowed, TransactionBatch},
@@ -229,6 +227,7 @@ use {
         time::{Duration, Instant},
     },
     thiserror::Error,
+    vat::VatSelection,
     wincode::{SchemaRead, SchemaWrite},
 };
 #[cfg(feature = "dev-context-only-utils")]
@@ -257,6 +256,7 @@ pub(crate) mod partitioned_epoch_rewards;
 mod recent_blockhashes_account;
 mod sysvar_cache;
 pub(crate) mod tests;
+mod vat;
 
 pub const SECONDS_PER_YEAR: f64 = 365.25 * 24.0 * 60.0 * 60.0;
 const INITIAL_RATE: u64 = 80_000_000_000_000;
@@ -487,6 +487,8 @@ pub enum VATHealthError {
     NoBLSPubkey,
     #[error("insufficient lamports in vote account: {0} < {1}")]
     InsufficientFundsInVoteAccount(u64, u64),
+    #[error("missing or invalid ML-DSA-44 registration")]
+    InvalidMlDsa44Registration,
 }
 
 /// Bank's common fields shared by all supported snapshot versions for deserialization.
@@ -1202,7 +1204,7 @@ struct NewEpochBundle {
     inert_stake_delegations: Vec<Pubkey>,
     /// Vote accounts computed from the stakes cache for the current
     /// (distribution) epoch *after* applying VAT filtering.
-    filtered_distribution_vote_accounts: VoteAccounts,
+    vat_selection: VatSelection,
     rewards_calculation: Arc<PartitionedRewardsCalculation>,
     calculate_activated_stake_time_us: u64,
     update_rewards_with_thread_pool_time_us: u64,
@@ -1354,11 +1356,12 @@ impl Bank {
         // genesis needs stakes for all epochs up to the epoch implied by
         //  slot = 0 and genesis configuration
         {
-            let stakes = bank.get_top_epoch_stakes();
-            let stakes = SerdeStakesToStakeFormat::from(stakes);
+            let selection = bank.current_vat_selection();
             for epoch in 0..=bank.get_leader_schedule_epoch(bank.slot) {
-                bank.epoch_stakes
-                    .insert(epoch, VersionedEpochStakes::new(stakes.clone(), epoch));
+                bank.epoch_stakes.insert(
+                    epoch,
+                    selection.clone().into_epoch_stakes(bank.epoch(), epoch),
+                );
             }
             bank.update_stake_history(None);
         }
@@ -1832,15 +1835,11 @@ impl Bank {
 
         // Apply stake rewards and commission using the VAT-filtered distribution
         // vote-account snapshot.
-        let filtered_distribution_vote_accounts = unfiltered_distribution_vote_accounts
-            .clone_and_filter_for_vat(
-                MAX_ALPENGLOW_VOTE_ACCOUNTS,
-                self.minimum_vote_account_balance_for_vat(),
-                self.feature_set.snapshot().block_revenue_sharing,
-            );
-        reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
+        let vat_selection =
+            self.select_vote_accounts_for_vat(&unfiltered_distribution_vote_accounts, thread_pool);
+        reward_epoch_delegated_stakes.set(self, &vat_selection.vote_accounts);
         let cached_vote_accounts =
-            self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
+            self.get_cached_vote_accounts(rewarded_epoch, &vat_selection.vote_accounts);
         let (rewards_calculation, update_rewards_with_thread_pool_time_us) =
             measure_us!(self.calculate_rewards(
                 &stake_history,
@@ -1858,7 +1857,7 @@ impl Bank {
             delegated_stakes,
             reward_epoch_delegated_stakes,
             inert_stake_delegations,
-            filtered_distribution_vote_accounts,
+            vat_selection,
             rewards_calculation,
             calculate_activated_stake_time_us,
             update_rewards_with_thread_pool_time_us,
@@ -1889,7 +1888,7 @@ impl Bank {
             delegated_stakes,
             reward_epoch_delegated_stakes,
             inert_stake_delegations,
-            filtered_distribution_vote_accounts,
+            vat_selection,
             rewards_calculation,
             calculate_activated_stake_time_us,
             update_rewards_with_thread_pool_time_us,
@@ -1910,10 +1909,8 @@ impl Bank {
 
         // Save a snapshot of stakes for use in consensus and stake weighted networking
         let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(slot);
-        let (_, update_epoch_stakes_time_us) = measure_us!(self.update_epoch_stakes(
-            leader_schedule_epoch,
-            Some(filtered_distribution_vote_accounts),
-        ));
+        let (_, update_epoch_stakes_time_us) =
+            measure_us!(self.update_epoch_stakes(leader_schedule_epoch, Some(vat_selection)));
 
         // Distribute rewards commission to vote accounts and cache stake rewards
         // for partitioned distribution in the upcoming slots.
@@ -2739,7 +2736,7 @@ impl Bank {
     fn update_epoch_stakes(
         &mut self,
         leader_schedule_epoch: Epoch,
-        prefiltered_distribution_vote_accounts: Option<VoteAccounts>,
+        vat_selection: Option<VatSelection>,
     ) {
         // update epoch_stakes cache
         //  if my parent didn't populate for this staker's epoch, we've
@@ -2750,17 +2747,11 @@ impl Bank {
                 // to ensure we retain the oldest epoch, if that epoch is 0.
                 epoch >= leader_schedule_epoch.saturating_sub(MAX_LEADER_SCHEDULE_STAKES - 1)
             });
-            // At the epoch boundary, `compute_new_epoch_caches_and_rewards`
-            // has already produced the VAT-filtered vote-account snapshot;
-            // reuse it here instead of re-cloning and re-filtering the
-            // `stakes_cache`. Other callers (same-epoch refresh, warps)
-            // fall back to `get_top_epoch_stakes`.
-            let stakes = match prefiltered_distribution_vote_accounts {
-                Some(prefiltered) => Stakes::new(prefiltered, self.epoch()),
-                None => self.get_top_epoch_stakes(),
-            };
-            let stakes = SerdeStakesToStakeFormat::from(stakes);
-            let new_epoch_stakes = VersionedEpochStakes::new(stakes, leader_schedule_epoch);
+            // Reuse the distribution snapshot, including its registration keys, for
+            // consensus. Only same-epoch refreshes and warps need to select here.
+            let new_epoch_stakes = vat_selection
+                .unwrap_or_else(|| self.current_vat_selection())
+                .into_epoch_stakes(self.epoch(), leader_schedule_epoch);
             info!(
                 "new epoch stakes, epoch: {}, total_stake: {}",
                 leader_schedule_epoch,
@@ -2788,7 +2779,7 @@ impl Bank {
 
     /// Burn the Validator Admission ticket from each vote account.
     ///
-    /// Note: This must ONLY be called after the vote accounts have been filtered (`clone_and_filter_for_vat`)
+    /// Note: This must ONLY be called after the vote accounts have been filtered for VAT
     /// to the top `MAX_ALPENGLOW_VOTE_ACCOUNTS` that contain enough balance for admission.
     fn maybe_burn_vat_from_staked_accounts(&mut self, epoch_stakes: &VersionedEpochStakes) {
         let vat_to_burn_per_epoch = self.vat_to_burn_per_epoch();
@@ -2802,7 +2793,7 @@ impl Bank {
         let vat_reward_lamports =
             -i64::try_from(vat_to_burn_per_epoch).expect("VAT amount should fit in an i64");
 
-        // Vote accounts have already been filtered by clone_and_filter_for_vat to only include
+        // Vote accounts have already been filtered to only include
         // accounts with non-zero stake and sufficient balance.
         for (vote_pubkey, _stake) in vote_accounts.delegated_stakes() {
             let mut account = self.get_account(vote_pubkey).unwrap();
@@ -2981,6 +2972,8 @@ impl Bank {
         self.current_slot_params().vat_to_burn_per_epoch()
     }
 
+    /// Check local admission requirements. Stake ranking and key uniqueness
+    /// depend on the full candidate set at the epoch boundary.
     pub fn get_vat_health_for_next_epoch(
         &self,
         vote_account_pubkey: &Pubkey,
@@ -3008,6 +3001,15 @@ impl Bank {
                 my_balance,
                 minimum_required_balance,
             ));
+        }
+
+        if self
+            .feature_set
+            .snapshot()
+            .require_pq_finalization_key_for_vat
+            && self.load_ml_dsa_44_pubkey(vote_account_pubkey).is_none()
+        {
+            return Err(VATHealthError::InvalidMlDsa44Registration);
         }
 
         Ok(())
@@ -6676,14 +6678,9 @@ impl Bank {
         vote_account_rent_exempt_minimum + self.vat_to_burn_per_epoch()
     }
 
-    /// Returns the `Stakes` as filtered by SIMD-0357
-    /// See `VoteAccounts::clone_and_filter_for_vat` for the full criteria
+    /// Returns the stakes of vote accounts that would pass VAT selection.
     pub fn get_top_epoch_stakes(&self) -> Stakes<StakeAccount<Delegation>> {
-        self.stakes_cache.stakes().clone_and_filter_for_vat(
-            MAX_ALPENGLOW_VOTE_ACCOUNTS,
-            self.minimum_vote_account_balance_for_vat(),
-            self.feature_set.snapshot().block_revenue_sharing,
-        )
+        Stakes::new(self.current_vat_selection().vote_accounts, self.epoch())
     }
 
     /// Calculates and sets block id for `bank`.
