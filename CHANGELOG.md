@@ -34,6 +34,11 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* Geyser plugins must rebuild against the validator's revision of
+  [`agave-geyser-plugin-interface`](https://github.com/anza-xyz/agave-sdk/pull/307)
+  and handle `SlotStatus::PqFinalized`. This bank status reports post-quantum
+  finalization separately from `SlotStatus::Rooted`.
+
 #### Changes
 
 * Validators can send post-quantum finalization votes when the

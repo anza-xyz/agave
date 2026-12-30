@@ -7,6 +7,7 @@
 //! BankNotification::OptimisticallyConfirmed --> SlotNotification::OptimisticallyConfirmed
 //! BankNotification::Frozen --> SlotNotification::Frozen
 //! BankNotification::NewRootedChain --> SlotNotification::Root for the roots in the chain.
+//! BankNotification::PqFinalized --> SlotNotification::PqFinalized
 
 use {
     crate::rpc_subscriptions::RpcSubscriptions,
@@ -51,6 +52,8 @@ pub enum BankNotification {
     NewRootBank(Arc<Bank>),
     /// The newly rooted slot chain with bank ids and the parent slot of the oldest bank in the rooted chain.
     NewRootedChain(Vec<(Slot, BankId)>, Slot),
+    /// A rooted bank covered by a verified SIMD-0772 proof, with its parent slot.
+    PqFinalized(Slot, Slot, BankId),
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +63,8 @@ pub enum SlotNotification {
     Frozen((Slot, Slot, BankId)),
     /// The (Slot, Parent Slot, Bank Id) tuple for the root slot
     Root((Slot, Slot, BankId)),
+    /// The slot, parent slot and bank id of a post-quantum finalized bank.
+    PqFinalized((Slot, Slot, BankId)),
 }
 
 impl std::fmt::Debug for BankNotification {
@@ -72,6 +77,9 @@ impl std::fmt::Debug for BankNotification {
             BankNotification::NewRootBank(bank) => write!(f, "Root({})", bank.slot()),
             BankNotification::NewRootedChain(chain, parent) => {
                 write!(f, "RootedChain({chain:?}, parent: {parent})")
+            }
+            BankNotification::PqFinalized(slot, parent, bank_id) => {
+                write!(f, "PqFinalized({slot}, {parent}, {bank_id:?})")
             }
         }
     }
@@ -455,6 +463,13 @@ impl OptimisticallyConfirmedBankTracker {
 
                 pending_optimistically_confirmed_banks.retain(|&(slot, _hash)| slot > root_slot);
             }
+            BankNotification::PqFinalized(slot, parent, bank_id) => {
+                // The bank may have been pruned by the time its proof arrives.
+                Self::notify_slot_status(
+                    slot_notification_subscribers,
+                    SlotNotification::PqFinalized((slot, parent, bank_id)),
+                );
+            }
             BankNotification::NewRootedChain(mut roots, oldest_parent) => {
                 Self::notify_new_root_slots(
                     &mut roots,
@@ -665,6 +680,7 @@ mod tests {
         assert_eq!(highest_confirmed_slot, 3);
 
         let bank4 = bank_forks.read().unwrap().get(4).unwrap();
+        let bank_id = bank4.bank_id();
         let bank5 = Bank::new_from_parent(bank4, SlotLeader::default(), 5);
         bank_forks.write().unwrap().insert(bank5);
         let bank5 = bank_forks.read().unwrap().get(5).unwrap();
@@ -721,6 +737,29 @@ mod tests {
         // Obtain the root notifications, we expect 5, including that for bank5.
         let notifications = get_root_notifications(&receiver);
         assert_eq!(notifications.len(), 5);
+
+        // A delayed PQ notification must preserve the bank identity without
+        // changing the ordinary root or optimistic confirmation.
+        OptimisticallyConfirmedBankTracker::process_notification(
+            (BankNotification::PqFinalized(4, 3, bank_id), None),
+            &bank_forks,
+            &optimistically_confirmed_bank,
+            &subscriptions,
+            &mut pending_optimistically_confirmed_banks,
+            &mut last_notified_confirmed_slot,
+            &mut highest_confirmed_slot,
+            &mut newest_root_slot,
+            &subscribers,
+            None,
+            &None,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SlotNotification::PqFinalized((4, 3, id))) if id == bank_id
+        ));
+        assert!(receiver.is_empty());
+        assert_eq!(newest_root_slot, 5);
+        assert_eq!(highest_confirmed_slot, 3);
 
         // Banks <= root do not get added to pending list, even if not frozen
         let bank5 = bank_forks.read().unwrap().get(5).unwrap();

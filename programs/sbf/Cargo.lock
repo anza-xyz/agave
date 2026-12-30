@@ -196,8 +196,7 @@ dependencies = [
 [[package]]
 name = "agave-geyser-plugin-interface"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "697f615044b06f88a2cead13f4a1e4a23d23b724a0916ac713b9fbda2df46252"
+source = "git+https://github.com/anza-xyz/agave-sdk?rev=33f8d78d2f690d7bea12830be9adf7bdb3bf8e82#33f8d78d2f690d7bea12830be9adf7bdb3bf8e82"
 dependencies = [
  "log",
  "solana-bls-signatures",

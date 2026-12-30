@@ -22,6 +22,10 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierImpl {
         self.notify_bank_status(slot, parent, SlotStatus::Rooted, bank_id);
     }
 
+    fn notify_slot_pq_finalized(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId) {
+        self.notify_bank_status(slot, parent, SlotStatus::PqFinalized, bank_id);
+    }
+
     fn notify_first_shred_received(&self, slot: Slot) {
         self.notify_slot_status(slot, None, SlotStatus::FirstShredReceived);
     }
@@ -185,12 +189,16 @@ mod tests {
 
         notifier.notify_created_bank(42, 41, BankId::new(9));
         notifier.notify_slot_processed(42, Some(41), BankId::new(9));
+        notifier.notify_slot_rooted(42, Some(41), BankId::new(9));
+        notifier.notify_slot_pq_finalized(42, Some(41), BankId::new(9));
 
         assert_eq!(
             *updates.lock().unwrap(),
             vec![
                 (42, Some(41), SlotStatus::CreatedBank, 9),
                 (42, Some(41), SlotStatus::Processed, 9),
+                (42, Some(41), SlotStatus::Rooted, 9),
+                (42, Some(41), SlotStatus::PqFinalized, 9),
             ]
         );
     }

@@ -58,8 +58,12 @@ use {
     solana_poh::poh_recorder::SharedLeaderState,
     solana_pubkey::Pubkey,
     solana_rpc::{
-        max_slots::MaxSlots, optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
-        rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier,
+        max_slots::MaxSlots,
+        optimistically_confirmed_bank_tracker::{
+            BankNotificationSenderConfig, SlotNotificationSender,
+        },
+        rpc_subscriptions::RpcSubscriptions,
+        slot_status_notifier::SlotStatusNotifier,
     },
     solana_runtime::{
         bank_forks::BankForks,
@@ -159,6 +163,7 @@ impl Default for TvuConfig {
 /// Shared state from validator necessary to instantiate votor and related services
 pub struct AlpenglowInitializationState {
     pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
+    pub pq_slot_sender: Option<SlotNotificationSender>,
     pub alpenglow_slot_clock: SharedAlpenglowSlotClock,
     // Shared with block creation loop
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
@@ -238,6 +243,7 @@ impl Tvu {
 
         let AlpenglowInitializationState {
             pq_finalization_keypairs,
+            pq_slot_sender,
             alpenglow_slot_clock,
             leader_window_info_sender,
             optimistic_parent_sender,
@@ -479,6 +485,7 @@ impl Tvu {
             bls_sender: bls_sender.clone(),
             commitment_sender: votor_commitment_sender.clone(),
             bank_notification_sender: bank_notification_sender.clone(),
+            pq_slot_sender,
             leader_window_info_sender,
             highest_parent_ready: highest_parent_ready.clone(),
             event_sender: votor_event_sender.clone(),
@@ -762,6 +769,7 @@ pub mod tests {
             None, // slot_status_notifier
             AlpenglowInitializationState {
                 pq_finalization_keypairs: Vec::new(),
+                pq_slot_sender: None,
                 alpenglow_slot_clock: SharedAlpenglowSlotClock::default(),
                 leader_window_info_sender,
                 optimistic_parent_sender,

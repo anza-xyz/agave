@@ -3,7 +3,7 @@
 mod progress;
 
 use {
-    self::progress::Reporter,
+    self::progress::{PqNotifier, Reporter},
     crate::{
         commitment::CommitmentAggregationData, common::nonblocking_send, voting_service::BLSOp,
     },
@@ -17,6 +17,9 @@ use {
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::blockstore::Blockstore,
     solana_pubkey::Pubkey,
+    solana_rpc::optimistically_confirmed_bank_tracker::{
+        BankNotificationSenderConfig, SlotNotificationSender,
+    },
     solana_runtime::{bank::Bank, bank_forks::BankForks},
     std::{
         fs::{self, File},
@@ -191,6 +194,8 @@ pub(crate) struct PqFinalizationService {
     pub(crate) bls_sender: Sender<BLSOp>,
     pub(crate) consensus_sender: Sender<SigVerifiedBatch>,
     pub(crate) commitment_sender: Sender<CommitmentAggregationData>,
+    pub(crate) bank_notification_sender: Option<BankNotificationSenderConfig>,
+    pub(crate) pq_slot_sender: Option<SlotNotificationSender>,
 }
 
 impl PqFinalizationService {
@@ -214,6 +219,11 @@ impl PqFinalizationService {
             self.bank_forks.clone(),
             self.blockstore.clone(),
             self.commitment_sender.clone(),
+            self.bank_notification_sender
+                .take()
+                .filter(|config| config.should_send_parents)
+                .map(PqNotifier::Bank)
+                .or_else(|| self.pq_slot_sender.take().map(PqNotifier::Slot)),
         );
         loop {
             if let Some(block) = reporter.advance(&self.cluster_info.id())

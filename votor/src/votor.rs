@@ -86,7 +86,9 @@ use {
         leader_schedule_cache::LeaderScheduleCache,
     },
     solana_pubkey::Pubkey,
-    solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
+    solana_rpc::optimistically_confirmed_bank_tracker::{
+        BankNotificationSenderConfig, SlotNotificationSender,
+    },
     solana_runtime::{
         bank_forks::BankForks, bank_forks_controller::BankForksController,
         validated_block_finalization::ValidatedBlockFinalizationCert,
@@ -148,6 +150,8 @@ pub struct VotorConfig {
     pub bls_sender: Sender<BLSOp>,
     pub commitment_sender: Sender<CommitmentAggregationData>,
     pub bank_notification_sender: Option<BankNotificationSenderConfig>,
+    /// Direct Geyser fallback when the RPC bank tracker is disabled.
+    pub pq_slot_sender: Option<SlotNotificationSender>,
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub event_sender: VotorEventSender,
@@ -209,6 +213,7 @@ impl Votor {
             bls_sender,
             commitment_sender,
             bank_notification_sender,
+            pq_slot_sender,
             leader_window_info_sender,
             highest_parent_ready,
             event_sender,
@@ -292,6 +297,8 @@ impl Votor {
             bls_sender: bls_sender.clone(),
             consensus_sender: consensus_message_sender,
             commitment_sender,
+            bank_notification_sender: bank_notification_sender.clone(),
+            pq_slot_sender,
         }
         .start();
         let root_context = RootContext {

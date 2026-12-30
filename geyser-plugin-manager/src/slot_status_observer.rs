@@ -69,6 +69,12 @@ impl SlotStatusObserver {
                                     bank_id,
                                 );
                             }
+                            SlotNotification::PqFinalized((slot, parent, bank_id)) => {
+                                slot_status_notifier
+                                    .read()
+                                    .unwrap()
+                                    .notify_slot_pq_finalized(slot, Some(parent), bank_id);
+                            }
                             SlotNotification::Root((slot, parent, bank_id)) => {
                                 slot_status_notifier.read().unwrap().notify_slot_rooted(
                                     slot,
@@ -102,6 +108,7 @@ mod tests {
         Confirmed(Slot, Option<Slot>, BankId),
         Processed(Slot, Option<Slot>, BankId),
         Rooted(Slot, Option<Slot>, BankId),
+        PqFinalized(Slot, Option<Slot>, BankId),
     }
 
     struct RecordingNotifier(Sender<Status>);
@@ -119,6 +126,11 @@ mod tests {
         }
         fn notify_slot_rooted(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId) {
             self.0.send(Status::Rooted(slot, parent, bank_id)).unwrap();
+        }
+        fn notify_slot_pq_finalized(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId) {
+            self.0
+                .send(Status::PqFinalized(slot, parent, bank_id))
+                .unwrap();
         }
         fn notify_first_shred_received(&self, _: Slot) {}
         fn notify_completed(&self, _: Slot) {}
@@ -233,6 +245,9 @@ mod tests {
         sender
             .send(SlotNotification::Root((44, 42, bank_id)))
             .unwrap();
+        sender
+            .send(SlotNotification::PqFinalized((44, 42, bank_id)))
+            .unwrap();
         drop(sender);
         // Start with a disconnected channel that still contains notifications.
         let mut observer = SlotStatusObserver::new(receiver, notifier);
@@ -240,6 +255,7 @@ mod tests {
             Status::Processed(44, Some(42), bank_id),
             Status::Confirmed(44, None, bank_id),
             Status::Rooted(44, Some(42), bank_id),
+            Status::PqFinalized(44, Some(42), bank_id),
         ] {
             assert_eq!(
                 statuses.recv_timeout(Duration::from_secs(5)).unwrap(),

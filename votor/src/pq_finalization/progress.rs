@@ -2,13 +2,19 @@
 //! Never substitute the BLS root when proof collection stalls.
 use {
     super::{descends_from, parent_block, persist_block},
-    crate::commitment::{CommitmentAggregationData, CommitmentType, update_commitment_cache},
+    crate::{
+        commitment::{CommitmentAggregationData, CommitmentType, update_commitment_cache},
+        common::nonblocking_send,
+    },
     agave_votor_messages::consensus_message::Block,
     crossbeam_channel::Sender,
     solana_clock::{Epoch, Slot},
     solana_epoch_schedule::EpochSchedule,
     solana_ledger::blockstore::Blockstore,
     solana_pubkey::Pubkey,
+    solana_rpc::optimistically_confirmed_bank_tracker::{
+        BankNotification, BankNotificationSenderConfig, SlotNotification, SlotNotificationSender,
+    },
     solana_runtime::{bank::BankId, bank_forks::BankForks},
     std::{
         collections::{BTreeMap, BTreeSet},
@@ -50,10 +56,46 @@ impl Progress {
     }
 }
 
+pub(super) enum PqNotifier {
+    // Follow the bank notification dependencies when the RPC tracker is running.
+    Bank(BankNotificationSenderConfig),
+    // Geyser without an RPC port has a slot observer but no bank tracker.
+    Slot(SlotNotificationSender),
+}
+
+impl PqNotifier {
+    fn notify(&self, identity: &Pubkey, slot: Slot, parent: Slot, id: BankId) {
+        let result = match self {
+            Self::Bank(config) => {
+                let work = config
+                    .dependency_tracker
+                    .as_ref()
+                    .map(|tracker| tracker.get_current_declared_work());
+                nonblocking_send(
+                    identity,
+                    &config.sender,
+                    (BankNotification::PqFinalized(slot, parent, id), work),
+                    "bank_notification_sender",
+                )
+            }
+            Self::Slot(sender) => nonblocking_send(
+                identity,
+                sender,
+                SlotNotification::PqFinalized((slot, parent, id)),
+                "pq_slot_sender",
+            ),
+        };
+        if let Err(channel) = result {
+            info!("{identity} channel {channel} disconnected");
+        }
+    }
+}
+
 pub(super) struct Reporter {
     bank_forks: Arc<RwLock<BankForks>>,
     blockstore: Arc<Blockstore>,
     commitment_sender: Sender<CommitmentAggregationData>,
+    notifier: Option<PqNotifier>,
     path: PathBuf,
     checkpoint: Option<Block>,
     progress: Progress,
@@ -66,6 +108,7 @@ impl Reporter {
         bank_forks: Arc<RwLock<BankForks>>,
         blockstore: Arc<Blockstore>,
         commitment_sender: Sender<CommitmentAggregationData>,
+        notifier: Option<PqNotifier>,
     ) -> Self {
         let path = blockstore.ledger_path().join("pq-finalized.bin");
         let checkpoint = match fs::read(&path) {
@@ -82,6 +125,7 @@ impl Reporter {
             bank_forks,
             blockstore,
             commitment_sender,
+            notifier,
             path,
             checkpoint,
             progress: Progress::default(),
@@ -106,6 +150,30 @@ impl Reporter {
         (self.blockstore.is_root(block.slot)
             && self.blockstore.get_block_id(block.slot).ok()?? == block.block_id.to_hash())
         .then_some(BankId::default())
+    }
+
+    /// After verifying the parent links to the previous proof, notify each
+    /// newly covered bank in order. Never invent a bank id for a pruned slot.
+    fn notify_banks(&self, identity: &Pubkey, block: Block) {
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
+        let mut chain = Vec::new();
+        {
+            let forks = self.bank_forks.read().unwrap();
+            let mut slot = block.slot;
+            while let Some(bank) = forks.get_rooted_bank(slot) {
+                let parent = bank.parent_slot();
+                chain.push((slot, parent, bank.bank_id()));
+                if self.progress.last.is_none_or(|last| parent <= last.slot) || parent >= slot {
+                    break;
+                }
+                slot = parent;
+            }
+        }
+        for (slot, parent, id) in chain.into_iter().rev() {
+            notifier.notify(identity, slot, parent, id);
+        }
     }
 
     /// Return only a newly observed direct proof, never a restored checkpoint,
@@ -160,6 +228,7 @@ impl Reporter {
                 error!("Cannot save PQ finality checkpoint: {err}");
                 break;
             }
+            self.notify_banks(identity, block);
             self.progress.last = Some(block);
             self.progress
                 .pending
@@ -197,7 +266,19 @@ mod tests {
         let (root, forks) = Bank::new_with_bank_forks_for_tests(&genesis.genesis_config);
         let identity = Pubkey::new_unique();
         let (sender, receiver) = unbounded();
-        let new_reporter = || Reporter::new(forks.clone(), ledger.clone(), sender.clone());
+        let (bank_tx, bank_rx) = unbounded();
+        let new_reporter = || {
+            Reporter::new(
+                forks.clone(),
+                ledger.clone(),
+                sender.clone(),
+                Some(PqNotifier::Bank(BankNotificationSenderConfig {
+                    sender: bank_tx.clone(),
+                    should_send_parents: true,
+                    dependency_tracker: None,
+                })),
+            )
+        };
         let mut reporter = new_reporter();
         let block = Block::new_unique(1);
         let bank = Bank::new_from_parent(root, SlotLeader::new_unique(), 1);
@@ -209,6 +290,7 @@ mod tests {
         assert_eq!(reporter.advance(&identity), None);
         assert!(receiver.is_empty());
 
+        assert!(bank_rx.is_empty());
         forks.write().unwrap().set_root(1, None, None);
         assert_eq!(reporter.advance(&identity), Some(block));
         let update = CommitmentAggregationData {
@@ -217,6 +299,10 @@ mod tests {
             bank_id,
         };
         assert_eq!(receiver.try_recv().unwrap(), update);
+
+        assert!(
+            matches!(bank_rx.try_recv(), Ok((BankNotification::PqFinalized(1, 0, id), None)) if id == bank_id)
+        );
 
         let mut restored = new_reporter();
         assert_eq!(restored.advance(&identity), None);
@@ -227,7 +313,65 @@ mod tests {
 
         persist_block(&restored.path, Block::new_unique(block.slot)).unwrap();
         assert_eq!(new_reporter().advance(&identity), None);
+        assert!(bank_rx.is_empty());
         assert!(receiver.is_empty());
+    }
+
+    #[test]
+    fn test_pq_geyser_without_rpc_notifies_linked_banks_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Blockstore::open(dir.path()).unwrap());
+        let genesis = create_genesis_config(1_000_000);
+        let (mut root, forks) = Bank::new_with_bank_forks_for_tests(&genesis.genesis_config);
+        let identity = Pubkey::new_unique();
+        let (sender, _receiver) = unbounded();
+        let (slot_tx, slot_rx) = unbounded();
+        let mut reporter = Reporter::new(
+            forks.clone(),
+            ledger.clone(),
+            sender,
+            Some(PqNotifier::Slot(slot_tx)),
+        );
+        let mut parent = Block::new_unique(0);
+        let mut expected = Vec::new();
+        for slot in [1, 3, 4] {
+            let block = Block::new_unique(slot);
+            let bank = Bank::new_from_parent(root, SlotLeader::new_unique(), slot);
+            bank.set_block_id(Some(block.block_id));
+            bank.freeze();
+            expected.push((slot, parent.slot, bank.bank_id()));
+            ledger
+                .set_double_merkle_root(slot, BlockLocation::Original, block.block_id.to_hash())
+                .unwrap();
+            ledger
+                .put_meta(
+                    slot,
+                    &SlotMeta {
+                        slot,
+                        parent_slot: Some(parent.slot),
+                        parent_block_id: parent.block_id,
+                        ..SlotMeta::default()
+                    },
+                )
+                .unwrap();
+            {
+                let mut forks = forks.write().unwrap();
+                forks.insert(bank);
+                forks.set_root(slot, None, None);
+                root = forks.root_bank();
+            }
+            if slot != 3 {
+                reporter.add_proof(block);
+                assert_eq!(reporter.advance(&identity), Some(block));
+            }
+            parent = block;
+        }
+        for expected_bank in expected {
+            assert!(
+                matches!(slot_rx.try_recv(), Ok(SlotNotification::PqFinalized(bank)) if bank == expected_bank)
+            );
+        }
+        assert!(slot_rx.is_empty());
     }
 
     #[test]
