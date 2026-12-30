@@ -1043,6 +1043,18 @@ pub fn parse_vote_get_account_command(
     ))
 }
 
+fn check_destination_is_not_vote_account(
+    vote_account_pubkey: &Pubkey,
+    destination_account_pubkey: &Pubkey,
+) -> Result<(), CliError> {
+    if destination_account_pubkey == vote_account_pubkey {
+        return Err(CliError::BadParameter(format!(
+            "Destination account cannot be the vote account itself: {vote_account_pubkey}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_withdraw_from_vote_account(
     matches: &ArgMatches<'_>,
     default_signer: &DefaultSigner,
@@ -1062,6 +1074,7 @@ pub fn parse_withdraw_from_vote_account(
         pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
     let destination_account_pubkey =
         pubkey_of_signer(matches, "destination_account_pubkey", wallet_manager)?.unwrap();
+    check_destination_is_not_vote_account(&vote_account_pubkey, &destination_account_pubkey)?;
     let mut withdraw_amount = SpendAmount::new_from_matches(matches, "amount")?;
     // As a safeguard for running validators, `ALL` retains rent and pending delegator rewards.
     // The VAT reserve is added while resolving the amount unless the VAT withdrawal override is
@@ -1118,6 +1131,7 @@ pub fn parse_close_vote_account(
         pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
     let destination_account_pubkey =
         pubkey_of_signer(matches, "destination_account_pubkey", wallet_manager)?.unwrap();
+    check_destination_is_not_vote_account(&vote_account_pubkey, &destination_account_pubkey)?;
 
     let (withdraw_authority, withdraw_authority_pubkey) =
         signer_of(matches, "authorized_withdrawer", wallet_manager)?;
@@ -3584,6 +3598,35 @@ mod tests {
                     &authorized_sig
                 )),],
             }
+        );
+
+        // Test WithdrawFromVoteAccount subcommand rejects the vote account as destination
+        let test_withdraw_to_self = test_commands.clone().get_matches_from(vec![
+            "test",
+            "withdraw-from-vote-account",
+            &keypair_file,
+            &keypair_file,
+            "42",
+        ]);
+        assert!(
+            parse_command(&test_withdraw_to_self, &default_signer, &mut None)
+                .unwrap_err()
+                .to_string()
+                .contains("Destination account cannot be the vote account itself")
+        );
+
+        // Test CloseVoteAccount subcommand rejects the vote account as destination
+        let test_close_to_self = test_commands.clone().get_matches_from(vec![
+            "test",
+            "close-vote-account",
+            &keypair_file,
+            &keypair_file,
+        ]);
+        assert!(
+            parse_command(&test_close_to_self, &default_signer, &mut None)
+                .unwrap_err()
+                .to_string()
+                .contains("Destination account cannot be the vote account itself")
         );
 
         // Test CloseVoteAccount subcommand
