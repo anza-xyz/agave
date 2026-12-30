@@ -43,6 +43,7 @@ use {
         genesis_utils::{
             GenesisConfigInfo, ValidatorVoteKeypairs, add_ml_dsa_44_registration,
             create_genesis_config_with_vote_accounts_and_cluster_type,
+            create_test_ml_dsa_44_signing_key,
         },
     },
     solana_shred_version::compute_shred_version,
@@ -163,10 +164,12 @@ impl LocalCluster {
         )
     }
 
-    fn sync_ledger_path_across_nested_config_fields(
-        config: &mut ValidatorConfig,
-        ledger_path: &Path,
-    ) {
+    fn configure_validator(config: &mut ValidatorConfig, ledger_path: &Path, vote_pubkey: &Pubkey) {
+        if !config.voting_disabled && config.pq_finalization_keypairs.is_empty() {
+            config
+                .pq_finalization_keypairs
+                .push(Arc::new(create_test_ml_dsa_44_signing_key(vote_pubkey)));
+        }
         config.account_paths = vec![create_accounts_run_dir(ledger_path.join("accounts")).unwrap()];
         config.accounts_db_config.bank_hash_details_dir = ledger_path.to_path_buf();
         config.vote_history_storage =
@@ -296,7 +299,11 @@ impl LocalCluster {
             leader_node.info.rpc().unwrap(),
             leader_node.info.rpc_pubsub().unwrap(),
         ));
-        Self::sync_ledger_path_across_nested_config_fields(&mut leader_config, &leader_ledger_path);
+        Self::configure_validator(
+            &mut leader_config,
+            &leader_ledger_path,
+            &leader_vote_keypair.pubkey(),
+        );
         let leader_keypair = Arc::new(leader_keypair.insecure_clone());
         let leader_vote_keypair = Arc::new(leader_vote_keypair.insecure_clone());
 
@@ -567,7 +574,7 @@ impl LocalCluster {
             validator_node.info.rpc().unwrap(),
             validator_node.info.rpc_pubsub().unwrap(),
         ));
-        Self::sync_ledger_path_across_nested_config_fields(&mut config, &ledger_path);
+        Self::configure_validator(&mut config, &ledger_path, &voting_keypair.pubkey());
         let validator_server = Validator::new(
             validator_node,
             validator_keypair.clone(),
@@ -691,7 +698,7 @@ impl LocalCluster {
                     validator_node.info.rpc().unwrap(),
                     validator_node.info.rpc_pubsub().unwrap(),
                 ));
-                Self::sync_ledger_path_across_nested_config_fields(&mut config, &ledger_path);
+                Self::configure_validator(&mut config, &ledger_path, &voting_keypair.pubkey());
 
                 let validator_server = Validator::new(
                     validator_node,
@@ -1216,9 +1223,10 @@ impl Cluster for LocalCluster {
     ) -> ClusterValidatorInfo {
         // Restart the node
         let validator_info = &cluster_validator_info.info;
-        LocalCluster::sync_ledger_path_across_nested_config_fields(
+        LocalCluster::configure_validator(
             &mut cluster_validator_info.config,
             &validator_info.ledger_path,
+            &validator_info.voting_keypair.pubkey(),
         );
         let restarted_node = Validator::new(
             node,

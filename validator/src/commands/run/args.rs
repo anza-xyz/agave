@@ -5,6 +5,7 @@ use {
         commands::{FromClapArgMatches, Result},
     },
     clap::{App, Arg, ArgMatches, values_t},
+    ml_dsa::{MlDsa44, SigningKey},
     solana_clap_utils::{
         hidden_unless_forced,
         input_parsers::keypair_of,
@@ -23,7 +24,8 @@ use {
     solana_send_transaction_service::send_transaction_service::Config as SendTransactionServiceConfig,
     solana_signer::Signer,
     solana_unified_scheduler_pool::DefaultSchedulerPool,
-    std::{collections::HashSet, net::SocketAddr, path::PathBuf},
+    std::{collections::HashSet, fs::File, io, net::SocketAddr, path::PathBuf, sync::Arc},
+    zeroize::Zeroizing,
 };
 
 pub(super) mod accounts_db_config;
@@ -40,6 +42,7 @@ pub(super) mod xdp_config;
 #[derive(Debug, PartialEq)]
 pub struct RunArgs {
     pub identity_keypair: Keypair,
+    pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
     pub ledger_path: PathBuf,
     pub logfile: Option<PathBuf>,
     pub entrypoints: Vec<SocketAddr>,
@@ -51,6 +54,19 @@ pub struct RunArgs {
     pub pub_sub_config: PubSubConfig,
     pub send_transaction_service_config: SendTransactionServiceConfig,
     pub filter_keys: HashSet<Pubkey>,
+}
+
+fn read_pq_finalization_keypair(path: &str) -> io::Result<Arc<SigningKey<MlDsa44>>> {
+    let file = File::open(path)
+        .map_err(|err| io::Error::new(err.kind(), format!("Cannot open PQ key {path}: {err}")))?;
+    // Avoid including the JSON parser's offending input in the error.
+    let seed = Zeroizing::new(serde_json::from_reader::<_, [u8; 32]>(file).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected an ML-DSA-44 seed in {path} as a JSON array of 32 bytes"),
+        )
+    })?);
+    Ok(Arc::new(SigningKey::from_seed((&*seed).into())))
 }
 
 impl FromClapArgMatches for RunArgs {
@@ -104,6 +120,12 @@ impl FromClapArgMatches for RunArgs {
 
         Ok(RunArgs {
             identity_keypair,
+            pq_finalization_keypairs: matches
+                .values_of("pq_finalization_keypairs")
+                .into_iter()
+                .flatten()
+                .map(read_pq_finalization_keypair)
+                .collect::<io::Result<_>>()?,
             ledger_path,
             logfile,
             entrypoints,
@@ -153,6 +175,20 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help(
                 "Include an additional authorized voter keypair. May be specified multiple times. \
                  [default: the --identity keypair]",
+            ),
+    )
+    .arg(
+        Arg::with_name("pq_finalization_keypairs")
+            .long("pq-finalization-keypair")
+            .value_name("FILE")
+            .takes_value(true)
+            .requires("vote_account")
+            .multiple(true)
+            .number_of_values(1)
+            .help(
+                "ML-DSA-44 signing seed for post-quantum finalization votes, stored as a JSON \
+                 array of 32 bytes. May be specified multiple times during key rotation. Votor \
+                 selects the key registered for the block's epoch.",
             ),
     )
     .arg(
@@ -810,6 +846,7 @@ mod tests {
 
             RunArgs {
                 identity_keypair,
+                pq_finalization_keypairs: Vec::new(),
                 ledger_path,
                 logfile: Some(logfile),
                 entrypoints,
@@ -837,6 +874,7 @@ mod tests {
         fn clone(&self) -> Self {
             RunArgs {
                 identity_keypair: self.identity_keypair.insecure_clone(),
+                pq_finalization_keypairs: self.pq_finalization_keypairs.clone(),
                 logfile: self.logfile.clone(),
                 entrypoints: self.entrypoints.clone(),
                 known_validators: self.known_validators.clone(),
@@ -941,6 +979,47 @@ mod tests {
             ]
             .concat(),
         );
+    }
+
+    #[test]
+    fn test_pq_finalization_keypairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [1u8, 2].map(|byte| {
+            let path = dir.path().join(format!("{byte}.json"));
+            std::fs::write(&path, serde_json::to_vec(&[byte; 32]).unwrap()).unwrap();
+            path
+        });
+        let default_run_args = RunArgs::default();
+        let expected_args = RunArgs {
+            pq_finalization_keypairs: [1, 2]
+                .into_iter()
+                .map(|byte| Arc::new(SigningKey::from_seed(&[byte; 32].into())))
+                .collect(),
+            ..default_run_args.clone()
+        };
+        verify_args_struct_by_command_run_with_identity_setup(
+            default_run_args,
+            vec![
+                "--vote-account",
+                &Pubkey::new_unique().to_string(),
+                "--pq-finalization-keypair",
+                files[0].to_str().unwrap(),
+                "--pq-finalization-keypair",
+                files[1].to_str().unwrap(),
+            ],
+            expected_args,
+        );
+    }
+
+    #[test]
+    fn test_invalid_pq_finalization_keypair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.json");
+        for len in [31, 33, 64] {
+            std::fs::write(&path, serde_json::to_vec(&vec![42u8; len]).unwrap()).unwrap();
+            let err = read_pq_finalization_keypair(path.to_str().unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

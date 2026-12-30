@@ -43,6 +43,7 @@ use {
     anyhow::{Result, anyhow},
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, bounded, unbounded},
+    ml_dsa::{MlDsa44, SigningKey},
     serde::{Deserialize, Serialize},
     solana_accounts_db::{
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
@@ -322,6 +323,9 @@ pub struct ValidatorConfig {
     pub expected_bank_hash: Option<Hash>,
     pub expected_shred_version: Option<u16>,
     pub voting_disabled: bool,
+    /// ML-DSA-44 signers for the vote account. During rotation, Votor selects
+    /// the key registered in the voted block's epoch.
+    pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -403,6 +407,7 @@ impl ValidatorConfig {
             expected_bank_hash: None,
             expected_shred_version: None,
             voting_disabled: false,
+            pq_finalization_keypairs: Vec::new(),
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -1630,6 +1635,7 @@ impl Validator {
             outstanding_repair_requests.clone(),
             slot_status_notifier,
             AlpenglowInitializationState {
+                pq_finalization_keypairs: config.pq_finalization_keypairs.clone(),
                 alpenglow_slot_clock: alpenglow_slot_clock.clone(),
                 leader_window_info_sender,
                 optimistic_parent_sender,

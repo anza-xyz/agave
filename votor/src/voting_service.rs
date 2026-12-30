@@ -1,7 +1,11 @@
 use {
     agave_votor_messages::{
-        certificate::Certificate, consensus_message::VoteMessage,
-        reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
+        certificate::Certificate,
+        consensus_message::{Block, VoteMessage},
+        pq_finalization::{PQ_SIGNATURE_SIZE, PQ_VOTE_CHUNKS, pq_vote_datagrams},
+        reward_certificate::NUM_SLOTS_FOR_REWARD,
+        vote::Vote,
+        wire::VersionedWireConsensusMessage,
     },
     agave_votor_transport::endpoint::EgressMessage,
     bytes::Bytes,
@@ -30,7 +34,8 @@ use {
 /// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
 /// - NotarizeFallback + Notarize + FastFinalize + Finalize certificates
-const NEW_PACKETS_PER_SLOT: usize = 6;
+/// - Three post-quantum finalization datagrams
+const NEW_PACKETS_PER_SLOT: usize = 6 + PQ_VOTE_CHUNKS;
 
 /// The amount of packets we should send per second from the standstill queue
 const STANDSTILL_REFRESH_BATCH_SIZE: usize = 20;
@@ -213,10 +218,22 @@ impl RewardVoteCopies {
 
 #[derive(Debug)]
 pub enum BLSOp {
-    PushVote { vote: Arc<VoteMessage> },
-    PushCertificates { certificates: Vec<Arc<Certificate>> },
-    RefreshVotes { votes: Vec<Arc<VoteMessage>> },
-    RefreshCertificates { certificates: Vec<Arc<Certificate>> },
+    PushPqVote {
+        block: Block,
+        signature: Box<[u8; PQ_SIGNATURE_SIZE]>,
+    },
+    PushVote {
+        vote: Arc<VoteMessage>,
+    },
+    PushCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
+    RefreshVotes {
+        votes: Vec<Arc<VoteMessage>>,
+    },
+    RefreshCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
 }
 
 #[derive(Debug)]
@@ -446,6 +463,13 @@ impl VotingServiceContext {
 
     fn handle_bls_op(&mut self, bls_op: BLSOp) {
         match bls_op {
+            BLSOp::PushPqVote { block, signature } => {
+                for packet in
+                    pq_vote_datagrams(block, self.cluster_info.my_shred_version(), &signature)
+                {
+                    send_to_egress(&self.egress, EgressMessage::Broadcast(packet.into()));
+                }
+            }
             BLSOp::PushVote { vote } => {
                 let vote_kind = vote.vote;
                 let msg = VersionedWireConsensusMessage::new_from_vote(
@@ -617,15 +641,15 @@ mod tests {
     fn test_rate_limit_pps_for_slot_duration() {
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(100)),
-            80
+            110
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(200)),
-            50
+            65
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(400)),
-            35
+            43
         );
     }
 

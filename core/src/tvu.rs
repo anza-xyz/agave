@@ -39,6 +39,7 @@ use {
     agave_votor_transport::{PeerList, endpoint::QuicDatagramEndpoint},
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, Sender, bounded, unbounded},
+    ml_dsa::{MlDsa44, SigningKey},
     solana_clock::Slot,
     solana_geyser_plugin_manager::block_metadata_notifier_interface::BlockMetadataNotifierArc,
     solana_gossip::cluster_info::ClusterInfo,
@@ -157,6 +158,7 @@ impl Default for TvuConfig {
 
 /// Shared state from validator necessary to instantiate votor and related services
 pub struct AlpenglowInitializationState {
+    pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
     pub alpenglow_slot_clock: SharedAlpenglowSlotClock,
     // Shared with block creation loop
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
@@ -235,6 +237,7 @@ impl Tvu {
         } = sockets;
 
         let AlpenglowInitializationState {
+            pq_finalization_keypairs,
             alpenglow_slot_clock,
             leader_window_info_sender,
             optimistic_parent_sender,
@@ -464,6 +467,7 @@ impl Tvu {
             vote_history_storage: vote_history_storage.clone(),
             generated_cert_types,
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            pq_finalization_keypairs,
             blockstore: blockstore.clone(),
             bank_forks: bank_forks.clone(),
             cluster_info: cluster_info.clone(),
@@ -756,6 +760,7 @@ pub mod tests {
             outstanding_repair_requests,
             None, // slot_status_notifier
             AlpenglowInitializationState {
+                pq_finalization_keypairs: Vec::new(),
                 alpenglow_slot_clock: SharedAlpenglowSlotClock::default(),
                 leader_window_info_sender,
                 optimistic_parent_sender,

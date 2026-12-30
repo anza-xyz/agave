@@ -45,6 +45,7 @@ jsonrpc-derive = { workspace = true }
 jsonrpc-ipc-server = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+ml-dsa = { workspace = true, features = ["zeroize"] }
 num_cpus = { workspace = true }
 qualifier_attr = { workspace = true }
 rand = { workspace = true }
@@ -98,6 +99,7 @@ solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { workspace = true }

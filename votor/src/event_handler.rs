@@ -1036,12 +1036,31 @@ impl EventHandler {
                     );
                 }
 
-                // Check if this block is rootable
-                (block.slot > old_root
-                    && vctx.vote_history.voted(block.slot)
-                    && bank.is_frozen()
-                    && bank.block_id().is_some_and(|bid| bid == block.block_id))
-                .then_some((block, bank.hash()))
+                if block.slot <= old_root
+                    || !bank.is_frozen()
+                    || bank.block_id() != Some(block.block_id)
+                {
+                    return None;
+                }
+                // Both arrival orders meet here. Only a direct fast or slow
+                // finalization for this exact replayed block permits signing.
+                if let Some(sender) = &rctx.pq_vote_sender
+                    && bank
+                        .pq_finalization_activation_slot()
+                        .is_some_and(|slot| block.slot >= slot)
+                    && vctx.wait_to_vote_slot.is_none_or(|slot| block.slot >= slot)
+                    && !vctx.authorized_voter_keypairs.read().unwrap().is_empty()
+                {
+                    let _ = nonblocking_send(
+                        my_pubkey,
+                        sender,
+                        (block, bank.clone()),
+                        "pq_vote_sender",
+                    );
+                }
+                vctx.vote_history
+                    .voted(block.slot)
+                    .then_some((block, bank.hash()))
             })
             .max_by_key(|(block, _)| block.slot)
         else {
@@ -1332,6 +1351,7 @@ mod tests {
         };
 
         let root_context = RootContext {
+            pq_vote_sender: None,
             bank_notification_sender: None,
             bank_forks_controller,
         };
@@ -1577,7 +1597,9 @@ mod tests {
                         found |= votes.len() != previous_len;
                         !votes.is_empty()
                     }
-                    BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                    BLSOp::PushPqVote { .. }
+                    | BLSOp::PushCertificates { .. }
+                    | BLSOp::RefreshCertificates { .. } => true,
                 });
                 assert!(found, "Did not find expected vote: {expected_message:?}");
             }
@@ -1613,7 +1635,9 @@ mod tests {
                     found |= votes.len() != previous_len;
                     !votes.is_empty()
                 }
-                BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                BLSOp::PushPqVote { .. }
+                | BLSOp::PushCertificates { .. }
+                | BLSOp::RefreshCertificates { .. } => true,
             });
             assert!(found, "Did not find expected vote: {expected_message:?}");
             // Also check own_vote_receiver
@@ -2192,6 +2216,28 @@ mod tests {
                 block_id: block_id_1
             }
         );
+    }
+
+    #[test]
+    fn test_pq_vote_requires_matching_replay_and_direct_finalization() {
+        for kind in [FinalizationType::Slow, FinalizationType::Fast] {
+            let mut ctx = setup();
+            let (tx, rx) = bounded(4);
+            ctx.root_context.pq_vote_sender = Some(tx);
+            let root = ctx.bank_forks.read().unwrap().root_bank();
+            let bank = ctx.create_block_and_send_block_event(1, root);
+            let block = Block {
+                slot: 1,
+                block_id: bank.block_id().unwrap(),
+            };
+            assert!(rx.is_empty());
+            ctx.send_finalized_event(Block::new_unique(1), kind);
+            assert!(rx.is_empty());
+            ctx.send_finalized_event(block, kind);
+            let (voted, voted_bank) = rx.try_recv().unwrap();
+            assert_eq!(voted, block);
+            assert_eq!(voted_bank.bank_id(), bank.bank_id());
+        }
     }
 
     #[test]

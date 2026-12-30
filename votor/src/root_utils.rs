@@ -31,6 +31,7 @@ use {
 /// Structures that are not used in the event loop, but need to be updated
 /// or notified when setting root
 pub(crate) struct RootContext {
+    pub(crate) pq_vote_sender: Option<crate::pq_finalization::FinalizedBankSender>,
     pub(crate) bank_notification_sender: Option<BankNotificationSenderConfig>,
     pub(crate) bank_forks_controller: Arc<dyn BankForksController>,
 }

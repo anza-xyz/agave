@@ -55,6 +55,7 @@ use {
             VotorEventSender,
         },
         event_handler::{EventHandler, EventHandlerContext},
+        pq_finalization::PqVoter,
         root_utils::RootContext,
         slot_clock::SharedAlpenglowSlotClock,
         timer_manager::TimerManager,
@@ -132,6 +133,7 @@ pub struct VotorConfig {
     pub generated_cert_types: Arc<GeneratedCertTypes>,
 
     // Shared state
+    pub pq_finalization_keypairs: Vec<Arc<ml_dsa::SigningKey<ml_dsa::MlDsa44>>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
@@ -183,6 +185,7 @@ pub struct Votor {
     timer_manager: Arc<PlRwLock<TimerManager>>,
     metrics: JoinHandle<()>,
     vote_history_service: VoteHistoryService,
+    pq_voter: Option<JoinHandle<()>>,
 }
 
 impl Votor {
@@ -195,6 +198,7 @@ impl Votor {
             wait_to_vote_slot,
             vote_history,
             vote_history_storage,
+            pq_finalization_keypairs,
             authorized_voter_keypairs,
             blockstore,
             bank_forks,
@@ -269,7 +273,21 @@ impl Votor {
             consensus_metrics_sender,
         };
 
+        let (pq_vote_sender, pq_voter) = if pq_finalization_keypairs.is_empty() {
+            (None, None)
+        } else {
+            let voter = PqVoter::new(
+                vote_account,
+                pq_finalization_keypairs,
+                blockstore.ledger_path(),
+                &sharable_banks.root(),
+            );
+            let (tx, handle) =
+                voter.start(blockstore.clone(), cluster_info.clone(), bls_sender.clone());
+            (Some(tx), Some(handle))
+        };
         let root_context = RootContext {
+            pq_vote_sender,
             bank_notification_sender,
             bank_forks_controller,
         };
@@ -328,6 +346,7 @@ impl Votor {
             timer_manager,
             metrics,
             vote_history_service,
+            pq_voter,
         }
     }
 
@@ -350,6 +369,10 @@ impl Votor {
             }
         }
         self.metrics.join()?;
-        self.event_handler.join()
+        self.event_handler.join()?;
+        if let Some(handle) = self.pq_voter {
+            handle.join()?;
+        }
+        Ok(())
     }
 }

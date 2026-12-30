@@ -58,7 +58,8 @@ use {
         client_error::Error as RpcClientError, request::MAX_MULTIPLE_ACCOUNTS,
     },
     solana_runtime::{
-        bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader_ex,
+        bank_forks::BankForks,
+        genesis_utils::{create_genesis_config_with_leader_ex, create_test_ml_dsa_44_signing_key},
         runtime_config::RuntimeConfig,
     },
     solana_sbpf::{elf::Executable, verifier::RequisiteVerifier},
@@ -1167,6 +1168,9 @@ impl TestValidator {
         };
 
         let validator_config = ValidatorConfig {
+            pq_finalization_keypairs: vec![Arc::new(create_test_ml_dsa_44_signing_key(
+                &vote_account_address,
+            ))],
             on_start_geyser_plugin_config_files: config.geyser_plugin_config_files.clone(),
             rpc_addrs: Some((
                 SocketAddr::new(

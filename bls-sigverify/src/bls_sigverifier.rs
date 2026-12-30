@@ -18,6 +18,7 @@ use {
     agave_votor_messages::{
         certificate::CertificateType,
         consensus_message::Block,
+        pq_finalization::PQ_VOTE_VERSION,
         unverified_vote_message::{
             DecodedWireConsensusMessage, UnverifiedCertificate, UnverifiedVoteMessage,
         },
@@ -342,6 +343,10 @@ impl SigVerifier {
         {
             let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
+            // Version 2 carries PQ vote chunks and is independent of BLS verification.
+            if message.first() == Some(&PQ_VOTE_VERSION) {
+                continue;
+            }
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
                 message.as_ref(),
                 packet_config(),

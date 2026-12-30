@@ -31,6 +31,13 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* Validators can send post-quantum finalization votes when the
+  [SIMD-0772](https://github.com/solana-foundation/solana-improvement-documents/pull/772)
+  voting feature activates. Use `--pq-finalization-keypair FILE` with the
+  registered ML-DSA-44 signing seed as a JSON array of 32 bytes. During key
+  rotation, supply both files by repeating the flag. Keep the vote account's
+  `pq-vote-<vote-account>.bin` ledger file across restarts and failovers.
+
 ### CLI
 
 #### Breaking

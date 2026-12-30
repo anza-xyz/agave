@@ -81,6 +81,7 @@ lazy-lru = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 min-max-heap = { workspace = true }
+ml-dsa = { workspace = true }
 num_cpus = { workspace = true }
 num_enum = { workspace = true }
 qualifier_attr = { workspace = true }

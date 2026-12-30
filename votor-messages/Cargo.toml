@@ -38,6 +38,7 @@ solana-hash = { workspace = true, features = ["serde", "copy", "decode", "wincod
 solana-pubkey = { workspace = true }
 solana-short-vec = { workspace = true, features = ["wincode"] }
 solana-signer-store = { workspace = true }
+solana-vote-interface = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 

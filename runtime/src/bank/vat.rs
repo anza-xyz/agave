@@ -8,7 +8,7 @@ use {
     ahash::AHashMap,
     rayon::{ThreadPool, prelude::*},
     solana_account::ReadableAccount,
-    solana_clock::Epoch,
+    solana_clock::{Epoch, Slot},
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
     solana_vote::vote_account::{VatCandidates, VoteAccounts},
@@ -43,6 +43,25 @@ impl VatSelection {
 }
 
 impl Bank {
+    /// First slot eligible for SIMD-0772 voting. A live VAT transition needs two
+    /// epoch boundaries. Genesis initializes both admitted sets immediately.
+    pub fn pq_finalization_activation_slot(&self) -> Option<Slot> {
+        let features = &self.feature_set;
+        if !features.snapshot().enable_pq_finalization_votes {
+            return None;
+        }
+        let activation =
+            features.activated_slot(&agave_feature_set::enable_pq_finalization_votes::ID)?;
+        let vat =
+            features.activated_slot(&agave_feature_set::require_pq_finalization_key_for_vat::ID)?;
+        if vat == 0 {
+            return Some(activation);
+        }
+        let schedule = self.epoch_schedule();
+        let first_epoch = schedule.get_epoch(vat).saturating_add(2);
+        Some(activation.max(schedule.get_first_slot_in_epoch(first_epoch)))
+    }
+
     pub(super) fn select_vote_accounts_for_vat(
         &self,
         vote_accounts: &VoteAccounts,
@@ -280,6 +299,7 @@ mod tests {
             features,
         );
         let (bank, forks) = Bank::new_with_bank_forks_for_tests(&genesis.genesis_config);
+        assert_eq!(bank.pq_finalization_activation_slot(), None);
         for (pda, value) in pdas.iter().zip([1, 2, 1]) {
             bank.store_account_and_update_capitalization(pda, &registration(value));
         }
@@ -301,6 +321,10 @@ mod tests {
             Err(crate::bank::VATHealthError::InvalidMlDsa44Registration)
         ));
         assert!(bank.get_vat_health_for_next_epoch(&votes[1]).is_ok());
+        assert_eq!(
+            bank.pq_finalization_activation_slot(),
+            Some(bank.epoch_schedule().get_first_slot_in_epoch(3)),
+        );
         let previous = bank.epoch_stakes(1).unwrap().bls_pubkey_to_rank_map();
         assert_eq!(previous.len(), 4);
         assert!(

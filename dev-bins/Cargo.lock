@@ -561,6 +561,7 @@ dependencies = [
  "derive_more 2.1.1",
  "itertools 0.15.0",
  "log",
+ "ml-dsa",
  "parking_lot 0.13.0",
  "smallvec",
  "solana-bls-signatures",
@@ -605,6 +606,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-short-vec",
  "solana-signer-store",
+ "solana-vote-interface",
  "thiserror 2.0.21",
  "wincode",
 ]
@@ -6436,6 +6438,7 @@ dependencies = [
  "libc",
  "log",
  "min-max-heap",
+ "ml-dsa",
  "num_cpus",
  "num_enum",
  "qualifier_attr",

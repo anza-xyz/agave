@@ -1,0 +1,291 @@
+//! SIMD-0772 signing runs off the event loop so disk sync and ML-DSA signing
+//! cannot delay Alpenglow votes or root advancement.
+use {
+    crate::{common::nonblocking_send, voting_service::BLSOp},
+    agave_votor_messages::{
+        consensus_message::Block,
+        pq_finalization::{PQ_SIGNATURE_SIZE, PQ_VOTE_CONTEXT, pq_vote_payload},
+    },
+    crossbeam_channel::{Sender, bounded},
+    ml_dsa::{Keypair as _, MlDsa44, SigningKey},
+    solana_gossip::cluster_info::ClusterInfo,
+    solana_ledger::blockstore::Blockstore,
+    solana_pubkey::Pubkey,
+    solana_runtime::bank::Bank,
+    std::{
+        fs::{self, File},
+        io::{self, Write},
+        path::{Path, PathBuf},
+        sync::Arc,
+        thread::{Builder, JoinHandle},
+    },
+};
+
+pub(crate) type FinalizedBankSender = Sender<(Block, Arc<Bank>)>;
+
+/// This record follows the vote account across identity and ML-DSA key changes.
+/// Missing history after activation is different from never having voted.
+#[derive(Debug, PartialEq)]
+enum SigningHistory {
+    Fresh,
+    Last(Block),
+    Missing,
+}
+
+impl SigningHistory {
+    fn load(path: &Path, can_initialize: bool) -> Self {
+        match fs::read(path) {
+            Ok(bytes) => match wincode::deserialize_exact(&bytes) {
+                Ok(block) => Self::Last(block),
+                Err(err) => {
+                    error!("Invalid PQ signing history at {}: {err}", path.display());
+                    Self::Missing
+                }
+            },
+            Err(err) if can_initialize && err.kind() == io::ErrorKind::NotFound => Self::Fresh,
+            Err(err) => {
+                warn!(
+                    "Cannot restore PQ signing history at {}: {err}",
+                    path.display()
+                );
+                Self::Missing
+            }
+        }
+    }
+
+    fn can_vote(&self, block: Block, parent: impl Fn(Block) -> Option<Block>) -> bool {
+        match self {
+            Self::Fresh => true,
+            Self::Missing => false,
+            Self::Last(last) => block.slot > last.slot && descends_from(block, *last, parent),
+        }
+    }
+}
+
+/// Use block IDs at *every* hop. A matching slot alone is not sufficient
+/// when the ledger contains more than one block at a slot.
+pub(crate) fn descends_from(
+    mut block: Block,
+    ancestor: Block,
+    parent: impl Fn(Block) -> Option<Block>,
+) -> bool {
+    while block.slot > ancestor.slot {
+        let Some(next) = parent(block) else {
+            return false;
+        };
+        if next.slot >= block.slot {
+            return false;
+        }
+        block = next;
+    }
+    block == ancestor
+}
+
+pub(crate) fn parent_block(blockstore: &Blockstore, block: Block) -> Option<Block> {
+    let (meta, _) = blockstore
+        .get_slot_meta_for_block_id(block.slot, block.block_id.to_hash())
+        .ok()??;
+    Some(Block {
+        slot: meta.parent_slot?,
+        block_id: meta.parent_block_id,
+    })
+}
+
+/// Sync the replacement and the directory entry before releasing a signature.
+fn persist_block(path: &Path, block: Block) -> io::Result<()> {
+    let tmp = path.with_extension("new");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&pq_vote_payload(block))?;
+    file.sync_all()?;
+    fs::rename(tmp, path)?;
+    File::open(path.parent().unwrap())?.sync_all()
+}
+
+pub(crate) struct PqVoter {
+    vote_account: Pubkey,
+    keys: Vec<Arc<SigningKey<MlDsa44>>>,
+    history_path: PathBuf,
+    history: SigningHistory,
+}
+
+impl PqVoter {
+    pub(crate) fn new(
+        vote_account: Pubkey,
+        keys: Vec<Arc<SigningKey<MlDsa44>>>,
+        ledger: &Path,
+        root: &Bank,
+    ) -> Self {
+        let history_path = ledger.join(format!("pq-vote-{vote_account}.bin"));
+        let can_initialize = root.slot() == 0
+            || root
+                .pq_finalization_activation_slot()
+                .is_none_or(|slot| root.slot() < slot);
+        let history = SigningHistory::load(&history_path, can_initialize);
+        Self {
+            vote_account,
+            keys,
+            history_path,
+            history,
+        }
+    }
+
+    pub(crate) fn start(
+        mut self,
+        blockstore: Arc<Blockstore>,
+        cluster_info: Arc<ClusterInfo>,
+        sender: Sender<BLSOp>,
+    ) -> (FinalizedBankSender, JoinHandle<()>) {
+        let (tx, rx) = bounded::<(Block, Arc<Bank>)>(32);
+        let handle = Builder::new()
+            .name("solPqVote".into())
+            .spawn(move || {
+                for (block, bank) in rx {
+                    let identity = cluster_info.id();
+                    if let Some(signature) = self.sign(&bank, block, identity, |block| {
+                        parent_block(&blockstore, block)
+                    }) {
+                        let op = BLSOp::PushPqVote { block, signature };
+                        if nonblocking_send(&identity, &sender, op, "bls_sender").is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        (tx, handle)
+    }
+
+    fn sign(
+        &mut self,
+        bank: &Bank,
+        block: Block,
+        identity: Pubkey,
+        parent: impl Fn(Block) -> Option<Block>,
+    ) -> Option<Box<[u8; PQ_SIGNATURE_SIZE]>> {
+        if block.slot < bank.pq_finalization_activation_slot()?
+            || bank.slot() != block.slot
+            || !bank.is_frozen()
+            || bank.block_id() != Some(block.block_id)
+            || !self.history.can_vote(block, parent)
+        {
+            return None;
+        }
+        let ranks = bank.get_rank_map(block.slot)?;
+        let rank = ranks.get_rank_for_vote_pubkey(&self.vote_account)?;
+        let entry = ranks.get_pubkey_stake_entry(usize::from(*rank))?;
+        if identity != entry.node_pubkey || entry.vote_account_pubkey != self.vote_account {
+            return None;
+        }
+        let expected = entry.ml_dsa_44_pubkey.as_deref()?;
+        let Some(key) = self
+            .keys
+            .iter()
+            .find(|key| key.verifying_key().encode().as_slice() == expected)
+        else {
+            warn!(
+                "No PQ finalization key matches vote account {} for epoch {}",
+                self.vote_account,
+                bank.epoch()
+            );
+            return None;
+        };
+        if let Err(err) = persist_block(&self.history_path, block) {
+            error!("Failed to persist PQ signing history for {block:?}: {err}");
+            return None;
+        }
+        self.history = SigningHistory::Last(block);
+        let signature = key
+            .expanded_key()
+            .sign_deterministic(&pq_vote_payload(block), PQ_VOTE_CONTEXT)
+            .ok()?;
+        Some(Box::new(signature.encode().into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        ml_dsa::Signature,
+        solana_runtime::{
+            bank::SlotLeader,
+            genesis_utils::{
+                ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
+                create_test_ml_dsa_44_signing_key,
+            },
+        },
+        solana_signer::Signer,
+    };
+
+    #[test]
+    fn test_pq_history_requires_unbroken_block_ids() {
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().join("vote.bin");
+        assert_eq!(SigningHistory::load(&path, true), SigningHistory::Fresh);
+        let missing = SigningHistory::load(&path, false);
+        let last = Block::new_unique(7);
+        assert!(!missing.can_vote(last, |_| None));
+        fs::write(&path, [0; 39]).unwrap();
+        assert_eq!(SigningHistory::load(&path, true), SigningHistory::Missing);
+        persist_block(&path, last).unwrap();
+        let history = SigningHistory::load(&path, false);
+        assert_eq!(history, SigningHistory::Last(last));
+        let child = Block::new_unique(10);
+        let grandchild = Block::new_unique(11);
+        assert!(!history.can_vote(last, |_| None));
+        assert!(!history.can_vote(child, |_| None));
+        assert!(!history.can_vote(child, |_| Some(child)));
+        assert!(!history.can_vote(child, |_| Some(Block::new_unique(last.slot))));
+        assert!(history.can_vote(grandchild, |b| Some(if b == grandchild {
+            child
+        } else {
+            last
+        })));
+    }
+
+    #[test]
+    fn test_pq_sign_only_replayed_block_with_registered_epoch_key() {
+        let validator = ValidatorVoteKeypairs::new_rand();
+        let identity = validator.node_keypair.pubkey();
+        let account = validator.vote_keypair.pubkey();
+        let config = create_genesis_config_with_vote_accounts(1_000_000, &[validator], vec![100]);
+        let root = Arc::new(Bank::new_for_tests(&config.genesis_config));
+        let dir = tempfile::tempdir().unwrap();
+        let mut voter = PqVoter::new(
+            account,
+            vec![Arc::new(SigningKey::from_seed(&[42; 32].into()))],
+            dir.path(),
+            &root,
+        );
+        let bank = Bank::new_from_parent(root, SlotLeader::new_unique(), 1);
+        let block = Block::new_unique(1);
+        bank.set_block_id(Some(block.block_id));
+        let key = Arc::new(create_test_ml_dsa_44_signing_key(&account));
+        assert!(voter.sign(&bank, block, identity, |_| None).is_none());
+        bank.freeze();
+        assert!(voter.sign(&bank, block, identity, |_| None).is_none());
+        voter.keys.push(key.clone());
+        assert!(
+            voter
+                .sign(&bank, block, Pubkey::new_unique(), |_| None)
+                .is_none()
+        );
+        assert!(
+            voter
+                .sign(&bank, Block::new_unique(1), identity, |_| None)
+                .is_none()
+        );
+        let signature = voter.sign(&bank, block, identity, |_| None).unwrap();
+        assert_eq!(
+            SigningHistory::load(&voter.history_path, false),
+            SigningHistory::Last(block)
+        );
+        let signature = Signature::<MlDsa44>::decode(signature.as_ref().into()).unwrap();
+        assert!(key.verifying_key().verify_with_context(
+            &pq_vote_payload(block),
+            b"ALPENGLOW_PQF",
+            &signature
+        ));
+        assert!(voter.sign(&bank, block, identity, |_| None).is_none());
+    }
+}

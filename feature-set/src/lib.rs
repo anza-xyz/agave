@@ -88,6 +88,7 @@ pub struct FeatureSnapshot {
     pub remove_transaction_v0: bool,
     pub enable_pq_finalization_key_registration: bool,
     pub require_pq_finalization_key_for_vat: bool,
+    pub enable_pq_finalization_votes: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -207,6 +208,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             require_pq_finalization_key_for_vat: is_active(
                 &require_pq_finalization_key_for_vat::ID,
             ),
+            enable_pq_finalization_votes: is_active(&enable_pq_finalization_votes::ID),
         }
     }
 }
@@ -1705,6 +1707,10 @@ pub mod require_pq_finalization_key_for_vat {
     solana_pubkey::declare_id!("MLDSA44UniqueKeyForVAT111111111111111111111");
 }
 
+pub mod enable_pq_finalization_votes {
+    solana_pubkey::declare_id!("MLDSA44PQFina1izationVotes11111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2868,6 +2874,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             require_pq_finalization_key_for_vat::id(),
             "SIMD-0772: Require a unique ML-DSA-44 public key for VAT eligibility",
+        ),
+        (
+            enable_pq_finalization_votes::id(),
+            "SIMD-0772: Enable post-quantum finalization votes",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

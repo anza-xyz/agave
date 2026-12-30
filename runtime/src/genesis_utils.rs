@@ -473,14 +473,19 @@ pub fn bls_pubkey_to_compressed_bytes(
     wincode::serialize(&key).unwrap().try_into().unwrap()
 }
 
+/// The deterministic key used for development registrations. Its seed is public,
+/// so only use it in local clusters and tests.
+pub fn create_test_ml_dsa_44_signing_key(vote_pubkey: &Pubkey) -> SigningKey<MlDsa44> {
+    SigningKey::from_seed(&vote_pubkey.to_bytes().into())
+}
+
 /// Build a deterministic ML-DSA-44 registration for development and tests only.
-/// The seed is public so these keys must never be used for live signing.
 pub fn create_ml_dsa_44_registration(
     vote_pubkey: &Pubkey,
     rent: &Rent,
 ) -> (Pubkey, AccountSharedData) {
     let (pda, _) = derive_ml_dsa_44_pubkey_address(vote_pubkey);
-    let key = SigningKey::<MlDsa44>::from_seed(&vote_pubkey.to_bytes().into());
+    let key = create_test_ml_dsa_44_signing_key(vote_pubkey);
     let mut data = ML_DSA_44_REGISTRATION_TAG.to_vec();
     data.extend_from_slice(&key.verifying_key().encode());
     let account = AccountSharedData::new_with_data(
