@@ -5118,13 +5118,21 @@ impl Blockstore {
         slot: Slot,
         iterator: impl Iterator<Item = VersionedTransaction>,
     ) -> Result<Vec<VersionedTransactionWithStatusMeta>> {
-        iterator
-            .map(|transaction| {
-                let signature = transaction.signatures[0];
+        let transactions: Vec<_> = iterator.collect();
+        let keys = self.transaction_status_cf.multi_get_keys(
+            transactions
+                .iter()
+                .map(|transaction| (transaction.signatures[0], slot)),
+        );
+        let statuses = self.transaction_status_cf.multi_get_protobuf(&keys);
+        transactions
+            .into_iter()
+            .zip(statuses)
+            .map(|(transaction, status)| {
                 Ok(VersionedTransactionWithStatusMeta {
                     transaction,
-                    meta: self
-                        .read_transaction_status((signature, slot))?
+                    meta: status?
+                        .and_then(|meta| meta.try_into().ok())
                         .ok_or(BlockstoreError::MissingTransactionMetadata)?,
                 })
             })

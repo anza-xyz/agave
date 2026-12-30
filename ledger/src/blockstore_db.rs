@@ -1039,6 +1039,24 @@ where
         }
     }
 
+    /// Like [`Self::get_protobuf`] for many keys at once, with the values
+    /// returned in the order of `keys`. Create the keys with
+    /// `multi_get_keys()`.
+    pub(crate) fn multi_get_protobuf<'a, K>(
+        &'a self,
+        keys: impl IntoIterator<Item = &'a K> + 'a,
+    ) -> impl Iterator<Item = Result<Option<C::Type>>> + 'a
+    where
+        K: AsRef<[u8]> + 'a + ?Sized,
+    {
+        self.multi_get_bytes(keys).map(|bytes| {
+            let value = bytes?
+                .map(|bytes| C::Type::decode(bytes.as_ref()))
+                .transpose()?;
+            Ok(value)
+        })
+    }
+
     pub fn put_protobuf(&self, index: C::Index, value: &C::Type) -> Result<()> {
         let mut buf = Vec::with_capacity(value.encoded_len());
         value.encode(&mut buf)?;
