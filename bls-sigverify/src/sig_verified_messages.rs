@@ -2,11 +2,15 @@
 
 use {
     agave_votor_messages::{
-        certificate::Certificate, consensus_message::VoteMessage, stake::NonZeroStake, vote::Vote,
+        certificate::Certificate,
+        consensus_message::{Block, VoteMessage},
+        stake::NonZeroStake,
+        vote::Vote,
         wire::VotePayloadToSign,
     },
     bitvec::vec::BitVec,
     solana_bls_signatures::{SignatureProjective, signature::SignatureAffine},
+    solana_pubkey::Pubkey,
 };
 
 /// A batch of vote or cert being sent within the node.  They were either sig verified before being
@@ -17,6 +21,8 @@ pub enum SigVerifiedBatch {
     Votes(Vec<VoteAggregate>),
     /// Batch of certs.
     Certificates(Vec<Certificate>),
+    /// ML-DSA-44 verified finalization votes, identified by block and vote account.
+    PqVotes(Vec<(Block, Pubkey)>),
 }
 
 /// A batch of identical votes that have been sigverified

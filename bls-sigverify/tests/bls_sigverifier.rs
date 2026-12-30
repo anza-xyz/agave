@@ -18,6 +18,7 @@ use {
     agave_votor_messages::{
         certificate::{Certificate, CertificateType},
         consensus_message::{Block, ConsensusMessage, VoteMessage},
+        pq_finalization::{PQ_VOTE_CHUNKS, PQ_VOTE_CONTEXT, pq_vote_datagrams, pq_vote_payload},
         stake::NonZeroStake,
         unverified_vote_message::UnverifiedCertificate,
         vote::Vote,
@@ -40,7 +41,10 @@ use {
     solana_runtime::{
         bank::{Bank, SlotLeader},
         bank_forks::{BankForks, SharableBanks},
-        genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
+        genesis_utils::{
+            ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
+            create_ml_dsa_44_registration, create_test_ml_dsa_44_signing_key,
+        },
     },
     solana_signer::Signer,
     solana_signer_store::encode_base2,
@@ -82,7 +86,7 @@ struct TestContext {
     ban_receiver: mpsc::Receiver<BanCommand>,
     packet_sender: Sender<Datagram>,
     repair_receiver: Receiver<VerifiedVotorSlotsMessage>,
-    _reward_receiver: Receiver<RewardInput>,
+    reward_receiver: Receiver<RewardInput>,
     pool_receiver: Receiver<SigVerifiedBatch>,
     metrics_receiver: ConsensusMetricsEventReceiver,
     generated_cert_types: Arc<GeneratedCertTypes>,
@@ -96,6 +100,10 @@ impl TestContext {
     }
 
     fn new_with_config(pool_capacity: usize) -> Self {
+        Self::new_with_features(pool_capacity, &[])
+    }
+
+    fn new_with_features(pool_capacity: usize, disabled_features: &[Pubkey]) -> Self {
         let (channel_to_pool, pool_receiver) = bounded(pool_capacity);
         let num_validators = 10;
         let validator_keypairs = (0..num_validators)
@@ -110,6 +118,9 @@ impl TestContext {
             stakes_vec,
         );
         genesis.genesis_config.epoch_schedule = EpochSchedule::without_warmup();
+        for feature in disabled_features {
+            genesis.genesis_config.accounts.remove(feature);
+        }
         let bank = Bank::new_for_tests(&genesis.genesis_config);
         let bank_forks = BankForks::new_rw_arc(bank);
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
@@ -163,7 +174,7 @@ impl TestContext {
             ban_receiver,
             packet_sender,
             repair_receiver,
-            _reward_receiver: reward_receiver,
+            reward_receiver,
             pool_receiver,
             metrics_receiver,
             generated_cert_types,
@@ -248,6 +259,7 @@ fn receive_messages(
                 votes.extend(aggregates);
             }
             SigVerifiedBatch::Certificates(certs) => certificates.extend(certs),
+            SigVerifiedBatch::PqVotes(votes) => panic!("unexpected PQ votes: {votes:?}"),
         }
         assert!(num_votes <= expected_votes, "unexpected verified votes");
         assert!(
@@ -326,6 +338,158 @@ fn datagram_from_bytes(message: impl Into<Bytes>, peer_pubkey: Pubkey) -> Datagr
         peer_pubkey,
         peer_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)), // this does not bind
         message: message.into(),
+    }
+}
+
+fn pq_packets(
+    seed: Pubkey,
+    block: Block,
+    shred_version: u16,
+    context: &[u8],
+) -> [Vec<u8>; PQ_VOTE_CHUNKS] {
+    let signature = create_test_ml_dsa_44_signing_key(&seed)
+        .expanded_key()
+        .sign_deterministic(&pq_vote_payload(block), context)
+        .unwrap();
+    pq_vote_datagrams(block, shred_version, &signature.encode().into())
+}
+
+#[test]
+fn test_pq_vote_reassembly() {
+    let ctx = TestContext::new();
+    let peer = ctx.validator_keypairs[0].node_keypair.pubkey();
+    let vote = ctx.validator_keypairs[0].vote_keypair.pubkey();
+    let other_peer = ctx.validator_keypairs[1].node_keypair.pubkey();
+    let block = Block::new_unique(1);
+    let shred = ctx.cluster_info.my_shred_version();
+    let [a, b, c] = pq_packets(vote, block, shred, PQ_VOTE_CONTEXT);
+    let [_, other_block, _] = pq_packets(vote, Block::new_unique(1), shred, PQ_VOTE_CONTEXT);
+    // No combination of the two accounts or two block IDs can finish the vote.
+    ctx.send_datagrams(vec![
+        datagram_from_bytes(c.clone(), peer),
+        datagram_from_bytes(a.clone(), peer),
+        datagram_from_bytes(c.clone(), peer),
+        datagram_from_bytes(b.clone(), other_peer),
+        datagram_from_bytes(b.clone(), Pubkey::new_unique()),
+        datagram_from_bytes(other_block, peer),
+    ]);
+    expect_no_receive(&ctx.pool_receiver);
+    // Finish across batches, then replay the entire vote.
+    ctx.send_datagrams(vec![
+        datagram_from_bytes(b.clone(), peer),
+        datagram_from_bytes(a, peer),
+        datagram_from_bytes(b, peer),
+        datagram_from_bytes(c, peer),
+    ]);
+    assert_eq!(
+        receive_batches(&ctx.pool_receiver, 1),
+        [SigVerifiedBatch::PqVotes(vec![(block, vote)])]
+    );
+    assert!(ctx.reward_receiver.is_empty());
+    assert!(ctx.repair_receiver.is_empty());
+}
+
+#[test]
+fn test_invalid_pq_votes() {
+    let ctx = TestContext::new();
+    let peer = ctx.validator_keypairs[0].node_keypair.pubkey();
+    let vote = ctx.validator_keypairs[0].vote_keypair.pubkey();
+    let shred = ctx.cluster_info.my_shred_version();
+    let block = Block::new_unique(1);
+    let mut corrupted = pq_packets(vote, block, shred, PQ_VOTE_CONTEXT);
+    corrupted[1][100] ^= 1;
+    let votes = [
+        corrupted,
+        pq_packets(vote, Block::new_unique(2), shred, b"ALPENGLOW_PQ_POP"),
+        pq_packets(
+            Pubkey::new_unique(),
+            Block::new_unique(3),
+            shred,
+            PQ_VOTE_CONTEXT,
+        ),
+        pq_packets(vote, Block::new_unique(4), shred ^ 1, PQ_VOTE_CONTEXT),
+        pq_packets(
+            vote,
+            Block::new_unique(MAX_VOTE_SLOT_DISTANCE_FROM_ROOT + 1),
+            shred,
+            PQ_VOTE_CONTEXT,
+        ),
+    ];
+    ctx.send_datagrams(
+        votes
+            .into_iter()
+            .flatten()
+            .map(|packet| datagram_from_bytes(packet, peer))
+            .collect(),
+    );
+    expect_no_receive(&ctx.pool_receiver);
+    ctx.send_datagrams(
+        pq_packets(vote, block, shred, PQ_VOTE_CONTEXT)
+            .map(|packet| datagram_from_bytes(packet, peer))
+            .into(),
+    );
+    assert_eq!(
+        receive_batches(&ctx.pool_receiver, 1),
+        [SigVerifiedBatch::PqVotes(vec![(block, vote)])]
+    );
+}
+
+#[test]
+fn test_pq_voting_disabled() {
+    let ctx = TestContext::new_with_features(
+        1024,
+        &[agave_feature_set::enable_pq_finalization_votes::id()],
+    );
+    let peer = ctx.validator_keypairs[0].node_keypair.pubkey();
+    let vote = ctx.validator_keypairs[0].vote_keypair.pubkey();
+    let packets = pq_packets(
+        vote,
+        Block::new_unique(1),
+        ctx.cluster_info.my_shred_version(),
+        PQ_VOTE_CONTEXT,
+    );
+    ctx.send_datagrams(
+        packets
+            .map(|packet| datagram_from_bytes(packet, peer))
+            .into(),
+    );
+    expect_no_receive(&ctx.pool_receiver);
+}
+
+#[test]
+fn test_pq_vote_uses_block_epoch_key() {
+    let ctx = TestContext::new();
+    let peer = ctx.validator_keypairs[0].node_keypair.pubkey();
+    let vote = ctx.validator_keypairs[0].vote_keypair.pubkey();
+    let shred = ctx.cluster_info.my_shred_version();
+    let bank = ctx.sharable_banks.root();
+    let rent = &bank.rent_collector().rent;
+    let (pda, _) = create_ml_dsa_44_registration(&vote, rent);
+    let rotated = Pubkey::new_unique();
+    let (_, replacement) = create_ml_dsa_44_registration(&rotated, rent);
+    bank.store_account(&pda, &replacement);
+    // A registration in epoch 0 changes the key starting in epoch 2.
+    for epoch in 1..=2 {
+        let slot = bank.epoch_schedule().get_first_slot_in_epoch(epoch);
+        let root = Bank::new_from_parent(ctx.sharable_banks.root(), SlotLeader::default(), slot);
+        let mut forks = ctx.bank_forks.write().unwrap();
+        forks.insert(root);
+        forks.set_root(slot, None, None);
+    }
+    let root_slot = ctx.sharable_banks.root().slot();
+    for (block, seed) in [
+        (Block::new_unique(root_slot - 1), vote),
+        (Block::new_unique(root_slot), rotated),
+    ] {
+        ctx.send_datagrams(
+            pq_packets(seed, block, shred, PQ_VOTE_CONTEXT)
+                .map(|packet| datagram_from_bytes(packet, peer))
+                .into(),
+        );
+        assert_eq!(
+            receive_batches(&ctx.pool_receiver, 1),
+            [SigVerifiedBatch::PqVotes(vec![(block, vote)])]
+        );
     }
 }
 

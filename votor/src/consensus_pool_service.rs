@@ -70,6 +70,7 @@ impl PoolVote {
 pub(crate) enum PoolMessage {
     Votes(Vec<PoolVote>),
     Certificates(Vec<Certificate>),
+    PqVotes(Vec<(Block, Pubkey)>),
 }
 
 /// Maximum number of messages to process from a selected message channel before
@@ -633,6 +634,11 @@ impl ConsensusPoolService {
                     stats.certs_received += certs.len() as u64;
                     msgs_received = msgs_received.saturating_add(certs.len() as u64);
                     PoolMessage::Certificates(certs)
+                }
+                SigVerifiedBatch::PqVotes(votes) => {
+                    stats.pq_votes_received += votes.len() as u64;
+                    msgs_received = msgs_received.saturating_add(votes.len() as u64);
+                    PoolMessage::PqVotes(votes)
                 }
             };
             let root_bank = ctx.sharable_banks.root();

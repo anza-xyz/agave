@@ -7,6 +7,7 @@ use {
         errors::SigVerifyError,
         generated_cert_types::GeneratedCertTypes,
         metric_types::ConsensusMetricsEventSender,
+        pq_sigverify::{PqVote, PqVoteAssembler},
         pubkeys::VerifiedVotorSlotsMessage,
         rank_map_cache::RankMapCache,
         rewards::{RewardInput, rewards_wants_vote},
@@ -18,7 +19,7 @@ use {
     agave_votor_messages::{
         certificate::CertificateType,
         consensus_message::Block,
-        pq_finalization::PQ_VOTE_VERSION,
+        pq_finalization::{PQ_VOTE_VERSION, PqVoteChunk},
         unverified_vote_message::{
             DecodedWireConsensusMessage, UnverifiedCertificate, UnverifiedVoteMessage,
         },
@@ -82,6 +83,8 @@ fn max_admitted_vote_slot(root_slot: Slot, highest_parent_ready_slot: Slot) -> S
 /// If we receive an invalid certificate or vote from a QUIC connection, we ban the sender.
 /// We ban the sender for 10 seconds which prevents DoS but allows for recovery in case of instability.
 pub(super) const BAN_TIMEOUT: Duration = Duration::from_secs(10);
+
+type CertGroups = HashMap<CertificateType, Vec<CertPayload>>;
 
 pub struct SigVerifierContext {
     /// Sends peer ban commands to the transport endpoint.
@@ -154,6 +157,7 @@ struct SigVerifier {
     thread_pool: ThreadPool,
     generated_cert_types: Arc<GeneratedCertTypes>,
     vote_pool: VotePool,
+    pq_vote_assembler: PqVoteAssembler,
     rank_map_cache: RankMapCache,
 }
 
@@ -181,6 +185,7 @@ impl SigVerifier {
             stats: SigVerifierStats::default(),
             verified_certs: HashSet::new(),
             vote_pool: VotePool::default(),
+            pq_vote_assembler: PqVoteAssembler::default(),
             last_checked_root_slot: 0,
             cluster_info,
             leader_schedule,
@@ -240,7 +245,7 @@ impl SigVerifier {
         let root_bank = self.sharable_banks.root();
         self.maybe_prune_caches(&root_bank);
 
-        let (certs, extract_msgs_us) = measure_us!(self.extract_and_filter_msgs(
+        let ((certs, pq_votes), extract_msgs_us) = measure_us!(self.extract_and_filter_msgs(
             my_pubkey,
             datagrams,
             votes_buffer,
@@ -281,6 +286,12 @@ impl SigVerifier {
 
         self.stats.vote_stats.merge(vote_stats);
         self.stats.cert_stats.merge(cert_stats);
+        self.pq_vote_assembler.verify_and_send(
+            pq_votes,
+            &self.thread_pool,
+            &self.channels.channel_to_pool,
+            &mut self.stats,
+        )?;
         Ok(())
     }
 
@@ -297,7 +308,7 @@ impl SigVerifier {
 
     fn add_certificate_to_group(
         &mut self,
-        cert_groups: &mut HashMap<CertificateType, Vec<CertPayload>>,
+        cert_groups: &mut CertGroups,
         cert: UnverifiedCertificate,
         sender_identity_pubkey: NodePubkey,
     ) {
@@ -328,11 +339,13 @@ impl SigVerifier {
         votes_buffer: &mut HashMap<VotePayloadToSign, Batch>,
         certificates: Vec<(Slot, UnverifiedCertificate)>,
         root_bank: &Bank,
-    ) -> HashMap<CertificateType, Vec<CertPayload>> {
+    ) -> (CertGroups, Vec<PqVote>) {
         let root_slot = root_bank.slot();
         let highest_parent_ready_slot = self.highest_parent_ready.read().unwrap().0;
         let max_vote_slot = max_admitted_vote_slot(root_slot, highest_parent_ready_slot);
-        let mut cert_groups = HashMap::<CertificateType, Vec<CertPayload>>::new();
+        let mut cert_groups = CertGroups::new();
+        let mut pq_votes = Vec::new();
+        let pq_activation = root_bank.pq_finalization_activation_slot();
         let mut num_pkts = 0u64;
         let my_shred_version = self.cluster_info.my_shred_version();
         for Datagram {
@@ -345,6 +358,20 @@ impl SigVerifier {
             num_pkts = num_pkts.saturating_add(1);
             // Version 2 carries PQ vote chunks and is independent of BLS verification.
             if message.first() == Some(&PQ_VOTE_VERSION) {
+                let Some(activation) = pq_activation else {
+                    continue;
+                };
+                let Some(chunk) = PqVoteChunk::deserialize(message, my_shred_version) else {
+                    self.stats.num_malformed_pkts += 1;
+                    continue;
+                };
+                if (activation..=max_vote_slot).contains(&chunk.block.slot)
+                    && let Some(vote) =
+                        self.pq_vote_assembler
+                            .insert(root_bank, &sender_identity_pubkey.0, chunk)
+                {
+                    pq_votes.push(vote);
+                }
                 continue;
             }
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(
@@ -412,7 +439,7 @@ impl SigVerifier {
             );
         }
         self.stats.num_pkts += num_pkts;
-        cert_groups
+        (cert_groups, pq_votes)
     }
 
     fn extract_and_filter_vote(

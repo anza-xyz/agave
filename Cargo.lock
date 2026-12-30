@@ -93,6 +93,7 @@ version = "5.1.0-alpha.0"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-bls-sigverify",
+ "agave-feature-set",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -102,6 +103,8 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "log",
+ "lru 0.19.2",
+ "ml-dsa",
  "parking_lot 0.13.0",
  "qualifier_attr",
  "rayon",

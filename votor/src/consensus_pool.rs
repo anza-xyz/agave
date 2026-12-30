@@ -272,6 +272,11 @@ impl ConsensusPool {
                 new_certs
             }
             PoolMessage::Certificates(certs) => self.add_certs(root_bank, certs, events),
+            PoolMessage::PqVotes(votes) => {
+                // Post-quantum votes do not produce Alpenglow certificates.
+                trace!("Received {} PQ finalization votes", votes.len());
+                vec![]
+            }
         };
         // If we have a new highest finalized slot, return it
         let new_finalized_slot = if self.highest_finalized_slot() > current_highest_finalized_slot {
@@ -704,6 +709,13 @@ mod tests {
                     let mut events = vec![];
                     let new_certs = self.pool.add_certs(&bank, certs, &mut events);
                     (new_certs, events)
+                }
+                SigVerifiedBatch::PqVotes(votes) => {
+                    let mut events = vec![];
+                    let (_, certs) =
+                        self.pool
+                            .add_pool_msg(&bank, PoolMessage::PqVotes(votes), &mut events);
+                    (certs, events)
                 }
             };
             // If we have a new highest finalized slot, return it
