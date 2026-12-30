@@ -31,6 +31,7 @@ use {
 };
 
 pub(crate) mod parent_ready_tracker;
+mod pq_votes;
 mod slot_stake_counters;
 mod stats;
 mod vote_pool;
@@ -63,6 +64,7 @@ pub(crate) struct ConsensusPool {
     cluster_info: Arc<ClusterInfo>,
     // Vote pools to do bean counting for votes.
     vote_pools: VotePools,
+    pq_votes: pq_votes::PqVotes,
     /// Completed certificates
     completed_certificates: BTreeMap<CertificateType, Arc<Certificate>>,
     /// Set of certs that the pool has generated itself.  Used to inform the bls sigverifier so it
@@ -101,6 +103,7 @@ impl ConsensusPool {
         Self {
             cluster_info,
             vote_pools: VotePools::new(root.slot()),
+            pq_votes: pq_votes::PqVotes::new(root.epoch()),
             completed_certificates: BTreeMap::new(),
             highest_finalized_slot_cert: None,
             parent_ready_tracker,
@@ -273,8 +276,9 @@ impl ConsensusPool {
             }
             PoolMessage::Certificates(certs) => self.add_certs(root_bank, certs, events),
             PoolMessage::PqVotes(votes) => {
-                // Post-quantum votes do not produce Alpenglow certificates.
-                trace!("Received {} PQ finalization votes", votes.len());
+                for (block, account) in votes {
+                    self.pq_votes.add(root_bank, block, account);
+                }
                 vec![]
             }
         };
@@ -288,6 +292,10 @@ impl ConsensusPool {
             new_finalized_slot.map(|s| s.slot()),
             new_certficates_to_send,
         )
+    }
+
+    pub(crate) fn take_pq_proofs(&mut self, root: &Bank) -> Vec<Block> {
+        self.pq_votes.take_proofs(root)
     }
 
     fn add_pool_vote(

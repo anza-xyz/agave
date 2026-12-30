@@ -1164,7 +1164,9 @@ impl RpcClient {
         signature: &Signature,
         commitment_config: CommitmentConfig,
     ) -> RpcResult<bool> {
-        let Response { context, value } = self.get_signature_statuses(&[*signature]).await?;
+        let Response { context, value } = self
+            .signature_statuses_for_commitment(signature, commitment_config, false)
+            .await?;
 
         Ok(Response {
             context,
@@ -1183,7 +1185,7 @@ impl RpcClient {
         recent_blockhash: &Hash,
         commitment: CommitmentConfig,
     ) -> ClientResult<()> {
-        let desired_confirmations = if commitment.is_finalized() {
+        let desired_confirmations = if commitment.is_finalized() || commitment.is_pq_finalized() {
             MAX_LOCKOUT_HISTORY + 1
         } else {
             1
@@ -1751,16 +1753,8 @@ impl RpcClient {
         signature: &Signature,
         commitment_config: CommitmentConfig,
     ) -> ClientResult<Option<TransactionResult<()>>> {
-        let result: Response<Vec<Option<TransactionStatus>>> = self
-            .send(
-                RpcRequest::GetSignatureStatuses,
-                json!([[signature.to_string()]]),
-            )
-            .await?;
-        Ok(result.value[0]
-            .clone()
-            .filter(|result| result.satisfies_commitment(commitment_config))
-            .map(|status_meta| status_meta.status))
+        self.get_signature_status_with_commitment_and_history(signature, commitment_config, false)
+            .await
     }
 
     /// Check if a transaction has been processed with the given [commitment level][cl].
@@ -1824,18 +1818,41 @@ impl RpcClient {
         commitment_config: CommitmentConfig,
         search_transaction_history: bool,
     ) -> ClientResult<Option<TransactionResult<()>>> {
-        let result: Response<Vec<Option<TransactionStatus>>> = self
-            .send(
-                RpcRequest::GetSignatureStatuses,
-                json!([[signature.to_string()], {
-                    "searchTransactionHistory": search_transaction_history
-                }]),
+        let result = self
+            .signature_statuses_for_commitment(
+                signature,
+                commitment_config,
+                search_transaction_history,
             )
             .await?;
         Ok(result.value[0]
             .clone()
             .filter(|result| result.satisfies_commitment(commitment_config))
             .map(|status_meta| status_meta.status))
+    }
+
+    async fn signature_statuses_for_commitment(
+        &self,
+        signature: &Signature,
+        commitment: CommitmentConfig,
+        search_transaction_history: bool,
+    ) -> RpcResult<Vec<Option<TransactionStatus>>> {
+        if commitment.is_pq_finalized() {
+            self.get_signature_statuses_with_config(
+                &[*signature],
+                solana_rpc_client_api::config::RpcSignatureStatusConfig {
+                    commitment: Some(commitment),
+                    search_transaction_history,
+                    min_context_slot: None,
+                },
+            )
+            .await
+        } else if search_transaction_history {
+            self.get_signature_statuses_with_history(&[*signature])
+                .await
+        } else {
+            self.get_signature_statuses(&[*signature]).await
+        }
     }
 
     /// Returns the slot that has reached the configured [commitment level][cl].

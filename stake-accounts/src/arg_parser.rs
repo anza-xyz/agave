@@ -161,11 +161,17 @@ where
                 .global(true)
                 .takes_value(true)
                 .value_name("COMMITMENT_LEVEL")
-                .possible_values(&["processed", "confirmed", "finalized"])
+                .possible_values(&[
+                    "processed",
+                    "confirmed",
+                    "finalized",
+                    "pqFinalized",
+                    "PQFinalized",
+                ])
                 .hide_possible_values(true)
                 .help(
                     "Return information at the selected commitment level [possible values: \
-                     processed, confirmed, finalized]",
+                     processed, confirmed, finalized, pqFinalized]",
                 ),
         )
         .arg(

@@ -1,23 +1,30 @@
 //! SIMD-0772 signing runs off the event loop so disk sync and ML-DSA signing
 //! cannot delay Alpenglow votes or root advancement.
+mod progress;
+
 use {
-    crate::{common::nonblocking_send, voting_service::BLSOp},
+    self::progress::Reporter,
+    crate::{
+        commitment::CommitmentAggregationData, common::nonblocking_send, voting_service::BLSOp,
+    },
+    agave_bls_sigverify::sig_verified_messages::SigVerifiedBatch,
     agave_votor_messages::{
         consensus_message::Block,
         pq_finalization::{PQ_SIGNATURE_SIZE, PQ_VOTE_CONTEXT, pq_vote_payload},
     },
-    crossbeam_channel::{Sender, bounded},
+    crossbeam_channel::{Receiver, Sender, bounded, never, select},
     ml_dsa::{Keypair as _, MlDsa44, SigningKey},
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::blockstore::Blockstore,
     solana_pubkey::Pubkey,
-    solana_runtime::bank::Bank,
+    solana_runtime::{bank::Bank, bank_forks::BankForks},
     std::{
         fs::{self, File},
         io::{self, Write},
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{Arc, RwLock},
         thread::{Builder, JoinHandle},
+        time::Duration,
     },
 };
 
@@ -64,7 +71,7 @@ impl SigningHistory {
 
 /// Use block IDs at *every* hop. A matching slot alone is not sufficient
 /// when the ledger contains more than one block at a slot.
-pub(crate) fn descends_from(
+fn descends_from(
     mut block: Block,
     ancestor: Block,
     parent: impl Fn(Block) -> Option<Block>,
@@ -81,7 +88,7 @@ pub(crate) fn descends_from(
     block == ancestor
 }
 
-pub(crate) fn parent_block(blockstore: &Blockstore, block: Block) -> Option<Block> {
+fn parent_block(blockstore: &Blockstore, block: Block) -> Option<Block> {
     let (meta, _) = blockstore
         .get_slot_meta_for_block_id(block.slot, block.block_id.to_hash())
         .ok()??;
@@ -129,32 +136,6 @@ impl PqVoter {
         }
     }
 
-    pub(crate) fn start(
-        mut self,
-        blockstore: Arc<Blockstore>,
-        cluster_info: Arc<ClusterInfo>,
-        sender: Sender<BLSOp>,
-    ) -> (FinalizedBankSender, JoinHandle<()>) {
-        let (tx, rx) = bounded::<(Block, Arc<Bank>)>(32);
-        let handle = Builder::new()
-            .name("solPqVote".into())
-            .spawn(move || {
-                for (block, bank) in rx {
-                    let identity = cluster_info.id();
-                    if let Some(signature) = self.sign(&bank, block, identity, |block| {
-                        parent_block(&blockstore, block)
-                    }) {
-                        let op = BLSOp::PushPqVote { block, signature };
-                        if nonblocking_send(&identity, &sender, op, "bls_sender").is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .unwrap();
-        (tx, handle)
-    }
-
     fn sign(
         &mut self,
         bank: &Bank,
@@ -199,6 +180,81 @@ impl PqVoter {
             .sign_deterministic(&pq_vote_payload(block), PQ_VOTE_CONTEXT)
             .ok()?;
         Some(Box::new(signature.encode().into()))
+    }
+}
+
+pub(crate) struct PqFinalizationService {
+    pub(crate) voter: Option<PqVoter>,
+    pub(crate) bank_forks: Arc<RwLock<BankForks>>,
+    pub(crate) blockstore: Arc<Blockstore>,
+    pub(crate) cluster_info: Arc<ClusterInfo>,
+    pub(crate) bls_sender: Sender<BLSOp>,
+    pub(crate) consensus_sender: Sender<SigVerifiedBatch>,
+    pub(crate) commitment_sender: Sender<CommitmentAggregationData>,
+}
+
+impl PqFinalizationService {
+    pub(crate) fn start(self) -> (Option<FinalizedBankSender>, Sender<Block>, JoinHandle<()>) {
+        let (tx, requests) = if self.voter.is_some() {
+            let (tx, rx) = bounded(32);
+            (Some(tx), rx)
+        } else {
+            (None, never())
+        };
+        let (proof_tx, proofs) = bounded(128);
+        let handle = Builder::new()
+            .name("solPqFinalize".into())
+            .spawn(move || self.run(requests, proofs))
+            .unwrap();
+        (tx, proof_tx, handle)
+    }
+
+    fn run(mut self, requests: Receiver<(Block, Arc<Bank>)>, proofs: Receiver<Block>) {
+        let mut reporter = Reporter::new(
+            self.bank_forks.clone(),
+            self.blockstore.clone(),
+            self.commitment_sender.clone(),
+        );
+        loop {
+            if let Some(block) = reporter.advance(&self.cluster_info.id())
+                && let Some(voter) = &mut self.voter
+                && voter.history == SigningHistory::Missing
+            {
+                voter.history = SigningHistory::Last(block);
+            }
+            select! {
+                recv(proofs) -> proof => {
+                    let Ok(block) = proof else { break };
+                    reporter.add_proof(block);
+                }
+                recv(requests) -> request => {
+                    let Ok((block, bank)) = request else { break };
+                    self.vote(block, &bank);
+                }
+                // A proof can precede local rooting, including at standstill.
+                default(Duration::from_millis(50)) => {}
+            }
+        }
+    }
+
+    fn vote(&mut self, block: Block, bank: &Bank) {
+        let Some(voter) = &mut self.voter else { return };
+        let identity = self.cluster_info.id();
+        let Some(signature) =
+            voter.sign(bank, block, identity, |b| parent_block(&self.blockstore, b))
+        else {
+            return;
+        };
+        // The transport does not loop our own broadcasts back to us.
+        let own = SigVerifiedBatch::PqVotes(vec![(block, voter.vote_account)]);
+        let _ = nonblocking_send(
+            &identity,
+            &self.consensus_sender,
+            own,
+            "consensus_message_sender",
+        );
+        let op = BLSOp::PushPqVote { block, signature };
+        let _ = nonblocking_send(&identity, &self.bls_sender, op, "bls_sender");
     }
 }
 

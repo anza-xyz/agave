@@ -73,6 +73,8 @@ pub fn get_clap_app<'ab, 'v>(name: &str, about: &'ab str, version: &'v str) -> A
                     "processed",
                     "confirmed",
                     "finalized",
+                    "pqFinalized",
+                    "PQFinalized",
                     "recent",       // Deprecated as of v1.5.5
                     "single",       // Deprecated as of v1.5.5
                     "singleGossip", // Deprecated as of v1.5.5
@@ -84,7 +86,7 @@ pub fn get_clap_app<'ab, 'v>(name: &str, about: &'ab str, version: &'v str) -> A
                 .global(true)
                 .help(
                     "Return information at the selected commitment level [possible values: \
-                     processed, confirmed, finalized]",
+                     processed, confirmed, finalized, pqFinalized]",
                 ),
         )
         .arg(

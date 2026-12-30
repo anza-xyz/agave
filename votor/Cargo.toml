@@ -45,6 +45,7 @@ crossbeam-channel = { workspace = true }
 derive_more = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
+lru = { workspace = true }
 ml-dsa = { workspace = true }
 parking_lot = { workspace = true }
 smallvec = { workspace = true }

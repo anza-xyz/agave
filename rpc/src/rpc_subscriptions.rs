@@ -32,6 +32,7 @@ use {
         RpcSignatureResult, SlotInfo, SlotUpdate,
     },
     solana_runtime::{
+        accounts_background_service::ROOTED_SLOTS_TO_KEEP_IN_CACHE,
         bank::{Bank, TransactionLogInfo},
         bank_forks::BankForks,
         commitment::{BlockCommitmentCache, CommitmentSlots},
@@ -104,6 +105,7 @@ pub enum NotificationEntry {
     SlotUpdate(SlotUpdate),
     Root(Slot),
     Bank(CommitmentSlots),
+    PqFinalized(CommitmentSlots),
     Gossip(Slot),
     TransactionHistoryComplete(Slot),
     SignaturesReceived((Slot, Vec<Signature>)),
@@ -121,6 +123,9 @@ impl std::fmt::Debug for NotificationEntry {
             }
             NotificationEntry::Bank(commitment_slots) => {
                 write!(f, "Bank({{slot: {:?}}})", commitment_slots.slot)
+            }
+            NotificationEntry::PqFinalized(slots) => {
+                write!(f, "PqFinalized({:?})", slots.pq_finalized)
             }
             NotificationEntry::SignaturesReceived(slot_signatures) => {
                 write!(f, "SignaturesReceived({slot_signatures:?})")
@@ -451,7 +456,7 @@ fn max_complete_slot_for_block_subscription(
 ) -> Slot {
     // Alpenglow confirmed blocks are finalized too. Only Tower confirmed subscriptions
     // can use transaction history before it is rooted.
-    if alpenglow_enabled || commitment.is_finalized() {
+    if alpenglow_enabled || commitment.is_finalized() || commitment.is_pq_finalized() {
         max_complete_and_rooted_transaction_status_slot.load(Ordering::SeqCst)
     } else {
         max_complete_transaction_status_slot.load(Ordering::SeqCst)
@@ -475,10 +480,14 @@ fn notify_block_subscription(
     slot: Slot,
     context: &BlockNotificationContext,
 ) -> usize {
-    let Some(bank) = context.bank_forks.read().unwrap().get(slot) else {
-        return 0;
+    let ancestors = if params.commitment.is_pq_finalized() {
+        None
+    } else {
+        let Some(bank) = context.bank_forks.read().unwrap().get(slot) else {
+            return 0;
+        };
+        Some(bank.proper_ancestors_set())
     };
-
     // Block subscriptions store the next slot awaiting notification so later notifications can
     // fill gaps left by transient errors.
     let mut last_unnotified_slot = subscription.last_notified_slot.write().unwrap();
@@ -490,10 +499,22 @@ fn notify_block_subscription(
         last_unnotified_slot.slot = slot;
     }
 
-    let mut slots_to_notify: Vec<_> = (last_unnotified_slot.slot..slot).collect();
-    let ancestors = bank.proper_ancestors_set();
-    slots_to_notify.retain(|slot| ancestors.contains(slot));
-    slots_to_notify.push(slot);
+    let slots_to_notify = if let Some(ancestors) = ancestors {
+        Either::Left(
+            (last_unnotified_slot.slot..slot)
+                .filter(move |candidate| ancestors.contains(candidate))
+                .chain(std::iter::once(slot)),
+        )
+    } else {
+        // A proof may arrive after the corresponding banks were pruned.
+        let Ok(roots) = context
+            .blockstore
+            .rooted_slot_iterator(last_unnotified_slot.slot)
+        else {
+            return 0;
+        };
+        Either::Right(roots.take_while(|root| *root <= slot))
+    };
     let max_transaction_history_slot = max_complete_slot_for_block_subscription(
         params.commitment,
         context.alpenglow_enabled,
@@ -671,6 +692,23 @@ fn filter_logs_results(
     (responses, last_notified_slot)
 }
 
+fn subscription_bank(
+    bank_forks: &RwLock<BankForks>,
+    slots: &CommitmentSlots,
+    commitment: CommitmentConfig,
+) -> Option<Arc<Bank>> {
+    let slot = slots.slot_with_commitment(commitment.commitment)?;
+    let forks = bank_forks.read().unwrap();
+    if commitment.is_pq_finalized() {
+        return forks
+            .get_rooted_bank(slot)
+            .filter(|bank| bank.is_frozen() && slots.pq_finalized == Some((slot, bank.bank_id())));
+    }
+    forks
+        .get(slot)
+        .filter(|bank| !commitment.is_processed() || bank.bank_id() == slots.bank_id)
+}
+
 fn initial_last_notified_slot(
     params: &SubscriptionParams,
     bank_forks: &RwLock<BankForks>,
@@ -683,16 +721,7 @@ fn initial_last_notified_slot(
             let bank = if params.commitment.is_confirmed() {
                 optimistically_confirmed_bank.read().unwrap().bank.clone()
             } else {
-                let slot = if params.commitment.is_finalized() {
-                    commitment_slots.highest_super_majority_root
-                } else {
-                    commitment_slots.slot
-                };
-                let bank = bank_forks.read().unwrap().get(slot)?;
-                if params.commitment.is_processed() && bank.bank_id() != commitment_slots.bank_id {
-                    return None;
-                }
-                bank
+                subscription_bank(bank_forks, &commitment_slots, params.commitment)?
             };
             Some(account_modified_slot(
                 bank.get_account_modified_slot(&params.pubkey).as_ref(),
@@ -946,6 +975,11 @@ impl RpcSubscriptions {
         self.enqueue_notification(NotificationEntry::Bank(commitment_slots));
     }
 
+    /// Notify only subscriptions that opted into post-quantum finality.
+    pub fn notify_pq_finalized_subscribers(&self, slots: CommitmentSlots) {
+        self.enqueue_notification(NotificationEntry::PqFinalized(slots));
+    }
+
     /// Notify Confirmed commitment-level subscribers of changes to any accounts or new
     /// signatures.
     pub fn notify_gossip_subscribers(&self, slot: Slot) {
@@ -1010,6 +1044,7 @@ impl RpcSubscriptions {
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
     ) {
         let mut stats = PubsubNotificationStats::default();
+        let mut previous_pq_slot: Option<Slot> = None;
 
         loop {
             if exit.load(Ordering::Relaxed) {
@@ -1076,6 +1111,46 @@ impl RpcSubscriptions {
                                 SOURCE,
                             );
                         }
+                        NotificationEntry::PqFinalized(mut slots) => {
+                            let Some((slot, _)) = slots.pq_finalized else {
+                                continue;
+                            };
+                            if previous_pq_slot.is_some_and(|last| slot <= last) {
+                                continue;
+                            }
+                            // A direct proof also finalizes previously unreported
+                            // ancestors. Deliver each retained bank's deltas in order.
+                            let start = previous_pq_slot
+                                .map_or(slot, |last| last.saturating_add(1))
+                                .max(slot.saturating_sub(ROOTED_SLOTS_TO_KEEP_IN_CACHE));
+                            previous_pq_slot = Some(slot);
+                            if subscriptions.pq_watchers().is_empty() {
+                                continue;
+                            }
+                            let proof = slots.pq_finalized;
+                            for ancestor in start..=slot {
+                                slots.pq_finalized = if ancestor == slot {
+                                    proof
+                                } else {
+                                    let Some(bank) =
+                                        bank_forks.read().unwrap().get_rooted_bank(ancestor)
+                                    else {
+                                        continue;
+                                    };
+                                    Some((ancestor, bank.bank_id()))
+                                };
+                                RpcSubscriptions::notify_watchers(
+                                    max_complete_transaction_status_slot.clone(),
+                                    max_complete_and_rooted_transaction_status_slot.clone(),
+                                    subscriptions.pq_watchers(),
+                                    &bank_forks,
+                                    &blockstore,
+                                    &slots,
+                                    &notifier,
+                                    "pqFinalized",
+                                );
+                            }
+                        }
                         NotificationEntry::Gossip(slot) => {
                             let commitment_slots = CommitmentSlots {
                                 highest_confirmed_slot: slot,
@@ -1110,14 +1185,19 @@ impl RpcSubscriptions {
                                     &max_complete_and_rooted_transaction_status_slot,
                                 notifier: &notifier,
                             };
-                            let highest_super_majority_root = block_commitment_cache
-                                .read()
-                                .unwrap()
-                                .highest_super_majority_root();
+                            let slots = block_commitment_cache.read().unwrap().commitment_slots();
+                            if let Some((slot, _)) = slots.pq_finalized {
+                                retry_block_subscriptions(
+                                    subscriptions.pq_watchers(),
+                                    CommitmentConfig::pq_finalized(),
+                                    slot,
+                                    &block_notification_context,
+                                );
+                            }
                             retry_block_subscriptions(
                                 subscriptions.commitment_watchers(),
                                 CommitmentConfig::finalized(),
-                                highest_super_majority_root,
+                                slots.highest_super_majority_root,
                                 &block_notification_context,
                             );
 
@@ -1220,26 +1300,12 @@ impl RpcSubscriptions {
         };
         let subscriptions = subscriptions.into_par_iter();
         subscriptions.for_each(|(_id, subscription)| {
-            let slot = if let Some(commitment) = subscription.commitment() {
-                if commitment.is_finalized() {
-                    Some(commitment_slots.highest_super_majority_root)
-                } else if commitment.is_confirmed() {
-                    Some(commitment_slots.highest_confirmed_slot)
-                } else {
-                    Some(commitment_slots.slot)
-                }
-            } else {
+            let Some(commitment) = subscription.commitment() else {
                 error!("missing commitment in notify_watchers");
-                None
+                return;
             };
-            let bank = slot
-                .and_then(|slot| bank_forks.read().unwrap().get(slot))
-                .filter(|bank| {
-                    subscription
-                        .commitment()
-                        .is_none_or(|commitment| !commitment.is_processed())
-                        || bank.bank_id() == commitment_slots.bank_id
-                });
+            let slot = commitment_slots.slot_with_commitment(commitment.commitment);
+            let bank = subscription_bank(bank_forks, commitment_slots, commitment);
             match subscription.params() {
                 SubscriptionParams::Account(params) => {
                     num_accounts_found.fetch_add(1, Ordering::Relaxed);
@@ -1455,6 +1521,70 @@ pub(crate) mod tests {
         solana_transaction_status::{TransactionDetails, UiTransactionEncoding},
         std::{collections::HashSet, sync::atomic::AtomicU64},
     };
+
+    #[test]
+    fn test_pq_finalized_account_subscription() {
+        let genesis = create_genesis_config(1_000_000_000);
+        let account = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let root = Bank::new_for_tests(&genesis.genesis_config);
+        root.store_account(&account, &AccountSharedData::empty(10, &owner));
+        let forks = BankForks::new_rw_arc(root);
+        let root = forks.read().unwrap().root_bank();
+        let mut tracker = SubscriptionsTracker::new(forks.clone());
+        let subscription = SubscriptionParams::Account(AccountSubscriptionParams {
+            pubkey: account,
+            encoding: UiAccountEncoding::Base64,
+            data_slice: None,
+            commitment: CommitmentConfig::pq_finalized(),
+        });
+        tracker.subscribe(subscription.clone(), 0.into(), LastNotifiedSlot::default);
+        assert!(tracker.commitment_watchers().is_empty());
+        assert!(tracker.gossip_watchers().is_empty());
+        let (sender, mut receiver) = broadcast::channel(16);
+        let notifier = RpcNotifier {
+            sender,
+            recent_items: Mutex::new(RecentItems::new(16, 1_000_000)),
+        };
+        let ledger = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger.path()).unwrap();
+        let notify = |slots: &CommitmentSlots| {
+            RpcSubscriptions::notify_watchers(
+                Arc::new(AtomicU64::default()),
+                Arc::new(AtomicU64::default()),
+                tracker.pq_watchers(),
+                &forks,
+                &blockstore,
+                slots,
+                &notifier,
+                "pqFinalized",
+            );
+        };
+        let child = forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        child.store_account(&account, &AccountSharedData::empty(20, &owner));
+        child.freeze();
+        forks.write().unwrap().set_root(1, None, None);
+        let mut slots = CommitmentSlots {
+            highest_super_majority_root: 1,
+            ..CommitmentSlots::default()
+        };
+        notify(&slots);
+        slots.pq_finalized = Some((1, root.bank_id()));
+        notify(&slots);
+        assert!(receiver.try_recv().is_err());
+        slots.pq_finalized = Some((1, child.bank_id()));
+        notify(&slots);
+        let value: serde_json::Value =
+            serde_json::from_str(&receiver.try_recv().unwrap().json.upgrade().unwrap()).unwrap();
+        assert_eq!(value["params"]["result"]["context"]["slot"], 1);
+        assert_eq!(value["params"]["result"]["value"]["lamports"], 20);
+        tracker.unsubscribe(subscription, 0.into());
+        assert!(tracker.pq_watchers().is_empty());
+    }
 
     #[test]
     fn test_processed_account_replacement_and_delayed_descendant() {

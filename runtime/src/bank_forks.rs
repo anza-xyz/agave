@@ -2,6 +2,7 @@
 
 use {
     crate::{
+        accounts_background_service::ROOTED_SLOTS_TO_KEEP_IN_CACHE,
         bank::{Bank, BankId, SquashTiming, bank_hash_details},
         installed_scheduler_pool::{
             BankWithScheduler, InstalledSchedulerPoolArc, SchedulingContext,
@@ -76,6 +77,9 @@ struct SetRootTimings {
 
 pub struct BankForks {
     banks: HashMap<Slot, BankWithScheduler>,
+    // PQ proofs arrive after rooting. Keep recent rooted state available for RPC
+    // without putting pruned banks back into the set used by consensus or replay.
+    recent_roots: HashMap<Slot, Arc<Bank>>,
     descendants: HashMap<Slot, HashSet<Slot>>,
     root: Slot,
     working_slot: Slot,
@@ -143,6 +147,7 @@ impl BankForks {
                 working_bank: Arc::new(ArcSwap::from(root_bank.clone())),
             },
             banks,
+            recent_roots: HashMap::new(),
             descendants,
             scheduler_pool: None,
             session_completion_sender,
@@ -292,6 +297,16 @@ impl BankForks {
 
     pub fn root_bank(&self) -> Arc<Bank> {
         self.sharable_banks.root()
+    }
+
+    /// Returns only a locally rooted bank, including recently pruned ancestors
+    /// while AccountsDb still retains their account versions.
+    pub fn get_rooted_bank(&self, slot: Slot) -> Option<Arc<Bank>> {
+        if slot == self.root {
+            Some(self.root_bank())
+        } else {
+            self.recent_roots.get(&slot).cloned()
+        }
     }
 
     pub fn install_scheduler_pool(&mut self, pool: InstalledSchedulerPoolArc) {
@@ -516,6 +531,16 @@ impl BankForks {
         // Calculate the accounts hash at a fixed interval
         let mut banks = vec![root_bank];
         let parents = root_bank.parents();
+        if root_bank
+            .pq_finalization_activation_slot()
+            .is_some_and(|activation| root >= activation)
+        {
+            let oldest = root.saturating_sub(ROOTED_SLOTS_TO_KEEP_IN_CACHE);
+            self.recent_roots.retain(|slot, _| *slot >= oldest);
+            for bank in parents.iter().take_while(|bank| bank.slot() >= oldest) {
+                self.recent_roots.insert(bank.slot(), Arc::clone(bank));
+            }
+        }
         banks.extend(parents.iter());
         let total_parent_banks = banks.len();
         let (is_root_bank_squashed, mut squash_timing, total_snapshot_ms) =
@@ -1362,6 +1387,29 @@ mod tests {
             let child_bank = Bank::new_from_parent(parent, SlotLeader::default(), *child);
             bank_forks.write().unwrap().insert(child_bank);
         }
+    }
+
+    #[test]
+    fn test_pq_recent_roots_do_not_retain_orphans_or_expired_state() {
+        let genesis = create_genesis_config(10_000);
+        let forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        extend_bank_forks(forks.clone(), &[(0, 1), (1, 2), (0, 3)]);
+        {
+            let mut forks = forks.write().unwrap();
+            let bank = forks.get(1).unwrap();
+            assert!(forks.get_rooted_bank(1).is_none());
+            forks.set_root(2, None, None);
+            assert!(forks.get(1).is_none());
+            assert_eq!(forks.get_rooted_bank(1).unwrap().bank_id(), bank.bank_id());
+            assert!(forks.get_rooted_bank(3).is_none());
+        }
+        let next_root = 2 + ROOTED_SLOTS_TO_KEEP_IN_CACHE;
+        extend_bank_forks(forks.clone(), &[(2, next_root)]);
+        let mut forks = forks.write().unwrap();
+        forks.set_root(next_root, None, None);
+        assert!(forks.get_rooted_bank(1).is_none());
+        assert!(forks.get_rooted_bank(2).is_some());
+        assert_eq!(forks.get_rooted_bank(next_root).unwrap().slot(), next_root);
     }
 
     #[test]

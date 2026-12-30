@@ -91,7 +91,7 @@ impl SubscriptionParams {
             | SubscriptionParams::Slot
             | SubscriptionParams::SlotsUpdates => return false,
         };
-        !commitment.is_confirmed()
+        !commitment.is_confirmed() && !commitment.is_pq_finalized()
     }
 
     fn is_gossip_watcher(&self) -> bool {
@@ -442,6 +442,8 @@ pub struct SubscriptionsTracker {
     by_signature: HashMap<Signature, HashMap<SubscriptionId, Arc<SubscriptionInfo>>>,
     // Accounts, logs, programs, signatures (not gossip)
     commitment_watchers: HashMap<SubscriptionId, Arc<SubscriptionInfo>>,
+    // PQ proofs can arrive independently of ordinary bank progress.
+    pq_watchers: HashMap<SubscriptionId, Arc<SubscriptionInfo>>,
     // Accounts, logs, programs, signatures (gossip)
     gossip_watchers: HashMap<SubscriptionId, Arc<SubscriptionInfo>>,
     // Slots, slot updates, and roots.
@@ -458,6 +460,7 @@ impl SubscriptionsTracker {
             },
             by_signature: HashMap::new(),
             commitment_watchers: HashMap::new(),
+            pq_watchers: HashMap::new(),
             gossip_watchers: HashMap::new(),
             node_progress_watchers: HashMap::new(),
         }
@@ -492,6 +495,9 @@ impl SubscriptionsTracker {
         if info.params.is_commitment_watcher() {
             self.commitment_watchers.insert(id, Arc::clone(&info));
         }
+        if info.commitment.is_some_and(|c| c.is_pq_finalized()) {
+            self.pq_watchers.insert(id, Arc::clone(&info));
+        }
         if info.params.is_gossip_watcher() {
             self.gossip_watchers.insert(id, Arc::clone(&info));
         }
@@ -523,6 +529,11 @@ impl SubscriptionsTracker {
         if params.is_commitment_watcher() && self.commitment_watchers.remove(&id).is_none() {
             warn!("Subscriptions inconsistency (missing entry in commitment_watchers)");
         }
+        if params.commitment().is_some_and(|c| c.is_pq_finalized())
+            && self.pq_watchers.remove(&id).is_none()
+        {
+            warn!("Subscriptions inconsistency (missing entry in pq_watchers)");
+        }
         if params.is_gossip_watcher() && self.gossip_watchers.remove(&id).is_none() {
             warn!("Subscriptions inconsistency (missing entry in gossip_watchers)");
         }
@@ -541,6 +552,10 @@ impl SubscriptionsTracker {
 
     pub fn commitment_watchers(&self) -> &HashMap<SubscriptionId, Arc<SubscriptionInfo>> {
         &self.commitment_watchers
+    }
+
+    pub fn pq_watchers(&self) -> &HashMap<SubscriptionId, Arc<SubscriptionInfo>> {
+        &self.pq_watchers
     }
 
     pub fn gossip_watchers(&self) -> &HashMap<SubscriptionId, Arc<SubscriptionInfo>> {

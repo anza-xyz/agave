@@ -1490,6 +1490,85 @@ mod test {
         );
     }
 
+    fn assert_pq_unavailable(error: &RpcClientError) {
+        use solana_rpc_client_api::{
+            client_error::ErrorKind, custom_error::JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE,
+            request::RpcError,
+        };
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::RpcError(RpcError::RpcResponseError {
+                    code: JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE,
+                    ..
+                })
+            ),
+            "unexpected getSlot error: {error}"
+        );
+    }
+
+    async fn wait_for_commitment_after(
+        rpc: &nonblocking::rpc_client::RpcClient,
+        commitment: CommitmentConfig,
+        after: Slot,
+    ) -> Slot {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match rpc.get_slot_with_commitment(commitment).await {
+                    Ok(slot) if slot > after => break slot,
+                    Ok(_) => (),
+                    Err(err) if commitment.is_pq_finalized() && after == 0 => {
+                        assert_pq_unavailable(&err)
+                    }
+                    Err(err) => panic!("getSlot failed: {err}"),
+                }
+                sleep(Duration::from_millis(DEFAULT_MS_PER_SLOT)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{commitment:?} did not advance past {after}"))
+    }
+
+    // With one admitted validator, a direct proof requires our own vote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_pq_finalized_commitment() {
+        let (validator, _) = TestValidatorGenesis::default_for_tests()
+            .start_async()
+            .await;
+        let rpc = validator.get_async_rpc_client();
+        let pq = CommitmentConfig::pq_finalized();
+        let first = wait_for_commitment_after(&rpc, pq, 0).await;
+        let second = wait_for_commitment_after(&rpc, pq, first).await;
+        // Verify that RPC serves state from the proven bank.
+        let response = rpc
+            .get_account_with_commitment(&solana_sdk_ids::sysvar::clock::id(), pq)
+            .await
+            .unwrap();
+        let clock: solana_clock::Clock = response.value.unwrap().state().unwrap();
+        assert_eq!(clock.slot, response.context.slot);
+        let root = rpc
+            .get_slot_with_commitment(CommitmentConfig::finalized())
+            .await
+            .unwrap();
+        assert!(second <= clock.slot && clock.slot <= root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_pq_finalized_disabled() {
+        let (validator, _) = TestValidatorGenesis::default_for_tests()
+            .deactivate_features(&[agave_feature_set::enable_pq_finalization_votes::id()])
+            .start_async()
+            .await;
+        let rpc = validator.get_async_rpc_client();
+        wait_for_commitment_after(&rpc, CommitmentConfig::finalized(), 0).await;
+        // Ordinary finalization must never satisfy the PQ commitment.
+        let error = rpc
+            .get_slot_with_commitment(CommitmentConfig::pq_finalized())
+            .await
+            .unwrap_err();
+        assert_pq_unavailable(&error);
+    }
+
     #[test]
     fn test_upgradeable_program_deploayment() {
         let program_id = Pubkey::new_unique();

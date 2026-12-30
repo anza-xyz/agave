@@ -263,6 +263,8 @@ workspace = true
 [patch.crates-io]
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+# https://github.com/anza-xyz/solana-sdk/pull/1152
+solana-commitment-config = { git = "https://github.com/anza-xyz/solana-sdk", rev = "00890dffe335c09005319e9741bf1598726c15c5" }
 
 # Keep the vote interface's SDK types shared with the rest of the workspace.
 [patch."https://github.com/anza-xyz/solana-sdk"]

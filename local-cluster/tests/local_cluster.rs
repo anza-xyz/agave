@@ -77,6 +77,46 @@ fn test_local_cluster_start_and_exit() {
     assert_eq!(cluster.validators.len(), num_nodes);
 }
 
+/// Each validator has only half the stake, so both must receive, reassemble,
+/// and verify a peer's PQ vote over QUIC to report a proof.
+#[test]
+#[serial]
+fn test_peer_pq_finalization() {
+    agave_logger::setup_with_default(RUST_LOG_FILTER);
+    let mut config =
+        ClusterConfig::new_with_equal_stakes(2, DEFAULT_MINT_LAMPORTS, DEFAULT_NODE_STAKE);
+    config.validator_keys = Some(vec![
+        (ValidatorKeys::new(), true),
+        (ValidatorKeys::new(), true),
+    ]);
+    config.skip_warmup_slots = true;
+    for validator in &mut config.validator_configs {
+        validator.wait_for_supermajority = Some(0);
+    }
+    let cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
+    let start = Instant::now();
+    for id in cluster.get_node_pubkeys() {
+        let rpc = cluster.build_rpc_client(&id).unwrap();
+        loop {
+            let result = rpc.get_slot_with_commitment(CommitmentConfig::pq_finalized());
+            if let Ok(slot) = result
+                && slot > 0
+            {
+                let root = rpc
+                    .get_slot_with_commitment(CommitmentConfig::finalized())
+                    .unwrap();
+                assert!(slot <= root);
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(45),
+                "{id} failed to reach PQ finality: {result:?}"
+            );
+            sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 /// Baseline multi-node transaction propagation and confirmation across every validator.
 /// Later spend tests are narrower; this is the broad cluster-sanity reference point.
 #[test]

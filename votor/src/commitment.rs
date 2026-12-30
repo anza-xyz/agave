@@ -9,6 +9,8 @@ pub enum CommitmentType {
     Notarize,
     /// Votor has selected the slot as root
     Rooted,
+    /// A rooted block with a verified, epoch-contiguous SIMD-0772 proof.
+    PqFinalized,
 }
 
 #[derive(Debug, PartialEq, Eq)]

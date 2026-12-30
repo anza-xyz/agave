@@ -25,6 +25,11 @@ Release channels have their own copy of this changelog:
   return raw instruction data as `[data, "base64"]` in `json` and `jsonParsed`
   responses. The default remains a base58 string.
 
+* RPC and PubSub clients can request `pqFinalized` to require an unbroken
+  sequence of SIMD-0772 proofs. `getSlot` returns the last proven slot through
+  gaps. Requests for bank state fail if the proven bank is no longer available.
+  Keep `pq-finalized.bin` in the ledger to resume verification after restart.
+
 ### Validator
 
 #### Breaking

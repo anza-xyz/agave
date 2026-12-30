@@ -591,6 +591,7 @@ dependencies = [
  "derive_more 2.1.1",
  "itertools 0.15.0",
  "log",
+ "lru 0.19.2",
  "ml-dsa",
  "parking_lot 0.13.0",
  "rand 0.9.4",
@@ -7788,8 +7789,7 @@ dependencies = [
 [[package]]
 name = "solana-commitment-config"
 version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1517aa49dcfa9cb793ef90e7aac81346d62ca4a546bb1a754030a033e3972e1c"
+source = "git+https://github.com/anza-xyz/solana-sdk?rev=00890dffe335c09005319e9741bf1598726c15c5#00890dffe335c09005319e9741bf1598726c15c5"
 dependencies = [
  "serde",
  "serde_derive",

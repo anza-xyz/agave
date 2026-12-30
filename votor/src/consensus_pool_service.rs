@@ -94,6 +94,7 @@ pub(crate) struct ConsensusPoolContext {
     pub(crate) leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub(crate) vote_history_highest_parent_ready: Option<(Slot, Block)>,
 
+    pub(crate) pq_proof_sender: Sender<Block>,
     pub(crate) consensus_message_receiver: Receiver<SigVerifiedBatch>,
     pub(crate) footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub(crate) own_votes_receiver: Receiver<VoteMessage>,
@@ -325,6 +326,11 @@ impl ConsensusPoolService {
                 stats,
                 wait_timeout,
             )?;
+            for block in consensus_pool.take_pq_proofs(&ctx.sharable_banks.root()) {
+                if let Err(err) = ctx.pq_proof_sender.try_send(block) {
+                    warn!("Could not forward direct PQ proof for {block:?}: {err}");
+                }
+            }
             stats.maybe_report();
             consensus_pool.maybe_report();
         }
@@ -784,6 +790,7 @@ mod tests {
                 sharable_banks,
                 leader_schedule_cache,
                 vote_history_highest_parent_ready: None,
+                pq_proof_sender: unbounded().0,
                 consensus_message_receiver,
                 own_votes_receiver,
                 footer_certs_receiver,

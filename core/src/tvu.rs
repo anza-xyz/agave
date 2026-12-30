@@ -339,7 +339,7 @@ impl Tvu {
                 certificate_receiver,
                 verified_voter_slots_sender,
                 reward_aggregates_sender.clone(),
-                consensus_message_sender,
+                consensus_message_sender.clone(),
                 consensus_metrics_sender.clone(),
             ),
         );
@@ -488,6 +488,7 @@ impl Tvu {
             repair_event_sender,
             event_receiver: votor_event_receiver,
             first_shred_receiver,
+            consensus_message_sender,
             consensus_message_receiver,
             own_votes_receiver,
             footer_certs_receiver,

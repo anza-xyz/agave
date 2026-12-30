@@ -349,13 +349,15 @@ impl JsonRpcRequestProcessor {
             return Self::ensure_bank_is_frozen(bank);
         }
 
-        let (slot, processed_bank_id) = {
-            let block_commitment_cache = self.block_commitment_cache.read().unwrap();
-            (
-                block_commitment_cache.slot_with_commitment(commitment.commitment),
-                block_commitment_cache.bank_id(),
-            )
-        };
+        let slots = self
+            .block_commitment_cache
+            .read()
+            .unwrap()
+            .commitment_slots();
+        let slot = slots
+            .slot_with_commitment(commitment.commitment)
+            .ok_or(RpcCustomError::PqFinalityUnavailable)?;
+        let processed_bank_id = slots.bank_id;
 
         match commitment.commitment {
             CommitmentLevel::Processed => {
@@ -364,7 +366,18 @@ impl JsonRpcRequestProcessor {
             CommitmentLevel::Finalized => {
                 debug!("RPC using block: {slot:?}");
             }
-            CommitmentLevel::Confirmed => unreachable!(), // SingleGossip variant is deprecated
+            CommitmentLevel::PqFinalized => {
+                // A newer root may have no proof. Never fall back to it.
+                let bank = self
+                    .bank_forks
+                    .read()
+                    .unwrap()
+                    .get_rooted_bank(slot)
+                    .filter(|bank| slots.pq_finalized == Some((slot, bank.bank_id())))
+                    .ok_or(RpcCustomError::BlockNotAvailable { slot })?;
+                return Self::ensure_bank_is_frozen(bank);
+            }
+            CommitmentLevel::Confirmed => unreachable!(),
         };
 
         let r_bank_forks = self.bank_forks.read().unwrap();
@@ -963,7 +976,8 @@ impl JsonRpcRequestProcessor {
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<bool>> {
         let bank = self.bank(commitment)?;
-        let status = bank.get_signature_status(signature);
+        let status =
+            Self::signature_status_slot(&bank, signature, commitment).map(|(_, status)| status);
         match status {
             Some(status) => Ok(new_response(&bank, status.is_ok())),
             None => Ok(new_response(&bank, false)),
@@ -981,6 +995,17 @@ impl JsonRpcRequestProcessor {
     }
 
     fn get_slot(&self, config: RpcContextConfig) -> Result<Slot> {
+        // A gap in direct proofs may outlast the bank retention window.
+        // Keep reporting the last proven slot even when its state is unavailable.
+        if let Some(commitment) = config.commitment
+            && commitment.is_pq_finalized()
+        {
+            let slot = self.highest_root_with_commitment(commitment)?;
+            if slot < config.min_context_slot.unwrap_or_default() {
+                return Err(RpcCustomError::MinContextSlotNotReached { context_slot: slot }.into());
+            }
+            return Ok(slot);
+        }
         let bank = self.get_bank_with_config(config)?;
         Ok(bank.slot())
     }
@@ -1202,15 +1227,27 @@ impl JsonRpcRequestProcessor {
         }
     }
 
-    fn highest_complete_transaction_history_root(&self) -> Slot {
-        self.block_commitment_cache
-            .read()
-            .unwrap()
-            .highest_super_majority_root()
-            .min(
-                self.max_complete_and_rooted_transaction_status_slot
-                    .load(Ordering::SeqCst),
-            )
+    /// Bound every rooted ledger lookup, including BigTable, by the caller's
+    /// proof level. Confirmed queries may separately extend this with bank data.
+    fn highest_root_with_commitment(&self, commitment: CommitmentConfig) -> Result<Slot> {
+        let cache = self.block_commitment_cache.read().unwrap();
+        if commitment.is_pq_finalized() {
+            Ok(cache
+                .slot_with_commitment(commitment.commitment)
+                .ok_or(RpcCustomError::PqFinalityUnavailable)?)
+        } else {
+            Ok(cache.highest_super_majority_root())
+        }
+    }
+
+    fn highest_complete_transaction_history_root(
+        &self,
+        commitment: CommitmentConfig,
+    ) -> Result<Slot> {
+        Ok(self.highest_root_with_commitment(commitment)?.min(
+            self.max_complete_and_rooted_transaction_status_slot
+                .load(Ordering::SeqCst),
+        ))
     }
 
     pub async fn get_block(
@@ -1235,13 +1272,7 @@ impl JsonRpcRequestProcessor {
         check_is_at_least_confirmed(commitment)?;
 
         // Block is old enough to be finalized
-        if slot
-            <= self
-                .block_commitment_cache
-                .read()
-                .unwrap()
-                .highest_super_majority_root()
-        {
+        if slot <= self.highest_root_with_commitment(commitment)? {
             Self::check_blockstore_writes_complete(
                 slot,
                 &self.max_complete_and_rooted_transaction_status_slot,
@@ -1354,24 +1385,20 @@ impl JsonRpcRequestProcessor {
         let commitment = config.commitment.unwrap_or_default();
         check_is_at_least_confirmed(commitment)?;
 
-        let highest_super_majority_root = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .highest_super_majority_root();
+        let highest_root = self.highest_root_with_commitment(commitment)?;
 
         let min_context_slot = config.min_context_slot.unwrap_or_default();
-        if commitment.is_finalized() && highest_super_majority_root < min_context_slot {
+        if !commitment.is_confirmed() && highest_root < min_context_slot {
             return Err(RpcCustomError::MinContextSlotNotReached {
-                context_slot: highest_super_majority_root,
+                context_slot: highest_root,
             }
             .into());
         }
 
         let end_slot = min(
             end_slot.unwrap_or_else(|| start_slot.saturating_add(MAX_GET_CONFIRMED_BLOCKS_RANGE)),
-            if commitment.is_finalized() {
-                highest_super_majority_root
+            if !commitment.is_confirmed() {
+                highest_root
             } else {
                 self.get_bank_with_config(config)?.slot()
             },
@@ -1420,7 +1447,7 @@ impl JsonRpcRequestProcessor {
             .blockstore
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
-            .take_while(|&slot| slot <= end_slot && slot <= highest_super_majority_root)
+            .take_while(|&slot| slot <= end_slot && slot <= highest_root)
             .collect();
         let last_element = blocks
             .last()
@@ -1464,17 +1491,13 @@ impl JsonRpcRequestProcessor {
             .get_first_available_block()
             .unwrap_or_default();
 
-        let highest_super_majority_root = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .highest_super_majority_root();
+        let highest_root = self.highest_root_with_commitment(commitment)?;
 
-        if commitment.is_finalized() {
+        if !commitment.is_confirmed() {
             let min_context_slot = config.min_context_slot.unwrap_or_default();
-            if highest_super_majority_root < min_context_slot {
+            if highest_root < min_context_slot {
                 return Err(RpcCustomError::MinContextSlotNotReached {
-                    context_slot: highest_super_majority_root,
+                    context_slot: highest_root,
                 }
                 .into());
             }
@@ -1485,10 +1508,14 @@ impl JsonRpcRequestProcessor {
             // range can be fetched from BigTable. This range should not ever run into unfinalized
             // confirmed blocks due to MAX_GET_CONFIRMED_BLOCKS_RANGE
             if let Some(bigtable_ledger_storage) = &self.bigtable_ledger_storage {
-                return Ok(bigtable_ledger_storage
+                let mut blocks = bigtable_ledger_storage
                     .get_confirmed_blocks(start_slot, limit)
                     .await
-                    .unwrap_or_default());
+                    .unwrap_or_default();
+                if commitment.is_pq_finalized() {
+                    blocks.retain(|slot| *slot <= highest_root);
+                }
+                return Ok(blocks);
             }
         }
 
@@ -1498,7 +1525,7 @@ impl JsonRpcRequestProcessor {
             .rooted_slot_iterator(max(start_slot, lowest_blockstore_slot))
             .map_err(|_| Error::internal_error())?
             .take(limit)
-            .filter(|&slot| slot <= highest_super_majority_root)
+            .filter(|&slot| slot <= highest_root)
             .collect();
 
         // Maybe add confirmed blocks
@@ -1569,7 +1596,7 @@ impl JsonRpcRequestProcessor {
     ) -> Result<Option<RpcSignatureConfirmation>> {
         let bank = self.bank(commitment)?;
         Ok(self
-            .get_transaction_status(signature, &bank)?
+            .get_transaction_status(signature, &bank, commitment)?
             .map(|transaction_status| {
                 let confirmations = transaction_status
                     .confirmations
@@ -1587,9 +1614,7 @@ impl JsonRpcRequestProcessor {
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<transaction::Result<()>>> {
         let bank = self.bank(commitment)?;
-        Ok(bank
-            .get_signature_status_slot(&signature)
-            .map(|(_, status)| status))
+        Ok(Self::signature_status_slot(&bank, &signature, commitment).map(|(_, status)| status))
     }
 
     pub async fn get_signature_statuses(
@@ -1607,8 +1632,9 @@ impl JsonRpcRequestProcessor {
             .commitment
             .unwrap_or_else(CommitmentConfig::processed);
         let highest_complete_transaction_history_root =
-            self.highest_complete_transaction_history_root();
-        let gate_transaction_history = search_transaction_history && commitment.is_finalized();
+            self.highest_complete_transaction_history_root(commitment)?;
+        let gate_transaction_history = search_transaction_history
+            && (commitment.is_finalized() || commitment.is_pq_finalized());
         if gate_transaction_history
             && highest_complete_transaction_history_root
                 < config.min_context_slot.unwrap_or_default()
@@ -1628,7 +1654,9 @@ impl JsonRpcRequestProcessor {
         let mut statuses: Vec<Option<TransactionStatus>> = vec![];
 
         for signature in signatures {
-            let status = if let Some(status) = self.get_transaction_status(signature, &bank)? {
+            let status = if let Some(status) =
+                self.get_transaction_status(signature, &bank, Some(commitment))?
+            {
                 (!gate_transaction_history
                     || status.slot <= highest_complete_transaction_history_root)
                     .then_some(status)
@@ -1664,6 +1692,16 @@ impl JsonRpcRequestProcessor {
             } else {
                 None
             };
+            // Only opted-in callers can decode the new confirmation status.
+            let status = if commitment.is_pq_finalized() {
+                status.map(|mut status| {
+                    status.confirmations = None;
+                    status.confirmation_status = Some(TransactionConfirmationStatus::PqFinalized);
+                    status
+                })
+            } else {
+                status
+            };
             statuses.push(status);
         }
         let context_slot = if gate_transaction_history {
@@ -1677,12 +1715,26 @@ impl JsonRpcRequestProcessor {
         })
     }
 
+    // The shared cache includes all recent roots. A newer root is not
+    // automatically an ancestor of the last post-quantum proof.
+    fn signature_status_slot(
+        bank: &Bank,
+        signature: &Signature,
+        commitment: Option<CommitmentConfig>,
+    ) -> Option<(Slot, transaction::Result<()>)> {
+        bank.get_signature_status_slot(signature)
+            .filter(|(slot, _)| {
+                !commitment.is_some_and(|c| c.is_pq_finalized()) || *slot <= bank.slot()
+            })
+    }
+
     fn get_transaction_status(
         &self,
         signature: Signature,
         bank: &Bank,
+        commitment: Option<CommitmentConfig>,
     ) -> Result<Option<TransactionStatus>> {
-        let Some((slot, status)) = bank.get_signature_status_slot(&signature) else {
+        let Some((slot, status)) = Self::signature_status_slot(bank, &signature, commitment) else {
             return Ok(None);
         };
 
@@ -1734,7 +1786,7 @@ impl JsonRpcRequestProcessor {
 
         let confirmed_bank = self.bank(Some(CommitmentConfig::confirmed()))?;
         let highest_complete_transaction_history_root =
-            self.highest_complete_transaction_history_root();
+            self.highest_complete_transaction_history_root(commitment)?;
         // Fail fast, before consulting the blockstore or bigtable, when this
         // node's view at the requested commitment is behind the caller's
         // minimum. Mirrors getSignaturesForAddress.
@@ -1838,11 +1890,7 @@ impl JsonRpcRequestProcessor {
         let commitment = config.commitment.unwrap_or_default();
         check_is_at_least_confirmed(commitment)?;
 
-        let highest_super_majority_root = self
-            .block_commitment_cache
-            .read()
-            .unwrap()
-            .highest_super_majority_root();
+        let highest_super_majority_root = self.highest_root_with_commitment(commitment)?;
         let highest_complete_transaction_history_root = highest_super_majority_root.min(
             self.max_complete_and_rooted_transaction_status_slot
                 .load(Ordering::SeqCst),
@@ -1896,7 +1944,9 @@ impl JsonRpcRequestProcessor {
                 .into_iter()
                 .map(|x| {
                     let mut item: RpcConfirmedTransactionStatusWithSignature = x.into();
-                    if item.slot <= highest_super_majority_root {
+                    if commitment.is_pq_finalized() {
+                        item.confirmation_status = Some(TransactionConfirmationStatus::PqFinalized);
+                    } else if item.slot <= highest_super_majority_root {
                         item.confirmation_status = Some(TransactionConfirmationStatus::Finalized);
                     } else {
                         item.confirmation_status = Some(TransactionConfirmationStatus::Confirmed);
@@ -4145,6 +4195,7 @@ pub mod tests {
                 JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET,
                 JSON_RPC_SERVER_ERROR_LEADER_SCHEDULE_IDENTITY_NOT_FOUND,
                 JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+                JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE,
                 JSON_RPC_SERVER_ERROR_TRANSACTION_HISTORY_NOT_AVAILABLE,
                 JSON_RPC_SERVER_ERROR_UNSUPPORTED_TRANSACTION_VERSION,
             },
@@ -4742,6 +4793,147 @@ pub mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn test_pq_finalized_rpc_bounds() {
+        let rpc = RpcHandler::start();
+        let _ = rpc.create_test_transactions_and_populate_blockstore();
+        rpc.add_roots_to_blockstore(vec![0, 1, 3, 4, 8]);
+        let request =
+            |method, params| rpc.handle_request_sync(create_test_request(method, Some(params)));
+        let config = json!({"commitment": "pqFinalized"});
+        let commitment = CommitmentConfig::pq_finalized();
+        assert_eq!(serde_json::to_value(commitment).unwrap(), config);
+        assert_eq!(commitment.commitment.to_string(), "pqFinalized");
+        assert_eq!(
+            "pqFinalized".parse::<CommitmentConfig>().unwrap(),
+            commitment
+        );
+        assert_eq!(CommitmentConfig::default(), CommitmentConfig::finalized());
+
+        let proven = rpc.bank_forks.read().unwrap().get_rooted_bank(3).unwrap();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_highest_super_majority_root(8);
+        assert_eq!(
+            parse_failure_response(request("getSlot", json!([config]))).0,
+            JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE
+        );
+        assert_eq!(
+            parse_failure_response(request("getBlocks", json!([0, 8, config]))).0,
+            JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE
+        );
+
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_pq_finalized(3, proven.bank_id());
+        let slot: Slot =
+            parse_success_result(request("getSlot", json!([{"commitment":"PQFinalized"}])));
+        assert_eq!(slot, 3);
+        let slot: Slot = parse_success_result(request("getSlot", json!([])));
+        assert_eq!(slot, 8);
+        assert_eq!(
+            rpc.meta.bank(Some(commitment)).unwrap().bank_id(),
+            proven.bank_id()
+        );
+        assert_eq!(
+            parse_failure_response(request(
+                "getSlot",
+                json!([{"commitment":"pqFinalized", "minContextSlot":4}])
+            ))
+            .0,
+            JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
+        );
+        let slots: Vec<Slot> = parse_success_result(request("getBlocks", json!([0, 8, config])));
+        assert_eq!(slots, vec![0, 1, 3]);
+        let slots: Vec<Slot> =
+            parse_success_result(request("getBlocksWithLimit", json!([0, 10, config])));
+        assert_eq!(slots, vec![0, 1, 3]);
+        let block: EncodedConfirmedBlock =
+            parse_success_result(request("getBlock", json!([0, config])));
+        assert_eq!(block.transactions.len(), 2);
+        let later: Vec<Slot> =
+            parse_success_result(request("getBlocksWithLimit", json!([4, 10, config])));
+        assert!(later.is_empty());
+        assert_eq!(
+            parse_failure_response(request("getBlock", json!([4, config]))).0,
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+
+        // A replacement or missing bank cannot silently promote a newer root.
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_pq_finalized(4, proven.bank_id());
+        assert_eq!(
+            rpc.meta.bank(Some(commitment)).unwrap_err().code.code(),
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+        );
+    }
+
+    #[test]
+    fn test_pq_finalized_signature_status_is_opt_in() {
+        let rpc = RpcHandler::start();
+        let signature = rpc.create_test_transactions_and_populate_blockstore()[0];
+        let bank = rpc.working_bank();
+        bank.freeze();
+        rpc.block_commitment_cache
+            .write()
+            .unwrap()
+            .set_pq_finalized(bank.slot(), bank.bank_id());
+        for (commitment, expected) in [
+            ("pqFinalized", TransactionConfirmationStatus::PqFinalized),
+            ("finalized", TransactionConfirmationStatus::Finalized),
+        ] {
+            let request = create_test_request(
+                "getSignatureStatuses",
+                Some(json!([[signature.to_string()], {"commitment": commitment}])),
+            );
+            let response: RpcResponse<Vec<Option<TransactionStatus>>> =
+                parse_success_result(rpc.handle_request_sync(request));
+            assert_eq!(
+                response.value[0].as_ref().unwrap().confirmation_status(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_pq_finalized_does_not_expose_newer_account_or_signature() {
+        let rpc = RpcHandler::start();
+        let proven = rpc.working_bank();
+        let root = rpc.advance_bank_to_confirmed_slot(1);
+        let recipient = Pubkey::new_unique();
+        let amount = root.get_minimum_balance_for_rent_exemption(0);
+        let signature = root
+            .transfer(amount, &rpc.mint_keypair, &recipient)
+            .unwrap();
+        root.freeze();
+        rpc.bank_forks.write().unwrap().set_root(1, None, None);
+        {
+            let mut cache = rpc.block_commitment_cache.write().unwrap();
+            cache.set_all_slots(1, root.bank_id(), 1);
+            cache.set_pq_finalized(0, proven.bank_id());
+        }
+        // Both banks share a status cache that knows the newer root.
+        assert!(proven.get_signature_status(&signature).is_some());
+        for (commitment, visible) in [("pqFinalized", false), ("finalized", true)] {
+            let config = json!({"commitment": commitment});
+            let request =
+                create_test_request("getBalance", Some(json!([recipient.to_string(), config])));
+            let balance: RpcResponse<u64> = parse_success_result(rpc.handle_request_sync(request));
+            assert_eq!(balance.value, if visible { amount } else { 0 });
+            let request = create_test_request(
+                "getSignatureStatuses",
+                Some(json!([[signature.to_string()], config])),
+            );
+            let response: RpcResponse<Vec<Option<TransactionStatus>>> =
+                parse_success_result(rpc.handle_request_sync(request));
+            assert_eq!(response.value[0].is_some(), visible);
+        }
     }
 
     #[test]
