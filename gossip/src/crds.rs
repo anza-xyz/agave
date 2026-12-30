@@ -263,23 +263,29 @@ impl Default for Crds {
 // Returns true if the first value updates the 2nd one.
 // Both values should have the same key/label.
 fn overrides(value: &CrdsValue, other: &VersionedCrdsValue) -> bool {
-    assert_eq!(value.label(), other.value.label(), "labels mismatch!");
+    crds_value_overrides(value, &other.value)
+}
+
+// Returns true if the first value updates the 2nd one.
+// Both values should have the same key/label.
+pub(crate) fn crds_value_overrides(value: &CrdsValue, other: &CrdsValue) -> bool {
+    assert_eq!(value.label(), other.label(), "labels mismatch!");
     // Contact-infos are special cased so that if there are
     // two running instances of the same node, the more recent start is
     // propagated through gossip regardless of wallclocks.
     if let CrdsData::ContactInfo(value) = value.data()
-        && let CrdsData::ContactInfo(other) = other.value.data()
+        && let CrdsData::ContactInfo(other) = other.data()
         && let Some(out) = value.overrides(other)
     {
         return out;
     }
-    match value.wallclock().cmp(&other.value.wallclock()) {
+    match value.wallclock().cmp(&other.wallclock()) {
         Ordering::Less => false,
         Ordering::Greater => true,
         // Ties should be broken in a deterministic way across the cluster.
         // For backward compatibility this is done by comparing hash of
         // serialized values.
-        Ordering::Equal => other.value.hash() < value.hash(),
+        Ordering::Equal => other.hash() < value.hash(),
     }
 }
 
