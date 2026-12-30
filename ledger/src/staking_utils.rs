@@ -9,7 +9,7 @@ pub(crate) mod tests {
         solana_instruction::Instruction,
         solana_keypair::Keypair,
         solana_pubkey::Pubkey,
-        solana_runtime::bank::Bank,
+        solana_runtime::{bank::Bank, genesis_utils::create_ml_dsa_44_registration},
         solana_signer::{Signer, signers::Signers},
         solana_stake_interface::{
             program as stake_program,
@@ -85,6 +85,10 @@ pub(crate) mod tests {
                 }),
             )],
         );
+
+        let (pda, registration) =
+            create_ml_dsa_44_registration(&vote_pubkey, &bank.rent_collector().rent);
+        bank.store_account(&pda, &registration);
 
         let stake_account_keypair = Keypair::new();
         let stake_account_pubkey = stake_account_keypair.pubkey();

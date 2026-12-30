@@ -149,6 +149,7 @@ fn rank_map_response(epoch: Epoch, stakes: &VersionedEpochStakes) -> Arc<RpcVatA
                 vote_account_pubkey,
                 node_pubkey,
                 bls_pubkey,
+                ml_dsa_44_pubkey: _,
                 stake,
             } = entry;
             RpcVatActiveSetRankMapEntry {

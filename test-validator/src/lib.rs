@@ -1416,7 +1416,14 @@ impl Drop for TestValidator {
 #[cfg(test)]
 #[serial_test::serial]
 mod test {
-    use {super::*, solana_feature_gate_interface::Feature};
+    use {
+        super::*,
+        solana_feature_gate_interface::Feature,
+        solana_vote_interface::{
+            instruction::derive_ml_dsa_44_pubkey_address,
+            state::{ML_DSA_44_PUBLIC_KEY_SIZE, ML_DSA_44_REGISTRATION_TAG},
+        },
+    };
 
     async fn assert_feature_accounts(
         rpc_client: &nonblocking::rpc_client::RpcClient,
@@ -1468,6 +1475,15 @@ mod test {
 
         let active_features = FEATURE_NAMES.keys().copied().collect::<Vec<_>>();
         assert_feature_accounts(&rpc_client, &active_features, &[]).await;
+
+        let (pda, _) = derive_ml_dsa_44_pubkey_address(&test_validator.vote_account_address());
+        let registration = rpc_client.get_account(&pda).await.unwrap();
+        assert_eq!(registration.owner, solana_sdk_ids::vote::id());
+        assert!(registration.data.starts_with(ML_DSA_44_REGISTRATION_TAG));
+        assert_eq!(
+            registration.data.len(),
+            ML_DSA_44_REGISTRATION_TAG.len() + ML_DSA_44_PUBLIC_KEY_SIZE
+        );
     }
 
     #[test]

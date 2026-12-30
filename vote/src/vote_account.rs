@@ -198,49 +198,81 @@ impl VoteAccounts {
             .clone()
     }
 
-    // This implements the filtering logic described in SIMD-357.
-    // 1. Filter out any vote accounts without BLS pubkey
-    // 2. Given minimum_vote_account_balance, filter out any vote account
-    //    without required balance
-    // 3. If we have more than max_vote_accounts vote accounts after above
-    //    filtering, sort by stake and truncate
-    // 4. If any vote account in the resulting list has the same stake as any
-    //    truncated vote account, just remove this vote account as well (A and
-    //    B have the same stake amount, it's unfair to keep A in and kick B out
-    //    just because of Pubkey difference, because that can be grinded)
-    // 5. If we end up with an empty list (can happen if everyone in the world
-    //    has the same stake, happens in tests, doesn't happen in real world),
-    //    log a warning
+    /// Apply the SIMD-0357 eligibility checks before any registration lookups.
+    pub fn vat_candidates(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
+    ) -> VatCandidates<'_> {
+        assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
+        let mut entries = Vec::with_capacity(max_vote_accounts.min(self.len()));
+        for (pubkey, (stake, vote_account)) in self.vote_accounts.iter() {
+            if *stake == 0
+                || vote_account
+                    .vote_state_view()
+                    .bls_pubkey_compressed()
+                    .is_none()
+            {
+                continue;
+            }
+            // Pending delegator rewards are deducted at the start of the epoch,
+            // so this operation reflects the actual expected balance
+            let available_balance = if block_revenue_sharing {
+                vote_account
+                    .lamports()
+                    .saturating_sub(vote_account.vote_state_view().pending_delegator_rewards())
+            } else {
+                vote_account.lamports()
+            };
+            if available_balance >= minimum_vote_account_balance {
+                entries.push((pubkey, vote_account, *stake));
+            }
+        }
+
+        VatCandidates {
+            num_vote_accounts: self.len(),
+            max_vote_accounts,
+            entries,
+        }
+    }
+
+    /// SIMD-0357 selection before the SIMD-0772 admission feature is active.
     pub fn clone_and_filter_for_vat(
         &self,
         max_vote_accounts: usize,
         minimum_vote_account_balance: u64,
         block_revenue_sharing: bool,
     ) -> VoteAccounts {
-        assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
-        let capacity = max_vote_accounts.min(self.vote_accounts.len());
-        let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
-        for (pubkey, (stake, vote_account)) in self.vote_accounts.iter() {
-            let vote_state_view = vote_account.vote_state_view();
-            let has_bls = vote_state_view.bls_pubkey_compressed().is_some();
-            let has_stake = *stake != 0u64;
-            // Pending delegator rewards are deducted at the start of the epoch,
-            // so this operation reflects the actual expected balance
-            let available_balance = if block_revenue_sharing {
-                vote_account
-                    .lamports()
-                    .saturating_sub(vote_state_view.pending_delegator_rewards())
-            } else {
-                vote_account.lamports()
-            };
-            let has_balance = available_balance >= minimum_vote_account_balance;
+        self.vat_candidates(
+            max_vote_accounts,
+            minimum_vote_account_balance,
+            block_revenue_sharing,
+        )
+        .select()
+    }
+}
 
-            if !has_bls || !has_stake || !has_balance {
-                continue;
-            }
-            entries_to_sort.push((pubkey, vote_account, *stake));
-        }
+/// Vote accounts that passed the stake, BLS and balance checks, before ranking.
+pub struct VatCandidates<'a> {
+    num_vote_accounts: usize,
+    max_vote_accounts: usize,
+    entries: Vec<(&'a Pubkey, &'a VoteAccount, u64)>,
+}
 
+impl VatCandidates<'_> {
+    pub fn entries(&self) -> &[(&Pubkey, &VoteAccount, u64)] {
+        &self.entries
+    }
+
+    pub fn retain(&mut self, mut eligible: impl FnMut(&Pubkey) -> bool) {
+        self.entries.retain(|(pubkey, _, _)| eligible(pubkey));
+    }
+
+    /// Select by stake, excluding every account tied with the first one past the cutoff.
+    pub fn select(self) -> VoteAccounts {
+        let max_vote_accounts = self.max_vote_accounts;
+        let mut entries_to_sort = self.entries;
         let valid_len = entries_to_sort.len();
         if entries_to_sort.len() > max_vote_accounts {
             // Find the cutoff stake using partial sort (more efficient than full sort).
@@ -270,7 +302,7 @@ impl VoteAccounts {
         info!(
             "Out of {} vote accounts, {} are valid vote accounts after filtering, {} remain after \
              truncation",
-            self.vote_accounts.len(),
+            self.num_vote_accounts,
             valid_len,
             top_entries.len()
         );
@@ -279,7 +311,9 @@ impl VoteAccounts {
             staked_nodes: OnceLock::new(),
         }
     }
+}
 
+impl VoteAccounts {
     pub fn get(&self, pubkey: &Pubkey) -> Option<&VoteAccount> {
         let (_stake, vote_account) = self.vote_accounts.get(pubkey)?;
         Some(vote_account)

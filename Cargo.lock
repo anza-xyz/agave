@@ -10069,6 +10069,7 @@ dependencies = [
  "k256",
  "libc",
  "log",
+ "ml-dsa",
  "mockall",
  "num-derive 0.5.1",
  "num-traits",

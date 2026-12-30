@@ -336,7 +336,9 @@ impl Bank {
 pub mod tests {
     use {
         super::*,
-        crate::genesis_utils::{create_genesis_config, create_genesis_config_with_leader},
+        crate::genesis_utils::{
+            GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
+        },
         agave_feature_set::FeatureSet,
         proptest::prelude::*,
         solana_account::state_traits::StateMutWincode,
@@ -346,6 +348,32 @@ pub mod tests {
         solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions},
         std::sync::{Arc, RwLock},
     };
+
+    // Vote Program ownership also covers ML-DSA-44 registration PDAs.
+    fn configure_block_revenue(
+        genesis: &mut GenesisConfigInfo,
+        collector: Option<Pubkey>,
+        commission_bps: Option<u16>,
+    ) -> Pubkey {
+        let vote_address = genesis.voting_keypair.pubkey();
+        let account = genesis
+            .genesis_config
+            .accounts
+            .get_mut(&vote_address)
+            .unwrap();
+        let mut vote_state = VoteStateV4::deserialize(account.data(), &vote_address).unwrap();
+        if let Some(collector) = collector {
+            vote_state.block_revenue_collector = collector;
+        }
+        if let Some(commission_bps) = commission_bps {
+            vote_state.block_revenue_commission_bps = commission_bps;
+        }
+        let collector = vote_state.block_revenue_collector;
+        account
+            .set_state(&VoteStateVersions::new_v4(vote_state))
+            .unwrap();
+        collector
+    }
 
     #[test]
     fn test_deposit_or_burn_zero_fee() {
@@ -391,31 +419,18 @@ pub mod tests {
             let min_rent_exempt_balance = rent.minimum_balance(0);
             genesis.genesis_config.rent = rent; // Ensure rent is non-zero, as genesis_utils sets Rent::free by default
 
-            // update collector id at genesis for some cases
-            let mut maybe_collector_id = None;
-            for (address, account) in genesis.genesis_config.accounts.iter_mut() {
-                if account.owner == solana_sdk_ids::vote::id() {
-                    let mut vote_state =
-                        VoteStateV4::deserialize(account.data(), &Pubkey::default()).unwrap();
-                    let collector_id = match test_case.scenario {
-                        Scenario::Normal => vote_state.block_revenue_collector,
-                        Scenario::InvalidOwner
-                        | Scenario::RentPayingAccount
-                        | Scenario::NonDefault => Pubkey::new_unique(),
-                        Scenario::Incinerator => incinerator::id(),
-                        Scenario::VoteAccount => *address,
-                    };
-                    vote_state.block_revenue_collector = collector_id;
-                    maybe_collector_id = Some(collector_id);
-                    let versioned = VoteStateVersions::V4(Box::new(vote_state));
-                    account.set_state(&versioned).unwrap();
+            let collector = match test_case.scenario {
+                Scenario::Normal => None,
+                Scenario::InvalidOwner | Scenario::RentPayingAccount | Scenario::NonDefault => {
+                    Some(Pubkey::new_unique())
                 }
-            }
+                Scenario::Incinerator => Some(incinerator::id()),
+                Scenario::VoteAccount => Some(genesis.voting_keypair.pubkey()),
+            };
+            let collector_id = configure_block_revenue(&mut genesis, collector, None);
 
             let mut bank = Bank::new_for_tests(&genesis.genesis_config);
             bank.feature_set = Arc::new(FeatureSet::all_enabled());
-
-            let collector_id = maybe_collector_id.unwrap_or(*bank.leader_id());
 
             let deposit = 100;
             let mut burn = 100;
@@ -505,23 +520,10 @@ pub mod tests {
             let min_rent_exempt_balance = rent.minimum_balance(0);
             genesis.genesis_config.rent = rent; // Ensure rent is non-zero
 
-            let collector_id = Pubkey::new_unique();
-            let mut pre_vote_account_lamports = 0;
-            let mut vote_address = Pubkey::default();
-
-            for (address, account) in genesis.genesis_config.accounts.iter_mut() {
-                if account.owner == solana_sdk_ids::vote::id() {
-                    let mut vote_state =
-                        VoteStateV4::deserialize(account.data(), &Pubkey::default()).unwrap();
-                    vote_state.block_revenue_collector = collector_id;
-                    vote_state.block_revenue_commission_bps = commission;
-                    let versioned = VoteStateVersions::V4(Box::new(vote_state));
-                    account.set_state(&versioned).unwrap();
-                    pre_vote_account_lamports = account.lamports();
-                    vote_address = *address;
-                    break;
-                }
-            };
+            let collector_id =
+                configure_block_revenue(&mut genesis, Some(Pubkey::new_unique()), Some(commission));
+            let vote_address = genesis.voting_keypair.pubkey();
+            let pre_vote_account_lamports = genesis.genesis_config.accounts[&vote_address].lamports();
 
             let mut bank = Bank::new_for_tests(&genesis.genesis_config);
             bank.feature_set = Arc::new(FeatureSet::all_enabled());
@@ -710,23 +712,12 @@ pub mod tests {
                 CollectorState::UninitializedToRentExempt => (0, rent_exempt_minimum, true),
             };
             let post_balance = pre_balance + deposit;
-            let mut maybe_collector_id = None;
-            for account in genesis.genesis_config.accounts.values_mut() {
-                if account.owner == solana_sdk_ids::vote::id() {
-                    let mut vote_state =
-                        VoteStateV4::deserialize(account.data(), &Pubkey::default()).unwrap();
-                    let collector_id = Pubkey::new_unique();
-                    vote_state.block_revenue_collector = collector_id;
-                    maybe_collector_id = Some(collector_id);
-                    let versioned = VoteStateVersions::V4(Box::new(vote_state));
-                    account.set_state(&versioned).unwrap();
-                }
-            }
+            let collector_id =
+                configure_block_revenue(&mut genesis, Some(Pubkey::new_unique()), None);
 
             let mut bank = Bank::new_for_tests(&genesis.genesis_config);
             bank.feature_set = Arc::new(FeatureSet::all_enabled());
 
-            let collector_id = maybe_collector_id.unwrap_or(*bank.leader_id());
             let account = AccountSharedData::new_with_data(
                 pre_balance,
                 vec![0; initialized_data_len],

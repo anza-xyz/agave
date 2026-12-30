@@ -41,7 +41,7 @@ use {
     solana_runtime::{
         bank_forks::BankForks,
         genesis_utils::{
-            GenesisConfigInfo, ValidatorVoteKeypairs,
+            GenesisConfigInfo, ValidatorVoteKeypairs, add_ml_dsa_44_registration,
             create_genesis_config_with_vote_accounts_and_cluster_type,
         },
     },
@@ -274,6 +274,13 @@ impl LocalCluster {
                 .drain(..)
                 .map(|(key, account)| (key, Account::from(account))),
         );
+        // Also register validators whose vote and stake accounts are created
+        // after bootstrap, preserving any registration supplied by the caller.
+        for (keys, in_genesis) in &validator_keys {
+            if !*in_genesis {
+                add_ml_dsa_44_registration(&mut genesis_config, &keys.vote_keypair.pubkey());
+            }
+        }
         genesis_config.ticks_per_slot = config.ticks_per_slot;
         genesis_config.epoch_schedule = EpochSchedule::custom(
             config.slots_per_epoch,
