@@ -21,6 +21,7 @@ rustdoc-args = ["--cfg=docsrs"]
 [features]
 default = ["linux-static-hidraw"]
 agave-unstable-api = []
+hidapi = ["dep:hidapi", "dep:solana-offchain-message"]
 keystone = [
     "dep:hex",
     "dep:rusb",
@@ -46,7 +47,7 @@ rusb = { workspace = true, optional = true, features = ["vendored"] }
 semver = { workspace = true }
 serde_json = { workspace = true, optional = true }
 solana-derivation-path = { workspace = true }
-solana-offchain-message = { workspace = true }
+solana-offchain-message = { workspace = true, optional = true }
 solana-pubkey = { workspace = true, features = ["std"] }
 solana-signature = { workspace = true, features = ["std"] }
 solana-signer = { workspace = true }
