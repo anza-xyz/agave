@@ -887,3 +887,160 @@ fn test_authorize_preserves_collectors_and_pending_delegator_rewards() {
         );
     }
 }
+
+/// V5 stores a single authorized voter (SIMD-0701). Authorizing a new voter replaces the stored
+/// one and its BLS key, and the new voter can act immediately, even before its target epoch.
+/// Authorizing again for the same target epoch fails with `TooSoonToReauthorize`.
+#[test]
+fn test_authorize_voter_with_bls_v5() {
+    use solana_vote_program::vote_state::{
+        VoteInitV2,
+        vote_state_v5::{VOTE_STATE_V5_SIZE, VoteStateV5},
+    };
+
+    let vote_pubkey = solana_pubkey::new_rand();
+    let withdrawer = solana_pubkey::new_rand();
+    let original_voter = solana_pubkey::new_rand();
+    let new_voter = solana_pubkey::new_rand();
+    let (original_bls_pubkey, _) = create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+    let v5 = VoteStateV5::new(
+        &VoteInitV2 {
+            node_pubkey: solana_pubkey::new_rand(),
+            authorized_voter: original_voter,
+            authorized_voter_bls_pubkey: original_bls_pubkey,
+            authorized_withdrawer: withdrawer,
+            ..VoteInitV2::default()
+        },
+        solana_pubkey::new_rand(),
+        solana_pubkey::new_rand(),
+        &Clock::default(),
+    );
+    let mut data = vec![0; VOTE_STATE_V5_SIZE];
+    v5.write_account_data(&mut data).unwrap();
+    let mut vote_account = Account::new_with_data(
+        Rent::default().minimum_balance(VOTE_STATE_V5_SIZE),
+        data,
+        &id(),
+    );
+
+    // Authorizes `authorized` as voter at `epoch` (target epoch `epoch + 2`), signed by `signer`,
+    // with a freshly generated BLS key, and returns the resulting account.
+    //
+    // On success, checks that the stored voter, its target epoch and the BLS key were replaced,
+    // and that nothing else in the account changed. On failure, checks the account is untouched.
+    let authorize = |vote_account: Account,
+                     epoch: u64,
+                     authorized: Pubkey,
+                     signer: Pubkey,
+                     expected_result: Result<(), InstructionError>| {
+        let (bls_pubkey, bls_proof_of_possession) =
+            create_bls_pubkey_and_proof_of_possession(&vote_pubkey);
+        let clock = Clock {
+            epoch,
+            leader_schedule_epoch: epoch + 1,
+            ..Clock::default()
+        };
+        let accounts = process_instruction_with_conformance_harness_and_cu_check(
+            VoteProgramFeatures::default(),
+            Instruction::new_with_bytes(
+                id(),
+                &wincode::serialize(&VoteInstruction::Authorize(
+                    authorized,
+                    VoteAuthorize::VoterWithBLS(VoterWithBLSArgs {
+                        bls_pubkey,
+                        bls_proof_of_possession,
+                    }),
+                ))
+                .unwrap(),
+                vec![
+                    AccountMeta::new(vote_pubkey, false),
+                    AccountMeta::new_readonly(sysvar::clock::id(), false),
+                    AccountMeta::new_readonly(signer, true),
+                ],
+            ),
+            vec![
+                (vote_pubkey, vote_account.clone()),
+                (sysvar::clock::id(), create_sysvar_account(&clock)),
+                (signer, Account::default()),
+            ],
+            expected_result.clone(),
+            DEFAULT_COMPUTE_UNITS + BLS_PROOF_OF_POSSESSION_VERIFICATION_COMPUTE_UNITS,
+        );
+        let result_account = accounts[0].1.clone();
+
+        if expected_result.is_ok() {
+            let before = VoteStateV5::from_account_data_unaligned(vote_account.data()).unwrap();
+            let after = VoteStateV5::from_account_data_unaligned(result_account.data()).unwrap();
+            let target_epoch = epoch + 2;
+
+            assert_eq!(after.authorized_voter().pubkey, authorized);
+            assert_eq!(after.authorized_voter().epoch, target_epoch);
+            assert_eq!(after.bls_pubkey_compressed, bls_pubkey);
+            assert_ne!(after.bls_pubkey_compressed, before.bls_pubkey_compressed);
+
+            // Every other field, the withdrawer included, is preserved.
+            let mut expected = before;
+            expected
+                .set_authorized_voter(target_epoch, authorized)
+                .unwrap();
+            expected.bls_pubkey_compressed = bls_pubkey;
+            assert_eq!(after, expected);
+            assert_eq!(after.authorized_withdrawer, withdrawer);
+            assert_eq!(result_account.data().len(), VOTE_STATE_V5_SIZE);
+        } else {
+            assert_eq!(result_account, vote_account);
+        }
+        result_account
+    };
+
+    // Epoch 1: the original voter authorizes `new_voter` for epoch 3.
+    vote_account = authorize(vote_account, 1, new_voter, original_voter, Ok(()));
+
+    // Epoch 1: the original voter has been replaced, so it can no longer sign.
+    authorize(
+        vote_account.clone(),
+        1,
+        solana_pubkey::new_rand(),
+        original_voter,
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Epoch 1: `new_voter` is already the authorized voter, but epoch 3 already has a voter.
+    // The same holds when the withdrawer signs.
+    for signer in [new_voter, withdrawer] {
+        authorize(
+            vote_account.clone(),
+            1,
+            solana_pubkey::new_rand(),
+            signer,
+            Err(VoteError::TooSoonToReauthorize.into()),
+        );
+    }
+
+    // Epoch 2: an unrelated signer is rejected.
+    authorize(
+        vote_account.clone(),
+        2,
+        solana_pubkey::new_rand(),
+        solana_pubkey::new_rand(),
+        Err(InstructionError::MissingRequiredSignature),
+    );
+
+    // Epoch 2: the withdrawer can authorize a voter for epoch 4.
+    authorize(
+        vote_account.clone(),
+        2,
+        solana_pubkey::new_rand(),
+        withdrawer,
+        Ok(()),
+    );
+
+    // Epoch 2: `new_voter` can authorize a voter for epoch 4, before its own target epoch.
+    authorize(
+        vote_account,
+        2,
+        solana_pubkey::new_rand(),
+        new_voter,
+        Ok(()),
+    );
+}

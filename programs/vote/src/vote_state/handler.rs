@@ -6,33 +6,43 @@
 
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
-#[cfg(test)]
-use {
-    crate::vote_state::v4::VoteStateVersionsInline,
-    solana_vote_interface::{
-        authorized_voters::AuthorizedVoters,
-        state::{BlockTimestamp, LandedVote, Lockout},
-    },
-    std::collections::VecDeque,
-};
 #[cfg(any(test, feature = "dev-context-only-utils"))]
-use {crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot};
 use {
-    crate::vote_state::v4::serialize_v4_checked,
+    crate::vote_state::v4::VoteStateVersionsRef, solana_clock::Slot,
+    solana_vote_interface::state::vote_state_v5::VOTE_STATE_V5_SIZE,
+};
+use {
+    crate::vote_state::{
+        v4::{VoteStateVersionsInline, deserialize_and_maybe_upgrade_to_v4, serialize_v4_checked},
+        v5::{deserialize_v5, is_alpenglow_migration_marker, serialize_v5_checked},
+    },
     solana_clock::Epoch,
     solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_transaction_context::instruction_accounts::BorrowedInstructionAccount,
     solana_vote_interface::{
         error::VoteError,
-        state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
+        state::{
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4,
+            vote_state_v5::{Commission, VOTE_STATE_V5_DISCRIMINANT, VoteStateV5},
+        },
     },
+};
+#[cfg(test)]
+use {
+    solana_nullable::MaybeNull,
+    solana_vote_interface::{
+        authorized_voters::AuthorizedVoters,
+        state::{BlockTimestamp, LandedVote, Lockout, vote_state_v5::NullableSlot},
+    },
+    std::collections::VecDeque,
 };
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 enum TargetVoteState {
     V4(VoteStateV4),
+    V5(VoteStateV5),
     // New vote state versions will be added here...
 }
 
@@ -47,9 +57,62 @@ pub struct VoteStateHandler {
 }
 
 impl VoteStateHandler {
+    /// Constructs a new `VoteStateHandler`.
+    ///
+    /// Versions older than 4 are upgraded to 4, rest are used as is.
+    pub(crate) fn try_new_maybe_upgrade_v4(
+        vote_account: &BorrowedInstructionAccount,
+    ) -> Result<Self, InstructionError> {
+        let data = vote_account.get_data();
+        let version_bytes = data
+            .first_chunk::<4>()
+            .ok_or(InstructionError::InvalidAccountData)?;
+        let version = u32::from_le_bytes(*version_bytes);
+        match version {
+            1..=3 => {
+                let vote_state = deserialize_and_maybe_upgrade_to_v4(vote_account)?;
+                Ok(Self::new_v4(vote_state))
+            }
+            VOTE_STATE_V5_DISCRIMINANT => {
+                let vote_state = deserialize_v5(vote_account.get_data())?;
+                Ok(Self::new_v5(vote_state))
+            }
+            _ => Err(InstructionError::InvalidAccountData),
+        }
+    }
+
+    /// Constructs a new `VoteStateHandler`.
+    ///
+    /// Versions older than 4 fail and no versions are automatically upgraded.
+    pub(crate) fn try_new_without_upgrades(
+        vote_account: &BorrowedInstructionAccount,
+    ) -> Result<Self, InstructionError> {
+        let data = vote_account.get_data();
+        Self::try_new_from_data_without_upgrades(data)
+    }
+
+    /// Split out from above to aid in testing
+    fn try_new_from_data_without_upgrades(data: &[u8]) -> Result<Self, InstructionError> {
+        let version_bytes = data
+            .first_chunk::<4>()
+            .ok_or(InstructionError::InvalidAccountData)?;
+        let version = u32::from_le_bytes(*version_bytes);
+        match version {
+            VOTE_STATE_V5_DISCRIMINANT => {
+                let vote_state = deserialize_v5(data)?;
+                Ok(Self::new_v5(vote_state))
+            }
+            _ => {
+                let version = VoteStateVersionsInline::deserialize(data)?;
+                Self::try_new_from_vote_state_versions(version)
+            }
+        }
+    }
+
     pub(crate) fn set_authorized_withdrawer(&mut self, authorized_withdrawer: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.authorized_withdrawer = authorized_withdrawer,
+            TargetVoteState::V5(v5) => v5.authorized_withdrawer = authorized_withdrawer,
         }
     }
 
@@ -79,6 +142,13 @@ impl VoteStateHandler {
 
                 Ok(())
             }
+            TargetVoteState::V5(v5) => {
+                v5.set_authorized_voter(target_epoch, *authorized_pubkey)?;
+                if let Some(bls_pubkey) = bls_pubkey {
+                    v5.bls_pubkey_compressed = *bls_pubkey;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -99,36 +169,44 @@ impl VoteStateHandler {
                     .purge_authorized_voters(current_epoch.saturating_sub(1));
                 Ok(pubkey)
             }
+            TargetVoteState::V5(v5) => Ok(v5.authorized_voter().pubkey),
         }
     }
 
     pub(crate) fn set_block_revenue_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.block_revenue_commission_bps = commission_bps,
+            TargetVoteState::V5(v5) => {
+                v5.block_revenue_commission_bps = Commission::new(commission_bps)
+            }
         }
     }
 
     pub(crate) fn set_node_pubkey(&mut self, node_pubkey: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.node_pubkey = node_pubkey,
+            TargetVoteState::V5(v5) => v5.node_pubkey = node_pubkey,
         }
     }
 
     pub(crate) fn set_inflation_rewards_collector(&mut self, collector: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.inflation_rewards_collector = collector,
+            TargetVoteState::V5(v5) => v5.inflation_rewards_collector = collector,
         }
     }
 
     pub(crate) fn set_block_revenue_collector(&mut self, collector: Pubkey) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.block_revenue_collector = collector,
+            TargetVoteState::V5(v5) => v5.block_revenue_collector = collector,
         }
     }
 
     pub(crate) fn pending_delegator_rewards(&self) -> u64 {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.pending_delegator_rewards,
+            TargetVoteState::V5(v5) => v5.pending_delegator_rewards,
         }
     }
 
@@ -136,20 +214,28 @@ impl VoteStateHandler {
         &mut self,
         amount: u64,
     ) -> Result<(), InstructionError> {
-        match &mut self.target_state {
-            TargetVoteState::V4(v4) => {
-                v4.pending_delegator_rewards = v4
-                    .pending_delegator_rewards
-                    .checked_add(amount)
-                    .ok_or(InstructionError::ArithmeticOverflow)?;
-                Ok(())
-            }
-        }
+        let pending_delegator_rewards = match &mut self.target_state {
+            TargetVoteState::V4(v4) => &mut v4.pending_delegator_rewards,
+            TargetVoteState::V5(v5) => &mut v5.pending_delegator_rewards,
+        };
+        *pending_delegator_rewards = pending_delegator_rewards
+            .checked_add(amount)
+            .ok_or(InstructionError::ArithmeticOverflow)?;
+        Ok(())
     }
 
-    pub(crate) fn last_epoch_entry(&self) -> Option<&(Epoch, u64, u64)> {
+    pub(crate) fn last_epoch_entry(&self) -> Result<Option<(Epoch, u64, u64)>, InstructionError> {
         match &self.target_state {
-            TargetVoteState::V4(v4) => v4.epoch_credits.iter().last(),
+            TargetVoteState::V4(v4) => Ok(v4.epoch_credits.iter().last().copied()),
+            TargetVoteState::V5(v5) => {
+                let accumulated_lamports = v5.accumulated_lamports_ref()?;
+                Ok(accumulated_lamports
+                    .entries()
+                    .iter()
+                    .rev()
+                    .find(|entry| !is_alpenglow_migration_marker(entry))
+                    .map(|entry| (entry.epoch, entry.lamports, entry.prev_lamports)))
+            }
         }
     }
 
@@ -159,12 +245,42 @@ impl VoteStateHandler {
     ) -> Result<(), InstructionError> {
         match &self.target_state {
             TargetVoteState::V4(v4) => serialize_v4_checked(vote_account, v4),
+            TargetVoteState::V5(v5) => serialize_v5_checked(vote_account.get_data_mut()?, v5),
         }
     }
 
     pub(crate) fn has_bls_pubkey(&self) -> bool {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.bls_pubkey_compressed.is_some(),
+            TargetVoteState::V5(_) => true,
+        }
+    }
+
+    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
+    ///
+    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
+    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
+    fn try_new_from_vote_state_versions(
+        versions: VoteStateVersionsInline,
+    ) -> Result<Self, InstructionError> {
+        match versions {
+            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
+            VoteStateVersionsInline::V3(_)
+            | VoteStateVersionsInline::V1_14_11(_)
+            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
+        }
+    }
+
+    #[cfg_attr(any(test, feature = "dev-context-only-utils"), qualifiers(pub))]
+    fn new_v4(vote_state: VoteStateV4) -> Self {
+        Self {
+            target_state: TargetVoteState::V4(vote_state),
+        }
+    }
+
+    pub(crate) fn new_v5(vote_state: VoteStateV5) -> Self {
+        Self {
+            target_state: TargetVoteState::V5(vote_state),
         }
     }
 
@@ -172,13 +288,7 @@ impl VoteStateHandler {
     pub(crate) fn authorized_withdrawer(&self) -> &Pubkey {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.authorized_withdrawer,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn authorized_voters(&self) -> &AuthorizedVoters {
-        match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.authorized_voters,
+            TargetVoteState::V5(v5) => &v5.authorized_withdrawer,
         }
     }
 
@@ -186,6 +296,20 @@ impl VoteStateHandler {
     pub(crate) fn set_inflation_rewards_commission_bps(&mut self, commission_bps: u16) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.inflation_rewards_commission_bps = commission_bps,
+            TargetVoteState::V5(v5) => {
+                v5.inflation_rewards_commission_bps = Commission::new(commission_bps)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authorized_voters(&self) -> AuthorizedVoters {
+        match &self.target_state {
+            TargetVoteState::V4(v4) => v4.authorized_voters.clone(),
+            TargetVoteState::V5(v5) => {
+                let authorized_voter = v5.authorized_voter();
+                AuthorizedVoters::new(authorized_voter.epoch, authorized_voter.pubkey)
+            }
         }
     }
 
@@ -198,6 +322,7 @@ impl VoteStateHandler {
                     latency: 0,
                 }])
             }
+            TargetVoteState::V5(v5) => v5.latest_vote = MaybeNull::from(NullableSlot(slot)),
         }
     }
 
@@ -205,6 +330,7 @@ impl VoteStateHandler {
     pub fn latest_vote_slot(&self) -> Option<Slot> {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.votes.back().map(|vote| vote.lockout.slot()),
+            TargetVoteState::V5(v5) => v5.latest_vote.cloned().map(|s| s.0),
         }
     }
 
@@ -212,6 +338,7 @@ impl VoteStateHandler {
     pub(crate) fn root_slot(&self) -> Option<Slot> {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4.root_slot,
+            TargetVoteState::V5(v5) => v5.root_slot.cloned().map(|s| s.0),
         }
     }
 
@@ -219,13 +346,31 @@ impl VoteStateHandler {
     pub(crate) fn set_root_slot(&mut self, root_slot: Option<Slot>) {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => v4.root_slot = root_slot,
+            TargetVoteState::V5(v5) => match root_slot {
+                None => v5.root_slot = MaybeNull::default(),
+                Some(root_slot) => v5.root_slot = MaybeNull::from(NullableSlot(root_slot)),
+            },
         }
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn epoch_credits(&self) -> &Vec<(Epoch, u64, u64)> {
+    pub fn epoch_credits(&self) -> Vec<(Epoch, u64, u64)> {
         match &self.target_state {
-            TargetVoteState::V4(v4) => &v4.epoch_credits,
+            TargetVoteState::V4(v4) => v4.epoch_credits.clone(),
+            TargetVoteState::V5(v5) => {
+                let accumulated_lamports = v5.accumulated_lamports_ref().unwrap();
+                accumulated_lamports
+                    .entries()
+                    .iter()
+                    .map(|acc_lamports| {
+                        (
+                            acc_lamports.epoch,
+                            acc_lamports.lamports,
+                            acc_lamports.prev_lamports,
+                        )
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -233,6 +378,7 @@ impl VoteStateHandler {
     pub(crate) fn epoch_credits_mut(&mut self) -> &mut Vec<(Epoch, u64, u64)> {
         match &mut self.target_state {
             TargetVoteState::V4(v4) => &mut v4.epoch_credits,
+            TargetVoteState::V5(_) => panic!("not supported for v5"),
         }
     }
 
@@ -240,41 +386,15 @@ impl VoteStateHandler {
     pub(crate) fn last_timestamp(&self) -> &BlockTimestamp {
         match &self.target_state {
             TargetVoteState::V4(v4) => &v4.last_timestamp,
+            TargetVoteState::V5(v5) => &v5.last_timestamp,
         }
-    }
-
-    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
-    pub(crate) fn new_v4(vote_state: VoteStateV4) -> Self {
-        Self {
-            target_state: TargetVoteState::V4(vote_state),
-        }
-    }
-
-    /// Constructs a `VoteStateHandler` of the same version as the input `VoteStateVersions`.
-    ///
-    /// Returns `Err(InstructionError::InvalidAccountData)` if the version of the input
-    /// `VoteStateVersions` is not supported by `VoteStateHandler`.
-    #[cfg(test)]
-    fn try_new_from_vote_state_versions(
-        versions: VoteStateVersionsInline,
-    ) -> Result<Self, InstructionError> {
-        match versions {
-            VoteStateVersionsInline::V4(state) => Ok(Self::new_v4(state)),
-            VoteStateVersionsInline::V3(_)
-            | VoteStateVersionsInline::V1_14_11(_)
-            | VoteStateVersionsInline::Uninitialized => Err(InstructionError::InvalidAccountData),
-        }
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn default_v4() -> Self {
-        Self::new_v4(VoteStateV4::default())
     }
 
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub fn as_ref_v4(&self) -> &VoteStateV4 {
         match &self.target_state {
             TargetVoteState::V4(v4) => v4,
+            TargetVoteState::V5(_) => panic!("state is v5"),
         }
     }
 
@@ -282,6 +402,7 @@ impl VoteStateHandler {
     pub fn unwrap_v4(self) -> VoteStateV4 {
         match self.target_state {
             TargetVoteState::V4(v4) => v4,
+            TargetVoteState::V5(_) => panic!("state is v5"),
         }
     }
 
@@ -298,6 +419,10 @@ impl VoteStateHandler {
                 wincode::serialize_into(&mut data, &versioned)
                     .map_err(|_e| InstructionError::InvalidAccountData)?;
             }
+            TargetVoteState::V5(v5) => {
+                wincode::serialize_into(&mut data, v5)
+                    .map_err(|_e| InstructionError::InvalidAccountData)?;
+            }
         }
         if data.len() > len {
             return Err(InstructionError::InvalidAccountData);
@@ -306,9 +431,13 @@ impl VoteStateHandler {
         Ok(data)
     }
 
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn serialize(self) -> Vec<u8> {
-        self.serialize_padded(VoteStateV4::size_of()).unwrap()
+        let len = match &self.target_state {
+            TargetVoteState::V4(_) => VoteStateV4::size_of(),
+            TargetVoteState::V5(_) => VOTE_STATE_V5_SIZE,
+        };
+        self.serialize_padded(len).unwrap()
     }
 }
 
@@ -325,8 +454,8 @@ mod tests {
         solana_vote_interface::{
             authorized_voters::AuthorizedVoters,
             state::{
-                MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteInit, VoteState1_14_11,
-                VoteStateV3, VoteStateVersions,
+                MAX_EPOCH_CREDITS_HISTORY, MAX_LOCKOUT_HISTORY, VoteInit, VoteInitV2,
+                VoteState1_14_11, VoteStateV3, VoteStateVersions,
             },
         },
         std::collections::VecDeque,
@@ -353,6 +482,104 @@ mod tests {
         assert_eq!(
             handler.serialize_padded(expected.len() - 1),
             Err(InstructionError::InvalidAccountData),
+        );
+    }
+
+    #[test]
+    fn test_v5_authorized_voter() {
+        let original_voter = Pubkey::new_unique();
+        let vote_init = VoteInitV2 {
+            authorized_voter: original_voter,
+            authorized_voter_bls_pubkey: [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            ..VoteInitV2::default()
+        };
+        let clock = Clock {
+            epoch: 10,
+            ..Clock::default()
+        };
+        let mut handler = VoteStateHandler::new_v5(VoteStateV5::new(
+            &vote_init,
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            &clock,
+        ));
+        assert_eq!(
+            handler.get_and_update_authorized_voter(10),
+            Ok(original_voter)
+        );
+
+        // Per SIMD-0701, a newly authorized voter replaces the stored one and takes effect
+        // immediately, even before its target epoch.
+        let new_voter = Pubkey::new_unique();
+        handler
+            .set_new_authorized_voter(&new_voter, 12, None)
+            .unwrap();
+        for epoch in [10, 11, 12, 13] {
+            assert_eq!(
+                handler.get_and_update_authorized_voter(epoch),
+                Ok(new_voter)
+            );
+        }
+
+        // Authorizing again for the stored target epoch is too soon, and an earlier target
+        // epoch is invalid. Neither changes the stored voter.
+        assert_eq!(
+            handler.set_new_authorized_voter(&Pubkey::new_unique(), 12, None),
+            Err(VoteError::TooSoonToReauthorize.into())
+        );
+        assert_eq!(
+            handler.set_new_authorized_voter(&Pubkey::new_unique(), 11, None),
+            Err(InstructionError::InvalidArgument)
+        );
+        assert_eq!(handler.get_and_update_authorized_voter(12), Ok(new_voter));
+
+        // A later target epoch replaces the voter again.
+        let next_voter = Pubkey::new_unique();
+        handler
+            .set_new_authorized_voter(&next_voter, 13, None)
+            .unwrap();
+        assert_eq!(handler.get_and_update_authorized_voter(12), Ok(next_voter));
+    }
+
+    #[test]
+    fn test_try_new_from_data_not_upgrading_to_v4() {
+        // V5 is accepted as-is.
+        let v5 = crate::vote_state::v5::tests::new_test_vote_state_v5();
+        let mut data = vec![0; VOTE_STATE_V5_SIZE];
+        v5.write_account_data(&mut data).unwrap();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Ok(VoteStateHandler::new_v5(v5))
+        );
+
+        // V4 is accepted as-is.
+        let v4 = VoteStateV4::default();
+        let data = VoteStateHandler::new_v4(v4.clone()).serialize();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Ok(VoteStateHandler::new_v4(v4))
+        );
+
+        // Older versions are rejected rather than upgraded.
+        let v3 = VoteStateV3::new(&VoteInit::default(), &Clock::default());
+        let data = wincode::serialize(&VoteStateVersions::V3(Box::new(v3))).unwrap();
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Err(InstructionError::InvalidAccountData)
+        );
+
+        // A V5 discriminant with the wrong size is rejected.
+        let mut data = vec![0; VOTE_STATE_V5_SIZE - 1];
+        data[..4].copy_from_slice(&VOTE_STATE_V5_DISCRIMINANT.to_le_bytes());
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&data),
+            Err(InstructionError::InvalidAccountData)
+        );
+
+        // Too short to hold a discriminant.
+        assert_eq!(
+            VoteStateHandler::try_new_from_data_without_upgrades(&[0; 3]),
+            Err(InstructionError::InvalidAccountData)
         );
     }
 
@@ -702,7 +929,8 @@ mod tests {
         verify_serialize: fn(VoteStateHandler, &mut [u8]),
     ) {
         let mut max_sized_data = vec![0; max_size];
-        let (start_leader_schedule_epoch, _) = vote_state.authorized_voters().last().unwrap();
+        let authorized_voters = vote_state.authorized_voters();
+        let (start_leader_schedule_epoch, _) = authorized_voters.last().unwrap();
         let start_current_epoch =
             start_leader_schedule_epoch - MAX_LEADER_SCHEDULE_EPOCH_OFFSET + 1;
 
