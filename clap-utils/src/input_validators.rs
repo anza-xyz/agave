@@ -288,11 +288,19 @@ where
         })
 }
 
+// Matches what `lamports_of_sol` can read. `f64` alone also accepts "-1", "1e3", "inf" and "nan".
+fn is_sol_amount(amount: &str) -> bool {
+    let (sol, lamports) = amount.split_once('.').unwrap_or((amount, ""));
+    amount.parse::<f64>().is_ok()
+        && (sol.is_empty() || sol.parse::<u64>().is_ok())
+        && lamports.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn is_amount<T>(amount: T) -> Result<(), String>
 where
     T: AsRef<str> + Display,
 {
-    if amount.as_ref().parse::<u64>().is_ok() || amount.as_ref().parse::<f64>().is_ok() {
+    if is_sol_amount(amount.as_ref()) {
         Ok(())
     } else {
         Err(format!(
@@ -305,10 +313,7 @@ pub fn is_amount_or_all<T>(amount: T) -> Result<(), String>
 where
     T: AsRef<str> + Display,
 {
-    if amount.as_ref().parse::<u64>().is_ok()
-        || amount.as_ref().parse::<f64>().is_ok()
-        || amount.as_ref() == "ALL"
-    {
+    if is_sol_amount(amount.as_ref()) || amount.as_ref() == "ALL" {
         Ok(())
     } else {
         Err(format!(
@@ -321,10 +326,7 @@ pub fn is_amount_or_all_or_available<T>(amount: T) -> Result<(), String>
 where
     T: AsRef<str> + Display,
 {
-    if amount.as_ref().parse::<u64>().is_ok()
-        || amount.as_ref().parse::<f64>().is_ok()
-        || amount.as_ref() == "ALL"
-        || amount.as_ref() == "AVAILABLE"
+    if is_sol_amount(amount.as_ref()) || amount.as_ref() == "ALL" || amount.as_ref() == "AVAILABLE"
     {
         Ok(())
     } else {
@@ -479,6 +481,35 @@ pub fn is_non_zero(value: impl AsRef<str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_amount_only_accepts_convertible_amounts() {
+        // the integers are also used as raw token amounts, so all of `u64` stays valid
+        for amount in ["0", "1", "1.", ".5", "1.000000001", "18446744073709551615"] {
+            assert!(is_amount(amount).is_ok(), "{amount}");
+            assert!(is_amount_or_all(amount).is_ok(), "{amount}");
+            assert!(is_amount_or_all_or_available(amount).is_ok(), "{amount}");
+        }
+        for amount in [
+            "",
+            ".",
+            "-1",
+            "1e3",
+            "1.0000000000e3",
+            "inf",
+            "nan",
+            "1,5",
+            "1.+5",
+            "18446744073709551616",
+        ] {
+            assert!(is_amount(amount).is_err(), "{amount}");
+            assert!(is_amount_or_all(amount).is_err(), "{amount}");
+            assert!(is_amount_or_all_or_available(amount).is_err(), "{amount}");
+        }
+        assert!(is_amount_or_all("ALL").is_ok());
+        assert!(is_amount_or_all_or_available("AVAILABLE").is_ok());
+        assert!(is_amount("ALL").is_err());
+    }
 
     #[test]
     fn test_is_derivation() {
