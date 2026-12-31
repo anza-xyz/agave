@@ -23,6 +23,12 @@ pub struct PeerList {
     pub push_enabled: bool,
 }
 
+impl PeerList {
+    fn allows_push_to(&self, peer: &Pubkey) -> bool {
+        self.push_enabled && self.peers.contains_key(peer)
+    }
+}
+
 /// Readers can clone the Arc and release the watch lock immediately.
 type PeerListSnapshot = Arc<PeerList>;
 
