@@ -624,8 +624,12 @@ mod tests {
         _test_bank_forks(0, &[])
     }
 
-    fn test_bank_forks_with_fee() -> (Arc<RwLock<BankForks>>, Keypair) {
-        _test_bank_forks(5_000, &[])
+    fn test_bank_forks_with_fee(remove_durable_nonces: bool) -> (Arc<RwLock<BankForks>>, Keypair) {
+        if remove_durable_nonces {
+            _test_bank_forks(5_000, &[])
+        } else {
+            _test_bank_forks(5_000, &[agave_feature_set::remove_durable_nonces::id()])
+        }
     }
 
     fn test_bank_forks_disable_features(
@@ -1621,10 +1625,11 @@ mod tests {
 
     // adding nonce transactions works normally. different nonces dont conflict,
     // removing a nonce transaction removes its nonces-in-use entry
-    #[test]
-    fn test_receive_and_buffer_nonce_tracked() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_receive_and_buffer_nonce_tracked(remove_durable_nonces: bool) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey1, durable1) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -1639,6 +1644,12 @@ mod tests {
         );
 
         let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
         assert_eq!(stats.num_buffered, 2);
         assert_eq!(stats.num_dropped_on_nonce_dedup, 0);
         assert_eq!(stats.num_evicted_on_nonce_dedup, 0);
@@ -1676,12 +1687,19 @@ mod tests {
 
     // a higher priority incoming nonce transaction evicts the existing transaction,
     // a lower or equal priority incoming nonce transaction is dropped
-    #[test_case(HIGH_FEE, LOW_FEE; "hilo_drop")]
-    #[test_case(HIGH_FEE, HIGH_FEE; "hihi_drop")]
-    #[test_case(LOW_FEE, HIGH_FEE; "lohi_evict")]
-    fn test_receive_and_buffer_nonce_dedup_drop_evict(old_fee: u64, new_fee: u64) {
+    #[test_case(HIGH_FEE, LOW_FEE, false; "hilo_drop_legacy")]
+    #[test_case(HIGH_FEE, LOW_FEE, true; "hilo_drop_SIMD-0723")]
+    #[test_case(HIGH_FEE, HIGH_FEE, false; "hihi_drop_legacy")]
+    #[test_case(HIGH_FEE, HIGH_FEE, true; "hihi_drop_SIMD-0723")]
+    #[test_case(LOW_FEE, HIGH_FEE, false; "lohi_evict_legacy")]
+    #[test_case(LOW_FEE, HIGH_FEE, true; "lohi_evict_SIMD-0723")]
+    fn test_receive_and_buffer_nonce_dedup_drop_evict(
+        old_fee: u64,
+        new_fee: u64,
+        remove_durable_nonces: bool,
+    ) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -1696,10 +1714,14 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
         let prior_nonce_entry = *container
             .get_nonce_transaction_priority_id(&nonce_pubkey)
             .unwrap();
@@ -1744,10 +1766,11 @@ mod tests {
     }
 
     // Workers validate the blockhash/nonce before scheduler-side nonce deduplication.
-    #[test]
-    fn test_receive_and_buffer_bank_validation_precedes_nonce_dedup() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_receive_and_buffer_bank_validation_precedes_nonce_dedup(remove_durable_nonces: bool) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -1761,10 +1784,14 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
 
         send_transactions(
             &sender,
@@ -1785,11 +1812,16 @@ mod tests {
     }
 
     // a scheduled or held nonce transaction is never evicted regardless of priority
-    #[test_case(false; "held")]
-    #[test_case(true; "scheduled")]
-    fn test_receive_and_buffer_nonce_dedup_preserves_in_flight(is_scheduled: bool) {
+    #[test_case(false, false; "held_legacy")]
+    #[test_case(false, true; "held_SIMD-0723")]
+    #[test_case(true, false; "scheduled_legacy")]
+    #[test_case(true, true; "scheduled_SIMD-0723")]
+    fn test_receive_and_buffer_nonce_dedup_preserves_in_flight(
+        is_scheduled: bool,
+        remove_durable_nonces: bool,
+    ) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -1803,10 +1835,14 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
 
         let queue_entry = container.pop().unwrap();
         if is_scheduled {
@@ -1845,10 +1881,11 @@ mod tests {
 
     // a higher priority nonce transaction that fails validation does not evict the existing one,
     // and does not affect its nonces-in-use entry
-    #[test]
-    fn test_receive_and_buffer_nonce_dedup_validation_failure() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_receive_and_buffer_nonce_dedup_validation_failure(remove_durable_nonces: bool) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -1862,10 +1899,14 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
         let prior_nonce_entry = *container
             .get_nonce_transaction_priority_id(&nonce_pubkey)
             .unwrap();
@@ -1944,10 +1985,11 @@ mod tests {
     }
 
     // when a nonce transaction is bumped for capacity, its nonce map entry is cleared
-    #[test]
-    fn test_receive_and_buffer_nonce_capacity_eviction() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_receive_and_buffer_nonce_capacity_eviction(remove_durable_nonces: bool) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, _container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let mut container = TransactionViewStateContainer::with_capacity(1);
@@ -1962,10 +2004,14 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
 
         let nonce_entry = container
             .get_nonce_transaction_priority_id(&nonce_pubkey)
@@ -1997,10 +2043,11 @@ mod tests {
     }
 
     // nonce-like blockhash transactions are queued but not tracked
-    #[test]
-    fn test_receive_and_buffer_pseudo_nonce_untracked() {
+    #[test_case(false; "legacy")]
+    #[test_case(true; "SIMD-0723")]
+    fn test_receive_and_buffer_pseudo_nonce_untracked(remove_durable_nonces: bool) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -2036,6 +2083,12 @@ mod tests {
             )],
         );
         let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+            return;
+        }
+
         assert_eq!(stats.num_buffered, 1);
         assert_eq!(stats.num_evicted_on_nonce_dedup, 0);
         assert!(
@@ -2048,12 +2101,19 @@ mod tests {
     }
 
     // nonce-like blockhash transactions never evict real nonce transactions
-    #[test_case(LOW_FEE, HIGH_FEE; "lohi_coexist")]
-    #[test_case(HIGH_FEE, LOW_FEE; "hilo_drop")]
-    #[test_case(HIGH_FEE, HIGH_FEE; "hihi_drop")]
-    fn test_receive_and_buffer_pseudo_nonce_never_evicts(real_fee: u64, pseudo_fee: u64) {
+    #[test_case(LOW_FEE, HIGH_FEE, false; "lohi_coexist_legacy")]
+    #[test_case(LOW_FEE, HIGH_FEE, true; "lohi_coexist_SIMD-0723")]
+    #[test_case(HIGH_FEE, LOW_FEE, false; "hilo_drop_legacy")]
+    #[test_case(HIGH_FEE, LOW_FEE, true; "hilo_drop_SIMD-0723")]
+    #[test_case(HIGH_FEE, HIGH_FEE, false; "hihi_drop_legacy")]
+    #[test_case(HIGH_FEE, HIGH_FEE, true; "hihi_drop_SIMD-0723")]
+    fn test_receive_and_buffer_pseudo_nonce_never_evicts(
+        real_fee: u64,
+        pseudo_fee: u64,
+        remove_durable_nonces: bool,
+    ) {
         let (sender, receiver) = bounded(1024);
-        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee(remove_durable_nonces);
         let (mut receive_and_buffer, mut container) =
             setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
         let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
@@ -2069,10 +2129,29 @@ mod tests {
                 durable,
             )],
         );
-        assert_eq!(
-            receive(&mut receive_and_buffer, &mut container).num_buffered,
-            1
-        );
+        let stats = receive(&mut receive_and_buffer, &mut container);
+
+        if remove_durable_nonces {
+            assert_eq!(stats.num_buffered, 0);
+
+            send_transactions(
+                &sender,
+                &[create_nonce_transaction(
+                    &mint_keypair,
+                    &nonce_pubkey,
+                    pseudo_fee,
+                    blockhash,
+                )],
+            );
+            let stats = receive(&mut receive_and_buffer, &mut container);
+            assert_eq!(stats.num_dropped_on_nonce_dedup, 0);
+            assert_eq!(stats.num_buffered, 1);
+
+            verify_container(&mut container, 1);
+            return;
+        }
+
+        assert_eq!(stats.num_buffered, 1);
         let nonce_entry = *container
             .get_nonce_transaction_priority_id(&nonce_pubkey)
             .unwrap();
