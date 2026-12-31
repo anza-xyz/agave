@@ -135,6 +135,9 @@ Release channels have their own copy of this changelog:
 * `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
   upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
   could be deployed.
+* `solana program deploy` and `solana program write-buffer` now show the generated buffer's
+  address in recovery instructions and omit the seed phrase. To resume an initialized buffer,
+  retry with the same program file and authority and add `--buffer <ADDRESS>`.
 * `solana program close` now returns an error when the account address isn't valid, instead of
   closing every buffer account that matches the authority
 * `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
