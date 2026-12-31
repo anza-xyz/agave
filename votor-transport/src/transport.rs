@@ -6,9 +6,11 @@ use {
         congestion::{Controller, ControllerFactory},
         crypto::rustls::{QuicClientConfig, QuicServerConfig},
     },
+    rustls::crypto::{CryptoProvider, aws_lc_rs::kx_group::X25519MLKEM768},
     solana_keypair::Keypair,
     solana_tls_utils::{
-        new_dummy_x509_certificate, tls_client_config_builder, tls_server_config_builder,
+        crypto_provider, new_dummy_x509_certificate, tls_client_config_builder_with_provider,
+        tls_server_config_builder_with_provider,
     },
     std::{
         any::Any,
@@ -94,6 +96,13 @@ pub(crate) fn new_transport_config(max_datagrams_per_second_per_peer: usize) -> 
     cfg
 }
 
+fn votor_crypto_provider() -> CryptoProvider {
+    let mut provider = crypto_provider();
+    // Prefer hybrid key exchange while keeping X25519 for older peers.
+    provider.kx_groups.insert(0, X25519MLKEM768);
+    provider
+}
+
 /// Build the rustls + quinn server config.
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn new_server_config(
@@ -102,7 +111,7 @@ pub(crate) fn new_server_config(
     num_endpoints: usize,
 ) -> ServerConfig {
     let (cert, key) = new_dummy_x509_certificate(keypair);
-    let mut tls = tls_server_config_builder()
+    let mut tls = tls_server_config_builder_with_provider(votor_crypto_provider())
         .with_single_cert(vec![cert], key)
         .expect("rustls accepts our self-signed solana cert/key pair");
     tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
@@ -128,7 +137,7 @@ pub(crate) fn new_client_config(
     max_datagrams_per_second_per_peer: usize,
 ) -> ClientConfig {
     let (cert, key) = new_dummy_x509_certificate(keypair);
-    let mut tls = tls_client_config_builder()
+    let mut tls = tls_client_config_builder_with_provider(votor_crypto_provider())
         .with_client_auth_cert(vec![cert], key)
         .expect("rustls accepts our solana cert/key pair");
     tls.enable_early_data = false;
@@ -144,12 +153,20 @@ pub(crate) fn new_client_config(
 #[cfg(test)]
 mod tests {
     use {
-        super::compute_max_incoming,
+        super::{compute_max_incoming, votor_crypto_provider},
         crate::{
             HANDSHAKE_DRAIN_RATE, HANDSHAKE_GLOBAL_RATE, HANDSHAKE_WORKERS_PER_ENDPOINT,
             MAX_ENDPOINTS, MAX_INCOMING_DELAY,
         },
+        rustls::NamedGroup,
     };
+
+    #[test]
+    fn votor_key_exchange_preference() {
+        let provider = votor_crypto_provider();
+        let groups = provider.kx_groups.iter().map(|group| group.name());
+        assert!(groups.eq([NamedGroup::X25519MLKEM768, NamedGroup::X25519]));
+    }
 
     #[test]
     fn max_incoming_splits_across_endpoints() {

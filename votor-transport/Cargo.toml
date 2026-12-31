@@ -22,6 +22,7 @@ crossbeam-channel = { workspace = true }
 log = { workspace = true }
 qualifier_attr = { workspace = true }
 quinn = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 solana-keypair = { workspace = true }
 solana-metrics = { workspace = true }
 solana-net-utils = { workspace = true }
