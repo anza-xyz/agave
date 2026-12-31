@@ -997,9 +997,21 @@ mod tests {
         for (add, (_, vote_account)) in vote_accounts.iter() {
             let vote_state = vote_account.vote_state_view();
             if add == &vote_pubkey {
-                assert_ne!(vote_state.num_accumulated_lamports(), 0);
+                assert_ne!(
+                    vote_state
+                        .accumulated_lamports_iter()
+                        .collect::<Vec<_>>()
+                        .len(),
+                    0
+                );
             } else {
-                assert_eq!(vote_state.num_accumulated_lamports(), 0);
+                assert_eq!(
+                    vote_state
+                        .accumulated_lamports_iter()
+                        .collect::<Vec<_>>()
+                        .len(),
+                    0
+                );
             }
         }
     }

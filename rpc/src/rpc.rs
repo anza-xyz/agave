@@ -1090,9 +1090,12 @@ impl JsonRpcRequestProcessor {
 
                 let vote_state_view = account.vote_state_view();
                 let last_vote = vote_state_view.last_voted_slot().unwrap_or(0);
-                let num_epoch_credits = vote_state_view.num_accumulated_lamports();
-                let epoch_credits = vote_state_view
+                let all_epoch_credits = vote_state_view
                     .accumulated_lamports_iter()
+                    .collect::<Vec<_>>();
+                let num_epoch_credits = all_epoch_credits.len();
+                let epoch_credits = all_epoch_credits
+                    .into_iter()
                     .skip(
                         num_epoch_credits
                             .saturating_sub(MAX_RPC_VOTE_ACCOUNT_INFO_EPOCH_CREDITS_HISTORY),

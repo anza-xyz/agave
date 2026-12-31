@@ -172,8 +172,14 @@ impl VoteStateView {
         self.authorized_voters_view().get_authorized_voter(epoch)
     }
 
-    pub fn num_accumulated_lamports(&self) -> usize {
-        self.accumulated_lamports_view().len()
+    pub fn latest_accumulated_lamports(&self) -> Option<AccumulatedLamports> {
+        self.accumulated_lamports_view()
+            .last()
+            .map(|a| AccumulatedLamports {
+                epoch: a.epoch(),
+                lamports: a.lamports(),
+                prev_lamports: a.prev_lamports(),
+            })
     }
 
     pub fn accumulated_lamports_iter(&self) -> impl Iterator<Item = AccumulatedLamports> + '_ {
@@ -184,13 +190,6 @@ impl VoteStateView {
                 lamports: a.lamports(),
                 prev_lamports: a.prev_lamports(),
             })
-    }
-
-    pub fn accumulated_lamports(&self) -> u64 {
-        self.accumulated_lamports_view()
-            .last()
-            .map(|item| item.lamports())
-            .unwrap_or(0)
     }
 
     pub fn last_timestamp(&self) -> BlockTimestamp {
@@ -639,7 +638,10 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_accumulated_lamports(),
+            vote_state_view
+                .accumulated_lamports_iter()
+                .collect::<Vec<_>>()
+                .len(),
             vote_state.epoch_credits.len()
         );
         let view_credits = vote_state_view
@@ -649,8 +651,12 @@ mod tests {
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.accumulated_lamports(),
-            vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
+            vote_state_view.latest_accumulated_lamports().map(|a| (
+                a.epoch,
+                a.lamports,
+                a.prev_lamports
+            )),
+            vote_state.epoch_credits.last().copied()
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
     }
@@ -695,7 +701,10 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_accumulated_lamports(),
+            vote_state_view
+                .accumulated_lamports_iter()
+                .collect::<Vec<_>>()
+                .len(),
             vote_state.epoch_credits.len()
         );
         let view_credits = vote_state_view
@@ -705,8 +714,12 @@ mod tests {
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.accumulated_lamports(),
-            vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
+            vote_state_view.latest_accumulated_lamports().map(|a| (
+                a.epoch,
+                a.lamports,
+                a.prev_lamports
+            )),
+            vote_state.epoch_credits.last().copied()
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
     }
@@ -749,7 +762,10 @@ mod tests {
         }
 
         assert_eq!(
-            vote_state_view.num_accumulated_lamports(),
+            vote_state_view
+                .accumulated_lamports_iter()
+                .collect::<Vec<_>>()
+                .len(),
             vote_state.epoch_credits.len()
         );
         let view_credits = vote_state_view
@@ -759,8 +775,12 @@ mod tests {
         assert_eq!(view_credits, vote_state.epoch_credits);
 
         assert_eq!(
-            vote_state_view.accumulated_lamports(),
-            vote_state.epoch_credits.last().map(|x| x.1).unwrap_or(0)
+            vote_state_view.latest_accumulated_lamports().map(|a| (
+                a.epoch,
+                a.lamports,
+                a.prev_lamports
+            )),
+            vote_state.epoch_credits.last().copied()
         );
         assert_eq!(vote_state_view.last_timestamp(), vote_state.last_timestamp);
     }
