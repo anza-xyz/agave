@@ -4,6 +4,7 @@ use {
         genesis_utils::create_genesis_config, get_tmp_ledger_path_auto_delete,
     },
     std::{
+        io::Write,
         path::Path,
         process::{Command, Output},
     },
@@ -85,5 +86,40 @@ fn ledger_tool_copy_test() {
         assert!(src_slot_output.status.success());
         assert!(dst_slot_output.status.success());
         assert!(!src_slot_output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn program_run_reads_input() {
+    let genesis_config = create_genesis_config(100).genesis_config;
+    let (ledger_path, _blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+    let mut program = tempfile::NamedTempFile::new().unwrap();
+    // The input starts with the number of accounts, which is 1 by default.
+    writeln!(program, "ldxdw r0, [r1+0]\nexit").unwrap();
+
+    let modes = [
+        "interpreter",
+        #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+        "jit",
+    ];
+    for mode in modes {
+        let output = run_ledger_tool(&[
+            "--ledger",
+            ledger_path.path().to_str().unwrap(),
+            "--output",
+            "json",
+            "program",
+            "run",
+            program.path().to_str().unwrap(),
+            "--mode",
+            mode,
+        ]);
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output["result"], "Ok(1)", "{mode}");
     }
 }
