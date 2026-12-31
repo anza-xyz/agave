@@ -55,6 +55,7 @@ use {
             VotorEventSender,
         },
         event_handler::{EventHandler, EventHandlerContext},
+        pq_finalization::{PqFinalizationService, PqVoter},
         root_utils::RootContext,
         slot_clock::SharedAlpenglowSlotClock,
         timer_manager::TimerManager,
@@ -85,7 +86,9 @@ use {
         leader_schedule_cache::LeaderScheduleCache,
     },
     solana_pubkey::Pubkey,
-    solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
+    solana_rpc::optimistically_confirmed_bank_tracker::{
+        BankNotificationSenderConfig, SlotNotificationSender,
+    },
     solana_runtime::{
         bank_forks::BankForks, bank_forks_controller::BankForksController,
         validated_block_finalization::ValidatedBlockFinalizationCert,
@@ -132,6 +135,7 @@ pub struct VotorConfig {
     pub generated_cert_types: Arc<GeneratedCertTypes>,
 
     // Shared state
+    pub pq_finalization_keypairs: Vec<Arc<ml_dsa::SigningKey<ml_dsa::MlDsa44>>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub blockstore: Arc<Blockstore>,
     pub bank_forks: Arc<RwLock<BankForks>>,
@@ -146,10 +150,13 @@ pub struct VotorConfig {
     pub bls_sender: Sender<BLSOp>,
     pub commitment_sender: Sender<CommitmentAggregationData>,
     pub bank_notification_sender: Option<BankNotificationSenderConfig>,
+    /// Direct Geyser fallback when the RPC bank tracker is disabled.
+    pub pq_slot_sender: Option<SlotNotificationSender>,
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub event_sender: VotorEventSender,
     pub own_vote_sender: EvictingSender<VoteMessage>,
+    pub consensus_message_sender: Sender<SigVerifiedBatch>,
     pub own_reward_aggregates_sender: Sender<RewardInput>,
     pub repair_event_sender: RepairEventSender,
     pub latest_switch_request: LatestSwitchRequest,
@@ -183,6 +190,7 @@ pub struct Votor {
     timer_manager: Arc<PlRwLock<TimerManager>>,
     metrics: JoinHandle<()>,
     vote_history_service: VoteHistoryService,
+    pq_finalization: JoinHandle<()>,
 }
 
 impl Votor {
@@ -195,6 +203,7 @@ impl Votor {
             wait_to_vote_slot,
             vote_history,
             vote_history_storage,
+            pq_finalization_keypairs,
             authorized_voter_keypairs,
             blockstore,
             bank_forks,
@@ -204,6 +213,7 @@ impl Votor {
             bls_sender,
             commitment_sender,
             bank_notification_sender,
+            pq_slot_sender,
             leader_window_info_sender,
             highest_parent_ready,
             event_sender,
@@ -213,6 +223,7 @@ impl Votor {
             latest_switch_request,
             event_receiver,
             first_shred_receiver,
+            consensus_message_sender,
             consensus_message_receiver,
             consensus_metrics_sender,
             consensus_metrics_receiver,
@@ -269,7 +280,29 @@ impl Votor {
             consensus_metrics_sender,
         };
 
+        let voting = !pq_finalization_keypairs.is_empty();
+        let voter = voting.then(|| {
+            PqVoter::new(
+                vote_account,
+                pq_finalization_keypairs,
+                blockstore.ledger_path(),
+                &sharable_banks.root(),
+            )
+        });
+        let (pq_vote_sender, pq_proof_sender, pq_finalization) = PqFinalizationService {
+            voter,
+            bank_forks: shared_context.bank_forks.clone(),
+            blockstore: blockstore.clone(),
+            cluster_info: cluster_info.clone(),
+            bls_sender: bls_sender.clone(),
+            consensus_sender: consensus_message_sender,
+            commitment_sender,
+            bank_notification_sender: bank_notification_sender.clone(),
+            pq_slot_sender,
+        }
+        .start();
         let root_context = RootContext {
+            pq_vote_sender,
             bank_notification_sender,
             bank_forks_controller,
         };
@@ -304,6 +337,7 @@ impl Votor {
             sharable_banks: sharable_banks.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             vote_history_highest_parent_ready,
+            pq_proof_sender,
             consensus_message_receiver,
             footer_certs_receiver,
             own_votes_receiver,
@@ -328,6 +362,7 @@ impl Votor {
             timer_manager,
             metrics,
             vote_history_service,
+            pq_finalization,
         }
     }
 
@@ -350,6 +385,7 @@ impl Votor {
             }
         }
         self.metrics.join()?;
-        self.event_handler.join()
+        self.event_handler.join()?;
+        self.pq_finalization.join()
     }
 }

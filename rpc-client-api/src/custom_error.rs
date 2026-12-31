@@ -31,6 +31,7 @@ pub const JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_UNREACHABLE: i64 = -32019;
 pub const JSON_RPC_SERVER_ERROR_FILTER_TRANSACTION_NOT_FOUND: i64 = -32020;
 pub const JSON_RPC_SERVER_ERROR_NO_SLOT_HISTORY: i64 = -32021;
 pub const JSON_RPC_SERVER_ERROR_LEADER_SCHEDULE_IDENTITY_NOT_FOUND: i64 = -32022;
+pub const JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE: i64 = -32023;
 
 #[derive(Error, Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -47,6 +48,8 @@ pub enum RpcCustomError {
     },
     #[error("TransactionSignatureVerificationFailure")]
     TransactionSignatureVerificationFailure,
+    #[error("PqFinalityUnavailable")]
+    PqFinalityUnavailable,
     #[error("BlockNotAvailable")]
     BlockNotAvailable { slot: Slot },
     #[error("NodeUnhealthy")]
@@ -148,6 +151,11 @@ impl From<RpcCustomError> for Error {
                     JSON_RPC_SERVER_ERROR_TRANSACTION_SIGNATURE_VERIFICATION_FAILURE,
                 ),
                 message: "Transaction signature verification failure".to_string(),
+                data: None,
+            },
+            RpcCustomError::PqFinalityUnavailable => Self {
+                code: ErrorCode::ServerError(JSON_RPC_SERVER_ERROR_PQ_FINALITY_UNAVAILABLE),
+                message: "No post-quantum finalization proof available".to_string(),
                 data: None,
             },
             RpcCustomError::BlockNotAvailable { slot } => Self {

@@ -86,6 +86,9 @@ pub struct FeatureSnapshot {
     pub reject_unregistered_static_syscalls: bool,
     pub enable_get_leaders_syscall: bool,
     pub remove_transaction_v0: bool,
+    pub enable_pq_finalization_key_registration: bool,
+    pub require_pq_finalization_key_for_vat: bool,
+    pub enable_pq_finalization_votes: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -199,6 +202,13 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             ),
             enable_get_leaders_syscall: is_active(&enable_get_leaders_syscall::ID),
             remove_transaction_v0: is_active(&remove_transaction_v0::ID),
+            enable_pq_finalization_key_registration: is_active(
+                &enable_pq_finalization_key_registration::ID,
+            ),
+            require_pq_finalization_key_for_vat: is_active(
+                &require_pq_finalization_key_for_vat::ID,
+            ),
+            enable_pq_finalization_votes: is_active(&enable_pq_finalization_votes::ID),
         }
     }
 }
@@ -351,6 +361,8 @@ impl FeatureSet {
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
             enable_get_leaders_syscall: snapshot.enable_get_leaders_syscall,
+            enable_pq_finalization_key_registration: snapshot
+                .enable_pq_finalization_key_registration,
         }
     }
 
@@ -416,6 +428,7 @@ impl FeatureSet {
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
             enable_get_leaders_syscall,
+            enable_pq_finalization_key_registration,
         }
     }
 }
@@ -1686,6 +1699,18 @@ pub mod remove_transaction_v0 {
     solana_pubkey::declare_id!("DevRmVZero1111111111111111111111111111111111");
 }
 
+pub mod enable_pq_finalization_key_registration {
+    solana_pubkey::declare_id!("MLDSA44KeyRegistration111111111111111111111");
+}
+
+pub mod require_pq_finalization_key_for_vat {
+    solana_pubkey::declare_id!("MLDSA44UniqueKeyForVAT111111111111111111111");
+}
+
+pub mod enable_pq_finalization_votes {
+    solana_pubkey::declare_id!("MLDSA44PQFina1izationVotes11111111111111111");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2841,6 +2866,18 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             remove_transaction_v0::id(),
             "SIMD-0741: Remove Transaction V0",
+        ),
+        (
+            enable_pq_finalization_key_registration::id(),
+            "SIMD-0772: Enable ML-DSA-44 key registration and unregistration",
+        ),
+        (
+            require_pq_finalization_key_for_vat::id(),
+            "SIMD-0772: Require a unique ML-DSA-44 public key for VAT eligibility",
+        ),
+        (
+            enable_pq_finalization_votes::id(),
+            "SIMD-0772: Enable post-quantum finalization votes",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

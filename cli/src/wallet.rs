@@ -36,7 +36,7 @@ use {
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
-    solana_rpc_client_api::config::RpcTransactionConfig,
+    solana_rpc_client_api::config::{RpcSignatureStatusConfig, RpcTransactionConfig},
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_sdk_ids::{stake, system_program, vote},
     solana_signature::Signature,
@@ -843,8 +843,19 @@ pub async fn process_confirm(
     config: &CliConfig<'_>,
     signature: &Signature,
 ) -> ProcessResult {
+    let pq_commitment = config
+        .commitment
+        .is_pq_finalized()
+        .then_some(config.commitment);
     match rpc_client
-        .get_signature_statuses_with_history(&[*signature])
+        .get_signature_statuses_with_config(
+            &[*signature],
+            RpcSignatureStatusConfig {
+                search_transaction_history: true,
+                commitment: pq_commitment,
+                min_context_slot: None,
+            },
+        )
         .await
     {
         Ok(status) => {
@@ -857,7 +868,9 @@ pub async fn process_confirm(
                             signature,
                             RpcTransactionConfig {
                                 encoding: Some(UiTransactionEncoding::Base64),
-                                commitment: Some(CommitmentConfig::confirmed()),
+                                commitment: Some(
+                                    pq_commitment.unwrap_or_else(CommitmentConfig::confirmed),
+                                ),
                                 max_supported_transaction_version: Some(1),
                                 min_context_slot: None,
                             },

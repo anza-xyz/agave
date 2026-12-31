@@ -12,7 +12,7 @@ use {
     solana_pubkey::Pubkey,
     solana_stake_interface::state::Stake as InterfaceStake,
     solana_vote::vote_account::{VoteAccounts, VoteAccountsHashMap},
-    solana_vote_interface::state::BLS_PUBLIC_KEY_COMPRESSED_SIZE,
+    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, ML_DSA_44_PUBLIC_KEY_SIZE},
     std::{
         collections::HashMap,
         sync::{Arc, OnceLock},
@@ -22,9 +22,12 @@ use {
 
 pub type NodeIdToVoteAccounts = HashMap<Pubkey, NodeVoteAccounts>;
 pub type EpochAuthorizedVoters = HashMap<Pubkey, Pubkey>;
+pub type MlDsa44Pubkey = [u8; ML_DSA_44_PUBLIC_KEY_SIZE];
+/// Registration keys captured at VAT selection, indexed by vote account address.
+pub type EpochMlDsa44Pubkeys = HashMap<Pubkey, Arc<MlDsa44Pubkey>>;
 
-/// Entry in the [`BLSPubkeyToRankMap`] associating a validator's identity
-/// pubkey and BLS pubkey with its stake.
+/// Entry in the [`BLSPubkeyToRankMap`] associating a validator's identity and
+/// voting keys with its stake.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 pub struct BLSPubkeyStakeEntry {
@@ -34,6 +37,8 @@ pub struct BLSPubkeyStakeEntry {
     pub node_pubkey: Pubkey,
     /// The bls pubkey of the validator specified in the vote account
     pub bls_pubkey: PopVerified<BLSPubkeyAffine>,
+    /// The ML-DSA-44 key selected for this epoch, if available.
+    pub ml_dsa_44_pubkey: Option<Arc<MlDsa44Pubkey>>,
     /// The stake of the validator
     pub stake: NonZeroStake,
 }
@@ -69,6 +74,13 @@ pub(crate) fn bls_pubkey_compressed_bytes_to_bls_pubkey(
 
 impl BLSPubkeyToRankMap {
     pub fn new(epoch_vote_accounts_hash_map: &VoteAccountsHashMap) -> Self {
+        Self::new_with_ml_dsa_44_pubkeys(epoch_vote_accounts_hash_map, None)
+    }
+
+    fn new_with_ml_dsa_44_pubkeys(
+        epoch_vote_accounts_hash_map: &VoteAccountsHashMap,
+        ml_dsa_44_pubkeys: Option<&EpochMlDsa44Pubkeys>,
+    ) -> Self {
         let mut candidates = Vec::with_capacity(epoch_vote_accounts_hash_map.len());
         let mut bls_pubkey_counts = HashMap::new();
         let mut node_pubkey_counts = HashMap::new();
@@ -88,6 +100,9 @@ impl BLSPubkeyToRankMap {
                 vote_account_pubkey,
                 node_pubkey,
                 bls_pubkey,
+                ml_dsa_44_pubkey: ml_dsa_44_pubkeys
+                    .and_then(|keys| keys.get(&vote_account_pubkey))
+                    .cloned(),
                 stake,
             };
             *bls_pubkey_counts.entry(bls_pubkey_compressed).or_insert(0) += 1;
@@ -185,7 +200,7 @@ pub struct NodeVoteAccounts {
 
 /// Simplified, intermediate representation of [`VersionedEpochStakes`]
 ///
-/// Its bincode serializaiton format is identical as `VersionedEpochStakes`, but allows faster
+/// Its wire format is identical to `VersionedEpochStakes`, but allows faster
 /// deserialization by ignoring serialized stake delegations entirely.
 #[cfg_attr(
     feature = "stable-abi",
@@ -194,16 +209,25 @@ pub struct NodeVoteAccounts {
 #[derive(Clone, Debug, SchemaRead)]
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 pub(crate) enum DeserializableVersionedEpochStakes {
-    Current {
-        #[cfg_attr(
-            feature = "stable-abi",
-            stable_abi_sample(with = "stable_abi_sample_deserializable_epoch_stakes(rng)")
-        )]
-        stakes: DeserializableEpochStakes,
-        total_stake: u64,
-        node_id_to_vote_accounts: NodeIdToVoteAccounts,
-        epoch_authorized_voters: EpochAuthorizedVoters,
-    },
+    Current(DeserializableEpochStakesData),
+    WithMlDsa44Pubkeys(DeserializableEpochStakesData, EpochMlDsa44Pubkeys),
+}
+
+#[cfg_attr(
+    feature = "stable-abi",
+    derive(SchemaWrite, StableAbi, StableAbiSample)
+)]
+#[derive(Clone, Debug, SchemaRead)]
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+pub(crate) struct DeserializableEpochStakesData {
+    #[cfg_attr(
+        feature = "stable-abi",
+        stable_abi_sample(with = "stable_abi_sample_deserializable_epoch_stakes(rng)")
+    )]
+    stakes: DeserializableEpochStakes,
+    total_stake: u64,
+    node_id_to_vote_accounts: NodeIdToVoteAccounts,
+    epoch_authorized_voters: EpochAuthorizedVoters,
 }
 
 /// Draws in `EpochStakes` declaration order (`epoch` first, not wire order) so the sample matches
@@ -229,28 +253,59 @@ fn stable_abi_sample_deserializable_epoch_stakes(
 #[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
 #[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 pub enum VersionedEpochStakes {
-    Current {
-        stakes: EpochStakes,
-        /// Total stake in Lamports
-        total_stake: u64,
-        node_id_to_vote_accounts: Arc<NodeIdToVoteAccounts>,
-        epoch_authorized_voters: Arc<EpochAuthorizedVoters>,
-        #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
-        #[wincode(skip)]
-        bls_pubkey_to_rank_map: OnceLock<Arc<BLSPubkeyToRankMap>>,
-    },
+    // Preserve the legacy discriminant and payload for epochs without registration keys.
+    Current(EpochStakesData),
+    // Registration PDAs may have changed or been closed by the time a snapshot is taken.
+    WithMlDsa44Pubkeys(EpochStakesData, Arc<EpochMlDsa44Pubkeys>),
+}
+
+#[derive(Clone, Debug, SchemaWrite)]
+#[cfg_attr(feature = "stable-abi", derive(StableAbi, StableAbiSample))]
+#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
+pub struct EpochStakesData {
+    stakes: EpochStakes,
+    total_stake: u64,
+    node_id_to_vote_accounts: Arc<NodeIdToVoteAccounts>,
+    epoch_authorized_voters: Arc<EpochAuthorizedVoters>,
+    #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
+    #[wincode(skip)]
+    bls_pubkey_to_rank_map: OnceLock<Arc<BLSPubkeyToRankMap>>,
 }
 
 impl From<DeserializableVersionedEpochStakes> for VersionedEpochStakes {
     fn from(epoch_stakes: DeserializableVersionedEpochStakes) -> Self {
-        let DeserializableVersionedEpochStakes::Current {
+        match epoch_stakes {
+            DeserializableVersionedEpochStakes::Current(data) => Self::Current(data.into()),
+            DeserializableVersionedEpochStakes::WithMlDsa44Pubkeys(data, keys) => {
+                Self::WithMlDsa44Pubkeys(data.into(), Arc::new(keys))
+            }
+        }
+    }
+}
+
+impl From<DeserializableEpochStakesData> for EpochStakesData {
+    fn from(data: DeserializableEpochStakesData) -> Self {
+        Self {
+            stakes: data.stakes.into(),
+            total_stake: data.total_stake,
+            node_id_to_vote_accounts: Arc::new(data.node_id_to_vote_accounts),
+            epoch_authorized_voters: Arc::new(data.epoch_authorized_voters),
+            bls_pubkey_to_rank_map: OnceLock::new(),
+        }
+    }
+}
+
+impl EpochStakesData {
+    fn new(stakes: SerdeStakesToStakeFormat, leader_schedule_epoch: Epoch) -> Self {
+        let stakes = EpochStakes::from(stakes);
+        let epoch_vote_accounts = stakes.vote_accounts();
+        let (total_stake, node_id_to_vote_accounts, epoch_authorized_voters) =
+            VersionedEpochStakes::parse_epoch_vote_accounts(
+                epoch_vote_accounts.as_ref(),
+                leader_schedule_epoch,
+            );
+        Self {
             stakes,
-            total_stake,
-            node_id_to_vote_accounts,
-            epoch_authorized_voters,
-        } = epoch_stakes;
-        Self::Current {
-            stakes: stakes.into(),
             total_stake,
             node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
             epoch_authorized_voters: Arc::new(epoch_authorized_voters),
@@ -262,17 +317,18 @@ impl From<DeserializableVersionedEpochStakes> for VersionedEpochStakes {
 impl VersionedEpochStakes {
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn new(stakes: SerdeStakesToStakeFormat, leader_schedule_epoch: Epoch) -> Self {
-        let stakes = EpochStakes::from(stakes);
-        let epoch_vote_accounts = stakes.vote_accounts();
-        let (total_stake, node_id_to_vote_accounts, epoch_authorized_voters) =
-            Self::parse_epoch_vote_accounts(epoch_vote_accounts.as_ref(), leader_schedule_epoch);
-        Self::Current {
-            stakes,
-            total_stake,
-            node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
-            epoch_authorized_voters: Arc::new(epoch_authorized_voters),
-            bls_pubkey_to_rank_map: OnceLock::new(),
-        }
+        Self::Current(EpochStakesData::new(stakes, leader_schedule_epoch))
+    }
+
+    pub(crate) fn new_with_ml_dsa_44_pubkeys(
+        stakes: SerdeStakesToStakeFormat,
+        leader_schedule_epoch: Epoch,
+        keys: EpochMlDsa44Pubkeys,
+    ) -> Self {
+        Self::WithMlDsa44Pubkeys(
+            EpochStakesData::new(stakes, leader_schedule_epoch),
+            Arc::new(keys),
+        )
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -290,38 +346,32 @@ impl VersionedEpochStakes {
         )
     }
 
-    pub fn stakes(&self) -> &EpochStakes {
+    fn data(&self) -> &EpochStakesData {
         match self {
-            Self::Current { stakes, .. } => stakes,
+            Self::Current(data) | Self::WithMlDsa44Pubkeys(data, _) => data,
         }
+    }
+
+    pub fn stakes(&self) -> &EpochStakes {
+        &self.data().stakes
     }
 
     /// Returns the total stake in Lamports.
     pub fn total_stake(&self) -> u64 {
-        match self {
-            Self::Current { total_stake, .. } => *total_stake,
-        }
+        self.data().total_stake
     }
 
     #[cfg(feature = "dev-context-only-utils")]
     pub fn set_total_stake(&mut self, total_stake: u64) {
         match self {
-            Self::Current {
-                total_stake: total_stake_field,
-                ..
-            } => {
-                *total_stake_field = total_stake;
+            Self::Current(data) | Self::WithMlDsa44Pubkeys(data, _) => {
+                data.total_stake = total_stake;
             }
         }
     }
 
     pub fn node_id_to_vote_accounts(&self) -> &Arc<NodeIdToVoteAccounts> {
-        match self {
-            Self::Current {
-                node_id_to_vote_accounts,
-                ..
-            } => node_id_to_vote_accounts,
-        }
+        &self.data().node_id_to_vote_accounts
     }
 
     pub fn node_id_to_stake(&self, node_id: &Pubkey) -> Option<u64> {
@@ -331,25 +381,21 @@ impl VersionedEpochStakes {
     }
 
     pub fn epoch_authorized_voters(&self) -> &Arc<EpochAuthorizedVoters> {
-        match self {
-            Self::Current {
-                epoch_authorized_voters,
-                ..
-            } => epoch_authorized_voters,
-        }
+        &self.data().epoch_authorized_voters
     }
 
     pub fn bls_pubkey_to_rank_map(&self) -> &Arc<BLSPubkeyToRankMap> {
-        match self {
-            Self::Current {
-                bls_pubkey_to_rank_map,
-                ..
-            } => bls_pubkey_to_rank_map.get_or_init(|| {
-                Arc::new(BLSPubkeyToRankMap::new(
-                    self.stakes().vote_accounts().as_ref(),
-                ))
-            }),
-        }
+        let data = self.data();
+        data.bls_pubkey_to_rank_map.get_or_init(|| {
+            let keys = match self {
+                Self::Current(_) => None,
+                Self::WithMlDsa44Pubkeys(_, keys) => Some(keys.as_ref()),
+            };
+            Arc::new(BLSPubkeyToRankMap::new_with_ml_dsa_44_pubkeys(
+                data.stakes.vote_accounts().as_ref(),
+                keys,
+            ))
+        })
     }
 
     /// Returns the stake in Lamports for the given vote_account.
@@ -471,7 +517,7 @@ impl From<SerdeStakesToStakeFormat> for EpochStakes {
 /// Customization of EpochStakes for snapshot deserialization.
 ///
 /// Needed because snapshots contain additional fields no longer present in EpochStakes.
-// Sampling is overridden at the parent (`DeserializableVersionedEpochStakes::Current.stakes`), so
+// Sampling is overridden at the parent (`DeserializableEpochStakesData::stakes`), so
 // no StableAbi/StableAbiSample is needed here.
 #[cfg_attr(feature = "stable-abi", derive(SchemaWrite))]
 #[derive(Clone, Debug, SchemaRead)]
@@ -700,6 +746,7 @@ pub(crate) mod tests {
         let epoch_stakes = VersionedEpochStakes::new_for_tests(epoch_vote_accounts.clone(), 0);
         let bls_pubkey_to_rank_map = epoch_stakes.bls_pubkey_to_rank_map();
         for (rank, entry) in bls_pubkey_to_rank_map.iter() {
+            assert!(entry.ml_dsa_44_pubkey.is_none());
             assert_eq!(
                 bls_pubkey_to_rank_map.get_rank_for_vote_pubkey(&entry.vote_account_pubkey),
                 Some(&rank),

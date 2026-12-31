@@ -99,6 +99,7 @@ pub enum TransactionConfirmationStatus {
     Processed,
     Confirmed,
     Finalized,
+    PqFinalized,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
@@ -919,7 +920,11 @@ pub struct TransactionStatus {
 
 impl TransactionStatus {
     pub fn satisfies_commitment(&self, commitment_config: CommitmentConfig) -> bool {
-        if commitment_config.is_finalized() {
+        if commitment_config.is_pq_finalized() {
+            // An older RPC may ignore the request's commitment. A root alone
+            // is never evidence of post-quantum finality.
+            self.confirmation_status == Some(TransactionConfirmationStatus::PqFinalized)
+        } else if commitment_config.is_finalized() {
             self.confirmations.is_none()
         } else if commitment_config.is_confirmed() {
             if let Some(status) = &self.confirmation_status {
@@ -1048,6 +1053,13 @@ mod test {
             confirmation_status: Some(TransactionConfirmationStatus::Finalized),
         };
 
+        assert!(!status.satisfies_commitment(CommitmentConfig::pq_finalized()));
+        let pq_status = TransactionStatus {
+            confirmation_status: Some(TransactionConfirmationStatus::PqFinalized),
+            ..status.clone()
+        };
+        assert!(pq_status.satisfies_commitment(CommitmentConfig::pq_finalized()));
+        assert!(pq_status.satisfies_commitment(CommitmentConfig::finalized()));
         assert!(status.satisfies_commitment(CommitmentConfig::finalized()));
         assert!(status.satisfies_commitment(CommitmentConfig::confirmed()));
         assert!(status.satisfies_commitment(CommitmentConfig::processed()));

@@ -125,11 +125,17 @@ impl BlockCommitmentCache {
         self.highest_confirmed_slot()
     }
 
-    pub fn slot_with_commitment(&self, commitment_level: CommitmentLevel) -> Slot {
-        match commitment_level {
-            CommitmentLevel::Processed => self.slot(),
-            CommitmentLevel::Confirmed => self.highest_gossip_confirmed_slot(),
-            CommitmentLevel::Finalized => self.highest_super_majority_root(),
+    pub fn slot_with_commitment(&self, commitment_level: CommitmentLevel) -> Option<Slot> {
+        self.commitment_slots.slot_with_commitment(commitment_level)
+    }
+
+    pub fn set_pq_finalized(&mut self, slot: Slot, bank_id: BankId) {
+        if self
+            .commitment_slots
+            .pq_finalized
+            .is_none_or(|(old, _)| slot > old)
+        {
+            self.commitment_slots.pq_finalized = Some((slot, bank_id));
         }
     }
 
@@ -191,6 +197,7 @@ impl BlockCommitmentCache {
                 root,
                 highest_confirmed_slot: root,
                 highest_super_majority_root: root,
+                pq_finalized: None,
             },
         }
     }
@@ -239,9 +246,20 @@ pub struct CommitmentSlots {
     pub highest_confirmed_slot: Slot,
     /// Highest slot rooted by a super majority of the cluster
     pub highest_super_majority_root: Slot,
+    /// Latest post-quantum proof on the rooted chain, absent until the first proof.
+    pub pq_finalized: Option<(Slot, BankId)>,
 }
 
 impl CommitmentSlots {
+    pub fn slot_with_commitment(&self, commitment_level: CommitmentLevel) -> Option<Slot> {
+        match commitment_level {
+            CommitmentLevel::Processed => Some(self.slot),
+            CommitmentLevel::Confirmed => Some(self.highest_confirmed_slot),
+            CommitmentLevel::Finalized => Some(self.highest_super_majority_root),
+            CommitmentLevel::PqFinalized => self.pq_finalized.map(|(slot, _)| slot),
+        }
+    }
+
     pub fn new_from_slot(slot: Slot) -> Self {
         Self {
             slot,

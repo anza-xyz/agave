@@ -70,6 +70,7 @@ impl PoolVote {
 pub(crate) enum PoolMessage {
     Votes(Vec<PoolVote>),
     Certificates(Vec<Certificate>),
+    PqVotes(Vec<(Block, Pubkey)>),
 }
 
 /// Maximum number of messages to process from a selected message channel before
@@ -93,6 +94,7 @@ pub(crate) struct ConsensusPoolContext {
     pub(crate) leader_schedule_cache: Arc<LeaderScheduleCache>,
     pub(crate) vote_history_highest_parent_ready: Option<(Slot, Block)>,
 
+    pub(crate) pq_proof_sender: Sender<Block>,
     pub(crate) consensus_message_receiver: Receiver<SigVerifiedBatch>,
     pub(crate) footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub(crate) own_votes_receiver: Receiver<VoteMessage>,
@@ -324,6 +326,11 @@ impl ConsensusPoolService {
                 stats,
                 wait_timeout,
             )?;
+            for block in consensus_pool.take_pq_proofs(&ctx.sharable_banks.root()) {
+                if let Err(err) = ctx.pq_proof_sender.try_send(block) {
+                    warn!("Could not forward direct PQ proof for {block:?}: {err}");
+                }
+            }
             stats.maybe_report();
             consensus_pool.maybe_report();
         }
@@ -634,6 +641,11 @@ impl ConsensusPoolService {
                     msgs_received = msgs_received.saturating_add(certs.len() as u64);
                     PoolMessage::Certificates(certs)
                 }
+                SigVerifiedBatch::PqVotes(votes) => {
+                    stats.pq_votes_received += votes.len() as u64;
+                    msgs_received = msgs_received.saturating_add(votes.len() as u64);
+                    PoolMessage::PqVotes(votes)
+                }
             };
             let root_bank = ctx.sharable_banks.root();
             let (new_finalized_slot, mut new_certs_to_send) = Self::add_pool_msg(
@@ -778,6 +790,7 @@ mod tests {
                 sharable_banks,
                 leader_schedule_cache,
                 vote_history_highest_parent_ready: None,
+                pq_proof_sender: unbounded().0,
                 consensus_message_receiver,
                 own_votes_receiver,
                 footer_certs_receiver,

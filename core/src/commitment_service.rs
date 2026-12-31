@@ -29,7 +29,7 @@ impl AggregateCommitmentService {
         block_commitment_cache: Arc<RwLock<BlockCommitmentCache>>,
         subscriptions: Option<Arc<RpcSubscriptions>>,
     ) -> (Sender<CommitmentAggregationData>, Self) {
-        // Votor normally emits no more than two commitment updates per slot.
+        // Votor normally emits no more than three commitment updates per slot.
         // Keep a generous bound for catch-up and standstill recovery.
         let (sender, receiver) = bounded::<CommitmentAggregationData>(1_000);
         let thread = Builder::new()
@@ -37,12 +37,15 @@ impl AggregateCommitmentService {
             .spawn(move || {
                 while !exit.load(Ordering::Relaxed) {
                     let data = match receiver.recv_timeout(Duration::from_secs(1)) {
-                        Ok(data) => receiver.try_iter().last().unwrap_or(data),
+                        // Root and PQ progress are independent. Discarding all but
+                        // the last update can lose a proof indefinitely.
+                        Ok(data) => data,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
 
                     let mut aggregate_commitment_time = Measure::start("aggregate-commitment-ms");
+                    let pq_finalized = data.commitment_type == CommitmentType::PqFinalized;
                     let commitment_slots = update_commitment_cache(
                         &block_commitment_cache,
                         data.commitment_type,
@@ -71,7 +74,11 @@ impl AggregateCommitmentService {
                     );
 
                     if let Some(subscriptions) = subscriptions.as_deref() {
-                        subscriptions.notify_subscribers(commitment_slots);
+                        if pq_finalized {
+                            subscriptions.notify_pq_finalized_subscribers(commitment_slots);
+                        } else {
+                            subscriptions.notify_subscribers(commitment_slots);
+                        }
                     }
                 }
             })
@@ -93,6 +100,7 @@ fn update_commitment_cache(
     let mut cache = block_commitment_cache.write().unwrap();
     match update_type {
         CommitmentType::Notarize => cache.set_slot(slot, bank_id),
+        CommitmentType::PqFinalized => cache.set_pq_finalized(slot, bank_id),
         CommitmentType::Rooted => {
             if slot >= cache.slot() {
                 cache.set_slot(slot, bank_id);
@@ -109,6 +117,20 @@ fn update_commitment_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pq_finalization_is_independent_and_monotonic() {
+        let cache = RwLock::new(BlockCommitmentCache::new_for_tests());
+        let update = |kind, slot| update_commitment_cache(&cache, kind, slot, BankId::new(slot));
+        assert!(update(CommitmentType::Rooted, 8).pq_finalized.is_none());
+        update(CommitmentType::Notarize, 9);
+        update(CommitmentType::PqFinalized, 7);
+        update(CommitmentType::PqFinalized, 6);
+        let slots = update(CommitmentType::Rooted, 9);
+        assert_eq!(slots.pq_finalized, Some((7, BankId::new(7))));
+        assert_eq!(slots.slot, 9);
+        assert_eq!(slots.highest_super_majority_root, 9);
+    }
 
     #[test]
     fn test_alpenglow_update_commitment_cache_tracks_processed_bank_id() {

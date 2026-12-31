@@ -14,6 +14,9 @@ pub trait SlotStatusNotifierInterface {
     /// Notified when a slot is rooted.
     fn notify_slot_rooted(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId);
 
+    /// Notified when a rooted bank reaches post-quantum finality.
+    fn notify_slot_pq_finalized(&self, slot: Slot, parent: Option<Slot>, bank_id: BankId);
+
     /// Notified when the first shred is received for a slot.
     fn notify_first_shred_received(&self, slot: Slot);
 

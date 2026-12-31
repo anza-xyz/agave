@@ -43,6 +43,7 @@ use {
     anyhow::{Result, anyhow},
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, bounded, unbounded},
+    ml_dsa::{MlDsa44, SigningKey},
     serde::{Deserialize, Serialize},
     solana_accounts_db::{
         accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
@@ -322,6 +323,9 @@ pub struct ValidatorConfig {
     pub expected_bank_hash: Option<Hash>,
     pub expected_shred_version: Option<u16>,
     pub voting_disabled: bool,
+    /// ML-DSA-44 signers for the vote account. During rotation, Votor selects
+    /// the key registered in the voted block's epoch.
+    pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -403,6 +407,7 @@ impl ValidatorConfig {
             expected_bank_hash: None,
             expected_shred_version: None,
             voting_disabled: false,
+            pq_finalization_keypairs: Vec::new(),
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -787,6 +792,7 @@ impl Validator {
         }
 
         let mut bank_notification_senders = Vec::new();
+        let mut pq_slot_sender = None;
 
         let geyser_plugin_config_files = config
             .on_start_geyser_plugin_config_files
@@ -800,7 +806,13 @@ impl Validator {
         let geyser_plugin_service =
             if let Some(geyser_plugin_config_files) = geyser_plugin_config_files {
                 let (confirmed_bank_sender, confirmed_bank_receiver) = unbounded();
-                bank_notification_senders.push(confirmed_bank_sender);
+                if config.rpc_addrs.is_some() {
+                    bank_notification_senders.push(confirmed_bank_sender);
+                } else {
+                    // Without the RPC bank tracker, send PQ notifications
+                    // directly to the Geyser slot status observer.
+                    pq_slot_sender = Some(confirmed_bank_sender);
+                }
                 let rpc_to_plugin_manager_receiver_and_exit =
                     rpc_to_plugin_manager_receiver.map(|receiver| (receiver, exit.clone()));
                 Some(
@@ -1630,6 +1642,8 @@ impl Validator {
             outstanding_repair_requests.clone(),
             slot_status_notifier,
             AlpenglowInitializationState {
+                pq_finalization_keypairs: config.pq_finalization_keypairs.clone(),
+                pq_slot_sender,
                 alpenglow_slot_clock: alpenglow_slot_clock.clone(),
                 leader_window_info_sender,
                 optimistic_parent_sender,

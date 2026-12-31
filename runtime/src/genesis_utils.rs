@@ -19,6 +19,7 @@ use {
     },
     bitvec::vec::BitVec,
     log::*,
+    ml_dsa::{Keypair as _, MlDsa44, SigningKey},
     solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_bls_signatures::{
         BLS_SIGNATURE_AFFINE_SIZE, Pubkey as BLSPubkey, Signature as BLSSignature,
@@ -41,7 +42,10 @@ use {
     solana_stake_interface::state::{Authorized, Lockup, Meta, StakeStateV2},
     solana_system_interface::program as system_program,
     solana_sysvar::epoch_rewards,
-    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4},
+    solana_vote_interface::{
+        instruction::derive_ml_dsa_44_pubkey_address,
+        state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, ML_DSA_44_REGISTRATION_TAG, VoteStateV4},
+    },
     solana_vote_program::vote_state,
     std::borrow::Borrow,
     wincode::{SchemaRead, SchemaWrite},
@@ -271,6 +275,7 @@ pub fn create_genesis_config_with_vote_accounts_and_cluster_type(
         .into_iter()
         .map(|(pubkey, account)| (pubkey, Account::from(account)));
         genesis_config_info.genesis_config.accounts.extend(accounts);
+        add_ml_dsa_44_registration(&mut genesis_config_info.genesis_config, &vote_pubkey);
     }
 
     genesis_config_info
@@ -468,6 +473,44 @@ pub fn bls_pubkey_to_compressed_bytes(
     wincode::serialize(&key).unwrap().try_into().unwrap()
 }
 
+/// The deterministic key used for development registrations. Its seed is public,
+/// so only use it in local clusters and tests.
+pub fn create_test_ml_dsa_44_signing_key(vote_pubkey: &Pubkey) -> SigningKey<MlDsa44> {
+    SigningKey::from_seed(&vote_pubkey.to_bytes().into())
+}
+
+/// Build a deterministic ML-DSA-44 registration for development and tests only.
+pub fn create_ml_dsa_44_registration(
+    vote_pubkey: &Pubkey,
+    rent: &Rent,
+) -> (Pubkey, AccountSharedData) {
+    let (pda, _) = derive_ml_dsa_44_pubkey_address(vote_pubkey);
+    let key = create_test_ml_dsa_44_signing_key(vote_pubkey);
+    let mut data = ML_DSA_44_REGISTRATION_TAG.to_vec();
+    data.extend_from_slice(&key.verifying_key().encode());
+    let account = AccountSharedData::new_with_data(
+        rent.minimum_balance(data.len()).max(1),
+        data,
+        &solana_vote_program::id(),
+    );
+    (pda, account)
+}
+
+/// Supply a development validator's registration when required by VAT, preserving
+/// any registration explicitly provided in the genesis accounts.
+pub fn add_ml_dsa_44_registration(genesis_config: &mut GenesisConfig, vote_pubkey: &Pubkey) {
+    if genesis_config
+        .accounts
+        .contains_key(&agave_feature_set::require_pq_finalization_key_for_vat::id())
+    {
+        let (pda, account) = create_ml_dsa_44_registration(vote_pubkey, &genesis_config.rent);
+        genesis_config
+            .accounts
+            .entry(pda)
+            .or_insert_with(|| account.into());
+    }
+}
+
 pub(crate) fn create_validator(
     rent: &Rent,
     node_pubkey: Pubkey,
@@ -618,6 +661,7 @@ pub fn create_genesis_config_with_leader_ex(
     for feature_id in feature_set.active().keys() {
         activate_feature(&mut genesis_config, *feature_id);
     }
+    add_ml_dsa_44_registration(&mut genesis_config, validator_vote_account_pubkey);
     if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
         configure_alpenglow_at_genesis(&mut genesis_config);
     }
@@ -817,6 +861,31 @@ mod tests {
             create_genesis_config_with_vote_accounts(1_000_000, &[validator], vec![1])
                 .genesis_config;
         assert_alpenglow_genesis(&genesis_config);
+    }
+
+    #[test]
+    fn test_genesis_registers_all_vat_keys() {
+        let validators = [
+            ValidatorVoteKeypairs::new_rand(),
+            ValidatorVoteKeypairs::new_rand(),
+        ];
+        let genesis = create_genesis_config_with_vote_accounts(1_000_000, &validators, vec![2, 1]);
+        let bank = crate::bank::Bank::new_for_tests(&genesis.genesis_config);
+        let ranks = bank.get_rank_map(0).unwrap();
+        assert_eq!(ranks.len(), validators.len());
+        for (_, entry) in ranks.iter() {
+            let (pda, _) = derive_ml_dsa_44_pubkey_address(&entry.vote_account_pubkey);
+            let account = &genesis.genesis_config.accounts[&pda];
+            assert!(account.lamports > 0);
+            assert_eq!(account.owner, solana_vote_program::id());
+            assert_eq!(
+                account
+                    .data
+                    .strip_prefix(ML_DSA_44_REGISTRATION_TAG)
+                    .unwrap(),
+                entry.ml_dsa_44_pubkey.as_deref().unwrap()
+            );
+        }
     }
 
     #[test]

@@ -293,6 +293,8 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierForTest {
 
     fn notify_slot_rooted(&self, _slot: Slot, _parent: Option<Slot>, _bank_id: BankId) {}
 
+    fn notify_slot_pq_finalized(&self, _slot: Slot, _parent: Option<Slot>, _bank_id: BankId) {}
+
     fn notify_first_shred_received(&self, _slot: Slot) {}
 
     fn notify_completed(&self, _slot: Slot) {}

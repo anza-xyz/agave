@@ -4825,6 +4825,41 @@ mod tests {
     }
 
     #[test]
+    fn test_pq_finalized_confirmation_requires_explicit_proof_status() {
+        let signature = Signature::default();
+        let commitment = CommitmentConfig::pq_finalized();
+        // Older nodes may ignore a commitment and return an ordinary root.
+        assert!(
+            !RpcClient::new_mock("succeeds")
+                .confirm_transaction_with_commitment(&signature, commitment)
+                .unwrap()
+                .value
+        );
+
+        let mut io = IoHandler::default();
+        io.add_sync_method("getSignatureStatuses", |params: Params| {
+            let params: Vec<Value> = params.parse()?;
+            assert_eq!(params[1]["commitment"], "pqFinalized");
+            Ok(json!({
+                "context": {"slot": 42},
+                "value": [{"slot": 41, "confirmations": null, "status": {"Ok": null},
+                    "err": null, "confirmationStatus": "pqFinalized"}],
+            }))
+        });
+        let server = ServerBuilder::new(io)
+            .start_http(&"127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let client =
+            RpcClient::new_with_commitment(format!("http://{}", server.address()), commitment);
+        assert!(client.confirm_transaction(&signature).unwrap());
+        assert_eq!(
+            client.get_signature_status(&signature).unwrap(),
+            Some(Ok(()))
+        );
+        server.close();
+    }
+
+    #[test]
     fn test_get_signature_statuses_with_config() {
         let signature = Signature::default();
         let config = RpcSignatureStatusConfig {

@@ -3122,7 +3122,11 @@ impl VerboseDisplay for CliTransactionConfirmation {
             )?;
             write!(w, "{transaction}")?;
         } else if let Some(confirmation_status) = &self.confirmation_status {
-            if confirmation_status != &TransactionConfirmationStatus::Finalized {
+            if !matches!(
+                confirmation_status,
+                TransactionConfirmationStatus::Finalized
+                    | TransactionConfirmationStatus::PqFinalized
+            ) {
                 writeln!(w)?;
                 writeln!(
                     w,

@@ -33,6 +33,8 @@ agave-votor-transport = { workspace = true }
 bitvec = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
+lru = { workspace = true }
+ml-dsa = { workspace = true }
 parking_lot = { workspace = true }
 qualifier_attr = { workspace = true }
 rayon = { workspace = true }
@@ -46,6 +48,7 @@ solana-measure = { workspace = true }
 solana-metrics = { workspace = true }
 solana-packet = { workspace = true }
 solana-perf = { workspace = true }
+solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
 solana-signer-store = { workspace = true }
 solana-streamer = { workspace = true }
@@ -55,6 +58,7 @@ wincode = { workspace = true }
 
 [dev-dependencies]
 agave-bls-sigverify = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
+agave-feature-set = { workspace = true }
 agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 bytes = { workspace = true }
 criterion = { workspace = true }
@@ -64,7 +68,6 @@ solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-perf = { path = "../perf", features = ["agave-unstable-api"] }
-solana-pubkey = { workspace = true }
 solana-signer = { workspace = true }
 tokio = { workspace = true }
 

@@ -5143,8 +5143,17 @@ fn test_fuzz_instructions() {
 // new feature that affects the bank hash, you should update this test to use a
 // test matrix that tests the bank hash calculation with and without your
 // added feature.
-#[test]
-fn test_bank_hash_consistency() {
+#[test_case(false, [
+    "DPrNiTL6knphkp6HxWTMqaqJfqsJZhr19ZvhDDvNLYsb",
+    "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq",
+    "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73",
+]; "before_pq_vat")]
+#[test_case(true, [
+    "BcCVzX4cSJzypCMNCccgMVwBNhcHzbSNroB3fzLBJknN",
+    "A3YGyF4qCUmGvrbap5kajGVHhRKq9wpcSviqUJ5nWhRq",
+    "BVprsn99WQ75VRwZzqQ6MvnUiRNeujvr2Y86V7GqdfCb",
+]; "with_pq_vat")]
+fn test_bank_hash_consistency(require_pq_key: bool, expected_hashes: [&str; 3]) {
     const VALIDATOR_STAKE_LAMPORTS: u64 = 100 * LAMPORTS_PER_SOL;
 
     let mut genesis_config = GenesisConfig {
@@ -5169,7 +5178,7 @@ fn test_bank_hash_consistency() {
         })
         .collect::<Vec<_>>();
     let create_validator_accounts = |validator_keypairs: &ValidatorVoteKeypairs, stake_lamports| {
-        genesis_utils::create_validator(
+        let mut accounts = genesis_utils::create_validator(
             &genesis_config.rent,
             validator_keypairs.node_keypair.pubkey(),
             1_000_000,
@@ -5178,7 +5187,14 @@ fn test_bank_hash_consistency() {
             validator_keypairs.stake_keypair.pubkey(),
             stake_lamports,
             Some(validator_keypairs.bls_keypair.public.to_bytes_compressed()),
-        )
+        );
+        if require_pq_key {
+            accounts.push(genesis_utils::create_ml_dsa_44_registration(
+                &validator_keypairs.vote_keypair.pubkey(),
+                &genesis_config.rent,
+            ));
+        }
+        accounts
     };
     let genesis_validator_accounts =
         create_validator_accounts(&validator_keypairs[0], VALIDATOR_STAKE_LAMPORTS);
@@ -5192,7 +5208,10 @@ fn test_bank_hash_consistency() {
 
     // Set the feature set to all enabled so that we detect any inconsistencies
     // in the hash computation that may arise from feature set changes
-    let feature_set = FeatureSet::all_enabled();
+    let mut feature_set = FeatureSet::all_enabled();
+    if !require_pq_key {
+        feature_set.deactivate(&agave_feature_set::require_pq_finalization_key_for_vat::id());
+    }
     // Keep the genesis blockhash used by the fixed bank hash expectations.
     let genesis_hash = genesis_config.hash();
     genesis_utils::add_genesis_vote_reward_account(&mut genesis_config);
@@ -5266,32 +5285,16 @@ fn test_bank_hash_consistency() {
         bank.calculate_capitalization_for_tests()
     );
 
-    loop {
-        goto_end_of_slot(Arc::clone(&bank));
-        if bank.slot == 0 {
-            assert_eq!(bank.epoch(), 0);
-            assert_eq!(
-                bank.hash().to_string(),
-                "DPrNiTL6knphkp6HxWTMqaqJfqsJZhr19ZvhDDvNLYsb",
-            );
+    goto_end_of_slot(Arc::clone(&bank));
+    for ((slot, epoch), expected_hash) in
+        [(0, 0), (32, 1), (128, 2)].into_iter().zip(expected_hashes)
+    {
+        while bank.slot() < slot {
+            bank = Arc::new(new_from_parent(bank));
+            goto_end_of_slot(Arc::clone(&bank));
         }
-
-        if bank.slot == 32 {
-            assert_eq!(bank.epoch(), 1);
-            assert_eq!(
-                bank.hash().to_string(),
-                "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq",
-            );
-        }
-        if bank.slot == 128 {
-            assert_eq!(bank.epoch(), 2);
-            assert_eq!(
-                bank.hash().to_string(),
-                "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73",
-            );
-            break;
-        }
-        bank = Arc::new(new_from_parent(bank));
+        assert_eq!(bank.epoch(), epoch);
+        assert_eq!(bank.hash().to_string(), expected_hash, "slot {slot}");
     }
 }
 
@@ -5592,7 +5595,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "DTqga26g4GFCQ29xEEQkaPLh1iKNCi7V7dzQuXUvepQa",
+        "oq36HJUPCuu7oqzFtAG2NNfYipxbpesSdnoN6eD94pH",
     );
 }
 

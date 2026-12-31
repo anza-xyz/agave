@@ -3,9 +3,7 @@ mod serde_snapshot_tests {
     use {
         crate::{
             bank::{Bank, BankHashStats, BankId, test_utils as bank_test_utils},
-            epoch_stakes::{
-                EpochAuthorizedVoters, EpochStakes, NodeIdToVoteAccounts, VersionedEpochStakes,
-            },
+            epoch_stakes::VersionedEpochStakes,
             genesis_utils::{
                 GenesisConfigInfo, activate_all_features, create_genesis_config_with_leader,
             },
@@ -17,6 +15,7 @@ mod serde_snapshot_tests {
             },
             snapshot_bank_utils,
             snapshot_utils::create_tmp_accounts_dir_for_tests,
+            stakes::{SerdeStakesToStakeFormat, Stakes},
         },
         agave_fs::{FileInfo, buffered_reader::FileBufRead as _, io_setup::IoSetupState},
         agave_snapshots::snapshot_config::SnapshotConfig,
@@ -41,13 +40,15 @@ mod serde_snapshot_tests {
         solana_epoch_schedule::EpochSchedule,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
+        solana_vote::vote_account::{VoteAccount, VoteAccounts},
+        solana_vote_interface::state::ML_DSA_44_PUBLIC_KEY_SIZE,
         std::{
             fs::File,
             io::{self, BufReader, BufWriter, Cursor, Read, Write},
             mem,
             ops::RangeFull,
             path::Path,
-            sync::{Arc, OnceLock, atomic::Ordering},
+            sync::{Arc, atomic::Ordering},
         },
         tempfile::TempDir,
         test_case::test_case,
@@ -939,16 +940,19 @@ mod serde_snapshot_tests {
         bank.fee_rate_governor.lamports_per_signature = 7000;
         // Note that epoch_stakes already has two epoch stakes entries for epochs 0 and 1
         // which will also be serialized to the versioned epoch stakes extra field, so add a
-        // third entry to exercise round-tripping the extra field.
+        // third entry to exercise round-tripping both versions of epoch stakes.
+        let vote_pubkey = Pubkey::new_unique();
+        let key = Arc::new([7; ML_DSA_44_PUBLIC_KEY_SIZE]);
+        let vote_accounts = VoteAccounts::from(Arc::new(
+            [(vote_pubkey, (42, VoteAccount::new_random()))].into(),
+        ));
         bank.set_epoch_stakes_for_test(
             42,
-            VersionedEpochStakes::Current {
-                stakes: EpochStakes::default(),
-                total_stake: 42,
-                node_id_to_vote_accounts: Arc::<NodeIdToVoteAccounts>::default(),
-                epoch_authorized_voters: Arc::<EpochAuthorizedVoters>::default(),
-                bls_pubkey_to_rank_map: OnceLock::new(),
-            },
+            VersionedEpochStakes::new_with_ml_dsa_44_pubkeys(
+                SerdeStakesToStakeFormat::Account(Stakes::new(vote_accounts, 41)),
+                42,
+                [(vote_pubkey, Arc::clone(&key))].into(),
+            ),
         );
         assert_eq!(bank.epoch_stakes_map().len(), 3);
 
@@ -992,6 +996,10 @@ mod serde_snapshot_tests {
         .unwrap();
 
         assert_eq!(bank.epoch_stakes_map(), dbank.epoch_stakes_map());
+        let map = dbank.epoch_stakes(42).unwrap().bls_pubkey_to_rank_map();
+        let entry = map.get_pubkey_stake_entry(0).unwrap();
+        assert_eq!(entry.vote_account_pubkey, vote_pubkey);
+        assert_eq!(entry.ml_dsa_44_pubkey.as_ref(), Some(&key));
         assert_eq!(
             bank.fee_rate_governor.lamports_per_signature,
             dbank.fee_rate_governor.lamports_per_signature

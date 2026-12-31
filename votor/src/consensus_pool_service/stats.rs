@@ -20,6 +20,7 @@ pub(super) struct ConsensusPoolServiceStats {
     pub(super) own_votes_received: Saturating<u64>,
     pub(super) footer_certs_received: Saturating<u64>,
     pub(super) vote_aggregates_received: Saturating<u64>,
+    pub(super) pq_votes_received: Saturating<u64>,
     pub(super) certs_received: Saturating<u64>,
     pub(super) own_message_receive_limit_reached: Saturating<u64>,
     pub(super) footer_message_receive_limit_reached: Saturating<u64>,
@@ -46,6 +47,7 @@ impl ConsensusPoolServiceStats {
             consensus_message_batch_receive_limit_reached: Saturating(0),
             own_votes_received: Saturating(0),
             vote_aggregates_received: Saturating(0),
+            pq_votes_received: Saturating(0),
             certs_received: Saturating(0),
             footer_certs_received: Saturating(0),
             standstill: false,
@@ -67,6 +69,7 @@ impl ConsensusPoolServiceStats {
             own_votes_received,
             footer_certs_received,
             vote_aggregates_received,
+            pq_votes_received,
             certs_received,
             own_message_receive_limit_reached,
             footer_message_receive_limit_reached,
@@ -98,6 +101,7 @@ impl ConsensusPoolServiceStats {
                 i64
             ),
             ("vote_aggregates_received", vote_aggregates_received.0, i64),
+            ("pq_votes_received", pq_votes_received.0, i64),
             ("own_votes_received", own_votes_received.0, i64),
             ("certs_received", certs_received.0, i64),
             (

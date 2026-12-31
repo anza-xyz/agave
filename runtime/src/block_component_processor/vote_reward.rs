@@ -574,8 +574,9 @@ mod tests {
         crate::{
             bank_forks::BankForks,
             genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_leader_ex,
-                create_genesis_config_with_vote_accounts, create_validator,
+                ValidatorVoteKeypairs, add_ml_dsa_44_registration,
+                create_genesis_config_with_leader_ex, create_genesis_config_with_vote_accounts,
+                create_validator,
             },
             inflation_rewards::{MAX_BPS, commission_split_preserve_lamports},
             stake_utils,
@@ -1115,6 +1116,7 @@ mod tests {
                 .into_iter()
                 .map(|(pubkey, account)| (pubkey, Account::from(account)));
                 genesis_config.accounts.extend(accounts);
+                add_ml_dsa_44_registration(&mut genesis_config, &vote_pubkey);
             }
             set_commission(&mut genesis_config, &validators, commission_bps);
 

@@ -25,11 +25,28 @@ Release channels have their own copy of this changelog:
   return raw instruction data as `[data, "base64"]` in `json` and `jsonParsed`
   responses. The default remains a base58 string.
 
+* RPC and PubSub clients can request `pqFinalized` to require an unbroken
+  sequence of SIMD-0772 proofs. `getSlot` returns the last proven slot through
+  gaps. Requests for bank state fail if the proven bank is no longer available.
+  Keep `pq-finalized.bin` in the ledger to resume verification after restart.
+
 ### Validator
 
 #### Breaking
 
+* Geyser plugins must rebuild against the validator's revision of
+  [`agave-geyser-plugin-interface`](https://github.com/anza-xyz/agave-sdk/pull/307)
+  and handle `SlotStatus::PqFinalized`. This bank status reports post-quantum
+  finalization separately from `SlotStatus::Rooted`.
+
 #### Changes
+
+* Validators can send post-quantum finalization votes when the
+  [SIMD-0772](https://github.com/solana-foundation/solana-improvement-documents/pull/772)
+  voting feature activates. Use `--pq-finalization-keypair FILE` with the
+  registered ML-DSA-44 signing seed as a JSON array of 32 bytes. During key
+  rotation, supply both files by repeating the flag. Keep the vote account's
+  `pq-vote-<vote-account>.bin` ledger file across restarts and failovers.
 
 ### CLI
 

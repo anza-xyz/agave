@@ -28,6 +28,8 @@ pub(super) struct SigVerifierStats {
     pub(super) num_pkts: Saturating<u64>,
     /// Number of times we failed to deserialize a packet.
     pub(super) num_malformed_pkts: Saturating<u64>,
+    pub(super) num_invalid_pq_votes: Saturating<u64>,
+    pub(super) num_verified_pq_votes: Saturating<u64>,
     /// Number of votes discarded due to an invalid rank.
     pub(super) discard_vote_invalid_rank: Saturating<u64>,
     /// Number of votes discarded due to no epoch stakes.
@@ -59,6 +61,8 @@ impl Default for SigVerifierStats {
             num_pkts: Saturating(0),
             discard_vote_invalid_rank: Saturating(0),
             num_malformed_pkts: Saturating(0),
+            num_invalid_pq_votes: Saturating(0),
+            num_verified_pq_votes: Saturating(0),
             discard_vote_no_epoch_stakes: Saturating(0),
             num_old_votes_received: Saturating(0),
             num_old_certs_received: Saturating(0),
@@ -95,6 +99,8 @@ impl SigVerifierStats {
             extract_filter_msgs_us,
             num_pkts,
             num_malformed_pkts,
+            num_invalid_pq_votes,
+            num_verified_pq_votes,
             num_old_votes_received,
             num_old_certs_received,
             num_verified_certs_received,
@@ -146,6 +152,8 @@ impl SigVerifierStats {
                 i64
             ),
             ("num_malformed_pkts", num_malformed_pkts.0, i64),
+            ("num_invalid_pq_votes", num_invalid_pq_votes.0, i64),
+            ("num_verified_pq_votes", num_verified_pq_votes.0, i64),
             ("num_old_certs_received", num_old_certs_received.0, i64),
             (
                 "verify_and_send_batch_us_max",

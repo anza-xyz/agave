@@ -39,6 +39,7 @@ use {
     agave_votor_transport::{PeerList, endpoint::QuicDatagramEndpoint},
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, Sender, bounded, unbounded},
+    ml_dsa::{MlDsa44, SigningKey},
     solana_clock::Slot,
     solana_geyser_plugin_manager::block_metadata_notifier_interface::BlockMetadataNotifierArc,
     solana_gossip::cluster_info::ClusterInfo,
@@ -57,8 +58,12 @@ use {
     solana_poh::poh_recorder::SharedLeaderState,
     solana_pubkey::Pubkey,
     solana_rpc::{
-        max_slots::MaxSlots, optimistically_confirmed_bank_tracker::BankNotificationSenderConfig,
-        rpc_subscriptions::RpcSubscriptions, slot_status_notifier::SlotStatusNotifier,
+        max_slots::MaxSlots,
+        optimistically_confirmed_bank_tracker::{
+            BankNotificationSenderConfig, SlotNotificationSender,
+        },
+        rpc_subscriptions::RpcSubscriptions,
+        slot_status_notifier::SlotStatusNotifier,
     },
     solana_runtime::{
         bank_forks::BankForks,
@@ -157,6 +162,8 @@ impl Default for TvuConfig {
 
 /// Shared state from validator necessary to instantiate votor and related services
 pub struct AlpenglowInitializationState {
+    pub pq_finalization_keypairs: Vec<Arc<SigningKey<MlDsa44>>>,
+    pub pq_slot_sender: Option<SlotNotificationSender>,
     pub alpenglow_slot_clock: SharedAlpenglowSlotClock,
     // Shared with block creation loop
     pub leader_window_info_sender: Sender<LeaderWindowInfo>,
@@ -235,6 +242,8 @@ impl Tvu {
         } = sockets;
 
         let AlpenglowInitializationState {
+            pq_finalization_keypairs,
+            pq_slot_sender,
             alpenglow_slot_clock,
             leader_window_info_sender,
             optimistic_parent_sender,
@@ -336,7 +345,7 @@ impl Tvu {
                 certificate_receiver,
                 verified_voter_slots_sender,
                 reward_aggregates_sender.clone(),
-                consensus_message_sender,
+                consensus_message_sender.clone(),
                 consensus_metrics_sender.clone(),
             ),
         );
@@ -464,6 +473,7 @@ impl Tvu {
             vote_history_storage: vote_history_storage.clone(),
             generated_cert_types,
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
+            pq_finalization_keypairs,
             blockstore: blockstore.clone(),
             bank_forks: bank_forks.clone(),
             cluster_info: cluster_info.clone(),
@@ -475,6 +485,7 @@ impl Tvu {
             bls_sender: bls_sender.clone(),
             commitment_sender: votor_commitment_sender.clone(),
             bank_notification_sender: bank_notification_sender.clone(),
+            pq_slot_sender,
             leader_window_info_sender,
             highest_parent_ready: highest_parent_ready.clone(),
             event_sender: votor_event_sender.clone(),
@@ -484,6 +495,7 @@ impl Tvu {
             repair_event_sender,
             event_receiver: votor_event_receiver,
             first_shred_receiver,
+            consensus_message_sender,
             consensus_message_receiver,
             own_votes_receiver,
             footer_certs_receiver,
@@ -756,6 +768,8 @@ pub mod tests {
             outstanding_repair_requests,
             None, // slot_status_notifier
             AlpenglowInitializationState {
+                pq_finalization_keypairs: Vec::new(),
+                pq_slot_sender: None,
                 alpenglow_slot_clock: SharedAlpenglowSlotClock::default(),
                 leader_window_info_sender,
                 optimistic_parent_sender,
