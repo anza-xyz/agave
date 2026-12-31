@@ -23,6 +23,7 @@ use {
     },
     std::{
         collections::{HashMap, VecDeque},
+        iter,
         path::Path,
         time::{Duration, SystemTime},
     },
@@ -144,6 +145,32 @@ fn should_skip_snapshot_check(
     }
 }
 
+fn find_idle_windows(
+    first_slot_in_epoch: Slot,
+    first_slot_in_next_epoch: Slot,
+    leader_schedule: &VecDeque<Slot>,
+    min_idle_slots: Slot,
+) -> (VecDeque<(Slot, Slot)>, Slot) {
+    let mut idle_windows = VecDeque::new();
+    let mut max_idle_window = 0;
+
+    let mut idle_window_start_slot = first_slot_in_epoch;
+    for next_leader_slot in leader_schedule
+        .iter()
+        .copied()
+        .chain(iter::once(first_slot_in_next_epoch))
+    {
+        let idle_window = next_leader_slot - idle_window_start_slot;
+        max_idle_window = max_idle_window.max(idle_window);
+        if idle_window > min_idle_slots {
+            idle_windows.push_back((idle_window_start_slot, idle_window));
+        }
+        idle_window_start_slot = next_leader_slot;
+    }
+
+    (idle_windows, max_idle_window)
+}
+
 pub fn wait_for_restart_window(
     ledger_path: &Path,
     identity: Option<Pubkey>,
@@ -198,7 +225,7 @@ pub fn wait_for_restart_window(
     let mut current_epoch = None;
     let mut leader_schedule = VecDeque::new();
     let mut restart_snapshot = None;
-    let mut upcoming_idle_windows = vec![]; // Vec<(starting slot, idle window length in slots)>
+    let mut upcoming_idle_windows = VecDeque::new(); // (starting slot, idle window length in slots)
 
     let progress_bar = new_spinner_progress_bar();
     let monitor_start_time = SystemTime::now();
@@ -270,33 +297,23 @@ pub fn wait_for_restart_window(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|slot_index| first_slot_in_epoch.saturating_add(slot_index as u64))
-                .filter(|slot| *slot > epoch_info.absolute_slot)
                 .collect::<VecDeque<_>>();
 
-            upcoming_idle_windows.clear();
-            {
-                let has_leader_slots = !leader_schedule.is_empty();
-                let mut leader_schedule = leader_schedule.clone();
-                let mut max_idle_window = 0;
-
-                let mut idle_window_start_slot = epoch_info.absolute_slot;
-                while let Some(next_leader_slot) = leader_schedule.pop_front() {
-                    let idle_window = next_leader_slot - idle_window_start_slot;
-                    max_idle_window = max_idle_window.max(idle_window);
-                    if idle_window > min_idle_slots {
-                        upcoming_idle_windows.push((idle_window_start_slot, idle_window));
-                    }
-                    idle_window_start_slot = next_leader_slot;
-                }
-                if has_leader_slots && upcoming_idle_windows.is_empty() {
-                    return Err(format!(
-                        "Validator has no idle window of at least {min_idle_slots} slots. Largest \
-                         idle window for epoch {} is {max_idle_window} slots",
-                        epoch_info.epoch,
-                    )
-                    .into());
-                }
+            let (idle_windows, max_idle_window) = find_idle_windows(
+                first_slot_in_epoch,
+                first_slot_in_epoch + epoch_info.slots_in_epoch,
+                &leader_schedule,
+                min_idle_slots,
+            );
+            if !leader_schedule.is_empty() && idle_windows.is_empty() {
+                return Err(format!(
+                    "Validator has no idle window of at least {min_idle_slots} slots. Largest \
+                     idle window for epoch {} is {max_idle_window} slots",
+                    epoch_info.epoch,
+                )
+                .into());
             }
+            upcoming_idle_windows = idle_windows;
 
             current_epoch = Some(epoch_info.epoch);
         }
@@ -319,11 +336,11 @@ pub fn wait_for_restart_window(
                         leader_schedule.pop_front();
                     }
                     while upcoming_idle_windows
-                        .first()
+                        .front()
                         .map(|(slot, _)| *slot < epoch_info.absolute_slot)
                         .unwrap_or(false)
                     {
-                        upcoming_idle_windows.pop();
+                        upcoming_idle_windows.pop_front();
                     }
 
                     match leader_schedule.front() {
@@ -336,7 +353,7 @@ pub fn wait_for_restart_window(
                             if idle_slots >= min_idle_slots {
                                 Ok(())
                             } else {
-                                Err(match upcoming_idle_windows.first() {
+                                Err(match upcoming_idle_windows.front() {
                                     Some((starting_slot, length_in_slots)) => {
                                         format!(
                                             "Next idle window in {} slots, for {} slots",
@@ -542,5 +559,49 @@ mod tests {
         assert!(!should_skip_snapshot_check(false, Some(true)));
         // None means old server version (MethodNotFound); leave snapshot check enabled
         assert!(!should_skip_snapshot_check(false, None));
+    }
+
+    #[test]
+    fn test_find_idle_windows() {
+        let first_slot_in_epoch = 432_000;
+        let first_slot_in_next_epoch = 864_000;
+        let min_idle_slots = 2_000;
+
+        for (leader_slot_indices, expected_idle_windows, expected_max_idle_window) in [
+            (vec![], vec![(0, 432_000)], 432_000),
+            (
+                vec![
+                    3_448, 3_449, 3_450, 3_451, 218_552, 218_553, 218_554, 218_555,
+                ],
+                vec![(0, 3_448), (3_451, 215_101), (218_555, 213_445)],
+                215_101,
+            ),
+            (vec![2_000, 430_000], vec![(2_000, 428_000)], 428_000),
+            (
+                vec![2_000, 4_000, 6_000, 428_000, 430_000],
+                vec![(6_000, 422_000)],
+                422_000,
+            ),
+            ((0..432_000).step_by(1_000).collect(), vec![], 1_000),
+        ] {
+            let leader_schedule = leader_slot_indices
+                .into_iter()
+                .map(|slot_index| first_slot_in_epoch + slot_index)
+                .collect();
+            let expected_idle_windows = expected_idle_windows
+                .into_iter()
+                .map(|(slot_index, idle_window)| (first_slot_in_epoch + slot_index, idle_window))
+                .collect();
+
+            assert_eq!(
+                find_idle_windows(
+                    first_slot_in_epoch,
+                    first_slot_in_next_epoch,
+                    &leader_schedule,
+                    min_idle_slots,
+                ),
+                (expected_idle_windows, expected_max_idle_window),
+            );
+        }
     }
 }
