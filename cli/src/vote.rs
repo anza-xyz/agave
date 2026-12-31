@@ -16,10 +16,12 @@ use {
         stake::check_current_authority,
     },
     agave_feature_set::{
-        alpenglow, bls_pubkey_management_in_vote_account, vote_account_initialize_v2,
+        alpenglow, bls_pubkey_management_in_vote_account, enable_pq_finalization_key_registration,
+        vote_account_initialize_v2,
     },
     agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
     clap::{App, Arg, ArgMatches, SubCommand, value_t_or_exit},
+    ml_dsa::{Keypair as _, MlDsa44, SigningKey},
     solana_account::Account,
     solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clap_utils::{
@@ -38,23 +40,29 @@ use {
     },
     solana_commitment_config::CommitmentConfig,
     solana_feature_gate_interface::from_account,
+    solana_instruction::Instruction,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::config::RpcGetVoteAccountsConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
+    solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
     solana_system_interface::error::SystemError,
+    solana_transaction::versioned::VersionedTransaction,
     solana_vote_interface::{
         error::VoteError,
         instruction::{
             self as vote_instruction, CommissionKind, CreateVoteAccountConfig, withdraw,
         },
         state::{
-            BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteAuthorize,
-            VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs, generate_pop_message,
+            BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE,
+            ML_DSA_44_POP_CONTEXT, RegisterMlDsa44PubkeyArgs, VoteAuthorize, VoteInit, VoteInitV2,
+            VoteStateV4, VoterWithBLSArgs, generate_bls_pop_message,
+            generate_ml_dsa_44_pop_message,
         },
     },
-    std::rc::Rc,
+    std::{fs::File, rc::Rc},
+    zeroize::Zeroize,
 };
 
 // The following is inlined from solana-vote-program
@@ -66,7 +74,7 @@ fn create_bls_proof_of_possession(
     [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
 ) {
     let bls_pubkey_bytes = bls_keypair.public.to_bytes_compressed();
-    let message = generate_pop_message(vote_account_pubkey);
+    let message = generate_bls_pop_message(vote_account_pubkey);
 
     let proof_of_possession = bls_keypair.proof_of_possession(Some(&message));
     let proof_of_possession_bytes = proof_of_possession.to_bytes_compressed();
@@ -74,8 +82,61 @@ fn create_bls_proof_of_possession(
     (bls_pubkey_bytes, proof_of_possession_bytes)
 }
 
+fn ml_dsa_44_registration_args(
+    vote_account: &Pubkey,
+    keypair_path: &str,
+) -> Result<RegisterMlDsa44PubkeyArgs, CliError> {
+    let file = File::open(keypair_path).map_err(|err| {
+        CliError::BadParameter(format!(
+            "Cannot open ML-DSA-44 key file {keypair_path}: {err}"
+        ))
+    })?;
+    let mut seed: [u8; 32] = serde_json::from_reader(file).map_err(|_| {
+        CliError::BadParameter(format!(
+            "Invalid ML-DSA-44 key file {keypair_path}. Expected a 32-byte JSON seed from \
+             solana-keygen ml-dsa-44"
+        ))
+    })?;
+    let key = SigningKey::<MlDsa44>::from_seed((&seed).into());
+    seed.zeroize();
+    let public_key = key.verifying_key().encode().into();
+    let message = generate_ml_dsa_44_pop_message(vote_account, &public_key);
+    // Offline signers must be able to reproduce exactly the same transaction.
+    let signature = key
+        .expanded_key()
+        .sign_deterministic(&message, ML_DSA_44_POP_CONTEXT)
+        .map_err(|_| CliError::InvalidSignature)?;
+    Ok(RegisterMlDsa44PubkeyArgs {
+        public_key,
+        proof_of_possession: signature.encode().into(),
+    })
+}
+
 pub trait VoteSubCommands {
     fn vote_subcommands(self) -> Self;
+}
+
+fn ml_dsa_44_subcommand(name: &'static str) -> App<'static, 'static> {
+    SubCommand::with_name(name)
+        .arg(pubkey!(
+            Arg::with_name("vote_account_pubkey")
+                .index(1)
+                .value_name("VOTE_ACCOUNT_ADDRESS")
+                .required(true),
+            "Vote account to update."
+        ))
+        .arg(
+            Arg::with_name("authorized_withdrawer")
+                .long("authorized-withdrawer")
+                .value_name("AUTHORIZED_KEYPAIR")
+                .takes_value(true)
+                .validator(is_valid_signer)
+                .help("Authorized withdrawer [default: cli config keypair]"),
+        )
+        .offline_args()
+        .nonce_args(false)
+        .arg(memo_arg())
+        .arg(compute_unit_price_arg())
 }
 
 // All public clusters use 200ms slots and have Alpenglow activated.
@@ -505,6 +566,36 @@ impl VoteSubCommands for App<'_, '_> {
                 .arg(fee_payer_arg())
                 .arg(memo_arg())
                 .arg(compute_unit_price_arg()),
+        )
+        .subcommand(
+            ml_dsa_44_subcommand("vote-register-ml-dsa-44")
+                .about(
+                    "Register or replace the vote account's ML-DSA-44 finalization key \
+                     (SIMD-0772). The authorized withdrawer pays the transaction fee and \
+                     registration rent. Only one signer fits in the transaction",
+                )
+                .arg(
+                    Arg::with_name("ml_dsa_44_keypair")
+                        .index(2)
+                        .value_name("ML_DSA_44_KEYPAIR")
+                        .required(true)
+                        .help("Path to the secret seed file from solana-keygen ml-dsa-44"),
+                ),
+        )
+        .subcommand(
+            ml_dsa_44_subcommand("vote-unregister-ml-dsa-44")
+                .about(
+                    "Unregister the vote account's ML-DSA-44 finalization key and refund the \
+                     registration account balance (SIMD-0772)",
+                )
+                .arg(pubkey!(
+                    Arg::with_name("recipient")
+                        .index(2)
+                        .value_name("RECIPIENT_ADDRESS")
+                        .required(true),
+                    "Recipient of the registration account balance."
+                ))
+                .arg(fee_payer_arg()),
         )
         .subcommand(
             SubCommand::with_name("vote-account")
@@ -1014,6 +1105,83 @@ pub fn parse_vote_update_commission_collector(
             fee_payer: signer_info.index_of(fee_payer_pubkey).unwrap(),
             compute_unit_price,
         },
+        signers: signer_info.signers,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum MlDsa44Action {
+    Register { keypair_path: String },
+    Unregister { recipient: Pubkey },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct VoteMlDsa44Command {
+    vote_account_pubkey: Pubkey,
+    action: MlDsa44Action,
+    withdraw_authority: SignerIndex,
+    sign_only: bool,
+    dump_transaction_message: bool,
+    blockhash_query: BlockhashQuery,
+    nonce_account: Option<Pubkey>,
+    nonce_authority: SignerIndex,
+    memo: Option<String>,
+    fee_payer: SignerIndex,
+    compute_unit_price: Option<u64>,
+}
+
+pub(crate) fn parse_vote_ml_dsa_44(
+    matches: &ArgMatches<'_>,
+    default_signer: &DefaultSigner,
+    wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
+) -> Result<CliCommandInfo, CliError> {
+    let vote_account_pubkey =
+        pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
+    let (withdraw_authority, withdraw_authority_pubkey) =
+        signer_of(matches, "authorized_withdrawer", wallet_manager)?;
+    let mut signers = vec![withdraw_authority];
+    let (action, fee_payer_pubkey) = if let Some(path) = matches.value_of("ml_dsa_44_keypair") {
+        // The registration instruction alone is 3736 bytes. A separate payer's
+        // address and signature would exceed the V1 transaction size limit.
+        (
+            MlDsa44Action::Register {
+                keypair_path: path.to_owned(),
+            },
+            withdraw_authority_pubkey,
+        )
+    } else {
+        let recipient = pubkey_of_signer(matches, "recipient", wallet_manager)?.unwrap();
+        let (registration, _) =
+            vote_instruction::derive_ml_dsa_44_pubkey_address(&vote_account_pubkey);
+        check_unique_pubkeys(
+            (&registration, "registration account".to_string()),
+            (&recipient, "recipient".to_string()),
+        )?;
+        let (fee_payer, fee_payer_pubkey) = signer_of(matches, FEE_PAYER_ARG.name, wallet_manager)?;
+        signers.push(fee_payer);
+        (MlDsa44Action::Unregister { recipient }, fee_payer_pubkey)
+    };
+    let nonce_account = pubkey_of(matches, NONCE_ARG.name);
+    let (nonce_authority, nonce_authority_pubkey) =
+        signer_of(matches, NONCE_AUTHORITY_ARG.name, wallet_manager)?;
+    if nonce_account.is_some() {
+        signers.push(nonce_authority);
+    }
+    let signer_info = default_signer.generate_unique_signers(signers, matches, wallet_manager)?;
+    Ok(CliCommandInfo {
+        command: CliCommand::VoteMlDsa44(VoteMlDsa44Command {
+            vote_account_pubkey,
+            action,
+            withdraw_authority: signer_info.index_of(withdraw_authority_pubkey).unwrap(),
+            sign_only: matches.is_present(SIGN_ONLY_ARG.name),
+            dump_transaction_message: matches.is_present(DUMP_TRANSACTION_MESSAGE.name),
+            blockhash_query: BlockhashQuery::new_from_matches(matches),
+            nonce_account,
+            nonce_authority: signer_info.index_of(nonce_authority_pubkey).unwrap(),
+            memo: matches.value_of(MEMO_ARG.name).map(String::from),
+            fee_payer: signer_info.index_of(fee_payer_pubkey).unwrap(),
+            compute_unit_price: value_of(matches, COMPUTE_UNIT_PRICE_ARG.name),
+        }),
         signers: signer_info.signers,
     })
 }
@@ -1912,34 +2080,131 @@ pub async fn process_vote_update_commission_collector(
     compute_unit_price: Option<u64>,
 ) -> ProcessResult {
     let authorized_withdrawer = config.signers[withdraw_authority];
-
-    let recent_blockhash = blockhash_query
-        .get_blockhash(rpc_client, config.commitment)
-        .await?;
-    let compute_unit_limit = match blockhash_query {
-        BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
-        BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
-    };
-    let ixs = MessageBuilder::new(vec![vote_instruction::update_commission_collector(
+    let instruction = vote_instruction::update_commission_collector(
         vote_account_pubkey,
         &authorized_withdrawer.pubkey(),
         new_collector,
         commission_kind,
-    )])
-    .with_memo(memo)
-    .with_compute_unit_config(&ComputeUnitConfig {
+    );
+    process_vote_update(
+        rpc_client,
+        config,
+        instruction,
+        sign_only,
+        dump_transaction_message,
+        blockhash_query,
+        nonce_account,
+        nonce_authority,
+        memo,
+        fee_payer,
         compute_unit_price,
-        compute_unit_limit,
-    });
+    )
+    .await
+}
+
+impl VoteMlDsa44Command {
+    pub(crate) async fn process(
+        &self,
+        rpc_client: &RpcClient,
+        config: &CliConfig<'_>,
+    ) -> ProcessResult {
+        let withdrawer = config.signers[self.withdraw_authority].pubkey();
+        let vote = &self.vote_account_pubkey;
+        let instruction = match &self.action {
+            MlDsa44Action::Register { keypair_path } => {
+                vote_instruction::register_ml_dsa_44_pubkey(
+                    vote,
+                    &withdrawer,
+                    &withdrawer,
+                    ml_dsa_44_registration_args(vote, keypair_path)?,
+                )
+            }
+            MlDsa44Action::Unregister { recipient } => {
+                vote_instruction::unregister_ml_dsa_44_pubkey(vote, &withdrawer, recipient)
+            }
+        };
+        if !self.sign_only {
+            let feature = rpc_client
+                .get_account_with_commitment(
+                    &enable_pq_finalization_key_registration::id(),
+                    config.commitment,
+                )
+                .await?
+                .value
+                .and_then(|account| from_account(&account));
+            if feature.and_then(|feature| feature.activated_at).is_none() {
+                return Err(CliError::RpcRequestError(
+                    "ML-DSA-44 key registration (SIMD-0772) is not active on this cluster"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+        process_vote_update(
+            rpc_client,
+            config,
+            instruction,
+            self.sign_only,
+            self.dump_transaction_message,
+            &self.blockhash_query,
+            self.nonce_account,
+            self.nonce_authority,
+            self.memo.as_ref(),
+            self.fee_payer,
+            self.compute_unit_price,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_vote_update(
+    rpc_client: &RpcClient,
+    config: &CliConfig<'_>,
+    instruction: Instruction,
+    sign_only: bool,
+    dump_transaction_message: bool,
+    blockhash_query: &BlockhashQuery,
+    nonce_account: Option<Pubkey>,
+    nonce_authority: SignerIndex,
+    memo: Option<&String>,
+    fee_payer: SignerIndex,
+    compute_unit_price: Option<u64>,
+) -> ProcessResult {
+    let compute_unit_limit = match blockhash_query {
+        BlockhashQuery::Static(_) | BlockhashQuery::Validated(_, _) => ComputeUnitLimit::Default,
+        BlockhashQuery::Rpc(_) => ComputeUnitLimit::Simulated,
+    };
+    let ixs = MessageBuilder::new(vec![instruction])
+        .with_memo(memo)
+        .with_compute_unit_config(&ComputeUnitConfig {
+            compute_unit_price,
+            compute_unit_limit,
+        });
     let nonce_authority = config.signers[nonce_authority];
     let fee_payer = config.signers[fee_payer];
 
-    let mut message = if let Some(nonce_account) = &nonce_account {
+    let message = if let Some(nonce_account) = &nonce_account {
         ixs.with_nonce(nonce_account, &nonce_authority.pubkey())
             .build(&fee_payer.pubkey())
     } else {
         ixs.build(&fee_payer.pubkey())
     };
+    // Include space for all signatures, even in sign-only mode. A memo or
+    // nonce can take a registration past the V1 limit.
+    let unsigned = VersionedTransaction::new_unsigned(message);
+    let size = wincode::serialized_size(&unsigned)?;
+    if size > MAX_V1_TRANSACTION_SIZE as u64 {
+        return Err(CliError::BadParameter(format!(
+            "Transaction is {size} bytes (maximum {MAX_V1_TRANSACTION_SIZE}). Shorten the memo or \
+             remove the nonce or priority fee"
+        ))
+        .into());
+    }
+    let mut message = unsigned.message;
+    let recent_blockhash = blockhash_query
+        .get_blockhash(rpc_client, config.commitment)
+        .await?;
     simulate_and_update_compute_unit_limit(
         &compute_unit_limit,
         compute_unit_price,
@@ -1970,7 +2235,7 @@ pub async fn process_vote_update_commission_collector(
         }
         check_account_for_fee_with_commitment(
             rpc_client,
-            &config.signers[0].pubkey(),
+            &fee_payer.pubkey(),
             &tx.message,
             config.commitment,
         )
@@ -2424,6 +2689,70 @@ mod tests {
     fn make_tmp_file() -> (String, NamedTempFile) {
         let tmp_file = NamedTempFile::new().unwrap();
         (String::from(tmp_file.path().to_str().unwrap()), tmp_file)
+    }
+
+    #[tokio::test]
+    async fn test_ml_dsa_44_sign_only() {
+        use {
+            crate::cli::process_command,
+            base64::prelude::{BASE64_STANDARD, Engine as _},
+            solana_cli_output::{OutputFormat, parse_sign_only_reply_string},
+        };
+        let withdrawer = Keypair::new();
+        let (withdrawer_path, mut withdrawer_file) = make_tmp_file();
+        write_keypair(&withdrawer, withdrawer_file.as_file_mut()).unwrap();
+        let (key_path, key_file) = make_tmp_file();
+        serde_json::to_writer(key_file.as_file(), &[7u8; 32]).unwrap();
+        let vote = Pubkey::new_unique();
+        let blockhash = Hash::new_unique();
+        let sign = async |memo: &str| {
+            let matches = get_clap_app("solana", "test", "version")
+                .get_matches_from_safe([
+                    "solana",
+                    "vote-register-ml-dsa-44",
+                    &vote.to_string(),
+                    &key_path,
+                    "--sign-only",
+                    "--dump-transaction-message",
+                    "--blockhash",
+                    &blockhash.to_string(),
+                    "--with-memo",
+                    memo,
+                ])
+                .unwrap();
+            let default_signer = DefaultSigner::new("keypair", &withdrawer_path);
+            let info = parse_command(&matches, &default_signer, &mut None).unwrap();
+            process_command(&CliConfig {
+                command: info.command,
+                signers: info.signers.iter().map(|s| s.as_ref()).collect(),
+                output_format: OutputFormat::JsonCompact,
+                ..CliConfig::default()
+            })
+            .await
+        };
+
+        // With the memo program and instruction header, exactly 41 bytes remain.
+        let memo = "x".repeat(41);
+        let reply = sign(&memo).await.unwrap();
+        assert_eq!(reply, sign(&memo).await.unwrap());
+        let signed = parse_sign_only_reply_string(&reply);
+        assert!(signed.has_all_signers());
+        assert!(signed.presigner_of(&withdrawer.pubkey()).is_some());
+        let message = BASE64_STANDARD.decode(signed.message.unwrap()).unwrap();
+        assert_eq!(
+            message.len(),
+            MAX_V1_TRANSACTION_SIZE - solana_signature::SIGNATURE_BYTES
+        );
+        let error = sign(&"x".repeat(42)).await.unwrap_err();
+        assert!(error.to_string().contains("4097 bytes"));
+    }
+
+    #[test]
+    fn test_ml_dsa_44_rejects_ed25519_keypair() {
+        let (path, mut file) = make_tmp_file();
+        write_keypair(&Keypair::new(), file.as_file_mut()).unwrap();
+        let err = ml_dsa_44_registration_args(&Pubkey::new_unique(), &path).unwrap_err();
+        assert!(err.to_string().contains("32-byte JSON seed"));
     }
 
     #[test]

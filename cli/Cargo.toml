@@ -44,6 +44,7 @@ console = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
 log = { workspace = true }
+ml-dsa = { workspace = true, features = ["zeroize"] }
 num-traits = { workspace = true }
 pretty-hex = { workspace = true }
 rand = { workspace = true }
@@ -106,6 +107,7 @@ spl-memo-interface = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 wincode = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }

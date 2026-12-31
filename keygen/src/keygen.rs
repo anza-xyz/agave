@@ -1,11 +1,13 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
     agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
+    base64::prelude::{BASE64_STANDARD, Engine as _},
     bip39::{Language, Mnemonic},
     clap::{
         Arg, ArgAction, ArgMatches, Command, builder::ValueParser, crate_description, crate_name,
         value_parser,
     },
+    ml_dsa::{Generate, Keypair as _, MlDsa44, SigningKey},
     rand::RngCore,
     solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clap_v3_utils::{
@@ -41,6 +43,7 @@ use {
     std::{
         collections::HashSet,
         error,
+        path::Path,
         rc::Rc,
         sync::{
             Arc,
@@ -49,6 +52,8 @@ use {
         thread,
         time::Instant,
     },
+    tempfile::NamedTempFile,
+    zeroize::Zeroize,
 };
 
 mod smallest_length_44_public_key {
@@ -285,6 +290,29 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
                 .arg(no_outfile_arg().conflicts_with_all(&["outfile", "silent"])),
         )
         .subcommand(
+            Command::new("ml-dsa-44")
+                .about("Generate an ML-DSA-44 keypair")
+                .disable_version_flag(true)
+                .arg(
+                    Arg::new("outfile")
+                        .short('o')
+                        .long("outfile")
+                        .value_name("FILEPATH")
+                        .takes_value(true)
+                        .required(true)
+                        .help(
+                            "File to store the secret 32-byte seed as a JSON array. Keep it \
+                             private",
+                        ),
+                )
+                .arg(
+                    Arg::new("force")
+                        .short('f')
+                        .long("force")
+                        .help("Overwrite the output file if it exists"),
+                ),
+        )
+        .subcommand(
             Command::new("grind")
                 .about("Grind for vanity keypairs")
                 .disable_version_flag(true)
@@ -428,6 +456,32 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
                 ),
         )
         .subcommand(
+            Command::new("ml-dsa-44-pubkey")
+                .about("Display the base64-encoded public key from an ML-DSA-44 seed file")
+                .disable_version_flag(true)
+                .arg(
+                    Arg::new("keypair")
+                        .index(1)
+                        .value_name("KEYPAIR")
+                        .required(true)
+                        .help("Path to the secret seed file from solana-keygen ml-dsa-44"),
+                )
+                .arg(
+                    Arg::new("outfile")
+                        .short('o')
+                        .long("outfile")
+                        .value_name("FILEPATH")
+                        .takes_value(true)
+                        .help("Write the base64 public key as a JSON string to this file"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .short('f')
+                        .long("force")
+                        .help("Overwrite the output file if it exists"),
+                ),
+        )
+        .subcommand(
             Command::new("recover")
                 .about(
                     "Recover keypair from seed phrase and optional BIP39 passphrase, or from a \
@@ -482,18 +536,21 @@ fn generate_mnemonic(language: Language, word_count: usize) -> Result<Mnemonic, 
     Mnemonic::from_entropy_in(language, entropy)
 }
 
-fn write_pubkey_file(outfile: &str, pubkey: Pubkey) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write;
-
-    let printable = format!("{pubkey}");
-    let serialized = serde_json::to_string(&printable)?;
-
-    if let Some(outdir) = std::path::Path::new(&outfile).parent() {
+fn write_pubkey_file(outfile: &str, pubkey: &str) -> Result<(), Box<dyn error::Error>> {
+    if let Some(outdir) = Path::new(outfile).parent() {
         std::fs::create_dir_all(outdir)?;
     }
-    let mut f = std::fs::File::create(outfile)?;
-    f.write_all(&serialized.into_bytes())?;
+    serde_json::to_writer(std::fs::File::create(outfile)?, pubkey)?;
+    Ok(())
+}
 
+fn output_pubkey(matches: &ArgMatches, pubkey: &str) -> Result<(), Box<dyn error::Error>> {
+    if let Some(outfile) = matches.get_one::<String>("outfile") {
+        check_for_overwrite(outfile, matches)?;
+        write_pubkey_file(outfile, pubkey)?;
+    } else {
+        println!("{pubkey}");
+    }
     Ok(())
 }
 
@@ -501,22 +558,8 @@ fn format_bls_pubkey_compressed(bls_pubkey_compressed: &[u8]) -> String {
     bs58::encode(bls_pubkey_compressed).into_string()
 }
 
-fn write_bls_pubkey_file(
-    outfile: &str,
-    bls_pubkey_compressed: &[u8],
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write;
-
-    let printable = format_bls_pubkey_compressed(bls_pubkey_compressed);
-    let serialized = serde_json::to_string(&printable)?;
-
-    if let Some(outdir) = std::path::Path::new(&outfile).parent() {
-        std::fs::create_dir_all(outdir)?;
-    }
-    let mut f = std::fs::File::create(outfile)?;
-    f.write_all(&serialized.into_bytes())?;
-
-    Ok(())
+fn format_ml_dsa_44_pubkey(key: &SigningKey<MlDsa44>) -> String {
+    BASE64_STANDARD.encode(key.verifying_key().encode())
 }
 
 fn main() -> Result<(), Box<dyn error::Error>> {
@@ -542,27 +585,31 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
         ("pubkey", matches) => {
             let pubkey =
                 get_keypair_from_matches(matches, config, &mut wallet_manager)?.try_pubkey()?;
-
-            if matches.try_contains_id("outfile")? {
-                let outfile = matches.get_one::<String>("outfile").unwrap();
-                check_for_overwrite(outfile, matches)?;
-                write_pubkey_file(outfile, pubkey)?;
-            } else {
-                println!("{pubkey}");
-            }
+            output_pubkey(matches, &pubkey.to_string())?;
         }
         ("bls-pubkey", matches) => {
             let keypair = get_keypair_from_matches(matches, config, &mut wallet_manager)?;
             let bls_keypair = BLSKeypair::derive_from_signer(&keypair, BLS_KEYPAIR_DERIVE_SEED)?;
             let bls_pubkey_compressed = bls_keypair.public.to_bytes_compressed();
 
-            if matches.try_contains_id("outfile")? {
-                let outfile = matches.get_one::<String>("outfile").unwrap();
-                check_for_overwrite(outfile, matches)?;
-                write_bls_pubkey_file(outfile, &bls_pubkey_compressed)?;
-            } else {
-                println!("{}", format_bls_pubkey_compressed(&bls_pubkey_compressed));
-            }
+            output_pubkey(
+                matches,
+                &format_bls_pubkey_compressed(&bls_pubkey_compressed),
+            )?;
+        }
+        ("ml-dsa-44-pubkey", matches) => {
+            let path = matches.get_one::<String>("keypair").unwrap();
+            let file = std::fs::File::open(path)
+                .map_err(|err| format!("Cannot open ML-DSA-44 key file {path}: {err}"))?;
+            let mut seed: [u8; 32] = serde_json::from_reader(file).map_err(|_| {
+                format!(
+                    "Invalid ML-DSA-44 key file {path}. Expected a 32-byte JSON seed from \
+                     solana-keygen ml-dsa-44"
+                )
+            })?;
+            let key = SigningKey::<MlDsa44>::from_seed((&seed).into());
+            seed.zeroize();
+            output_pubkey(matches, &format_ml_dsa_44_pubkey(&key))?;
         }
         ("new", matches) => {
             let mut path = dirs_next::home_dir().expect("home directory");
@@ -621,6 +668,27 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                     divider
                 );
             }
+        }
+        ("ml-dsa-44", matches) => {
+            let outfile = matches.get_one::<String>("outfile").unwrap();
+            if outfile == STDOUT_OUTFILE_TOKEN {
+                return Err("Specify a file path for the secret ML-DSA-44 seed".into());
+            }
+            check_for_overwrite(outfile, matches)?;
+            let outdir = Path::new(outfile).parent().ok_or("Invalid output path")?;
+            std::fs::create_dir_all(outdir)?;
+
+            let key = SigningKey::<MlDsa44>::try_generate()?;
+            // Replace the file on --force so an existing file's permissions are never reused.
+            let mut file = NamedTempFile::new_in(outdir)?;
+            serde_json::to_writer(&mut file, key.as_seed().as_slice())?;
+            if matches.try_contains_id("force")? {
+                file.persist(outfile)?;
+            } else {
+                file.persist_noclobber(outfile)?;
+            }
+            println!("Wrote ML-DSA-44 seed to {outfile}");
+            println!("pubkey (base64): {}", format_ml_dsa_44_pubkey(&key));
         }
         ("recover", matches) => {
             let mut path = dirs_next::home_dir().expect("home directory");
@@ -1283,6 +1351,77 @@ mod tests {
     }
 
     #[test]
+    fn test_ml_dsa_44() {
+        let dir = tempdir().unwrap();
+        let outfile = tmp_outfile_path(&dir, "keys/ml-dsa-44.json");
+        let args = ["solana-keygen", "ml-dsa-44", "--outfile", &outfile];
+        let read_key = || {
+            let seed: [u8; 32] =
+                serde_json::from_reader(std::fs::File::open(&outfile).unwrap()).unwrap();
+            SigningKey::<MlDsa44>::from_seed(&seed.into())
+                .verifying_key()
+                .encode()
+        };
+
+        process_test_command(&args).unwrap();
+        let public_key = read_key();
+        let err = process_test_command(&args).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Refusing to overwrite {outfile} without --force flag")
+        );
+        assert_eq!(read_key(), public_key);
+
+        process_test_command(&["solana-keygen", "ml-dsa-44", "-o", &outfile, "--force"]).unwrap();
+        assert_ne!(read_key(), public_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&outfile).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
+        assert!(process_test_command(&["solana-keygen", "ml-dsa-44", "-o", "-"]).is_err());
+    }
+
+    #[test]
+    fn test_ml_dsa_44_pubkey() {
+        let dir = tempdir().unwrap();
+        let keypair = tmp_outfile_path(&dir, "keypair.json");
+        let outfile = tmp_outfile_path(&dir, "public/key.json");
+        let seed = [7u8; 32];
+        std::fs::write(&keypair, serde_json::to_vec(&seed).unwrap()).unwrap();
+        let args = [
+            "solana-keygen",
+            "ml-dsa-44-pubkey",
+            &keypair,
+            "-o",
+            &outfile,
+        ];
+        process_test_command(&args).unwrap();
+
+        let encoded: String =
+            serde_json::from_reader(std::fs::File::open(&outfile).unwrap()).unwrap();
+        let key = SigningKey::<MlDsa44>::from_seed(&seed.into());
+        assert_eq!(
+            BASE64_STANDARD.decode(encoded).unwrap(),
+            key.verifying_key().encode().as_slice()
+        );
+        assert!(process_test_command(&args).is_err());
+        let mut force_args = args.to_vec();
+        force_args.push("--force");
+        process_test_command(&force_args).unwrap();
+    }
+
+    #[test]
+    fn test_ml_dsa_44_pubkey_rejects_ed25519_keypair() {
+        let dir = tempdir().unwrap();
+        let path = tmp_outfile_path(&dir, "ed25519.json");
+        write_keypair_file(&Keypair::new(), &path).unwrap();
+        let err = process_test_command(&["solana-keygen", "ml-dsa-44-pubkey", &path]).unwrap_err();
+        assert!(err.to_string().contains("32-byte JSON seed"));
+    }
+
+    #[test]
     fn test_grind() {
         // simple sanity checks
         process_test_command(&[
@@ -1312,7 +1451,7 @@ mod tests {
     fn test_read_write_pubkey() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
         let filename = "test_pubkey.json";
         let pubkey = solana_pubkey::new_rand();
-        write_pubkey_file(filename, pubkey)?;
+        write_pubkey_file(filename, &pubkey.to_string())?;
         let read = read_pubkey_file(filename)?;
         assert_eq!(read, pubkey);
         std::fs::remove_file(filename)?;
@@ -1324,7 +1463,7 @@ mod tests {
         let filename = "test_bls_pubkey.json";
         let bls_keypair = BLSKeypair::new();
         let bls_pubkey = bls_keypair.public.to_bytes_compressed();
-        write_bls_pubkey_file(filename, &bls_pubkey)?;
+        write_pubkey_file(filename, &format_bls_pubkey_compressed(&bls_pubkey))?;
         let read = read_bls_pubkey_file(filename)?;
         assert_eq!(read, bls_pubkey);
         std::fs::remove_file(filename)?;
