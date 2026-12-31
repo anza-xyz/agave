@@ -7,7 +7,6 @@ use {
     solana_pubkey::Pubkey,
     solana_stake_history::StakeHistory,
     solana_stake_interface::state::{Delegation, Stake},
-    solana_vote::vote_state_view::VoteStateView,
     solana_vote_interface::state::vote_state_v5::AccumulatedLamports,
     std::cmp::Ordering,
 };
@@ -59,20 +58,6 @@ pub enum SkippedReason {
 impl From<SkippedReason> for InflationPointCalculationEvent {
     fn from(reason: SkippedReason) -> Self {
         InflationPointCalculationEvent::Skipped(reason)
-    }
-}
-
-// DEVELOPER NOTE: The commission is intentionally not included here because it
-// is determined from past epoch vote state.
-pub(crate) struct DelegatedVoteState {
-    pub(crate) latest_accumulated_lamports: Option<AccumulatedLamports>,
-}
-
-impl From<&VoteStateView> for DelegatedVoteState {
-    fn from(vote_state: &VoteStateView) -> Self {
-        DelegatedVoteState {
-            latest_accumulated_lamports: vote_state.latest_accumulated_lamports(),
-        }
     }
 }
 
@@ -192,17 +177,14 @@ fn calculate_alpenglow_points(
 ///   for credits_observed were the points paid
 pub(crate) fn calculate_stake_points_and_credits(
     stake: &Stake,
-    vote_state: DelegatedVoteState,
+    latest_accumulated_lamports: Option<AccumulatedLamports>,
     stake_history: &StakeHistory,
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     new_rate_activation_epoch: Option<Epoch>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
 ) -> CalculatedStakePoints {
     let credits_in_stake = stake.credits_observed;
-    let credits_in_vote = vote_state
-        .latest_accumulated_lamports
-        .map(|a| a.lamports)
-        .unwrap_or(0);
+    let credits_in_vote = latest_accumulated_lamports.map(|a| a.lamports).unwrap_or(0);
     // if there is no newer credits since observed, return no point
     match credits_in_vote.cmp(&credits_in_stake) {
         Ordering::Less => {
@@ -249,7 +231,7 @@ pub(crate) fn calculate_stake_points_and_credits(
 
     let (ag_points, new_credits_observed) = match calculate_alpenglow_points(
         stake,
-        vote_state.latest_accumulated_lamports,
+        latest_accumulated_lamports,
         stake_history,
         inflation_point_calc_tracer,
         new_rate_activation_epoch,
@@ -268,23 +250,10 @@ pub(crate) fn calculate_stake_points_and_credits(
 #[cfg(test)]
 mod tests {
     use {
-        super::*, solana_native_token::LAMPORTS_PER_SOL,
+        super::*, crate::inflation_rewards::tests::last_accumulated_lamports_v4,
+        solana_native_token::LAMPORTS_PER_SOL, solana_vote::vote_state_view::VoteStateView,
         solana_vote_program::vote_state::VoteStateV4, std::cell::Cell,
     };
-
-    impl From<&VoteStateV4> for DelegatedVoteState {
-        fn from(vote_state: &VoteStateV4) -> Self {
-            DelegatedVoteState {
-                latest_accumulated_lamports: vote_state.epoch_credits.iter().last().copied().map(
-                    |(epoch, lamports, prev_lamports)| AccumulatedLamports {
-                        epoch,
-                        lamports,
-                        prev_lamports,
-                    },
-                ),
-            }
-        }
-    }
 
     fn new_stake(
         stake: u64,
@@ -465,7 +434,7 @@ mod tests {
 
         let calculated_stake_points = calculate_stake_points_and_credits(
             &stake,
-            DelegatedVoteState::from(&vote_state),
+            last_accumulated_lamports_v4(&vote_state),
             &StakeHistory::default(),
             Some(tracer),
             None,
@@ -513,7 +482,7 @@ mod tests {
 
         let calculated_stake_points = calculate_stake_points_and_credits(
             &stake,
-            DelegatedVoteState::from(&vote_state),
+            last_accumulated_lamports_v4(&vote_state),
             &StakeHistory::default(),
             null_tracer(),
             None,

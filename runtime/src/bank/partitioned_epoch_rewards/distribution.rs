@@ -428,7 +428,7 @@ mod tests {
                 tests::create_genesis_config,
             },
             inflation_rewards::{
-                points::{CalculationEnvironment, DelegatedVoteState, null_tracer},
+                points::{CalculationEnvironment, null_tracer},
                 redeem_rewards,
             },
             reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
@@ -1277,7 +1277,7 @@ mod tests {
         let maybe_rewards = redeem_rewards(
             pre_stake,
             vote_state.inflation_rewards_commission(),
-            DelegatedVoteState::from(&vote_state),
+            vote_state.latest_accumulated_lamports(),
             CalculationEnvironment {
                 rewarded_epoch,
                 total_rewards_for_epoch,
