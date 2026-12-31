@@ -246,7 +246,13 @@ pub fn lamports_of_sol(matches: &ArgMatches<'_>, name: &str) -> Option<u64> {
             let lamports = if lamports.is_empty() {
                 0
             } else {
-                format!("{lamports:0<9}")[..9].parse().ok()?
+                // Truncate by chars, not bytes: slicing could split a multi-byte char and panic
+                format!("{lamports:0<9}")
+                    .chars()
+                    .take(9)
+                    .collect::<String>()
+                    .parse()
+                    .ok()?
             };
             Some(
                 LAMPORTS_PER_SOL
@@ -538,6 +544,9 @@ mod tests {
         assert_eq!(lamports_of_sol(&matches, "single"), Some(15_700_000));
         let matches = app().get_matches_from(vec!["test", "--single", "0.5025"]);
         assert_eq!(lamports_of_sol(&matches, "single"), Some(502_500_000));
+        // Multi-byte chars in the fraction must not panic
+        let matches = app().get_matches_from(vec!["test", "--single", "1.𐀀𐀀𐀀"]);
+        assert_eq!(lamports_of_sol(&matches, "single"), None);
         // Truncation of extra decimal places
         let matches = app().get_matches_from(vec!["test", "--single", "0.1234567891"]);
         assert_eq!(lamports_of_sol(&matches, "single"), Some(123_456_789));
