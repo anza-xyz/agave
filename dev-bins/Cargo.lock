@@ -8004,6 +8004,8 @@ dependencies = [
  "agave-transaction-view",
  "ahash 0.8.17",
  "bytes",
+ "crossbeam-channel",
+ "solana-clock",
  "solana-compute-budget",
  "solana-compute-budget-instruction",
  "solana-hash",
