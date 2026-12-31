@@ -342,7 +342,7 @@ impl BankingStage {
             finished_work_receiver,
             GreedySchedulerConfig::default(),
         );
-        let exit = exit.clone();
+        let worker_exit_signal = exit.clone();
         let shutdown_signal = self.banking_shutdown_signal.clone();
         threads.push(
             Builder::new()
@@ -361,6 +361,12 @@ impl BankingStage {
 
                     match scheduler_controller.run() {
                         Ok(_) => info!("Scheduler exiting without error"),
+                        // Workers may observe the exit signal before the scheduler does.
+                        Err(SchedulerError::DisconnectedRecvChannel(_))
+                            if worker_exit_signal.load(Ordering::Relaxed) =>
+                        {
+                            info!("Workers exited before the scheduler")
+                        }
                         Err(SchedulerError::DisconnectedRecvChannel(_)) => {
                             info!("Upstream disconnected, shutting down banking");
 
@@ -766,6 +772,61 @@ mod tests {
             Arc::default(),
             Arc::new(SchedulerPriorityFloor::new()),
         );
+        drop(non_vote_sender);
+        banking_stage.join().unwrap();
+    }
+
+    #[test]
+    fn test_banking_stage_survives_scheduler_changes() {
+        let genesis_config = create_genesis_config(2).genesis_config;
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let Channels {
+            non_vote_sender,
+            non_vote_receiver,
+            ..
+        } = Channels::new();
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(
+            Blockstore::open(ledger_path.path())
+                .expect("Expected to be able to open database ledger"),
+        );
+        let (poh_recorder, transaction_recorder, _record_receiver, _entry_receiver) =
+            create_test_recorder_without_service(bank, blockstore);
+
+        let num_workers = NonZeroUsize::new(1).unwrap();
+        let config = SchedulerConfig {
+            scheduler_pacing: SchedulerPacing::Disabled,
+        };
+        let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
+        let banking_stage = BankingStage::new_num_threads(
+            BlockProductionMethod::CentralSchedulerGreedy,
+            poh_recorder,
+            transaction_recorder,
+            non_vote_receiver,
+            banking_control_receiver,
+            num_workers,
+            config.clone(),
+            None,
+            None,
+            None,
+            bank_forks,
+            SharedAlpenglowSlotClock::default(),
+            None,
+            Arc::default(),
+            Arc::new(SchedulerPriorityFloor::new()),
+        );
+
+        // Sending fails once the banking stage has shut down.
+        for _ in 0..300 {
+            banking_control_sender
+                .blocking_send(BankingControlMsg::Internal {
+                    block_production_method: BlockProductionMethod::CentralSchedulerGreedy,
+                    num_workers,
+                    config: config.clone(),
+                })
+                .unwrap();
+        }
+
         drop(non_vote_sender);
         banking_stage.join().unwrap();
     }
