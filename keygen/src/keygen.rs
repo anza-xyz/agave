@@ -1,4 +1,5 @@
 #![allow(clippy::arithmetic_side_effects)]
+mod typed;
 use {
     agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
     bip39::{Language, Mnemonic},
@@ -12,7 +13,7 @@ use {
         DisplayError,
         input_parsers::{
             STDOUT_OUTFILE_TOKEN,
-            signer::{SignerSource, SignerSourceParserBuilder},
+            signer::{SignerSource, SignerSourceKind, SignerSourceParserBuilder},
         },
         keygen::{
             KeyGenerationCommonArgs, NO_OUTFILE_ARG, check_for_overwrite,
@@ -25,19 +26,18 @@ use {
         },
         keypair::{
             SKIP_SEED_PHRASE_VALIDATION_ARG, keypair_from_seed_phrase, keypair_from_source,
-            signer_from_source,
+            prompt_passphrase, signer_from_source,
         },
     },
     solana_cli_config::{CONFIG_FILE, Config},
     solana_instruction::{AccountMeta, Instruction},
     solana_keypair::{
         Keypair, keypair_from_seed, seed_derivable::keypair_from_seed_and_derivation_path,
-        write_keypair, write_keypair_file,
     },
     solana_message::Message,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
-    solana_signer::Signer,
+    solana_signer::{EncodableKey, Signer},
     std::{
         collections::HashSet,
         error,
@@ -92,6 +92,9 @@ fn grind_parser(grind_type: GrindType) -> ValueParser {
         let mut args: Vec<&str> = v.split(':').collect();
         let count = args.pop().unwrap().parse::<u64>();
         for arg in args.iter() {
+            if arg.is_empty() || arg.len() > 44 {
+                return Err("Address patterns must contain 1 to 44 base58 characters".into());
+            }
             bs58::decode(arg)
                 .into_vec()
                 .map_err(|err| format!("{}: {:?}", args[0], err))?;
@@ -123,17 +126,53 @@ fn get_keypair_from_matches(
     signer_from_source(matches, keypair_source, "pubkey recovery", wallet_manager)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "scheme", content = "seeds", rename_all = "lowercase")]
+enum TypedSigner {
+    Ed25519([u8; Keypair::SECRET_KEY_LENGTH]),
+    #[serde(rename = "ml-dsa-44")]
+    MlDsa44([u8; 32]),
+}
+
+impl EncodableKey for TypedSigner {
+    fn read<R: std::io::Read>(reader: &mut R) -> Result<Self, Box<dyn error::Error>> {
+        Ok(serde_json::from_reader(reader)?)
+    }
+
+    fn write<W: std::io::Write>(&self, writer: &mut W) -> Result<String, Box<dyn error::Error>> {
+        let json = serde_json::to_string(self)?;
+        writer.write_all(json.as_bytes())?;
+        Ok(json)
+    }
+}
+
 fn output_keypair(
     keypair: &Keypair,
     outfile: &str,
     source: &str,
+    typed: bool,
+) -> Result<(), Box<dyn error::Error>> {
+    if typed {
+        output_key(
+            &TypedSigner::Ed25519(*keypair.secret_bytes()),
+            outfile,
+            source,
+        )
+    } else {
+        output_key(keypair, outfile, source)
+    }
+}
+
+fn output_key(
+    key: &impl EncodableKey,
+    outfile: &str,
+    source: &str,
 ) -> Result<(), Box<dyn error::Error>> {
     if outfile == STDOUT_OUTFILE_TOKEN {
-        let mut stdout = std::io::stdout();
-        write_keypair(keypair, &mut stdout)?;
+        key.write(&mut std::io::stdout())?;
     } else {
-        write_keypair_file(keypair, outfile)?;
-        println!("Wrote {source} keypair to {outfile}");
+        key.write_to_file(outfile)?;
+        println!("Wrote {source} to {outfile}");
     }
     Ok(())
 }
@@ -216,6 +255,16 @@ fn grind_parse_args(
 }
 
 fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
+    let typed = Arg::new("typed").long("typed").help(
+        "Write a JSON object with the scheme and the 32-byte secret seed in \"seeds\" \
+         instead of the 64-byte keypair array",
+    );
+    let scheme = Arg::new("scheme")
+        .long("scheme")
+        .takes_value(true)
+        .possible_values(["ed25519", "ml-dsa-44"])
+        .default_value("ed25519")
+        .help("Signature scheme. ML-DSA-44 always writes typed JSON");
     Command::new(crate_name!())
         .about(crate_description!())
         .version(crate_version)
@@ -257,6 +306,8 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
         )
         .subcommand(
             Command::new("new")
+                .arg(scheme.clone().requires_if("ml-dsa-44", "outfile"))
+                .arg(typed.clone().conflicts_with(NO_OUTFILE_ARG.name))
                 .about(
                     "Generate new keypair file from a random seed phrase and optional BIP39 \
                      passphrase",
@@ -286,6 +337,8 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
         )
         .subcommand(
             Command::new("grind")
+                .arg(scheme.clone())
+                .arg(typed.clone().conflicts_with(NO_OUTFILE_ARG.name))
                 .about("Grind for vanity keypairs")
                 .disable_version_flag(true)
                 .arg(
@@ -362,7 +415,29 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
                 ),
         )
         .subcommand(
+            Command::new("sign-transaction")
+                .about("Sign an unsigned base64 Solana v2 message and print the base64 transaction")
+                .arg(
+                    Arg::new("message")
+                        .required(true)
+                        .value_name("BASE64_MESSAGE"),
+                )
+                .arg(
+                    Arg::new("signers")
+                        .required(true)
+                        .multiple_values(true)
+                        .value_name("KEYPAIR")
+                        .help("Typed JSON keypair files in message signer order"),
+                ),
+        )
+        .subcommand(
             Command::new("pubkey")
+                .arg(
+                    Arg::new("typed")
+                        .long("typed")
+                        .requires("keypair")
+                        .help("Read a typed JSON keypair file"),
+                )
                 .about("Display the pubkey from a keypair file")
                 .disable_version_flag(true)
                 .arg(
@@ -429,6 +504,9 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
         )
         .subcommand(
             Command::new("recover")
+                .arg(scheme.requires_if("ml-dsa-44", "outfile"))
+                .arg(derivation_path_arg())
+                .arg(typed)
                 .about(
                     "Recover keypair from seed phrase and optional BIP39 passphrase, or from a \
                      base58-encoded keypair",
@@ -539,9 +617,30 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
     let subcommand = matches.subcommand().unwrap();
 
     match subcommand {
+        ("sign-transaction", matches) => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let message = STANDARD.decode(matches.value_of("message").unwrap())?;
+            let signers = matches
+                .values_of("signers")
+                .unwrap()
+                .map(TypedSigner::read_from_file)
+                .collect::<Result<Vec<_>, _>>()?;
+            println!(
+                "{}",
+                STANDARD.encode(typed::sign_transaction(message, &signers)?)
+            );
+        }
         ("pubkey", matches) => {
-            let pubkey =
-                get_keypair_from_matches(matches, config, &mut wallet_manager)?.try_pubkey()?;
+            let pubkey = if matches.is_present("typed") {
+                let SignerSourceKind::Filepath(path) =
+                    &matches.get_one::<SignerSource>("keypair").unwrap().kind
+                else {
+                    return Err("--typed requires a keypair file".into());
+                };
+                TypedSigner::read_from_file(path)?.pubkey()
+            } else {
+                get_keypair_from_matches(matches, config, &mut wallet_manager)?.try_pubkey()?
+            };
 
             if matches.try_contains_id("outfile")? {
                 let outfile = matches.get_one::<String>("outfile").unwrap();
@@ -590,6 +689,7 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
             }
 
             let derivation_path = acquire_derivation_path(matches)?;
+            let ml_dsa = matches.value_of("scheme") == Some("ml-dsa-44");
 
             let mnemonic = generate_mnemonic(language, word_count)
                 .map_err(|e| format!("Unable to generate mnemonic: {e}"))?;
@@ -597,28 +697,37 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                 .map_err(|err| format!("Unable to acquire passphrase: {err}"))?;
 
             let seed = mnemonic.to_seed(&passphrase);
-            let keypair = match derivation_path {
-                Some(_) => keypair_from_seed_and_derivation_path(&seed, derivation_path),
-                None => keypair_from_seed(&seed),
-            }?;
-
-            if let Some(outfile) = outfile {
-                output_keypair(&keypair, outfile, "new")
+            let public_info = if ml_dsa {
+                let signer = TypedSigner::ml_dsa(&seed, derivation_path)?;
+                output_key(
+                    &signer,
+                    outfile.expect("required by --scheme ml-dsa-44"),
+                    "new keypair",
+                )?;
+                format!("ML-DSA-44 address: {}", signer.pubkey())
+            } else {
+                let keypair = match derivation_path {
+                    Some(_) => keypair_from_seed_and_derivation_path(&seed, derivation_path),
+                    None => keypair_from_seed(&seed),
+                }?;
+                if let Some(outfile) = outfile {
+                    output_keypair(
+                        &keypair,
+                        outfile,
+                        "new keypair",
+                        matches.try_contains_id("typed")?,
+                    )
                     .map_err(|err| format!("Unable to write {outfile}: {err}"))?;
-            }
+                }
+                format!("pubkey: {}", keypair.pubkey())
+            };
 
             if !silent {
                 let phrase = mnemonic.to_string();
                 let divider = String::from_utf8(vec![b'='; phrase.len()]).unwrap();
                 println!(
-                    "{}\npubkey: {}\n{}\nSave this seed phrase{} to recover your new \
-                     keypair:\n{}\n{}",
-                    divider,
-                    keypair.pubkey(),
-                    divider,
-                    passphrase_message,
-                    phrase,
-                    divider
+                    "{divider}\n{public_info}\n{divider}\nSave this seed phrase{passphrase_message} \
+                     to recover your new keypair:\n{phrase}\n{divider}"
                 );
             }
         }
@@ -635,6 +744,34 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                 check_for_overwrite(outfile, matches)?;
             }
 
+            if matches.value_of("scheme") == Some("ml-dsa-44") {
+                if matches.try_contains_id("prompt_signer")?
+                    || matches.try_contains_id(SKIP_SEED_PHRASE_VALIDATION_ARG.name)?
+                {
+                    return Err("ML-DSA-44 recovery requires a validated seed phrase; omit KEYPAIR and --skip-seed-phrase-validation".into());
+                }
+                let phrase = rpassword::prompt_password("[recover] ML-DSA-44 seed phrase: ")?;
+                let mnemonic = Mnemonic::parse(phrase.trim())?;
+                let passphrase =
+                    prompt_passphrase("[recover] BIP39 passphrase (ENTER for none): ")?;
+                let signer = TypedSigner::ml_dsa(
+                    &mnemonic.to_seed(&passphrase),
+                    acquire_derivation_path(matches)?,
+                )?;
+                eprintln!(
+                    "Recovered ML-DSA-44 address: {}. Continue? (y/n)",
+                    signer.pubkey()
+                );
+                let mut reply = String::new();
+                std::io::stdin().read_line(&mut reply)?;
+                if !reply.trim().eq_ignore_ascii_case("y") {
+                    return Err("Recovery cancelled".into());
+                }
+                return output_key(&signer, outfile, "recovered keypair");
+            }
+            if matches.is_present("derivation_path") {
+                return Err("Use a prompt: URI to recover Ed25519 with a derivation path".into());
+            }
             let keypair_name = "recover";
             let keypair =
                 if let Some(source) = matches.try_get_one::<SignerSource>("prompt_signer")? {
@@ -644,9 +781,15 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                         matches.try_contains_id(SKIP_SEED_PHRASE_VALIDATION_ARG.name)?;
                     keypair_from_seed_phrase(keypair_name, skip_validation, true, None, true)?
                 };
-            output_keypair(&keypair, outfile, "recovered")?;
+            output_keypair(
+                &keypair,
+                outfile,
+                "recovered keypair",
+                matches.try_contains_id("typed")?,
+            )?;
         }
         ("grind", matches) => {
+            let ml_dsa = matches.value_of("scheme") == Some("ml-dsa-44");
             let ignore_case = matches.try_contains_id("ignore_case")?;
 
             let starts_with_args = if matches.try_contains_id("starts_with")? {
@@ -729,6 +872,7 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                 no_passphrase_and_message()
             };
             let no_outfile = matches.try_contains_id(NO_OUTFILE_ARG.name)?;
+            let typed = matches.try_contains_id("typed")?;
 
             // The vast majority of base58 encoded public keys have length 44, but
             // these only encapsulate prefixes 1-9 and A-H.  If the user is searching
@@ -787,29 +931,37 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                                     found.load(Ordering::Relaxed),
                                 );
                             }
-                            let (keypair, phrase) = if use_mnemonic {
+                            let (candidate, phrase) = if use_mnemonic {
                                 let mnemonic = generate_mnemonic(language, word_count)
                                     .expect("CLI word count is always a valid BIP39 length");
                                 let seed = mnemonic.to_seed(&passphrase);
-                                let keypair = match derivation_path {
-                                    Some(_) => keypair_from_seed_and_derivation_path(
-                                        &seed,
-                                        derivation_path.clone(),
-                                    ),
-                                    None => keypair_from_seed(&seed),
-                                }
-                                .unwrap();
-                                (keypair, mnemonic.to_string())
+                                let candidate = if ml_dsa {
+                                    TypedSigner::ml_dsa(&seed, derivation_path.clone()).unwrap()
+                                } else {
+                                    let keypair = match derivation_path {
+                                        Some(_) => keypair_from_seed_and_derivation_path(
+                                            &seed,
+                                            derivation_path.clone(),
+                                        ),
+                                        None => keypair_from_seed(&seed),
+                                    }
+                                    .unwrap();
+                                    TypedSigner::Ed25519(*keypair.secret_bytes())
+                                };
+                                (candidate, mnemonic.to_string())
+                            } else if ml_dsa {
+                                (TypedSigner::MlDsa44(rand::random()), String::new())
                             } else {
-                                (Keypair::new(), "".to_string())
+                                (TypedSigner::Ed25519(rand::random()), String::new())
                             };
+                            let address = candidate.pubkey();
                             // Skip keypairs that will never match the user specified prefix
                             if skip_len_44_pubkeys
-                                && keypair.pubkey() >= smallest_length_44_public_key::PUBKEY
+                                && address >= smallest_length_44_public_key::PUBKEY
                             {
                                 continue;
                             }
-                            let mut pubkey = bs58::encode(keypair.pubkey()).into_string();
+                            let mut pubkey = bs58::encode(address).into_string();
                             if ignore_case {
                                 pubkey = pubkey.to_lowercase();
                             }
@@ -837,28 +989,34 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                                     pubkey.ends_with(&grind_matches_thread_safe[i].ends);
 
                                 if pubkey_matches_start && pubkey_matches_end {
-                                    let _found = found.fetch_add(1, Ordering::Relaxed);
-                                    grind_matches_thread_safe[i]
+                                    if grind_matches_thread_safe[i]
                                         .count
-                                        .fetch_sub(1, Ordering::Relaxed);
+                                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                            n.checked_sub(1)
+                                        })
+                                        .is_err()
+                                    {
+                                        continue;
+                                    }
+                                    found.fetch_add(1, Ordering::Relaxed);
                                     if !no_outfile {
-                                        write_keypair_file(
-                                            &keypair,
-                                            format!("{}.json", keypair.pubkey()),
-                                        )
+                                        let file = format!("{address}.json");
+                                        match &candidate {
+                                            TypedSigner::Ed25519(seed) if !typed => output_key(
+                                                &Keypair::new_from_array(*seed),
+                                                &file,
+                                                "keypair",
+                                            ),
+                                            _ => output_key(&candidate, &file, "keypair"),
+                                        }
                                         .unwrap();
-                                        println!("Wrote keypair to {}.json", keypair.pubkey());
                                     }
                                     if use_mnemonic {
                                         let divider =
                                             String::from_utf8(vec![b'='; phrase.len()]).unwrap();
                                         println!(
-                                            "{}\nFound matching key {}",
-                                            divider,
-                                            keypair.pubkey()
-                                        );
-                                        println!(
-                                            "\nSave this seed phrase{passphrase_message} to \
+                                            "{divider}\nFound matching key {address}\n\n\
+                                             Save this seed phrase{passphrase_message} to \
                                              recover your new keypair:\n{phrase}\n{divider}"
                                         );
                                     }
@@ -909,7 +1067,7 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
 mod tests {
     use {
         super::*,
-        solana_keypair::read_keypair_file,
+        solana_keypair::{read_keypair_file, write_keypair_file},
         tempfile::{TempDir, tempdir},
     };
 
@@ -1175,6 +1333,81 @@ mod tests {
     }
 
     #[test]
+    fn test_ml_dsa_44_output() {
+        use ml_dsa::{Keypair as _, MlDsa44, Signer as _, SigningKey, Verifier as _};
+
+        let dir = tempdir().unwrap();
+        let outfile = tmp_outfile_path(&dir, "ml-dsa.json");
+        process_test_command(&[
+            "solana-keygen",
+            "new",
+            "--scheme",
+            "ml-dsa-44",
+            "--silent",
+            "--no-bip39-passphrase",
+            "--outfile",
+            &outfile,
+        ])
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(outfile).unwrap()).unwrap();
+        assert_eq!(json["scheme"], "ml-dsa-44");
+        let seed: [u8; 32] = serde_json::from_value(json["seeds"].clone()).unwrap();
+        let key = SigningKey::<MlDsa44>::from_seed(&seed.into());
+        let signature = key.sign(b"test");
+        key.verifying_key().verify(b"test", &signature).unwrap();
+    }
+
+    #[test]
+    fn test_ml_dsa_44_requires_outfile() {
+        for command in ["new", "recover"] {
+            assert!(
+                app("1", "test")
+                    .try_get_matches_from(["solana-keygen", command, "--scheme", "ml-dsa-44",])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_typed_keypair_output() {
+        let dir = tempdir().unwrap();
+        let outfile = tmp_outfile_path(&dir, "typed.json");
+        process_test_command(&[
+            "solana-keygen",
+            "new",
+            "--typed",
+            "--silent",
+            "--no-bip39-passphrase",
+            "--outfile",
+            &outfile,
+        ])
+        .unwrap();
+
+        let TypedSigner::Ed25519(seed) = TypedSigner::read_from_file(&outfile).unwrap() else {
+            panic!("expected Ed25519");
+        };
+        let json: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(outfile).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"scheme": "ed25519", "seeds": seed})
+        );
+    }
+
+    #[test]
+    fn test_typed_seed_reconstructs_keypair() {
+        let dir = tempdir().unwrap();
+        let outfile = tmp_outfile_path(&dir, "typed.json");
+        let keypair = Keypair::new();
+        output_keypair(&keypair, &outfile, "keypair", true).unwrap();
+        let TypedSigner::Ed25519(seed) = TypedSigner::read_from_file(outfile).unwrap() else {
+            panic!("expected Ed25519");
+        };
+        assert_eq!(keypair_from_seed(&seed).unwrap().pubkey(), keypair.pubkey());
+    }
+
+    #[test]
     fn test_new() {
         let keypair_out_dir = tempdir().unwrap();
         let config_out_dir = tempdir().unwrap();
@@ -1193,6 +1426,8 @@ mod tests {
             "--no-bip39-passphrase",
         ])
         .unwrap();
+
+        read_keypair_file(&outfile_path).unwrap();
 
         // refuse to overwrite file
         let result = process_test_command(&[
