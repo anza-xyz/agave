@@ -355,7 +355,6 @@ mod tests {
             &mut ExecuteTimings::default(),
             &mut TransactionErrorMetrics::default(),
             TransactionProcessingConfig {
-                limit_to_load_programs: true,
                 recording_config: ExecutionRecordingConfig::new_single_setting(false),
                 ..TransactionProcessingConfig::default()
             },

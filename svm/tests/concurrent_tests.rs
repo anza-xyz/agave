@@ -71,8 +71,7 @@ fn program_cache_execution(threads: usize) {
                     &program_runtime_environment_for_execution,
                     &mut result,
                     &mut ExecuteTimings::default(),
-                    true,
-                    true,
+                    true, // increment_usage_counter
                 );
                 for key in programs.iter() {
                     let cache_entry = result.find(key);

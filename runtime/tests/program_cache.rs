@@ -1259,7 +1259,6 @@ fn test_quiesce_waits_for_in_flight_cooperative_loads() {
                 &mut ExecuteTimings::default(),
                 &mut TransactionErrorMetrics::default(),
                 TransactionProcessingConfig {
-                    limit_to_load_programs: true,
                     recording_config: ExecutionRecordingConfig::new_single_setting(false),
                     ..TransactionProcessingConfig::default()
                 },
@@ -1369,7 +1368,6 @@ fn test_quiesce_turns_away_new_work(case: Case) {
                 &mut ExecuteTimings::default(),
                 &mut TransactionErrorMetrics::default(),
                 TransactionProcessingConfig {
-                    limit_to_load_programs: true,
                     recording_config: ExecutionRecordingConfig::new_single_setting(false),
                     ..TransactionProcessingConfig::default()
                 },

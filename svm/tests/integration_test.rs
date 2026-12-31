@@ -355,8 +355,7 @@ impl SvmTestEnvironment<'_> {
                 .get_env_for_execution(),
             &mut program_cache_for_tx_batch,
             &mut execute_timings,
-            false, // limit_to_load_programs
-            true,  // increment_usage_counter
+            true, // increment_usage_counter
         );
         let program_cache_entry = program_cache_for_tx_batch.find(program_id).unwrap();
 
