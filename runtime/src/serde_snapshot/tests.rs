@@ -998,6 +998,65 @@ mod serde_snapshot_tests {
         );
     }
 
+    /// A snapshot that ends where its accounts lt hash begins must fail to deserialize
+    #[test]
+    fn test_extra_fields_missing_accounts_lt_hash() {
+        let leader_id = Pubkey::new_unique();
+        let GenesisConfigInfo { genesis_config, .. } =
+            create_genesis_config_with_leader(500, &leader_id, LAMPORTS_PER_SOL);
+
+        let (bank0, _bank_forks) =
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+        bank0.squash();
+        let bank = Bank::new_from_parent(bank0.clone(), *bank0.leader(), 1);
+        bank.set_block_id(Some(BlockId::default()));
+        bank.freeze();
+
+        // A complete snapshot deserializes
+        let mut buf = vec![];
+        let mut writer = BufWriter::new(Cursor::new(&mut buf));
+        serde_snapshot::bank_to_stream(&mut writer, &bank).unwrap();
+        drop(writer);
+        let fields = serde_snapshot::fields_from_stream(&mut BufReader::new(buf.as_slice()))
+            .expect("complete snapshot must deserialize");
+        assert_eq!(
+            fields.accounts_lt_hash,
+            bank.get_fields_to_serialize().accounts_lt_hash
+        );
+
+        // Serialize the same bank with empty trailing extra fields, so that dropping their two
+        // `None` tags leaves a snapshot that ends where accounts_lt_hash begins
+        let mut truncated = vec![];
+        let mut writer = BufWriter::new(Cursor::new(&mut truncated));
+        let mut bank_fields = bank.get_fields_to_serialize();
+        let versioned_epoch_stakes = mem::take(&mut bank_fields.versioned_epoch_stakes);
+        let lamports_per_signature = bank_fields.fee_rate_governor.lamports_per_signature;
+        serde_snapshot::serialize_bank_snapshot_into(
+            &mut writer,
+            bank_fields,
+            bank.get_bank_hash_stats(),
+            ExtraFieldsToSerialize {
+                lamports_per_signature,
+                unused_incremental_snapshot_persistence: None,
+                unused_epoch_accounts_hash: None,
+                versioned_epoch_stakes,
+                accounts_lt_hash: None,
+                block_id: None,
+            },
+        )
+        .unwrap();
+        drop(writer);
+        assert_eq!(truncated[truncated.len() - 2..], [0, 0]);
+        truncated.truncate(truncated.len() - 2);
+
+        let error = serde_snapshot::fields_from_stream(&mut BufReader::new(truncated.as_slice()))
+            .expect_err("snapshot without accounts_lt_hash must fail to deserialize");
+        assert!(
+            matches!(error, wincode::ReadError::InvalidValue(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
     #[test]
     fn test_extra_fields_full_snapshot_archive() {
         agave_logger::setup();
