@@ -990,7 +990,7 @@ impl ConfirmationProgress {
 // arena contention from the pool workers
 enum AsyncVerificationResult {
     Poh {
-        entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
+        entries: Arc<VerificationBatch<Vec<EntryView<Bytes>>>>,
         elapsed_us: u64,
         error: Option<BlockstoreProcessorError>,
     },
@@ -1021,7 +1021,7 @@ impl<T> VerificationBatch<T> {
 }
 
 struct PohVerificationJob {
-    entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
+    entries: Arc<VerificationBatch<Vec<EntryView<Bytes>>>>,
     range: Range<usize>,
     start_hash: Hash,
     slot: Slot,
@@ -1171,7 +1171,7 @@ impl AsyncVerificationProgress {
     fn spawn_poh_verification(
         &mut self,
         worker_pool: &ReplayVerificationWorkerPool,
-        entries: Vec<entry::EntryVerificationData>,
+        entries: Vec<EntryView<Bytes>>,
         start_hash: Hash,
         slot: Slot,
     ) -> result::Result<(), BlockstoreProcessorError> {
@@ -1590,8 +1590,7 @@ fn confirm_slot_entries(
     }
 
     let last_entry_hash = entries.last().map(|e| e.hash);
-    let verify_entries =
-        (!skip_verification).then(|| entry::entry_views_to_verification_data(&entries));
+    let verify_entries = (!skip_verification).then(|| entries.clone());
 
     let validate_and_hash_transaction = {
         let bank = bank.clone_with_scheduler();
@@ -3866,11 +3865,8 @@ pub mod tests {
         );
         let mut progress = AsyncVerificationProgress::new(channel_capacity);
         let start_hash = Hash::new_unique();
-        let verification_entries = entry::entries_to_verification_data(&create_ticks(
-            (num_workers + 1) as u64,
-            1,
-            start_hash,
-        ));
+        let verification_entries =
+            entry_views_for_tests(create_ticks((num_workers + 1) as u64, 1, start_hash));
 
         for _ in 0..10 {
             progress
@@ -3905,7 +3901,7 @@ pub mod tests {
 
         let start_hash = Hash::new_unique();
         let verification_entries =
-            entry::entries_to_verification_data(&create_ticks(num_items as u64, 1, start_hash));
+            entry_views_for_tests(create_ticks(num_items as u64, 1, start_hash));
         let transaction = system_transaction::transfer(
             &Keypair::new(),
             &Pubkey::new_unique(),
