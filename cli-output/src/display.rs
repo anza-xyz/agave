@@ -58,9 +58,13 @@ pub fn build_balance_message_with_config(
     let value = if config.use_lamports_unit {
         lamports.to_string()
     } else {
-        const LAMPORTS_PER_SOL_F64: f64 = 1_000_000_000.;
-        let sol = lamports as f64 / LAMPORTS_PER_SOL_F64;
-        let sol_str = format!("{sol:.9}");
+        const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+        // `f64` cannot hold every lamport amount, so split with integer math.
+        let sol_str = format!(
+            "{}.{:09}",
+            lamports / LAMPORTS_PER_SOL,
+            lamports % LAMPORTS_PER_SOL
+        );
         if config.trim_trailing_zeros {
             sol_str
                 .trim_end_matches('0')
@@ -1148,6 +1152,28 @@ Transaction Config:
   Priority Fee: 0 (unset) lamports
 Status: Unavailable
 "
+        );
+    }
+
+    #[test]
+    fn test_build_balance_message_keeps_every_lamport() {
+        let sol = |lamports| build_balance_message(lamports, false, false);
+
+        assert_eq!(sol(0), "0");
+        assert_eq!(sol(1), "0.000000001");
+        assert_eq!(sol(1_500_000_000), "1.5");
+        assert_eq!(sol(640_218_306_804_668_639), "640218306.804668639");
+        assert_eq!(sol(10_000_000_000_000_001), "10000000.000000001");
+        assert_eq!(sol(u64::MAX), "18446744073.709551615");
+        assert_eq!(
+            build_balance_message_with_config(
+                1_000_000_000,
+                &BuildBalanceMessageConfig {
+                    trim_trailing_zeros: false,
+                    ..BuildBalanceMessageConfig::default()
+                },
+            ),
+            "1.000000000 SOL"
         );
     }
 
