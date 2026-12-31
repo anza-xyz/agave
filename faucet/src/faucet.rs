@@ -29,6 +29,7 @@ use {
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream as TokioTcpStream},
+        time::timeout,
     },
     wincode::{SchemaRead, SchemaWrite, deserialize, serialize, serialized_size},
 };
@@ -47,6 +48,7 @@ macro_rules! socketaddr {
 }
 
 const ERROR_RESPONSE: [u8; 2] = 0u16.to_le_bytes();
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const TIME_SLICE: u64 = 60;
 pub const FAUCET_PORT: u16 = 9900;
@@ -456,7 +458,7 @@ async fn process(
         })
         .unwrap() as usize
     ];
-    while stream.read_exact(&mut request).await.is_ok() {
+    while let Ok(Ok(_)) = timeout(READ_TIMEOUT, stream.read_exact(&mut request)).await {
         trace!("{request:?}");
 
         let response = {
@@ -716,5 +718,21 @@ mod tests {
 
         let bad_bytes = "bad bytes".as_bytes();
         assert!(faucet.process_faucet_request(bad_bytes, ip).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_process_stalled_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TokioTcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client.write_all(&[0]).await.unwrap();
+
+        let faucet = Arc::new(Mutex::new(Faucet::new(Keypair::new(), None, None, None)));
+        timeout(READ_TIMEOUT * 2, process(stream, faucet))
+            .await
+            .expect("stalled client should be dropped")
+            .unwrap();
     }
 }
