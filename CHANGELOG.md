@@ -137,6 +137,9 @@ Release channels have their own copy of this changelog:
   could be deployed.
 * `solana program close` now returns an error when the account address isn't valid, instead of
   closing every buffer account that matches the authority
+* When a write fails after buffer initialization, `solana program write-buffer` now returns
+  `error` and `buffer` on stdout with `--output json` or `--output json-compact`. Scripts should
+  still check the exit status. Earlier failures can leave stdout empty.
 * `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
   the delay between consecutive write transactions. The default stays at 5 ms; `0` disables
   throttling.

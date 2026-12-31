@@ -32,7 +32,7 @@ use {
         CliProgram, CliProgramAccountType, CliProgramAuthority, CliProgramBuffer, CliProgramId,
         CliUpgradeableBuffer, CliUpgradeableBuffers, CliUpgradeableProgram,
         CliUpgradeableProgramClosed, CliUpgradeableProgramExtended, CliUpgradeablePrograms,
-        ReturnSignersConfig, return_signers_with_config,
+        OutputFormat, ReturnSignersConfig, return_signers_with_config, stdout::writeln_stdout,
     },
     solana_client::{
         nonblocking::tpu_client::{TpuClient, TpuClientConfig},
@@ -1762,6 +1762,28 @@ async fn process_program_upgrade(
     }
 }
 
+// Only failures in the write phase have a confirmed buffer address to report.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct BufferWriteError(Box<dyn std::error::Error>);
+
+fn buffer_write_error_json(
+    error: &(dyn std::error::Error + 'static),
+    buffer: &Pubkey,
+    format: &OutputFormat,
+) -> Option<String> {
+    error.downcast_ref::<BufferWriteError>()?;
+    let message = serde_json::json!({
+        "error": "Buffer write failed",
+        "buffer": buffer.to_string(),
+    });
+    match format {
+        OutputFormat::Json => Some(format!("{message:#}")),
+        OutputFormat::JsonCompact => Some(message.to_string()),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_write_buffer(
     rpc_client: Arc<RpcClient>,
@@ -1842,6 +1864,19 @@ async fn process_write_buffer(
         use_rpc,
     )
     .await;
+    if let Err(err) = &result
+        && matches!(
+            config.output_format,
+            OutputFormat::Json | OutputFormat::JsonCompact
+        )
+    {
+        if let Some(message) =
+            buffer_write_error_json(err.as_ref(), &buffer_pubkey, &config.output_format)
+        {
+            writeln_stdout(format_args!("{message}"))?;
+        }
+        return result;
+    }
     if result.is_err() && buffer_signer_index.is_none() && buffer_signer.is_some() {
         report_ephemeral_mnemonic(words, mnemonic, &buffer_pubkey);
     }
@@ -3388,7 +3423,7 @@ async fn send_deploy_messages(
         // Simulate the first write message to get the number of compute units
         // consumed and then reuse that value as the compute unit limit for all
         // write messages.
-        {
+        let write_result: Result<(), Box<dyn std::error::Error>> = async {
             if let Some(limit) = simulate_and_update_compute_unit_limit(
                 compute_unit_limit,
                 compute_unit_price,
@@ -3453,6 +3488,16 @@ async fn send_deploy_messages(
                     format!("{} write transactions failed", transaction_errors.len()).into(),
                 );
             }
+            Ok(())
+        }
+        .await;
+        if matches!(
+            config.command,
+            CliCommand::Program(ProgramCliCommand::WriteBuffer { .. })
+        ) {
+            write_result.map_err(BufferWriteError)?;
+        } else {
+            write_result?;
         }
     }
 
@@ -3550,10 +3595,63 @@ mod tests {
             cli::{parse_command, process_command},
         },
         serde_json::Value,
-        solana_cli_output::OutputFormat,
         solana_keypair::write_keypair_file,
         test_case::test_case,
     };
+
+    #[test_case(OutputFormat::Json)]
+    #[test_case(OutputFormat::JsonCompact)]
+    fn test_buffer_write_error_json(format: OutputFormat) {
+        let buffer = Pubkey::new_unique();
+        let error = BufferWriteError("Data writes to account failed: test".into());
+        let output = buffer_write_error_json(&error, &buffer, &format).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            serde_json::json!({"error": "Buffer write failed", "buffer": buffer.to_string()})
+        );
+        assert_eq!(output.contains('\n'), format == OutputFormat::Json);
+        assert_eq!(error.to_string(), "Data writes to account failed: test");
+        let allocation_error = std::io::Error::other("Account allocation failed");
+        assert!(buffer_write_error_json(&allocation_error, &buffer, &format).is_none());
+        assert!(buffer_write_error_json(&error, &buffer, &OutputFormat::Display).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_buffer_write_error_requires_initialized_buffer() {
+        let payer = Keypair::new();
+        let config = |buffer_pubkey| CliConfig {
+            rpc_client: Some(Arc::new(RpcClient::new_mock("".to_string()))),
+            command: CliCommand::Program(ProgramCliCommand::WriteBuffer {
+                program_location: "tests/fixtures/noop.so".to_string(),
+                fee_payer_signer_index: 0,
+                buffer_signer_index: None,
+                buffer_pubkey,
+                buffer_authority_signer_index: 0,
+                max_len: None,
+                skip_fee_check: true,
+                compute_unit_price: None,
+                // Fail deterministically when preparing to send writes, after allocation.
+                max_sign_attempts: 0,
+                send_interval: Duration::from_millis(5),
+                use_rpc: true,
+                skip_feature_verification: true,
+            }),
+            signers: vec![&payer],
+            output_format: OutputFormat::JsonCompact,
+            ..CliConfig::default()
+        };
+
+        let err = process_command(&config(None)).await.unwrap_err();
+        assert_eq!(err.to_string(), "--max-sign-attempts must be at least 1");
+        assert!(err.is::<BufferWriteError>());
+
+        // The mock has no account at this address and no signer to create it.
+        let err = process_command(&config(Some(Pubkey::new_unique())))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Buffer account not created yet"));
+        assert!(!err.is::<BufferWriteError>());
+    }
 
     #[test_case(false, 4, PACKET_DATA_SIZE; "capped")]
     #[test_case(true, 1, MAX_V1_TRANSACTION_SIZE; "SIMD-0648")]
