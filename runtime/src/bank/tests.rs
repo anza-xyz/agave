@@ -10881,6 +10881,40 @@ fn test_failed_simulation_load_error() {
     );
 }
 
+/// Test that simulations return their logs to the caller without adding them to the transaction
+/// log collector that `logsSubscribe` reads
+#[test]
+fn test_simulation_logs_are_not_collected() {
+    let (genesis_config, mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+
+    let recipient = Pubkey::new_unique();
+    // A `logsSubscribe` with `mentions` configures the collector this way
+    *bank.transaction_log_collector_config.write().unwrap() = TransactionLogCollectorConfig {
+        mentioned_addresses: HashSet::from([recipient]),
+        filter: TransactionLogCollectorFilter::OnlyMentionedAddresses,
+    };
+
+    let transaction =
+        system_transaction::transfer(&mint_keypair, &recipient, 1_000_000, bank.last_blockhash());
+    bank.freeze();
+    let sanitized = RuntimeTransaction::from_transaction_for_tests(transaction);
+    let simulation = bank.simulate_transaction(&sanitized, false);
+
+    assert!(simulation.result.is_ok());
+    assert!(!simulation.logs.is_empty());
+
+    assert!(
+        bank.transaction_log_collector
+            .read()
+            .unwrap()
+            .logs
+            .is_empty()
+    );
+    assert!(bank.get_transaction_logs(Some(&recipient)).is_none());
+}
+
 #[test]
 fn test_filter_program_errors_and_collect_fee_details() {
     // TX  | PROCESSING RESULT           | COLLECT            | COLLECT

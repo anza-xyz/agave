@@ -479,6 +479,13 @@ impl TransactionLogCollector {
     }
 }
 
+/// Whether executed transactions add their logs to the Bank's [`TransactionLogCollector`], which
+/// is what `logsSubscribe` reads.
+enum LogCollection {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Error, Debug, Serialize, Deserialize)]
 pub enum VATHealthError {
     #[error("vote account not found")]
@@ -1068,6 +1075,27 @@ impl TxExecutionGuard<'_> {
             timings,
             error_counters,
             processing_config,
+            LogCollection::Enabled,
+        )
+    }
+
+    /// Same as [`Self::load_and_execute_transactions`], but the logs are left out of the Bank's
+    /// transaction log collector.
+    fn simulate_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+    ) -> LoadAndExecuteTransactionsOutput {
+        self.bank.do_load_and_execute_transactions(
+            batch,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+            LogCollection::Disabled,
         )
     }
 
@@ -4028,7 +4056,7 @@ impl Bank {
             mut processing_results,
             balance_collector,
             ..
-        } = self.load_and_execute_transactions(
+        } = self.load_and_execute_simulated_transactions(
             &batch,
             // After simulation, transactions will need to be forwarded to the leader
             // for processing. During forwarding, the transaction could expire if the
@@ -4236,6 +4264,29 @@ impl Bank {
         )
     }
 
+    /// Same as [`Self::load_and_execute_transactions`], but the logs are left out of the Bank's
+    /// transaction log collector. A simulated transaction never lands, so its logs must not reach
+    /// `logsSubscribe` subscribers; they are returned in the simulation result instead.
+    fn load_and_execute_simulated_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+    ) -> LoadAndExecuteTransactionsOutput {
+        let Some(execution_guard) = self.try_enter_transaction_execution() else {
+            return Self::cancelled_load_and_execute_tx_batch(batch);
+        };
+        execution_guard.simulate_transactions(
+            batch,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+        )
+    }
+
     fn do_load_and_execute_transactions(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
@@ -4243,6 +4294,7 @@ impl Bank {
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
+        log_collection: LogCollection,
     ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
@@ -4295,9 +4347,11 @@ impl Bank {
         // Accumulate the transaction batch execution timings.
         timings.accumulate(&sanitized_output.execute_timings);
 
-        let ((), collect_logs_us) =
-            measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
-        timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        if matches!(log_collection, LogCollection::Enabled) {
+            let ((), collect_logs_us) =
+                measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
+            timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        }
 
         let mut processed_counts = ProcessedTransactionCounts::default();
         let err_count = &mut error_counters.total;
