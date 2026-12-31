@@ -44,8 +44,9 @@ use {
     solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
     solana_poh_config::PohConfig,
     solana_pubsub_client::pubsub_client::PubsubClient,
+    solana_rent::Rent,
     solana_rpc_client_api::{config::RpcSignatureSubscribeConfig, response::RpcSignatureResult},
-    solana_runtime::snapshot_utils,
+    solana_runtime::{genesis_utils::create_ml_dsa_44_registration, snapshot_utils},
     solana_signer::Signer,
     solana_stake_interface as stake, solana_system_transaction as system_transaction,
     std::{
@@ -364,6 +365,19 @@ fn test_mainnet_beta_cluster_type() {
     }
 }
 
+/// Seed the registration in genesis so it's present in the snapshot even
+/// though the validator creates its vote and stake accounts after startup.
+fn new_snapshot_validator_keys(config: &mut ClusterConfig) -> ValidatorKeys {
+    let keys = ValidatorKeys::new();
+    config
+        .additional_accounts
+        .push(create_ml_dsa_44_registration(
+            &keys.vote_keypair.pubkey(),
+            &Rent::free(),
+        ));
+    keys
+}
+
 /// Verifies full-snapshot download from a running validator and bootstrap of a new node
 /// from that archive, without relying on incremental snapshots.
 #[test]
@@ -389,6 +403,7 @@ fn test_snapshot_download() {
         ..ClusterConfig::default()
     };
 
+    let validator_keys = new_snapshot_validator_keys(&mut config);
     let mut cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
 
     let full_snapshot_archives_dir = &leader_snapshot_test_config
@@ -435,7 +450,7 @@ fn test_snapshot_download() {
     cluster.add_validator(
         &validator_snapshot_test_config.validator_config,
         stake,
-        &ValidatorKeys::new(),
+        &validator_keys,
         true, // should_setup_accounts
         SocketAddrSpace::Unspecified,
     );
@@ -473,6 +488,7 @@ fn test_incremental_snapshot_download() {
         ..ClusterConfig::default()
     };
 
+    let validator_keys = new_snapshot_validator_keys(&mut config);
     let mut cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
 
     let full_snapshot_archives_dir = &leader_snapshot_test_config
@@ -594,7 +610,7 @@ fn test_incremental_snapshot_download() {
     cluster.add_validator(
         &validator_snapshot_test_config.validator_config,
         stake,
-        &ValidatorKeys::new(),
+        &validator_keys,
         true, // should_setup_accounts
         SocketAddrSpace::Unspecified,
     );
@@ -649,6 +665,8 @@ fn test_incremental_snapshot_download_with_crossing_full_snapshot_interval_at_st
         ..ClusterConfig::default()
     };
 
+    let validator_keys = new_snapshot_validator_keys(&mut config);
+    let final_validator_keys = new_snapshot_validator_keys(&mut config);
     let mut cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
 
     info!(
@@ -873,7 +891,6 @@ fn test_incremental_snapshot_download_with_crossing_full_snapshot_interval_at_st
     );
 
     info!("Starting the validator...");
-    let validator_keys = ValidatorKeys::new();
     let validator_identity = validator_keys.node_keypair.clone();
     cluster.add_validator(
         &validator_snapshot_test_config.validator_config,
@@ -1112,7 +1129,7 @@ fn test_incremental_snapshot_download_with_crossing_full_snapshot_interval_at_st
     cluster.add_validator(
         &final_validator_snapshot_test_config.validator_config,
         stake,
-        &ValidatorKeys::new(),
+        &final_validator_keys,
         true, // should_setup_accounts
         SocketAddrSpace::Unspecified,
     );
@@ -1147,6 +1164,7 @@ fn test_snapshots_blockstore_floor() {
         ..ClusterConfig::default()
     };
 
+    let validator_keys = new_snapshot_validator_keys(&mut config);
     let mut cluster = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
 
     trace!("Waiting for snapshot tar to be generated with slot",);
@@ -1193,7 +1211,7 @@ fn test_snapshots_blockstore_floor() {
     cluster.add_validator(
         &validator_snapshot_test_config.validator_config,
         DEFAULT_NODE_STAKE,
-        &ValidatorKeys::new(),
+        &validator_keys,
         true, // should_setup_accounts
         SocketAddrSpace::Unspecified,
     );
@@ -1495,6 +1513,8 @@ fn test_boot_from_local_state() {
         validator_configs: make_identical_validator_configs(&validator1_config.validator_config, 1),
         ..ClusterConfig::default()
     };
+    let validator2_keys = new_snapshot_validator_keys(&mut cluster_config);
+    let validator3_keys = new_snapshot_validator_keys(&mut cluster_config);
     let mut cluster = LocalCluster::new(&mut cluster_config, SocketAddrSpace::Unspecified);
 
     // in order to boot from local state, need to first have snapshot archives
@@ -1532,7 +1552,6 @@ fn test_boot_from_local_state() {
     info!("Copying snapshots to validator2... DONE");
 
     info!("Starting validator2...");
-    let validator2_keys = ValidatorKeys::new();
     let validator2_identity = validator2_keys.node_keypair.clone();
     cluster.add_validator(
         &validator2_config.validator_config,
@@ -1607,7 +1626,6 @@ fn test_boot_from_local_state() {
     info!("Copying snapshots to validator3... DONE");
 
     info!("Starting validator3...");
-    let validator3_keys = ValidatorKeys::new();
     cluster.add_validator(
         &validator3_config.validator_config,
         DEFAULT_NODE_STAKE,
