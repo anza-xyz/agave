@@ -37,6 +37,10 @@ Release channels have their own copy of this changelog:
 
 #### Changes
 
+* `agave-ledger-tool program run --trace` now writes instruction traces when agave-ledger-tool
+  is built with the new `sbpf-tracer` feature. Without the feature, `--trace` exits with an error
+  instead of silently writing nothing.
+
 ## 5.0.0
 
 ### RPC
