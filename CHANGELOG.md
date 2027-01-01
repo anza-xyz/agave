@@ -140,6 +140,8 @@ Release channels have their own copy of this changelog:
 * `solana program deploy` and `solana program write-buffer` now accept `--send-interval-ms` to set
   the delay between consecutive write transactions. The default stays at 5 ms; `0` disables
   throttling.
+* `solana program deploy` and `solana program write-buffer` now accept `--check-interval-ms` to set
+  how often write transactions are checked for landing and resent. The default stays at 1000 ms.
 
 ### solana-client
 
