@@ -6071,15 +6071,14 @@ fn test_new_zero_lamport_accounts_skipped() {
     let mut ancestors = Ancestors::from(vec![slot]);
 
     // 1. Insert a single zero-lamport account and verify it is not added to the index or the
-    //    write cache. Since this is the first write to this slot, the slot cache should not be
-    //    created.
+    //    write cache.
     accounts_db.store_accounts_unfrozen(
         (slot, [(&pubkey1, &zero_account)].as_slice()),
         BankId::new(slot),
         &ancestors,
     );
     assert!(!accounts_db.accounts_index.contains(&pubkey1));
-    assert!(accounts_db.slot_cache_for_tests(slot).is_none());
+    assert!(accounts_db.slot_cache_for_tests(slot).unwrap().is_empty());
 
     // 2. Insert a zero-lamport (pubkey1) together with non-zero lamport accounts
     //    (pubkey2, pubkey3) in the same slot and verify only the non-zero lamport pubkeys are

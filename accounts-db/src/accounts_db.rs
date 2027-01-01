@@ -3951,6 +3951,7 @@ impl AccountsDb {
             num_initial_accounts_to_store: len as u64,
             ..Default::default()
         };
+        let cache_writer = self.accounts_cache.slot_cache_writer(slot, bank_id);
 
         (0..len).rev().for_each(|index| {
             accounts_and_meta_to_store.account_default_if_zero_lamport(index, |account| {
@@ -3978,8 +3979,7 @@ impl AccountsDb {
 
                 let account_shared_data = account.take_account();
                 let account_data_len = account_shared_data.data().len();
-                self.accounts_cache
-                    .store(slot, bank_id, pubkey, account_shared_data);
+                cache_writer.store(pubkey, account_shared_data);
                 stats.num_accounts_stored += 1;
                 stats.account_data_bytes_stored += account_data_len as u64;
             })
