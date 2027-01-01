@@ -151,6 +151,9 @@ impl Blockstore {
     /// the parent's `next_slots`. We reinsert an orphaned `slot_meta` for `slot`
     /// that preserves `slot`'s `next_slots`. This ensures that `slot`'s fork is
     /// replayable upon repair of `slot`.
+    ///
+    /// Returns `BlockstoreError::SlotUnavailable` if `slot` has no `SlotMeta`. The
+    /// columns of `slot` are purged in that case too.
     pub(crate) fn purge_slot_cleanup_chaining(
         &self,
         slot: Slot,
@@ -176,9 +179,7 @@ impl Blockstore {
         purge_alt_columns: bool,
         lock: &mut MutexGuard<'_, ShredInsertionState>,
     ) -> Result<()> {
-        let Some(mut slot_meta) = self.meta(slot)? else {
-            return Err(BlockstoreError::SlotUnavailable);
-        };
+        let slot_meta = self.meta(slot)?;
         let mut write_batch = self.get_write_batch();
 
         self.purge_range(
@@ -188,6 +189,17 @@ impl Blockstore {
             PurgeType::Exact,
             purge_alt_columns,
         )?;
+
+        let Some(mut slot_meta) = slot_meta else {
+            // Coding shreds, their erasure and Merkle root metas, and the dead flag can be
+            // stored for a slot that has no `SlotMeta`. Purge them before reporting the slot
+            // as unavailable.
+            self.write_batch(write_batch).inspect_err(|e| {
+                error!("Error: {e:?} while submitting write batch for slot {slot:?}")
+            })?;
+            lock.discard_slots(slot, slot);
+            return Err(BlockstoreError::SlotUnavailable);
+        };
 
         if let Some(parent_slot) = slot_meta.parent_slot {
             let parent_slot_meta = self.meta(parent_slot)?;
