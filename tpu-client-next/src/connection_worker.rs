@@ -42,7 +42,10 @@ const RETRY_SLEEP_INTERVAL: Duration =
 /// implementation.
 enum ConnectionState {
     NotSetup,
-    Active(Connection),
+    Active {
+        connection: Connection,
+        num_reconnects: usize,
+    },
     Retry(usize),
     Closing,
 }
@@ -52,7 +55,7 @@ impl Drop for ConnectionState {
     /// which means that there is no guarantee that the open streams will
     /// finish.
     fn drop(&mut self) {
-        if let Self::Active(connection) = self {
+        if let Self::Active { connection, .. } = self {
             debug!(
                 "Close connection with {:?}, stats: {:?}. All pending streams will be dropped.",
                 connection.remote_address(),
@@ -132,14 +135,18 @@ impl ConnectionWorker {
                     ConnectionState::NotSetup => {
                         self.create_connection(0).await;
                     }
-                    ConnectionState::Active(connection) => {
+                    ConnectionState::Active {
+                        connection,
+                        num_reconnects,
+                    } => {
+                        let num_reconnects = *num_reconnects;
                         tokio::select! {
                             // Process incoming transactions
                             transaction = self.transaction_receiver.recv() => {
                                 match transaction {
                                     Some(transaction) => {
                                         self
-                                            .send_transaction(connection.clone(), transaction)
+                                            .send_transaction(connection.clone(), transaction, num_reconnects)
                                             .await;
                                     }
                                     None => {
@@ -155,7 +162,7 @@ impl ConnectionWorker {
 
                             // Monitor connection health proactively
                             close_reason = connection.closed() => {
-                                self.handle_connection_closed(close_reason);
+                                self.handle_connection_closed(close_reason, num_reconnects);
                                 continue;
                             }
                         }
@@ -188,7 +195,7 @@ impl ConnectionWorker {
     /// This method logs the close reason with appropriate severity based on
     /// the type of closure, records statistics, and determines whether to
     /// attempt reconnection based on the error type.
-    fn handle_connection_closed(&mut self, close_reason: ConnectionError) {
+    fn handle_connection_closed(&mut self, close_reason: ConnectionError, num_reconnects: usize) {
         match &close_reason {
             ConnectionError::ConnectionClosed(close) => {
                 debug!(
@@ -240,7 +247,7 @@ impl ConnectionWorker {
             ConnectionError::VersionMismatch | ConnectionError::LocallyClosed => {
                 ConnectionState::Closing
             }
-            _ => ConnectionState::Retry(1),
+            _ => ConnectionState::Retry(num_reconnects.saturating_add(1)),
         };
     }
 
@@ -248,7 +255,12 @@ impl ConnectionWorker {
     ///
     /// In case of error, it doesn't retry to send the same transaction again
     /// but transitions to retry state.
-    async fn send_transaction(&mut self, connection: Connection, transaction: WireTransaction) {
+    async fn send_transaction(
+        &mut self,
+        connection: Connection,
+        transaction: WireTransaction,
+        num_reconnects: usize,
+    ) {
         let mut measure_send = Measure::start("send transaction");
         let result = send_data_over_stream(&connection, transaction).await;
 
@@ -258,10 +270,17 @@ impl ConnectionWorker {
                 self.peer
             );
             record_error(error, &self.send_transaction_stats);
-            self.connection = ConnectionState::Retry(1);
+            self.connection = ConnectionState::Retry(num_reconnects.saturating_add(1));
             // Exit early since connection is likely broken
             return;
         } else {
+            if let ConnectionState::Active {
+                num_reconnects: active_reconnects,
+                ..
+            } = &mut self.connection
+            {
+                *active_reconnects = 0;
+            }
             let events = connection.stats().path.congestion_events;
             self.send_transaction_stats
                 .transport_congestion_events
@@ -305,7 +324,10 @@ impl ConnectionWorker {
                 match res {
                     Ok(Ok(connection)) => {
                         self.last_congestion_events = 0;
-                        self.connection = ConnectionState::Active(connection);
+                        self.connection = ConnectionState::Active {
+                            connection,
+                            num_reconnects: retries_attempt,
+                        };
                     }
                     Ok(Err(err)) => {
                         warn!("Connection error {}: {}", self.peer, err);
@@ -365,5 +387,45 @@ impl ConnectionWorker {
         // need to call config.enable_0rtt() on the client side and where
         // session tickets are stored.
         self.create_connection(num_reconnects).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        std::net::{Ipv4Addr, SocketAddrV4},
+    };
+
+    fn test_worker(max_reconnect_attempts: usize) -> ConnectionWorker {
+        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let endpoint = Endpoint::client(bind_addr).unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        ConnectionWorker::new(
+            endpoint,
+            bind_addr,
+            rx,
+            max_reconnect_attempts,
+            Arc::new(SendTransactionStats::default()),
+            DEFAULT_MAX_CONNECTION_HANDSHAKE_TIMEOUT,
+            CancellationToken::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn handle_connection_closed_increments_reconnect_count() {
+        let mut worker = test_worker(2);
+
+        worker.handle_connection_closed(ConnectionError::Reset, 0);
+        assert!(matches!(worker.connection, ConnectionState::Retry(1)));
+
+        worker.handle_connection_closed(ConnectionError::Reset, 1);
+        assert!(matches!(worker.connection, ConnectionState::Retry(2)));
+
+        worker.handle_connection_closed(ConnectionError::Reset, 2);
+        assert!(matches!(worker.connection, ConnectionState::Retry(3)));
+
+        worker.handle_connection_closed(ConnectionError::LocallyClosed, 0);
+        assert!(matches!(worker.connection, ConnectionState::Closing));
     }
 }
