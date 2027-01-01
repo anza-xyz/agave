@@ -131,6 +131,7 @@ pub fn create_client(
     runtime_handle: Handle,
     leader_updater: Box<dyn LeaderUpdater>,
     leader_forward_count: u64,
+    tpu_peers_count: usize,
     identity: Option<&Keypair>,
     bind_socket: UdpSocket,
     cancel: CancellationToken,
@@ -139,7 +140,7 @@ pub fn create_client(
     let client_builder = ClientBuilder::new(leader_updater)
         .runtime_handle(runtime_handle)
         .bind_socket(bind_socket)
-        .leader_send_fanout(leader_forward_count as usize)
+        .leader_send_fanout(leader_forward_count as usize + tpu_peers_count)
         .identity(identity)
         .max_cache_size(MAX_CONNECTIONS)
         .cancel_token(cancel)

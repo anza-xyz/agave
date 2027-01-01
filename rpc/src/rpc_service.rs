@@ -527,6 +527,11 @@ impl JsonRpcService {
             client_runtime,
             leader_updater,
             config.send_transaction_service_config.leader_forward_count,
+            config
+                .send_transaction_service_config
+                .tpu_peers
+                .as_ref()
+                .map_or(0, Vec::len),
             Some(identity_keypair),
             tpu_client_socket,
             cancel,
