@@ -24,6 +24,10 @@ pub struct TransmitShredsStats {
     pub(crate) dropped_packets_udp: usize,
     pub(crate) dropped_packets_xdp: usize,
     pub(crate) is_xdp: bool,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub(crate) bsd_retries: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub(crate) bsd_max_retried: usize,
 }
 
 impl BroadcastStats for TransmitShredsStats {
@@ -35,38 +39,64 @@ impl BroadcastStats for TransmitShredsStats {
         self.total_packets += new_stats.total_packets;
         self.dropped_packets_udp += new_stats.dropped_packets_udp;
         self.dropped_packets_xdp += new_stats.dropped_packets_xdp;
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        {
+            self.bsd_retries += new_stats.bsd_retries;
+            self.bsd_max_retried = std::cmp::max(self.bsd_max_retried, new_stats.bsd_max_retried);
+        }
     }
     fn report_stats(&mut self, slot: Slot, slot_start: Instant, was_interrupted: bool) {
+        // Define macro to include additional datapoints on BSD OSes
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        macro_rules! bsdwrap {
+            ($m:ident ! ($($x:tt)*), ($($y:tt)*)) => ($m ! ($($x)* $($y)*));
+        }
+        #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+        macro_rules! bsdwrap {
+            ($m:ident ! ($($x:tt)*), ($($y:tt)*)) => ($m ! ($($x)*));
+        }
         if was_interrupted {
-            datapoint_info!(
-                "broadcast-transmit-shreds-interrupted-stats",
-                "is_xdp" => self.is_xdp.to_string(),
-                ("slot", slot as i64, i64),
-                ("transmit_elapsed", self.transmit_elapsed as i64, i64),
-                ("send_mmsg_elapsed", self.send_mmsg_elapsed as i64, i64),
-                ("num_shreds", self.num_shreds as i64, i64),
-                ("total_packets", self.total_packets as i64, i64),
-                ("dropped_packets_udp", self.dropped_packets_udp as i64, i64),
-                ("dropped_packets_xdp", self.dropped_packets_xdp as i64, i64),
+            bsdwrap!(
+                datapoint_info!(
+                        "broadcast-transmit-shreds-interrupted-stats",
+                        "is_xdp" => self.is_xdp.to_string(),
+                        ("slot", slot as i64, i64),
+                        ("transmit_elapsed", self.transmit_elapsed as i64, i64),
+                        ("send_mmsg_elapsed", self.send_mmsg_elapsed as i64, i64),
+                        ("num_shreds", self.num_shreds as i64, i64),
+                        ("total_packets", self.total_packets as i64, i64),
+                        ("dropped_packets_udp", self.dropped_packets_udp as i64, i64),
+                        ("dropped_packets_xdp", self.dropped_packets_xdp as i64, i64),
+                ),
+                (
+                    ("bsd_retries", self.bsd_retries as i64, i64),
+                    ("bsd_max_retried", self.bsd_max_retried as i64, i64),
+                )
             );
         } else {
-            datapoint_info!(
-                "broadcast-transmit-shreds-stats",
-                "is_xdp" => self.is_xdp.to_string(),
-                ("slot", slot as i64, i64),
-                (
-                    "end_to_end_elapsed",
-                    // `slot_start` signals when the first batch of shreds was
-                    // received, used to measure duration of broadcast
-                    slot_start.elapsed().as_micros() as i64,
-                    i64
+            bsdwrap!(
+                datapoint_info!(
+                        "broadcast-transmit-shreds-stats",
+                        "is_xdp" => self.is_xdp.to_string(),
+                        ("slot", slot as i64, i64),
+                        (
+                            "end_to_end_elapsed",
+                            // `slot_start` signals when the first batch of shreds was
+                            // received, used to measure duration of broadcast
+                            slot_start.elapsed().as_micros() as i64,
+                            i64
+                        ),
+                        ("transmit_elapsed", self.transmit_elapsed as i64, i64),
+                        ("send_mmsg_elapsed", self.send_mmsg_elapsed as i64, i64),
+                        ("num_shreds", self.num_shreds as i64, i64),
+                        ("total_packets", self.total_packets as i64, i64),
+                        ("dropped_packets_udp", self.dropped_packets_udp as i64, i64),
+                        ("dropped_packets_xdp", self.dropped_packets_xdp as i64, i64),
                 ),
-                ("transmit_elapsed", self.transmit_elapsed as i64, i64),
-                ("send_mmsg_elapsed", self.send_mmsg_elapsed as i64, i64),
-                ("num_shreds", self.num_shreds as i64, i64),
-                ("total_packets", self.total_packets as i64, i64),
-                ("dropped_packets_udp", self.dropped_packets_udp as i64, i64),
-                ("dropped_packets_xdp", self.dropped_packets_xdp as i64, i64),
+                (
+                    ("bsd_retries", self.bsd_retries as i64, i64),
+                    ("bsd_max_retried", self.bsd_max_retried as i64, i64),
+                )
             );
         }
     }
@@ -212,6 +242,10 @@ mod test {
                 dropped_packets_udp: 8,
                 dropped_packets_xdp: 10,
                 is_xdp: false,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_retries: 3,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_max_retried: 2,
             },
             &Some(BroadcastShredBatchInfo {
                 slot: 0,
@@ -231,6 +265,10 @@ mod test {
         assert_eq!(slot_0_stats.broadcast_shred_stats.total_packets, 7);
         assert_eq!(slot_0_stats.broadcast_shred_stats.dropped_packets_udp, 8);
         assert_eq!(slot_0_stats.broadcast_shred_stats.dropped_packets_xdp, 10);
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        assert_eq!(slot_0_stats.broadcast_shred_stats.bsd_retries, 3);
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        assert_eq!(slot_0_stats.broadcast_shred_stats.bsd_max_retried, 2);
 
         slot_broadcast_stats.update(
             &TransmitShredsStats {
@@ -241,6 +279,10 @@ mod test {
                 dropped_packets_udp: 18,
                 dropped_packets_xdp: 20,
                 is_xdp: false,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_retries: 5,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_max_retried: 5,
             },
             &None,
         );
@@ -255,6 +297,10 @@ mod test {
         assert_eq!(slot_0_stats.broadcast_shred_stats.total_packets, 7);
         assert_eq!(slot_0_stats.broadcast_shred_stats.dropped_packets_udp, 8);
         assert_eq!(slot_0_stats.broadcast_shred_stats.dropped_packets_xdp, 10);
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        assert_eq!(slot_0_stats.broadcast_shred_stats.bsd_retries, 3);
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        assert_eq!(slot_0_stats.broadcast_shred_stats.bsd_max_retried, 2);
 
         // If another batch is given, then total number of batches == num_expected_batches == 2,
         // so the batch should be purged from the HashMap
@@ -267,6 +313,10 @@ mod test {
                 dropped_packets_udp: 1,
                 dropped_packets_xdp: 1,
                 is_xdp: false,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_retries: 0,
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                bsd_max_retried: 0,
             },
             &Some(BroadcastShredBatchInfo {
                 slot: 0,

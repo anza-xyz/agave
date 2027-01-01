@@ -117,6 +117,10 @@ struct RetransmitStats {
     compute_turbine_peers_total: u64,
     slot_stats: LruCache<Slot, RetransmitSlotStats>,
     unknown_shred_slot_leader: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_retries: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_max_retried: usize,
 }
 
 struct RetransmitNotifiers {
@@ -155,35 +159,50 @@ impl RetransmitStats {
         cluster_nodes_cache
             .get(root_bank.slot(), &root_bank, &working_bank, cluster_info)
             .submit_metrics("cluster_nodes_retransmit", timestamp());
-        datapoint_info!(
-            "retransmit-stage",
-            "is_xdp" => is_xdp.to_string(),
-            ("total_worker_time_us", self.total_worker_time_us, i64),
-            ("epoch_fetch", self.epoch_fetch, i64),
-            ("epoch_cache_update", self.epoch_cache_update, i64),
-            ("total_batches", self.total_batches, i64),
-            ("num_small_batches", self.num_small_batches, i64),
-            ("num_nodes", self.num_nodes, i64),
-            ("num_addrs_failed", self.num_addrs_failed, i64),
-            (
-                "num_shreds_dropped_xdp_full",
-                self.num_shreds_dropped_xdp_full,
-                i64
+        // Define macro to include additional datapoints on BSD OSes
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        macro_rules! bsdwrap {
+            ($m:ident ! ($($x:tt)*), ($($y:tt)*)) => ($m ! ($($x)* $($y)*));
+        }
+        #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+        macro_rules! bsdwrap {
+            ($m:ident ! ($($x:tt)*), ($($y:tt)*)) => ($m ! ($($x)*));
+        }
+        bsdwrap!(
+            datapoint_info!(
+                "retransmit-stage",
+                "is_xdp" => is_xdp.to_string(),
+                ("total_worker_time_us", self.total_worker_time_us, i64),
+                ("epoch_fetch", self.epoch_fetch, i64),
+                ("epoch_cache_update", self.epoch_cache_update, i64),
+                ("total_batches", self.total_batches, i64),
+                ("num_small_batches", self.num_small_batches, i64),
+                ("num_nodes", self.num_nodes, i64),
+                ("num_addrs_failed", self.num_addrs_failed, i64),
+                (
+                    "num_shreds_dropped_xdp_full",
+                    self.num_shreds_dropped_xdp_full,
+                    i64
+                ),
+                ("num_loopback_errs", self.num_loopback_errs, i64),
+                ("num_shreds", self.num_shreds, i64),
+                ("num_shreds_skipped", self.num_shreds_skipped, i64),
+                ("retransmit_total", self.retransmit_total, i64),
+                (
+                    "compute_turbine",
+                    self.compute_turbine_peers_total,
+                    i64
+                ),
+                (
+                    "unknown_shred_slot_leader",
+                    self.unknown_shred_slot_leader,
+                    i64
+                ),
             ),
-            ("num_loopback_errs", self.num_loopback_errs, i64),
-            ("num_shreds", self.num_shreds, i64),
-            ("num_shreds_skipped", self.num_shreds_skipped, i64),
-            ("retransmit_total", self.retransmit_total, i64),
             (
-                "compute_turbine",
-                self.compute_turbine_peers_total,
-                i64
-            ),
-            (
-                "unknown_shred_slot_leader",
-                self.unknown_shred_slot_leader,
-                i64
-            ),
+                ("bsd_retries", self.bsd_retries as i64, i64),
+                ("bsd_max_retried", self.bsd_max_retried as i64, i64),
+            )
         );
         // slot_stats are submitted at a different cadence.
         let old = std::mem::replace(self, Self::new(Instant::now()));
@@ -250,6 +269,10 @@ struct BatchStats {
     num_shreds_skipped: usize,
     retransmit_total: u64,
     compute_turbine_peers_total: u64,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_retries: usize,
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    bsd_max_retried: usize,
 }
 
 impl BatchStats {
@@ -406,7 +429,15 @@ fn retransmit_shred(
         }
         RetransmitSocket::Socket(socket) => {
             match multi_target_send(socket, shred, addrs.as_ref()) {
-                Ok(num_sent) => num_sent,
+                Ok(res) => {
+                    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                    {
+                        stats.bsd_retries += res.bsd_retries();
+                        stats.bsd_max_retried =
+                            std::cmp::max(stats.bsd_max_retried, res.bsd_max_retried());
+                    }
+                    res.num_sent()
+                }
                 Err(SendPktsError::IoError(ioerr)) => {
                     error!(
                         "retransmit_to multi_target_send error: {ioerr:?}, {num_addrs} \
@@ -635,6 +666,10 @@ impl RetransmitStats {
             // Cache capacity is manually enforced by `SLOT_STATS_CACHE_CAPACITY`
             slot_stats: LruCache::<Slot, RetransmitSlotStats>::unbounded(),
             unknown_shred_slot_leader: 0usize,
+            #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+            bsd_retries: 0usize,
+            #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+            bsd_max_retried: 0usize,
         }
     }
 
@@ -685,6 +720,11 @@ impl RetransmitStats {
         self.retransmit_total += job_stats.retransmit_total;
         self.compute_turbine_peers_total += job_stats.compute_turbine_peers_total;
         self.unknown_shred_slot_leader += job_stats.unknown_shred_slot_leader;
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        {
+            self.bsd_retries += job_stats.bsd_retries;
+            self.bsd_max_retried = std::cmp::max(self.bsd_max_retried, job_stats.bsd_max_retried);
+        }
     }
 }
 
