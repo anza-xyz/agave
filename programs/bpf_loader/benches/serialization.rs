@@ -12,7 +12,11 @@ mod bench {
     use {
         criterion::{Criterion, criterion_group},
         solana_account::{Account, AccountSharedData},
-        solana_program_runtime::{abi::ABI, serialization::serialize_parameters},
+        solana_program_runtime::{
+            abi::ABI,
+            serialization::serialize_parameters,
+            solana_sbpf::{program::SBPFVersion, vm::Config},
+        },
         solana_pubkey::Pubkey,
         solana_rent::Rent,
         solana_sdk_ids::{bpf_loader, bpf_loader_deprecated},
@@ -134,6 +138,8 @@ mod bench {
                     &instruction_context,
                     ABI::V0,
                     false, // direct_account_pointers_in_program_input
+                    &Config::default(),
+                    SBPFVersion::V3,
                 )
                 .unwrap();
             });
@@ -152,6 +158,8 @@ mod bench {
                     &instruction_context,
                     ABI::V1,
                     true, // direct_account_pointers_in_program_input
+                    &Config::default(),
+                    SBPFVersion::V3,
                 )
                 .unwrap();
             });
@@ -170,6 +178,8 @@ mod bench {
                     &instruction_context,
                     ABI::V0,
                     true, // direct_account_pointers_in_program_input
+                    &Config::default(),
+                    SBPFVersion::V3,
                 )
                 .unwrap();
             });
@@ -188,6 +198,8 @@ mod bench {
                     &instruction_context,
                     ABI::V1,
                     true, // direct_account_pointers_in_program_input
+                    &Config::default(),
+                    SBPFVersion::V3,
                 )
                 .unwrap();
             });

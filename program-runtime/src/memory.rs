@@ -35,7 +35,7 @@ macro_rules! translate_type_inner {
             map,
             $crate::solana_sbpf::memory_region::AccessType::Store,
             $vm_addr,
-            size_of::<$T>() as u64
+            size_of::<$T>() as u32
         )?;
         let ptr = host_addr.ptr_mut().cast::<$T>();
         if $abi == $crate::abi::ABI::V1 && !ptr.is_aligned() {
@@ -50,7 +50,7 @@ macro_rules! translate_type_inner {
             map,
             $crate::solana_sbpf::memory_region::AccessType::Load,
             $vm_addr,
-            size_of::<$T>() as u64
+            size_of::<$T>() as u32
         )?;
         let ptr = host_addr.ptr().cast::<$T>();
         if $abi == $crate::abi::ABI::V1 && !ptr.is_aligned() {
@@ -74,13 +74,13 @@ macro_rules! translate_slice_inner {
             let total_size = $len.saturating_mul(size_of::<$T>() as u64);
             if isize::try_from(total_size).is_err() {
                 Err($crate::memory::MemoryTranslationError::InvalidLength.into())
-            } else {
+            } else if let Ok(len) = u32::try_from(total_size) {
                 match $crate::translate_inner!(
                     $memory_mapping,
                     map,
                     $crate::solana_sbpf::memory_region::AccessType::Store,
                     $vm_addr,
-                    total_size
+                    len
                 ) {
                     Err(e) => Err(e),
                     Ok(host_buf)
@@ -94,6 +94,15 @@ macro_rules! translate_slice_inner {
                         $len as usize,
                     )),
                 }
+            } else {
+                // `MemoryMapping::map` cannot express this, and it is never allowed.
+                Err($memory_mapping
+                    .generate_access_violation(
+                        $crate::solana_sbpf::memory_region::AccessType::Store,
+                        $vm_addr,
+                        total_size,
+                    )
+                    .into())
             }
         }
     }};
@@ -107,13 +116,13 @@ macro_rules! translate_slice_inner {
             let total_size = $len.saturating_mul(size_of::<$T>() as u64);
             if isize::try_from(total_size).is_err() {
                 Err($crate::memory::MemoryTranslationError::InvalidLength.into())
-            } else {
+            } else if let Ok(len) = u32::try_from(total_size) {
                 match $crate::translate_inner!(
                     $memory_mapping,
                     map,
                     $crate::solana_sbpf::memory_region::AccessType::Load,
                     $vm_addr,
-                    total_size
+                    len
                 ) {
                     Err(e) => Err(e),
                     Ok(host_buf)
@@ -127,6 +136,15 @@ macro_rules! translate_slice_inner {
                         $len as usize,
                     )),
                 }
+            } else {
+                // `MemoryMapping::map` cannot express this, and it is never allowed.
+                Err($memory_mapping
+                    .generate_access_violation(
+                        $crate::solana_sbpf::memory_region::AccessType::Load,
+                        $vm_addr,
+                        total_size,
+                    )
+                    .into())
             }
         }
     }};
@@ -201,6 +219,7 @@ pub fn translate_vm_slice<'a, T>(
 mod tests {
     use {
         super::*,
+        crate::memory_context::mock_memory_mapping,
         solana_sbpf::{
             aligned_memory::AlignedMemory, ebpf::HOST_ALIGN, memory_region::MemoryRegion,
             program::SBPFVersion, vm::Config,
@@ -214,13 +233,9 @@ mod tests {
     #[test_case(ABI::V1, false; "abi_v1_rejects_unaligned")]
     fn test_translate_unaligned_pointer(abi: ABI, is_allowed: bool) {
         let mut memory = AlignedMemory::<HOST_ALIGN>::zero_filled(32);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
-        let mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        let mapping = unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;
 
         let results = [
@@ -240,13 +255,9 @@ mod tests {
     #[test]
     fn test_translate_type_rejects_unaligned_pointer_abi_v1() {
         let mut memory = AlignedMemory::<HOST_ALIGN>::zero_filled(32);
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let regions = vec![MemoryRegion::new(&mut memory, VM_ADDR)];
-        let mapping =
-            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        let mapping = unsafe { mock_memory_mapping(regions, &config, SBPFVersion::V3).unwrap() };
         let unaligned = VM_ADDR + 1;
 
         assert!(translate_type::<u64>(&mapping, unaligned, ABI::V1).is_err());

@@ -6,6 +6,7 @@ use {
     solana_program_runtime::{
         invoke_context::InvokeContext,
         serialization::{SerializationResult, serialize_parameters},
+        solana_sbpf::{program::SBPFVersion, vm::Config},
     },
     solana_svm_feature_set::SVMFeatureSet,
 };
@@ -16,6 +17,8 @@ pub fn push_and_serialize_parameters<'ix_data>(
     invoke_context: &mut InvokeContext<'_, 'ix_data>,
     sanitized_message: &'ix_data SanitizedMessage,
     feature_set: &SVMFeatureSet,
+    config: &Config,
+    sbpf_version: SBPFVersion,
 ) -> Result<SerializationResult, InstructionError> {
     invoke_context
         .prepare_top_level_instructions(sanitized_message)
@@ -33,5 +36,7 @@ pub fn push_and_serialize_parameters<'ix_data>(
         &instruction_context,
         abi,
         feature_set.direct_account_pointers_in_program_input,
+        config,
+        sbpf_version,
     )
 }

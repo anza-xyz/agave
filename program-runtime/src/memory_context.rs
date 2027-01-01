@@ -1,3 +1,7 @@
+#[cfg(feature = "dev-context-only-utils")]
+use solana_sbpf::{
+    error::EbpfError, memory_region::MemoryRegion, program::SBPFVersion, vm::Config,
+};
 use {
     crate::invoke_context::BpfAllocator, solana_instruction_error::InstructionError,
     solana_sbpf::memory_region::MemoryMapping,
@@ -79,11 +83,11 @@ impl MemoryContexts {
     }
 
     #[cfg(feature = "dev-context-only-utils")]
-    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: MemoryMapping) {
+    pub fn mock_set_mapping_abi_v1(&mut self, memory_mapping: Box<MemoryMapping>) {
         self.contexts = vec![MemoryContextType::ABIv1(MemoryContext {
             allocator: BpfAllocator::new(0),
             accounts_metadata: vec![],
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         })];
     }
 
@@ -110,12 +114,12 @@ impl MemoryContext {
     pub fn new(
         allocator: BpfAllocator,
         accounts_metadata: Vec<SerializedAccountMetadata>,
-        memory_mapping: MemoryMapping,
+        memory_mapping: Box<MemoryMapping>,
     ) -> Self {
         Self {
             allocator,
             accounts_metadata,
-            memory_mapping: Box::new(memory_mapping),
+            memory_mapping,
         }
     }
 }
@@ -130,4 +134,28 @@ pub struct SerializedAccountMetadata {
     pub vm_key_addr: u64,
     pub vm_lamports_addr: u64,
     pub vm_owner_addr: u64,
+}
+
+/// Creates a mapping of `regions` for tests, which may leave out the aligned regions.
+///
+/// [`MemoryMapping::initialize`] requires all of them. The ones that `regions` do not have are
+/// empty.
+///
+/// # Safety
+///
+/// Refer to [`MemoryMapping::get_regions_mut`].
+#[cfg(feature = "dev-context-only-utils")]
+pub unsafe fn mock_memory_mapping(
+    mut regions: Vec<MemoryRegion>,
+    config: &Config,
+    sbpf_version: SBPFVersion,
+) -> Result<Box<MemoryMapping>, EbpfError> {
+    for slot in 0..sbpf_version.aligned_memory_regions() {
+        let start = (slot as u64).saturating_mul(config.aligned_region_size as u64);
+        if !regions.iter().any(|r| r.vm_addr_range().start == start) {
+            regions.push(MemoryRegion::new_empty(start));
+        }
+    }
+    // SAFETY: contract delegated to the caller.
+    unsafe { MemoryMapping::from_regions(regions, config, sbpf_version) }
 }
