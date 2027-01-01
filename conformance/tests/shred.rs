@@ -50,11 +50,7 @@ fn test_malformed_shred_does_not_parse() {
     assert!(effects.fec_set_results.is_empty());
 }
 
-fn make_recoverable_fec_set() -> (Vec<Vec<u8>>, Vec<u8>) {
-    make_recoverable_fec_set_at(2, 1)
-}
-
-fn make_recoverable_fec_set_at(slot: u64, parent: u64) -> (Vec<Vec<u8>>, Vec<u8>) {
+fn make_recoverable_fec_set(slot: u64, parent: u64, fec_set_index: u32) -> (Vec<Vec<u8>>, Vec<u8>) {
     let keypair = Arc::new(Keypair::new());
     let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
     let sender = Keypair::new();
@@ -69,8 +65,8 @@ fn make_recoverable_fec_set_at(slot: u64, parent: u64) -> (Vec<Vec<u8>>, Vec<u8>
         &entries,
         false,
         Hash::default(),
-        0,
-        0,
+        fec_set_index,
+        fec_set_index,
         &mut ProcessShredsStats::default(),
     );
     assert_eq!(data_shreds.len(), DATA_SHREDS_PER_FEC_BLOCK);
@@ -92,7 +88,7 @@ fn make_recoverable_fec_set_at(slot: u64, parent: u64) -> (Vec<Vec<u8>>, Vec<u8>
 
 #[test]
 fn test_recovers_fec_set_and_resets_cached_blockstore() {
-    let (recoverable, incomplete_shred) = make_recoverable_fec_set();
+    let (recoverable, incomplete_shred) = make_recoverable_fec_set(2, 1, 0);
     let effects = execute_shred_parse(&context_with_shreds(recoverable));
 
     assert_eq!(
@@ -118,8 +114,27 @@ fn test_recovers_fec_set_and_resets_cached_blockstore() {
 }
 
 #[test]
+fn test_reports_contiguous_fec_sets_without_merkle_chaining() {
+    let step = DATA_SHREDS_PER_FEC_BLOCK as u32;
+    let shreds = [0, step, 3 * step]
+        .into_iter()
+        .flat_map(|index| make_recoverable_fec_set(33, 32, index).0)
+        .collect();
+    let effects = execute_shred_parse(&context_at_root(32, shreds));
+    assert_eq!(
+        effects.block_parse_result,
+        BlockParseResult::Accepted as i32
+    );
+    let sets = effects.fec_set_results;
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].fec_set_index, 0);
+    assert_eq!(sets[1].fec_set_index, step);
+    assert_ne!(sets[1].chained_merkle_root, sets[0].merkle_root);
+}
+
+#[test]
 fn test_slot_max_does_not_leak_from_cached_blockstore() {
-    let (recoverable, incomplete_shred) = make_recoverable_fec_set_at(u64::MAX, u64::MAX - 1);
+    let (recoverable, incomplete_shred) = make_recoverable_fec_set(u64::MAX, u64::MAX - 1, 0);
     let effects = execute_shred_parse(&context_at_root(u64::MAX - 1, recoverable));
     assert_eq!(effects.fec_set_results.len(), 1);
 

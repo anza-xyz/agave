@@ -513,6 +513,10 @@ impl SwitchBlockLock {
 }
 
 // ledger window
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    qualifier_attr::field_qualifiers(max_root(pub), update_parent_shred_parent_cache(pub))
+)]
 pub struct Blockstore {
     ledger_path: PathBuf,
     db: Arc<Rocks>,
@@ -721,6 +725,30 @@ impl SlotMetaWorkingSetEntry {
     }
 }
 
+/// Decode a block header or `UpdateParent` marker from a shred payload.
+#[cfg_attr(feature = "dev-context-only-utils", qualifier_attr::qualifiers(pub))]
+fn parse_parent_marker(payload: &[u8], is_header: bool) -> Option<Block> {
+    if !BlockComponent::infer_is_block_marker(payload).unwrap_or(false) {
+        return None;
+    }
+
+    let component: BlockComponent = wincode::deserialize(payload).ok()?;
+    let VersionedBlockMarker::V1(marker) = component.as_marker()?;
+    if is_header {
+        let VersionedBlockHeader::V1(header) = marker.as_block_header()?;
+        Some(Block {
+            slot: header.parent_slot,
+            block_id: header.parent_block_id,
+        })
+    } else {
+        let VersionedUpdateParent::V1(update_parent) = marker.as_update_parent()?;
+        Some(Block {
+            slot: update_parent.new_parent_slot,
+            block_id: update_parent.new_parent_block_id,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ParentInfo {
     /// Parent block to expose through SlotMeta and replay.
@@ -754,20 +782,10 @@ impl ParentInfo {
         }
 
         let payload = current_shred.data().ok()?;
-
-        if !BlockComponent::infer_is_block_marker(payload).unwrap_or(false) {
-            return None;
-        }
-
-        let component: BlockComponent = wincode::deserialize(payload).ok()?;
-        let VersionedBlockMarker::V1(marker) = component.as_marker()?;
-        let VersionedBlockHeader::V1(header) = marker.as_block_header()?;
+        let parent_block = parse_parent_marker(payload, true)?;
 
         Some(ParentInfo {
-            parent_block: Block {
-                slot: header.parent_slot,
-                block_id: header.parent_block_id,
-            },
+            parent_block,
             replay_fec_set_index: 0,
         })
     }
@@ -1451,20 +1469,10 @@ impl Blockstore {
 
         let shred_bytes = shred_bytes?;
         let payload = shred::layout::get_data(&shred_bytes).ok()?;
-
-        if !BlockComponent::infer_is_block_marker(payload).unwrap_or(false) {
-            return None;
-        }
-
-        let component: BlockComponent = wincode::deserialize(payload).ok()?;
-        let VersionedBlockMarker::V1(marker) = component.as_marker()?;
-        let VersionedUpdateParent::V1(update_parent) = marker.as_update_parent()?;
+        let parent_block = parse_parent_marker(payload, false)?;
 
         Some(ParentInfo {
-            parent_block: Block {
-                slot: update_parent.new_parent_slot,
-                block_id: update_parent.new_parent_block_id,
-            },
+            parent_block,
             replay_fec_set_index: target_fec_set_index,
         })
     }

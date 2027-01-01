@@ -165,6 +165,13 @@ impl ShredLimitContext {
     }
 }
 
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    qualifier_attr::field_qualifiers(
+        enforce_correct_proof_size_from(pub),
+        stricter_shred_validation_from(pub)
+    )
+)]
 pub struct ShredFilterContext {
     last_updated: Instant,
 
@@ -540,6 +547,10 @@ fn check_last_data_shred_index(index: u32) -> bool {
 }
 
 /// Holds the context to perform filtering on shred recovery
+#[cfg_attr(
+    feature = "dev-context-only-utils",
+    qualifier_attr::field_qualifiers(shred_filter_ctx(pub))
+)]
 pub struct ShredRecoveryContext {
     /// Used for filtering recovered shreds
     shred_filter_ctx: ShredFilterContext,
