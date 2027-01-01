@@ -8,6 +8,7 @@ use {
         memory_context::SerializedAccountMetadata,
         serialization::create_memory_region_of_account,
     },
+    arrayvec::ArrayVec,
     solana_account_view::RuntimeAccount,
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
@@ -185,13 +186,20 @@ mod stable {
 const MAX_CPI_ACCOUNT_INFOS: usize = 255;
 
 /// Check that an account info pointer field points to the expected address
+#[inline(always)]
 fn check_account_info_pointer(
     invoke_context: &InvokeContext,
     vm_addr: u64,
     expected_vm_addr: u64,
     field: &str,
 ) -> Result<(), Error> {
-    if vm_addr != expected_vm_addr {
+    #[cold]
+    fn invalid_pointer(
+        invoke_context: &InvokeContext,
+        vm_addr: u64,
+        expected_vm_addr: u64,
+        field: &str,
+    ) -> Error {
         ic_msg!(
             invoke_context,
             "Invalid account info pointer `{}': {:#x} != {:#x}",
@@ -199,7 +207,16 @@ fn check_account_info_pointer(
             vm_addr,
             expected_vm_addr
         );
-        return Err(Box::new(CpiError::InvalidPointer));
+        Box::new(CpiError::InvalidPointer)
+    }
+
+    if vm_addr != expected_vm_addr {
+        return Err(invalid_pointer(
+            invoke_context,
+            vm_addr,
+            expected_vm_addr,
+            field,
+        ));
     }
     Ok(())
 }
@@ -287,6 +304,7 @@ impl<'a> CallerAccount<'a> {
     }
 
     // Create a CallerAccount given an AccountInfo.
+    #[inline(always)]
     pub fn from_account_info(
         invoke_context: &InvokeContext,
         memory_mapping: &MemoryMapping,
@@ -373,6 +391,7 @@ impl<'a> CallerAccount<'a> {
     }
 
     // Create a CallerAccount given a SolAccountInfo.
+    #[inline(always)]
     fn from_sol_account_info(
         invoke_context: &InvokeContext,
         memory_mapping: &MemoryMapping,
@@ -443,6 +462,7 @@ impl<'a> CallerAccount<'a> {
     }
 
     // Create a `CallerAccount` given a `SolAccountMetaV2`.
+    #[inline(always)]
     fn from_account_meta_v2(
         invoke_context: &InvokeContext,
         memory_mapping: &MemoryMapping,
@@ -569,18 +589,8 @@ pub fn translate_accounts_rust<'a>(
         invoke_context,
         memory_mapping,
         abi,
-        |account_infos, account_info_keys| {
-            translate_accounts_common(
-                &account_info_keys,
-                account_infos,
-                account_infos_addr,
-                invoke_context,
-                memory_mapping,
-                abi,
-                CallerAccount::from_account_info,
-            )
-        },
-    )?
+        CallerAccount::from_account_info,
+    )
 }
 
 pub fn translate_signers(
@@ -728,18 +738,8 @@ pub fn translate_accounts_c<'a>(
         invoke_context,
         memory_mapping,
         abi,
-        |account_infos, account_info_keys| {
-            translate_accounts_common(
-                &account_info_keys,
-                account_infos,
-                account_infos_addr,
-                invoke_context,
-                memory_mapping,
-                abi,
-                CallerAccount::from_sol_account_info,
-            )
-        },
-    )?
+        CallerAccount::from_sol_account_info,
+    )
 }
 
 pub fn translate_accounts_v2<'a>(
@@ -767,18 +767,8 @@ pub fn translate_accounts_v2<'a>(
         invoke_context,
         memory_mapping,
         abi,
-        |account_metas, account_meta_keys| {
-            translate_accounts_common(
-                &account_meta_keys,
-                account_metas,
-                account_metas_addr,
-                invoke_context,
-                memory_mapping,
-                abi,
-                CallerAccount::from_account_meta_v2,
-            )
-        },
-    )?
+        CallerAccount::from_account_meta_v2,
+    )
 }
 
 pub fn translate_instruction_v2(
@@ -935,55 +925,97 @@ pub struct TranslatedAccount<'a> {
     pub update_caller_account_info: bool,
 }
 
-fn translate_account_infos<T, R>(
+// Positions fit in a byte. Reserve 255 for the end of a chain.
+const _: () = assert!(MAX_CPI_ACCOUNT_INFOS <= u8::MAX as usize);
+
+struct AccountInfoIndex<'a> {
+    keys: &'a [&'a Pubkey],
+    buckets: Option<AccountInfoBuckets>,
+}
+
+struct AccountInfoBuckets {
+    mixed: bool,
+    heads: [u8; 256],
+    next: [u8; MAX_CPI_ACCOUNT_INFOS],
+}
+
+impl AccountInfoIndex<'_> {
+    #[inline(always)]
+    fn bucket(key: &Pubkey, mixed: bool) -> usize {
+        if !mixed {
+            return usize::from(key.as_array()[0]);
+        }
+        // Mix all four words so shared prefixes and suffixes do not determine a chain.
+        let (words, _) = key.as_array().as_chunks::<8>();
+        let [a, b, c, d] = words else { unreachable!() };
+        let x = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b).rotate_left(13);
+        let y = u64::from_le_bytes(*c) ^ u64::from_le_bytes(*d).rotate_left(29);
+        (x.wrapping_add(y).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    }
+
+    #[inline(always)]
+    #[expect(clippy::indexing_slicing)]
+    fn build_buckets(&mut self, num_accounts: usize) {
+        // The instruction length is an upper bound on the number of lookups.
+        // Scanning short lists or looking up only a few keys is cheaper.
+        if self.keys.len() < 12 || num_accounts < 6 {
+            return;
+        }
+        // Most keys differ in the first byte. If it collides on the sample,
+        // try all four words before falling back to the linear scan.
+        let (a, b, c) = (self.keys[0], self.keys[1], self.keys[2]);
+        let (x, y, z) = (
+            Self::bucket(a, false),
+            Self::bucket(b, false),
+            Self::bucket(c, false),
+        );
+        let mixed = x == y || x == z || y == z;
+        if mixed
+            && Self::bucket(a, true) == Self::bucket(b, true)
+            && Self::bucket(a, true) == Self::bucket(c, true)
+        {
+            return;
+        }
+        let buckets = self.buckets.insert(AccountInfoBuckets {
+            mixed,
+            heads: [u8::MAX; 256],
+            next: [u8::MAX; MAX_CPI_ACCOUNT_INFOS],
+        });
+        // Prepend in reverse so the first matching AccountInfo wins.
+        for (i, key) in self.keys.iter().enumerate().rev() {
+            let head = &mut buckets.heads[Self::bucket(key, mixed)];
+            buckets.next[i] = mem::replace(head, i as u8);
+        }
+    }
+
+    #[inline(always)]
+    #[expect(clippy::indexing_slicing)]
+    fn position(&self, key: &Pubkey) -> Option<usize> {
+        let mut start = 0;
+        if let Some(buckets) = &self.buckets {
+            start = usize::from(buckets.heads[Self::bucket(key, buckets.mixed)]);
+            // Bound dependent loads on long chains. The sentinel is outside keys.
+            for _ in 0..4 {
+                if *self.keys.get(start)? == key {
+                    return Some(start);
+                }
+                start = usize::from(buckets.next[start]);
+            }
+        }
+        // Scan short lists and the remaining suffix of a long collision chain.
+        for (i, candidate) in self.keys.get(start..)?.iter().enumerate() {
+            if *candidate == key {
+                return Some(start.saturating_add(i));
+            }
+        }
+        None
+    }
+}
+
+fn translate_account_infos<'a, T, F>(
     account_infos_addr: u64,
     account_infos_len: u64,
     key_addr: impl Fn(&T) -> Result<u64, Error>,
-    invoke_context: &InvokeContext,
-    memory_mapping: &MemoryMapping,
-    abi: ABI,
-    cb: impl FnOnce(&[T], Vec<&Pubkey>) -> R,
-) -> Result<R, Error> {
-    // In the same vein as the other check_account_info_pointer() checks, we don't lock
-    // this pointer to a specific address but we don't want it to be inside accounts, or
-    // callees might be able to write to the pointed memory.
-    if account_infos_addr
-        .saturating_add(account_infos_len.saturating_mul(std::mem::size_of::<T>() as u64))
-        >= MM_INPUT_START
-    {
-        return Err(CpiError::InvalidPointer.into());
-    }
-
-    let account_infos =
-        translate_slice::<T>(memory_mapping, account_infos_addr, account_infos_len, abi)?;
-    check_account_infos(account_infos.len())?;
-
-    let account_infos_bytes = account_infos.len().saturating_mul(ACCOUNT_INFO_BYTE_SIZE);
-
-    let amount = (account_infos_bytes as u64)
-        .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-        .unwrap_or(u64::MAX);
-    invoke_context.consume_checked(amount)?;
-
-    let mut account_info_keys = Vec::with_capacity(account_infos_len as usize);
-    #[expect(clippy::needless_range_loop)]
-    for account_index in 0..account_infos_len as usize {
-        #[expect(clippy::indexing_slicing)]
-        let account_info = &account_infos[account_index];
-        account_info_keys.push(translate_type::<Pubkey>(
-            memory_mapping,
-            key_addr(account_info)?,
-            abi,
-        )?);
-    }
-    Ok(cb(account_infos, account_info_keys))
-}
-
-// Finish translating accounts and build TranslatedAccount from CallerAccount.
-fn translate_accounts_common<'a, T, F>(
-    account_info_keys: &[&Pubkey],
-    account_infos: &[T],
-    account_infos_addr: u64,
     invoke_context: &InvokeContext,
     memory_mapping: &MemoryMapping,
     abi: ABI,
@@ -999,10 +1031,48 @@ where
         &SerializedAccountMetadata,
     ) -> Result<CallerAccount<'a>, Error>,
 {
+    // In the same vein as the other check_account_info_pointer() checks, we don't lock
+    // this pointer to a specific address but we don't want it to be inside accounts, or
+    // callees might be able to write to the pointed memory.
+    if account_infos_addr
+        .saturating_add(account_infos_len.saturating_mul(std::mem::size_of::<T>() as u64))
+        >= MM_INPUT_START
+    {
+        return Err(CpiError::InvalidPointer.into());
+    }
+
+    let account_infos =
+        translate_slice::<T>(memory_mapping, account_infos_addr, account_infos_len, abi)?;
+    check_account_infos(account_infos.len())?;
+
+    let bytes_per_unit = invoke_context.get_execution_cost().cpi_bytes_per_unit;
+    let account_infos_bytes = account_infos.len().saturating_mul(ACCOUNT_INFO_BYTE_SIZE);
+
+    let amount = (account_infos_bytes as u64)
+        .checked_div(bytes_per_unit)
+        .unwrap_or(u64::MAX);
+    invoke_context.consume_checked(amount)?;
+
+    // Validate all keys in order before looking at the next instruction.
+    // The limit checked above guarantees the keys fit on the stack.
+    let mut keys = ArrayVec::<_, MAX_CPI_ACCOUNT_INFOS>::new();
+    for info in account_infos {
+        keys.push(translate_type::<Pubkey>(
+            memory_mapping,
+            key_addr(info)?,
+            abi,
+        )?);
+    }
+
     let transaction_context = &invoke_context.transaction_context;
     let next_instruction_context = transaction_context.get_next_instruction_context()?;
     let next_instruction_accounts = next_instruction_context.instruction_accounts();
     let instruction_context = transaction_context.get_current_instruction_context()?;
+    let mut index = AccountInfoIndex {
+        keys: &keys,
+        buckets: None,
+    };
+    index.build_buckets(next_instruction_accounts.len());
     let mut accounts = Vec::with_capacity(next_instruction_accounts.len());
 
     // unwrapping here is fine: we're in a syscall and the method below fails
@@ -1017,8 +1087,8 @@ where
         next_instruction_accounts.iter().enumerate()
     {
         if next_instruction_context
-            .is_instruction_account_duplicate(instruction_account_index as IndexOfAccount)?
-            .is_some()
+            .get_index_of_account_in_instruction(instruction_account.index_in_transaction)?
+            != instruction_account_index as IndexOfAccount
         {
             continue; // Skip duplicate account
         }
@@ -1034,12 +1104,10 @@ where
         if callee_account.is_executable() {
             // Use the known account
             let amount = (callee_account.get_data().len() as u64)
-                .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
+                .checked_div(bytes_per_unit)
                 .unwrap_or(u64::MAX);
             invoke_context.consume_checked(amount)?;
-        } else if let Some(caller_account_index) =
-            account_info_keys.iter().position(|key| *key == account_key)
-        {
+        } else if let Some(caller_account_index) = index.position(account_key) {
             let serialized_metadata =
                 accounts_metadata
                     .get(index_in_caller as usize)
@@ -1053,10 +1121,9 @@ where
                     })?;
 
             // build the CallerAccount corresponding to this account.
-            if caller_account_index >= account_infos.len() {
-                return Err(Box::new(CpiError::InvalidLength));
-            }
-            #[expect(clippy::indexing_slicing)]
+            let account_info = account_infos
+                .get(caller_account_index)
+                .ok_or(CpiError::InvalidLength)?;
             let caller_account =
                 do_translate(
                     invoke_context,
@@ -1065,7 +1132,7 @@ where
                     account_infos_addr.saturating_add(
                         caller_account_index.saturating_mul(mem::size_of::<T>()) as u64,
                     ),
-                    &account_infos[caller_account_index],
+                    account_info,
                     serialized_metadata,
                 )?;
             if *caller_account.ref_to_len_in_vm as usize
@@ -1075,7 +1142,7 @@ where
             }
 
             let amount = (*caller_account.ref_to_len_in_vm)
-                .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
+                .checked_div(bytes_per_unit)
                 .unwrap_or(u64::MAX);
             invoke_context.consume_checked(amount)?;
 
@@ -1807,6 +1874,51 @@ mod tests {
     }
 
     #[test]
+    fn test_account_info_index() {
+        // Compare all three lookup paths against a linear first-match oracle.
+        for layout in 0..3 {
+            let keys: Vec<_> = (0..MAX_CPI_ACCOUNT_INFOS)
+                .map(|i| {
+                    let mut bytes = [0; 32];
+                    let v = if i % 5 == 0 { 0 } else { i as u8 };
+                    match layout {
+                        // Long chain after the sample, including the last valid slot.
+                        0 => {
+                            if i < 3 {
+                                bytes[0] = v;
+                            }
+                            bytes[15] = v;
+                        }
+                        // Shared prefix, distributed by the mixed projection.
+                        1 => bytes[15] = v,
+                        // Neither projection can separate the keys.
+                        _ => {
+                            let word = u64::from(v);
+                            bytes[..8].copy_from_slice(&word.rotate_left(13).to_le_bytes());
+                            bytes[8..16].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                    Pubkey::new_from_array(bytes)
+                })
+                .collect();
+            let refs: Vec<_> = keys.iter().collect();
+            for len in [0, 1, 4, 11, 12, 16, 32, MAX_CPI_ACCOUNT_INFOS] {
+                let infos = &refs[..len];
+                for num_accounts in [1, 5, 6, MAX_ACCOUNTS_PER_INSTRUCTION] {
+                    let mut index = AccountInfoIndex {
+                        keys: infos,
+                        buckets: None,
+                    };
+                    index.build_buckets(num_accounts);
+                    for key in keys.iter().chain([&Pubkey::new_unique()]) {
+                        assert_eq!(index.position(key), infos.iter().position(|k| *k == key));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_translate_accounts_rust() {
         let transaction_accounts =
             transaction_with_one_writable_instruction_account(b"foobar".to_vec());
@@ -1878,8 +1990,13 @@ mod tests {
         let key = transaction_accounts[1].0;
         let original_data_len = account.data().len();
         let account_metas_addr = MM_HEAP_START;
-        let (_runtime_memory, _account_metas, regions, account_metadata) =
+        let (_runtime_memory, _account_metas, mut regions, account_metadata) =
             MockAccountMetaV2::new(key, &account).into_regions(account_metas_addr);
+
+        // Every entry refers to the first account except the last valid slot.
+        let mut metas = vec![0u8; (MAX_CPI_ACCOUNT_INFOS + 1) * size_of::<SolAccountMetaV2>()];
+        metas[(MAX_CPI_ACCOUNT_INFOS - 1) * size_of::<SolAccountMetaV2>()] = u8::MAX;
+        regions.push(MemoryRegion::new(&raw mut metas[..], MM_STACK_START));
 
         let config = Config {
             aligned_memory_mapping: false,
@@ -1931,6 +2048,27 @@ mod tests {
         assert_matches!(
             translate_accounts_v2(account_metas_addr, 1, &invoke_context),
             Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::InvalidRealloc,
+        );
+
+        // Validate even unused keys before translating the first caller account.
+        let len = MAX_CPI_ACCOUNT_INFOS as u64;
+        let charge = len * ACCOUNT_INFO_BYTE_SIZE as u64
+            / invoke_context.get_execution_cost().cpi_bytes_per_unit;
+        let meter = &invoke_context.transaction_context.compute_meter;
+        invoke_context.mock_set_remaining(charge);
+        assert_matches!(
+            translate_accounts_v2(MM_STACK_START, len + 1, &invoke_context),
+            Err(e) if matches!(e.downcast_ref::<CpiError>(), Some(CpiError::MaxInstructionAccountInfosExceeded { .. })),
+        );
+        assert_eq!(meter.get_remaining(), charge);
+        assert_matches!(
+            translate_accounts_v2(MM_STACK_START, len, &invoke_context),
+            Err(e) if e.downcast_ref::<InstructionError>() == Some(&InstructionError::MissingAccount),
+        );
+        assert_eq!(meter.get_remaining(), 0);
+        assert_matches!(
+            translate_accounts_v2(MM_STACK_START, len, &invoke_context),
+            Err(e) if e.downcast_ref::<InstructionError>() == Some(&InstructionError::ComputationalBudgetExceeded),
         );
     }
 
