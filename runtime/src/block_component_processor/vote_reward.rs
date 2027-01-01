@@ -93,9 +93,11 @@ impl VoteState {
             return None;
         };
         let mut account = vote_account.account().clone();
-        match VoteStateViewMut::new_v4(account.data_as_mut_slice()) {
+        match VoteStateViewMut::try_new(account.data_as_mut_slice()) {
             Err(e) => {
-                info!("VoteStateViewMut::new_v4() for vote_pubkey={vote_pubkey} failed with {e:?}");
+                info!(
+                    "VoteStateViewMut::try_new() for vote_pubkey={vote_pubkey} failed with {e:?}"
+                );
                 return None;
             }
             Ok(mut view) => view.zero_pad().ok()?,
@@ -107,7 +109,7 @@ impl VoteState {
     }
 
     fn as_view_mut(&mut self) -> VoteStateViewMut<'_> {
-        VoteStateViewMut::new_v4(self.account.data_as_mut_slice())
+        VoteStateViewMut::try_new(self.account.data_as_mut_slice())
             .expect("validated in constructor")
     }
 
@@ -146,7 +148,7 @@ impl VoteState {
         epoch: Epoch,
         reward: NonZero<u64>,
     ) -> Result<(), VoteStateViewError> {
-        let view = self.as_view_mut();
+        let mut view = self.as_view_mut();
         view.increment_credits(epoch, reward.get())
     }
 }
