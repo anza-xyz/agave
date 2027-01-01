@@ -78,7 +78,7 @@ use {
     solana_leader_schedule::{FixedSchedule, SlotLeader},
     solana_ledger::{
         ancestor_iterator::AncestorIterator,
-        bank_forks_utils,
+        bank_forks_utils::{self, FastbootSnapshotPolicy},
         blockstore::{
             Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL, MAX_UPDATE_PARENT_SIGNALS,
             PurgeType, SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY, UpdateParentReceiver,
@@ -2247,6 +2247,7 @@ fn load_blockstore(
                     &config.account_paths,
                     &config.snapshot_config,
                     &process_options,
+                    FastbootSnapshotPolicy::Consume,
                     accounts_update_notifier.clone(),
                     exit.clone(),
                 )
