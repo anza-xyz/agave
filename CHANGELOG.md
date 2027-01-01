@@ -72,6 +72,8 @@ Release channels have their own copy of this changelog:
 * Added `jsonParsed` support for associated token account `createWithArgs` and extended
   `recoverNested` (different token programs and multisig wallets) per
   [SIMD-0567](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md).
+* `simulateTransaction` now honors `--log-messages-bytes-limit`. Previously, simulation logs were
+  always truncated at the default 10 KB.
 * The Rust RPC client accepts both legacy base58 strings and tagged base64
   pairs in compiled and partially decoded instruction `data`. The field type
   is now `UiInstructionData`. Use `decode()` to get the instruction bytes.

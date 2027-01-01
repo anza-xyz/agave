@@ -100,7 +100,6 @@ pub fn execute_transaction<'a>(
     bank: &'a Arc<Bank>,
     transaction_status_sender: Option<&'a TransactionStatusSender>,
     timings: &'a mut ExecuteTimings,
-    log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<TransactionCost> {
     let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
@@ -130,7 +129,6 @@ pub fn execute_transaction<'a>(
             &batch,
             ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
             timings,
-            log_messages_bytes_limit,
             pre_commit_callback,
         )?;
     let [commit_result] = commit_results.as_slice() else {
@@ -436,7 +434,6 @@ mod tests {
             }),
             &mut timing,
             None,
-            None,
         );
 
         if expected_tx_result.is_ok() {
@@ -495,7 +492,6 @@ mod tests {
             &batch,
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         );
 
         let committed = commit_results[0].as_ref().unwrap();
@@ -527,7 +523,6 @@ mod tests {
             &bank.prepare_batch_for_tests(vec![tx]),
             ExecutionRecordingConfig::new_single_setting(false),
             &mut ExecuteTimings::default(),
-            None,
         );
 
         // no-ops are added to StatusCache and cannot be re-executed

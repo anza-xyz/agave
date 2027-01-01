@@ -955,7 +955,7 @@ pub(crate) mod external {
             let (record_sender, record_receiver) = record_channels(false);
             let recorder = TransactionRecorder::new(record_sender);
             let committer = Committer::new(None, None);
-            let consumer = Consumer::new(committer, recorder, None);
+            let consumer = Consumer::new(committer, recorder);
             let shared_leader_state = SharedLeaderState::new(None);
             let exit = Arc::new(AtomicBool::new(false));
 
@@ -1585,7 +1585,6 @@ pub(crate) mod external {
                 Consumer::new(
                     Committer::new(None, None),
                     TransactionRecorder::new(record_sender),
-                    None,
                 ),
                 agave_session.allocator,
                 test_frame.shared_leader_state.clone(),
@@ -1641,7 +1640,6 @@ pub(crate) mod external {
                     Consumer::new(
                         Committer::new(None, None),
                         TransactionRecorder::new(record_sender),
-                        None,
                     ),
                     rts_alloc::Allocator::join_from_existing(&test_frame.allocator).unwrap(),
                     test_frame.shared_leader_state.clone(),
@@ -2483,7 +2481,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
 
         let committer = Committer::new(None, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder);
         let shared_leader_state = SharedLeaderState::new(None);
 
         let (consume_sender, consume_receiver) = bounded(1024);
