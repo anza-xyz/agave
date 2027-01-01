@@ -900,12 +900,7 @@ pub async fn process_cluster_version(
     config: &CliConfig<'_>,
 ) -> ProcessResult {
     let remote_version = rpc_client.get_version().await?;
-
-    if config.verbose {
-        Ok(format!("{remote_version:?}"))
-    } else {
-        Ok(remote_version.to_string())
-    }
+    Ok(config.output_format.formatted_string(&remote_version))
 }
 
 pub async fn process_first_available_block(rpc_client: &RpcClient) -> ProcessResult {
@@ -2166,6 +2161,29 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&output).unwrap(),
             json!({"fees": [], "num_slots": 0, "min": 0, "max": 0, "average": 0})
         );
+    }
+
+    #[tokio::test]
+    async fn test_cluster_version_output() {
+        let rpc_client = RpcClient::new_mock(String::new());
+        let version = rpc_client.get_version().await.unwrap();
+        for (output_format, expected) in [
+            (OutputFormat::Display, version.to_string()),
+            (OutputFormat::DisplayVerbose, format!("{version:?}")),
+            (
+                OutputFormat::Json,
+                serde_json::to_string_pretty(&version).unwrap(),
+            ),
+            (OutputFormat::JsonCompact, json!(version).to_string()),
+        ] {
+            let config = CliConfig {
+                verbose: output_format == OutputFormat::DisplayVerbose,
+                output_format,
+                ..CliConfig::default()
+            };
+            let output = process_cluster_version(&rpc_client, &config).await.unwrap();
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]
