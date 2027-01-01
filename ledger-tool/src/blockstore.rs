@@ -110,25 +110,9 @@ fn analyze_column(blockstore: &Blockstore, column_name: &str) -> Result<()> {
 }
 
 fn analyze_storage(blockstore: &Blockstore) -> Result<()> {
-    use solana_ledger::blockstore::column::columns::*;
-    analyze_column(blockstore, SlotMeta::NAME)?;
-    analyze_column(blockstore, Orphans::NAME)?;
-    analyze_column(blockstore, DeadSlots::NAME)?;
-    analyze_column(blockstore, DuplicateSlots::NAME)?;
-    analyze_column(blockstore, ErasureMeta::NAME)?;
-    analyze_column(blockstore, BankHash::NAME)?;
-    analyze_column(blockstore, Root::NAME)?;
-    analyze_column(blockstore, Index::NAME)?;
-    analyze_column(blockstore, ShredData::NAME)?;
-    analyze_column(blockstore, ShredCode::NAME)?;
-    analyze_column(blockstore, TransactionStatus::NAME)?;
-    analyze_column(blockstore, AddressSignatures::NAME)?;
-    analyze_column(blockstore, TransactionMemos::NAME)?;
-    analyze_column(blockstore, Rewards::NAME)?;
-    analyze_column(blockstore, Blocktime::NAME)?;
-    analyze_column(blockstore, PerfSamples::NAME)?;
-    analyze_column(blockstore, BlockHeight::NAME)?;
-    analyze_column(blockstore, OptimisticSlots::NAME)
+    Blockstore::column_names()
+        .into_iter()
+        .try_for_each(|column_name| analyze_column(blockstore, column_name))
 }
 
 fn raw_key_to_slot(key: &[u8], column_name: &str) -> Option<Slot> {
@@ -157,6 +141,20 @@ fn raw_key_to_slot(key: &[u8], column_name: &str) -> Option<Slot> {
         cf::BlockHeight::NAME => Some(cf::BlockHeight::slot(cf::BlockHeight::index(key))),
         cf::OptimisticSlots::NAME => {
             Some(cf::OptimisticSlots::slot(cf::OptimisticSlots::index(key)))
+        }
+        cf::MerkleRootMeta::NAME => Some(cf::MerkleRootMeta::slot(cf::MerkleRootMeta::index(key))),
+        cf::AlternateSlotMeta::NAME => Some(cf::AlternateSlotMeta::slot(
+            cf::AlternateSlotMeta::index(key),
+        )),
+        cf::AlternateIndex::NAME => Some(cf::AlternateIndex::slot(cf::AlternateIndex::index(key))),
+        cf::AlternateShredData::NAME => Some(cf::AlternateShredData::slot(
+            cf::AlternateShredData::index(key),
+        )),
+        cf::AlternateMerkleRootMeta::NAME => Some(cf::AlternateMerkleRootMeta::slot(
+            cf::AlternateMerkleRootMeta::index(key),
+        )),
+        cf::DoubleMerkleMeta::NAME => {
+            Some(cf::DoubleMerkleMeta::slot(cf::DoubleMerkleMeta::index(key)))
         }
         &_ => None,
     }
@@ -1115,5 +1113,65 @@ pub mod tests {
         // get_latest_optimistic_slots() returns slots in descending order so use .rev()
         let expected: Vec<_> = (start_slot..num_slots).rev().collect();
         assert_eq!(optimistic_slots, expected);
+    }
+
+    #[test_case(0)]
+    #[test_case(42)]
+    #[test_case(Slot::MAX)]
+    fn test_raw_key_to_slot(slot: Slot) {
+        use solana_ledger::blockstore::column::columns as cf;
+
+        fn check<C: Column + ColumnName>(slot: Slot) -> &'static str {
+            check_index::<C>(C::as_index(slot), slot)
+        }
+
+        fn check_index<C: Column + ColumnName>(index: C::Index, slot: Slot) -> &'static str {
+            let key = C::key(&index);
+            assert_eq!(
+                raw_key_to_slot(key.as_ref(), C::NAME),
+                Some(slot),
+                "{}",
+                C::NAME
+            );
+            C::NAME
+        }
+
+        let mut checked = BTreeSet::from([
+            check::<cf::SlotMeta>(slot),
+            check::<cf::Orphans>(slot),
+            check::<cf::DeadSlots>(slot),
+            check::<cf::DuplicateSlots>(slot),
+            check::<cf::ErasureMeta>(slot),
+            check::<cf::BankHash>(slot),
+            check::<cf::Root>(slot),
+            check::<cf::Index>(slot),
+            check::<cf::ShredData>(slot),
+            check::<cf::ShredCode>(slot),
+            // as_index() ignores the slot for columns that are not keyed by slot
+            check_index::<cf::TransactionStatus>((Signature::default(), slot), slot),
+            check_index::<cf::AddressSignatures>(
+                (Pubkey::default(), slot, 0, Signature::default()),
+                slot,
+            ),
+            check::<cf::Rewards>(slot),
+            check::<cf::Blocktime>(slot),
+            check::<cf::PerfSamples>(slot),
+            check::<cf::BlockHeight>(slot),
+            check::<cf::OptimisticSlots>(slot),
+            check::<cf::MerkleRootMeta>(slot),
+            check::<cf::AlternateSlotMeta>(slot),
+            check::<cf::AlternateIndex>(slot),
+            check::<cf::AlternateShredData>(slot),
+            check::<cf::AlternateMerkleRootMeta>(slot),
+            check::<cf::DoubleMerkleMeta>(slot),
+        ]);
+
+        // TransactionMemos is explicitly mapped to None
+        let key = cf::TransactionMemos::key(&cf::TransactionMemos::as_index(slot));
+        assert_eq!(raw_key_to_slot(&key, cf::TransactionMemos::NAME), None);
+        checked.insert(cf::TransactionMemos::NAME);
+
+        // A column added to the schema must also be handled above
+        assert_eq!(checked, BTreeSet::from(Blockstore::column_names()));
     }
 }

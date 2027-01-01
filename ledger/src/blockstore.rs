@@ -1608,6 +1608,11 @@ impl Blockstore {
         self.db.live_files_metadata()
     }
 
+    /// Returns the names of all column families in the blockstore schema
+    pub const fn column_names() -> [&'static str; 24] {
+        Rocks::columns()
+    }
+
     #[cfg(feature = "dev-context-only-utils")]
     #[allow(clippy::type_complexity)]
     pub fn iterator_cf(
