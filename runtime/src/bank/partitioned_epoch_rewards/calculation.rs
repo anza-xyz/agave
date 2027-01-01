@@ -14,9 +14,7 @@ use {
         },
         block_component_processor::vote_reward::epoch_inflation_account_state::EpochInflationAccountState,
         inflation_rewards::{
-            delegation_may_need_adjustment,
-            points::{CalculationEnvironment, DelegatedVoteState},
-            redeem_rewards,
+            delegation_may_need_adjustment, points::CalculationEnvironment, redeem_rewards,
         },
         reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
         reward_info::RewardInfo,
@@ -668,7 +666,7 @@ impl Bank {
         match redeem_rewards(
             stake,
             commission_bps,
-            DelegatedVoteState::from(vote_state),
+            vote_state.latest_accumulated_lamports(),
             CalculationEnvironment {
                 rewarded_epoch,
                 total_rewards_for_epoch,

@@ -3,8 +3,8 @@
 use qualifier_attr::qualifiers;
 use {
     self::points::{
-        CalculatedStakePoints, CalculationEnvironment, DelegatedVoteState,
-        InflationPointCalculationEvent, SkippedReason, calculate_stake_points_and_credits,
+        CalculatedStakePoints, CalculationEnvironment, InflationPointCalculationEvent,
+        SkippedReason, calculate_stake_points_and_credits,
     },
     crate::reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
     solana_instruction_error::InstructionError,
@@ -12,6 +12,7 @@ use {
         error::StakeError,
         state::{Stake, StakeActivationStatus},
     },
+    solana_vote_interface::state::vote_state_v5::AccumulatedLamports,
 };
 
 pub mod points;
@@ -37,7 +38,7 @@ struct CalculatedStakeRewards {
 pub(crate) fn redeem_rewards<'a>(
     mut stake: Stake,
     voter_commission_bps: u16,
-    vote_state: DelegatedVoteState,
+    latest_accumulated_lamports: Option<AccumulatedLamports>,
     calculation_environment: CalculationEnvironment<'a>,
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
@@ -69,7 +70,7 @@ pub(crate) fn redeem_rewards<'a>(
     if let Some((stakers_reward, voters_reward)) = redeem_stake_rewards(
         &mut stake,
         voter_commission_bps,
-        vote_state,
+        latest_accumulated_lamports,
         calculation_environment,
         inflation_point_calc_tracer,
         reward_epoch_delegated_stakes,
@@ -85,7 +86,7 @@ pub(crate) fn redeem_rewards<'a>(
 fn redeem_stake_rewards<'a>(
     stake: &mut Stake,
     voter_commission_bps: u16,
-    vote_state: DelegatedVoteState,
+    latest_accumulated_lamports: Option<AccumulatedLamports>,
     calculation_environment: CalculationEnvironment<'a>,
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
@@ -108,7 +109,7 @@ fn redeem_stake_rewards<'a>(
     let maybe_rewards = calculate_stake_rewards(
         stake,
         voter_commission_bps,
-        vote_state,
+        latest_accumulated_lamports,
         calculation_environment,
         inflation_point_calc_tracer.as_ref(),
         reward_epoch_delegated_stakes,
@@ -183,7 +184,7 @@ pub(crate) fn delegation_may_need_adjustment(
 fn calculate_stake_rewards<'a>(
     stake: &Stake,
     voter_commission_bps: u16,
-    vote_state: DelegatedVoteState,
+    latest_accumulated_lamports: Option<AccumulatedLamports>,
     calculation_environment: CalculationEnvironment<'a>,
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
@@ -204,7 +205,7 @@ fn calculate_stake_rewards<'a>(
         mut force_credits_update_with_skipped_reward,
     } = calculate_stake_points_and_credits(
         stake,
-        vote_state,
+        latest_accumulated_lamports,
         stake_history,
         inflation_point_calc_tracer.as_ref(),
         new_rate_activation_epoch,
@@ -325,6 +326,19 @@ mod tests {
         std::sync::Arc,
     };
 
+    pub(crate) fn last_accumulated_lamports_v4(
+        vote_state: &VoteStateV4,
+    ) -> Option<AccumulatedLamports> {
+        vote_state
+            .epoch_credits
+            .last()
+            .map(|&(epoch, lamports, prev_lamports)| AccumulatedLamports {
+                epoch,
+                lamports,
+                prev_lamports,
+            })
+    }
+
     /// Returns the account data of a default `VoteStateV4`, sized like a real vote account.
     fn new_vote_state_v4() -> Arc<Vec<u8>> {
         let mut data = vec![0; VoteStateV4::size_of()];
@@ -348,7 +362,10 @@ mod tests {
     ) -> Stake {
         Stake {
             delegation: Delegation::new(voter_pubkey, stake, activation_epoch),
-            credits_observed: vote_state.accumulated_lamports(),
+            credits_observed: vote_state
+                .latest_accumulated_lamports()
+                .map(|a| a.lamports)
+                .unwrap_or(0),
         }
     }
 
@@ -375,7 +392,7 @@ mod tests {
             epoch: vote_state
                 .accumulated_lamports_iter()
                 .last()
-                .map(|item| item.epoch())
+                .map(|item| item.epoch)
                 .unwrap_or(1),
             delegated_stakes: [(Pubkey::default(), ag_total_stake_multiplier)]
                 .into_iter()
@@ -426,7 +443,7 @@ mod tests {
             redeem_stake_rewards(
                 &mut stake,
                 vote_state_view.inflation_rewards_commission(),
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,
@@ -455,7 +472,7 @@ mod tests {
             redeem_stake_rewards(
                 &mut stake,
                 vote_state_view.inflation_rewards_commission(),
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1,
@@ -508,7 +525,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,
@@ -540,7 +557,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 2,
@@ -568,7 +585,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1,
@@ -601,7 +618,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 1,
                     total_rewards_for_epoch: 2,
@@ -633,7 +650,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 2,
@@ -662,7 +679,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -694,7 +711,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -716,7 +733,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 4,
@@ -745,7 +762,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 0,
@@ -774,7 +791,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 0,
@@ -799,7 +816,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -823,7 +840,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -844,7 +861,7 @@ mod tests {
             },
             calculate_stake_points_and_credits(
                 &stake,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
@@ -869,7 +886,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 1,
@@ -899,7 +916,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
                     total_rewards_for_epoch: 1,
@@ -934,7 +951,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 vote_state_view.inflation_rewards_commission(),
-                DelegatedVoteState::from(&vote_state_view),
+                vote_state_view.latest_accumulated_lamports(),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
                     total_rewards_for_epoch: 1_000_000_000,
@@ -985,7 +1002,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 vote_state.inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state),
+                last_accumulated_lamports_v4(&vote_state),
                 calculation_environment(),
                 null_tracer(),
                 &reward_epoch_delegated_stakes,
@@ -1003,7 +1020,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 vote_state.inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state),
+                last_accumulated_lamports_v4(&vote_state),
                 calculation_environment(),
                 null_tracer(),
                 &reward_epoch_delegated_stakes,
@@ -1039,7 +1056,7 @@ mod tests {
             calculate_stake_rewards(
                 &stake,
                 vote_state.inflation_rewards_commission_bps,
-                DelegatedVoteState::from(&vote_state),
+                last_accumulated_lamports_v4(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: first_ag_epoch,
                     total_rewards_for_epoch,
