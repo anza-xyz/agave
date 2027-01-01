@@ -132,6 +132,8 @@ Release channels have their own copy of this changelog:
 * Added `solana blockhash`, which prints the latest blockhash at the configured commitment so it can be passed to `--blockhash` when signing offline. `--output json` also returns the last valid block height.
 * `solana-keygen verify` now returns an error instead of panicking when the public key isn't
   valid base58
+* RPC client errors that wrap an HTTP (`reqwest`) error now name only the scheme, host and port of
+  the RPC URL. The path and query, where providers put API keys, are no longer printed
 * `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
   upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
   could be deployed.
