@@ -524,7 +524,7 @@ impl Bank {
             rewarded_epoch,
             total_rewards_for_epoch,
             reward_epoch_delegated_stakes,
-            thread_pool,
+            Some(thread_pool),
             reward_calc_tracer,
             metrics,
         );
@@ -708,8 +708,9 @@ impl Bank {
         }
     }
 
-    /// Calculates epoch rewards for stake/commission accounts
-    /// Returns commission accounts, stake rewards, and the sum of all stake rewards in lamports
+    /// Calculates epoch rewards for stake/commission accounts.
+    /// Returns commission accounts, stake rewards, and the sum of all stake rewards in lamports.
+    /// With no thread pool, the caller processes the delegations sequentially.
     #[allow(clippy::too_many_arguments)]
     fn calculate_stake_rewards_and_commissions<'a>(
         &self,
@@ -719,7 +720,7 @@ impl Bank {
         rewarded_epoch: Epoch,
         total_rewards_for_epoch: u64,
         reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
-        thread_pool: &ThreadPool,
+        thread_pool: Option<&ThreadPool>,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
         metrics: &mut RewardsMetrics,
     ) -> (RewardCommissions, StakeRewardCalculation) {
@@ -741,113 +742,122 @@ impl Bank {
         // pass `stake_rewards.spare_capacity_mut()` as one of iterators.
         let stake_delegations_len = stake_delegations.len();
         let mut stake_rewards = PartitionedStakeRewards::with_capacity(stake_delegations_len);
-        let rewards_accumulator: RewardsAccumulator = thread_pool.install(|| {
-            stake_delegations
-                .par_iter()
-                .zip(&mut stake_rewards.spare_capacity_mut()[..stake_delegations_len])
-                .with_min_len(500)
-                .filter_map(|((stake_pubkey, stake_account), reward_ref)| {
-                    if remove_inactive_stakes
-                        && is_delegation_inert(
-                            stake_account.delegation(),
-                            rewarded_epoch,
-                            stake_history,
-                            new_warmup_cooldown_rate_epoch,
-                        )
-                    {
-                        reward_ref.write(None);
-                        return None;
-                    }
-                    let block_reward = if block_revenue_sharing {
-                        calculate_block_reward(
-                            rewarded_epoch,
-                            stake_account.delegation(),
-                            stake_history,
-                            cached_vote_accounts.distribution_epoch_vote_accounts,
-                            reward_epoch_delegated_stakes,
-                            new_warmup_cooldown_rate_epoch,
-                        )
-                    } else {
-                        0
-                    };
-                    let maybe_reward_record = self.redeem_delegation_rewards(
-                        rewarded_epoch,
-                        stake_pubkey,
-                        stake_account,
-                        total_rewards_for_epoch,
-                        stake_history,
-                        &cached_vote_accounts,
-                        reward_calc_tracer.as_ref(),
-                        new_warmup_cooldown_rate_epoch,
-                        reward_epoch_delegated_stakes,
-                    );
+        let rewards = &mut stake_rewards.spare_capacity_mut()[..stake_delegations_len];
+        let redeem = |((stake_pubkey, stake_account), reward_ref): (
+            &(&Pubkey, &StakeAccount<Delegation>),
+            &mut std::mem::MaybeUninit<Option<PartitionedStakeReward>>,
+        )| {
+            if remove_inactive_stakes
+                && is_delegation_inert(
+                    stake_account.delegation(),
+                    rewarded_epoch,
+                    stake_history,
+                    new_warmup_cooldown_rate_epoch,
+                )
+            {
+                reward_ref.write(None);
+                return None;
+            }
+            let block_reward = if block_revenue_sharing {
+                calculate_block_reward(
+                    rewarded_epoch,
+                    stake_account.delegation(),
+                    stake_history,
+                    cached_vote_accounts.distribution_epoch_vote_accounts,
+                    reward_epoch_delegated_stakes,
+                    new_warmup_cooldown_rate_epoch,
+                )
+            } else {
+                0
+            };
+            let maybe_reward_record = self.redeem_delegation_rewards(
+                rewarded_epoch,
+                stake_pubkey,
+                stake_account,
+                total_rewards_for_epoch,
+                stake_history,
+                &cached_vote_accounts,
+                reward_calc_tracer.as_ref(),
+                new_warmup_cooldown_rate_epoch,
+                reward_epoch_delegated_stakes,
+            );
 
-                    let (reward, maybe_reward_record) = match (block_reward, maybe_reward_record) {
-                        (0, None) => (None, None),
-                        (_, Some(res)) => {
-                            let InflationRewardWithCommission {
-                                inflation,
-                                commission_pubkey,
-                                reward_commission,
-                            } = res;
-                            let stake_reward = inflation.stake_reward;
-                            (
-                                Some(PartitionedStakeReward {
-                                    stake_pubkey: **stake_pubkey,
-                                    inflation,
-                                    block_reward,
-                                }),
-                                Some(RewardAccumulation {
-                                    stake_reward,
-                                    commission: Some((commission_pubkey, reward_commission)),
-                                }),
-                            )
-                        }
-                        (_, None) => {
-                            // Create a zero entry for distribution
-                            let stake = *stake_account.stake();
-                            let stake_reward = 0;
-                            (
-                                Some(PartitionedStakeReward {
-                                    stake_pubkey: **stake_pubkey,
-                                    inflation: InflationReward {
-                                        stake,
-                                        stake_reward,
-                                        commission_bps: None,
-                                    },
-                                    block_reward,
-                                }),
-                                // Need a reward record for accumulator
-                                Some(RewardAccumulation {
-                                    stake_reward,
-                                    commission: None,
-                                }),
-                            )
-                        }
-                    };
-                    // It's important that for every stake delegation, we write
-                    // a value to the cell of the stake rewards vector,
-                    // regardless of whether it's `Some` or `None` variant.
-                    // This allows us to pre-allocate the vector with the known
-                    // size and avoid re-allocations, which were the bottleneck
-                    // in this path.
-                    reward_ref.write(reward);
-                    maybe_reward_record
-                })
-                .fold(
-                    RewardsAccumulator::default,
-                    |mut rewards_accumulator, accumulation| {
-                        rewards_accumulator.add_reward(accumulation);
-                        rewards_accumulator
-                    },
-                )
-                .reduce(
-                    RewardsAccumulator::default,
-                    |rewards_accumulator_a, rewards_accumulator_b| {
-                        rewards_accumulator_a.accumulate_into_larger(rewards_accumulator_b)
-                    },
-                )
-        });
+            let (reward, maybe_reward_record) = match (block_reward, maybe_reward_record) {
+                (0, None) => (None, None),
+                (_, Some(res)) => {
+                    let InflationRewardWithCommission {
+                        inflation,
+                        commission_pubkey,
+                        reward_commission,
+                    } = res;
+                    let stake_reward = inflation.stake_reward;
+                    (
+                        Some(PartitionedStakeReward {
+                            stake_pubkey: **stake_pubkey,
+                            inflation,
+                            block_reward,
+                        }),
+                        Some(RewardAccumulation {
+                            stake_reward,
+                            commission: Some((commission_pubkey, reward_commission)),
+                        }),
+                    )
+                }
+                (_, None) => {
+                    // Create a zero entry for distribution
+                    let stake = *stake_account.stake();
+                    let stake_reward = 0;
+                    (
+                        Some(PartitionedStakeReward {
+                            stake_pubkey: **stake_pubkey,
+                            inflation: InflationReward {
+                                stake,
+                                stake_reward,
+                                commission_bps: None,
+                            },
+                            block_reward,
+                        }),
+                        // Need a reward record for accumulator
+                        Some(RewardAccumulation {
+                            stake_reward,
+                            commission: None,
+                        }),
+                    )
+                }
+            };
+            // It's important that for every stake delegation, we write
+            // a value to the cell of the stake rewards vector,
+            // regardless of whether it's `Some` or `None` variant.
+            // This allows us to pre-allocate the vector with the known
+            // size and avoid re-allocations, which were the bottleneck
+            // in this path.
+            reward_ref.write(reward);
+            maybe_reward_record
+        };
+        let accumulate = |mut accumulator: RewardsAccumulator, reward| {
+            accumulator.add_reward(reward);
+            accumulator
+        };
+        let rewards_accumulator = if let Some(pool) = thread_pool {
+            pool.install(|| {
+                stake_delegations
+                    .par_iter()
+                    .zip(rewards)
+                    .with_min_len(500)
+                    .filter_map(redeem)
+                    .fold(RewardsAccumulator::default, accumulate)
+                    .reduce(
+                        RewardsAccumulator::default,
+                        RewardsAccumulator::accumulate_into_larger,
+                    )
+            })
+        } else {
+            stake_delegations
+                .iter()
+                .zip(rewards)
+                .filter_map(redeem)
+                .fold(RewardsAccumulator::default(), accumulate)
+        };
         let RewardsAccumulator {
             reward_commissions,
             num_stake_rewards,
@@ -874,19 +884,15 @@ impl Bank {
     /// If rewards are still active, recalculates partitioned stake rewards and
     /// updates Bank::epoch_reward_status. This method assumes that reward
     /// commissions have already been calculated and delivered, and *only*
-    /// recalculates stake rewards
-    pub(in crate::bank) fn recalculate_partitioned_rewards_if_active<F, TP>(
+    /// recalculates stake rewards. Block tests pass `None` to run on the caller.
+    pub(in crate::bank) fn recalculate_partitioned_rewards_if_active(
         &mut self,
-        thread_pool_builder: F,
-    ) where
-        F: FnOnce() -> TP,
-        TP: std::borrow::Borrow<ThreadPool>,
-    {
+        thread_pool: Option<&ThreadPool>,
+    ) {
         let epoch_rewards_sysvar = self.get_epoch_rewards_sysvar();
         if epoch_rewards_sysvar.active {
-            let thread_pool = thread_pool_builder();
             let (stake_rewards, partition_indices) =
-                self.recalculate_stake_rewards(&epoch_rewards_sysvar, thread_pool.borrow());
+                self.recalculate_stake_rewards(&epoch_rewards_sysvar, thread_pool);
             self.set_epoch_reward_status_distribution(
                 epoch_rewards_sysvar.distribution_starting_block_height,
                 stake_rewards,
@@ -901,7 +907,7 @@ impl Bank {
     fn recalculate_stake_rewards(
         &self,
         epoch_rewards_sysvar: &EpochRewards,
-        thread_pool: &ThreadPool,
+        thread_pool: Option<&ThreadPool>,
     ) -> (Arc<PartitionedStakeRewards>, Vec<Vec<usize>>) {
         assert!(epoch_rewards_sysvar.active);
         // If rewards are active, the rewarded epoch is always the immediately
@@ -1501,7 +1507,7 @@ mod tests {
             rewarded_epoch,
             total_rewards_for_epoch,
             &reward_epoch_delegated_stakes,
-            &thread_pool,
+            Some(&thread_pool),
             null_tracer(),
             &mut RewardsMetrics::default(), // This is required, but not reporting anything at the moment
         );
@@ -2198,8 +2204,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_recalculate_stake_rewards() {
+    #[test_case(true; "parallel")]
+    #[test_case(false; "sequential")]
+    fn test_recalculate_stake_rewards(parallel: bool) {
         let expected_num_delegations = 4;
         let num_rewards_per_block = 2;
         // Distribute 4 rewards over 2 blocks
@@ -2255,8 +2262,9 @@ mod tests {
         drop(stakes);
 
         let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
+        let recalculation_pool = parallel.then_some(&thread_pool);
         let (recalculated_rewards, recalculated_partition_indices) =
-            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, &thread_pool);
+            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, recalculation_pool);
 
         let recalculated_rewards =
             build_partitioned_stake_rewards(&recalculated_rewards, &recalculated_partition_indices);
@@ -2289,7 +2297,7 @@ mod tests {
 
         let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
         let (recalculated_rewards, recalculated_partition_indices) =
-            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, &thread_pool);
+            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, recalculation_pool);
 
         // Note that recalculated rewards are **NOT** the same as expected
         // rewards, which were calculated before any distribution. This is
@@ -2432,8 +2440,19 @@ mod tests {
 
         let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
         assert!(epoch_rewards_sysvar.active);
-        let (recalculated_stake_rewards, _partition_indices) =
-            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, &thread_pool);
+        let recalculated =
+            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, Some(&thread_pool));
+        assert_eq!(
+            recalculated,
+            bank.recalculate_stake_rewards(&epoch_rewards_sysvar, None)
+        );
+        let (recalculated_stake_rewards, _) = recalculated;
+        // The paid delegation keeps its slot in the vector with no reward.
+        assert_eq!(
+            recalculated_stake_rewards.total_len(),
+            original_stake_rewards.total_len()
+        );
+        assert_eq!(recalculated_stake_rewards.num_rewards(), 1);
         let recalculated_unpaid_reward = recalculated_stake_rewards
             .enumerated_rewards_iter()
             .find_map(|(_index, reward)| {
@@ -2619,7 +2638,7 @@ mod tests {
         // Run post snapshot restore initialization which should first apply
         // active features and then recalculate rewards
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        bank.initialize_after_snapshot_restore(|| &thread_pool);
+        bank.initialize_after_snapshot_restore(&thread_pool);
 
         let EpochRewardStatus::Active(EpochRewardPhase::Distribution(distribution_status)) =
             bank.epoch_reward_status.clone()
@@ -2711,7 +2730,7 @@ mod tests {
         // rebuild epoch_reward_status from snapshot-stable state.
         bank.feature_set = Arc::new(FeatureSet::default());
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        bank.initialize_after_snapshot_restore(|| &thread_pool);
+        bank.initialize_after_snapshot_restore(&thread_pool);
 
         let EpochRewardStatus::Active(EpochRewardPhase::Distribution(distribution_status)) =
             bank.epoch_reward_status.clone()
