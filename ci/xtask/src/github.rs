@@ -2,6 +2,7 @@ use {
     anyhow::Result,
     futures_util::TryStreamExt,
     log::{info, warn},
+    octocrab::models::repos::{DiffEntry, DiffEntryStatus},
     std::env,
     tokio::pin,
 };
@@ -79,9 +80,17 @@ pub async fn get_changed_files(repo: &Repo, pr_number: u64) -> Result<Vec<String
         .into_stream(&github_client);
     pin!(stream);
     while let Some(file) = stream.try_next().await? {
-        changed_files.push(file.filename);
+        append_changed_paths(&mut changed_files, file);
     }
     Ok(changed_files)
+}
+
+fn append_changed_paths(paths: &mut Vec<String>, file: DiffEntry) {
+    paths.push(file.filename);
+    // A rename also removes the old path, which can select a different set of CI jobs.
+    if file.status == DiffEntryStatus::Renamed {
+        paths.extend(file.previous_filename);
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +112,29 @@ mod tests {
                 Repo::parse_github_url(url).unwrap_or_else(|| panic!("failed to parse url: {url}"));
             assert_eq!(repo.owner, "anza-xyz", "url: {url}");
             assert_eq!(repo.name, "agave", "url: {url}");
+        }
+    }
+
+    #[test]
+    fn test_renames_include_the_old_path_but_copies_do_not() {
+        for status in ["renamed", "copied"] {
+            let file = serde_json::from_value(serde_json::json!({
+                "status": status,
+                "filename": "ci/run-xdp.sh",
+                "previous_filename": "ci/test-xdp.sh",
+                "contents_url": "https://api.github.com/repos/anza-xyz/agave/contents/ci/run-xdp.sh",
+                "additions": 0,
+                "deletions": 0,
+                "changes": 0
+            }))
+            .expect("valid GitHub file entry");
+            let mut paths = Vec::new();
+            append_changed_paths(&mut paths, file);
+            if status == "renamed" {
+                assert_eq!(paths, ["ci/run-xdp.sh", "ci/test-xdp.sh"]);
+            } else {
+                assert_eq!(paths, ["ci/run-xdp.sh"]);
+            }
         }
     }
 
