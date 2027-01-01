@@ -21,22 +21,23 @@ mod bench {
         },
     };
 
+    fn program_account(owner: Pubkey) -> (Pubkey, AccountSharedData) {
+        (
+            solana_pubkey::new_rand(),
+            AccountSharedData::from(Account {
+                owner,
+                executable: true,
+                ..Account::default()
+            }),
+        )
+    }
+
     fn create_inputs(
         owner: Pubkey,
         num_instruction_accounts: usize,
     ) -> TransactionContext<'static> {
-        let program_id = solana_pubkey::new_rand();
         let transaction_accounts = vec![
-            (
-                program_id,
-                AccountSharedData::from(Account {
-                    lamports: 0,
-                    data: vec![],
-                    owner,
-                    executable: true,
-                    rent_epoch: 0,
-                }),
-            ),
+            program_account(owner),
             (
                 solana_pubkey::new_rand(),
                 AccountSharedData::from(Account {
@@ -112,6 +113,13 @@ mod bench {
             ));
         }
 
+        create_transaction_context(transaction_accounts, instruction_accounts)
+    }
+
+    fn create_transaction_context(
+        transaction_accounts: Vec<(Pubkey, AccountSharedData)>,
+        instruction_accounts: Vec<InstructionAccount>,
+    ) -> TransactionContext<'static> {
         let mut transaction_context =
             TransactionContext::new(transaction_accounts, Rent::default(), 1, 1, 1);
         let instruction_data = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -122,85 +130,58 @@ mod bench {
         transaction_context
     }
 
-    fn bench_serialize_unaligned(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader_deprecated::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
+    fn bench_serialize(c: &mut Criterion) {
+        for (name, owner, abi, direct_pointers) in [
+            (
+                "serialize_unaligned",
+                bpf_loader_deprecated::id(),
+                ABI::V0,
+                false,
+            ),
+            ("serialize_aligned", bpf_loader::id(), ABI::V1, true),
+        ] {
+            // Mixed sizes and duplicates, up to the maximum number of instruction accounts.
+            for (count, suffix) in [(7, ""), (255, "_max_accounts")] {
+                let context = create_inputs(owner, count);
+                let instruction = context.get_current_instruction_context().unwrap();
+                c.bench_function(&format!("{name}{suffix}"), |b| {
+                    b.iter(|| serialize_parameters(&instruction, abi, direct_pointers).unwrap());
+                });
+            }
 
-        c.bench_function("serialize_unaligned", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V0,
-                    false, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
+            // Vary the number of regions independently of duplicate account handling.
+            for (count, data_len) in [(0u16, 0), (1, 0), (8, 0), (8, 1024), (32, 0), (32, 10240)] {
+                let accounts = std::iter::once(program_account(owner))
+                    .chain((1..=count).map(|i| {
+                        (
+                            solana_pubkey::new_rand(),
+                            AccountSharedData::from(Account {
+                                lamports: u64::from(i),
+                                data: vec![1; data_len],
+                                owner,
+                                ..Account::default()
+                            }),
+                        )
+                    }))
+                    .collect();
+                let instruction_accounts = (1..=count)
+                    .map(|i| InstructionAccount::new(i, false, i.is_multiple_of(2)))
+                    .collect();
+                let context = create_transaction_context(accounts, instruction_accounts);
+                let instruction = context.get_current_instruction_context().unwrap();
+                c.bench_function(&format!("{name}_unique/{count}x{data_len}B"), |b| {
+                    b.iter(|| serialize_parameters(&instruction, abi, direct_pointers).unwrap());
+                });
+                if abi == ABI::V1 && (count, data_len) == (8, 1024) {
+                    c.bench_function("serialize_aligned_without_pointers/8x1024B", |b| {
+                        b.iter(|| serialize_parameters(&instruction, abi, false).unwrap());
+                    });
+                }
+            }
+        }
     }
 
-    fn bench_serialize_aligned(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader::id(), 7);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-
-        c.bench_function("serialize_aligned", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V1,
-                    true, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_unaligned_max_accounts(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader_deprecated::id(), 255);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-
-        c.bench_function("serialize_unaligned_max_accounts", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V0,
-                    true, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    fn bench_serialize_aligned_max_accounts(c: &mut Criterion) {
-        let transaction_context = create_inputs(bpf_loader::id(), 255);
-        let instruction_context = transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-
-        c.bench_function("serialize_aligned_max_accounts", |b| {
-            b.iter(|| {
-                let _ = serialize_parameters(
-                    &instruction_context,
-                    ABI::V1,
-                    true, // direct_account_pointers_in_program_input
-                )
-                .unwrap();
-            });
-        });
-    }
-
-    criterion_group!(
-        benches,
-        bench_serialize_unaligned,
-        bench_serialize_aligned,
-        bench_serialize_unaligned_max_accounts,
-        bench_serialize_aligned_max_accounts
-    );
+    criterion_group!(benches, bench_serialize);
 }
 
 #[cfg(not(feature = "shuttle-test"))]
