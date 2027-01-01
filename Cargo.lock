@@ -8923,6 +8923,7 @@ name = "solana-ledger"
 version = "5.1.0-alpha.0"
 dependencies = [
  "agave-feature-set",
+ "agave-fs",
  "agave-logger",
  "agave-reserved-account-keys",
  "agave-shred-wire-format",

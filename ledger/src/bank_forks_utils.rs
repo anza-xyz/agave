@@ -21,10 +21,11 @@ use {
     },
     solana_genesis_config::GenesisConfig,
     solana_runtime::{
-        bank_forks::BankForks, snapshot_bank_utils, snapshot_utils,
+        bank::Bank, bank_forks::BankForks, snapshot_bank_utils, snapshot_utils,
         transaction_execution::TransactionStatusSender,
     },
     std::{
+        fs, io,
         path::{Path, PathBuf},
         sync::{Arc, RwLock, atomic::AtomicBool},
     },
@@ -58,8 +59,67 @@ pub enum BankForksUtilsError {
         path: PathBuf,
     },
 
+    #[error("failed to invalidate fastboot snapshot '{path}': {source}")]
+    InvalidateFastbootSnapshot { path: PathBuf, source: io::Error },
+
     #[error("failed to process blockstore from genesis: {0}")]
     ProcessBlockstoreFromGenesis(#[source] BlockstoreProcessorError),
+}
+
+/// How a successfully loaded local fastboot bank snapshot should be treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastbootSnapshotPolicy {
+    /// Remove only the fastboot marker after loading and leave loaded storages with their default
+    /// remove-on-drop ownership. Used by validators whose clean/shrink can later remove or rewrite
+    /// live account storages referenced by this snapshot, so a crash before a replacement snapshot
+    /// falls back instead of retrying diverged fastboot state.
+    Consume,
+    /// Keep the fastboot marker intact and disable remove-on-drop on loaded storages. Used by
+    /// offline tools that must leave a validator's fastboot state reusable after dropping the bank.
+    Preserve,
+}
+
+impl FastbootSnapshotPolicy {
+    fn apply(self, bank: &Bank, snapshot_dir: &Path) -> Result<(), BankForksUtilsError> {
+        let preserve_storages = || {
+            for storage in bank.get_snapshot_storages(None) {
+                storage.disable_remove_on_drop();
+            }
+        };
+        match self {
+            Self::Consume => {
+                invalidate_fastboot_snapshot(snapshot_dir).map_err(|(path, source)| {
+                    // Loaded storages delete their files on drop by default. Preserve them on
+                    // error because the marker may still be present if unlink failed, or the
+                    // unlink may not be durable if directory sync failed.
+                    preserve_storages();
+                    BankForksUtilsError::InvalidateFastbootSnapshot { path, source }
+                })
+            }
+            Self::Preserve => {
+                preserve_storages();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn invalidate_fastboot_snapshot(snapshot_dir: &Path) -> Result<(), (PathBuf, io::Error)> {
+    let fastboot_version_path =
+        snapshot_dir.join(snapshot_paths::SNAPSHOT_FASTBOOT_VERSION_FILENAME);
+    match fs::remove_file(&fastboot_version_path) {
+        Ok(()) => {
+            // On Unix, directory handles can be opened and synced to make the marker deletion
+            // durable before admitting storage changes.
+            #[cfg(unix)]
+            fs::File::open(snapshot_dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|err| (snapshot_dir.to_path_buf(), err))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err((fastboot_version_path, err)),
+    }
 }
 
 pub type BankAndHashes = (Arc<RwLock<BankForks>>, Option<StartingSnapshotHashes>);
@@ -146,6 +206,7 @@ pub fn try_load_bank_forks_from_snapshot(
     account_paths: &[PathBuf],
     snapshot_config: &SnapshotConfig,
     process_options: &ProcessOptions,
+    fastboot_snapshot_policy: FastbootSnapshotPolicy,
     accounts_update_notifier: Option<AccountsUpdateNotifier>,
     exit: Arc<AtomicBool>,
 ) -> Result<Option<BankAndHashes>, BankForksUtilsError> {
@@ -208,7 +269,7 @@ pub fn try_load_bank_forks_from_snapshot(
     };
 
     let bank = if let Some(fastboot_snapshot) = fastboot_snapshot {
-        snapshot_bank_utils::bank_from_snapshot_dir(
+        let bank = snapshot_bank_utils::bank_from_snapshot_dir(
             account_paths,
             &fastboot_snapshot,
             genesis_config,
@@ -224,7 +285,9 @@ pub fn try_load_bank_forks_from_snapshot(
         .map_err(|err| BankForksUtilsError::BankFromSnapshotsDirectory {
             source: Box::new(err),
             path: fastboot_snapshot.snapshot_path(),
-        })?
+        })?;
+        fastboot_snapshot_policy.apply(&bank, &fastboot_snapshot.snapshot_dir)?;
+        bank
     } else {
         // Committed to loading from a snapshot archive — the existing storages a previous run
         // left around (kept for fastboot) are now orphans, and the archive will be extracted
@@ -304,4 +367,170 @@ pub fn try_load_bank_forks_from_snapshot(
         BankForks::new_rw_arc(bank),
         Some(starting_snapshot_hashes),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*, crate::genesis_utils::create_genesis_config, agave_fs::io_setup::IoSetupState,
+        agave_snapshots::SnapshotKind,
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING, solana_clock::Slot,
+        solana_runtime::snapshot_package::SnapshotPackage, tempfile::TempDir,
+    };
+
+    #[test]
+    fn test_try_load_bank_forks_fastboot_policy_lifecycle() {
+        use {
+            FastbootSnapshotPolicy::{Consume, Preserve},
+            UseSnapshotArchivesAtStartup::{Never, WhenNewest},
+        };
+
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let (_accounts_dir_guard, accounts_dir) =
+            snapshot_utils::create_tmp_accounts_dir_for_tests();
+        let archives_dir = TempDir::new().unwrap();
+        let bank_snapshots_dir = TempDir::new().unwrap();
+        let snapshot_config = SnapshotConfig {
+            full_snapshot_archives_dir: archives_dir.path().to_path_buf(),
+            incremental_snapshot_archives_dir: archives_dir.path().to_path_buf(),
+            bank_snapshots_dir: bank_snapshots_dir.path().to_path_buf(),
+            use_direct_io: false,
+            use_registered_io_uring_buffers: false,
+            ..SnapshotConfig::new_load_only()
+        };
+
+        let fastboot_snapshot = {
+            let bank0 = Bank::new_with_paths_for_tests(
+                &genesis_config,
+                None,
+                vec![accounts_dir.clone()],
+                None,
+            );
+            let leader = *bank0.leader();
+            bank0.fill_bank_with_ticks_for_tests();
+            Bank::calculate_and_set_block_id_for_dcou(&bank0);
+            snapshot_bank_utils::bank_to_full_snapshot_archive(&snapshot_config, &bank0).unwrap();
+
+            let bank1 = Bank::new_from_parent(Arc::new(bank0), leader, 1);
+            bank1.fill_bank_with_ticks_for_tests();
+            Bank::calculate_and_set_block_id_for_dcou(&bank1);
+            bank1.squash();
+            bank1.force_flush_accounts_cache();
+
+            let snapshot_package = SnapshotPackage::new(
+                SnapshotKind::Fastboot,
+                &bank1,
+                bank1.get_snapshot_storages(None),
+                bank1.status_cache.read().unwrap().root_slot_deltas(),
+            );
+            snapshot_utils::serialize_snapshot(
+                &snapshot_config.bank_snapshots_dir,
+                snapshot_config.snapshot_version,
+                snapshot_package.bank_snapshot_package,
+                snapshot_package.snapshot_storages.as_slice(),
+                true, // should_finalize
+                &snapshot_package.startup_hints,
+                &IoSetupState::default(),
+            )
+            .unwrap()
+        };
+
+        let fastboot_version_path = fastboot_snapshot
+            .snapshot_dir
+            .join(snapshot_paths::SNAPSHOT_FASTBOOT_VERSION_FILENAME);
+        let account_paths = [accounts_dir];
+        let load_root =
+            |policy, use_snapshot_archives_at_startup| -> Result<Slot, BankForksUtilsError> {
+                let process_options = ProcessOptions {
+                    accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
+                    use_snapshot_archives_at_startup,
+                    ..ProcessOptions::default()
+                };
+                let loaded = try_load_bank_forks_from_snapshot(
+                    &genesis_config,
+                    &account_paths,
+                    &snapshot_config,
+                    &process_options,
+                    policy,
+                    None,
+                    Arc::default(),
+                )?;
+                let bank_forks = loaded.expect("expected a snapshot").0;
+                if policy == Consume {
+                    assert!(!fastboot_version_path.try_exists().unwrap());
+                }
+                Ok(bank_forks.read().unwrap().root())
+            };
+
+        // Early fastboot read failure must not consume the marker.
+        let storages_list_path = fastboot_snapshot
+            .snapshot_dir
+            .join(snapshot_paths::SNAPSHOT_STORAGES_LIST_FILENAME);
+        let hidden_storages_list_path = fastboot_snapshot.snapshot_dir.join("storages_list.hidden");
+        fs::rename(&storages_list_path, &hidden_storages_list_path).unwrap();
+        assert!(matches!(
+            load_root(Consume, WhenNewest),
+            Err(BankForksUtilsError::BankFromSnapshotsDirectory { .. })
+        ));
+        assert!(fastboot_version_path.is_file());
+        fs::rename(&hidden_storages_list_path, &storages_list_path).unwrap();
+
+        // Preserve keeps the marker and storages reusable after drop. Consume then loads slot 1,
+        // leaves the snapshot directory intact, and removes fastboot eligibility.
+        assert_eq!(load_root(Preserve, Never).unwrap(), 1);
+        assert!(fastboot_version_path.is_file());
+
+        assert_eq!(load_root(Consume, WhenNewest).unwrap(), 1);
+        assert!(fastboot_snapshot.snapshot_path().is_file());
+        assert!(snapshot_utils::get_highest_loadable_bank_snapshot(&snapshot_config).is_none());
+
+        // Without a replacement snapshot, Never rejects and WhenNewest falls back to archive 0.
+        assert!(matches!(
+            load_root(Consume, Never),
+            Err(BankForksUtilsError::NoBankSnapshotDirectory { .. })
+        ));
+        assert_eq!(load_root(Consume, WhenNewest).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_fastboot_policy_invalidation_edge_cases() {
+        let snapshot_dir = TempDir::new().unwrap();
+        // Missing marker is treated as already invalidated (idempotent).
+        invalidate_fastboot_snapshot(snapshot_dir.path()).unwrap();
+
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let (_accounts_dir_guard, accounts_dir) =
+            snapshot_utils::create_tmp_accounts_dir_for_tests();
+        let bank = Bank::new_with_paths_for_tests(&genesis_config, None, vec![accounts_dir], None);
+        bank.squash();
+        bank.force_flush_accounts_cache();
+
+        let storage_path = bank
+            .get_snapshot_storages(None)
+            .into_iter()
+            .next()
+            .expect("flushed bank should have a storage")
+            .path()
+            .to_path_buf();
+        assert!(storage_path.exists());
+
+        // Creating a directory at the marker path causes a deterministic unlink failure, even as
+        // root.
+        let fastboot_version_path = snapshot_dir
+            .path()
+            .join(snapshot_paths::SNAPSHOT_FASTBOOT_VERSION_FILENAME);
+        fs::create_dir(&fastboot_version_path).unwrap();
+
+        let err = FastbootSnapshotPolicy::Consume
+            .apply(&bank, snapshot_dir.path())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BankForksUtilsError::InvalidateFastbootSnapshot { path, source }
+                if path == fastboot_version_path && source.kind() != io::ErrorKind::NotFound
+        ));
+
+        drop(bank);
+        assert!(storage_path.exists());
+    }
 }

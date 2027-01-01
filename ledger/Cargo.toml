@@ -123,6 +123,7 @@ default-features = false
 features = ["lz4"]
 
 [dev-dependencies]
+agave-fs = { path = "../fs" }
 agave-logger = { path = "../logger", features = ["agave-unstable-api", "auto-color"] }
 bs58 = { workspace = true }
 criterion = { workspace = true }
