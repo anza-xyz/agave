@@ -1,14 +1,10 @@
 mod snapshot_gossip_manager;
+pub use snapshot_gossip_manager::SnapshotGossipManager;
 use {
     agave_fs::io_setup::IoSetupState,
-    agave_snapshots::{
-        SnapshotKind, paths as snapshot_paths, snapshot_config::SnapshotConfig,
-        snapshot_hash::StartingSnapshotHashes,
-    },
-    snapshot_gossip_manager::SnapshotGossipManager,
+    agave_snapshots::{SnapshotKind, paths as snapshot_paths, snapshot_config::SnapshotConfig},
     solana_accounts_db::account_storage_entry::AccountStorageEntry,
     solana_clock::Slot,
-    solana_gossip::cluster_info::ClusterInfo,
     solana_measure::{meas_dur, measure::Measure, measure_us},
     solana_perf::thread::renice_this_thread,
     solana_runtime::{
@@ -40,12 +36,10 @@ impl SnapshotPackagerService {
 
     pub fn new(
         pending_snapshot_packages: Arc<Mutex<PendingSnapshotPackages>>,
-        starting_snapshot_hashes: Option<StartingSnapshotHashes>,
         exit: Arc<AtomicBool>,
         exit_backpressure: Arc<AtomicBool>,
-        cluster_info: Arc<ClusterInfo>,
+        mut snapshot_gossip_manager: Option<SnapshotGossipManager>,
         snapshot_controller: Arc<SnapshotController>,
-        enable_gossip_push: bool,
         niceness_adj: i8,
     ) -> Self {
         let t_snapshot_packager = Builder::new()
@@ -55,8 +49,6 @@ impl SnapshotPackagerService {
                 info!("{} has started", Self::NAME);
                 let snapshot_config = snapshot_controller.snapshot_config();
                 renice_this_thread(niceness_adj).unwrap();
-                let mut snapshot_gossip_manager = enable_gossip_push
-                    .then(|| SnapshotGossipManager::new(cluster_info, starting_snapshot_hashes));
 
                 let mut teardown_state = None;
                 loop {

@@ -14,9 +14,7 @@ use {
     solana_clock::Slot,
     solana_core::snapshot_packager_service::SnapshotPackagerService,
     solana_genesis_config::GenesisConfig,
-    solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
     solana_keypair::Keypair,
-    solana_net_utils::SocketAddrSpace,
     solana_runtime::{
         accounts_background_service::{
             AbsRequestHandlers, AccountsBackgroundService, PendingSnapshotPackages,
@@ -35,7 +33,6 @@ use {
     solana_sha256_hasher::hashv,
     solana_signer::Signer,
     solana_system_transaction as system_transaction,
-    solana_time_utils::timestamp,
     std::{
         num::NonZeroU64,
         path::PathBuf,
@@ -589,13 +586,6 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
         ),
     );
 
-    let node_keypair = Arc::new(Keypair::new());
-    let cluster_info = Arc::new(ClusterInfo::new(
-        ContactInfo::new_localhost(&node_keypair.pubkey(), timestamp()),
-        node_keypair,
-        SocketAddrSpace::Unspecified,
-    ));
-
     let (pruned_banks_sender, pruned_banks_receiver) = bounded(1024);
     let (snapshot_request_sender, snapshot_request_receiver) = bounded(1024);
     let pending_snapshot_packages = Arc::new(Mutex::new(PendingSnapshotPackages::default()));
@@ -636,12 +626,10 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
     let exit_backpressure = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages,
-        None,
         exit.clone(),
         exit_backpressure,
-        cluster_info,
+        None,
         snapshot_controller.clone(),
-        false,
         0,
     );
 
@@ -801,13 +789,6 @@ fn test_fastboot_snapshots_teardown() {
     let snapshot_test_config =
         SnapshotTestConfig::new(SnapshotInterval::Disabled, SnapshotInterval::Disabled);
 
-    let node_keypair = Arc::new(Keypair::new());
-    let cluster_info = Arc::new(ClusterInfo::new(
-        ContactInfo::new_localhost(&node_keypair.pubkey(), timestamp()),
-        node_keypair,
-        SocketAddrSpace::Unspecified,
-    ));
-
     let (snapshot_request_sender, _snapshot_request_receiver) = bounded(1024);
     let pending_snapshot_packages = Arc::new(Mutex::new(PendingSnapshotPackages::default()));
 
@@ -823,12 +804,10 @@ fn test_fastboot_snapshots_teardown() {
     let exit = Arc::new(AtomicBool::new(false));
     let snapshot_packager_service = SnapshotPackagerService::new(
         pending_snapshot_packages.clone(),
-        None,
         exit.clone(),
         exit_backpressure.clone(),
-        cluster_info,
+        None,
         snapshot_controller.clone(),
-        false,
         0,
     );
 
