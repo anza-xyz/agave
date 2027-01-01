@@ -16,6 +16,7 @@ use {
     frame_v4::VoteStateFrameV4,
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
+    solana_transaction::InstructionError,
     solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout},
     std::sync::Arc,
     thiserror::Error,
@@ -49,6 +50,10 @@ pub enum VoteStateViewError {
     WincodeReadError(#[from] wincode::ReadError),
     #[error("serializing with wincode failed with {0}")]
     WincodeWriteError(#[from] wincode::WriteError),
+    #[error("arithmetic error")]
+    ArithmeticError,
+    #[error("instruction error failed with {0}")]
+    InstructionError(#[from] InstructionError),
 }
 
 pub type Result<T> = core::result::Result<T, VoteStateViewError>;

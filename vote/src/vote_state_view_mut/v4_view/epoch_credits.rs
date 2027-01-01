@@ -1,16 +1,14 @@
 use {
-    crate::{
-        vote_state_view::{VoteStateViewError, frame_v4::VoteStateFrameV4},
-        vote_state_view_mut::VoteStateViewMut,
-    },
+    super::V4View,
+    crate::vote_state_view::{VoteStateViewError, frame_v4::VoteStateFrameV4},
     solana_clock::Epoch,
     solana_vote_interface::state::MAX_EPOCH_CREDITS_HISTORY,
     std::cmp::Ordering,
 };
 
-impl<'account> VoteStateViewMut<'account> {
+impl V4View<'_> {
     pub(super) fn epoch_credits_push_entry(
-        mut self,
+        &mut self,
         entry: (Epoch, u64, u64),
     ) -> Result<(), VoteStateViewError> {
         let num_entries = self.get_num_entries()?;
@@ -42,7 +40,7 @@ impl<'account> VoteStateViewMut<'account> {
     }
 
     /// Sets the epoch credits entry at the given entry.
-    pub(crate) fn epoch_credits_set_entry(
+    pub(super) fn epoch_credits_set_entry(
         &mut self,
         index: usize,
         entry: (Epoch, u64, u64),

@@ -404,7 +404,7 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |vote_account_data: &mut [u8], epoch: Epoch, credits: u64| {
-            VoteStateViewMut::new_v4(vote_account_data)
+            VoteStateViewMut::try_new(vote_account_data)
                 .unwrap()
                 .increment_credits(epoch + first_ag_epoch, credits * ag_total_stake_multiplier)
                 .unwrap();
@@ -493,7 +493,7 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |vote_account_data: &mut [u8], epoch: Epoch, credits: u64| {
-            VoteStateViewMut::new_v4(vote_account_data)
+            VoteStateViewMut::try_new(vote_account_data)
                 .unwrap()
                 .increment_credits(epoch + first_ag_epoch, credits * ag_total_stake_multiplier)
                 .unwrap();
