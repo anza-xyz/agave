@@ -39,6 +39,7 @@ pub mod utils;
 pub mod waitable_condvar;
 
 pub use {
+    accounts_cache::SnapshotCachedRoots,
     // These two append vec functions are temporarily required by
     // the runtime crate for serialization/deserialization of
     // ObsoleteAccounts, since its impl uses append vec file offsets.

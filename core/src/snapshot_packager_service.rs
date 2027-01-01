@@ -5,8 +5,12 @@ use {
         SnapshotKind, paths as snapshot_paths, snapshot_config::SnapshotConfig,
         snapshot_hash::StartingSnapshotHashes,
     },
+    rand::{Rng, rng},
     snapshot_gossip_manager::SnapshotGossipManager,
-    solana_accounts_db::account_storage_entry::AccountStorageEntry,
+    solana_accounts_db::{
+        SnapshotCachedRoots, account_storage_entry::AccountStorageEntry,
+        accounts_file::AccountsFileProvider,
+    },
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_measure::{meas_dur, measure::Measure, measure_us},
@@ -19,6 +23,7 @@ use {
         snapshot_utils,
     },
     std::{
+        path::PathBuf,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -27,6 +32,12 @@ use {
         time::{Duration, Instant},
     },
 };
+
+/// Where teardown writes the roots a snapshot holds from the write cache
+pub struct CachedRootsStorageConfig {
+    pub account_paths: Vec<PathBuf>,
+    pub accounts_file_provider: AccountsFileProvider,
+}
 
 pub struct SnapshotPackagerService {
     t_snapshot_packager: JoinHandle<()>,
@@ -47,6 +58,7 @@ impl SnapshotPackagerService {
         snapshot_controller: Arc<SnapshotController>,
         enable_gossip_push: bool,
         niceness_adj: i8,
+        cached_roots_storage_config: CachedRootsStorageConfig,
     ) -> Self {
         let t_snapshot_packager = Builder::new()
             .name("solSnapshotPkgr".to_string())
@@ -63,8 +75,11 @@ impl SnapshotPackagerService {
                     if exit.load(Ordering::Relaxed) {
                         if let Some(teardown_state) = teardown_state {
                             info!("Received exit request, tearing down...");
-                            let (_, dur) =
-                                meas_dur!(Self::teardown(teardown_state, snapshot_config));
+                            let (_, dur) = meas_dur!(Self::teardown(
+                                teardown_state,
+                                snapshot_config,
+                                &cached_roots_storage_config,
+                            ));
                             info!("Teardown completed in {dur:?}.");
                         }
                         break;
@@ -95,6 +110,7 @@ impl SnapshotPackagerService {
                         teardown_state = Some(TeardownState {
                             snapshot_slot: snapshot_package.slot,
                             snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            cached_roots: snapshot_package.cached_roots.clone(),
                             startup_hints: snapshot_package.startup_hints.clone(),
                             bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
                         });
@@ -111,6 +127,7 @@ impl SnapshotPackagerService {
                         teardown_state = Some(TeardownState {
                             snapshot_slot: snapshot_package.slot,
                             snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                            cached_roots: snapshot_package.cached_roots.clone(),
                             startup_hints: snapshot_package.startup_hints.clone(),
                             bank_snapshot_package: None,
                         });
@@ -158,6 +175,7 @@ impl SnapshotPackagerService {
                             snapshot_hash,
                             &bank_snapshot_info.snapshot_dir,
                             snapshot_package.snapshot_storages,
+                            snapshot_package.cached_roots,
                             snapshot_config,
                             &io_setup,
                         ) {
@@ -230,10 +248,15 @@ impl SnapshotPackagerService {
     }
 
     /// Performs final operations before gracefully shutting down
-    fn teardown(state: TeardownState, snapshot_config: &SnapshotConfig) {
+    fn teardown(
+        state: TeardownState,
+        snapshot_config: &SnapshotConfig,
+        cached_roots_storage_config: &CachedRootsStorageConfig,
+    ) {
         let TeardownState {
             snapshot_slot,
-            snapshot_storages,
+            mut snapshot_storages,
+            cached_roots,
             bank_snapshot_package,
             startup_hints,
         } = state;
@@ -272,6 +295,34 @@ impl SnapshotPackagerService {
             }
             info!("Serializing bank snapshot... Done in {:?}", start.elapsed());
         }
+
+        info!("Writing cached roots to storage files...");
+        let start = Instant::now();
+        let account_paths = &cached_roots_storage_config.account_paths;
+        for reader in cached_roots.iter() {
+            let path = &account_paths[rng().random_range(0..account_paths.len())];
+            let result = AccountStorageEntry::new_from_slot_cache(
+                path,
+                &reader,
+                cached_roots_storage_config.accounts_file_provider,
+            );
+            match result {
+                Ok(storage) => snapshot_storages.push(Arc::new(storage)),
+                Err(err) => {
+                    warn!(
+                        "Failed to write cached root to storage, slot {}: {err}",
+                        reader.slot(),
+                    );
+                    // If writing a cached root failed, the snapshot is missing its accounts, so
+                    // we do *NOT* want to write the "storages flushed" file, so return early.
+                    return;
+                }
+            }
+        }
+        info!(
+            "Writing cached roots to storage files... Done in {:?}",
+            start.elapsed(),
+        );
 
         info!("Flushing account storages...");
         let start = Instant::now();
@@ -362,6 +413,9 @@ struct TeardownState {
     snapshot_slot: Slot,
     /// The storages of the latest snapshot
     snapshot_storages: Vec<Arc<AccountStorageEntry>>,
+    /// The roots of the latest snapshot that were still in the write cache, written to storage
+    /// files at teardown
+    cached_roots: SnapshotCachedRoots,
     /// For fastboot snapshots archiving is not required so serialization of the bank snapshot
     /// can be deferred until teardown. In this case `bank_snapshot_package` will be `Some` and
     /// during teardown the bank snapshot will be serialized to storage. For other snapshot types
