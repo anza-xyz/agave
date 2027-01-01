@@ -87,3 +87,53 @@ fn ledger_tool_copy_test() {
         assert!(!src_slot_output.stdout.is_empty());
     }
 }
+
+const LEDGER_TOOL_PURGE_TEST_SLOT_COUNT: u64 = 10;
+
+fn purge_test_helper(purge_args: &[&str]) -> (Output, Vec<u64>) {
+    let genesis_config = create_genesis_config(100).genesis_config;
+    let (ledger_path, _blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
+    insert_test_shreds(ledger_path.path(), LEDGER_TOOL_PURGE_TEST_SLOT_COUNT);
+
+    let mut args = vec!["-l", ledger_path.path().to_str().unwrap(), "purge"];
+    args.extend(purge_args);
+    let output = run_ledger_tool(&args);
+
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let slots_with_shreds = blockstore
+        .slot_meta_iterator(0)
+        .unwrap()
+        .filter(|(_slot, slot_meta)| slot_meta.received > 0)
+        .map(|(slot, _slot_meta)| slot)
+        .collect();
+    (output, slots_with_shreds)
+}
+
+#[test]
+fn ledger_tool_purge_test() {
+    let (output, slots_with_shreds) = purge_test_helper(&["3", "5"]);
+    assert!(output.status.success());
+    assert_eq!(slots_with_shreds, [0, 1, 2, 6, 7, 8, 9]);
+
+    let (output, slots_with_shreds) = purge_test_helper(&["3"]);
+    assert!(output.status.success());
+    assert_eq!(slots_with_shreds, [0, 1, 2]);
+}
+
+#[test]
+fn ledger_tool_purge_invalid_slot_test() {
+    let all_slots: Vec<_> = (0..LEDGER_TOOL_PURGE_TEST_SLOT_COUNT).collect();
+    let slot_past_u64_max = (u128::from(u64::MAX) + 1).to_string();
+
+    for (purge_args, invalid_slot) in [
+        (["3", "5,000"], "5,000"),
+        (["3", &slot_past_u64_max], slot_past_u64_max.as_str()),
+        (["3x", "5"], "3x"),
+    ] {
+        let (output, slots_with_shreds) = purge_test_helper(&purge_args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(invalid_slot), "{stderr}");
+        assert_eq!(slots_with_shreds, all_slots);
+    }
+}
