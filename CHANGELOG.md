@@ -113,6 +113,12 @@ Release channels have their own copy of this changelog:
   aware that parrot is not yet production ready, so beware of enabling it on nodes with any
   meaningful amount of stake. Feedback is welcome.
 * Changed the default account storage file format to SplitFile.
+* Added `--shred-receiver-address`: send a copy of every shred this validator broadcasts as leader
+  to extra IPv4 `host:port` destinations (compatible with the Jito-Agave flag). Each address costs
+  one more copy of the leader's shred stream; at most 8 addresses. Reported as
+  `mirrored_packets` / `dropped_packets_mirrored` in `broadcast-transmit-shreds-stats`.
+  `--shred-receiver-address-file` reads the list from a file, and
+  `agave-validator shred-receiver-addresses PATH` replaces it while the validator runs.
 * Banking stage no longer takes bank account locks when executing transactions as leader.
   External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
 * `--xdp-zero-copy` now fails at startup with an actionable error when the interface is a bond or
