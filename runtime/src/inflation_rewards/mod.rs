@@ -348,7 +348,10 @@ mod tests {
     ) -> Stake {
         Stake {
             delegation: Delegation::new(voter_pubkey, stake, activation_epoch),
-            credits_observed: vote_state.accumulated_lamports(),
+            credits_observed: vote_state
+                .latest_accumulated_lamports()
+                .map(|a| a.lamports)
+                .unwrap_or(0),
         }
     }
 
@@ -375,7 +378,7 @@ mod tests {
             epoch: vote_state
                 .accumulated_lamports_iter()
                 .last()
-                .map(|item| item.epoch())
+                .map(|item| item.epoch)
                 .unwrap_or(1),
             delegated_stakes: [(Pubkey::default(), ag_total_stake_multiplier)]
                 .into_iter()

@@ -8,6 +8,7 @@ use {
     solana_stake_history::StakeHistory,
     solana_stake_interface::state::{Delegation, Stake},
     solana_vote::vote_state_view::VoteStateView,
+    solana_vote_interface::state::vote_state_v5::AccumulatedLamports,
     std::cmp::Ordering,
 };
 
@@ -63,16 +64,14 @@ impl From<SkippedReason> for InflationPointCalculationEvent {
 
 // DEVELOPER NOTE: The commission is intentionally not included here because it
 // is determined from past epoch vote state.
-pub(crate) struct DelegatedVoteState<'a> {
-    pub(crate) credits: u64,
-    pub(crate) epoch_credits_iter: Box<dyn Iterator<Item = (Epoch, u64, u64)> + 'a>,
+pub(crate) struct DelegatedVoteState {
+    pub(crate) latest_accumulated_lamports: Option<AccumulatedLamports>,
 }
 
-impl<'a> From<&'a VoteStateView> for DelegatedVoteState<'a> {
-    fn from(vote_state: &'a VoteStateView) -> Self {
+impl From<&VoteStateView> for DelegatedVoteState {
+    fn from(vote_state: &VoteStateView) -> Self {
         DelegatedVoteState {
-            credits: vote_state.accumulated_lamports(),
-            epoch_credits_iter: Box::new(vote_state.accumulated_lamports_iter().map(Into::into)),
+            latest_accumulated_lamports: vote_state.latest_accumulated_lamports(),
         }
     }
 }
@@ -123,16 +122,16 @@ fn calc_earned_credits(
 /// Returns (alpenglow points, new_credits_observed)
 fn calculate_alpenglow_points(
     stake: &Stake,
-    reward_epoch_credits: Option<(Epoch, u64, u64)>,
+    latest_accumulated_lamports: Option<AccumulatedLamports>,
     stake_history: &StakeHistory,
     inflation_point_calc_tracer: Option<impl Fn(&InflationPointCalculationEvent)>,
     new_rate_activation_epoch: Option<Epoch>,
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
 ) -> Result<(u128, u64), CalculatedStakePoints> {
-    let Some((epoch, final_epoch_credits, initial_epoch_credits)) = reward_epoch_credits else {
+    let Some(latest_accumulated_lamports) = latest_accumulated_lamports else {
         return Ok((0, stake.credits_observed));
     };
-    if epoch != reward_epoch_delegated_stakes.epoch {
+    if latest_accumulated_lamports.epoch != reward_epoch_delegated_stakes.epoch {
         // In this case, the vote account did not record any credits in this epoch
         // The latest entry is from a prior epoch - thus the delegation gets 0 rewards
         return Ok((0, stake.credits_observed));
@@ -142,15 +141,15 @@ fn calculate_alpenglow_points(
         let mut new_credits_observed = stake.credits_observed;
         let earned_credits = calc_earned_credits(
             stake,
-            final_epoch_credits,
-            initial_epoch_credits,
+            latest_accumulated_lamports.lamports,
+            latest_accumulated_lamports.prev_lamports,
             &mut new_credits_observed,
         );
         (earned_credits, new_credits_observed)
     };
 
     let stake_amount = u128::from(stake.delegation.stake_v2(
-        epoch,
+        latest_accumulated_lamports.epoch,
         stake_history,
         new_rate_activation_epoch,
     ));
@@ -179,7 +178,7 @@ fn calculate_alpenglow_points(
 
     if let Some(inflation_point_calc_tracer) = inflation_point_calc_tracer.as_ref() {
         inflation_point_calc_tracer(&InflationPointCalculationEvent::CalculatedPoints(
-            epoch,
+            latest_accumulated_lamports.epoch,
             stake_amount,
             earned_credits,
             earned_points,
@@ -200,7 +199,10 @@ pub(crate) fn calculate_stake_points_and_credits(
     reward_epoch_delegated_stakes: &RewardEpochDelegatedStakes,
 ) -> CalculatedStakePoints {
     let credits_in_stake = stake.credits_observed;
-    let credits_in_vote = vote_state.credits;
+    let credits_in_vote = vote_state
+        .latest_accumulated_lamports
+        .map(|a| a.lamports)
+        .unwrap_or(0);
     // if there is no newer credits since observed, return no point
     match credits_in_vote.cmp(&credits_in_stake) {
         Ordering::Less => {
@@ -247,7 +249,7 @@ pub(crate) fn calculate_stake_points_and_credits(
 
     let (ag_points, new_credits_observed) = match calculate_alpenglow_points(
         stake,
-        vote_state.epoch_credits_iter.last(),
+        vote_state.latest_accumulated_lamports,
         stake_history,
         inflation_point_calc_tracer,
         new_rate_activation_epoch,
@@ -270,11 +272,16 @@ mod tests {
         solana_vote_program::vote_state::VoteStateV4, std::cell::Cell,
     };
 
-    impl<'a> From<&'a VoteStateV4> for DelegatedVoteState<'a> {
-        fn from(vote_state: &'a VoteStateV4) -> Self {
+    impl From<&VoteStateV4> for DelegatedVoteState {
+        fn from(vote_state: &VoteStateV4) -> Self {
             DelegatedVoteState {
-                credits: vote_state.credits(),
-                epoch_credits_iter: Box::new(vote_state.epoch_credits.iter().copied()),
+                latest_accumulated_lamports: vote_state.epoch_credits.iter().last().copied().map(
+                    |(epoch, lamports, prev_lamports)| AccumulatedLamports {
+                        epoch,
+                        lamports,
+                        prev_lamports,
+                    },
+                ),
             }
         }
     }
@@ -287,7 +294,10 @@ mod tests {
     ) -> Stake {
         Stake {
             delegation: Delegation::new(voter_pubkey, stake, activation_epoch),
-            credits_observed: vote_state.accumulated_lamports(),
+            credits_observed: vote_state
+                .latest_accumulated_lamports()
+                .map(|a| a.lamports)
+                .unwrap_or(0),
         }
     }
 
@@ -314,10 +324,13 @@ mod tests {
             delegated_stakes: [(Pubkey::default(), total_stake)].into_iter().collect(),
         };
 
-        let epoch_credits = vec![(0, credits, 0), (1, credits * 2, credits)];
         let (points, new_credits) = calculate_alpenglow_points(
             &stake,
-            epoch_credits.into_iter().last(),
+            Some(AccumulatedLamports {
+                epoch: 1,
+                lamports: credits * 2,
+                prev_lamports: credits,
+            }),
             &StakeHistory::default(),
             null_tracer(),
             None,
@@ -330,14 +343,13 @@ mod tests {
         );
         assert_eq!(new_credits, credits * 2);
 
-        let epoch_credits = vec![
-            (0, credits, 0),
-            (0, credits * 2, credits),
-            (1, credits * 3, credits * 2),
-        ];
         let (points, new_credits) = calculate_alpenglow_points(
             &stake,
-            epoch_credits.into_iter().last(),
+            Some(AccumulatedLamports {
+                epoch: 1,
+                lamports: credits * 3,
+                prev_lamports: credits * 2,
+            }),
             &StakeHistory::default(),
             null_tracer(),
             None,
@@ -354,10 +366,13 @@ mod tests {
             epoch: 2,
             delegated_stakes: [(Pubkey::default(), total_stake)].into_iter().collect(),
         };
-        let epoch_credits = vec![(0, credits, 0), (1, credits * 2, credits)];
         let (points, new_credits) = calculate_alpenglow_points(
             &stake,
-            epoch_credits.into_iter().last(),
+            Some(AccumulatedLamports {
+                epoch: 1,
+                lamports: credits * 2,
+                prev_lamports: credits,
+            }),
             &StakeHistory::default(),
             null_tracer(),
             None,
@@ -391,15 +406,14 @@ mod tests {
                 .into_iter()
                 .collect(),
         };
-        let epoch_credits = vec![
-            (0, credits, 0),
-            (0, credits * 2, credits),
-            (1, credits * 3, credits * 2),
-        ];
 
         let (points, new_credits) = calculate_alpenglow_points(
             &stake,
-            epoch_credits.into_iter().last(),
+            Some(AccumulatedLamports {
+                epoch: 1,
+                lamports: credits * 3,
+                prev_lamports: credits * 2,
+            }),
             &StakeHistory::default(),
             null_tracer(),
             None,
@@ -533,12 +547,6 @@ mod tests {
         };
 
         let credits = 1235;
-        let epoch_credits = vec![
-            (0, credits, 0),
-            (0, credits * 2, credits),
-            (1, credits * 3, credits * 2),
-            (2, credits * 4, credits * 3),
-        ];
         let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes {
             epoch: 2,
             delegated_stakes: [(pubkey, reward_epoch_validator_stake)]
@@ -547,7 +555,11 @@ mod tests {
         };
         let (points, new_credits) = calculate_alpenglow_points(
             &stake,
-            epoch_credits.into_iter().last(),
+            Some(AccumulatedLamports {
+                epoch: 2,
+                lamports: credits * 4,
+                prev_lamports: credits * 3,
+            }),
             &StakeHistory::default(),
             null_tracer(),
             None,
@@ -577,18 +589,17 @@ mod tests {
             };
 
             let total_stake = stake_lamports * 2;
-            let epoch_credits = vec![
-                (0, credits, 0),
-                (0, credits * 2, credits),
-                (1, credits * 3, credits * 2),
-            ];
             let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes {
                 epoch: 1,
                 delegated_stakes: [(Pubkey::default(), total_stake)].into_iter().collect(),
             };
             let (points, new_credits) = calculate_alpenglow_points(
                 &stake,
-                epoch_credits.into_iter().last(),
+                Some(AccumulatedLamports {
+                    epoch: 1,
+                    lamports: credits * 3,
+                    prev_lamports: credits * 2,
+                }),
                 &StakeHistory::default(),
                 null_tracer(),
                 None,
