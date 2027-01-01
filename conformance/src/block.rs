@@ -7,7 +7,6 @@ use {
         self, AcctState, BlockContext as ProtoBlockContext, BlockEffects as ProtoBlockEffects,
         PrevVoteAccount as ProtoPrevVoteAccount,
     },
-    rayon::prelude::*,
     solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMutWincode as _},
     solana_accounts_db::{accounts_hash::AccountsLtHash, ancestors::Ancestors},
     solana_clock::{DEFAULT_TICKS_PER_SLOT, Epoch},
@@ -46,10 +45,7 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_vote::vote_account::{VoteAccount, VoteAccounts},
     solana_vote_interface::state::{VoteState1_14_11, VoteStateV3, VoteStateV4, VoteStateVersions},
-    std::{
-        collections::{HashMap, HashSet},
-        path::PathBuf,
-    },
+    std::{collections::HashMap, path::PathBuf},
 };
 // Imports used only by the FFI entry point, which is excluded from `test` builds.
 #[cfg(not(test))]
@@ -84,19 +80,24 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
     // Accounts DB config and initialization
     let bank_rc = BankRc::new(crate::new_accounts_for_conformance());
 
-    // Create feature gate accounts for all feature gates that are present in the protobuf
-    // feature set.
-    //
-    // These feature gate accounts will be overridden by any account states that are already
-    // present in the protobuf, so that it's obvious what the final account state is.
-    let all_acct_state_pubkeys_from_proto: HashSet<_> =
-        acct_states_from_proto.iter().map(|(pk, _)| *pk).collect();
-    let accounts_to_store: Vec<_> = feature_accounts_from_proto(&fd_features, &feature_set)
-        .into_iter()
-        .filter(|(pk, _)| !all_acct_state_pubkeys_from_proto.contains(pk))
-        .chain(acct_states_from_proto.iter().cloned())
-        .collect();
+    // Stake loading uses the first live account for each pubkey.
+    let mut accounts_by_pubkey = HashMap::with_capacity(acct_states_from_proto.len());
+    for (pubkey, account) in &acct_states_from_proto {
+        accounts_by_pubkey.entry(pubkey).or_insert(account);
+    }
 
+    let mut accounts_to_store = feature_accounts_from_proto(&fd_features, &feature_set);
+    accounts_to_store.retain(|(pubkey, _)| !accounts_by_pubkey.contains_key(pubkey));
+
+    let stakes_for_cache = Stakes::new_from_in_memory_accounts(
+        epoch_schedule.get_epoch(parent_slot),
+        stake_history,
+        feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule),
+        accounts_by_pubkey,
+    );
+
+    // AccountsDb stores the last write for each pubkey.
+    accounts_to_store.extend(acct_states_from_proto);
     let bank_id = bank_rc.next_bank_id();
     bank_rc.accounts.store_accounts(
         (parent_slot, &accounts_to_store[..]),
@@ -111,34 +112,7 @@ pub fn execute_block_proto(context: &ProtoBlockContext) -> ProtoBlockEffects {
         .sum();
 
     let current_epoch = epoch_schedule.get_epoch(current_slot);
-    let parent_epoch = epoch_schedule.get_epoch(parent_slot);
     let leader_schedule_epoch = epoch_schedule.get_leader_schedule_epoch(parent_slot);
-
-    // Build the stakes cache the way a snapshot load does: from the stake
-    // and vote accounts in the input and the stake history sysvar.
-    let pubkeys_by_owner = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()]
-        .into_iter()
-        .map(|owner| {
-            let pubkeys = accounts_to_store
-                .par_iter()
-                .filter(|(_, account)| account.lamports() > 0 && *account.owner() == owner)
-                .map(|(pubkey, _)| *pubkey)
-                .collect();
-            (owner, pubkeys)
-        })
-        .collect();
-    let stakes_for_cache = Stakes::load_from_accounts(
-        parent_epoch,
-        stake_history,
-        feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule),
-        pubkeys_by_owner,
-        |pubkey| {
-            accounts_to_store
-                .iter()
-                .find(|(pk, _)| pk == pubkey)
-                .map(|(_, acct)| acct.clone())
-        },
-    );
 
     let stakes_t_1 = build_prev_epoch_stakes(&bank_ctx.vote_accounts_t_1);
     let stakes_t_2 = build_prev_epoch_stakes(&bank_ctx.vote_accounts_t_2);
@@ -732,6 +706,7 @@ mod tests {
         solana_slot_hashes::SlotHashes,
         solana_slot_history::SlotHistory,
         solana_stake_history::StakeHistory,
+        solana_stake_interface::state::StakeStateV2,
         solana_sysvar::{
             epoch_rewards::EpochRewards, last_restart_slot::LastRestartSlot,
             recent_blockhashes::RecentBlockhashes,
@@ -1030,6 +1005,48 @@ mod tests {
             leader_schedule.leader_schedule_hash.as_slice(),
             expected_hash.as_slice()
         );
+    }
+
+    #[test]
+    fn stake_loading_uses_first_live_account_per_pubkey() {
+        let mut context = block_context(1, 0);
+        let bank = context.bank.as_mut().unwrap();
+        let (vote_pubkey, vote_account) =
+            super::synthesize_vote_account(&bank.vote_accounts_t_1[0]);
+        let rent = Rent::default();
+        let reserve = rent.minimum_balance(StakeStateV2::size_of());
+        let stake_account = |pubkey, stake| {
+            let account = solana_runtime::stake_utils::create_stake_account(
+                &pubkey,
+                &vote_pubkey,
+                vote_account.account(),
+                &rent,
+                reserve + stake,
+            );
+            input_account(pubkey, account.into())
+        };
+        let stake_first = Pubkey::new_unique();
+        let system_first = Pubkey::new_unique();
+        let stored_system = account(stake_first, 1, system_program::id());
+        let stored_stake = stake_account(system_first, 30);
+        bank.capitalization += stored_system.lamports + stored_stake.lamports;
+        context.acct_states.extend([
+            account(stake_first, 0, system_program::id()),
+            stake_account(stake_first, 10),
+            stake_account(stake_first, 20),
+            stored_system,
+            account(system_first, 1, system_program::id()),
+            stored_stake,
+        ]);
+
+        let effects = execute_block_proto(&context);
+        assert!(!effects.has_error);
+        assert_eq!(effects.stake_delegations.len(), 1);
+        assert_eq!(
+            effects.stake_delegations[0].stake_account,
+            stake_first.to_bytes()
+        );
+        assert_eq!(effects.stake_delegations[0].stake, 10);
     }
 
     #[test]
