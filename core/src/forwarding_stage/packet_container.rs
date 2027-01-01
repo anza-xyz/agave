@@ -33,10 +33,16 @@ impl PacketContainer {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq)]
 struct PacketContainerEntry {
     priority: u64,
     packet: BytesPacket,
+}
+
+impl PartialEq for PacketContainerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
 }
 
 impl Ord for PacketContainerEntry {
@@ -112,5 +118,17 @@ mod tests {
             PacketFlags::empty()
         );
         assert!(container.pop_max().is_none());
+    }
+
+    #[test]
+    fn test_packet_container_entry_eq_consistent_with_ord() {
+        let entry1 = PacketContainerEntry::new(simple_packet_with_flags(PacketFlags::empty()), 1);
+        let entry2 = PacketContainerEntry::new(simple_packet_with_flags(PacketFlags::all()), 1);
+        let entry3 = PacketContainerEntry::new(simple_packet_with_flags(PacketFlags::empty()), 2);
+
+        assert_eq!(entry1.cmp(&entry2), std::cmp::Ordering::Equal);
+        assert!(entry1 == entry2);
+        assert!(entry1 != entry3);
+        assert!(entry1 < entry3);
     }
 }
