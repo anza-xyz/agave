@@ -160,7 +160,6 @@ pub struct PohRecorder {
     /// `hashv(last, mixin)` for a record, `hash(last)` for a tick. The tick that
     /// ends a block becomes that bank's blockhash.
     last_entry_hash: Hash,
-    tick_height: u64,
     clear_bank_signal: Option<Sender<()>>,
     // Cached from the bank PoH was last reset to (the parent slot). PoH does not hold the bank, so
     // it never keeps a bank alive after `BankForks` prunes it.
@@ -184,7 +183,6 @@ impl PohRecorder {
     /// * bank - the LastId's queue is updated on `tick` and `record` events
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        tick_height: u64,
         last_entry_hash: Hash,
         start_bank: Arc<Bank>,
         next_leader_slot: Option<(Slot, Slot)>,
@@ -194,7 +192,6 @@ impl PohRecorder {
         is_exited: Arc<AtomicBool>,
     ) -> (Self, Receiver<WorkingBankMessage>) {
         Self::new_with_clear_signal(
-            tick_height,
             last_entry_hash,
             start_bank,
             next_leader_slot,
@@ -208,7 +205,6 @@ impl PohRecorder {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_clear_signal(
-        tick_height: u64,
         last_entry_hash: Hash,
         start_bank: Arc<Bank>,
         next_leader_slot: Option<(Slot, Slot)>,
@@ -222,7 +218,6 @@ impl PohRecorder {
         (
             Self {
                 last_entry_hash,
-                tick_height,
                 working_bank: None,
                 shared_leader_state: SharedLeaderState::new(next_leader_slot),
                 working_bank_sender,
@@ -244,9 +239,8 @@ impl PohRecorder {
         self.clear_bank(false);
         let blockhash = reset_bank.last_blockhash();
         info!(
-            "reset poh from: {},{},{} to: {},{}",
+            "reset poh from: {},{} to: {},{}",
             self.last_entry_hash,
-            self.tick_height(),
             self.start_slot(),
             blockhash,
             reset_bank.slot()
@@ -254,7 +248,6 @@ impl PohRecorder {
 
         self.last_entry_hash = blockhash;
         self.set_start_bank(&reset_bank);
-        self.tick_height = (self.start_slot() + 1) * self.ticks_per_slot;
 
         // Publish the cleared working bank and leader range together.
         self.shared_leader_state
@@ -497,10 +490,6 @@ impl PohRecorder {
         self.working_bank.is_some()
     }
 
-    pub fn tick_height(&self) -> u64 {
-        self.tick_height
-    }
-
     pub fn ticks_per_slot(&self) -> u64 {
         self.ticks_per_slot
     }
@@ -626,7 +615,6 @@ mod tests {
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let prev_hash = bank.last_blockhash();
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
             prev_hash,
             bank.clone(),
             Some((4, 4)),
@@ -651,7 +639,6 @@ mod tests {
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let prev_hash = bank.last_blockhash();
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
-            0,
             prev_hash,
             bank.clone(),
             Some((4, 4)),
@@ -749,7 +736,6 @@ mod tests {
         blockstore: Arc<Blockstore>,
     ) -> (PohRecorder, Receiver<WorkingBankMessage>) {
         PohRecorder::new(
-            bank.tick_height(),
             bank.last_blockhash(),
             bank.clone(),
             Some((4, 7)),
@@ -811,7 +797,6 @@ mod tests {
         let bank0 = Arc::new(Bank::new_for_tests(&genesis_config));
         let prev_hash = bank0.last_blockhash();
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
-            0,
             prev_hash,
             bank0.clone(),
             Some((4, 4)),
@@ -881,7 +866,6 @@ mod tests {
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let prev_hash = bank.last_blockhash();
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
             prev_hash,
             bank.clone(),
             Some((4, 4)),
@@ -911,7 +895,6 @@ mod tests {
         let (bank0, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
             bank0.last_blockhash(),
             bank0.clone(),
             Some((4, 4)),
@@ -955,7 +938,6 @@ mod tests {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(2);
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            0,
             Hash::default(),
             bank.clone(),
             Some((4, 4)),
@@ -980,7 +962,6 @@ mod tests {
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
         let (sender, receiver) = bounded(1);
         let (mut poh_recorder, _entry_receiver) = PohRecorder::new_with_clear_signal(
-            0,
             Hash::default(),
             bank.clone(),
             None,
@@ -1007,7 +988,6 @@ mod tests {
         let (bank0, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let (mut poh_recorder, entry_receiver) = PohRecorder::new(
-            0,
             bank0.last_blockhash(),
             bank0.clone(),
             Some((4, 4)),
@@ -1105,10 +1085,6 @@ mod tests {
 
         poh_recorder.reset(bank.clone(), Some((8, 11)));
 
-        assert_eq!(
-            poh_recorder.tick_height(),
-            (bank.slot() + 1) * bank.ticks_per_slot()
-        );
         assert_eq!(
             poh_recorder
                 .shared_leader_state()
