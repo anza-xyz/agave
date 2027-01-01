@@ -380,7 +380,12 @@ pub fn load_and_process_ledger(
             .join(root_bank.slot().to_string())
             .is_dir();
         if loaded_from_fastboot {
-            for storage in root_bank.get_snapshot_storages(None) {
+            for storage in root_bank
+                .accounts()
+                .accounts_db
+                .get_storages(..=root_bank.slot())
+                .0
+            {
                 storage.disable_remove_on_drop();
             }
         }

@@ -1479,7 +1479,7 @@ impl AccountsDb {
 
         // Advance only once clean has finished.
         self.max_cleaned_root
-            .fetch_max(max_clean_root_inclusive, Ordering::Relaxed);
+            .fetch_max(max_clean_root_inclusive, Ordering::Release);
 
         measure_all.stop();
 
@@ -2127,11 +2127,8 @@ impl AccountsDb {
         // Limit the slots considered for ancient slots to slots that have been cleaned.
         // This simplifies the logic as it is guaranteed that any given pubkey is only
         // indexed once in any slot older than the max cleaned root.
-        let max_slot_exclusive = oldest_non_ancient_slot.min(
-            self.max_cleaned_root
-                .load(Ordering::Relaxed)
-                .saturating_add(1),
-        );
+        let max_slot_exclusive =
+            oldest_non_ancient_slot.min(self.max_cleaned_root().saturating_add(1));
         if max_slot_exclusive < oldest_non_ancient_slot {
             self.shrink_ancient_stats
                 .shrinks_bounded_by_max_cleaned_root
@@ -4137,6 +4134,11 @@ impl AccountsDb {
         self.max_root.load(Ordering::Relaxed)
     }
 
+    /// Returns the highest root that has been cleaned at least once by `clean_accounts`.
+    pub fn max_cleaned_root(&self) -> Slot {
+        self.max_cleaned_root.load(Ordering::Acquire)
+    }
+
     /// Returns storages for `requested_slots`
     pub fn get_storages(
         &self,
@@ -4737,7 +4739,7 @@ impl AccountsDb {
         // mark_obsolete_accounts_at_startup is effectively a clean up to slot_marked_obsolete
         // so set max_cleaned_root
         self.max_cleaned_root
-            .fetch_max(slot_marked_obsolete, Ordering::Relaxed);
+            .fetch_max(slot_marked_obsolete, Ordering::Release);
 
         mark_obsolete_accounts_time.stop();
         timings.mark_obsolete_accounts_us = mark_obsolete_accounts_time.as_us();
