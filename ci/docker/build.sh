@@ -22,6 +22,4 @@ docker build "${platform[@]}" \
   --build-arg "NEXTEST_VERSION=${CI_DOCKER_ARG_NEXTEST_VERSION}" \
   --build-arg "GRCOV_VERSION=${CI_DOCKER_ARG_GRCOV_VERSION}" \
   --build-arg "CODECOV_VERSION=${CI_DOCKER_ARG_CODECOV_VERSION}" \
-  -t "$CI_DOCKER_IMAGE" .
-
-docker push "$CI_DOCKER_IMAGE"
+  -t "$CI_DOCKER_IMAGE" "$here"

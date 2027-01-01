@@ -1,0 +1,298 @@
+name: CI Docker Image
+
+# Builds the image CI runs in (ci/docker) and publishes it:
+#
+# * push to master or a release branch: anzaxyz/ci on Docker Hub. This is the
+#   only way to publish there, so that image is always built from merged code.
+# * manual run with the `pr` input: a test image of that pull request on
+#   ghcr.io, which the CI of that pull request (and nothing else) falls back to.
+# * pull request: build only, nothing is published.
+#
+# See ci/docker/README.md.
+
+on:
+  push:
+    branches:
+      - master
+      - v[0-9]+.[0-9]+
+    paths:
+      - ".github/workflows/ci-image.yml"
+      - "ci/docker/**"
+      - "ci/rust-nightly-version.toml"
+      - "ci/rust-version.sh"
+      - "rust-toolchain.toml"
+      - "scripts/read-cargo-variable.sh"
+  pull_request:
+    branches:
+      - master
+      - v[0-9]+.[0-9]+
+    paths:
+      - ".github/workflows/ci-image.yml"
+      - "ci/docker/**"
+      - "ci/rust-nightly-version.toml"
+      - "ci/rust-version.sh"
+      - "rust-toolchain.toml"
+      - "scripts/read-cargo-variable.sh"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: >-
+          Number of a pull request to build a test image for (pushed to ghcr.io).
+          Leave empty on master or a release branch to publish its image to Docker Hub.
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.pr && format('pr-{0}', inputs.pr) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TEST_IMAGE_REPOSITORY: ghcr.io/anza-xyz/agave-ci
+
+jobs:
+  # Runs the code of the checked out ref, which for a test image is the code of
+  # a pull request. It therefore gets no credentials at all: the image leaves
+  # this job as an artifact and is pushed by the jobs below, which run no code
+  # from the repository.
+  build:
+    if: github.repository == 'anza-xyz/agave'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      built: ${{ steps.build.outputs.built }}
+    steps:
+      - name: Validate inputs
+        env:
+          PR: ${{ inputs.pr }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${PR}" ]]; then
+            if [[ ! "${PR}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::'pr' must be a pull request number"
+              exit 1
+            fi
+          elif [[ "${EVENT_NAME}" == workflow_dispatch && ! "${REF}" =~ ^refs/heads/(master|v[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Run this workflow on master or a release branch, or set 'pr' to build a test image of a pull request"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/head', inputs.pr) || '' }}
+          persist-credentials: false
+
+      - name: Resolve image
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ci/docker/env.sh
+          echo "image=${CI_DOCKER_IMAGE}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${CI_DOCKER_IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          # Tags are derived from the image inputs and never overwritten, so
+          # there is nothing to do if the image has been published already.
+          if docker manifest inspect "${CI_DOCKER_IMAGE}" > /dev/null 2>&1; then
+            echo "published=true" >> "${GITHUB_OUTPUT}"
+            echo "${CI_DOCKER_IMAGE} is already published, nothing to build" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Build image
+        id: build
+        if: steps.resolve.outputs.published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci/docker/build.sh
+          echo "built=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke test image
+        if: steps.build.outputs.built == 'true'
+        env:
+          IMAGE: ${{ steps.resolve.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ci/docker/env.sh
+          docker run --rm "${IMAGE}" bash -euc "
+            cargo +${CI_DOCKER_ARG_RUST_VERSION} --version
+            cargo +${CI_DOCKER_ARG_RUST_NIGHTLY_VERSION} --version
+            cargo nextest --version
+            shellcheck --version
+          "
+
+      - name: Export image
+        if: steps.build.outputs.built == 'true' && github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ steps.resolve.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "${IMAGE}" | zstd -T0 -o "${RUNNER_TEMP}/ci-image.tar.zst"
+
+      - name: Upload image
+        if: steps.build.outputs.built == 'true' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-image
+          path: ${{ runner.temp }}/ci-image.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # Docker Hub: merged code only. The condition below is not what enforces that,
+  # as a workflow can be changed on any branch. Docker Hub only accepts tokens
+  # of jobs running in the `dockerhub-publish` environment, and that environment
+  # only deploys from protected branches.
+  publish:
+    needs: build
+    if: >-
+      needs.build.outputs.built == 'true' &&
+      github.event_name != 'pull_request' &&
+      !inputs.pr &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/v'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    environment: dockerhub-publish
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ci-image
+          path: ${{ runner.temp }}
+
+      - name: Load image
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd -dc "${RUNNER_TEMP}/ci-image.tar.zst" | docker load
+
+      # Trusted publishing: no password or token is stored anywhere, Docker Hub
+      # exchanges the GitHub OIDC token of this job for a short lived one.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          username: anzaxyz
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+          DOCKERHUB_OIDC_EXPIREIN: 900
+
+      - name: Push image
+        id: push
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE}" =~ ^anzaxyz/ci:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Unexpected image name: ${IMAGE}"
+            exit 1
+          fi
+
+          # Published tags are never overwritten: whatever uses a tag keeps
+          # getting the same image.
+          if inspect=$(docker manifest inspect "${IMAGE}" 2>&1); then
+            echo "::error::${IMAGE} has been published in the meantime, not overwriting it"
+            exit 1
+          elif ! grep -qiE "no such manifest|manifest unknown|not found" <<<"${inspect}"; then
+            echo "::error::Unable to tell whether ${IMAGE} is published already: ${inspect}"
+            exit 1
+          fi
+
+          docker push "${IMAGE}"
+
+          digest=$(docker buildx imagetools inspect "${IMAGE}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unable to get the digest of ${IMAGE}: ${digest}"
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### Published to Docker Hub"
+            echo ""
+            echo "\`${IMAGE}@${digest}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # Build provenance, listed on https://github.com/anza-xyz/agave/attestations
+      - name: Attest image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-name: index.docker.io/anzaxyz/ci
+          subject-digest: ${{ steps.push.outputs.digest }}
+
+  # ghcr.io: test image of a pull request. Nothing from the build job is
+  # trusted here, the tag in particular always stays within the namespace of
+  # that pull request.
+  publish-test:
+    needs: build
+    if: >-
+      needs.build.outputs.built == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.pr
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      packages: write
+    steps:
+      - name: Resolve test image
+        id: resolve
+        env:
+          PR: ${{ inputs.pr }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          TAG: ${{ needs.build.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${PR}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::'pr' must be a pull request number"
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$ || "${IMAGE}" != "anzaxyz/ci:${TAG}" ]]; then
+            echo "::error::Unexpected image name: ${IMAGE}"
+            exit 1
+          fi
+          echo "image=${TEST_IMAGE_REPOSITORY}:pr-${PR}_${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ci-image
+          path: ${{ runner.temp }}
+
+      - name: Load image
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd -dc "${RUNNER_TEMP}/ci-image.tar.zst" | docker load
+
+      - name: Push test image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          TEST_IMAGE: ${{ steps.resolve.outputs.image }}
+          PR: ${{ inputs.pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "${ACTOR}" --password-stdin <<<"${GH_TOKEN}"
+          docker tag "${IMAGE}" "${TEST_IMAGE}"
+          docker push "${TEST_IMAGE}"
+          {
+            echo "### Published test image of #${PR}"
+            echo ""
+            echo "\`${TEST_IMAGE}\`"
+            echo ""
+            echo "Re-run the CI of the pull request to use it."
+          } >> "${GITHUB_STEP_SUMMARY}"
