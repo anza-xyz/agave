@@ -31,5 +31,10 @@ solana-hash = { workspace = true }
 solana-rpc-client = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+bzip2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
