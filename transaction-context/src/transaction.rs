@@ -602,7 +602,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
         }
         self.transaction_frame.current_executing_instruction = index_in_trace as u16;
         self.instruction_stack.push(index_in_trace);
-        if let Some(index_in_transaction) = self.find_index_of_account(&instructions::id()) {
+        if let Some(index_in_transaction) = self.accounts.instructions_sysvar_index {
             let mut mut_account_ref = self.accounts.try_borrow_mut(index_in_transaction)?;
             if mut_account_ref.owner() != &solana_sdk_ids::sysvar::id() {
                 return Err(InstructionError::InvalidAccountOwner);
@@ -853,7 +853,7 @@ mod tests {
                 Rent::default(),
                 /* max_instruction_stack_depth */ 2,
                 /* max_instruction_trace_length */ 2,
-                /* number_of_top_level_instructions */ 1,
+                /* number_of_top_level_instructions */ 2,
             )
         };
 
@@ -881,10 +881,18 @@ mod tests {
         // Finally provide the correct account setup.
         let account = AccountSharedData::new_with_data(
             rent_exempt_lamports,
-            vec![0; correct_space],
+            vec![u8::MAX; correct_space],
             &solana_sdk_ids::sysvar::id(),
         );
-        assert_eq!(build_transaction_context(account).push(true), Ok(()),);
+        let mut context = build_transaction_context(account);
+        for index in 0..2u16 {
+            context.push(true).unwrap();
+            assert_eq!(
+                context.accounts.try_borrow(1).unwrap().data(),
+                index.to_le_bytes()
+            );
+            context.pop().unwrap();
+        }
     }
 
     #[test]
