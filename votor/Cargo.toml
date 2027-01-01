@@ -34,6 +34,7 @@ stable-abi = [
 
 [dependencies]
 agave-bls-sigverify = { workspace = true }
+agave-feature-set = { workspace = true }
 agave-logger = { workspace = true }
 agave-math-utils = { workspace = true }
 agave-votor-messages = { workspace = true }
@@ -85,6 +86,7 @@ agave-votor = { path = ".", features = ["dev-context-only-utils"] }
 agave-votor-transport = { path = "../votor-transport", features = ["agave-unstable-api", "dev-context-only-utils"] }
 rand = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
+solana-feature-gate-interface = { workspace = true }
 solana-gossip = { path = "../gossip", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-loader-v3-interface = { workspace = true }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }

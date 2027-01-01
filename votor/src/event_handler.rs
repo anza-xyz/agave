@@ -11,6 +11,7 @@ use {
         },
         event_handler::stats::EventHandlerStats,
         root_utils::{self, RootContext},
+        slot_clock::AlpenglowSlotInfo,
         timer_manager::TimerManager,
         vote_history::{VoteHistory, VoteHistoryError},
         voting_service::BLSOp,
@@ -250,14 +251,25 @@ impl EventHandler {
         let my_pubkey = &local_context.my_pubkey;
         info!("{my_pubkey}: Parent ready {slot} {parent_block:?}");
         let now = Instant::now();
+        let root_bank = vctx.sharable_banks.root();
+        let slot_info = AlpenglowSlotInfo::new(&root_bank, slot, now);
+        let delta_block = slot_info.slot_duration;
+        let handover_compensation = slot_info.handover_compensation();
         nonblocking_send(
             &local_context.my_pubkey,
             &vctx.consensus_metrics_sender,
-            (now, ConsensusMetricsEvent::ParentReadySeen { slot }),
+            (
+                now,
+                ConsensusMetricsEvent::ParentReadySeen {
+                    slot,
+                    slot_duration: delta_block,
+                    compensation_enabled: slot_info.compensation_enabled,
+                },
+            ),
             "consensus_metrics_sender",
         )
         .map_err(EventLoopError::ChannelDisconnected)?;
-        Self::record_window_start(slot, Instant::now(), ctx, vctx);
+        ctx.alpenglow_slot_clock.update(slot_info);
 
         // We need to ensure that we've replayed the parent bank.
         if parent_block.slot > vctx.sharable_banks.root().slot() {
@@ -266,14 +278,20 @@ impl EventHandler {
 
         vctx.vote_history.add_parent_ready(slot, parent_block);
         Self::check_pending_blocks(my_pubkey, &mut local_context.pending_blocks, vctx, votes)?;
-        let root_bank = vctx.sharable_banks.root();
-        let delta_block = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
+        // Preserve the uncompensated timeout budget after checking pending blocks.
+        let timeout_start = if handover_compensation.is_zero() {
+            Instant::now()
+        } else {
+            now
+        };
         let delta_first_fec_set = delta_block;
         let timeout_inserted = timer_manager.write().set_timeouts(
             slot,
+            timeout_start,
             local_context.standstill_slot,
             delta_first_fec_set,
             delta_block,
+            handover_compensation,
         );
         if timeout_inserted {
             local_context.stats.timeout_set = local_context.stats.timeout_set.saturating_add(1);
@@ -608,18 +626,6 @@ impl EventHandler {
             }
         }
         Ok(votes)
-    }
-
-    fn record_window_start(
-        slot: Slot,
-        started_at: Instant,
-        ctx: &SharedContext,
-        vctx: &VotingContext,
-    ) {
-        let root_bank = vctx.sharable_banks.root();
-        let slot_duration = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
-        ctx.alpenglow_slot_clock
-            .update(slot, started_at, slot_duration);
     }
 
     /// Under normal cases we should have a parent ready for first slot of every window.
@@ -1688,7 +1694,7 @@ mod tests {
             assert!(self.timer_manager.read().is_timeout_set(expected_slot));
         }
 
-        fn check_alpenglow_slot(&self, expected_slot: Slot) {
+        fn check_alpenglow_slot(&self, expected_slot: Slot) -> AlpenglowSlotInfo {
             let slot_info = self
                 .shared_context
                 .alpenglow_slot_clock
@@ -1704,14 +1710,7 @@ mod tests {
                         .ns_per_slot_at_slot(expected_slot)
                 )
             );
-        }
-
-        fn check_for_metrics_event(&self, expected: ConsensusMetricsEvent) {
-            let event = self
-                .consensus_metrics_receiver
-                .try_recv()
-                .expect("Should receive metrics event");
-            assert_eq!(event.1, expected);
+            slot_info
         }
 
         fn crate_vote_history_storage_and_switch_identity(
@@ -1745,17 +1744,28 @@ mod tests {
         let slot = 1;
         test_context.send_parent_ready_event(slot, Block::default());
         test_context.check_parent_ready_slot((slot, Block::default()));
-        test_context.check_alpenglow_slot(slot);
+        let slot_info = test_context.check_alpenglow_slot(slot);
         let root_bank = test_context
             .bank_forks
             .read()
             .unwrap()
             .sharable_banks()
             .root();
+        let compensation_enabled =
+            crate::common::flh_slot_time_compensation_enabled(&root_bank, slot);
         let bank1 = test_context.create_block_and_send_block_event(slot, root_bank);
         let block_id_1 = bank1.block_id().unwrap();
 
-        test_context.check_for_metrics_event(ConsensusMetricsEvent::ParentReadySeen { slot });
+        let (observed_at, event) = test_context.consensus_metrics_receiver.try_recv().unwrap();
+        assert_eq!(
+            event,
+            ConsensusMetricsEvent::ParentReadySeen {
+                slot,
+                slot_duration: slot_info.slot_duration,
+                compensation_enabled,
+            }
+        );
+        assert_eq!(slot_info.started_at, observed_at);
 
         // We should receive Notarize Vote for block 1
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {

@@ -36,6 +36,7 @@ struct TimeoutConfig {
     delta_timeout: Duration,
     delta_first_fec_set: Duration,
     delta_block: Duration,
+    handover_compensation: Duration,
 }
 
 impl TimeoutConfig {
@@ -49,6 +50,7 @@ impl TimeoutConfig {
             delta_timeout,
             delta_first_fec_set: self.delta_first_fec_set,
             delta_block: self.delta_block,
+            handover_compensation: self.handover_compensation,
         }
     }
 }
@@ -56,7 +58,7 @@ impl TimeoutConfig {
 /// Encodes a basic state machine of the different stages involved in handling
 /// timeouts for a window of slots.
 enum TimerState {
-    /// Waiting for initial DELTA_TIMEOUT + delta_first_fec_set stage.
+    /// Waiting for initial DELTA_TIMEOUT + delta_first_fec_set - handover_compensation stage.
     WaitForFirstFecSet {
         /// The slots in the window.  Must not be empty.
         window: VecDeque<Slot>,
@@ -65,7 +67,8 @@ enum TimerState {
         /// Timeout constituent parameters.
         timeout_config: TimeoutConfig,
     },
-    /// Waiting for DELTA_TIMEOUT + i * DELTA_BLOCK for each block i in window.
+    /// Waiting for DELTA_TIMEOUT + i * DELTA_BLOCK - handover_compensation
+    /// for each block i in window.
     WaitForBlock {
         /// The slots in the window.  Must not be empty.
         window: VecDeque<Slot>,
@@ -89,13 +92,15 @@ impl TimerState {
         let window = (slot..=last_of_consecutive_leader_slots(slot)).collect::<VecDeque<_>>();
         assert!(!window.is_empty());
 
-        // A correct leader may take up to `delta_first_fec_set` to send their first FEC set,
-        // so the earliest sound point to declare them crashed is
-        // `delta_first_fec_set + delta_timeout` after their window starts.
+        // A correct leader may take up to `delta_first_fec_set - handover_compensation`
+        // to send their first FEC set, so the earliest sound point to declare them crashed is
+        // `delta_first_fec_set + delta_timeout - handover_compensation` after their window starts.
         let timeout = now
             .checked_add(timeout_config.delta_timeout)
             .unwrap()
             .checked_add(timeout_config.delta_first_fec_set)
+            .unwrap()
+            .checked_sub(timeout_config.handover_compensation)
             .unwrap();
         (
             Self::WaitForFirstFecSet {
@@ -122,7 +127,8 @@ impl TimerState {
                     return None;
                 }
                 let slot = *window.front().unwrap();
-                // Slot 0's block deadline is `T + delta_block + scaled_delta_timeout`;
+                // Slot 0's block deadline is
+                // `T + delta_block + scaled_delta_timeout - handover_compensation`, so
                 // subtract the `delta_first_fec_set` paid up-front to `WaitForFirstFecSet`.
                 let new_timeout = timeout
                     .checked_add(timeout_config.delta_block)
@@ -201,6 +207,7 @@ impl Timers {
         standstill_slot: Option<Slot>,
         delta_first_fec_set: Duration,
         delta_block: Duration,
+        handover_compensation: Duration,
     ) -> bool {
         assert!(delta_first_fec_set <= delta_block);
         assert_eq!(self.heap.len(), self.timers.len());
@@ -208,6 +215,7 @@ impl Timers {
             delta_timeout: self.delta_timeout,
             delta_first_fec_set,
             delta_block,
+            handover_compensation,
         }
         .scaled(slot, standstill_slot);
         let (timer, next_fire) = TimerState::new(slot, timeout_config, now);
@@ -271,7 +279,14 @@ impl Timers {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::common::DELTA_TIMEOUT, solana_clock::DEFAULT_MS_PER_SLOT};
+    use {
+        super::*,
+        crate::{
+            common::{DELTA_TIMEOUT, HANDOVER_COMPENSATION},
+            slot_clock::AlpenglowSlotInfo,
+        },
+        solana_clock::DEFAULT_MS_PER_SLOT,
+    };
 
     #[test]
     fn timer_state_machine() {
@@ -282,6 +297,7 @@ mod tests {
             delta_timeout: one_micro,
             delta_first_fec_set: one_micro,
             delta_block: one_micro,
+            handover_compensation: Duration::ZERO,
         }
         .scaled(slot, None);
         let (mut timer_state, next_fire) = TimerState::new(slot, timeout_config, now);
@@ -331,7 +347,7 @@ mod tests {
         assert!(events.is_empty());
         let delta_block = Duration::from_millis(DEFAULT_MS_PER_SLOT);
 
-        timers.set_timeouts(0, now, None, delta_block, delta_block);
+        timers.set_timeouts(0, now, None, delta_block, delta_block, Duration::ZERO);
 
         let mut all_events = vec![];
         loop {
@@ -367,6 +383,7 @@ mod tests {
             delta_timeout: DELTA_TIMEOUT,
             delta_first_fec_set: delta_block,
             delta_block,
+            handover_compensation: Duration::ZERO,
         }
         .scaled(0, None);
         let (mut timer_state, next_fire) = TimerState::new(0, timeout_config, now);
@@ -400,6 +417,74 @@ mod tests {
     }
 
     #[test]
+    fn handover_compensation_shifts_window_timeouts() {
+        let now = Instant::now();
+        for slot_ms in [400, 350, 300, 250, 200, 25, 12] {
+            let delta_block = Duration::from_millis(slot_ms);
+            let timing = AlpenglowSlotInfo {
+                slot: 0,
+                started_at: now,
+                slot_duration: delta_block,
+                compensation_enabled: true,
+            };
+            let config = TimeoutConfig {
+                delta_timeout: DELTA_TIMEOUT,
+                delta_first_fec_set: delta_block,
+                delta_block,
+                handover_compensation: timing.handover_compensation(),
+            };
+            let (mut timer, next_fire) = TimerState::new(0, config, now);
+            // Even a fully compensated first slot must leave the network timeout intact.
+            let first_deadline =
+                now + DELTA_TIMEOUT + delta_block.saturating_sub(HANDOVER_COMPENSATION);
+            assert_eq!(next_fire, first_deadline);
+            assert!(
+                timer
+                    .progress(first_deadline - Duration::from_nanos(1))
+                    .is_none()
+            );
+            assert!(matches!(
+                timer.progress(first_deadline),
+                Some(VotorEvent::TimeoutCrashedLeader(0))
+            ));
+            for slot in 0..=last_of_consecutive_leader_slots(0) {
+                let deadline = first_deadline + delta_block * slot as u32;
+                assert_eq!(timer.next_fire(), Some(deadline));
+                assert!(timer.progress(deadline - Duration::from_nanos(1)).is_none());
+                assert!(matches!(
+                    timer.progress(deadline),
+                    Some(VotorEvent::Timeout(s)) if s == slot
+                ));
+            }
+            assert!(timer.next_fire().is_none());
+        }
+    }
+
+    #[test]
+    fn compensation_preserves_first_fec_set_gap_during_standstill() {
+        let now = Instant::now();
+        let slot = NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot;
+        let mut timers = Timers::new(Duration::from_millis(100));
+        assert!(timers.set_timeouts(
+            slot,
+            now,
+            Some(0),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            HANDOVER_COMPENSATION,
+        ));
+        // Only the 100 ms network timeout is scaled by 1.05.
+        let first_fec = now + Duration::from_millis(105 + 50 - 25);
+        assert_eq!(timers.progress(now).0, Some(first_fec));
+        let (next, events) = timers.progress(first_fec);
+        assert!(matches!(
+            events.as_slice(),
+            [VotorEvent::TimeoutCrashedLeader(s)] if *s == slot
+        ));
+        assert_eq!(next, Some(now + Duration::from_millis(105 + 200 - 25)));
+    }
+
+    #[test]
     fn timer_state_with_multiplier() {
         // Test that timeout multiplier correctly extends the timeout duration
         let delta_timeout = Duration::from_millis(100);
@@ -412,6 +497,7 @@ mod tests {
             delta_timeout,
             delta_first_fec_set,
             delta_block,
+            handover_compensation: Duration::ZERO,
         }
         // 1 leader window standstill -> 1.05x multiplier
         .scaled(NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot, Some(0));
@@ -484,6 +570,7 @@ mod tests {
             delta_timeout: DELTA_TIMEOUT,
             delta_first_fec_set,
             delta_block,
+            handover_compensation: Duration::ZERO,
         }
         // ensure a large multiplier that would exceed MAX_TIMEOUT
         .scaled(1000, Some(0));
