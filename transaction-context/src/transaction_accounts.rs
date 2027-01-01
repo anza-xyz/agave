@@ -275,6 +275,7 @@ pub struct TransactionAccounts {
     borrow_counters: Box<[BorrowCounter]>,
     touched_flags: Box<[Cell<bool>]>,
     resize_delta: Cell<i64>,
+    pub(crate) instructions_sysvar_index: Option<IndexOfAccount>,
     _drop_on_bail_out: DropOnBailOut,
 }
 
@@ -286,10 +287,14 @@ impl TransactionAccounts {
     ) -> TransactionAccounts {
         let touched_flags = vec![Cell::new(false); accounts.len()].into_boxed_slice();
         let borrow_counters = vec![BorrowCounter::default(); accounts.len()].into_boxed_slice();
+        let mut instructions_sysvar_index = None;
         let (shared_accounts, private_fields) = accounts
             .into_iter()
             .enumerate()
             .map(|(idx, item)| {
+                if solana_instructions_sysvar::check_id(&item.0) {
+                    instructions_sysvar_index.get_or_insert(idx as IndexOfAccount);
+                }
                 (
                     UnsafeCell::new(AccountSharedFields {
                         key: item.0,
@@ -318,6 +323,7 @@ impl TransactionAccounts {
             borrow_counters,
             touched_flags,
             resize_delta: Cell::new(0),
+            instructions_sysvar_index,
             _drop_on_bail_out: drop_on_bail_out,
         }
     }
