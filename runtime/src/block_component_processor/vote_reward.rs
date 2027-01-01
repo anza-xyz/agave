@@ -607,6 +607,7 @@ mod tests {
         solana_vote::vote_state_view::VoteStateView,
         solana_vote_interface::state::{
             BlockTimestamp, MAX_EPOCH_CREDITS_HISTORY, VoteStateV4, VoteStateVersions,
+            vote_state_v5::AccumulatedLamports,
         },
         std::{
             collections::HashMap,
@@ -636,11 +637,8 @@ mod tests {
         vote_account.vote_state_view().clone()
     }
 
-    fn epoch_credits(vote_state: &VoteStateView) -> Vec<(Epoch, u64, u64)> {
-        vote_state
-            .accumulated_lamports_iter()
-            .map(Into::into)
-            .collect()
+    fn get_accumulated_lamports_list(vote_state: &VoteStateView) -> Vec<AccumulatedLamports> {
+        vote_state.accumulated_lamports_iter().collect()
     }
 
     fn build_fast_finalization_cert(
@@ -768,9 +766,9 @@ mod tests {
             .map(|validator| {
                 let (_, vote_account) = vote_accounts.get(validator).unwrap();
                 let vote_state = vote_account.vote_state_view();
-                let epoch_credits = epoch_credits(vote_state);
-                assert_eq!(epoch_credits.len(), 1);
-                let got_reward = epoch_credits[0].1;
+                let accumulated_lamports_list = get_accumulated_lamports_list(vote_state);
+                assert_eq!(accumulated_lamports_list.len(), 1);
+                let got_reward = accumulated_lamports_list[0].lamports;
                 let total_stake = bank
                     .epoch_stakes_from_slot(reward_slot)
                     .unwrap()
@@ -1558,10 +1556,12 @@ mod tests {
         for (vote_pubkey, expected_rewards) in &expected_vote_rewards {
             let vote_state = vote_state_from_bank(&rewarded_bank, vote_pubkey);
             let mut actual_rewards = HashMap::new();
-            for (epoch, final_credits, initial_credits) in epoch_credits(&vote_state) {
-                let credits = final_credits - initial_credits;
+            for accumulated_lamports in get_accumulated_lamports_list(&vote_state) {
+                let credits = accumulated_lamports.lamports - accumulated_lamports.prev_lamports;
                 if credits != 0 {
-                    *actual_rewards.entry(epoch).or_default() += credits;
+                    *actual_rewards
+                        .entry(accumulated_lamports.epoch)
+                        .or_default() += credits;
                 }
             }
             assert_eq!(&actual_rewards, expected_rewards);
@@ -1652,13 +1652,15 @@ mod tests {
             .unwrap()
             .get_epoch_state(processing_epoch)
             .unwrap();
-        let expected_epoch_credits =
+        let expected_earned_lamports =
             slots_per_epoch * (epoch_state.max_possible_validator_reward / slots_per_epoch);
         let vote_state = vote_state_from_bank(&bank, &leader.vote_address);
-        let (credit_epoch, final_credits, initial_credits) =
-            *epoch_credits(&vote_state).last().unwrap();
-        assert_eq!(credit_epoch, processing_epoch);
-        assert_eq!(final_credits - initial_credits, expected_epoch_credits);
+        let accumulated_lamports = *get_accumulated_lamports_list(&vote_state).last().unwrap();
+        assert_eq!(accumulated_lamports.epoch, processing_epoch);
+        assert_eq!(
+            accumulated_lamports.lamports - accumulated_lamports.prev_lamports,
+            expected_earned_lamports
+        );
 
         // Settling epoch 2 against its own budget happens here.
         new_bank_from_parent(bank, boundary_slot);

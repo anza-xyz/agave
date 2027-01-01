@@ -52,7 +52,7 @@ impl VoteStateFrameV3 {
             Field::Votes => Self::votes_offset(),
             Field::RootSlot => self.root_slot_offset(),
             Field::AuthorizedVoters => self.authorized_voters_offset(),
-            Field::EpochCredits => self.epoch_credits_offset(),
+            Field::AccumulatedLamports => self.epoch_credits_offset(),
             Field::LastTimestamp => self.last_timestamp_offset(),
         }
     }
