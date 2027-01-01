@@ -296,11 +296,6 @@ impl AccumulatedLamportsItem {
     }
 }
 
-impl From<&AccumulatedLamportsItem> for (Epoch, u64, u64) {
-    fn from(item: &AccumulatedLamportsItem) -> Self {
-        (item.epoch(), item.lamports(), item.prev_lamports())
-    }
-}
 pub(super) struct CommissionView<'a> {
     frame: CommissionFrame,
     buffer: &'a [u8],

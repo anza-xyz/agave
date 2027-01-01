@@ -375,7 +375,7 @@ mod tests {
             epoch: vote_state
                 .accumulated_lamports_iter()
                 .last()
-                .map(|item| item.epoch())
+                .map(|item| item.epoch)
                 .unwrap_or(1),
             delegated_stakes: [(Pubkey::default(), ag_total_stake_multiplier)]
                 .into_iter()

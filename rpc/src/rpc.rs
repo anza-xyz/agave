@@ -1097,7 +1097,7 @@ impl JsonRpcRequestProcessor {
                         num_epoch_credits
                             .saturating_sub(MAX_RPC_VOTE_ACCOUNT_INFO_EPOCH_CREDITS_HISTORY),
                     )
-                    .map(Into::into)
+                    .map(|a| (a.epoch, a.lamports, a.prev_lamports))
                     .collect();
                 let commission_bps = vote_state_view.inflation_rewards_commission();
 

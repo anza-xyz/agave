@@ -3,9 +3,9 @@ use solana_vote_interface::state::{VoteStateV3, VoteStateV4, VoteStateVersions};
 use {
     self::{
         field_frames::{
-            AccumulatedLamportsItem, AccumulatedLamportsListFrame, AuthorizedVotersListFrame,
-            BlsPubkeyCompressedFrame, BlsPubkeyCompressedView, PendingDelegatorRewardsView,
-            RootSlotFrame, RootSlotView, VotesFrame,
+            AccumulatedLamportsListFrame, AuthorizedVotersListFrame, BlsPubkeyCompressedFrame,
+            BlsPubkeyCompressedView, PendingDelegatorRewardsView, RootSlotFrame, RootSlotView,
+            VotesFrame,
         },
         frame_v1_14_11::VoteStateFrameV1_14_11,
         frame_v3::VoteStateFrameV3,
@@ -16,7 +16,9 @@ use {
     frame_v4::VoteStateFrameV4,
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
-    solana_vote_interface::state::{BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout},
+    solana_vote_interface::state::{
+        BLS_PUBLIC_KEY_COMPRESSED_SIZE, BlockTimestamp, Lockout, vote_state_v5::AccumulatedLamports,
+    },
     std::sync::Arc,
     thiserror::Error,
 };
@@ -59,7 +61,7 @@ enum Field {
     Votes,
     RootSlot,
     AuthorizedVoters,
-    EpochCredits,
+    AccumulatedLamports,
     LastTimestamp,
 }
 
@@ -174,8 +176,14 @@ impl VoteStateView {
         self.accumulated_lamports_view().len()
     }
 
-    pub fn accumulated_lamports_iter(&self) -> impl Iterator<Item = &AccumulatedLamportsItem> + '_ {
-        self.accumulated_lamports_view().into_iter()
+    pub fn accumulated_lamports_iter(&self) -> impl Iterator<Item = AccumulatedLamports> + '_ {
+        self.accumulated_lamports_view()
+            .into_iter()
+            .map(|a| AccumulatedLamports {
+                epoch: a.epoch(),
+                lamports: a.lamports(),
+                prev_lamports: a.prev_lamports(),
+            })
     }
 
     pub fn accumulated_lamports(&self) -> u64 {
@@ -249,7 +257,7 @@ impl VoteStateView {
     }
 
     fn accumulated_lamports_view(&self) -> ListView<'_, AccumulatedLamportsListFrame> {
-        let offset = self.frame.offset(Field::EpochCredits);
+        let offset = self.frame.offset(Field::AccumulatedLamports);
         // SAFETY: `frame` was created from `data`.
         ListView::new(
             self.frame.accumulated_lamports_frame(),
@@ -634,9 +642,9 @@ mod tests {
             vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
-        let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
+        let view_credits = vote_state_view
             .accumulated_lamports_iter()
-            .map(Into::into)
+            .map(|a| (a.epoch, a.lamports, a.prev_lamports))
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
@@ -690,9 +698,9 @@ mod tests {
             vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
-        let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
+        let view_credits = vote_state_view
             .accumulated_lamports_iter()
-            .map(Into::into)
+            .map(|a| (a.epoch, a.lamports, a.prev_lamports))
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
@@ -744,9 +752,9 @@ mod tests {
             vote_state_view.num_accumulated_lamports(),
             vote_state.epoch_credits.len()
         );
-        let view_credits: Vec<(Epoch, u64, u64)> = vote_state_view
+        let view_credits = vote_state_view
             .accumulated_lamports_iter()
-            .map(Into::into)
+            .map(|a| (a.epoch, a.lamports, a.prev_lamports))
             .collect::<Vec<_>>();
         assert_eq!(view_credits, vote_state.epoch_credits);
 
@@ -904,8 +912,8 @@ mod tests {
         );
         assert_eq!(view_zero.root_slot(), view_garbage.root_slot());
         assert_eq!(
-            view_zero.num_accumulated_lamports(),
-            view_garbage.num_accumulated_lamports()
+            view_zero.accumulated_lamports_iter().collect::<Vec<_>>(),
+            view_garbage.accumulated_lamports_iter().collect::<Vec<_>>()
         );
     }
 }
