@@ -4,6 +4,11 @@
 //! state or submitting transactions, communicates with a Solana node over
 //! [JSON-RPC], using the [`RpcClient`] type.
 //!
+//! For full JSON responses, the typed `getBlock` and `getTransaction` helpers
+//! request base64 instruction data. Older servers can still return base58.
+//! Use [`UiInstructionData::decode`](solana_transaction_status_client_types::UiInstructionData::decode)
+//! to read either format. [`RpcClient::send`] forwards custom parameters unchanged.
+//!
 //! [JSON-RPC]: https://www.jsonrpc.org/specification
 
 pub use crate::mock_sender::Mocks;
@@ -2596,7 +2601,7 @@ impl RpcClient {
         slot: Slot,
         encoding: UiTransactionEncoding,
     ) -> ClientResult<EncodedConfirmedBlock> {
-        self.send(RpcRequest::GetBlock, json!([slot, encoding]))
+        self.send_with_instruction_data(RpcRequest::GetBlock, json!([slot, encoding]))
             .await
     }
 
@@ -2643,7 +2648,8 @@ impl RpcClient {
         slot: Slot,
         config: RpcBlockConfig,
     ) -> ClientResult<UiConfirmedBlock> {
-        self.send(RpcRequest::GetBlock, json!([slot, config])).await
+        self.send_with_instruction_data(RpcRequest::GetBlock, json!([slot, config]))
+            .await
     }
 
     /// Returns a list of finalized blocks between two slots.
@@ -3024,7 +3030,7 @@ impl RpcClient {
         signature: &Signature,
         encoding: UiTransactionEncoding,
     ) -> ClientResult<EncodedConfirmedTransactionWithStatusMeta> {
-        self.send(
+        self.send_with_instruction_data(
             RpcRequest::GetTransaction,
             json!([signature.to_string(), encoding]),
         )
@@ -3088,7 +3094,7 @@ impl RpcClient {
         signature: &Signature,
         config: RpcTransactionConfig,
     ) -> ClientResult<EncodedConfirmedTransactionWithStatusMeta> {
-        self.send(
+        self.send_with_instruction_data(
             RpcRequest::GetTransaction,
             json!([signature.to_string(), config]),
         )
@@ -5216,10 +5222,69 @@ impl RpcClient {
             .map_err(|err| ClientError::new_with_request(err.into(), request))
     }
 
+    // Only the typed getBlock and getTransaction helpers opt in. Callers of
+    // send() control the wire format themselves.
+    async fn send_with_instruction_data<T>(
+        &self,
+        request: RpcRequest,
+        params: Value,
+    ) -> ClientResult<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let config = &params[1];
+        let encoding = config.as_str().or_else(|| config["encoding"].as_str());
+        if !matches!(encoding, None | Some("json" | "jsonParsed"))
+            || !matches!(config["transactionDetails"].as_str(), None | Some("full"))
+            || config.get("instructionDataEncoding").is_some()
+        {
+            return self.send(request, params).await;
+        }
+
+        // Older endpoints may ignore the option and return base58. The reader
+        // accepts both representations, so only an explicit rejection needs a retry.
+        let mut preferred = params.clone();
+        if config.is_string() {
+            preferred[1] = json!({ "encoding": config });
+        }
+        preferred[1]["instructionDataEncoding"] = json!("base64");
+        match self.send(request, preferred).await {
+            Err(err) if rejects_instruction_data_encoding(&err) => self.send(request, params).await,
+            result => result,
+        }
+    }
+
     /// Returns accumulated transport metrics for this client instance.
     pub fn get_transport_stats(&self) -> RpcTransportStats {
         self.sender.get_transport_stats()
     }
+}
+
+fn rejects_instruction_data_encoding(err: &ClientError) -> bool {
+    let ClientErrorKind::RpcError(RpcError::RpcResponseError {
+        code: -32602,
+        message,
+        ..
+    }) = err.kind()
+    else {
+        return false;
+    };
+    // An unrelated error can list instructionDataEncoding among the allowed fields.
+    let message = message.to_ascii_lowercase();
+    [
+        "unknown field",
+        "unknown parameter",
+        "unrecognized field",
+        "unsupported parameter",
+    ]
+    .iter()
+    .any(|reason| {
+        message.split_once(reason).is_some_and(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .find(|word| !word.is_empty())
+                == Some("instructiondataencoding")
+        })
+    })
 }
 
 fn serialize_and_encode<T>(input: &T, encoding: UiTransactionEncoding) -> ClientResult<String>
