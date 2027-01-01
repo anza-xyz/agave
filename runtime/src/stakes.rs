@@ -61,6 +61,7 @@ fn stakes_cache_account_shared_data(account: &AccountSharedData) -> AccountShare
 }
 
 /// Results of [`Stakes::calculate_activated_stake`] at the epoch boundary.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct EpochBoundaryStakes {
     pub(crate) stake_history: StakeHistory,
     pub(crate) vote_accounts: VoteAccounts,
@@ -373,7 +374,7 @@ impl Stakes<StakeAccount> {
             })
             .collect();
         let (vote_accounts, delegated_stakes) = refresh_vote_accounts(
-            thread_pool,
+            Some(thread_pool),
             epoch,
             &vote_accounts,
             &stake_delegations.iter().collect::<Vec<_>>(),
@@ -413,67 +414,67 @@ impl Stakes<StakeAccount> {
         &self.stake_history
     }
 
+    /// With no pool, both stake activation and vote account refresh run on the caller.
     pub(crate) fn calculate_activated_stake(
         &self,
         next_epoch: Epoch,
-        thread_pool: &ThreadPool,
+        thread_pool: Option<&ThreadPool>,
         new_rate_activation_epoch: Option<Epoch>,
         stake_delegations: &[(&Pubkey, &StakeAccount)],
         remove_inactive_stakes: bool,
     ) -> EpochBoundaryStakes {
-        // Wrap up the prev epoch by adding new stake history entry for the
-        // prev epoch.
-        let identity = || {
-            (
-                StakeActivationStatus::default(),
-                HashMap::default(),
-                Vec::default(),
-            )
-        };
+        type Activation = (StakeActivationStatus, HashMap<Pubkey, u64>, Vec<Pubkey>);
+        let activate =
+            |(stake_history_entry, mut delegated_stakes, mut inert_stake_delegations): Activation,
+             (stake_pubkey, stake_account): &(&Pubkey, &StakeAccount)| {
+                let delegation = stake_account.delegation();
+                let activation_status = delegation.stake_activating_and_deactivating_v2(
+                    self.epoch,
+                    &self.stake_history,
+                    new_rate_activation_epoch,
+                );
+                // A delegation with neither effective nor activating
+                // stake can never contribute stake again, so it can
+                // be dropped from the cache.
+                if remove_inactive_stakes
+                    && activation_status.effective == 0
+                    && activation_status.activating == 0
+                {
+                    inert_stake_delegations.push(**stake_pubkey);
+                }
+                *delegated_stakes.entry(delegation.voter_pubkey).or_default() +=
+                    activation_status.effective;
+                (
+                    stake_history_entry + activation_status,
+                    delegated_stakes,
+                    inert_stake_delegations,
+                )
+            };
         let (stake_history_entry, effective_delegated_stakes, inert_stake_delegations) =
-            thread_pool.install(|| {
+            if let Some(thread_pool) = thread_pool {
+                let merge =
+                    |(status_a, stakes_a, inert_a): Activation,
+                     (status_b, stakes_b, inert_b): Activation| {
+                        (
+                            status_a + status_b,
+                            merge_delegated_stakes(stakes_a, stakes_b),
+                            merge_inert_stake_delegations(inert_a, inert_b),
+                        )
+                    };
+                thread_pool.install(|| {
+                    stake_delegations
+                        .par_iter()
+                        .fold(Activation::default, activate)
+                        .reduce(Activation::default, merge)
+                })
+            } else {
                 stake_delegations
-                    .par_iter()
-                    .fold(
-                        identity,
-                        |(acc, mut delegated_stakes, mut inert_stake_delegations),
-                         (stake_pubkey, stake_account)| {
-                            let delegation = stake_account.delegation();
-                            let activation_status = delegation.stake_activating_and_deactivating_v2(
-                                self.epoch,
-                                &self.stake_history,
-                                new_rate_activation_epoch,
-                            );
-                            // A delegation with neither effective nor activating
-                            // stake can never contribute stake again, so it can
-                            // be dropped from the cache.
-                            if remove_inactive_stakes
-                                && activation_status.effective == 0
-                                && activation_status.activating == 0
-                            {
-                                inert_stake_delegations.push(**stake_pubkey);
-                            }
-                            *delegated_stakes.entry(delegation.voter_pubkey).or_default() +=
-                                activation_status.effective;
-                            (acc + activation_status, delegated_stakes, inert_stake_delegations)
-                        },
-                    )
-                    .reduce(
-                        identity,
-                        |(activation_status_a, delegated_stakes_a, inert_a),
-                         (activation_status_b, delegated_stakes_b, inert_b)| {
-                            (
-                                activation_status_a + activation_status_b,
-                                merge_delegated_stakes(delegated_stakes_a, delegated_stakes_b),
-                                merge_inert_stake_delegations(inert_a, inert_b),
-                            )
-                        },
-                    )
-            });
+                    .iter()
+                    .fold(Activation::default(), activate)
+            };
+        // Finish the previous epoch's stake history before refreshing vote accounts.
         let mut stake_history = self.stake_history.clone();
         stake_history.add(self.epoch, stake_history_entry);
-        // Refresh the stake distribution of vote accounts for the next epoch,
-        // using new stake history.
         let (vote_accounts, delegated_stakes) = refresh_vote_accounts(
             thread_pool,
             next_epoch,
@@ -823,39 +824,43 @@ fn merge_inert_stake_delegations(mut inert: Vec<Pubkey>, other: Vec<Pubkey>) -> 
 }
 
 fn refresh_vote_accounts(
-    thread_pool: &ThreadPool,
+    thread_pool: Option<&ThreadPool>,
     epoch: Epoch,
     vote_accounts: &VoteAccounts,
     stake_delegations: &[(&Pubkey, &StakeAccount)],
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
 ) -> (VoteAccounts, DelegatedStakes) {
-    fn merge(mut stakes: DelegatedStakes, other: DelegatedStakes) -> DelegatedStakes {
-        if stakes.len() < other.len() {
-            return merge(other, stakes);
+    let add_delegation = |mut delegated_stakes: DelegatedStakes,
+                          (_, stake_account): &(&Pubkey, &StakeAccount)| {
+        let delegation = stake_account.delegation();
+        let stake = delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch);
+        if stake != 0 {
+            *delegated_stakes.entry(delegation.voter_pubkey).or_default() += stake;
         }
-        for (pubkey, stake) in other {
-            *stakes.entry(pubkey).or_default() += stake;
+        delegated_stakes
+    };
+    let delegated_stakes = if let Some(thread_pool) = thread_pool {
+        fn merge(mut stakes: DelegatedStakes, other: DelegatedStakes) -> DelegatedStakes {
+            if stakes.len() < other.len() {
+                return merge(other, stakes);
+            }
+            for (pubkey, stake) in other {
+                *stakes.entry(pubkey).or_default() += stake;
+            }
+            stakes
         }
-        stakes
-    }
-    let delegated_stakes = thread_pool.install(|| {
+        thread_pool.install(|| {
+            stake_delegations
+                .par_iter()
+                .fold(DelegatedStakes::default, add_delegation)
+                .reduce(DelegatedStakes::default, merge)
+        })
+    } else {
         stake_delegations
-            .par_iter()
-            .fold(
-                DelegatedStakes::default,
-                |mut delegated_stakes, (_stake_pubkey, stake_account)| {
-                    let delegation = stake_account.delegation();
-                    let stake =
-                        delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch);
-                    if stake != 0 {
-                        *delegated_stakes.entry(delegation.voter_pubkey).or_default() += stake;
-                    }
-                    delegated_stakes
-                },
-            )
-            .reduce(DelegatedStakes::default, merge)
-    });
+            .iter()
+            .fold(DelegatedStakes::default(), add_delegation)
+    };
     let vote_accounts = vote_accounts
         .iter()
         .map(|(&vote_pubkey, vote_account)| {
@@ -1291,7 +1296,7 @@ pub(crate) mod tests {
             let stake_delegations = stakes.stake_delegations_vec();
             stakes.calculate_activated_stake(
                 next_epoch,
-                &thread_pool,
+                Some(&thread_pool),
                 None,
                 &stake_delegations,
                 true,
@@ -1320,6 +1325,92 @@ pub(crate) mod tests {
                 expected_stake
             );
         }
+    }
+
+    #[test]
+    fn test_sequential_stake_activation_matches_parallel() {
+        let epoch = 4;
+        let rent = Rent::default();
+        let cache = StakesCache::new(Stakes {
+            epoch,
+            ..Stakes::default()
+        });
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let compare = |remove_inactive| {
+            let stakes = cache.stakes();
+            let delegations = stakes.stake_delegations_vec();
+            let activate = |thread_pool| {
+                stakes.calculate_activated_stake(
+                    epoch + 1,
+                    thread_pool,
+                    Some(epoch),
+                    &delegations,
+                    remove_inactive,
+                )
+            };
+            let mut parallel = activate(Some(&pool));
+            let mut sequential = activate(None);
+            // Parallel reduction can collect the same inert accounts in a different order.
+            parallel.inert_stake_delegations.sort_unstable();
+            sequential.inert_stake_delegations.sort_unstable();
+            assert_eq!(sequential, parallel);
+            sequential
+        };
+        assert!(compare(true).delegated_stakes.is_empty());
+
+        let add_voter = || {
+            let ((pubkey, account), _) = create_staked_node_accounts(100, &rent);
+            cache.check_and_store(&pubkey, &account, None, false, false);
+            pubkey
+        };
+        let add_stake = |voter: &Pubkey, amount, state: InertTestState| {
+            let pubkey = Pubkey::new_unique();
+            let (activation, deactivation) = state.delegation_epochs(epoch);
+            let account = create_stake_account_with_activation_and_deactivation_epochs(
+                amount,
+                voter,
+                &pubkey,
+                &rent,
+                activation,
+                deactivation,
+            );
+            cache.check_and_store(&pubkey, &account, None, false, false);
+            pubkey
+        };
+
+        let warming = add_voter();
+        let cooling = add_voter();
+        let inactive = add_voter();
+        let unstaked = add_voter();
+        let missing = Pubkey::new_unique();
+        add_stake(&warming, 100, InertTestState::Active);
+        add_stake(&warming, 200, InertTestState::Activating);
+        add_stake(&cooling, 300, InertTestState::Deactivating);
+        add_stake(&missing, 400, InertTestState::Active);
+        let mut inert = [
+            add_stake(&inactive, 10, InertTestState::OldDeactivated),
+            add_stake(&inactive, 20, InertTestState::NewDeactivated),
+            add_stake(&inactive, 30, InertTestState::ActivatedAndDeactivated),
+        ];
+        inert.sort_unstable();
+
+        assert!(compare(false).inert_stake_delegations.is_empty());
+        let next = compare(true);
+        assert_eq!(next.inert_stake_delegations, inert);
+        let entry = next.stake_history.get_entry(epoch).unwrap();
+        assert_eq!(entry.effective, 800);
+        assert_eq!(entry.activating, 200);
+        assert_eq!(entry.deactivating, 300);
+        let rewarded = &next.reward_epoch_delegated_stakes.delegated_stakes;
+        assert_eq!(rewarded[&warming], 100);
+        assert_eq!(rewarded[&cooling], 300);
+        assert_eq!(rewarded[&inactive], 0);
+        assert!(!next.delegated_stakes.contains_key(&inactive));
+        assert!(next.vote_accounts.get_delegated_stake(&warming) > 100);
+        assert!(next.vote_accounts.get_delegated_stake(&cooling) < 300);
+        assert!(next.vote_accounts.get(&unstaked).is_some());
+        assert!(next.vote_accounts.get(&missing).is_none());
+        assert_eq!(next.delegated_stakes[&missing], 400);
     }
 
     #[test]

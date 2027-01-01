@@ -429,7 +429,7 @@ mod tests {
         super::*,
         crate::{
             bank::{
-                NewEpochBundle, RewardsMetrics, SlotLeader, null_tracer,
+                NewEpochBundle, RewardsMetrics, SlotLeader, StakeActivation, null_tracer,
                 tests::create_genesis_config,
             },
             bank_forks::BankForks,
@@ -1749,6 +1749,7 @@ mod tests {
             simulated_bank.epoch() - 1,
             null_tracer(),
             &mut rewards_metrics,
+            StakeActivation::Parallel,
         );
         unfiltered_distribution_vote_accounts
             .get(&non_vat_vote_address)
