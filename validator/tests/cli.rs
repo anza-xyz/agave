@@ -20,23 +20,85 @@ fn test_use_the_same_path_for_accounts_and_snapshots() {
     let temp_dir_str = temp_dir_path.to_str().unwrap();
     let ledger_path = temp_dir_path.join("ledger");
 
+    let config_path = temp_dir_path.join("validator.toml");
+    fs::write(&config_path, "schema_version = 1\nxdp.enabled = false").unwrap();
+
+    for xdp_args in [
+        &["--no-xdp"][..],
+        &["--experimental-config-file", config_path.to_str().unwrap()],
+    ] {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!(env!("CARGO_PKG_NAME")));
+        cmd.args([
+            "--identity",
+            id_json_str,
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--log",
+            "-",
+            "--no-voting",
+            "--allow-private-addr",
+            "--accounts",
+            temp_dir_str,
+            "--snapshots",
+            temp_dir_str,
+        ])
+        .args(xdp_args);
+        cmd.assert().failure().stderr(predicates::str::contains(
+            "the --accounts and --snapshots paths must be unique",
+        ));
+    }
+}
+
+#[test]
+fn test_invalid_config_file_rejected_before_ledger_creation() {
+    let dir = TempDir::new().unwrap();
+    let identity = dir.path().join("id.json");
+    write_keypair_file(&Keypair::new(), &identity).unwrap();
+    let ledger = dir.path().join("ledger");
+    let config = dir.path().join("validator.toml");
+    fs::write(&config, "schema_version = 1\ntpu.xdp.tx.queues = [99]").unwrap();
+
+    for subcommand in [None, Some("run"), Some("init")] {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!(env!("CARGO_PKG_NAME")));
+        cmd.arg("--identity")
+            .arg(&identity)
+            .arg("--ledger")
+            .arg(&ledger)
+            .args(subcommand)
+            .arg("--experimental-config-file")
+            .arg(&config);
+        cmd.assert()
+            .failure()
+            .stdout(predicates::str::contains(config.display().to_string()))
+            .stdout(predicates::str::contains(
+                "tpu.xdp.tx.queues references queue(s) 99",
+            ));
+        assert!(!ledger.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_run_resolves_file_workers_against_host() {
+    let dir = TempDir::new().unwrap();
+    let identity = dir.path().join("id.json");
+    write_keypair_file(&Keypair::new(), &identity).unwrap();
+    let config = dir.path().join("validator.toml");
+    fs::write(
+        &config,
+        "schema_version = 1\ninterfaces.primary.xdp.workers.cpus = [1000000]",
+    )
+    .unwrap();
+
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!(env!("CARGO_PKG_NAME")));
-    cmd.args([
-        "--identity",
-        id_json_str,
-        "--ledger",
-        ledger_path.to_str().unwrap(),
-        "--log",
-        "-",
-        "--no-voting",
-        "--no-xdp",
-        "--accounts",
-        temp_dir_str,
-        "--snapshots",
-        temp_dir_str,
-    ]);
-    cmd.assert().failure().stderr(predicates::str::contains(
-        "the --accounts and --snapshots paths must be unique",
+    cmd.arg("--identity")
+        .arg(&identity)
+        .arg("--ledger")
+        .arg(dir.path().join("ledger"))
+        .args(["--log", "-", "--experimental-config-file"])
+        .arg(config);
+    cmd.assert().failure().stdout(predicates::str::contains(
+        "XDP worker CPU 1000000 cannot be represented in a Linux CPU affinity mask",
     ));
 }
 
