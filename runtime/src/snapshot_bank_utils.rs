@@ -451,6 +451,15 @@ pub fn bank_from_snapshot_dir(
         panic!("Snapshot bank for slot {} failed to verify", bank.slot());
     }
 
+    // The running bank can clean or shrink the storages referenced by this snapshot.
+    // Once the restore succeeds, prevent a restart from selecting it again before
+    // the next graceful exit writes a fresh fastboot snapshot.
+    std::fs::remove_file(
+        bank_snapshot
+            .snapshot_dir
+            .join(snapshot_paths::SNAPSHOT_FASTBOOT_VERSION_FILENAME),
+    )?;
+
     datapoint_info!(
         "bank_from_snapshot_dir",
         ("read_snapshot_dir_us", measure_read_dir.as_us(), i64),
@@ -2578,7 +2587,12 @@ mod tests {
         )
         .unwrap();
 
-        let bank_snapshot = get_highest_bank_snapshot(&bank_snapshots_dir).unwrap();
+        let snapshot_config = snapshot_config_for_tests(
+            &bank_snapshots_dir,
+            &bank_snapshots_dir,
+            &bank_snapshots_dir,
+        );
+        let bank_snapshot = get_highest_loadable_bank_snapshot(&snapshot_config).unwrap();
         let account_paths = &bank.rc.accounts.accounts_db.paths;
 
         let bank_constructed = bank_from_snapshot_dir(
@@ -2596,6 +2610,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bank_constructed, bank);
+
+        // A restart before the next snapshot must not reuse the storages now owned by the bank.
+        assert!(get_highest_loadable_bank_snapshot(&snapshot_config).is_none());
+        assert!(bank_snapshot.snapshot_path().is_file());
 
         // Verify that the next_append_vec_id tracking is correct
         let mut max_id = 0;
