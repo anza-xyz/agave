@@ -1053,6 +1053,16 @@ pub struct TxExecutionGuard<'a> {
 }
 
 impl TxExecutionGuard<'_> {
+    /// Returns `true` if retirement of the Bank has been requested.
+    ///
+    /// Long-running work holding this guard delays the retirement, so it should check this
+    /// periodically and drop the guard when it returns `true`.
+    pub fn quiesce_requested(&self) -> bool {
+        self.bank.transaction_execution_gate.state.load(Acquire)
+            & TransactionExecutionGate::QUIESCE_REQUESTED
+            != 0
+    }
+
     /// Loads and executes transactions against the Bank that admitted this guard.
     pub fn load_and_execute_transactions(
         &self,
@@ -1080,6 +1090,11 @@ impl TxExecutionGuard<'_> {
     ) -> Vec<TransactionCommitResult> {
         self.bank
             .commit_transactions(sanitized_txs, processing_results, processed_counts, timings)
+    }
+
+    /// Returns the transaction processor of the wrapped bank.
+    pub fn transaction_processor(&self) -> &TransactionBatchProcessor {
+        &self.bank.transaction_processor
     }
 }
 
@@ -1602,6 +1617,13 @@ impl Bank {
             .reset();
 
         new
+    }
+
+    pub fn builtin_program_ids(&self) -> RwLockReadGuard<'_, HashSet<Pubkey>> {
+        self.transaction_processor
+            .builtin_program_ids
+            .read()
+            .unwrap()
     }
 
     // Returns whether we've entered the recompilation window of the program
