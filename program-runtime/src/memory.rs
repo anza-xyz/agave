@@ -158,6 +158,7 @@ pub fn translate_slice<T>(
 
 /// CPI-specific version with intentionally different lifetime signature.
 /// This version is missing lifetime 'a of the return type in the parameter &MemoryMapping.
+#[inline(always)]
 pub fn translate_type_mut_for_cpi<'a, T>(
     memory_mapping: &MemoryMapping,
     vm_addr: u64,

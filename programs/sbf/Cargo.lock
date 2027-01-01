@@ -7563,6 +7563,7 @@ dependencies = [
 name = "solana-program-runtime"
 version = "5.1.0-alpha.0"
 dependencies = [
+ "arrayvec",
  "base64 0.23.1",
  "itertools 0.15.0",
  "log",

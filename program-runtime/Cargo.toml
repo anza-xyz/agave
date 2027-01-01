@@ -40,6 +40,7 @@ shuttle-test = [
 svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]
+arrayvec = { workspace = true }
 base64 = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
