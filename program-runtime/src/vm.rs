@@ -28,6 +28,7 @@ use {
     std::{
         cell::RefCell,
         mem,
+        ops::Range,
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
     },
@@ -149,17 +150,11 @@ unsafe fn set_memory_context<'b>(
     executable: &Executable<InvokeContext<'b, 'b>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let regions = [
-        MemoryRegion::new_empty(MM_RODATA_START),
-        MemoryRegion::new_empty(MM_BYTECODE_START),
-        MemoryRegion::new_empty(MM_STACK_START),
-        MemoryRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(additional_initialized_regions)
-    .collect::<Vec<_>>();
+    // MemoryMapping::new already creates empty slots. configure_program_regions
+    // fills the first four (rodata, bytecode, stack, heap) before initialization.
+    const PROGRAM_REGIONS: usize = 4;
     let mut memory_mapping = MemoryMapping::new(
-        regions.len(),
+        PROGRAM_REGIONS.saturating_add(additional_initialized_regions.len()),
         executable.get_config(),
         executable.get_sbpf_version(),
     );
@@ -168,7 +163,8 @@ unsafe fn set_memory_context<'b>(
     // `configure_program_regions`.
     for (slot, region) in unsafe { memory_mapping.get_regions_mut() }
         .iter_mut()
-        .zip(regions)
+        .skip(PROGRAM_REGIONS)
+        .zip(additional_initialized_regions)
     {
         *slot = region;
     }
@@ -181,6 +177,28 @@ unsafe fn set_memory_context<'b>(
             memory_mapping,
         ))
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
+}
+
+/// Find the first account reserving this address. Duplicates share a range, and a CPI
+/// can change the current data length without changing the caller's reserved range.
+fn find_account_region(
+    accounts_metadata: &[SerializedAccountMetadata],
+    abi: ABI,
+    vm_addr: u64,
+) -> Option<(IndexOfAccount, Range<u64>)> {
+    accounts_metadata
+        .iter()
+        .enumerate()
+        .find_map(|(index, metadata)| {
+            let end = metadata
+                .vm_data_addr
+                .saturating_add(metadata.original_data_len as u64)
+                .saturating_add(abi.account_realloc_padding() as u64);
+            let range = metadata.vm_data_addr..end;
+            range
+                .contains(&vm_addr)
+                .then_some((index as IndexOfAccount, range))
+        })
 }
 
 static PARROT_JIT: AtomicBool = AtomicBool::new(false);
@@ -257,19 +275,6 @@ pub fn execute<'a, 'b: 'a>(
 
     let instruction_data_len = instruction_context.get_instruction_data().len();
     let number_of_instruction_accounts = instruction_context.get_number_of_instruction_accounts();
-
-    // save the account addresses so in case we hit an AccessViolation error we
-    // can map to a more specific error
-    let account_region_addrs = accounts_metadata
-        .iter()
-        .map(|m| {
-            let vm_end = m
-                .vm_data_addr
-                .saturating_add(m.original_data_len as u64)
-                .saturating_add(abi.account_realloc_padding() as u64);
-            m.vm_data_addr..vm_end
-        })
-        .collect::<Vec<_>>();
 
     #[cfg(feature = "sbpf-debugger")]
     let (debug_port, debug_metadata) = if invoke_context.debug_port.is_some() {
@@ -435,20 +440,19 @@ pub fn execute<'a, 'b: 'a>(
                         .unwrap_or_else(EbpfError::SyscallError);
                 }
                 if let EbpfError::AccessViolation(access_type, vm_addr, len, _section_name) = error
+                    && let Ok(memory_context) =
+                        invoke_context.memory_contexts.memory_context_abi_v1()
                 {
-                    // If a program tries to write to a readonly region we'll get a memory access violation.
-                    // Map it to a more specific error so it's easier for developers to see what happened.
-                    if let Some((instruction_account_index, vm_addr_range)) = account_region_addrs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, vm_addr_range)| vm_addr_range.contains(&vm_addr))
+                    // Only compute account ranges on a fault, using this frame's original metadata.
+                    let accounts_metadata = &memory_context.accounts_metadata;
+                    if let Some((instruction_account_index, vm_addr_range)) =
+                        find_account_region(accounts_metadata, abi, vm_addr)
                     {
                         let transaction_context = &invoke_context.transaction_context;
                         let instruction_context =
                             transaction_context.get_current_instruction_context()?;
-                        let account = instruction_context.try_borrow_instruction_account(
-                            instruction_account_index as IndexOfAccount,
-                        )?;
+                        let account = instruction_context
+                            .try_borrow_instruction_account(instruction_account_index)?;
                         if vm_addr.saturating_add(len) <= vm_addr_range.end {
                             // The access was within the range of the accounts address space,
                             // but it might not be within the range of the actual data.
@@ -525,4 +529,44 @@ pub fn execute<'a, 'b: 'a>(
     invoke_context.timings.deserialize_us += deserialize_time.as_us();
 
     execute_or_deserialize_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_account_region() {
+        const EMPTY_ADDR: u64 = 20_000;
+        const PADDED_END: u64 = EMPTY_ADDR + ABI::V1.account_realloc_padding() as u64;
+        let metadata = |vm_data_addr, original_data_len| SerializedAccountMetadata {
+            vm_addr: 0,
+            original_data_len,
+            vm_data_addr,
+            vm_key_addr: 0,
+            vm_lamports_addr: 0,
+            vm_owner_addr: 0,
+        };
+        let accounts = [
+            metadata(100, 10),
+            metadata(105, 10),
+            metadata(105, 10),
+            metadata(EMPTY_ADDR, 0),
+            metadata(u64::MAX - 1, 2),
+        ];
+        let find = |abi, addr| find_account_region(&accounts, abi, addr);
+        assert_eq!(find(ABI::V0, 99), None);
+        assert_eq!(find(ABI::V0, 100), Some((0, 100..110)));
+        assert_eq!(find(ABI::V0, 109), Some((0, 100..110)));
+        assert_eq!(find(ABI::V0, 110), Some((1, 105..115)));
+        assert_eq!(find(ABI::V0, 115), None);
+        assert_eq!(find(ABI::V0, EMPTY_ADDR), None);
+        assert_eq!(find(ABI::V1, EMPTY_ADDR), Some((3, EMPTY_ADDR..PADDED_END)));
+        assert_eq!(find(ABI::V1, PADDED_END), None);
+        assert_eq!(
+            find(ABI::V1, u64::MAX - 1),
+            Some((4, u64::MAX - 1..u64::MAX))
+        );
+        assert_eq!(find(ABI::V1, u64::MAX), None);
+    }
 }
