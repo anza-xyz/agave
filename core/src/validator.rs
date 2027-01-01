@@ -1990,14 +1990,14 @@ pub fn should_require_vote_history_file(
         return false;
     }
 
-    let Some(lockout) = vote_state_view.last_lockout() else {
+    let Some(slot) = vote_state_view.latest_voted_slot() else {
         // New vote account
         return false;
     };
     let genesis_slot = genesis_certificate.block.slot;
 
     // We've voted past the alpenglow genesis
-    lockout.slot() > genesis_slot
+    slot > genesis_slot
 }
 
 fn restore_vote_history(

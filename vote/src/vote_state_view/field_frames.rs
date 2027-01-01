@@ -77,7 +77,7 @@ impl LockoutItem {
     pub(super) fn slot(&self) -> Slot {
         u64::from_le_bytes(self.slot)
     }
-    #[inline]
+    #[cfg(test)]
     pub(super) fn confirmation_count(&self) -> u32 {
         u32::from_le_bytes(self.confirmation_count)
     }
@@ -296,11 +296,6 @@ impl AccumulatedLamportsItem {
     }
 }
 
-impl From<&AccumulatedLamportsItem> for (Epoch, u64, u64) {
-    fn from(item: &AccumulatedLamportsItem) -> Self {
-        (item.epoch(), item.lamports(), item.prev_lamports())
-    }
-}
 pub(super) struct CommissionView<'a> {
     frame: CommissionFrame,
     buffer: &'a [u8],
@@ -313,6 +308,7 @@ impl<'a> CommissionView<'a> {
 }
 
 impl CommissionView<'_> {
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub(super) fn commission_percent(&self) -> u8 {
         if !self.frame.use_bps {
             self.buffer[0]

@@ -216,15 +216,20 @@ fn graph_forks(bank_forks: &BankForks, config: &GraphConfig) -> String {
             .sum();
         for (stake, vote_account) in bank.vote_accounts().values() {
             let vote_state_view = vote_account.vote_state_view();
-            if let Some(last_vote) = vote_state_view.last_voted_slot() {
+            if let Some(latest_voted_slot) = vote_state_view.latest_voted_slot() {
                 let entry = last_votes.entry(*vote_state_view.node_pubkey()).or_insert((
-                    last_vote,
+                    latest_voted_slot,
                     vote_state_view.clone(),
                     *stake,
                     total_stake,
                 ));
-                if entry.0 < last_vote {
-                    *entry = (last_vote, vote_state_view.clone(), *stake, total_stake);
+                if entry.0 < latest_voted_slot {
+                    *entry = (
+                        latest_voted_slot,
+                        vote_state_view.clone(),
+                        *stake,
+                        total_stake,
+                    );
                 }
             }
         }
@@ -256,11 +261,11 @@ fn graph_forks(bank_forks: &BankForks, config: &GraphConfig) -> String {
         loop {
             for (_, vote_account) in bank.vote_accounts().values() {
                 let vote_state_view = vote_account.vote_state_view();
-                if let Some(last_vote) = vote_state_view.last_voted_slot() {
+                if let Some(latest_voted_slot) = vote_state_view.latest_voted_slot() {
                     let validator_votes =
                         all_votes.entry(*vote_state_view.node_pubkey()).or_default();
                     validator_votes
-                        .entry(last_vote)
+                        .entry(latest_voted_slot)
                         .or_insert_with(|| vote_state_view.clone());
                 }
             }
@@ -360,21 +365,16 @@ fn graph_forks(bank_forks: &BankForks, config: &GraphConfig) -> String {
                     format!(
                         "vote history:\n{}",
                         vote_state_view
-                            .votes_iter()
-                            .map(|vote| format!(
-                                "slot {} (conf={})",
-                                vote.slot(),
-                                vote.confirmation_count()
-                            ))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                            .latest_voted_slot()
+                            .map(|slot| format!("slot {slot} (conf=1)"))
+                            .unwrap_or_default()
                     )
                 } else {
                     format!(
                         "last vote slot: {}",
                         vote_state_view
-                            .last_voted_slot()
-                            .map(|vote_slot| vote_slot.to_string())
+                            .latest_voted_slot()
+                            .map(|slot| slot.to_string())
                             .unwrap_or_else(|| "none".to_string())
                     )
                 };
@@ -419,11 +419,7 @@ fn graph_forks(bank_forks: &BankForks, config: &GraphConfig) -> String {
                     vote_slot,
                     node_pubkey,
                     vote_state_view.root_slot().unwrap_or(0),
-                    vote_state_view
-                        .votes_iter()
-                        .map(|vote| format!("slot {} (conf={})", vote.slot(), vote.confirmation_count()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    vote_state_view.latest_voted_slot().map(|slot| format!("slot {slot} (conf=1)")).unwrap_or_default()
                 ));
 
                 dot.push(format!(
