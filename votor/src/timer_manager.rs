@@ -15,6 +15,7 @@ use {
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_validator_exit::Exit,
+    solana_vote_keys::NodePubkey,
     std::{
         sync::{
             Arc, RwLock,
@@ -49,7 +50,7 @@ impl TimerManager {
                 let _exit_on_drop = ExitOnDrop::new(validator_exit);
                 while !exit.load(Ordering::Relaxed) {
                     let (duration, events) = timers.write().progress(Instant::now());
-                    let my_pubkey = &cluster_info.id();
+                    let my_pubkey = &NodePubkey(cluster_info.id());
                     for event in events {
                         if let Err(channel_name) =
                             blocking_send(my_pubkey, &event_sender, event, "votor_event_sender")

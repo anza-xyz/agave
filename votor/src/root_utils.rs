@@ -8,7 +8,6 @@ use {
     solana_clock::Slot,
     solana_hash::Hash,
     solana_ledger::{blockstore::Blockstore, leader_schedule_cache::LeaderScheduleCache},
-    solana_pubkey::Pubkey,
     solana_rpc::{
         optimistically_confirmed_bank_tracker::{BankNotification, BankNotificationSenderConfig},
         rpc_subscriptions::RpcSubscriptions,
@@ -22,6 +21,7 @@ use {
         transaction_execution::TransactionStatusSender,
     },
     solana_time_utils::timestamp,
+    solana_vote_keys::NodePubkey,
     std::{
         collections::BTreeSet,
         sync::{Arc, RwLock},
@@ -38,7 +38,7 @@ pub(crate) struct RootContext {
 /// Sets the root for the votor event handling loop. Handles rooting all things
 /// except the certificate pool
 pub(crate) fn set_root(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     new_root: Block,
     bank_hash: Hash,
     ctx: &SharedContext,
@@ -115,7 +115,7 @@ pub fn check_and_handle_new_root<CB, RB>(
     leader_schedule_cache: &Arc<LeaderScheduleCache>,
     bank_forks: &RwLock<BankForks>,
     rpc_subscriptions: Option<&RpcSubscriptions>,
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     on_orphaned_banks: RB,
     callback: CB,
 ) -> Vec<Arc<Bank>>
@@ -211,7 +211,7 @@ where
 /// - Report only orphaned banks to `on_orphaned_banks` after releasing the BankForks write lock
 /// - Calls the callback for use in replay stage and tests
 pub fn set_bank_forks_root<CB, RB>(
-    my_pubkey: &Pubkey,
+    my_pubkey: &NodePubkey,
     new_root: Slot,
     bank_forks: &RwLock<BankForks>,
     snapshot_controller: Option<&SnapshotController>,
@@ -295,6 +295,7 @@ mod tests {
         solana_keypair::Keypair,
         solana_loader_v3_interface::state::UpgradeableLoaderState,
         solana_program_binaries::bpf_loader_upgradeable_program_accounts,
+        solana_pubkey::Pubkey,
         solana_rent::Rent,
         solana_runtime::{
             bank::{Bank, SlotLeader, test_utils::goto_end_of_slot},
@@ -491,7 +492,7 @@ mod tests {
         // Do rooting.
         let (drop_bank_sender, _drop_bank_receiver) = unbounded();
         set_bank_forks_root(
-            &Pubkey::new_unique(),
+            &NodePubkey(Pubkey::new_unique()),
             NEW_ROOT,
             &bank_forks,
             /* snapshot_controller */ None,
@@ -651,7 +652,7 @@ mod tests {
 
         let (drop_bank_sender, _drop_bank_receiver) = unbounded();
         set_bank_forks_root(
-            &Pubkey::new_unique(),
+            &NodePubkey(Pubkey::new_unique()),
             NEW_ROOT,
             &bank_forks,
             /* snapshot_controller */ None,

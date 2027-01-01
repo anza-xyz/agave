@@ -346,7 +346,7 @@ pub(crate) fn create_and_send_own_vote_message(
     ) {
         let msg = RewardInput::Own(vote_msg.clone());
         nonblocking_send(
-            &my_pubkey.0,
+            &my_pubkey,
             &context.own_reward_sender,
             msg,
             "own_reward_sender",

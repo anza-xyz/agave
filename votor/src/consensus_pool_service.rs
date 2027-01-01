@@ -41,6 +41,7 @@ use {
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_validator_exit::Exit,
+    solana_vote_keys::NodePubkey,
     stats::ConsensusPoolServiceStats,
     std::{
         collections::HashSet,
@@ -303,7 +304,7 @@ impl ConsensusPoolService {
                 &mut events,
                 stats,
             )?;
-            let my_pubkey = ctx.cluster_info.id();
+            let my_pubkey = NodePubkey(ctx.cluster_info.id());
             for event in events.drain(..) {
                 blocking_send(&my_pubkey, &ctx.event_sender, event, "event_sender")?;
             }
