@@ -239,6 +239,7 @@ struct BlockIdRepairSockets {
 struct BlockIdRepairContext {
     exit: Arc<AtomicBool>,
     response_receiver: PacketBatchReceiver,
+    receiver_stats: Arc<StreamerReceiveStats>,
     channels: BlockIdRepairChannels,
     blockstore: Arc<Blockstore>,
     sockets: BlockIdRepairSockets,
@@ -264,14 +265,15 @@ impl BlockIdRepairService {
             EvictingSender::new_bounded(RESPONSE_CHANNEL_SIZE);
 
         // UDP receiver thread
+        let receiver_stats = Arc::new(StreamerReceiveStats::new(
+            "block_id_repair_response_receiver",
+        ));
         let t_receiver = streamer::receiver(
             "solRcvrBlockId".to_string(),
             block_id_repair_socket.clone(),
             exit.clone(),
             response_sender,
-            Arc::new(StreamerReceiveStats::new(
-                "block_id_repair_response_receiver",
-            )),
+            receiver_stats.clone(),
             None,  // coalesce
             false, // is_staked_service
         );
@@ -279,6 +281,7 @@ impl BlockIdRepairService {
         let t_block_id_repair = Self::run(BlockIdRepairContext {
             exit,
             response_receiver,
+            receiver_stats,
             channels: block_id_repair_channels,
             blockstore,
             sockets: BlockIdRepairSockets {
@@ -363,6 +366,7 @@ impl BlockIdRepairService {
         if last_stats_report.elapsed().as_secs() >= 10 {
             state.response_stats.report();
             state.request_stats.report();
+            context.receiver_stats.report();
             *last_stats_report = Instant::now();
         }
 

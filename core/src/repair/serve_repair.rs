@@ -54,7 +54,7 @@ use {
     solana_sha256_hasher::hashv,
     solana_signature::{SIGNATURE_BYTES, Signature},
     solana_signer::Signer,
-    solana_streamer::streamer::PacketBatchSender,
+    solana_streamer::streamer::{PacketBatchSender, StreamerReceiveStats},
     solana_time_utils::timestamp,
     std::{
         cmp::Reverse,
@@ -1439,6 +1439,7 @@ impl ServeRepair {
         mut self,
         requests_receiver: Receiver<PacketBatch>,
         response_sender: PacketBatchSender,
+        receiver_stats: Arc<StreamerReceiveStats>,
         exit: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         const MAX_BYTES_PER_SECOND: u64 = 12_000_000;
@@ -1478,6 +1479,7 @@ impl ServeRepair {
                     const REPORT_INTERVAL: Duration = Duration::from_secs(2);
                     if last_print.elapsed() > REPORT_INTERVAL {
                         self.report_reset_stats(&mut stats);
+                        receiver_stats.report();
                         last_print = Instant::now();
                     }
                 }
